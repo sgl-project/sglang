@@ -535,6 +535,44 @@ _MULTIMODAL_DYNAMIC_ARG_DIMS: dict[str, int] = {
 }
 
 
+def _get_sliding_window_size(
+    config: PretrainedConfig, text_config: PretrainedConfig
+) -> Optional[int]:
+    """Left context RadixAttention needs for an HF sliding window, or None.
+
+    Hugging Face includes the query token in ``sliding_window`` and applies it
+    to every layer when ``layer_types`` is absent; RadixAttention takes the
+    number of keys to the left and treats zero as unrestricted.
+    """
+    layer_types = getattr(text_config, "layer_types", None) or getattr(
+        config, "layer_types", None
+    )
+    if layer_types is not None and "sliding_attention" not in layer_types:
+        return None
+    if not getattr(
+        text_config,
+        "use_sliding_window",
+        getattr(config, "use_sliding_window", True),
+    ):
+        return None
+    window = getattr(text_config, "sliding_window", None)
+    if window is None:
+        window = getattr(config, "sliding_window", None)
+    if window is None:
+        return None
+    max_positions = getattr(text_config, "max_position_embeddings", None)
+    if max_positions is None:
+        max_positions = getattr(config, "max_position_embeddings", None)
+    if max_positions is not None and window >= max_positions:
+        return None
+    if window < 2:
+        raise ValueError(
+            "Transformers sliding_window must be at least 2: RadixAttention "
+            "treats zero as full attention"
+        )
+    return window - 1
+
+
 class TransformersBase(nn.Module):
     torch_compile_dynamic_arg_dims: dict[str, int] = _BASE_DYNAMIC_ARG_DIMS
 
@@ -903,6 +941,14 @@ class TransformersBase(nn.Module):
             self._set_submodule(name, PPMissingLayer())
             self._register_missing_prefix(maybe_prefix("model", name))
 
+    @staticmethod
+    def sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
+        """The window from the config alone, before the model is built."""
+        return _get_sliding_window_size(config, get_hf_text_config(config))
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return _get_sliding_window_size(self.config, self.text_config)
+
     # -- Attention instances ------------------------------------------------
     def _create_attention_instances(self) -> dict[int, RadixAttention]:
         tp_size = get_parallel().tp_size
@@ -914,9 +960,7 @@ class TransformersBase(nn.Module):
         layer_types = getattr(self.text_config, "layer_types", None) or getattr(
             self.config, "layer_types", None
         )
-        global_sliding_window = getattr(
-            self.text_config, "sliding_window", None
-        ) or getattr(self.config, "sliding_window", None)
+        global_sliding_window = self.get_attention_sliding_window_size()
 
         # Detect encoder-only models (non-causal attention everywhere)
         is_encoder_only = any(
@@ -934,13 +978,12 @@ class TransformersBase(nn.Module):
 
         instances = {}
         for idx in range(self.start_layer, self.end_layer):
-            # Per-layer sliding window (e.g. Gemma2, Cohere)
+            # Per-layer sliding window (e.g. Gemma2, Cohere), or every layer
+            # when the config has no layer_types (e.g. Phi-3, Mistral).
             per_layer_sliding_window = -1
-            if (
-                layer_types is not None
-                and idx < len(layer_types)
-                and layer_types[idx] == "sliding_attention"
-                and global_sliding_window is not None
+            if global_sliding_window is not None and (
+                layer_types is None
+                or (idx < len(layer_types) and layer_types[idx] == "sliding_attention")
             ):
                 per_layer_sliding_window = global_sliding_window
 
