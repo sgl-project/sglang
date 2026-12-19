@@ -335,5 +335,134 @@ class TestV4ReductionPolicy(CustomTestCase):
                 self.assertEqual(draft.boundary_reduction, "rsv")
 
 
+class TestAttnTpScatterAllGather(CustomTestCase):
+    def _run_all_ranks(
+        self,
+        total_rows: int,
+        attn_tp_size: int,
+        *,
+        is_cuda: bool,
+        is_hip: bool,
+    ):
+        hidden = 4
+        source = torch.arange(total_rows * hidden, dtype=torch.float32).view(
+            total_rows, hidden
+        )
+        expected_shards = [chunk * 2.0 for chunk in source.tensor_split(attn_tp_size)]
+        max_rows = max(chunk.shape[0] for chunk in expected_shards)
+        padded_shards = [
+            (
+                chunk
+                if chunk.shape[0] == max_rows
+                else torch.cat(
+                    (
+                        chunk,
+                        chunk.new_zeros((max_rows - chunk.shape[0], hidden)),
+                    )
+                )
+            )
+            for chunk in expected_shards
+        ]
+        padded_full = torch.cat(padded_shards) if max_rows > 0 else source
+        moe = SimpleNamespace(shared_experts=None, _shared_expert_tp1=False)
+        batch = SimpleNamespace()
+        per_rank_calls = []
+        outputs = []
+
+        for rank in range(attn_tp_size):
+            calls = []
+
+            def tensor_ag(output, local):
+                calls.append(("tensor", tuple(output.shape), tuple(local.shape)))
+                self.assertTrue(local.is_contiguous())
+                torch.testing.assert_close(local, padded_shards[rank])
+                output.copy_(padded_full)
+                return output
+
+            def list_ag(output_list, local):
+                calls.append(
+                    ("list", [tuple(t.shape) for t in output_list], tuple(local.shape))
+                )
+                self.assertTrue(local.is_contiguous())
+                torch.testing.assert_close(local, expected_shards[rank])
+                for dst, src in zip(output_list, expected_shards):
+                    dst.copy_(src)
+
+            with (
+                get_parallel().override(
+                    attn_tp_size=attn_tp_size,
+                    attn_tp_rank=rank,
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                ),
+                patch.object(moe_transport, "_is_cuda", is_cuda),
+                patch.object(moe_transport, "_is_hip", is_hip),
+                patch.object(
+                    moe_transport,
+                    "get_moe_a2a_backend",
+                    return_value=SimpleNamespace(is_none=lambda: False),
+                ),
+                patch.object(
+                    moe_transport,
+                    "attn_tp_all_gather_into_tensor",
+                    side_effect=tensor_ag,
+                ),
+                patch.object(
+                    moe_transport,
+                    "attn_tp_all_gather",
+                    side_effect=list_ag,
+                ),
+            ):
+                transport = moe_transport.MoeRowTransport(
+                    moe,
+                    source,
+                    batch,
+                    None,
+                    None,
+                    boundary_reduction="ar",
+                    use_cp=False,
+                    moe_gather=False,
+                    attn_scatter=True,
+                )
+                outputs.append(transport.return_output(transport.input * 2.0))
+            per_rank_calls.append(calls)
+
+        for out in outputs:
+            torch.testing.assert_close(out, source * 2.0)
+        return per_rank_calls
+
+    def test_cuda_equal_chunks_use_tensor_all_gather(self):
+        for attn_tp_size, total_rows in ((2, 2), (2, 8), (4, 4), (4, 12)):
+            with self.subTest(attn_tp_size=attn_tp_size, total_rows=total_rows):
+                per_rank_calls = self._run_all_ranks(
+                    total_rows, attn_tp_size, is_cuda=True, is_hip=False
+                )
+                shard = total_rows // attn_tp_size
+                for calls in per_rank_calls:
+                    self.assertEqual(calls, [("tensor", (total_rows, 4), (shard, 4))])
+
+    def test_cuda_uneven_and_empty_chunks_keep_list_all_gather(self):
+        for attn_tp_size, total_rows in ((2, 0), (2, 1), (2, 3), (4, 1), (4, 5)):
+            with self.subTest(attn_tp_size=attn_tp_size, total_rows=total_rows):
+                per_rank_calls = self._run_all_ranks(
+                    total_rows, attn_tp_size, is_cuda=True, is_hip=False
+                )
+                for calls in per_rank_calls:
+                    self.assertEqual([kind for kind, _, _ in calls], ["list"])
+
+    def test_hip_and_non_cuda_keep_existing_paths(self):
+        for total_rows in (2, 3):
+            with self.subTest(platform="hip", total_rows=total_rows):
+                per_rank_calls = self._run_all_ranks(
+                    total_rows, 2, is_cuda=False, is_hip=True
+                )
+                for calls in per_rank_calls:
+                    self.assertEqual([kind for kind, _, _ in calls], ["tensor"])
+
+        per_rank_calls = self._run_all_ranks(4, 2, is_cuda=False, is_hip=False)
+        for calls in per_rank_calls:
+            self.assertEqual([kind for kind, _, _ in calls], ["list"])
+
+
 if __name__ == "__main__":
     unittest.main()

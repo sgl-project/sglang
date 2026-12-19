@@ -39,8 +39,9 @@ from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     routed_mxfp8_gather_applies,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 
@@ -290,6 +291,19 @@ class MoeRowTransport(ComputeTransport):
                 hidden_states = _attn_tp_all_gather_chunks(
                     hidden_states, chunk_rows=[t.shape[0] for t in _a2a_scatter_chunks]
                 )
+            elif (
+                _is_cuda
+                and (shard_rows := _a2a_scatter_chunks[0].shape[0]) > 0
+                and all(t.shape[0] == shard_rows for t in _a2a_scatter_chunks)
+            ):
+                gathered = hidden_states.new_empty(
+                    (
+                        len(_a2a_scatter_chunks) * shard_rows,
+                        *hidden_states.shape[1:],
+                    )
+                )
+                attn_tp_all_gather_into_tensor(gathered, hidden_states.contiguous())
+                hidden_states = gathered
             else:
                 gathered = [torch.empty_like(t) for t in _a2a_scatter_chunks]
                 attn_tp_all_gather(gathered, hidden_states.contiguous())
