@@ -407,6 +407,19 @@ def prefill_graph_tolerates_sum_len() -> bool:
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
 
 
+def _use_prefill_graph_idle_rank_eager() -> bool:
+    """Keep 0-token DP ranks on SUM_LEN (eager) instead of padding to MAX_LEN.
+
+    Enabled explicitly via ``SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER``, or
+    by default when ``pp_size > 1`` so an idle DP rank does not fabricate
+    MAX_LEN dummy rows into PP proxy tensors that mismatch downstream stages.
+    """
+    env = envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER
+    if env.is_set():
+        return env.get()
+    return getattr(get_parallel(), "pp_size", 1) > 1
+
+
 @dataclass
 class DSV4OutCacheLoc:
     """Per-forward-pass KV cache allocation for DeepSeek-V4 on NPU.
@@ -1962,15 +1975,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # SUM_LEN. global_num_tokens is identical across ranks (all-gathered),
         # so the decision is consistent cluster-wide.
         #
-        # Opt-in: with the env set, an idle (zero-token) DP rank keeps SUM_LEN
+        # When idle-rank eager fallback is active (explicitly via env, or by
+        # default when pp_size > 1), an idle (zero-token) DP rank keeps SUM_LEN
         # instead of being padded to the capture bucket, so the step runs
-        # eagerly with only the rows that exist.  Off keeps the MAX_LEN path
-        # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
-        # ascend_ops).
+        # eagerly with only the rows that exist. This avoids fabricating MAX_LEN
+        # dummy rows on PP stage 0 that mismatch idle downstream PP stages.
+        # Off for pp_size == 1 keeps the MAX_LEN path used by GPU prefill on
+        # MoE-TP; turn on explicitly for EP prefill (e.g. Ascend ascend_ops).
         prefill_cg = get_exec().graph.cuda_graph_config.prefill
         max_len_with_idle_allowed = (
             min(global_num_tokens) > 0
-            if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+            if _use_prefill_graph_idle_rank_eager()
             else True
         )
         if (

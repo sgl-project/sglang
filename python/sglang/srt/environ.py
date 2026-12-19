@@ -978,9 +978,11 @@ class Envs:
     SGLANG_ENABLE_EMBED_REPLICATION = EnvBool(False)
     # With a prefill graph enabled, a 0-token DP rank keeps SUM_LEN and the
     # step runs eagerly with only the rows that exist, instead of padding the
-    # group to the capture bucket with a fabricated dummy request. Off by
-    # default (GPU prefill on MoE-TP keeps the MAX_LEN path); turn on for EP
-    # prefill (e.g. Ascend ascend_ops).
+    # group to the capture bucket with a fabricated dummy request. When unset,
+    # defaults to enabled for pp_size > 1 (to avoid PP proxy tensor row
+    # mismatches on idle downstream stages) and disabled for pp_size == 1
+    # (GPU prefill on MoE-TP keeps MAX_LEN; set to 1 for EP prefill, e.g.
+    # Ascend ascend_ops).
     SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER = EnvBool(False)
     # Gated background transfers (distributed/device_communicators/
     # gated_transfer.py): force open a transfer gate whose pause has been held
