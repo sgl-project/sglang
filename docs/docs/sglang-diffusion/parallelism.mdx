@@ -137,8 +137,8 @@ replicated on every rank (a prefix, a suffix, or a K/V-only prefix), which stay
 out of the exchange. MiniMax-H3's attention uses the same transport. Ring
 attention, uneven sequence shards (`seq_lens`) and the K/V-gather mode keep the
 sequential exchange. The automatic count is the largest of 7, 5, 4, 3 and 2
-that divides the heads per rank while each group's call still fills three waves
-of 128-row tiles, so short sequences such as a 1024² image keep the sequential
+that divides the heads per rank while each group's call still fills two waves of
+128-row tiles on NVLink (one over PCIe), so short sequences keep the sequential
 exchange. Its buffers are one pool per dtype that every shape shares, grown to
 the largest (about 4 × rows per rank × heads × head_dim); a shape that would
 not fit on every rank keeps the sequential exchange. The first call of every

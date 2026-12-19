@@ -600,12 +600,14 @@ class TestAutoPipelineGroups(CustomTestCase):
         """148 SMs: MiniMax-H3 at Ulysses 4 runs 7 two-head groups at 1280x704
         and 1344x768 and stays sequential at Ulysses 8 (one head per group);
         Wan 1.3B at Ulysses 4 (one head per group) stays sequential. 132 SMs:
-        MiniMax-H3 at Ulysses 8 runs 7 one-head groups."""
+        MiniMax-H3 at Ulysses 8 runs 7 one-head groups. 188 SMs: two waves vs
+        one wave on PCIe separates MiniMax-H3 TP2xCP2 (0->2 at 2K, 2->7 at 4K)
+        and Qwen-Image-2.1 SP4 2K (2->4), while short shapes keep 0."""
         from sglang.multimodal_gen.runtime.distributed.device_communicators import (
             ipc_a2a_multi,
         )
 
-        def groups(rows, heads, world=4):
+        def groups(rows, heads, world=4, min_waves=ipc_a2a_multi._MIN_GROUP_WAVES):
             plan = ipc_a2a_multi._PipelinePlan(
                 batch=1,
                 s_local=rows // world,
@@ -616,7 +618,7 @@ class TestAutoPipelineGroups(CustomTestCase):
                 world=world,
                 groups=-1,
             )
-            return ipc_a2a_multi._auto_pipeline_groups(plan)
+            return ipc_a2a_multi._auto_pipeline_groups(plan, min_waves=min_waves)
 
         with mock.patch.object(torch.cuda, "current_device", return_value=0):
             with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148):
@@ -626,6 +628,15 @@ class TestAutoPipelineGroups(CustomTestCase):
                 self.assertEqual(groups(32768, 12), 0)
             with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=132):
                 self.assertEqual(groups(37120, 56, world=8), 7)
+            with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=188):
+                pcie = ipc_a2a_multi._PCIE_MIN_GROUP_WAVES
+                self.assertEqual(groups(4128, 28, world=2), 0)
+                self.assertEqual(groups(4128, 28, world=2, min_waves=pcie), 2)
+                self.assertEqual(groups(16448, 28, world=2), 2)
+                self.assertEqual(groups(16448, 28, world=2, min_waves=pcie), 7)
+                self.assertEqual(groups(16384, 32, world=4), 2)
+                self.assertEqual(groups(16384, 32, world=4, min_waves=pcie), 4)
+                self.assertEqual(groups(256, 16, min_waves=pcie), 0)
 
 
 class TestPlainExchangeTransport(CustomTestCase):
