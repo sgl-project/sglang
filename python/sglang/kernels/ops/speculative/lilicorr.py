@@ -17,7 +17,7 @@ _NUM_WARPS = 4
 # One Triton lane group in the selector walk; the config refuses a wider head.
 MAX_FUSED_CANDIDATE_TOPK = 16
 
-_NEG = -3.0e38
+_MIN_FLOAT32 = tl.constexpr(torch.finfo(torch.float32).min)
 
 
 @triton.jit
@@ -34,7 +34,6 @@ def _tiled_scan(
     TILE: tl.constexpr,
     TPP: tl.constexpr,
 ):
-    neg = -3.0e38
     row = tl.program_id(0)
     grp = tl.program_id(1)
 
@@ -43,13 +42,14 @@ def _tiled_scan(
     offs = tile_off[:, None] * TILE + tl.arange(0, TILE)[None, :]
     mask = (tile_off[:, None] < T) & (offs < V)
 
-    x = tl.load(lp + row * stride_lp_n + offs, mask=mask, other=neg)
+    x = tl.load(lp + row * stride_lp_n + offs, mask=mask, other=-float("inf"))
     x = x.to(tl.float32)
 
     tm = tl.max(x, axis=1)
     tl.store(tmax + row * stride_tmax_n + tile_off, tm, mask=tile_off < T)
 
-    m = tl.max(tm, axis=0)
+    # A finite shift keeps a fully masked group's contribution exactly zero.
+    m = tl.maximum(tl.max(tm, axis=0), _MIN_FLOAT32)
     s = tl.sum(tl.exp(x - m), axis=0)
     s = tl.sum(s, axis=0)
     tl.store(pm + row * stride_p_n + grp, m)
@@ -72,25 +72,25 @@ def _tiled_select(
     K: tl.constexpr,
     NSEL: tl.constexpr,
 ):
-    neg = -3.0e38
     row = tl.program_id(0)
 
     tid = tl.load(tids + row * stride_tid_n + tl.arange(0, KT))
     offs2 = tid[:, None] * TILE + tl.arange(0, TILE)[None, :]
     mask2 = offs2 < V
-    x2 = tl.load(lp + row * stride_lp_n + offs2, mask=mask2, other=neg)
+    x2 = tl.load(lp + row * stride_lp_n + offs2, mask=mask2, other=-float("inf"))
 
     x = tl.reshape(x2.to(tl.float32), (NSEL,))
     ids = tl.reshape(offs2, (NSEL,))
-    lane = tl.arange(0, NSEL)
+    available = ids < V
 
     for j in range(K):
-        mv = tl.max(x, axis=0)
-        mp = tl.argmax(x, axis=0)
-        mid = tl.sum(tl.where(lane == mp, ids, 0), axis=0)
+        mv = tl.max(tl.where(available, x, -float("inf")), axis=0)
+        # Once the maximum is -inf, any remaining vocabulary ID can fill the slot.
+        winners = available & ((x == mv) | (mv == -float("inf")))
+        mid = tl.min(tl.where(winners, ids, V), axis=0)
         tl.store(ov + row * stride_ov_n + j, mv)
         tl.store(oi + row * stride_oi_n + j, mid)
-        x = tl.where(lane == mp, neg, x)
+        available = available & (ids != mid)
 
 
 def _combine_lse(pm: torch.Tensor, ps: torch.Tensor) -> torch.Tensor:
@@ -103,9 +103,7 @@ def _topk_lse_torch(
     logits: torch.Tensor, k: int
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     vals, ids = torch.topk(logits, k, dim=-1)
-    rowmax = vals[:, 0:1]  # topk is sorted descending
-    sumexp = (logits - rowmax).exp().sum(dim=-1, dtype=torch.float32)
-    lse = rowmax.squeeze(-1).to(torch.float32) + sumexp.log()
+    lse = torch.logsumexp(logits.float(), dim=-1)
     return vals.float(), ids.to(torch.int64), lse
 
 
@@ -126,9 +124,9 @@ def lilicorr_topk_lse(
     P = (T + _TILES_PER_PROGRAM - 1) // _TILES_PER_PROGRAM
     device = logits.device
 
-    tmax = torch.full((n, T), _NEG, dtype=torch.float32, device=device)
-    pm = torch.full((n, P), _NEG, dtype=torch.float32, device=device)
-    ps = torch.zeros((n, P), dtype=torch.float32, device=device)
+    tmax = torch.empty((n, T), dtype=torch.float32, device=device)
+    pm = torch.empty((n, P), dtype=torch.float32, device=device)
+    ps = torch.empty_like(pm)
     _tiled_scan[(n, P)](
         logits,
         tmax,
