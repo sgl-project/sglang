@@ -12,7 +12,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.configs.laguna import _to_sglang_rope_scaling
+from sglang.srt.configs.laguna import LagunaConfig, _to_sglang_rope_scaling
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.runtime_context import publish
 from sglang.srt.server_args import ServerArgs
@@ -27,6 +27,30 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 _LAGUNA_S = (128.0, 1.4852030263919618)
 _LAGUNA_XS = (32.0, 1.3465735902799727)
 _NON_DEFAULT = (32.0, 1.1)
+
+
+class TestLagunaLayerSchedules(CustomTestCase):
+    def test_schedule_lengths_match_the_decoder(self):
+        for name, value in (
+            ("layer_types", "full_attention"),
+            ("mlp_layer_types", "dense"),
+            ("num_attention_heads_per_layer", 8),
+        ):
+            for length in (1, 3):
+                with (
+                    self.subTest(name=name, length=length),
+                    self.assertRaisesRegex(ValueError, name),
+                ):
+                    LagunaConfig(num_hidden_layers=2, **{name: [value] * length})
+
+    def test_all_sliding_draft_and_default_mlp_schedule(self):
+        config = LagunaConfig(
+            num_hidden_layers=2,
+            layer_types=["sliding_attention"] * 2,
+            num_attention_heads_per_layer=[16, 32],
+        )
+        self.assertEqual(config.num_attention_heads, 16)
+        self.assertEqual(config.mlp_layer_types, ["dense", "sparse"])
 
 
 class TestLagunaRopeScaling(CustomTestCase):
