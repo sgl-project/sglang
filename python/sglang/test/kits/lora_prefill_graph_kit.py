@@ -124,7 +124,7 @@ def run_prefill_graph_matrix(case, configs):
             model_path=MOE_BASE_MODEL_PATH,
             enable_lora=True,
             lora_paths={"moe_lora": MOE_LORA_PATH},
-            max_loras_per_batch=2,
+            max_device_loras=2,
             lora_backend=lora_backend,
             attention_backend="flashinfer",
             trust_remote_code=True,

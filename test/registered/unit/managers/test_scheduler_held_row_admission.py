@@ -72,19 +72,21 @@ class _Adder(PrefillAdder):
     def __init__(self, *args, **kwargs):
         self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
+        self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
+        self.chunked_req_waits = False
 
-    def add_chunked_req(self, req, truncation_align_size=None):
-        self.can_run_list.append(req)
+    def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+        self._admit(req)
         return None
 
     def budget_state(self):
         return AddReqResult.CONTINUE
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
-        self.can_run_list.append(req)
+        self._admit(req)
         return AddReqResult.CONTINUE
 
 
@@ -109,7 +111,7 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.chunked_req_limit.return_value = None
+        s.schedule_planner.next_chunk_tokens.return_value = 8192
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None

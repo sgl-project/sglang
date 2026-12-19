@@ -13,8 +13,8 @@
 // (short rows that keep every key) use the row minimum as T, both on a fallback path.
 //
 // NaN scores are excluded by construction (the indexer emits finite logits >= T). Rows with
-// `count <= k` emit every index. A pivot bin wider than the tie buffer (wide exact ties, e.g. a row
-// of all-zero scores) falls back to a CTA radix select over the whole row, read from global memory.
+// `count <= k` emit every index. A pivot bin wider than the tie buffer (wide exact ties, e.g. a
+// zero-gate row whose scores are all 0) selects the row again by exact score from global memory.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -83,8 +83,6 @@ struct TopKCandidatesFP32Impl {
   static constexpr uint32_t kResidentElems = kNumStages * kStageElems;
   static constexpr uint32_t kNumBins = 4096;
   static constexpr uint32_t kTieCap = 256;  // one tie per thread in radix_ties
-  // select_row: row elements per CTA step, 8 per thread, so its registers stay within the main path's
-  static constexpr uint32_t kRowStep = 8 * kBlockSize;
   static constexpr uint32_t kStageBytes = kStageElems * sizeof(float);
   static constexpr uint32_t kElemsPerThread = kStageElems / kBlockSize;  // per stage
   static constexpr uint32_t kGroups = kElemsPerThread / 4;               // groups of 4 elements
@@ -110,7 +108,7 @@ struct TopKCandidatesFP32Impl {
     alignas(8) uint64_t full_bar[kNumStages];
     union alignas(128) {
       float data[kNumStages][kStageElems];
-      struct {  // radix_ties / select_row scratch: the stage buffers are dead after pass 2
+      struct {  // radix_ties scratch: the stage buffers are dead after pass 2
         uint32_t hist[2][256];
         uint32_t match[3];  // bin, count above it, count in it
         uint32_t counter, eq_counter;
@@ -379,86 +377,50 @@ struct TopKCandidatesFP32Impl {
     }
   }
 
-  // Order keys of this thread's 8 elements of the select_row step at row position `base` (two 16 B vectors, stage
-  // layout), re-read from global memory with both loads issued first; returns the mask of the elements inside the row.
-  SGL_DEVICE uint32_t load_keys(uint32_t base, uint32_t (&keys)[8]) const {
-    device::AlignedVector<float, 4> v[2];
-#pragma unroll
-    for (uint32_t g = 0; g < 2; ++g) {
-      v[g].fill(0.0f);
-      if (base + 4 * (g * kBlockSize + tx) < n) v[g].load(row + base, g * kBlockSize + tx);
-    }
-    uint32_t valid = 0;
-#pragma unroll
-    for (uint32_t e = 0; e < 8; ++e) {
-      keys[e] = order_key(v[e / 4][e % 4]);
-      valid |= static_cast<uint32_t>(base + 4 * ((e / 4) * kBlockSize + tx) + e % 4 < n) << e;
-    }
-    return valid;
-  }
-
   // The k highest of the row's `n` scores into `ids` (any copies of the k-th value) for a pivot bin wider than the
   // tie buffer: radix_ties over the whole row, re-read from global memory each round. Whole CTA, after pass 2.
   SGL_DEVICE void select_row(int32_t* ids) {
     static_assert(kBlockSize == 256);  // thread tx owns bin tx
     auto& r = smem.radix;
-    uint32_t keys[8];
-    uint32_t kth = 0, remain = kTopK, total = n;
+    uint32_t prefix = 0, remain = kTopK, total = n;
     r.hist[0][tx] = 0;
-    if (tx == 0) r.counter = 0;
+    if (tx == 0) r.counter = 0, r.eq_counter = 0;
     __syncthreads();
 #pragma unroll 1
     for (uint32_t round = 0; round < 4; ++round) {
       const uint32_t shift = 24 - 8 * round;
+      const uint32_t matched = round == 0 ? 0u : ~0u << (shift + 8);  // key bits fixed by earlier rounds
       uint32_t* hist = r.hist[round % 2];
-      for (uint32_t base = 0; base < n; base += kRowStep) {
-        const uint32_t valid = load_keys(base, keys);
-#pragma unroll
-        for (uint32_t e = 0; e < 8; ++e) {
-          // the key bits above `shift` must match the ones fixed by the earlier rounds
-          const bool live = ((valid >> e) & 1u) && (round == 0 || (keys[e] >> (shift + 8)) == (kth >> (shift + 8)));
-          if (live) atomicAdd(&hist[(keys[e] >> shift) & 0xFFu], 1u);
-        }
+      for (uint32_t i = tx; i < n; i += kBlockSize) {
+        const uint32_t key = order_key(row[i]);
+        if (((key ^ prefix) & matched) == 0) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
       }
       r.hist[(round + 1) % 2][tx] = 0;
       __syncthreads();
-      // bin tx: inclusive prefix from bin 0, so `total - prefix` elements sit in higher bins
+      // bin tx: inclusive prefix from bin 0, so `total - below` elements sit in higher bins
       const uint32_t cnt = hist[tx];
       const uint32_t inc = device::warp::inclusive_sum(cnt, lane_id);
       if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
       __syncthreads();
-      uint32_t prefix = inc;
+      uint32_t below = inc;
       for (uint32_t w = 0; w < warp_id; ++w) {
-        prefix += smem.warp_sums[w];
+        below += smem.warp_sums[w];
       }
-      const uint32_t above = total - prefix;
+      const uint32_t above = total - below;
       if (above < remain && above + cnt >= remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
       __syncthreads();
-      kth |= r.match[0] << shift;
+      prefix |= r.match[0] << shift;
       remain -= r.match[1];
       total = r.match[2];
     }
-    // every higher key fills ids[0, k - remain), the first `remain` copies of kth the rest; one packed
-    // (higher | copies << 16) reservation per warp per step
-    for (uint32_t base = 0; base < n; base += kRowStep) {
-      const uint32_t valid = load_keys(base, keys);
-      uint32_t gt_mask = 0, eq_mask = 0;
-#pragma unroll
-      for (uint32_t e = 0; e < 8; ++e) {
-        gt_mask |= static_cast<uint32_t>(keys[e] > kth) << e;
-        eq_mask |= static_cast<uint32_t>(keys[e] == kth) << e;
-      }
-      gt_mask &= valid, eq_mask &= valid;
-      const uint32_t before = topk_cands::warp_reserve(__popc(gt_mask) | __popc(eq_mask) << 16, &r.counter, lane_id);
-      const auto position = [&](uint32_t mask) {
-        const uint32_t e = __ffs(mask) - 1;
-        return static_cast<int32_t>(base + 4 * ((e / 4) * kBlockSize + tx) + e % 4);
-      };
-      for (uint32_t slot = before & 0xFFFFu; gt_mask != 0; gt_mask &= gt_mask - 1, ++slot) {
-        ids[slot] = position(gt_mask);
-      }
-      for (uint32_t slot = before >> 16; eq_mask != 0 && slot < remain; eq_mask &= eq_mask - 1, ++slot) {
-        ids[kTopK - remain + slot] = position(eq_mask);
+    // `prefix` is the k-th key: every higher key fills ids[0, k - remain), its copies the rest
+    for (uint32_t i = tx; i < n; i += kBlockSize) {
+      const uint32_t key = order_key(row[i]);
+      if (key > prefix) {
+        ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(i);
+      } else if (key == prefix) {
+        const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+        if (slot < remain) ids[kTopK - remain + slot] = static_cast<int32_t>(i);
       }
     }
   }
@@ -601,12 +563,12 @@ struct TopKCandidatesFP32Impl {
     __syncthreads();
 
     // ---- rank the tie buffer by exact score ----
-    // the pivot bin's population, >= quota
+    // the pivot bin's population, >= quota; a bin wider than the tie buffer selects the row again
     const uint32_t num_ties = smem.emit_counter >> 16;
     int32_t* const tie_ids = smem.sel.ids + count_above;
     if (num_ties > kTieCap) {
       select_row(smem.sel.ids);
-    } else if (num_ties == quota) {  // every tie is taken
+    } else if (num_ties <= quota) {  // every tie is taken
       if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[tx]));
     } else if (num_ties <= kWarpThreads) {
       rank_ties<1>(tie_ids, num_ties, quota);

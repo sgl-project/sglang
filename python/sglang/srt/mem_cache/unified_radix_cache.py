@@ -32,6 +32,7 @@ from sglang.srt.distributed.parallel_state import isend_outside_profiler
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.managers.load_snapshot import PrefetchLoadStats
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     fold_u64,
@@ -1999,7 +2000,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
-        req.kv.record_insert(page_aligned_len)
+        req.kv.record_insert(page_aligned_len, result.prefix_len)
         last_node = result.last_device_node
 
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
@@ -3728,6 +3729,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def waiting_storage_span(
         self, request: CacheRequestHandle
     ) -> Optional[tuple[int, int]]:
+        if self.linker is not None:
+            span = self.linker.waiting_storage_span(request)
+            if span is not None:
+                return span
         if self.buffer_pipeline is None:
             return None
         info = self.ongoing_prefetch.get(request)
@@ -3741,6 +3746,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if staged is not None:
             return staged.matched_len, staged.matched_len + staged.num_tokens
         return None
+
+    def get_prefetch_load_stats(self) -> PrefetchLoadStats:
+        if self.linker is not None:
+            return self.linker.get_prefetch_load_stats()
+        return PrefetchLoadStats()
 
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
@@ -4698,7 +4708,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 written = [req or 0 for req in requested]
             else:
                 written = [
-                    min(op.completed_tokens, req or 0)
+                    self._backup_written_tokens(op, req)
                     for op, req in zip(acked, requested)
                 ]
             if n_backup is not None:
@@ -4770,6 +4780,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce_attn_groups(data, torch.distributed.ReduceOp.MIN)
         else:
             self._all_reduce(data, torch.distributed.ReduceOp.MIN)
+
+    def _backup_written_tokens(self, operation, requested: Optional[int]) -> int:
+        return min(operation.completed_tokens, requested or 0)
 
     def _backup_requested_tokens_of(self, operation_id: int) -> Optional[int]:
         """Requested KV tokens of an acked storage write; None for a write no
@@ -5073,7 +5086,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_unreported_rounds = 0
 
     def _sync_hicache_ready_counts(
-        self,
+        self, *, extra_counts: tuple[int, ...] = ()
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
@@ -5114,8 +5127,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 >= _STORAGE_KV_EVENT_DRAIN_INTERVAL_S
             )
             event_column = (0 if due else 1,)
+        storage_queue_sizes += extra_counts
         counts_end = 2 + len(storage_queue_sizes)
-        exchange = self._shm_count_exchange()
+        exchange = (
+            self._shm_count_exchange(width=counts_end + len(event_column) + 2)
+            if extra_counts
+            else self._shm_count_exchange()
+        )
         if exchange is not None:
             values = [
                 write_acks,
@@ -5167,7 +5185,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_pool_names,
         )
 
-    def _shm_count_exchange(self) -> Optional[ShmTagExchange]:
+    def _shm_count_exchange(self, *, width: int = 0) -> Optional[ShmTagExchange]:
         # Only the single-group, single-stage layout; anything else keeps the gloo reduce.
         if self.pp_size > 1 or self.cache_controller is None:
             return None
@@ -5184,8 +5202,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         # A publishing backend's event column makes a dense storage row 9 wide.
-        width = 8 + int(self.storage_kv_events_enabled)
-        return get_shm_exchange(group, "hicache", multihost=True, width=width)
+        # An exchange is cached by group and name, not by row width.
+        kind = f"hicache_{width}" if width else "hicache"
+        width = max(width, 8 + int(self.storage_kv_events_enabled))
+        return get_shm_exchange(group, kind, multihost=True, width=width)
 
     def _storage_event_gather_groups(self) -> list:
         """The attention groups the storage KV event drain gathers over.
