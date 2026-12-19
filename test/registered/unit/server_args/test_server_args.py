@@ -3212,6 +3212,29 @@ class TestPortArgs(unittest.TestCase):
         self.assertIsInstance(port_args.nccl_port, int)
         self._assert_endpoint_ports_checked(port_args, wait_port_available)
 
+    @patch("sglang.srt.server_args.wait_port_available")
+    def test_dp_attention_metrics_port_precheck(self, wait_port_available):
+        for enabled in (False, True):
+            with self.subTest(enable_metrics=enabled):
+                wait_port_available.reset_mock()
+                args = ServerArgs(
+                    model_path="dummy",
+                    nnodes=2,
+                    tp_size=2,
+                    attn_dp_size=2,
+                    dist_init_addr="127.0.0.1:25000",
+                    nccl_port=26000,
+                    enable_metrics=enabled,
+                )
+                ports = PortArgs.init_new(args)
+
+                self.assertEqual(ports.metrics_ipc_name, "tcp://127.0.0.1:25004")
+                self.assertEqual(
+                    call(25004, "metrics_port") in wait_port_available.call_args_list,
+                    enabled,
+                )
+                wait_port_available.assert_any_call(25005, "scheduler_input_port")
+
     def test_init_new_with_malformed_ipv4_address(self):
         server_args = ServerArgs(model_path="dummy")
         server_args.port = 30000
