@@ -342,13 +342,7 @@ CHAT_ACCEPTED = {
 # (route, field, case_id) -> the open fix. These still get a 5xx, and the test
 # asserts they do: once a fix changes that, the test fails until its entry
 # here is dropped.
-KNOWN_FAILURES: dict[tuple[str, str, str], str] = {
-    # set_json_schema calls .get on a non-object response_format.
-    **{
-        (CHAT, "response_format", f"type_{kind}"): "#36011"
-        for kind in ("list", "str", "float", "int", "bool")
-    },
-}
+KNOWN_FAILURES: dict[tuple[str, str, str], str] = {}
 
 # (route, field, case_id) -> the open fix. These take the server down, so they
 # are never sent; drop the entry when its fix lands.
