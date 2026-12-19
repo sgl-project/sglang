@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.benchmark import traffic_requests
@@ -156,6 +157,78 @@ class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
         with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
             records = [json.loads(line) for line in f]
         self.assertEqual(records[-1]["steady_state"], steady_state)
+
+
+class TestServerTrafficGoodput(_BenchmarkRunTestCase):
+    def test_tpot_uses_generated_count_when_stream_usage_is_missing(self):
+        """The requested cap cannot qualify a stream that ended early for a TPOT SLO."""
+        for chunks, reported, expected in [
+            ((" A", " B", " C"), None, 0.0),
+            ((" A", " B", " C"), 3, 0.0),
+            ((" A", " B", " C"), 20, 1.0),
+            ((" A",), None, 1.0),
+            (("",), None, 0.0),
+        ]:
+            with self.subTest(chunks=chunks, reported=reported):
+                clock = SimpleNamespace(now=1.0)
+                clock.perf_counter = lambda: clock.now
+
+                async def response_frames():
+                    for index, chunk in enumerate(chunks):
+                        clock.now = 1.1 + 0.04 * index
+                        data = {"choices": [{"index": 0, "delta": {"content": chunk}}]}
+                        yield f"data: {json.dumps(data)}\n\n".encode()
+                    if reported is not None:
+                        data = {"choices": [], "usage": {"completion_tokens": reported}}
+                        yield f"data: {json.dumps(data)}\n\n".encode()
+                    yield b"data: [DONE]\n\n"
+
+                class AsyncContext:
+                    def __init__(self, value):
+                        self.value = value
+
+                    async def __aenter__(self):
+                        return self.value
+
+                    async def __aexit__(self, *exc):
+                        pass
+
+                def post(*, url, json, headers):
+                    self.assertTrue(json["stream"])
+                    self.assertEqual(
+                        json["stream_options"]["include_usage"], reported is not None
+                    )
+                    return AsyncContext(
+                        SimpleNamespace(status=200, content=response_frames())
+                    )
+
+                row = DatasetRow(
+                    prompt="p",
+                    prompt_len=1,
+                    output_len=100,
+                    extra_request_body={
+                        "stream": True,
+                        "stream_options": {"include_usage": reported is not None},
+                    },
+                )
+                with (
+                    patch.object(traffic_requests, "time", clock),
+                    patch.object(
+                        traffic_requests,
+                        "_create_bench_client_session",
+                        return_value=AsyncContext(SimpleNamespace(post=post)),
+                    ),
+                ):
+                    result = self._run(
+                        [row],
+                        backend="sglang-oai-chat",
+                        goodput=[("tpot", 10), ("e2el", 1000)],
+                    )
+                self.assertEqual(result["completed"], 1)
+                self.assertEqual(
+                    result["slo_attainment_by_metric"], {"tpot": expected, "e2el": 1.0}
+                )
+                self.assertEqual(result["slo_attainment"], expected)
 
 
 class TestServerAcceptLength(CustomTestCase):
