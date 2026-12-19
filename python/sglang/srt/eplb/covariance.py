@@ -181,6 +181,87 @@ def plan_swaps(
     return swaps if saved > cost else []
 
 
+def plan_placement(
+    counts: np.ndarray,
+    ranks: int,
+    block_m: int,
+    layout: np.ndarray,
+    *,
+    recent: bool = False,
+    max_swaps: int | None = None,
+) -> np.ndarray | None:
+    """Compute a new physical-to-logical map using the Numba cached swap solver.
+
+    Uses the single per-pair statistical noise threshold from vllm#73582:
+        Delta V > max(2 / (E * sqrt(N)), 2e-7 / R)
+    with no payback hyperparameter. Stationary experts remain in their slots;
+    replicated logical experts are pinned while still contributing to rank load.
+    Returns ``None`` if no improving swap exceeds the threshold.
+    """
+    _, experts = counts.shape
+    if ranks < 2 or not experts or experts % ranks:
+        raise ValueError("Invalid Cov-EPLB topology")
+    total = counts.sum(axis=1)
+    active = float(np.count_nonzero(total))
+    if not active:
+        return None
+    capacity = experts // ranks
+    work = _work(counts, block_m)
+    if recent:
+        valid = total > 0
+        work = work[valid]
+        if block_m:
+            scale = work.sum(axis=1) / total[valid]
+            work = 0.5 * (work + counts[valid] * scale[:, None])
+        decay = np.exp2(np.linspace(0.0, -3.0, int(active))[::-1])
+        work *= decay[:, None]
+        active = float(decay.sum() ** 2 / (decay @ decay))
+
+    gram = _gram(work, ranks)
+    return plan_placement_from_gram(gram, active, ranks, layout, max_swaps=max_swaps)
+
+
+def plan_placement_from_gram(
+    gram: np.ndarray,
+    active: float,
+    ranks: int,
+    layout: np.ndarray,
+    *,
+    max_swaps: int | None = None,
+) -> np.ndarray | None:
+    """Solve expert placement directly from a precomputed ``[E, E]`` Gram matrix."""
+    experts = gram.shape[0]
+    if ranks < 2 or not experts or experts % ranks or active <= 0:
+        return None
+    capacity = experts // ranks
+    gram = 0.5 * (gram + gram.T)
+    off_diag = gram.astype(np.float32, copy=True)
+    np.fill_diagonal(off_diag, 0.0)
+
+    rank = np.arange(experts, dtype=np.int64) // capacity
+    cost = off_diag.reshape(experts, ranks, capacity).sum(axis=2)
+    available = np.bincount(layout)[layout] == 1
+
+    swap_thresh = 2.0 / (experts * math.sqrt(active))
+    threshold = min(-0.5 * ranks * swap_thresh, -1e-7)
+    budget = experts // 2 if max_swaps is None else min(max_swaps, experts // 2)
+
+    from sglang.srt.eplb.covariance_swap import swap_experts
+
+    best_rank = swap_experts(
+        off_diag, cost, rank.copy(), available.astype(np.bool_), budget, threshold
+    )
+    if np.array_equal(best_rank, rank):
+        return None
+
+    moved = best_rank != rank
+    incoming = np.flatnonzero(moved)
+    order = np.argsort(best_rank[incoming], kind="stable")
+    out = layout.copy()
+    out[moved] = layout[incoming[order]]
+    return out
+
+
 def transfer_groups(plan, ranks, capacity, chunk):
     """Group layers to reduce the maximum bytes a single rank must exchange.
 

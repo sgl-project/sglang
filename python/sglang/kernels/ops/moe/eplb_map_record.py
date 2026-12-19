@@ -62,6 +62,18 @@ def _launch_map_record_hist(
     output: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> None:
+    if topk_ids.numel() == 0:
+        return
+    from sglang.kernels.ops.moe.eplb_cute import (
+        can_use_cute_router,
+        map_and_record_cute,
+    )
+
+    if can_use_cute_router(topk_ids, dispatch, load_buffer, num_token_non_padded):
+        map_and_record_cute(
+            topk_ids, dispatch, output, load_buffer, num_token_non_padded
+        )
+        return
     num_physical = load_buffer.numel()
     numel = topk_ids.numel()
     _eplb_map_record_hist_kernel[(triton.cdiv(numel, 256),)](

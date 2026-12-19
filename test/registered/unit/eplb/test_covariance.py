@@ -11,16 +11,28 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.environ import envs
-from sglang.srt.eplb.covariance import load_gram, plan_swaps, transfer_groups
+from sglang.srt.eplb.covariance import (
+    load_gram,
+    plan_placement,
+    plan_swaps,
+    transfer_groups,
+)
+from sglang.srt.eplb.covariance_init import (
+    _gram_to_correlation,
+    compute_probe_grams,
+    solve_layer_dispersion,
+)
 from sglang.srt.eplb.covariance_runtime import (
     PLAN_LEAD,
     CovarianceRuntime,
     _count_stats,
     _plan,
     _shard_counts,
+    _shard_gram_gpu,
     _signature,
     _transfer_layout,
 )
+from sglang.srt.eplb.covariance_transfer import plan_all_packed_transfers
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -227,7 +239,7 @@ class TestCovariance(unittest.TestCase):
         counts = torch.zeros((2, 8, 4), dtype=torch.int32)
         args = (counts, None, 0, 2, 128, 8, 0, meta, weights, False, 1, 0)
         plan, _, _ = _plan(*args, routed_layers=(2,))
-        self.assertTrue((plan == -1).all())
+        torch.testing.assert_close(plan[:2], rows[:2].int())
         counts[1, 0, 0] = 1
         with self.assertRaisesRegex(ValueError, "dense layer"):
             _plan(*args, routed_layers=(2,))
@@ -446,9 +458,94 @@ class TestCovariance(unittest.TestCase):
                 if (i, j) == pairs[0]:
                     self.assertAlmostEqual(score(perm), min(choices))
 
+    def test_single_threshold_boundary(self):
+        # Exact binary threshold boundary from vllm#73582:
+        # x = (3, 3, 1, 1) -> normalized (0.75, 0.75, 0.25, 0.25) has Delta V = 0.25.
+        # Floor = 2 / (E * sqrt(N)) = 0.5 / sqrt(N). At N=4 floor=0.25 (not >), at N=9 floor=0.167 (<).
+        layout = np.arange(4, dtype=np.int64)
+        c4 = np.tile([3, 3, 1, 1], (4, 1))
+        self.assertIsNone(plan_placement(c4, 2, 0, layout))
+        c9 = np.tile([3, 3, 1, 1], (9, 1))
+        new_map = plan_placement(c9, 2, 0, layout)
+        self.assertIsNotNone(new_map)
+        self.assertEqual(sorted(new_map.tolist()), [0, 1, 2, 3])
+        # Verify the heavy pair (0, 1) was split across the two ranks.
+        self.assertEqual(
+            len(
+                {
+                    int(np.where(new_map == 0)[0][0]) // 2,
+                    int(np.where(new_map == 1)[0][0]) // 2,
+                }
+            ),
+            2,
+        )
+
+    def test_plan_placement_pinned_replicas(self):
+        layout = np.array([0, 1, 2, 3, 0, 4], dtype=np.int64)
+        counts = np.tile([[200, 200, 200, 0, 0, 0], [0, 0, 0, 200, 200, 200]], (64, 1))
+        new_map = plan_placement(counts, 2, 16, layout)
+        self.assertIsNotNone(new_map)
+        self.assertEqual(new_map[0], 0)
+        self.assertEqual(new_map[4], 0)
+
+    def test_packed_transfer_planner(self):
+        # 3 ranks, capacity=2, 4 layers: layer 0 has a 3-cycle, layer 1 unchanged,
+        # layers 2 & 3 each swap 1 slot per rank -> layers 0+2 pack into batch 0 (2/2),
+        # layer 3 spills into batch 1.
+        old_map = np.tile(np.arange(6, dtype=np.int64), (4, 1))
+        new_map = old_map.copy()
+        new_map[0] = [4, 1, 0, 3, 2, 5]  # 3-cycle: slots 0, 2, 4 move (1 per rank)
+        new_map[2] = [0, 3, 2, 1, 4, 5]  # swap slot 1 <-> 3 (ranks 0 & 1: now 2/2)
+        new_map[3] = [2, 1, 0, 3, 4, 5]  # swap slot 0 <-> 2 (would exceed rank 0 cap=2)
+        for rank in range(3):
+            batches = plan_all_packed_transfers(old_map, new_map, rank, 2)
+            self.assertEqual(len(batches), 2)
+            self.assertEqual(batches[0].layer_ids, [0, 2])
+            self.assertEqual(batches[1].layer_ids, [3])
+
+    def test_gpu_bmm_gram_parity(self):
+        rng = np.random.default_rng(123)
+        shard = torch.from_numpy(rng.integers(0, 64, size=(4, 64, 12), dtype=np.int32))
+        for bm in (0, 16, 128):
+            g_bmm, act_bmm = _shard_gram_gpu(shard, world=3, block_m=bm)
+            for layer in range(4):
+                g_cpu = load_gram(shard[layer].numpy(), 3, bm)
+                np.testing.assert_allclose(
+                    g_bmm[layer].numpy(), g_cpu, rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(
+                    int(act_bmm[layer]),
+                    int(np.count_nonzero(shard[layer].numpy().sum(axis=1))),
+                )
+
+    def test_load_time_dispersion(self):
+        torch.manual_seed(0)
+        base = torch.randn(8, 64)
+        gates = [
+            base.repeat_interleave(4, dim=0) + 0.1 * torch.randn(32, 64)
+            for _ in range(4)
+        ]
+        biases = [torch.randn(32) * 0.05 for _ in range(4)]
+        for mode in ("relu", "lolo_relu", "topk", "cov_topk", "local"):
+            grams = compute_probe_grams(
+                gates, torch.device("cpu"), mode=mode, top_k=4, biases=biases
+            )
+            preserve = mode == "cov_topk"
+            perm = solve_layer_dispersion(
+                grams[0].numpy(), ep_size=4, layer_id=0, preserve_variance=preserve
+            )
+            self.assertEqual(sorted(perm.tolist()), list(range(32)))
+            g = _gram_to_correlation(grams[0].numpy(), normalize=not preserve)
+            lin_home = np.arange(32) // 8
+            lin_obj = g[lin_home[:, None] == lin_home[None, :]].sum()
+            new_home = np.empty(32, dtype=int)
+            new_home[perm] = np.arange(32) // 8
+            new_obj = g[new_home[:, None] == new_home[None, :]].sum()
+            self.assertLess(new_obj, lin_obj)
+
     @unittest.skipUnless(dist.is_gloo_available(), "Gloo required")
     def test_three_ranks(self):
-        for transfer in ("default", "batched", "peer"):
+        for transfer in ("auto", "default", "batched", "peer"):
             with (
                 self.subTest(transfer=transfer),
                 tempfile.TemporaryDirectory() as directory,

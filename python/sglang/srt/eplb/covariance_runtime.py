@@ -11,11 +11,21 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from time import perf_counter
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from sglang.srt.environ import envs
-from sglang.srt.eplb.covariance import plan_swaps, transfer_groups
+from sglang.srt.eplb.covariance import (
+    plan_placement,
+    plan_placement_from_gram,
+    plan_swaps,
+    transfer_groups,
+)
+from sglang.srt.eplb.covariance_transfer import (
+    SymmMemPackedCommunicator,
+    plan_all_packed_transfers,
+)
 
 logger = logging.getLogger(__name__)
 MAX_SWAPS = 4
@@ -46,7 +56,22 @@ def _count_stats(counts, rank, world):
     return _to_host(stats)
 
 
-def _shard_counts(counts, rank, world, stats):
+def _shard_gram_gpu(shard, world, block_m):
+    """Compute per-layer normalized Gram matrices ``[n, E, E]`` on GPU via bmm."""
+    x = shard.float()
+    if block_m:
+        x = torch.where(shard > 0, 1.0 + torch.ceil(x / block_m), 0.0)
+    step_tot = x.sum(dim=-1)  # [n, steps]
+    active = (step_tot > 0).sum(dim=-1).to(torch.int32)  # [n]
+    layer_tot = step_tot.sum(dim=-1).clamp_min_(1.0)  # [n]
+    x.mul_(torch.rsqrt(step_tot.clamp_min(1.0)).unsqueeze(-1))
+    gram = torch.bmm(x.transpose(1, 2), x)
+    gram.mul_((float(world * world) / layer_tot)[:, None, None])
+    gram = 0.5 * (gram + gram.transpose(1, 2))
+    return gram, active
+
+
+def _shard_counts(counts, rank, world, stats, *, gpu_gram_block_m=None):
     """Route complete layers to planners before computing any GEMM tiles."""
     negative, peak, foreign = stats.tolist()
     if negative:
@@ -83,6 +108,11 @@ def _shard_counts(counts, rank, world, stats):
         if shard.size(-1) != experts:
             shard = shard.view(torch.int16)
         phase = "reduce_scatter"
+    if gpu_gram_block_m is not None and counts.is_cuda:
+        gram, active = _shard_gram_gpu(shard, world, gpu_gram_block_m)
+        host = (_to_host(gram), _to_host(active))
+        ready = torch.cuda.current_stream().record_event()
+        return host, ready, phase + "_bmm", counts.nbytes
     host = _to_host(shard)
     ready = torch.cuda.current_stream().record_event() if counts.is_cuda else None
     return host, ready, phase, counts.nbytes
@@ -101,7 +131,7 @@ def _plan(
     recent,
     ranks_per_node,
     cross_node_cost,
-    transfer="default",
+    transfer="auto",
     routed_layers=None,
 ):
     if ready is not None:
@@ -109,31 +139,66 @@ def _plan(
     start = perf_counter()
     signature = _signature(metadata, weights, world, transfer, routed_layers)
     rows = metadata.physical_to_logical_map_cpu.numpy()
-    layouts = rows[rank * len(host) : (rank + 1) * len(host)]
-    result = torch.full((len(host), MAX_SWAPS, 2), -1, dtype=torch.int32)
+    num_experts = rows.shape[1]
+    precomputed = isinstance(host, tuple)
+    n_shard = len(host[0]) if precomputed else len(host)
+    layouts = rows[rank * n_shard : (rank + 1) * n_shard]
+    result = torch.full((n_shard, num_experts), -1, dtype=torch.int32)
+    if precomputed:
+        grams_np = host[0].numpy()
+        active_np = host[1].numpy()
+        for i in range(len(layouts)):
+            old_row = layouts[i]
+            result[i] = torch.from_numpy(old_row.astype(np.int32, copy=False))
+            if rank * n_shard + i not in weights:
+                if active_np[i] > 0:
+                    raise ValueError("Unexpected routing counts for a dense layer")
+                continue
+            new_row = plan_placement_from_gram(
+                grams_np[i], float(active_np[i]), world, old_row
+            )
+            if new_row is not None:
+                result[i] = torch.from_numpy(new_row.astype(np.int32, copy=False))
+        return result, perf_counter() - start, signature
     for i, layer in enumerate(host.numpy()[: len(layouts)]):
-        if rank * len(host) + i not in weights:
+        old_row = layouts[i]
+        result[i] = torch.from_numpy(old_row.astype(np.int32, copy=False))
+        if rank * n_shard + i not in weights:
             if layer.any():
                 raise ValueError("Unexpected routing counts for a dense layer")
             continue
-        pairs = plan_swaps(
-            layer,
-            world,
-            block_m,
-            interval,
-            MAX_SWAPS,
-            payback,
-            layouts[i],
-            recent=recent,
-            ranks_per_node=ranks_per_node,
-            cross_node_cost=cross_node_cost,
-        )
-        if pairs:
-            result[i, : len(pairs)] = torch.tensor(pairs)
+        if payback == 0 and cross_node_cost == 0:
+            new_row = plan_placement(
+                layer,
+                world,
+                block_m,
+                old_row,
+                recent=recent,
+            )
+            if new_row is not None:
+                result[i] = torch.from_numpy(new_row.astype(np.int32, copy=False))
+        else:
+            pairs = plan_swaps(
+                layer,
+                world,
+                block_m,
+                interval,
+                MAX_SWAPS,
+                payback,
+                old_row,
+                recent=recent,
+                ranks_per_node=ranks_per_node,
+                cross_node_cost=cross_node_cost,
+            )
+            if pairs:
+                new_row = old_row.copy()
+                for a, b in pairs:
+                    new_row[a], new_row[b] = new_row[b], new_row[a]
+                result[i] = torch.from_numpy(new_row.astype(np.int32, copy=False))
     return result, perf_counter() - start, signature
 
 
-def _signature(metadata, weights, world, transfer="default", routed_layers=None):
+def _signature(metadata, weights, world, transfer="auto", routed_layers=None):
     """Reject inconsistent layouts or incompatible split sizes before P2P."""
     capacity = metadata.num_local_physical_experts
     rows = metadata.physical_to_logical_map_cpu
@@ -176,8 +241,9 @@ def _plan_message(future, metadata, world):
     except Exception:
         # Participate in the same collective even on a local planner error.
         logger.exception("Cov-EPLB preflight failed")
+        num_experts = metadata.physical_to_logical_map_cpu.shape[1]
         local = torch.full(
-            ((metadata.num_layers + world - 1) // world, MAX_SWAPS, 2),
+            ((metadata.num_layers + world - 1) // world, num_experts),
             _ERROR,
             dtype=torch.int32,
         )
@@ -197,17 +263,19 @@ def _read_plan(gathered, metadata, world):
         raise RuntimeError(
             "Cov-EPLB planning failed or ranks disagree on layout/weights"
         )
-    plan = gathered[:, 2:].reshape(-1, MAX_SWAPS, 2)[: metadata.num_layers]
-    return {
-        i: [(a, b) for a, b in pairs if a >= 0]
-        for i, pairs in enumerate(plan.tolist())
-        if pairs[0][0] >= 0
-    }
+    old_map = metadata.physical_to_logical_map_cpu
+    num_experts = old_map.shape[1]
+    new_map = gathered[:, 2:].reshape(-1, num_experts)[: metadata.num_layers]
+    changed = [
+        i
+        for i in range(metadata.num_layers)
+        if not torch.equal(new_map[i], old_map[i].to(new_map.dtype))
+    ]
+    return new_map, changed
 
 
 def _transfer_layout(ids, plan, weights, capacity, rank, world):
-    # Iterate in identical layer/swap/tensor order on both ends of each link.
-    # Swaps permit a symmetric variable-size all-to-all with no size exchange.
+    """Legacy symmetric swap layout helper retained for unit tests."""
     peers = [[] for _ in range(world)]
     for layer in ids:
         for a, b in plan[layer]:
@@ -220,7 +288,6 @@ def _transfer_layout(ids, plan, weights, capacity, rank, world):
     offset = 0
     for peer, tensors in enumerate(peers):
         for tensor in tensors:
-            # Align subsequent typed views even for mixed packed weights/scales.
             size = (tensor.nbytes + 15) // 16 * 16
             slices.append((tensor, offset))
             sizes[peer] += size
@@ -228,14 +295,55 @@ def _transfer_layout(ids, plan, weights, capacity, rank, world):
     return sizes, slices
 
 
+def _perm_transfer_layout(ids, old_map, new_map, weights, capacity, rank, world):
+    """Compute send/recv byte layouts for an arbitrary single-replica permutation.
+
+    Both sides iterate layers and destination slots in identical order so no
+    size exchange is needed even for asymmetric multi-rank cycles.
+    """
+    send_peers = [[] for _ in range(world)]
+    recv_peers = [[] for _ in range(world)]
+    for layer in ids:
+        old_row = old_map[layer]
+        new_row = new_map[layer]
+        dst = np.flatnonzero(old_row != new_row)
+        if not dst.size:
+            continue
+        inv_old = np.argsort(old_row)
+        src = inv_old[new_row[dst]]
+        for s_slot, d_slot in zip(src.tolist(), dst.tolist()):
+            src_rank, src_local = divmod(s_slot, capacity)
+            dst_rank, dst_local = divmod(d_slot, capacity)
+            if src_rank == rank:
+                send_peers[dst_rank].extend(t[src_local] for t in weights[layer])
+            if dst_rank == rank:
+                recv_peers[src_rank].extend(t[dst_local] for t in weights[layer])
+
+    def _pack_meta(peers):
+        sizes = [0] * world
+        slices = []
+        offset = 0
+        for peer, tensors in enumerate(peers):
+            for tensor in tensors:
+                size = (tensor.nbytes + 15) // 16 * 16
+                slices.append((tensor, offset))
+                sizes[peer] += size
+                offset += size
+        return sizes, slices
+
+    send_sizes, send_slices = _pack_meta(send_peers)
+    recv_sizes, recv_slices = _pack_meta(recv_peers)
+    return send_sizes, send_slices, recv_sizes, recv_slices
+
+
 def _packed_view(buffer, pos, tensor):
     return buffer.narrow(0, pos, tensor.nbytes).view(tensor.dtype).view(tensor.shape)
 
 
-def _wire_views(slices, send, recv):
+def _wire_views(slices, buf):
     # Use raw bytes for contiguous matrices and dense transposed scales.
     # Never flatten across padding in a non-dense tensor.
-    local, outgoing, incoming, fallback = [], [], [], []
+    local, wire, fallback = [], [], []
     for tensor, pos in slices:
         if not tensor.is_contiguous():
             if tensor.ndim != 2 or tensor.stride() != (1, tensor.size(0)):
@@ -243,22 +351,37 @@ def _wire_views(slices, send, recv):
                 continue
             tensor = tensor.t()
         local.append(tensor.view(-1).view(torch.uint8))
-        outgoing.append(send.narrow(0, pos, tensor.nbytes))
-        incoming.append(recv.narrow(0, pos, tensor.nbytes))
-    return local, outgoing, incoming, fallback
+        wire.append(buf.narrow(0, pos, tensor.nbytes))
+    return local, wire, fallback
 
 
-def _post_peers(recv, send, sizes):
-    # The initial count and plan collectives already initialized the group.
-    # Swaps are symmetric, including when a rank participates in no swaps.
+def _post_peers(recv, send, recv_sizes, send_sizes):
     ops = []
-    offset = 0
-    for peer, size in enumerate(sizes):
-        if size:
-            ops.append(dist.P2POp(dist.isend, send.narrow(0, offset, size), peer))
-            ops.append(dist.P2POp(dist.irecv, recv.narrow(0, offset, size), peer))
-            offset += size
+    send_off = 0
+    recv_off = 0
+    for peer, (s_sz, r_sz) in enumerate(zip(send_sizes, recv_sizes)):
+        if s_sz:
+            ops.append(dist.P2POp(dist.isend, send.narrow(0, send_off, s_sz), peer))
+            send_off += s_sz
+        if r_sz:
+            ops.append(dist.P2POp(dist.irecv, recv.narrow(0, recv_off, r_sz), peer))
+            recv_off += r_sz
     return dist.batch_isend_irecv(ops) if ops else []
+
+
+def _perm_layer_groups(changed_layers, old_map, new_map, world, capacity, chunk):
+    """Group changed layers for NCCL fallback transfers."""
+    # Represent each changed layer by its (src, dst) pairs for transfer_groups
+    # when every move is a disjoint swap; otherwise fall back to chunked order.
+    if chunk is not None and chunk == 1:
+        return [[lid] for lid in changed_layers]
+    pseudo_plan = {}
+    for lid in changed_layers:
+        dst = np.flatnonzero(old_map[lid] != new_map[lid])
+        inv_old = np.argsort(old_map[lid])
+        src = inv_old[new_map[lid, dst]]
+        pseudo_plan[lid] = list(zip(src.tolist(), dst.tolist()))
+    return transfer_groups(pseudo_plan, world, capacity, chunk)
 
 
 class CovarianceRuntime:
@@ -324,8 +447,15 @@ class CovarianceRuntime:
             )
         assert_weight_cache_inactive("moving experts")
         block_m = envs.SGLANG_EPLB_COV_BLOCK_M.get()
-        if block_m < 1:
-            raise ValueError("SGLANG_EPLB_COV_BLOCK_M must be positive")
+        if block_m < 0:
+            raise ValueError("SGLANG_EPLB_COV_BLOCK_M must be non-negative")
+        if block_m == 0:
+            if prefill:
+                block_m = 128
+            elif moe.moe_a2a_backend == "megamoe":
+                block_m = 16
+            else:
+                block_m = 32
         cross_node_cost = envs.SGLANG_EPLB_COV_CROSS_NODE_COST.get()
         if cross_node_cost and (
             parallel.nnodes < 1 or parallel.tp_size % parallel.nnodes
@@ -356,13 +486,13 @@ class CovarianceRuntime:
         recent=False,
         ranks_per_node=None,
         cross_node_cost=0,
-        transfer="default",
+        transfer="auto",
         prefill=False,
         routed_layers=None,
     ):
         self.prefill = prefill
         self.routed_layers = routed_layers
-        if transfer not in ("default", "batched", "peer"):
+        if transfer not in ("auto", "symm_mem", "default", "batched", "peer"):
             raise ValueError(f"Unknown Cov-EPLB transfer mode {transfer!r}")
         self.transfer = transfer
         self.recent = recent
@@ -383,6 +513,23 @@ class CovarianceRuntime:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cov-eplb")
         self.stream = None
         self.pending = []
+        self._symm_comm = None
+        self._symm_checked = False
+
+    def _get_symm_comm(self, weights, device):
+        if device.type != "cuda" or self.transfer not in ("auto", "symm_mem"):
+            return None
+        if not self._symm_checked:
+            self._symm_checked = True
+            self._symm_comm = SymmMemPackedCommunicator.try_create(
+                weights, self.routed_layers
+            )
+            if self.transfer == "symm_mem" and self._symm_comm is None:
+                raise RuntimeError(
+                    "SGLANG_EPLB_COV_TRANSFER=symm_mem requested, "
+                    "but SymmMem Copy-Engine communicator could not initialize"
+                )
+        return self._symm_comm
 
     def _stamp(self, device):
         if device.type == "cuda":
@@ -431,7 +578,14 @@ class CovarianceRuntime:
             done.synchronize()
         with self._side(device):
             start = self._stamp(device)
-            host, ready, phase, size = _shard_counts(counts, rank, world, stats)
+            gpu_gram_block_m = (
+                self.block_m
+                if (self.payback == 0 and self.cross_node_cost == 0 and not self.recent)
+                else None
+            )
+            host, ready, phase, size = _shard_counts(
+                counts, rank, world, stats, gpu_gram_block_m=gpu_gram_block_m
+            )
             self.pending.append((phase, start, self._stamp(device), size))
         del counts
         future = self.worker.submit(
@@ -471,7 +625,7 @@ class CovarianceRuntime:
         if device.type == "cuda":
             done.synchronize()
         exchange_stall = perf_counter() - wait
-        plan = _read_plan(cpu_plan, metadata, world)
+        new_map, changed_layers = _read_plan(cpu_plan, metadata, world)
         logger.info(
             "Cov-EPLB plan_ms=%.3f planner_stall_ms=%.3f exchange_stall_ms=%.3f",
             elapsed * 1000,
@@ -479,106 +633,167 @@ class CovarianceRuntime:
             exchange_stall * 1000,
         )
         del host
-        if not plan:
+        if not changed_layers:
             self.report_ready()
             return
 
-        # Store views, not copies, of the selected slots. All chunks share
-        # one pair of buffers. _side waits for the previous install before
-        # reusing either buffer, including on ranks with a zero-byte chunk.
-        transfers = []
-        for ids in transfer_groups(
-            plan, world, metadata.num_local_physical_experts, self.chunk
-        ):
-            sizes, slices = _transfer_layout(
-                ids, plan, weights, metadata.num_local_physical_experts, rank, world
+        old_map_np = metadata.physical_to_logical_map_cpu.numpy()
+        new_map_np = new_map.numpy()
+        capacity = metadata.num_local_physical_experts
+        moved_total = int(np.count_nonzero(old_map_np != new_map_np))
+
+        symm_comm = self._get_symm_comm(weights, device)
+        if symm_comm is not None:
+            batches = plan_all_packed_transfers(old_map_np, new_map_np, rank, capacity)
+            logger.info(
+                "Cov-EPLB moved=%d symm_mem_batches=%d changed_layers=%d",
+                moved_total,
+                len(batches),
+                len(changed_layers),
             )
-            transfers.append((ids, sizes, slices))
-        peak = max(sum(sizes) for _, sizes, _ in transfers)
-        logger.info(
-            "Cov-EPLB moved=%d local_send_bytes=%d staging_bytes=%d",
-            2 * sum(map(len, plan.values())),
-            sum(sum(sizes) for _, sizes, _ in transfers),
-            2 * peak,
-        )
-        with self._side(device):
-            # Every aligned payload byte is overwritten. Keep zeroed padding
-            # for odd component sizes and the original mode.
-            zero = self.transfer == "default" or any(
-                t.nbytes % 16 for _, _, parts in transfers for t, _ in parts
-            )
-            alloc = torch.zeros if zero else torch.empty
-            send_buffer = alloc(peak, device=device, dtype=torch.uint8)
-            recv_buffer = torch.empty_like(send_buffer)
-        for ids, sizes, slices in transfers:
-            with self._side(device):
-                start = self._stamp(device)
-                send = send_buffer[: sum(sizes)]
-                recv = recv_buffer[: sum(sizes)]
-                local, fallback = (), slices
-                if self.transfer != "default":
-                    local, outgoing, incoming, fallback = _wire_views(
-                        slices, send, recv
+            for batch_idx, batch in enumerate(batches):
+                with self._side(device):
+                    if batch_idx > 0:
+                        # Ensure every peer has finished committing the previous
+                        # batch before overwriting its symmetric receive buffer.
+                        symm_comm.barrier()
+                    start = self._stamp(device)
+                    pointers = batch.prepare_indices(weights, symm_comm)
+                    symm_comm.push_packed(batch.sends, pointers)
+                    push_bytes = len(batch.sends) * sum(symm_comm.row_bytes)
+                    self.pending.append(
+                        ("symm_ce_push", start, self._stamp(device), push_bytes)
                     )
-                    if local:
-                        torch._foreach_copy_(outgoing, local)
-                for tensor, pos in fallback:
-                    # Write strided weights directly into the mixed-dtype
-                    # buffer, avoiding a contiguous temporary per component.
-                    _packed_view(send, pos, tensor).copy_(tensor)
-                packed_at = self._stamp(device)
-                self.pending.append(("pack", start, packed_at, send.nbytes))
-                if self.transfer == "peer":
-                    works = _post_peers(recv, send, sizes)
-                else:
-                    works = [
-                        dist.all_to_all_single(recv, send, sizes, sizes, async_op=True)
-                    ]
+                yield
+                cutover = self._stamp(device)
+                torch.cuda.current_stream(device).wait_stream(self.stream)
+                symm_comm.barrier()
+                self.pending.append(("cutover_wait", cutover, self._stamp(device), 0))
+                start = self._stamp(device)
+                batch.commit(weights, symm_comm.buffer)
+                metadata.install_permutation(batch.layer_ids, new_map)
+                commit_bytes = sum(
+                    len(item.dst_rows) for item in batch.packed_layers
+                ) * sum(symm_comm.row_bytes)
+                self.pending.append(
+                    ("symm_commit", start, self._stamp(device), commit_bytes)
+                )
+                self.report_ready()
+        else:
+            # NCCL fallback supporting arbitrary permutations, non-contiguous
+            # transposed scales, CPU tests, and multi-node EP without SymmMem.
+            transfers = []
+            for ids in _perm_layer_groups(
+                changed_layers, old_map_np, new_map_np, world, capacity, self.chunk
+            ):
+                send_sizes, send_slices, recv_sizes, recv_slices = (
+                    _perm_transfer_layout(
+                        ids, old_map_np, new_map_np, weights, capacity, rank, world
+                    )
+                )
+                transfers.append(
+                    (ids, send_sizes, send_slices, recv_sizes, recv_slices)
+                )
+            peak_send = max(sum(s) for _, s, _, _, _ in transfers)
+            peak_recv = max(sum(r) for _, _, _, r, _ in transfers)
+            logger.info(
+                "Cov-EPLB moved=%d local_send_bytes=%d staging_bytes=%d",
+                moved_total,
+                sum(sum(s) for _, s, _, _, _ in transfers),
+                peak_send + peak_recv,
+            )
+            with self._side(device):
+                zero = self.transfer == "default" or any(
+                    t.nbytes % 16
+                    for _, _, s_parts, _, _ in transfers
+                    for t, _ in s_parts
+                )
+                alloc = torch.zeros if zero else torch.empty
+                send_buffer = alloc(peak_send, device=device, dtype=torch.uint8)
+                recv_buffer = torch.empty(peak_recv, device=device, dtype=torch.uint8)
+            for ids, send_sizes, send_slices, recv_sizes, recv_slices in transfers:
+                with self._side(device):
+                    start = self._stamp(device)
+                    send = send_buffer[: sum(send_sizes)]
+                    recv = recv_buffer[: sum(recv_sizes)]
+                    send_local, send_fallback = (), send_slices
+                    if self.transfer != "default":
+                        send_local, outgoing, send_fallback = _wire_views(
+                            send_slices, send
+                        )
+                        if send_local:
+                            torch._foreach_copy_(outgoing, send_local)
+                    for tensor, pos in send_fallback:
+                        _packed_view(send, pos, tensor).copy_(tensor)
+                    packed_at = self._stamp(device)
+                    self.pending.append(("pack", start, packed_at, send.nbytes))
+                    if self.transfer == "peer":
+                        works = _post_peers(recv, send, recv_sizes, send_sizes)
+                    else:
+                        works = [
+                            dist.all_to_all_single(
+                                recv, send, recv_sizes, send_sizes, async_op=True
+                            )
+                        ]
+                    if recv.is_cuda:
+                        for work in works:
+                            work.wait()
+                        self.pending.append(
+                            (
+                                "weight_exchange",
+                                packed_at,
+                                self._stamp(device),
+                                send.nbytes,
+                            )
+                        )
+                yield
+                cutover = self._stamp(device)
                 if recv.is_cuda:
+                    torch.cuda.current_stream(device).wait_stream(self.stream)
+                    recv.record_stream(torch.cuda.current_stream(device))
+                else:
                     for work in works:
                         work.wait()
                     self.pending.append(
-                        ("weight_exchange", packed_at, self._stamp(device), send.nbytes)
+                        (
+                            "weight_exchange_window",
+                            packed_at,
+                            self._stamp(device),
+                            send.nbytes,
+                        )
                     )
-            yield
-            cutover = self._stamp(device)
-            if recv.is_cuda:
-                torch.cuda.current_stream(device).wait_stream(self.stream)
-                recv.record_stream(torch.cuda.current_stream(device))
-            else:
-                for work in works:
-                    work.wait()
+                # All ranks (including uninvolved ones) must finish the old forward
+                # and stage their bytes before any live tensor is overwritten.
+                dist.all_reduce(torch.ones(1, device=device))
+                self.pending.append(("cutover_wait", cutover, self._stamp(device), 0))
+                start = self._stamp(device)
+                recv_local, recv_fallback = (), recv_slices
+                if self.transfer != "default":
+                    recv_local, incoming, recv_fallback = _wire_views(recv_slices, recv)
+                    if recv_local:
+                        torch._foreach_copy_(recv_local, incoming)
+                for tensor, pos in recv_fallback:
+                    tensor.copy_(_packed_view(recv, pos, tensor))
+                metadata.install_permutation(ids, new_map)
                 self.pending.append(
-                    (
-                        "weight_exchange_window",
-                        packed_at,
-                        self._stamp(device),
-                        send.nbytes,
-                    )
+                    ("install", start, self._stamp(device), recv.nbytes)
                 )
-            # All ranks (including uninvolved ones) must finish the old forward
-            # and stage their bytes before any live tensor is overwritten.
-            dist.all_reduce(torch.ones(1, device=device))
-            self.pending.append(("cutover_wait", cutover, self._stamp(device), 0))
-            start = self._stamp(device)
-            if local:
-                torch._foreach_copy_(local, incoming)
-            for tensor, pos in fallback:
-                tensor.copy_(_packed_view(recv, pos, tensor))
-            metadata.install_slot_swaps(ids, plan)
-            self.pending.append(("install", start, self._stamp(device), recv.nbytes))
-            del works, send, recv, slices
-            self.report_ready()
+                del works, send, recv, send_slices, recv_slices
+                self.report_ready()
+
         if self.ranks_per_node and rank == 0:
-            node_slots = metadata.num_local_physical_experts * self.ranks_per_node
-            cross_node = sum(
-                a // node_slots != b // node_slots
-                for pairs in plan.values()
-                for a, b in pairs
-            )
+            node_slots = capacity * self.ranks_per_node
+            cross_node = 0
+            for lid in changed_layers:
+                dst = np.flatnonzero(old_map_np[lid] != new_map_np[lid])
+                inv_old = np.argsort(old_map_np[lid])
+                src = inv_old[new_map_np[lid, dst]]
+                cross_node += int(
+                    np.count_nonzero(src // node_slots != dst // node_slots)
+                )
             logger.info(
-                "Cov-EPLB installed_pairs=%d cross_node_pairs=%d",
-                sum(map(len, plan.values())),
+                "Cov-EPLB installed_moves=%d cross_node_moves=%d",
+                moved_total,
                 cross_node,
             )
         recorder.reset_physical_counts()

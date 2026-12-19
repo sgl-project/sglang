@@ -1672,12 +1672,16 @@ class Envs:
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
     SGLANG_EPLB_MEGAMOE_TAIL_REPLAY = EnvBool(False)
-    SGLANG_EPLB_COV_BLOCK_M = EnvInt(128)
-    SGLANG_EPLB_COV_PAYBACK = EnvInt(1500)
-    # default, batched or peer. Checked across ranks during plan exchange.
-    SGLANG_EPLB_COV_TRANSFER = EnvStr("default")
+    # 0 auto-infers from backend (16 for MegaMoE decode, 32 for DeepEP decode, 128 for prefill).
+    SGLANG_EPLB_COV_BLOCK_M = EnvInt(0)
+    # 0 disables the legacy payback gate and uses the single noise threshold (vllm#73582).
+    SGLANG_EPLB_COV_PAYBACK = EnvInt(0)
+    # auto (symm_mem Copy-Engine with NCCL fallback), symm_mem, default, batched or peer.
+    SGLANG_EPLB_COV_TRANSFER = EnvStr("auto")
     # Extra routed-token cost per moved expert crossing a node boundary.
     SGLANG_EPLB_COV_CROSS_NODE_COST = EnvInt(0)
+    # Load-time dispersion probe mode when --init-expert-location=covariance: relu, topk, or local.
+    SGLANG_EPLB_COV_INIT_MODE = EnvStr("relu")
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
 

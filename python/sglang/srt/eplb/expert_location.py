@@ -158,6 +158,31 @@ class ExpertLocationMetadata:
         )
 
     @staticmethod
+    def init_by_covariance(model_config: ModelConfig, moe_ep_rank: int):
+        """Zero-data load-time covariance expert dispersion (arXiv:2612.28972 §3.1)."""
+        common = ExpertLocationMetadata._init_common(model_config)
+        if common is None:
+            return None
+
+        from sglang.srt.environ import envs
+        from sglang.srt.eplb.covariance_init import compute_covariance_initial_map
+
+        model_config_for_expert_location = common["model_config_for_expert_location"]
+        physical_to_logical_map = compute_covariance_initial_map(
+            model_config=model_config,
+            num_layers=model_config_for_expert_location.num_layers,
+            num_logical_experts=model_config_for_expert_location.num_logical_experts,
+            ep_size=common["ep_size"],
+            device=torch.device(get_device().device),
+            mode=envs.SGLANG_EPLB_COV_INIT_MODE.get(),
+        )
+        return ExpertLocationMetadata.init_by_mapping(
+            model_config,
+            physical_to_logical_map=physical_to_logical_map,
+            moe_ep_rank=moe_ep_rank,
+        )
+
+    @staticmethod
     def init_by_mapping(
         model_config: ModelConfig,
         physical_to_logical_map,
@@ -403,6 +428,37 @@ class ExpertLocationMetadata:
         inverse[layers, logical, 0] = slots.to(inverse.dtype)
         dispatch = self.logical_to_rank_dispatch_physical_map
         dispatch[layers, logical] = slots.to(dispatch.dtype)
+        self._refresh_mega_gate_maps()
+
+    def install_permutation(
+        self, layer_ids, new_physical_to_logical_map_cpu: torch.Tensor
+    ) -> None:
+        """Install an arbitrary single-replica permutation in place for ``layer_ids``."""
+        triples = []
+        for layer in layer_ids:
+            old_row = self.physical_to_logical_map_cpu[layer]
+            new_row = new_physical_to_logical_map_cpu[layer]
+            changed = (old_row != new_row).nonzero(as_tuple=False).flatten()
+            for slot in changed.tolist():
+                triples.append((int(layer), slot, int(new_row[slot].item())))
+        if not triples:
+            return
+        layers, slots, logical = torch.tensor(triples, dtype=torch.long, device="cpu").T
+        self.physical_to_logical_map_cpu[layers, slots] = logical.to(
+            self.physical_to_logical_map_cpu.dtype
+        )
+        inverse_cpu = self.logical_to_all_physical_map_cpu
+        inverse_cpu[layers, logical, 0] = slots.to(inverse_cpu.dtype)
+
+        forward = self.physical_to_logical_map
+        layers_d, slots_d, logical_d = torch.stack((layers, slots, logical)).to(
+            forward.device, non_blocking=True
+        )
+        forward[layers_d, slots_d] = logical_d.to(forward.dtype)
+        inverse = self.logical_to_all_physical_map
+        inverse[layers_d, logical_d, 0] = slots_d.to(inverse.dtype)
+        dispatch = self.logical_to_rank_dispatch_physical_map
+        dispatch[layers_d, logical_d] = slots_d.to(dispatch.dtype)
         self._refresh_mega_gate_maps()
 
     def _refresh_mega_gate_maps(self) -> None:
@@ -997,6 +1053,11 @@ def compute_initial_expert_location_metadata(
     data = get_exec().moe.init_expert_location
     if data == "trivial":
         return ExpertLocationMetadata.init_trivial(model_config, moe_ep_rank)
+    if data == "covariance":
+        logger.info(
+            "init_expert_location from init_by_covariance using ServerArgs.init_expert_location"
+        )
+        return ExpertLocationMetadata.init_by_covariance(model_config, moe_ep_rank)
 
     # TODO unify with the utils function
     if data.endswith(".pt"):
