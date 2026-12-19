@@ -118,6 +118,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             preempt_list=[],
             memory_budget=SimpleNamespace(has_state_slots=False),
             budget_state=lambda: AddReqResult.CONTINUE,
+            chunked_req_waits=False,
+            counted_reqs=[],
             should_defer=Mock(return_value=(trigger == "should_defer")),
             batch_is_full_after_rejection=Mock(return_value=True),
             add_one_req=Mock(
