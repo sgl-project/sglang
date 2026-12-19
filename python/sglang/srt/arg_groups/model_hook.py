@@ -603,6 +603,15 @@ def handle_model_specific_adjustments(server_args: Any):
             prefill_attn_backend, decode_attn_backend = attention_backends_of(
                 resolved_view(server_args)
             )
+            if cfg.dcp_size > 1 and "triton" in (
+                prefill_attn_backend,
+                decode_attn_backend,
+            ):
+                raise ValueError(
+                    "GPT-OSS sliding-window attention and attention sinks are not "
+                    "supported with Triton decode context parallelism. Set "
+                    "--decode-context-parallel-size=1."
+                )
             assert (
                 prefill_attn_backend in supported_backends
                 and decode_attn_backend in supported_backends
