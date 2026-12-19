@@ -486,14 +486,6 @@ def _check_cpu_copy_support(pool: KVCache) -> None:
             f"{cls.__name__} stores FP4 KV, whose CPU copy drops the per-block "
             "scales, so its draft KV cannot survive CPU retraction"
         )
-    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
-
-    if isinstance(pool, QSATokenToKVPool):
-        raise NotImplementedError(
-            f"{cls.__name__} keeps compressed QSA keys and a pending key/RoPE ring "
-            "that its CPU copy leaves behind, so its draft KV cannot survive "
-            "CPU retraction"
-        )
     for storage in _kv_storages(pool):
         if storage.kv_cache_layout != "nhd":
             raise NotImplementedError(

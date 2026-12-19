@@ -86,7 +86,24 @@ class _CpuHybridPool(HybridLinearKVPool):
 
 
 class _CpuQSAPool(QSATokenToKVPool):
-    __init__ = _CpuHybridPool.__init__
+    """Two QSA layers over 96 KV slots and 4 request rows; every value is distinct."""
+
+    def __init__(self, full_kv_pool, mamba_pool):
+        _CpuHybridPool.__init__(self, full_kv_pool, mamba_pool)
+        self.qsa_compress_ratio = 4
+        self.qsa_ring_size = 8
+        rows = 4 * self.qsa_ring_size
+        keys = torch.arange(2 * (24 + rows) * 8).float().view(2, -1, 1, 8)
+        self.qsa_compressed_k_buffer_pool = [k[:24].clone() for k in keys]
+        self.qsa_key_state_buffer_pool = [k[24:].clone() for k in keys]
+        self.qsa_rope_position_buffer = torch.arange(rows * 3).view(rows, 3)
+
+    def index_state(self):
+        return (
+            *self.qsa_compressed_k_buffer_pool,
+            *self.qsa_key_state_buffer_pool,
+            self.qsa_rope_position_buffer,
+        )
 
 
 class _CpuChainAllocator(ChainAllocator):
@@ -263,14 +280,51 @@ class TestEagleMtpCpuRetraction(unittest.TestCase):
                     with self.assertRaisesRegex(NotImplementedError, layout):
                         allocator.register_cpu_retraction_draft_pools((draft,))
 
-    def test_registration_rejects_qsa_draft_pool(self):
-        """A QSA draft's CPU copy leaves its compressed keys and pending ring
-        behind, so a resumed draft indexer would read stale state."""
-        draft = make_hybrid(make_pool(200), _StatePool(0), cls=_CpuQSAPool)
-        allocator = make_allocator(make_pool(100))
-        with self.assertRaisesRegex(NotImplementedError, "QSA"):
-            allocator.register_cpu_retraction_draft_pools((draft,))
-        self.assertEqual(allocator.cpu_retraction_draft_pools, ())
+    def test_qsa_index_state_moves_with_the_request(self):
+        """A QSA request resumed on other pages and in another request row selects
+        blocks with its own compressed keys and pending ring, in the target and in
+        a separate draft, and leaves everyone else's alone."""
+        pools = target, draft = tuple(
+            make_hybrid(make_pool(base), _StatePool(base), cls=_CpuQSAPool)
+            for base in (100, 200)
+        )
+        allocator = make_allocator(target)
+        allocator.register_cpu_retraction_draft_pools((draft,))
+        # Two 8-token pages that change order, the last group incomplete.
+        old = torch.cat([torch.arange(16, 24), torch.arange(40, 48)])[:13]
+        new = torch.cat([torch.arange(72, 80), torch.arange(8, 16)])[:13]
+        req, req_pool = make_req(old)
+        req_pool.req_to_token = torch.stack([old, old, new, new])
+        req.kv.req_pool_idx = 1
+        req.kv.mamba_pool_idx = torch.tensor([2])
+        groups, new_groups = [4, 5, 10, 11], [18, 19, 2, 3]
+        ring, new_ring = list(range(8, 16)), list(range(24, 32))
+        moves = [(old, new)] * 2 + [([2], [1])]
+        moves += [(groups, new_groups)] * 2 + [(ring, new_ring)] * 3
+
+        def buffers(pool):
+            return (
+                *pool.full_kv_pool.kv_buffer,
+                pool.mamba_pool.state,
+                *pool.index_state(),
+            )
+
+        expected = [
+            [buf[src].clone() for buf, (src, _) in zip(buffers(pool), moves)]
+            for pool in pools
+        ]
+        req.offload_kv_cache(req_pool, allocator)
+        for pool in pools:
+            for buf in buffers(pool):
+                buf.fill_(-1)
+        req.kv.req_pool_idx = 3
+        req.kv.mamba_pool_idx = torch.tensor([1])
+        req.load_kv_cache(req_pool, allocator)
+        for pool, saved in zip(pools, expected):
+            for buf, value, (_, dst) in zip(buffers(pool), saved, moves, strict=True):
+                self.assertTrue(torch.equal(buf[dst], value))
+                buf[dst] = -1
+                self.assertTrue(torch.all(buf == -1))
 
     def test_draft_sharing_target_state_copies_it_once(self):
         """A draft on the target's Mamba pool must not back up and restore that

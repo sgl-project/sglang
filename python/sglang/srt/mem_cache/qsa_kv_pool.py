@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.device_pool_info import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+from sglang.srt.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +264,56 @@ class QSATokenToKVPool(HybridLinearKVPool):
         ]
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
+
+    def _compressed_slots(self, indices: torch.Tensor) -> torch.Tensor:
+        # A request starts on a page and a page holds whole groups, so every
+        # ratio-th token opens one. In request order: group k is restored to the
+        # new allocation's group k.
+        return indices[:: self.qsa_compress_ratio] // self.qsa_compress_ratio
+
+    def _pending_ring(self, req_pool_index) -> slice:
+        start = int(req_pool_index) * self.qsa_ring_size
+        return slice(start, start + self.qsa_ring_size)
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        """Retraction gives the request's pages and request row to others, so its
+        compressed keys and pending key/RoPE ring are copied with its KV."""
+        kv_and_state = super().get_cpu_copy(
+            indices, mamba_indices=mamba_indices, req_pool_index=req_pool_index
+        )
+        slots, ring = (
+            self._compressed_slots(indices),
+            self._pending_ring(req_pool_index),
+        )
+        return (
+            kv_and_state,
+            [buf[slots].cpu() for buf in self.qsa_compressed_k_buffer_pool],
+            [buf[ring].to("cpu", copy=True) for buf in self.qsa_key_state_buffer_pool],
+            self.qsa_rope_position_buffer[ring].to("cpu", copy=True),
+        )
+
+    def load_cpu_copy(
+        self, cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        kv_and_state, compressed_keys, pending_keys, pending_positions = cache_cpu
+        super().load_cpu_copy(
+            kv_and_state,
+            indices,
+            mamba_indices=mamba_indices,
+            req_pool_index=req_pool_index,
+        )
+        slots, ring = (
+            self._compressed_slots(indices),
+            self._pending_ring(req_pool_index),
+        )
+        for buf, keys in zip(self.qsa_compressed_k_buffer_pool, compressed_keys):
+            buf[slots] = keys.to(buf.device)
+        for buf, keys in zip(self.qsa_key_state_buffer_pool, pending_keys):
+            buf[ring] = keys.to(buf.device)
+        self.qsa_rope_position_buffer[ring] = pending_positions.to(
+            self.qsa_rope_position_buffer.device
+        )
+        current_platform.synchronize()
 
     def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
         return self.qsa_key_state_buffer_pool[
