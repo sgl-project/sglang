@@ -531,6 +531,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
             attn_dp_size=1,
             pp_size=pp_size,
             hybrid_gdn_config=None,
+            hybrid_kda_config=None,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),

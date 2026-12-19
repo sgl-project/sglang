@@ -69,8 +69,12 @@ def _arena_state(slots: int, device: str) -> MambaPool.SpeculativeState:
 
 def _build_backend(mamba_cache):
     def base_init(self, model_runner):
+        self._model_runner = model_runner
+        self._mamba_chunk_size = 64
         self.state_pool = SimpleNamespace(mamba_cache=mamba_cache)
         self.req_to_token_pool = SimpleNamespace(size=3)
+        self.state_layer_indices = {}
+        self.enable_unified_memory = True
 
     backends = SimpleNamespace(
         decode=LinearAttnKernelBackend.FLASHINFER,
@@ -85,8 +89,10 @@ def _build_backend(mamba_cache):
         patch(f"{_KDA}.is_cuda", return_value=True),
         patch(f"{_KDA}.build_verify_intermediate_state_indices"),
         patch(f"{_KDA}.FlashInferKDAKernel", _FlashInferKDAKernel),
+        # Deterministic mode is off here, so the batch-invariant class stays out.
+        patch(f"{_KDA}.create_kda_batch_invariant_kernel", return_value=None),
     ):
-        return KDAAttnBackend(SimpleNamespace(device="cpu"))
+        return KDAAttnBackend(SimpleNamespace(device="cpu", model_config=None))
 
 
 class TestKDAFlashInferStateOffsets(CustomTestCase):
