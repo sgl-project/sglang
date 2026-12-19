@@ -301,14 +301,23 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             self.hf_config.vision_config, "tokens_per_second", None
         )
 
+        native_image = r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
         # Also match the legacy sglang <image> sentinel used by /generate,
         # so the artifact fast path can normalize it before build_input_ids.
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|vision_start|><|image_pad|><|vision_end|>",
             image_token_id=hf_config.image_token_id,
-            image_token_regex=re.compile(
-                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>|<image>"
-            ),
+            image_token_regex=re.compile(native_image + "|<image>"),
+            video_token_id=self.VIDEO_TOKEN_ID,
+            audio_token_id=self.audio_token_id,
+        ).build(_processor)
+        self._sentinel_mm_tokens = self.mm_tokens
+        # Chat templates render the native placeholder, so in a prompt that has one
+        # an <image> is text the caller wrote, not an image slot.
+        self._native_mm_tokens = MultimodalSpecialTokens(
+            image_token="<|vision_start|><|image_pad|><|vision_end|>",
+            image_token_id=hf_config.image_token_id,
+            image_token_regex=re.compile(native_image),
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
@@ -1001,13 +1010,29 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
 
+    def _mm_tokens_for(self, prompt) -> MultimodalSpecialTokens:
+        """The placeholders of this prompt: the legacy <image> sentinel counts as an
+        image slot only in a prompt without a native image placeholder."""
+        # A subclass that sets its own placeholders has no legacy sentinel.
+        if self.mm_tokens is not self._sentinel_mm_tokens:
+            return self.mm_tokens
+        if isinstance(prompt, str):
+            has_native = self._native_mm_tokens.image_token_regex.search(prompt)
+        else:
+            has_native = isinstance(prompt, list) and (
+                self.mm_tokens.image_token_id in prompt
+            )
+        return self._native_mm_tokens if has_native else self.mm_tokens
+
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
         # Non-string input (list of ints) is already in the pre-tokenized shape
         # build_input_ids expects; only string prompts need placeholder rewriting.
         if not isinstance(input_text, str):
             return input_text
-        native = self.mm_tokens.image_token
-        normalized, count = self.mm_tokens.image_token_regex.subn(native, input_text)
+        mm_tokens = self._mm_tokens_for(input_text)
+        normalized, count = mm_tokens.image_token_regex.subn(
+            mm_tokens.image_token, input_text
+        )
         if count != expected_image_count:
             logger.debug(
                 "Qwen-VL fast path skipped: %d image placeholder(s) in prompt "
@@ -1071,12 +1096,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
+        mm_tokens = self._mm_tokens_for(input_text)
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
             video_data=request_obj.video_data,
             audio_data=request_obj.audio_data,
-            multimodal_tokens=self.mm_tokens,
+            multimodal_tokens=mm_tokens,
         )
         load_time = time.perf_counter()
         rid = getattr(request_obj, "rid", "anonymous_rid")
@@ -1133,7 +1159,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             processor_kwargs["input_ids"] = base_output.input_ids
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
-            base_output, self.mm_tokens, **processor_kwargs
+            base_output, mm_tokens, **processor_kwargs
         )
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)

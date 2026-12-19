@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
+from sglang.srt.entrypoints.openai.caller_text_encoding import mask_caller_text
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
@@ -3545,6 +3546,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
                     add_generation_prompt=add_generation_prompt is not False,
+                    has_media=bool(image_data or video_data or audio_data),
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -3562,6 +3564,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
+                        has_media=bool(image_data or video_data or audio_data),
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -3608,6 +3611,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        has_media: bool = False,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -3663,17 +3667,29 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tokenizer_manager.tokenizer, segments, encode_kwargs
                 )
             else:
+                # The multimodal processor re-reads the rendered text, so a
+                # request with media keeps today's encoding.
+                render_messages, render_tools, mask = (
+                    (messages, tools, None)
+                    if has_media
+                    else mask_caller_text(
+                        self.tokenizer_manager.tokenizer, messages, tools
+                    )
+                )
                 rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
-                    messages,
+                    render_messages,
                     tokenize=False,
                     add_generation_prompt=add_generation_prompt,
-                    tools=tools,
+                    tools=render_tools,
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
+                if mask is not None:
+                    prompt_ids = mask.encode(rendered_prompt, encode_kwargs)
+                else:
+                    prompt_ids = parallel_prompt_encode(
+                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
             if cache_key is not None
