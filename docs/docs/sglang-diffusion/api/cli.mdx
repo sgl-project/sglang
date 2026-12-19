@@ -879,38 +879,38 @@ Use `--backend diffusers` to force vanilla diffusers pipelines when no native SG
   </thead>
   <tbody>
     <tr>
-      <td><code>--backend</code></td>
+      <td><code>{"--backend"}</code></td>
       <td><code>auto</code>, <code>sglang</code>, <code>diffusers</code></td>
       <td>Choose native SGLang, force native, or force diffusers</td>
     </tr>
     <tr>
-      <td><code>--attention-backend</code></td>
+      <td><code>{"--attention-backend"}</code></td>
       <td><code>flash</code>, <code>_flash_3_hub</code>, <code>sage</code>, <code>xformers</code>, <code>native</code></td>
       <td>Attention backend for diffusers pipelines</td>
     </tr>
     <tr>
-      <td><code>--trust-remote-code</code></td>
+      <td><code>{"--trust-remote-code"}</code></td>
       <td>flag</td>
       <td>Required for models with custom pipeline classes</td>
     </tr>
     <tr>
-      <td><code>--vae-tiling</code> and <code>--vae-slicing</code></td>
+      <td><code>{"--vae-tiling"}</code> and <code>{"--vae-slicing"}</code></td>
       <td>flag</td>
       <td>Lower memory usage for VAE decode</td>
     </tr>
     <tr>
-      <td><code>--dit-precision</code> and <code>--vae-precision</code></td>
+      <td><code>{"--dit-precision"}</code> and <code>{"--vae-precision"}</code></td>
       <td><code>fp16</code>, <code>bf16</code>, <code>fp32</code></td>
       <td>Precision controls</td>
     </tr>
     <tr>
-      <td><code>--enable-torch-compile</code></td>
+      <td><code>{"--enable-torch-compile"}</code></td>
       <td>flag</td>
       <td>Enable <code>torch.compile</code></td>
     </tr>
     <tr>
-      <td><code>--cache-dit-config</code></td>
-      <td><code>{PATH}</code></td>
+      <td><code>{"--cache-dit-config"}</code></td>
+      <td><code>{"{PATH}"}</code></td>
       <td>Cache-DiT config for diffusers pipelines</td>
     </tr>
   </tbody>
