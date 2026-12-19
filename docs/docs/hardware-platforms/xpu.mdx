@@ -124,9 +124,8 @@ It is recommended to use Docker for setting up the SGLang environment.
 
 #### Pull from Docker Hub
 
-Pull the prebuilt docker image of SGLang package releases from `lmsysorg/sglang` repository.
-The [XPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xpu) end with `xpu` suffix.
-The image pulling command is like:
+Pull the prebuilt docker image of SGLang package releases from the [`lmsysorg/sglang-xpu`](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags) repository, tagged by version (`lmsysorg/sglang-xpu:vX.Y.Z`).
+Releases earlier than v1.0.1 stay in `lmsysorg/sglang` with an `xpu` suffix (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)), so v1.0.0 is pulled with:
 
 ```bash Command
 docker pull lmsysorg/sglang:v1.0.0-xpu
