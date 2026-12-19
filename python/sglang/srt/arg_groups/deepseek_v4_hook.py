@@ -453,10 +453,12 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     incompatible = (
         # LoRA's segments cover every row of the extend; the late layers run its tail.
         ("LoRA", _lora_requested(cfg)),
-        # As do the forced indexer rows.
+        # As do the forced indexer rows, which only the CUDA backend takes.
         (
             "routed-experts forcing of a captured indexer top-k",
-            cfg.enable_routed_experts_forcing and cfg.enable_return_indexer_topk,
+            cfg.enable_routed_experts_forcing
+            and cfg.enable_return_indexer_topk
+            and get_platform().is_cuda,
         ),
         (
             "prefill CP with the prefill CUDA graph",

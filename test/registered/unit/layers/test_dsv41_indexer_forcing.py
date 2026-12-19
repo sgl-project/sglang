@@ -168,6 +168,14 @@ class TestBoundedReplayGate(CustomTestCase):
         self.assertIs(self._resolve(None, enable_routed_experts_forcing=True), True)
         self.assertIs(self._resolve(None, enable_return_indexer_topk=True), True)
 
+    @override_platform(is_cuda=False, is_hip=True)
+    def test_other_platforms_force_no_indexer_rows(self):
+        forced = dict(
+            enable_routed_experts_forcing=True, enable_return_indexer_topk=True
+        )
+        self.assertIs(self._resolve(None, **forced), True)
+        self.assertIs(self._resolve(True, **forced), True)
+
 
 if __name__ == "__main__":
     unittest.main()
