@@ -764,6 +764,31 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(adder.preempt_list, [])
                 self.assertEqual(adder.memory_budget.total_offset, before)
 
+    def test_preemption_skips_embedded_stream_with_published_output(self):
+        """An incoming request cannot claim space from an unreplayable stream."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        stream = Req(
+            "stream",
+            "",
+            array("q", [1]),
+            SamplingParams(max_new_tokens=52),
+            input_embeds=[[0.0]],
+            priority=0,
+            stream=True,
+        )
+        stream.output_ids.extend([7, 8])
+        stream.send_token_offset = 1
+        adder = self.create_adder(
+            self.create_running_batch([stream]), rem_chunk_tokens=64
+        )
+        self.mock_token_allocator.full_available_size.return_value = 50
+        self.mock_token_allocator.available_size.return_value = 50
+        new_req = self.create_mock_req("new", priority=1, max_new_tokens=40)
+        before = adder.memory_budget.total_offset
+        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
+        self.assertEqual(adder.preempt_list, [])
+        self.assertEqual(adder.memory_budget.total_offset, before)
+
     def test_a_request_is_preempted_at_most_once(self):
         """A request preempted earlier in the pass is not preempted again."""
         adder, running = self._preemption_adder(
