@@ -105,8 +105,8 @@ class TestDraftEmbedShareTiming(CustomTestCase):
         events = []
 
         fake_draft_runners = [
-            SimpleNamespace(token_to_kv_pool=object()),
-            SimpleNamespace(token_to_kv_pool=object()),
+            SimpleNamespace(token_to_kv_pool=object(), model=SimpleNamespace()),
+            SimpleNamespace(token_to_kv_pool=object(), model=SimpleNamespace()),
         ]
         fake_draft_worker = SimpleNamespace(
             model_runner_list=fake_draft_runners,
