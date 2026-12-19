@@ -444,9 +444,9 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
-    # web_search_options on /v1/chat/completions serves any tool-calling model,
-    # so it runs the configured backend directly instead of the harmony tool
-    # server, and owns that client's lifetime.
+    # Built-in web tools on /v1/chat/completions and /v1/responses serve any
+    # tool-calling model, so they run the configured backend directly instead of
+    # the harmony tool server, and this lifespan owns that client's lifetime.
     from sglang.srt.entrypoints.search.backend import create_web_search_backend
 
     web_search_backend = create_web_search_backend()
@@ -462,6 +462,9 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.template_manager,
             enable_prompt_tokens_details=True,
             tool_server=tool_server,
+        )
+        fast_api_app.state.openai_serving_responses.web_search_backend = (
+            web_search_backend
         )
     except Exception as e:
         # Optional endpoint; a load failure (e.g. the gpt-oss harmony vocab

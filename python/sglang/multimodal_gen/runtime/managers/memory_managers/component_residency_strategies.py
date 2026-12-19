@@ -390,9 +390,11 @@ class ComponentResidencyStrategy:
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
+            return False
+        return True
 
     def prefetch_for_use(
         self,
@@ -551,11 +553,11 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if preferred and state.batch_is_warmup:
             if _module_ready_on_local_device(module, dtype=use.target_dtype):
                 self.wait_for_use(module, use, state)
-                return
+                return True
             required_bytes = _cpu_module_nbytes(module, dtype=use.target_dtype)
             free_bytes = _device_free_bytes()
             if free_bytes is not None and required_bytes > (
@@ -571,7 +573,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 ):
                     self.prepare_for_use(module, use, state)
                     self.wait_for_use(module, use, state)
-                    return
+                    return True
             except RuntimeError as error:
                 if not _is_out_of_memory_error(error):
                     raise
@@ -585,8 +587,9 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             self.finish_use(module, use, state)
             if preload_failed:
                 _empty_device_cache()
-            return
+            return False
         self.finish_use(module, use, state)
+        return False
 
 
 class SnapshotOffloadStrategy(ComponentOffloadStrategy):
@@ -701,8 +704,9 @@ class LayerwiseOffloadStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if preferred:
             self.prepare_for_use(module, use, state)
-        else:
-            self.finish_use(module, use, state)
+            return True
+        self.finish_use(module, use, state)
+        return False

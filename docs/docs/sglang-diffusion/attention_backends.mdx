@@ -604,7 +604,7 @@ These keys are read from the nested `moba_config` object, for example `--attenti
 **Ascend sparse attention (`ascend_sparse_attn`)**
 
 On Linux with Ascend NPUs, install the [NPU software stack](/docs/sglang-diffusion/installation#ascend-npu)
-with CANN >= 9.2.0 and [MindIE-SD 3.3.3](https://pypi.org/project/mindiesd/3.3.3/) exposing
+with CANN >= 9.2.0 and [MindIE-SD 3.3.4](https://pypi.org/project/mindiesd/3.3.4/) exposing
 `sparse_attention` and the native operators for your selected sparse mode.
 Backend loading reports a missing MindIE-SD dependency before model execution.
 
@@ -1302,18 +1302,18 @@ root `requirements.txt` specifies Torch/TorchNPU >= 2.9.0 and must not override
 your SGLang environment. The CANN requirement here applies to the MindIE-SD
 quantized and sparse attention backends, not to native Ascend FA.
 
-Install the official [3.3.3 wheel](https://pypi.org/project/mindiesd/3.3.3/#files)
+Install the official [3.3.4 wheel](https://pypi.org/project/mindiesd/3.3.4/#files)
 if its Python, architecture, glibc, and Torch ABI match your environment.
 
 ```bash
-python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.3"
+python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.4"
 ```
 
 `--no-deps` preserves the installed Torch/TorchNPU versions.
 
 If no compatible wheel is available, build the pinned `dev` source below in a
 user-owned directory. The pinned commit includes the FIA helper visibility fix.
-Use `MINDIE_SD_VERSION_OVERRIDE=3.3.3` for the local wheel. This source snapshot is built separately from the PyPI wheel.
+Use `MINDIE_SD_VERSION_OVERRIDE=3.3.4` for the local wheel. This source snapshot is built separately from the PyPI wheel.
 The example sets `ASCEND_COMPUTE_UNIT=ascend950` for quantized FA on Ascend 950.
 For sparse attention on a supported 910-series device, set `ASCEND_COMPUTE_UNIT`
 to the target chip or leave it unset to use the SDK defaults for your CANN version.
@@ -1323,12 +1323,12 @@ to the target chip or leave it unset to use the SDK defaults for your CANN versi
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
 cd MindIE-SD
-git checkout b4544d3896647aaa1e95c9e1661fdf3419030f74
+git checkout 27f62c0e9a0b8bfbc35fe667e509609f9c10bdfe
 python3 -m pip install "setuptools>=65.5" build wheel "cmake<4.1"
 
-MINDIE_SD_VERSION_OVERRIDE=3.3.3 ASCEND_COMPUTE_UNIT=ascend950 \
+MINDIE_SD_VERSION_OVERRIDE=3.3.4 ASCEND_COMPUTE_UNIT=ascend950 \
   python3 -m build --wheel --no-isolation
-python3 -m pip install --no-deps dist/mindiesd-3.3.3-*.whl
+python3 -m pip install --no-deps dist/mindiesd-3.3.4-*.whl
 ```
 
 You also need the CANN development toolchain; see the
