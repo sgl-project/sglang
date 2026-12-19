@@ -184,6 +184,21 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             self._transfer_device = buffer_info.device
             self._device_layer_num = buffer_info.device_layer_num
             self._target_layer_indices = buffer_info.layer_indices
+            if (
+                not layer_shard_enabled
+                and len(self._target_layer_indices) != target_layer_num
+            ):
+                raise ValueError(
+                    f"MLA host pool expects target_layer_num={len(self._target_layer_indices)} "
+                    f"for active layers {self._target_layer_indices}, got {target_layer_num}"
+                )
+            if (
+                not layer_shard_enabled
+                and len(self._target_layer_indices) < self._device_layer_num
+            ):
+                self.storage_format_tag = (
+                    f"mla-compact-L{len(self._target_layer_indices)}"
+                )
             self._draft_layer_num = len(draft_buffer_infos)
             slots = (
                 *buffer_info.layer_indices,
