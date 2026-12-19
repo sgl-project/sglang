@@ -311,3 +311,5 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
 del _name
 
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
+register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
+register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
