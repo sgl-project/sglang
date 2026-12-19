@@ -444,6 +444,14 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
+    # web_search_options on /v1/chat/completions serves any tool-calling model,
+    # so it runs the configured backend directly instead of the harmony tool
+    # server, and owns that client's lifetime.
+    from sglang.srt.entrypoints.search.backend import create_web_search_backend
+
+    web_search_backend = create_web_search_backend()
+    fast_api_app.state.openai_serving_chat.web_search_backend = web_search_backend
+
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (
             OpenAIServingResponses,
@@ -490,8 +498,13 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if tool_server is not None and hasattr(tool_server, "aclose"):
-            await tool_server.aclose()
+        try:
+            if tool_server is not None and hasattr(tool_server, "aclose"):
+                await tool_server.aclose()
+        finally:
+            # One client's close must not leave the other's socket open.
+            if web_search_backend is not None:
+                await web_search_backend.close()
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
@@ -1049,6 +1062,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
+                _add_error_param(out["error"], e)
                 logger.error(f"[http_server] Error: {e}")
                 yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
                 done_sent = True
@@ -2496,10 +2510,21 @@ async def vertex_generate(
 
 
 def _create_error_response(e):
+    error = {"message": str(e)}
+    _add_error_param(error, e)
     return ORJSONResponse(
-        {"error": {"message": str(e)}},
+        {"error": error},
         status_code=getattr(e, "status_code", HTTPStatus.BAD_REQUEST),
     )
+
+
+def _add_error_param(error: dict, e: Exception) -> None:
+    """Add the request field a refusal names (`e.param`, when the error carries
+    one) to its error body, so a client can tell which field was refused
+    without reading the message."""
+    param = getattr(e, "param", None)
+    if param is not None:
+        error["param"] = param
 
 
 # Minimal 32x32 black PNG (base64, GLM4v requires at least 32x32 sized image)

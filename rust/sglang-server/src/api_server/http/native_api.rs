@@ -875,7 +875,7 @@ async fn generate(
 
 /// Hand a single request with media the body as received and the body
 /// hook's MM context; any other request drops them here.
-fn attach_ingress(
+pub(super) fn attach_ingress(
     payloads: &mut [GenerateRequest],
     is_batch: bool,
     received_body: Option<ReceivedBody>,

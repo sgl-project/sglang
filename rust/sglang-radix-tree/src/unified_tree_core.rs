@@ -644,6 +644,8 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) evictable_host_leaves: NodeSet,
     /// Full has no device LRU; track host/device duplicates in insertion order.
     pub(crate) full_coexisting_host_nodes: NodeSet,
+    /// The leaf whose component-only copy this walk is making; host reclaim keeps its Full host copy.
+    ongoing_backup_leaf: Option<NodeIdx_>,
     pub(crate) write_back_coexist_reclaim_digest: i64,
     write_back_queued_count: usize,
     /// Present only during a device-eviction step, including its cascades.
@@ -1048,6 +1050,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             evictable_device_leaves: NodeSet::new(),
             evictable_host_leaves: NodeSet::new(),
             full_coexisting_host_nodes: NodeSet::new(),
+            ongoing_backup_leaf: None,
             write_back_coexist_reclaim_digest: 0,
             write_back_queued_count: 0,
             tracked_unbacked_tokens: None,
@@ -1130,6 +1133,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.evictable_device_leaves = NodeSet::new();
         self.evictable_host_leaves = NodeSet::new();
         self.full_coexisting_host_nodes = NodeSet::new();
+        self.ongoing_backup_leaf = None;
         self.write_back_coexist_reclaim_digest = 0;
         self.write_back_queued_count = 0;
         self.tracked_unbacked_tokens = None;
@@ -3035,6 +3039,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.write_back_queued_count, 0,
             "a device-eviction walk ended with queued write-back victims not demoted"
         );
+        self.ongoing_backup_leaf = None;
         self.component_by_type_(component_type)
             .evict_device_end(self);
     }
@@ -3197,6 +3202,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.tracked_unbacked_tokens = Some(0);
         let backuped = self.arena.node(node_id).backuped();
         if is_write_back && (!backuped || self.needs_incremental_component_backup_(node_id)) {
+            if backuped {
+                // Keep this leaf's Full host KV while its component-only backup runs.
+                self.ongoing_backup_leaf = Some(node_id);
+            }
             let backup = self
                 .build_backup_kv_action_(self.arena.node(node_id), /* write_back = */ true);
             result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
@@ -3409,6 +3418,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> bool {
         let node = self.arena.node(node_id);
         !node.is_root()
+            && self.ongoing_backup_leaf != Some(node_id)
             && node.has_device_value(component_type)
             && node.has_host_value(component_type)
             && if component_type == FULL {
