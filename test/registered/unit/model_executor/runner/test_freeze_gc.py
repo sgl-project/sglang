@@ -13,7 +13,9 @@
 # ==============================================================================
 
 import gc
+import subprocess
 import sys
+from textwrap import dedent
 
 import pytest
 
@@ -47,20 +49,97 @@ def _restore_gc_state():
 
 
 def test_cyclic_garbage_is_not_collected_until_capture_ends() -> None:
+    gc.enable()
     with freeze_gc(enable_cudagraph_gc=False):
         gc.set_threshold(1)
         for _ in range(100):
             _Cycle()
+        assert not gc.isenabled()
         assert _Cycle.finalized == 0
-    assert _Cycle.finalized == 100
+        for enable_cudagraph_gc in (False, True):
+            with freeze_gc(enable_cudagraph_gc):
+                assert not gc.isenabled()
+                assert _Cycle.finalized == 0
+        assert not gc.isenabled()
+        assert _Cycle.finalized == 0
     assert gc.isenabled()
+    assert _Cycle.finalized == 100
 
 
 def test_gc_disabled_by_the_caller_stays_disabled() -> None:
     gc.disable()
-    with freeze_gc(enable_cudagraph_gc=False):
-        pass
-    assert not gc.isenabled()
+    _Cycle()
+    for enable_cudagraph_gc in (False, True):
+        with freeze_gc(enable_cudagraph_gc):
+            assert not gc.isenabled()
+            assert _Cycle.finalized == 0
+        assert not gc.isenabled()
+        assert _Cycle.finalized == 0
+    gc.collect()
+    assert _Cycle.finalized == 1
+
+
+def test_capture_gc_opt_in_and_exception_restoration() -> None:
+    gc.enable()
+    gc.set_threshold(0)
+    _Cycle()
+    with freeze_gc(enable_cudagraph_gc=True):
+        assert gc.isenabled()
+        assert _Cycle.finalized == 1
+        _Cycle()
+    assert gc.isenabled()
+    assert _Cycle.finalized == 1
+    with pytest.raises(RuntimeError, match="capture failed"):
+        with freeze_gc(enable_cudagraph_gc=False):
+            assert not gc.isenabled()
+            raise RuntimeError("capture failed")
+    assert gc.isenabled()
+    assert _Cycle.finalized == 2
+
+
+def test_capture_preserves_permanent_generation() -> None:
+    script = dedent(
+        """
+        import gc
+        import weakref
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+            freeze_gc,
+        )
+
+        class Cycle:
+            def __init__(self):
+                self.ref = self
+
+        gc.enable()
+        gc.unfreeze()
+        gc.collect()
+        # Startup: no application-level heap freeze.
+        with freeze_gc(enable_cudagraph_gc=False):
+            live = Cycle()
+            live_ref = weakref.ref(live)
+        del live
+        gc.collect()
+        assert live_ref() is None
+
+        # Recapture: an existing serving heap freeze.
+        existing = Cycle()
+        existing_ref = weakref.ref(existing)
+        gc.freeze()
+        del existing
+        with freeze_gc(enable_cudagraph_gc=False):
+            assert existing_ref() is not None
+            new = Cycle()
+            new_ref = weakref.ref(new)
+        del new
+        gc.collect()
+        assert existing_ref() is not None
+        assert new_ref() is None
+        gc.unfreeze()
+        gc.collect()
+        assert existing_ref() is None
+        """
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
 
 
 if __name__ == "__main__":

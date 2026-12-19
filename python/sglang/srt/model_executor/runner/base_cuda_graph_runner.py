@@ -46,31 +46,28 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def freeze_gc(enable_cudagraph_gc: bool):
-    """Optimize garbage collection during CUDA graph capture.
+    """Control automatic cyclic GC during CUDA graph capture.
 
-    Clean up first. If GC is disabled during capture, freeze the remaining
-    objects and pause automatic collection until capture ends. A heap frozen
-    before the capture, as after warmup, is frozen again after it.
+    Preserve the caller's GC state without explicitly freezing
+    or unfreezing the heap.
     """
+    if not gc.isenabled():
+        yield
+        return
     gc.collect()
-    should_freeze = not enable_cudagraph_gc
-    gc_was_enabled = gc.isenabled()
-    heap_was_frozen = gc.get_freeze_count() > 0
-    if should_freeze:
-        gc.freeze()
-        # A collection can finalize a Triton kernel, and unloading its module
-        # on a capturing stream is not permitted and invalidates the capture.
-        gc.disable()
+    if enable_cudagraph_gc:
+        yield
+        return
+    # A collection can finalize a Triton kernel, and unloading its module
+    # on a capturing stream is not permitted and invalidates the capture.
+    gc.disable()
     try:
         yield
     finally:
-        if should_freeze:
-            if gc_was_enabled:
-                gc.enable()
-            gc.unfreeze()
+        try:
             gc.collect()
-            if heap_was_frozen:
-                gc.freeze()
+        finally:
+            gc.enable()
 
 
 def get_batch_sizes_to_capture(

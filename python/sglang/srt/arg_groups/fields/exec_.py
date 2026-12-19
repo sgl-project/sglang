@@ -840,7 +840,7 @@ class ExecGraph(msgspec.Struct):
     ] = None
     enable_cudagraph_gc: A[
         bool,
-        "Enable garbage collection during CUDA graph capture. If disabled (default), GC is frozen and paused during capture, which speeds it up and keeps a collection from invalidating the graph.",
+        "Allow automatic cyclic GC during CUDA graph capture. By default, automatic cyclic GC is paused during capture to reduce overhead and avoid invalidating the graph.",
     ] = False
     debug_cuda_graph: A[
         bool,
