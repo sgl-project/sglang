@@ -223,6 +223,46 @@ class TestV41KVPoolLayouts(CustomTestCase):
             compressed_kv_layout=compressed,
         )
 
+    def test_fused_swa_writes_use_backing_buffer_page_size(self):
+        from sglang.srt.mem_cache import deepseek_v4_memory_pool as mp
+
+        pool = self.make_pool([0, 0], [], KVLayout.V4)
+        loc, kv = object(), object()
+        for window, slots in ((False, 64), (False, 256), (True, 256)):
+            buf = object()
+            pool.request_window = None
+            if window:
+                pool.swa_kv_pool = None
+                pool.request_window = SimpleNamespace(
+                    page_size=slots, buffer=MagicMock(return_value=buf)
+                )
+            else:
+                pool.swa_kv_pool = SimpleNamespace(page_size=slots, kv_buffer=[buf])
+
+            with (
+                self.subTest(window=window, slots=slots, writer="store"),
+                patch.object(mp, "fused_store_cache") as store,
+            ):
+                pool.set_swa_key_buffer_radix_fused(layer_id=0, swa_loc=loc, cache_k=kv)
+                self.assertIs(store.call_args.kwargs["cache"], buf)
+                self.assertEqual(store.call_args.kwargs["page_size"], slots)
+
+            with (
+                self.subTest(window=window, slots=slots, writer="norm_rope"),
+                patch.object(mp, "fused_k_norm_rope_flashmla") as norm_rope,
+            ):
+                pool.set_swa_key_buffer_radix_fused_norm_rope(
+                    layer_id=0,
+                    swa_loc=loc,
+                    kv=kv,
+                    kv_weight=object(),
+                    eps=1e-6,
+                    freqs_cis=object(),
+                    positions=object(),
+                )
+                self.assertIs(norm_rope.call_args.kwargs["kvcache"], buf)
+                self.assertEqual(norm_rope.call_args.kwargs["page_size"], slots)
+
     def assert_kernel_requirements(self, pool, layout):
         """Pages start on the kernel's alignment, and its
         (num_pages, page_size, 1, bytes_per_token) view walks one token per row."""
