@@ -11,15 +11,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from http import HTTPStatus
 from typing import Callable, Optional, Sequence
 
 from sglang.srt.managers.mm_utils import (
     shm_feature_writes,
+    try_wrap_shm,
     wrap_shm_features,
 )
+from sglang.srt.utils.process import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,15 @@ _SHM_DIR = "/dev/shm"
 _MIN_AUTO_SHM_BYTES = 1 << 30
 # Room left for other /dev/shm users (NCCL, other servers). Arbitrary.
 _AUTO_SHM_FRACTION = 0.5
+# Measured on a 2-socket EPYC: fanning nine 9.44 MiB segments out to 8 threads
+# writes them 3.2x faster than one; 4 threads, 2.4x.
+_MAX_WRITE_THREADS = 8
+# Small multi-segment requests (up to 4 segments and under 64 MiB, e.g. four
+# 1280x720 images = 41.6 MiB) still pwrite in parallel on the pool, but wait
+# synchronously so saturated closed-loop workloads (c32) do not reorder
+# dispatches or stack extra preprocessed tensors in tokenizer RssAnon.
+_ASYNC_WRITE_MIN_SEGMENTS = 5
+_ASYNC_WRITE_MIN_BYTES = 64 << 20
 _WAIT_LOG_INTERVAL_S = 60.0
 
 
@@ -43,6 +56,58 @@ class ShmBudgetRejectedError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+class _PendingHandlesGate:
+    """Thread-safe handle recorder that immediately unlinks late writes after close.
+
+    CPython's ThreadPoolExecutor.submit() enqueues the work item before spawning
+    a worker thread; if thread creation fails (e.g. PID limit), an existing
+    worker can still pick up that untracked work item after cleanup runs.
+    Closing this gate before cleanup guarantees any late handle unlinks itself.
+    """
+
+    __slots__ = ("_lock", "_closed", "_handles")
+
+    def __init__(self, handles: list) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._handles = handles
+
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def add_or_unlink(self, pointer) -> bool:
+        with self._lock:
+            if not self._closed:
+                self._handles.append(pointer)
+                return True
+        pointer.close_and_unlink()
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+
+def _write_one_segment(
+    tensor,
+    *,
+    precomputed_hash,
+    gate: _PendingHandlesGate,
+):
+    if gate.is_closed():
+        return None
+    pointer = try_wrap_shm(
+        tensor,
+        precomputed_hash=precomputed_hash,
+        pending_handles=None,
+        use_pwrite=True,
+    )
+    if pointer is not None and not gate.add_or_unlink(pointer):
+        return None
+    return pointer
 
 
 def resolve_shm_budget_bytes(
@@ -423,6 +488,20 @@ class ShmFeatureWriter:
 
     def __init__(self, *, budget_bytes: int) -> None:
         self.budget = ShmByteBudget(budget_bytes)
+        self._executor = self._new_executor()
+        self._has_worker = False
+        self._closed = False
+
+    @staticmethod
+    def _new_executor() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=max(1, min(_MAX_WRITE_THREADS, available_cpu_count() // 2)),
+            thread_name_prefix="sglang-mm-shm",
+        )
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._executor.shutdown(wait=False)
 
     async def acquire_batch(
         self,
@@ -533,8 +612,119 @@ class ShmFeatureWriter:
             if is_aborted is not None and is_aborted():
                 lease.release()
                 return None
-            wrap_shm_features(obj, pending_handles=pending_handles)
+            if len(writes) == 1:
+                # Measured on Qwen3-VL-8B: one image per request at c32 served
+                # 7% fewer requests per second with the segment on a thread.
+                wrap_shm_features(obj, pending_handles=pending_handles)
+            elif (
+                len(writes) < _ASYNC_WRITE_MIN_SEGMENTS
+                and total_bytes < _ASYNC_WRITE_MIN_BYTES
+            ):
+                written = self._write_on_threads_sync(writes, pending_handles)
+                wrap_shm_features(obj, written=iter(written))
+            else:
+                written = await self._write_on_threads(writes, pending_handles)
+                wrap_shm_features(obj, written=iter(written))
         except BaseException:
             lease.release()
             raise
         return lease
+
+    def _submit_contiguous(
+        self, writes, gate: _PendingHandlesGate
+    ) -> tuple[list[Future], Optional[BaseException]]:
+        # Torch work stays on this thread: on another, it starts an OpenMP pool.
+        # Materialize all contiguous views before submitting so an error on a
+        # later tensor cannot leave earlier threads creating segments after the
+        # caller's cleanup runs.
+        contiguous = [
+            (tensor.contiguous(), precomputed_hash)
+            for tensor, precomputed_hash in writes
+        ]
+        jobs: list[Future] = []
+        submit_error: Optional[BaseException] = None
+        try:
+            for tensor, precomputed_hash in contiguous:
+                jobs.append(
+                    self._executor.submit(
+                        _write_one_segment,
+                        tensor,
+                        precomputed_hash=precomputed_hash,
+                        gate=gate,
+                    )
+                )
+                self._has_worker = True
+        except BaseException as exc:
+            # submit enqueues before starting the first worker. Without one,
+            # the queued item would retain its tensor after we return the
+            # budget. Once a worker exists it can drain late items via the
+            # gate, and cancelling the whole queue would affect other requests.
+            if not self._has_worker and not self._closed:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+                self._executor = self._new_executor()
+            submit_error = exc
+            for job in jobs:
+                job.cancel()
+        return jobs, submit_error
+
+    def _write_on_threads_sync(self, writes, pending_handles: list) -> list:
+        gate = _PendingHandlesGate(pending_handles)
+        try:
+            jobs, submit_error = self._submit_contiguous(writes, gate)
+            if not jobs:
+                if submit_error is not None:
+                    raise submit_error
+                return []
+            if submit_error is not None:
+                for job in jobs:
+                    try:
+                        job.result()
+                    except BaseException:
+                        pass
+                raise submit_error
+            results = []
+            first_error: Optional[BaseException] = None
+            for job in jobs:
+                try:
+                    results.append(job.result())
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+            return results
+        finally:
+            gate.close()
+
+    async def _write_on_threads(self, writes, pending_handles: list) -> list:
+        gate = _PendingHandlesGate(pending_handles)
+        try:
+            jobs, submit_error = self._submit_contiguous(writes, gate)
+            if not jobs:
+                if submit_error is not None:
+                    raise submit_error
+                return []
+            done = asyncio.gather(
+                *(asyncio.wrap_future(job) for job in jobs), return_exceptions=True
+            )
+            cancelled = False
+            while not done.done():
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    # A started job cannot be stopped; its segment must exist in
+                    # pending_handles before the caller cleans up.
+                    cancelled = True
+                    for job in jobs:
+                        job.cancel()
+            results = done.result()
+            if submit_error is not None:
+                raise submit_error
+            if cancelled:
+                raise asyncio.CancelledError
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            return results
+        finally:
+            gate.close()
