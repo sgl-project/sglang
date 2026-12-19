@@ -201,6 +201,8 @@ def _build_server_args(
         ),
         enable_request_header_overrides=envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get(),
         enable_request_decompression=envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get(),
+        mm_family_admission_high_water=envs.SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER.get(),
+        mm_queue_capacity=envs.SGLANG_MM_QUEUE_CAPACITY.get(),
         incremental_streaming_output=get_serving().incremental_streaming_output,
         disaggregation_mode=disaggregation_mode,
         model_config=ext.ModelConfig(
@@ -472,6 +474,7 @@ def _build_metrics_config(ext: ModuleType):
         bucket_e2e_request_latency=obs.bucket_e2e_request_latency,
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
+        mount_metrics_route=obs.metrics_server_port is None,
     )
 
 

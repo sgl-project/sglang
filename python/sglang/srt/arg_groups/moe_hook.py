@@ -36,7 +36,11 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
-from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
+from sglang.srt.utils.device import (
+    get_device_sm,
+    is_gfx1250_supported,
+    is_sm100_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +199,18 @@ def handle_moe_kernel_config(server_args: Any):
             f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
         )
 
+    if view.moe_runner_backend == "flashinfer_prims_ts":
+        architectures = (
+            getattr(model_config_of(server_args).hf_config, "architectures", None) or []
+        )
+        if "ErgoForCausalLM" not in architectures:
+            raise ValueError(
+                "flashinfer_prims_ts returns unweighted permuted routes "
+                "(no_combine=True) and requires a model with a route "
+                "finalizer (ErgoForCausalLM); "
+                f"got architectures={list(architectures)!r}."
+            )
+
     # The runner-driven shared-experts fusion disables moved to the
     # pipeline (arg_groups/overrides.py: _moe_runner_fusion_disable),
     # invoked here at the legacy write slots.
@@ -294,6 +310,19 @@ def validate_flashinfer_megamoe_envs() -> None:
             "SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK="
             f"{decode_tokens} must be below "
             f"SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK={max_tokens}."
+        )
+
+
+def validate_flashinfer_megamoe_w4a4(server_args: Any) -> None:
+    if not model_config_of(server_args).is_fp4_experts:
+        raise ValueError(
+            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
+            "needs an FP4-expert (MXFP4) checkpoint."
+        )
+    if get_device_sm() != 107:
+        raise ValueError(
+            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
+            "needs an SM107 GPU: FlashInfer's MXFP4 x MXFP4 MegaMoE is SM107-only."
         )
 
 
@@ -521,6 +550,8 @@ def handle_a2a_moe(server_args: Any):
                 "FlashInfer MegaMOE currently requires an SM100-family "
                 "CUDA device, or an SM120 device with an FP4-expert checkpoint."
             )
+        if cfg.enable_w4a4_mxfp4_megamoe:
+            validate_flashinfer_megamoe_w4a4(server_args)
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None
             or cfg.speculative_moe_a2a_backend in (None, "none")
