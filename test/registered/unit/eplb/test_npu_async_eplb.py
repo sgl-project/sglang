@@ -1473,6 +1473,24 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertFalse(c.has_dp_vote)
         c.runtime.install.assert_not_called()
 
+    def test_local_completion_is_cached_only_for_the_current_layer(self):
+        c = self._staging()
+        c._layers = (7, 9)
+        c.runtime.order_submissions = False
+        pending = Future()
+        with patch.object(c._executor, "submit", return_value=pending):
+            local = list(c.dp_vote())
+            c.observe_dp_votes([local, [*local[:3], 0, 0]])
+            self.assertFalse(c.poll())
+            with patch.object(c, "_local_ready") as check:
+                self.assertEqual(list(c.dp_vote()), local)
+                check.assert_not_called()
+            c.observe_dp_votes([local, local])
+            self.assertFalse(c.poll())
+        self.assertEqual(c.dp_vote()[2:], (9, 0, 0))
+        pending.set_result(Mock())
+        self.assertEqual(c.dp_vote()[2:], (9, 1, 0))
+
     def test_repeated_ready_votes_still_check_peers_before_install(self):
         c = self._staging()
         local = list(c.dp_vote())

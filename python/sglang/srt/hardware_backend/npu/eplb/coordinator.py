@@ -93,12 +93,12 @@ class AsyncEplbCoordinator:
         self._control, self.runtime, self.timeout = control, runtime, timeout
         self._planning_drain_timeout = planning_drain_timeout
         self.epoch = 0
-        self._enter_phase(Phase.IDLE)
         self._layers: tuple[int, ...] = ()
         self.layers_installed = 0
         self.submission_wait_seconds = 0.0
         self._future: Future[tuple[int, ...]] | Future[WeightWriteback] | None = None
         self._error: BaseException | None = None
+        self._enter_phase(Phase.IDLE)
         self._deadline = 0.0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eplb")
         self._closed = False
@@ -119,11 +119,12 @@ class AsyncEplbCoordinator:
     ) -> None:
         self.phase = phase
         self._vote_layer = layer
-        # Between forwards the scheduler may gather many times. Idle ranks
-        # and unanimously ready ranks repeat the same vote until poll().
-        # Cache plain integers to match the rows returned by tolist().
+        # Planning and staging each own one future. Once it succeeds, local
+        # readiness cannot change until the next phase, even if peers lag.
+        self._awaiting_local_vote = self.active
         if ready is None:
-            ready = self.active
+            ready = self._awaiting_local_vote
+            failed = self._error is not None
         self._stable_vote = (
             self.epoch,
             phase.value,
@@ -132,6 +133,10 @@ class AsyncEplbCoordinator:
             int(failed),
         )
         self._stable_row = list(self._stable_vote)
+        # Only these phases consume a decision at the next forward.
+        self._unanimous_result = (
+            (ready, failed) if self.active or phase is Phase.SNAPSHOT else None
+        )
 
     @property
     def active(self) -> bool:
@@ -210,15 +215,12 @@ class AsyncEplbCoordinator:
 
     def dp_vote(self) -> tuple[int, ...]:
         """Snapshot readiness before the scheduler launches the next forward."""
-        if (
-            self.phase is Phase.IDLE
-            or self._dp_ready == (True, False)
-            or self.phase is Phase.SNAPSHOT
-        ):
-            return self._stable_vote
-        layer = self._vote_layer
-        ready = self.active and self._local_ready(layer)
-        return self.epoch, self.phase, layer, int(ready), int(self._error is not None)
+        if self._awaiting_local_vote:
+            layer = self._vote_layer
+            if not self._local_ready(layer):
+                return self.epoch, self.phase, layer, 0, int(self._error is not None)
+            self._awaiting_local_vote = False
+        return self._stable_vote
 
     def observe_dp_votes(
         self, rows: list[list[int]], *, reduced_from: int | None = None
@@ -233,11 +235,11 @@ class AsyncEplbCoordinator:
             self._fatal(mismatch, None)
         if reduced_from != self.runtime.world_size:
             self._fatal(mismatch, None)
-        if self.phase is Phase.IDLE or self._dp_ready == (True, False):
-            if rows.count(self._stable_row) == len(rows):
-                return
-            if self.phase is Phase.IDLE:
-                self._fatal(mismatch, None)
+        if rows.count(self._stable_row) == len(rows):
+            self._dp_ready = self._unanimous_result
+            return
+        if self.phase is Phase.IDLE:
+            self._fatal(mismatch, None)
         expected = (self.epoch, self.phase, self._vote_layer)
         all_ready, any_error = True, False
         for epoch, phase, layer, ready, error in rows:
@@ -245,7 +247,7 @@ class AsyncEplbCoordinator:
                 self._fatal(mismatch, None)
             all_ready = all_ready and ready
             any_error = any_error or error
-        if self.active or self.phase is Phase.SNAPSHOT:
+        if self._unanimous_result is not None:
             self._dp_ready = (bool(all_ready), bool(any_error))
 
     def _all_ranks_ready(self, layer: int) -> bool:
