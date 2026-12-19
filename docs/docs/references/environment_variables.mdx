@@ -481,6 +481,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_LORA_DUAL_GRAPH` | With the `triton_v2` LoRA backend, also capture a base-only decode CUDA graph next to the adapter graph for every batch size, so adapter-free batches replay the base-only graph. Two graphs per batch size; check the serving command with the `sglang-multi-graph-check` skill before enabling. | `false` |
 | `SGLANG_ZBAL_LOCAL_MEM_SIZE` | Local memory size for the ZBAL (zero-buffer accelerate library) path (NPU only). | `0` |
 | `SGLANG_ZBAL_BOOTSTRAP_URL` | Bootstrap URL for the ZBAL path (NPU only). | `""` |
+| `SGLANG_NPU_PREWARM_PINNED_HOST` | Initialize the native torch_npu pinned-host allocator after target-model loading and before KV/HiCache pool allocation. Requires an explicit positive `pinned_reserve_segment_size_mb` in `PYTORCH_NPU_ALLOC_CONF` at process startup. For the A2 64 MiB recipe, use `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False,pinned_reserve_segment_size_mb:64`. | `false` |
 
 ## Apple Silicon (MLX / MPS)
 
