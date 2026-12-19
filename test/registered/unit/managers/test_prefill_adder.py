@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.prefill import (
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -510,6 +511,80 @@ class TestPrefillAdder(CustomTestCase):
                 req.full_untruncated_fill_ids = list(range(300))
                 _add_req(adder, req)
                 self.assertEqual(req.extend_len, expected)
+
+    def test_qsa_chunk_cuts_land_on_the_compress_ratio_grid(self):
+        # Compressed QSA asserts that every extend's prefix is a whole number of
+        # compress groups. Exact chunk fill bills raw lengths, so a cut's budget
+        # can be off that grid; the cut still lands on it.
+        kv_pool = SimpleNamespace(qsa_compress_ratio=4)
+        scheduler = SimpleNamespace(
+            truncation_align_size=None,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kv_pool),
+        )
+        Scheduler.init_qsa_truncation_align(scheduler)
+        align = scheduler.truncation_align_size
+        self.assertEqual(align, 4)
+        # Radix cache off: no prefix sharing, so exact chunk fill stays on.
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        # ignore_eos requests (sent by bench_serving) take the same cut.
+        for site in ("admission", "ignore_eos"):
+            with (
+                self.subTest(site=site),
+                patch.object(
+                    prefill_admission, "_use_exact_chunk_fill", return_value=True
+                ),
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=102
+                )
+                req = self.create_shared_req(site)
+                req.sampling_params.ignore_eos = site == "ignore_eos"
+                req.full_untruncated_fill_ids = list(range(300))
+                req.origin_input_ids = req.full_untruncated_fill_ids
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=align
+                )
+                self.assertEqual(req.extend_len, 100)
+
+    def test_continuation_cut_by_free_memory_lands_on_the_alignment(self):
+        # The next chunk's prefix starts where a continuation is cut, so a cut
+        # at the free-memory cap lands on the alignment too (compressed QSA
+        # asserts it), and one the floor empties waits. A running decode
+        # reserves 27 tokens of the free pages (page size 4).
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=27)]
+        cases = (
+            # (alignment, free tokens, shortest-prefill-first limit,
+            #  prompt tokens after the prefix, chunk or None to wait)
+            (4, 132, None, 300, 104),  # budget 105: floored onto the grid
+            (4, 132, None, 103, 103),  # the last chunk may end anywhere
+            (4, 28, None, 300, None),  # budget 1: floored to nothing, so it waits
+            # The room kept for shorter requests still leaves one unit; waiting
+            # would keep them out too.
+            (8, 4096, 4, 300, 8),
+        )
+        for align, available, limit, rest, expected in cases:
+            with self.subTest(align=align, available=available, limit=limit):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(running),
+                    page_size=4,
+                    rem_chunk_tokens=16384,
+                )
+                req = self.create_shared_req("continuation")
+                req.prefix_len = 128
+                req.full_untruncated_fill_ids = list(range(128 + rest))
+                chunk_tokens = adder.chunk_budget(req) if limit is None else limit
+                adder.add_chunked_req(req, chunk_tokens, align)
+                if expected is None:
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertTrue(adder.chunked_req_waits)
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_len, expected)
 
     def test_mamba_branch_cut_respects_prefill_alignment(self):
         """A branch below the cut alignment must not admit an empty chunk;

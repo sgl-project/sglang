@@ -1074,6 +1074,9 @@ class PrefillAdder:
             # A cut below the grid waits: the room kept for shorter
             # requests must leave the continuation one grid unit.
             limit = max(limit, self.mamba_chunk_grid)
+        if truncation_align_size is not None:
+            # Likewise for the alignment the cut is floored onto below.
+            limit = max(limit, truncation_align_size)
         _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -1101,6 +1104,11 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        if truncation_align_size is not None and new_len < cand_extend_input_len:
+            # The next chunk's prefix starts at this cut, so it lands on the
+            # alignment, as a new request's cut does; free memory can stop it
+            # anywhere.
+            new_len = new_len // truncation_align_size * truncation_align_size
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
