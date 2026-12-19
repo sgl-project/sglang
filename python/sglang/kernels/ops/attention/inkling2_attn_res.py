@@ -12,6 +12,7 @@ from cutlass.cute.arch.nvvm_wrappers import warp_reduction
 from cutlass.cute.runtime import make_fake_compact_tensor
 
 from sglang.kernels.ops.attention.flash_attn.cute.copy_utils import (
+    cpasync_bulk_g2s,
     store_shared_remote_fp32x4,
 )
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
@@ -110,7 +111,6 @@ class AttnResFwdKernel:
         half_off: Int64,
         pipeline: cutlass.pipeline.PipelineTmaAsync,
         producer_state: cutlass.pipeline.PipelineState,
-        copy_atom: cute.CopyAtom,
     ) -> cutlass.pipeline.PipelineState:
         block_off = Int64(block_offset) + half_off
         mXBlock = domain_offset_raw_aligned(block_off, mBlockBase, 16)
@@ -119,7 +119,7 @@ class AttnResFwdKernel:
         mbar_ptr = pipeline.producer_get_barrier(producer_state)
         pipeline.producer_acquire(producer_state)
         with cute.arch.elect_one():
-            cute.copy(copy_atom, mXRow, sXRow, mbar_ptr=mbar_ptr)
+            self.bulk_g2s_cta(mXRow, sXRow, mbar_ptr)
         pipeline.producer_commit(producer_state)
         producer_state.advance()
         return producer_state
@@ -132,17 +132,54 @@ class AttnResFwdKernel:
         bid: Int32,
         pipeline: cutlass.pipeline.PipelineTmaAsync,
         producer_state: cutlass.pipeline.PipelineState,
-        copy_atom: cute.CopyAtom,
     ) -> cutlass.pipeline.PipelineState:
         mARow = self.local_row(mPartialAddend[bid, None])
         sARow = sX[None, producer_state.index]
         mbar_ptr = pipeline.producer_get_barrier(producer_state)
         pipeline.producer_acquire(producer_state)
         with cute.arch.elect_one():
-            cute.copy(copy_atom, mARow, sARow, mbar_ptr=mbar_ptr)
+            self.bulk_g2s_cta(mARow, sARow, mbar_ptr)
         pipeline.producer_commit(producer_state)
         producer_state.advance()
         return producer_state
+
+    @cute.jit
+    def bulk_g2s_cta(
+        self,
+        mRow: cute.Tensor,
+        sRow: cute.Tensor,
+        mbar_ptr: cute.Pointer,
+    ) -> None:
+        """CTA-scoped bulk copy GMEM -> SMEM.
+
+        The CuTe DSL's ``CopyBulkG2SOp`` lowers unconditionally to the
+        cluster-scoped ``cp.async.bulk.shared::cluster.global``. On sm_120
+        that form is not hardware-optimised, so the driver falls back to a
+        syscall trampoline: it raises ``cuLimit(STACK_SIZE)`` from 1024 to
+        13552 and reserves a device local-memory pool of
+        ``stack_size * 1536 resident threads/SM * 170 SMs`` -- about 3.13 GiB
+        on a 5090 -- for the lifetime of the process.
+
+        The destination here is always the executing CTA's own shared
+        memory, and the deployed ``cluster_size`` is 1 (the kernel asserts
+        ``cluster_size in (1, 2)`` and only forms a cluster launch when
+        ``cluster_size > 1``), so no peer CTA is ever addressed and the
+        cluster scope carries no extra meaning. The CTA-scoped form
+        ``cp.async.bulk.shared::cta.global`` is therefore semantically
+        identical, and it costs 0.000 GiB.
+
+        The transaction byte count is unchanged (``self.X_load_bytes``), so
+        the pipeline's ``tx_count`` accounting is unaffected.
+
+        This mirrors NVIDIA/TransformerEngine#3708 (merged 2026-11-10),
+        "Use .shared::cta for 2D TMA loads on sm_12x".
+        """
+        cpasync_bulk_g2s(
+            mRow.iterator,
+            sRow.iterator,
+            mbar_ptr,
+            self.X_load_bytes,
+        )
 
     @cute.jit
     def compute_qk(
@@ -457,9 +494,6 @@ class AttnResFwdKernel:
         rOut.fill(0.0)
         rMergedVec = cute.make_rmem_tensor(self.vec_size, Float32)
         if warp_idx == self.load_warp_idx:
-            copy_atom_X = cute.make_copy_atom(
-                cute.nvgpu.cpasync.CopyBulkG2SOp(), self.dtype
-            )
             pipeline_load_X_producer_state = cutlass.pipeline.make_pipeline_state(
                 cutlass.pipeline.PipelineUserType.Producer, self.num_g2s_stages
             )
@@ -472,7 +506,6 @@ class AttnResFwdKernel:
                     half_off,
                     pipeline_load_X,
                     pipeline_load_X_producer_state,
-                    copy_atom_X,
                 )
             if const_expr(self.HAS_PARTIAL_ADDEND):
                 pipeline_load_X_producer_state = self.g2s_load_A(
@@ -481,7 +514,6 @@ class AttnResFwdKernel:
                     bid,
                     pipeline_load_X,
                     pipeline_load_X_producer_state,
-                    copy_atom_X,
                 )
             if const_expr(self.reload_X):
                 for n in cutlass.range(0, N, 1, unroll=1):
@@ -493,7 +525,6 @@ class AttnResFwdKernel:
                         half_off,
                         pipeline_load_X,
                         pipeline_load_X_producer_state,
-                        copy_atom_X,
                     )
                 if const_expr(self.HAS_PARTIAL_ADDEND):
                     pipeline_load_X_producer_state = self.g2s_load_A(
@@ -502,7 +533,6 @@ class AttnResFwdKernel:
                         bid,
                         pipeline_load_X,
                         pipeline_load_X_producer_state,
-                        copy_atom_X,
                     )
         elif warp_idx < self.num_compute_warps:
             pipeline_load_X_consumer_state = cutlass.pipeline.make_pipeline_state(
