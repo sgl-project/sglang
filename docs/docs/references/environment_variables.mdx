@@ -343,6 +343,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM` | In pipeline parallel, skip output send/recv when a batch is entirely non-final chunked-prefill requests. | `false` |
 | `SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION` | Kill the whole process group when the scheduler raises an exception. | `false` |
 | `SGLANG_REQUEST_STATE_WAIT_TIMEOUT` | Tokenizer-manager request-state wait timeout (seconds). | `4` |
+| `SGLANG_HICACHE_LPM_COMPUTE_WEIGHT` | On a PD prefill worker with HiCache and LPM scheduling, price each uncached token relative to one outstanding host-hit token. A positive value selects ascending estimated cost. Zero uses longest-prefix ordering. Values must be nonnegative. | `0` |
 
 ## PD Disaggregation (Runtime)
 

@@ -164,7 +164,17 @@ class SchedulePlanner:
             elif p == SchedulePolicy.ROUTING_KEY:
                 return RoutingKeyRanker()
             elif p == SchedulePolicy.LPM:
-                return LpmRanker(priority_sign)
+                weight = envs.SGLANG_HICACHE_LPM_COMPUTE_WEIGHT.get()
+                if weight < 0:
+                    raise ValueError(
+                        "SGLANG_HICACHE_LPM_COMPUTE_WEIGHT must be nonnegative"
+                    )
+                if weight and (
+                    not enable_hierarchical_cache
+                    or get_disagg().disaggregation_mode != "prefill"
+                ):
+                    weight = 0
+                return LpmRanker(priority_sign, compute_weight=weight)
             elif p == SchedulePolicy.DFS_WEIGHT:
                 return DfsWeightRanker(tree_cache)
             elif p == SchedulePolicy.HRRN:
