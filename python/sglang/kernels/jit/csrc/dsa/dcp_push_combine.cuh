@@ -3,6 +3,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/distributed/communicator.cuh>
 #include <sgl_kernel/distributed/ptx.cuh>
@@ -76,7 +77,7 @@ SGL_DEVICE float bf16_hi(uint32_t w) {
 }
 
 SGL_DEVICE uint32_t pack_bf16x2(float lo, float hi) {
-  const __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);
+  const bf16x2_t p = __float22bfloat162_rn(make_float2(lo, hi));
   return *reinterpret_cast<const uint32_t*>(&p);
 }
 
@@ -162,7 +163,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     float lse_max = lse;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, off));
+      lse_max = fmaxf(lse_max, __shfl_xor_sync(device::warp::kFullMask, lse_max, off));
     }
     if (lse_max == -INFINITY) lse_max = 0.f;
     float w = 0.f;
@@ -174,7 +175,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     float weight_sum = 0.f;
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      const float wi = __shfl_sync(0xffffffffu, w, i);
+      const float wi = __shfl_sync(device::warp::kFullMask, w, i);
       weight_sum += wi;
       if (lane < kRowVecs) {
         Vec16 x;
@@ -225,7 +226,7 @@ struct DcpPushCombineKernel {
     CHECK_HOST(push.world_size == kWorldSize) << push.world_size;
     SymbolicSize B = {"batch"}, H = {"num_heads"}, HO = {"local_heads_x_head_dim"};
     SymbolicDevice device;
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
     TensorMatcher({B, H, kHeadDim}).with_strides({-1, -1, 1}).with_dtype<bf16_t>().with_device(device).verify(v);
     TensorMatcher({B, H}).with_strides({-1, -1}).with_dtype<float>().with_device(device).verify(lse);
     TensorMatcher({B, HO}).with_dtype<bf16_t>().with_device(device).verify(out);
