@@ -698,6 +698,10 @@ class OpenAIServingRerank(OpenAIServingBase):
                     )
                 )
 
+            # Validate every backend score before top_n can hide an invalid one.
+            if not math.isfinite(responses[-1].score):
+                raise RuntimeError(f"Non-finite rerank score at index {idx}")
+
         # When top_n is set, nlargest avoids fully sorting the candidate list
         # (O(N log top_n) vs O(N log N)) — meaningful for large rerank batches.
         # Validator (V1RerankReqInput.validate_top_n) guarantees top_n >= 1.

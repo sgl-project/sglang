@@ -288,6 +288,22 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         self.assertEqual(returned[0], {"type": "text", "text": "a cat"})
         self.assertEqual(returned[1]["image_url"]["url"], "http://host/cat.png")
 
+    def test_build_rerank_response_rejects_non_finite_scores(self):
+        for top_n in (None, 1):
+            req = V1RerankReqInput(query="q", documents=["a", "b", "c"], top_n=top_n)
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                scores = [0.75, bad, 0.25]
+                for results in (
+                    scores,
+                    [{"embedding": s} for s in scores],
+                    [{"embedding": [s]} for s in scores],
+                ):
+                    with self.subTest(top_n=top_n, results=results):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "Non-finite rerank score at index 1"
+                        ):
+                            self.handler._build_rerank_response(results, req)
+
     def test_build_rerank_response_top_n(self):
         """Test that top_n limits the number of returned results"""
         req = V1RerankReqInput(
