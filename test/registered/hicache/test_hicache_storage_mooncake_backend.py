@@ -43,7 +43,7 @@ from sglang.test.test_utils import (
     get_gpu_count,
 )
 
-register_cuda_ci(est_time=457, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=421, stage="extra-a", runner_config="2-gpu-large")
 
 
 class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):

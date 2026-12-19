@@ -26,7 +26,7 @@ from sglang.srt.hardware_backend.sail.deep_gemm.kernel_types import (
 )
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDeepGemmMaskedActivationContract(CustomTestCase):

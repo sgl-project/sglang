@@ -17,7 +17,7 @@ from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.utils.common import configure_torch_cuda_env
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=7, stage="base-b", runner_config="2-gpu-large")
 
 
 def _run_rank(rank, rendezvous):

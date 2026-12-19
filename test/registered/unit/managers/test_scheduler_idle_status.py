@@ -12,7 +12,7 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
 )
 from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 class TestSchedulerIdleStatus(CustomTestCase):

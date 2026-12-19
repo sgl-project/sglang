@@ -11,7 +11,7 @@ from sglang.test.kits.attention_unittest.attention_methods.dsa_attention import 
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=240, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(

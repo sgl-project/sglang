@@ -9,7 +9,7 @@ from sglang.test.test_utils import CustomTestCase
 # ci-cost-override: Split the existing base accuracy gate by dataset so each
 # file can be partitioned independently; each now includes a server launch.
 # Conservative initial estimate; live CI timings will calibrate each file.
-register_cuda_ci(est_time=900, stage="base-c", runner_config="2-gpu-gb300")
+register_cuda_ci(est_time=813, stage="base-c", runner_config="2-gpu-gb300")
 
 
 class TestDSV41FlashTP2EP2DSparkMMMUPro(DSV41FlashMMMUProMixin, CustomTestCase):

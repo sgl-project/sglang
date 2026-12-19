@@ -34,8 +34,8 @@ DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 # have a vmm_fd variant, which brings up one more fixture. The vmm_fd two-client
 # class uses one GPU but runs on the 2-GPU runner only, to keep the 1-GPU suite
 # short.
-register_cuda_ci(est_time=800, stage="extra-a", runner_config="2-gpu-large")
-register_cuda_ci(est_time=140, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=833, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=149, stage="extra-a", runner_config="1-gpu-small")
 
 # Capture the client server's logs so test_loaded_via_ipc can assert the IPC
 # load path actually ran (and did not silently fall back to disk).
