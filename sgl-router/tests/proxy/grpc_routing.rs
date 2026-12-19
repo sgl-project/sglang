@@ -9,13 +9,16 @@ use axum::http::{Request as HttpRequest, Response as HttpResponse};
 use futures::future::{ready, BoxFuture, Ready};
 use futures::stream::{self, BoxStream, StreamExt};
 use serde_json::json;
-use sgl_router::config::PolicyKind;
+use sgl_router::config::{AffinityConfig, PolicyKind};
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
-use sgl_router::policies::factory::build_registry_with_defaults;
+use sgl_router::policies::factory::{build_registry, build_registry_with_defaults};
 use sgl_router::policies_reorg::factory::build_resolver;
 use sgl_router::proxy::Proxy;
 use sgl_router::server::app_context::{AppContext, ChatRouting};
-use sgl_router::state::kv_events::KvEventIndex;
+use sgl_router::state::kv_events::{
+    BlockSizeOracle, BlockStored, CacheNamespace, HashTree, KvEventIndex, KvWorkerId,
+    RadixTreePrefixProvider,
+};
 use sgl_router::tokenizer::TokenizerRegistry;
 use sgl_router::workers::{DecodeGate, EngineProfile, WireProtocol, WorkerRegistry};
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
@@ -236,23 +239,14 @@ fn router_ctx(workers: &[(WorkerMode, &str, Option<u16>)]) -> Arc<AppContext> {
     router_ctx_with(workers, false, Proxy::new(Duration::from_secs(5)).unwrap())
 }
 
-/// [`router_ctx`] on the bucket-first (reorg) selection path when `reorg`.
-fn router_ctx_with(
-    workers: &[(WorkerMode, &str, Option<u16>)],
-    reorg: bool,
-    proxy: Proxy,
-) -> Arc<AppContext> {
-    let mut cfg = cache_aware_fixture::config();
-    cfg.model.id = "tiny".into();
-    cfg.model.policy = PolicyKind::RoundRobin;
-    cfg.model.cache_aware = None;
+fn grpc_registry(model: &str, workers: &[(WorkerMode, &str, Option<u16>)]) -> WorkerRegistry {
     let registry = WorkerRegistry::default();
     for &(mode, url, grpc_port) in workers {
         let spec = WorkerSpec {
             id: WorkerId(url.into()),
             url: url.into(),
             mode,
-            model_ids: vec![ModelId("tiny".into())],
+            model_ids: vec![ModelId(model.into())],
             bootstrap_port: (mode == WorkerMode::Prefill).then_some(8998),
             ..Default::default()
         };
@@ -270,6 +264,20 @@ fn router_ctx_with(
             .add_with_cb(spec, Some(Default::default()), profile)
             .unwrap();
     }
+    registry
+}
+
+/// [`router_ctx`] on the bucket-first (reorg) selection path when `reorg`.
+fn router_ctx_with(
+    workers: &[(WorkerMode, &str, Option<u16>)],
+    reorg: bool,
+    proxy: Proxy,
+) -> Arc<AppContext> {
+    let mut cfg = cache_aware_fixture::config();
+    cfg.model.id = "tiny".into();
+    cfg.model.policy = PolicyKind::RoundRobin;
+    cfg.model.cache_aware = None;
+    let registry = grpc_registry(&cfg.model.id, workers);
     if reorg {
         cfg.model.policy = PolicyKind::PowerOfTwo;
     }
@@ -392,6 +400,83 @@ async fn generate_preserves_fields_metadata_and_typed_replies() {
             .code(),
         Code::Unimplemented
     );
+}
+
+#[tokio::test]
+async fn generate_routes_by_cache_namespace() {
+    let engine = |name: &str| {
+        MockEngine::default().stream(
+            "Generate",
+            generate_rpc(&Seen::new(), vec![frame(name, true)]),
+        )
+    };
+    let (a, b) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+    let workers = [
+        (WorkerMode::Plain, a, Some(engine("A").start().await)),
+        (WorkerMode::Plain, b, Some(engine("B").start().await)),
+    ];
+
+    let ids = [1, 2, 3];
+    let tree = Arc::new(HashTree::new());
+    for (url, salt, adapter) in [
+        (a, Some("tenant-b"), None),
+        (a, None, Some("adapter-a")),
+        (b, None, None),
+    ] {
+        // The engine salts the published hashes. The tree derives LoRA keys from the event.
+        let namespace = CacheNamespace {
+            cache_salt: salt.map(str::to_owned),
+            ..Default::default()
+        };
+        tree.store_event(
+            &KvWorkerId::new(url.into(), 0),
+            &BlockStored {
+                block_hashes: namespace.block_hashes(&ids, 1, false),
+                parent_block_hash: None,
+                token_ids: ids.to_vec(),
+                block_size: 1,
+                lora_id: None,
+                lora_name: adapter.map(str::to_owned),
+                cache_salt: namespace.cache_salt,
+                is_bigram: false,
+                medium: Some("GPU".into()),
+            },
+        );
+    }
+
+    let mut cfg = cache_aware_fixture::config();
+    cfg.model.affinity = Some(AffinityConfig {
+        cache_affinity_min_matched_tokens: Some(1),
+        ..Default::default()
+    });
+    let oracle = BlockSizeOracle::new();
+    oracle.try_set(1).unwrap();
+    let policies = build_registry(&cfg, Arc::clone(&tree), Arc::clone(&oracle)).unwrap();
+    let mut ctx = AppContext::new(
+        cfg.clone(),
+        Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
+        Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
+        Arc::new(grpc_registry(&cfg.model.id, &workers)),
+        Arc::new(policies),
+    );
+    ctx.radix_tree_prefix_provider = Some(RadixTreePrefixProvider::new(tree, Arc::clone(&oracle)));
+    ctx.block_size_oracle = oracle;
+    let mut client = serve_grpc(Arc::new(ctx)).await;
+    for streaming in [false, true] {
+        for (body, expected) in [
+            (json!({"input_ids": ids, "cache_salt": "tenant-b"}), "A"),
+            (json!({"input_ids": ids}), "B"),
+            (json!({"input_ids": ids, "lora_path": "adapter-a"}), "A"),
+        ] {
+            let mut request: proto::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
+            request.stream = Some(streaming);
+            assert_eq!(
+                collect(client.generate(request).await).await.unwrap(),
+                [frame(expected, true)],
+                "{body}, stream={streaming}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

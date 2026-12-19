@@ -61,11 +61,13 @@ fn response_status(reply: &proto::GenerateStreamItem) -> Option<StatusCode> {
     )
 }
 
-/// The single prompt and sampling fields used by routing.
+/// The single prompt and request fields used by routing.
 pub struct RoutingView<'a> {
     pub input_ids: Option<&'a [i64]>,
     pub text: Option<&'a str>,
     pub sampling_params: Option<&'a proto::SamplingParams>,
+    pub cache_salt: Option<&'a proto::StringOrList>,
+    pub lora_path: Option<&'a proto::OptionalStringOrList>,
     pub stream: bool,
     pub rid: Option<&'a str>,
     /// Media items the request carries, for the access log.
@@ -140,6 +142,8 @@ impl<'a> TryFrom<&'a proto::GenerateRequest> for RoutingView<'a> {
             input_ids,
             text,
             sampling_params,
+            cache_salt: request.cache_salt.as_ref(),
+            lora_path: request.lora_path.as_ref(),
             stream: request.stream.unwrap_or(false),
             rid,
             media: MediaCounts {
