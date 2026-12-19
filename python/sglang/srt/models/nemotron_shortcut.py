@@ -38,6 +38,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_conv_dim,
     gdp_key_dim,
     gdp_value_dim,
+    resolve_sdsa_indexer_dtype,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.dp_attention import (
@@ -64,6 +65,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -85,7 +87,7 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -417,6 +419,12 @@ class NemotronShortcutIndexer(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("k_proj", prefix),
+        )
+        resolve_sdsa_indexer_dtype(
+            config,
+            k_proj_quantized=not isinstance(
+                self.k_proj.quant_method, UnquantizedLinearMethod
+            ),
         )
 
 
@@ -759,6 +767,20 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(self.residual_readout(streams))
 
 
+def _load_kv_cache_scale(
+    model: nn.Module, name: str, loaded_weight: torch.Tensor
+) -> None:
+    """The checkpoint's NVFP4 KV-cache global scales (`self_attn.k_proj.k_scale`,
+    `self_attn.v_proj.v_scale`), which NVFP4KVCacheMethod reads off the
+    attention layers. Other KV caches run at scale 1."""
+    if get_model().kv_cache_dtype != "nvfp4":
+        return
+    module, _, proj_scale = name.rpartition(".self_attn.")
+    attn = model.get_submodule(f"{module}.self_attn.attn")
+    scale_name = proj_scale.rpartition(".")[2]
+    setattr(attn, scale_name, float(loaded_weight))
+
+
 def _prefill_graph_enabled() -> bool:
     return check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
 
@@ -844,6 +866,12 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         )
         self.logits_processor = LogitsProcessor(text_config)
 
+    @property
+    def layers(self) -> nn.ModuleList:
+        # NVFP4KVCacheMethod.load_scales_from_model reads the decoder layers here;
+        # self.model.layers only exists while the breakable prefill graph is on.
+        return self.model.language_model.layers
+
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.language_model.embed_tokens
 
@@ -909,13 +937,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         is_vision = name.startswith(
             ("model.vision_tower.", "model.multi_modal_projector.")
         )
-        return (
-            (is_vision and not self.has_vision)
-            or ".mtp." in name
-            # NVFP4 KV-cache global scales; an FP8 KV cache runs at scale 1.
-            or name.endswith(".k_scale")
-            or name.endswith(".v_scale")
-        )
+        return (is_vision and not self.has_vision) or ".mtp." in name
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         expert_params_mapping = nemotron_shortcut_expert_params_mapping(
@@ -927,6 +949,9 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         vision_tower_weights = []
         for name, loaded_weight in weights:
             if self._skip_weight(name):
+                continue
+            if name.endswith((".k_scale", ".v_scale")):
+                _load_kv_cache_scale(self, name, loaded_weight)
                 continue
             if name.startswith("model.vision_tower."):
                 vision_tower_weights.append(
