@@ -204,8 +204,7 @@ def test_ties(k):
 @pytest.mark.parametrize("dtype", ["fp32", "bf16"])
 @pytest.mark.parametrize("k", [512, 2048])
 def test_wide_ties(k, dtype):
-    """A rank-k bin wider than the 256-slot tie buffer yields the exact top-k, with no -1 and no higher value lost behind
-    its first 256 elements: one-value rows, wide copies of the k-th value or of +0 / -0, finite and -inf T."""
+    """Wide rank-k bins must yield k valid indices without dropping higher scores beyond the first 256 entries."""
     _requires_sm100()
     run = run_all if dtype == "fp32" else run_bf16
     gen = torch.Generator(device="cuda").manual_seed(13)
@@ -228,10 +227,11 @@ def test_wide_ties(k, dtype):
     # 4096 zeros arrive first, then k - 100 scores above and 200 of a higher value in the zeros' bin
     # (one fp16-code bin of score - T for fp32, one log bin for bf16)
     s = scores[3, :8192]
+    late = 4096 + (k - 100)
     s[:4096] = 0.0
-    s[4096 : 3996 + k] = 5.0
-    s[3996 + k : 4196 + k] = 2.0**-8 if dtype == "fp32" else 2.0**-7
-    s[4196 + k :] = -0.5
+    s[4096:late] = 5.0
+    s[late : late + 200] = 2.0**-8 if dtype == "fp32" else 2.0**-7
+    s[late + 200 :] = -0.5
     thr[3] = -1.0
     run(scores, indices, count, thr, k)
     # T = -inf rows (short rows keep every key)

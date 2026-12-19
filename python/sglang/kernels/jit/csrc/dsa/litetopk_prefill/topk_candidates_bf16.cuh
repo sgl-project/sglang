@@ -77,7 +77,7 @@ struct TopKCandidatesBF16Impl {
   static constexpr uint32_t kNumBins = 32u << (7 - kBinShift);
   static constexpr uint32_t kBinBase = (127 - 16) << (7 - kBinShift);
   static constexpr uint32_t kTieCap = 256;  // one tie key per thread in radix_ties
-  // select_row: row elements per CTA step, one 16 B vector per thread, so its registers stay within the main path's
+  // One 16 B vector per thread limits register pressure in select_row.
   static constexpr uint32_t kRowStep = kVecElems * kBlockSize;
   static_assert(kTopK == 512 || kTopK == 1024 || kTopK == 2048);
   static_assert(kElemsPerThread <= 16);  // one 16-bit mask per class per stage
@@ -449,13 +449,13 @@ struct TopKCandidatesBF16Impl {
 
   // Order keys of this thread's 8 elements of the select_row step at row position `base` (one 16 B vector),
   // re-read from global memory; returns the mask of the elements inside the row.
-  SGL_DEVICE uint32_t load_keys(uint32_t base, uint32_t (&keys)[8]) const {
+  SGL_DEVICE uint32_t load_keys(uint32_t base, uint32_t (&keys)[kVecElems]) const {
     device::AlignedVector<uint32_t, 4> v;
     v.fill(0u);
     if (base + kVecElems * tx < n) v.load(row + base / 2, tx);
     uint32_t valid = 0;
 #pragma unroll
-    for (uint32_t e = 0; e < 8; ++e) {
+    for (uint32_t e = 0; e < kVecElems; ++e) {
       keys[e] = order_key((v[e / 2] >> (16 * (e % 2))) & 0xFFFFu);
       valid |= static_cast<uint32_t>(base + kVecElems * tx + e < n) << e;
     }
@@ -466,7 +466,7 @@ struct TopKCandidatesBF16Impl {
   // tie buffer: radix_ties over the whole row, re-read from global memory each round. Whole CTA, after pass 2.
   SGL_DEVICE void select_row(int32_t* ids) {
     auto& r = smem.radix;
-    uint32_t keys[8];
+    uint32_t keys[kVecElems];
     uint32_t kth = 0, remain = kTopK, total = n;
     r.hist[0][tx] = 0, r.hist[1][tx] = 0;
     if (tx == 0) r.counter = 0;
@@ -478,7 +478,7 @@ struct TopKCandidatesBF16Impl {
       for (uint32_t base = 0; base < n; base += kRowStep) {
         const uint32_t valid = load_keys(base, keys);
 #pragma unroll
-        for (uint32_t e = 0; e < 8; ++e) {
+        for (uint32_t e = 0; e < kVecElems; ++e) {
           // the key bits above `shift` must match the ones fixed by the earlier round
           const bool live = ((valid >> e) & 1u) && (round == 0 || (keys[e] >> (shift + 8)) == (kth >> (shift + 8)));
           if (live) atomicAdd(&hist[(keys[e] >> shift) & 0xFFu], 1u);
@@ -507,7 +507,7 @@ struct TopKCandidatesBF16Impl {
       const uint32_t valid = load_keys(base, keys);
       uint32_t gt_mask = 0, eq_mask = 0;
 #pragma unroll
-      for (uint32_t e = 0; e < 8; ++e) {
+      for (uint32_t e = 0; e < kVecElems; ++e) {
         gt_mask |= static_cast<uint32_t>(keys[e] > kth) << e;
         eq_mask |= static_cast<uint32_t>(keys[e] == kth) << e;
       }
