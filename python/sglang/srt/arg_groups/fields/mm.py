@@ -41,7 +41,7 @@ class Mm(msgspec.Struct):
             "default against the other kernels this GPU runs in a vision model's "
             "first forward, normally the startup warmup, on representative image, "
             "video and window layouts, and per shape bucket switches only to a kernel "
-            "at least 5% faster back to back and no slower on the GPU, also at the "
+            "at least 5 percent faster back to back and no slower on the GPU, also at the "
             "bucket's extremes. A bucket first met later runs the default until the "
             "next start; decisions are kept in SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR. "
             "Multi-rank DP encoders keep the platform default. "
