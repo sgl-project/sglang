@@ -458,17 +458,24 @@ class HiCacheFastFile(HiCacheFile):
             # can outlive an external deletion.
             try:
                 actual_bytes = os.path.getsize(tensor_path)
+                if actual_bytes == value_bytes:
+                    if self._evictor.touch_duplicate(
+                        suffixed,
+                        tensor_path,
+                        value_bytes,
+                        self.metadata_cache.add
+                        if self.metadata_cache is not None
+                        else None,
+                    ):
+                        logger.debug("Key %s already exists. Skipped.", key)
+                        return True, 0
+                    # Lost the race with eviction. Publish through normal admission.
+                    actual_bytes = None
             except FileNotFoundError:
                 actual_bytes = None
             except OSError as exc:
                 logger.error("Failed to stat HiCacheFastFile page %s: %s", key, exc)
                 return False, 0
-            if actual_bytes == value_bytes:
-                logger.debug("Key %s already exists. Skipped.", key)
-                self._evictor.touch(suffixed, tensor_path, size=value_bytes)
-                if self.metadata_cache is not None:
-                    self.metadata_cache.add(suffixed)
-                return True, 0
             if actual_bytes is not None:
                 logger.warning(
                     "Replacing wrong-sized HiCacheFastFile page %s: expected %d bytes, "

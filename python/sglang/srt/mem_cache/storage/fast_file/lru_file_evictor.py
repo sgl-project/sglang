@@ -310,11 +310,40 @@ class LRUFileEvictor:
             except OSError:
                 return
         with self._lock:
-            previous = self._lru.pop(suffixed_key, None)
-            if previous is not None:
-                self._total_bytes -= previous
-            self._lru[suffixed_key] = size
-            self._total_bytes += size
+            self._touch_locked(suffixed_key, size)
+
+    def _touch_locked(self, suffixed_key: str, size: int) -> None:
+        previous = self._lru.pop(suffixed_key, None)
+        if previous is not None:
+            self._total_bytes -= previous
+        self._lru[suffixed_key] = size
+        self._total_bytes += size
+
+    def touch_duplicate(
+        self,
+        suffixed_key: str,
+        tensor_path: str,
+        size: int,
+        on_touch: Optional[Callable[[str], None]],
+    ) -> bool:
+        """Confirm a duplicate and publish its metadata atomically with eviction."""
+        if not self._eviction_enabled:
+            if on_touch is not None:
+                on_touch(suffixed_key)
+            return True
+        with self._lock:
+            # Eviction may have unlinked the page since the writer's stat.
+            # An untracked file may also be a real page we should adopt.
+            if suffixed_key not in self._lru:
+                try:
+                    if os.path.getsize(tensor_path) != size:
+                        return False
+                except FileNotFoundError:
+                    return False
+            self._touch_locked(suffixed_key, size)
+            if on_touch is not None:
+                on_touch(suffixed_key)
+            return True
 
     def forget(self, suffixed_key: str) -> bool:
         """Drop the accounting of a page that is missing or was removed.
