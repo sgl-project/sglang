@@ -240,6 +240,9 @@ void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling
   TORCH_CHECK(output.is_contiguous(), "expect output to be contiguous");
 
   const int64_t token_num = input.size(0);
+  if (token_num == 0) {
+    return;
+  }
   const int64_t topk_num = input.size(1);
   const int64_t hidden_dim = input.size(2);
 

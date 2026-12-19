@@ -695,6 +695,9 @@ torch::Tensor int8_scaled_mm(
   }
 
   torch::Tensor out = torch::empty({mat_a.size(0), mat_b.size(1)}, mat_a.options().dtype(out_dtype));
+  if (mat_a.size(0) == 0) {
+    return out;
+  }
 
   auto sm_version = getSMVersion();
 
