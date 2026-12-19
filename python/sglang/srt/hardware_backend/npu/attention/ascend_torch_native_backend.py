@@ -7,6 +7,16 @@ import torch
 from torch.nn.functional import scaled_dot_product_attention
 
 
+def needs_small_page_sdpa(page_size: int, kv_cache_dtype: torch.dtype) -> bool:
+    # Ascend paged attention requires at least 16 tokens per block. The
+    # reference path gathers individual tokens and needs unquantized KV.
+    return 0 < page_size < 16 and kv_cache_dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    )
+
+
 class AscendTorchNativeAttnBackend:
     def __init__(self):
         pass
@@ -210,6 +220,9 @@ class AscendTorchNativeAttnBackend:
                 query_start_idx : query_start_idx + extend_seq_len_q, :, :
             ]
             start_q, start_kv = end_q, end_kv
+        # The caller may pad the token batch beyond the requests above.
+        if start_q < output.shape[0]:
+            output[start_q:].zero_()
         return output
 
     def run_sdpa_forward_decode(
@@ -330,6 +343,8 @@ class AscendTorchNativeAttnBackend:
             output[start_q:end_q, :, :] = per_req_out
             start_q, start_kv = end_q, end_kv
 
+        if start_q < output.shape[0]:
+            output[start_q:].zero_()
         return output
 
     def support_triton(self):

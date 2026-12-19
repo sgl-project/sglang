@@ -29,6 +29,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
     AscendTorchNativeAttnBackend,
+    needs_small_page_sdpa,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
@@ -669,6 +670,25 @@ class AscendAttnBackend(AttentionBackend):
             self.is_hybrid_swa
             and layer.sliding_window_size is not None
             and layer.sliding_window_size > -1
+        )
+
+    def _use_small_page_sdpa(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        slopes: Optional[torch.Tensor],
+    ) -> bool:
+        # Called after dispatching MLA, sparse, quantized and CP attention.
+        # Native SDPA has no ALiBi input or speculative KV length adjustment.
+        return (
+            needs_small_page_sdpa(self.page_size, self.kv_cache_dtype)
+            and not self.use_alibi
+            and slopes is None
+            and forward_batch.spec_info is None
+            and forward_batch.encoder_lens is None
+            and not layer.is_cross_attention
+            and layer.attn_type == AttentionType.DECODER
+            and not self._is_swa_layer(layer)
         )
 
     @staticmethod
@@ -2987,7 +3007,8 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if self.use_fia:
+            small_page_sdpa = self._use_small_page_sdpa(layer, forward_batch, slopes)
+            if self.use_fia and not small_page_sdpa:
                 if self._can_use_tnd(layer):
                     """FIA supports multi-bs in the current version of CANN"""
                     q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
@@ -3083,7 +3104,7 @@ class AscendAttnBackend(AttentionBackend):
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
-            elif self.use_fa:
+            elif self.use_fa and not small_page_sdpa:
                 from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
@@ -3136,6 +3157,7 @@ class AscendAttnBackend(AttentionBackend):
                     and causal
                     and forward_batch.encoder_lens is None
                     and layer.logit_cap == 0
+                    and not small_page_sdpa
                     and not getattr(self, "use_native_sdpa", False)
                 ):
                     if not self.use_alibi:
@@ -4820,7 +4842,8 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_out
 
-            if self.use_fia:
+            small_page_sdpa = self._use_small_page_sdpa(layer, forward_batch, slopes)
+            if self.use_fia and not small_page_sdpa:
                 if self.forward_metadata.seq_lens_cpu_int is None:
                     actual_seq_len_kv = self.forward_metadata.seq_lens_cpu_list
                 else:
@@ -4863,7 +4886,7 @@ class AscendAttnBackend(AttentionBackend):
                         ],
                         dim=0,
                     )
-            elif self.use_fa:
+            elif self.use_fa and not small_page_sdpa:
                 from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.view(
@@ -4885,7 +4908,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
             # there are some accuracy issues in cross attention scene to use torch_npu._npu_flash_attention_qlens
             # forward_batch.encoder_lens is not None in cross attention scend, we add native attn to solve accuracy issues
-            elif forward_batch.encoder_lens is None and layer.logit_cap == 0:
+            elif (
+                forward_batch.encoder_lens is None
+                and layer.logit_cap == 0
+                and not small_page_sdpa
+            ):
                 query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 num_tokens = query.shape[0]
                 if not self.use_alibi:

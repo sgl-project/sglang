@@ -12,7 +12,7 @@ import msgspec
 import torch
 import torch.distributed as dist
 
-from sglang.srt.configs.model_config import ModelImpl
+from sglang.srt.configs.model_config import AttentionArch, ModelImpl
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     prealloc_symmetric_memory_pool,
 )
@@ -532,6 +532,23 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+def _requires_eager_attention(model_runner: ModelRunner) -> bool:
+    # Ascend's reference SDPA reads sequence lengths on the host. Check the
+    # final page size before creating either runner, including on recapture.
+    if getattr(model_runner, "device", None) != "npu":
+        return False
+
+    from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
+        needs_small_page_sdpa,
+    )
+
+    return (
+        model_runner.model_config.attention_arch == AttentionArch.MHA
+        and not getattr(model_runner.model_config, "use_alibi", False)
+        and needs_small_page_sdpa(model_runner.page_size, model_runner.kv_cache_dtype)
+    )
+
+
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -576,6 +593,9 @@ def capture_prefill_graph(
                 "only 'full' is supported on CPU."
             )
         return result(CPUGraphRunner(model_runner))
+
+    if _requires_eager_attention(model_runner):
+        return result(None if model_runner.is_draft_worker else eager_runner)
 
     if check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
         logger.info(
@@ -839,6 +859,8 @@ def capture_decode_graph(
     if get_model().model_impl.lower() == ModelImpl.MINDSPORE:
         return no_capture
     if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+        return no_capture
+    if _requires_eager_attention(model_runner):
         return no_capture
 
     if getattr(model_runner, "device", None) == "cpu":
