@@ -4489,7 +4489,7 @@ class DeepseekV4Model(nn.Module):
             late_dp_counts = late_layer_dp_counts(
                 forward_batch,
                 (
-                    tail.token_indices.shape[0]
+                    tail.token_indices.shape[0] + (tail.pad_rows if _is_npu else 0)
                     if tail is not None
                     else hidden_states.shape[0]
                 ),
@@ -4653,6 +4653,10 @@ class DeepseekV4Model(nn.Module):
                 return residual, pre, None
             if late_dp_counts is not None and i == self.late_layer_start:
                 saved_dp = enter_late_layer_dp(forward_batch, late_dp_counts)
+                if _is_npu and forward_batch.global_num_token_non_padded is not None:
+                    forward_batch.set_local_num_token_non_padded(
+                        sharded=forward_batch.attn_tp_sequence_sharded
+                    )
                 if self.moe_a2a_backend.is_none():
                     # Full-prefill IDs are not indexed by this rank's tail rows.
                     input_ids_global = (
