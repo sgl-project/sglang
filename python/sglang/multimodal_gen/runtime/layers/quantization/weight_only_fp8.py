@@ -229,14 +229,14 @@ class WeightOnlyFP8ColumnParallelLinear(nn.Module):
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
         output_dim = getattr(param, "output_dim", None)
-        if output_dim is not None:
-            shard_size = param.data.shape[output_dim]
-            loaded_weight = loaded_weight.narrow(
-                output_dim, self.tp_rank * shard_size, shard_size
-            )
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-        assert param.data.shape == loaded_weight.shape
+        loaded_weight = _slice_partitioned_tensor(
+            loaded_weight,
+            param.data.shape,
+            partition_dim=output_dim,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
+            layer_name=type(self).__name__,
+        )
         param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -287,23 +287,15 @@ class WeightOnlyFP8MergedColumnParallelLinear(WeightOnlyFP8ColumnParallelLinear)
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
         output_dim = getattr(param, "output_dim", None)
-        if output_dim is not None:
-            shards = []
-            current_offset = 0
-            for output_size in self.output_sizes:
-                loaded_shard = loaded_weight.narrow(
-                    output_dim, current_offset, output_size
-                )
-                shard_size = output_size // self.tp_size
-                loaded_shard = loaded_shard.narrow(
-                    output_dim, self.tp_rank * shard_size, shard_size
-                )
-                shards.append(loaded_shard)
-                current_offset += output_size
-            loaded_weight = torch.cat(shards, dim=output_dim)
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-        assert param.data.shape == loaded_weight.shape
+        loaded_weight = _slice_merged_tensor(
+            loaded_weight,
+            param.data.shape,
+            partition_dim=output_dim,
+            output_sizes=self.output_sizes,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
+            layer_name=type(self).__name__,
+        )
         param.data.copy_(loaded_weight)
 
 
@@ -374,14 +366,14 @@ class WeightOnlyFP8RowParallelLinear(nn.Module):
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
         input_dim = getattr(param, "input_dim", None)
-        if input_dim is not None:
-            shard_size = param.data.shape[input_dim]
-            loaded_weight = loaded_weight.narrow(
-                input_dim, self.tp_rank * shard_size, shard_size
-            )
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-        assert param.data.shape == loaded_weight.shape
+        loaded_weight = _slice_partitioned_tensor(
+            loaded_weight,
+            param.data.shape,
+            partition_dim=input_dim,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
+            layer_name=type(self).__name__,
+        )
         param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -499,6 +491,102 @@ _WEIGHT_ONLY_FP8_LINEARS = (
 )
 
 
+def _normalize_loaded_shape(
+    loaded_shape: torch.Size, *, allow_scalar: bool
+) -> tuple[int, ...]:
+    if allow_scalar and len(loaded_shape) == 0:
+        return (1,)
+    return tuple(loaded_shape)
+
+
+def _expected_full_shape(
+    local_shape: torch.Size,
+    *,
+    partition_dim: int | None,
+    full_dim_size: int | None,
+) -> tuple[int, ...] | None:
+    if partition_dim is None or full_dim_size is None:
+        return None
+    full_shape = list(local_shape)
+    full_shape[partition_dim] = full_dim_size
+    return tuple(full_shape)
+
+
+def _slice_partitioned_tensor(
+    loaded_weight: torch.Tensor,
+    local_shape: torch.Size,
+    *,
+    partition_dim: int | None,
+    tp_rank: int,
+    tp_size: int,
+    layer_name: str,
+) -> torch.Tensor:
+    if len(loaded_weight.shape) == 0:
+        loaded_weight = loaded_weight.reshape(1)
+    if loaded_weight.shape == local_shape:
+        return loaded_weight
+    full_size = (
+        local_shape[partition_dim] * tp_size
+        if partition_dim is not None and tp_size > 1
+        else None
+    )
+    expected_full = _expected_full_shape(
+        local_shape, partition_dim=partition_dim, full_dim_size=full_size
+    )
+    if expected_full is not None and tuple(loaded_weight.shape) == expected_full:
+        shard_size = local_shape[partition_dim]
+        return loaded_weight.narrow(partition_dim, tp_rank * shard_size, shard_size)
+    raise ValueError(
+        f"Incompatible shape for {layer_name}: "
+        f"local={tuple(local_shape)}, loaded={tuple(loaded_weight.shape)}, "
+        f"tp_size={tp_size}"
+    )
+
+
+def _slice_merged_tensor(
+    loaded_weight: torch.Tensor,
+    local_shape: torch.Size,
+    *,
+    partition_dim: int | None,
+    output_sizes: list[int],
+    tp_rank: int,
+    tp_size: int,
+    layer_name: str,
+) -> torch.Tensor:
+    if len(loaded_weight.shape) == 0:
+        loaded_weight = loaded_weight.reshape(1)
+    if loaded_weight.shape == local_shape:
+        return loaded_weight
+    full_size = sum(output_sizes) if partition_dim is not None and tp_size > 1 else None
+    expected_full = _expected_full_shape(
+        local_shape, partition_dim=partition_dim, full_dim_size=full_size
+    )
+    if expected_full is not None and tuple(loaded_weight.shape) == expected_full:
+        shards = []
+        current_offset = 0
+        for output_size in output_sizes:
+            loaded_shard = loaded_weight.narrow(
+                partition_dim, current_offset, output_size
+            )
+            shard_size = output_size // tp_size
+            loaded_shard = loaded_shard.narrow(
+                partition_dim, tp_rank * shard_size, shard_size
+            )
+            shards.append(loaded_shard)
+            current_offset += output_size
+        return torch.cat(shards, dim=partition_dim)
+    raise ValueError(
+        f"Incompatible shape for {layer_name}: "
+        f"local={tuple(local_shape)}, loaded={tuple(loaded_weight.shape)}, "
+        f"tp_size={tp_size}"
+    )
+
+
+def is_weight_only_fp8_linear(module: nn.Module) -> bool:
+    """Return whether ``module`` is one of the weight-only FP8 linear layers."""
+    return isinstance(module, _WEIGHT_ONLY_FP8_LINEARS)
+
+
 def is_promoted_fp8_linear(module: nn.Module) -> bool:
     """Return whether a weight-only FP8 linear currently caches a dequantized weight."""
     return (
@@ -507,37 +595,138 @@ def is_promoted_fp8_linear(module: nn.Module) -> bool:
     )
 
 
-def fp8_weight_attrs(module: nn.Module) -> dict[str, object]:
-    """Return the loader metadata originally attached to a weight-only FP8 weight."""
-    if isinstance(module, WeightOnlyFP8ColumnParallelLinear):
-        return {"output_dim": 0, "weight_loader": module.weight_loader}
-    if isinstance(module, WeightOnlyFP8RowParallelLinear):
-        return {"input_dim": 1, "weight_loader": module.weight_loader}
-    return {}
+def requires_paired_fp8_weight_update(module: nn.Module) -> bool:
+    """Return whether scale-only updates must be rejected for this FP8 linear.
 
-
-def demote_promoted_fp8_weight(module: nn.Module) -> None:
-    """Restore a promoted weight-only FP8 linear back to an FP8 weight parameter.
-
-    Live weight updates call this once the incoming batch is validated to
-    replace ``module.weight`` so updated FP8 weights and scales load with their
-    original storage dtype and loader metadata, and re-promote on the next
-    eligible forward.
+    Uses the fleet-wide dequant-cache configuration in addition to local
+    promotion state so TP ranks agree on rejection even when free VRAM differs
+    across GPUs.
     """
-    if not is_promoted_fp8_linear(module):
-        return
-    # match _maybe_promote_fp8_weight so the restored parameter is not an inference tensor
-    with torch.inference_mode(False), torch.no_grad():
-        restored = nn.Parameter(
-            torch.empty(
-                module.weight.shape,
-                dtype=FP8_WEIGHT_DTYPE,
-                device=module.weight.device,
-            ),
-            requires_grad=False,
+    return is_promoted_fp8_linear(module) or (
+        isinstance(module, _WEIGHT_ONLY_FP8_LINEARS)
+        and envs.SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE
+        and not module.enable_fused_w8a8
+    )
+
+
+def _fp8_partition_spec(
+    module: nn.Module, kind: str
+) -> tuple[int | None, int | None, bool]:
+    """Return ``(partition_dim, full_dim_size, allow_scalar)`` for a parameter kind."""
+    if isinstance(module, WeightOnlyFP8MergedColumnParallelLinear):
+        if module.tp_size > 1:
+            return 0, sum(module.output_sizes), True
+        return None, None, True
+    if isinstance(module, WeightOnlyFP8ColumnParallelLinear):
+        if module.tp_size > 1:
+            return 0, module.out_features, True
+        return None, None, True
+    if isinstance(module, WeightOnlyFP8RowParallelLinear):
+        if kind == "weight" and module.tp_size > 1:
+            return 1, module.in_features, True
+        return None, None, True
+    return None, None, False
+
+
+def validate_loaded_fp8_tensor(
+    module: nn.Module,
+    kind: str,
+    loaded_weight: torch.Tensor,
+    local_shape: torch.Size | None = None,
+) -> None:
+    """Validate dtype and local-or-full shape for a weight-only FP8 update without allocating."""
+    if kind not in ("weight", "weight_scale"):
+        raise ValueError(f"Unsupported weight-only FP8 parameter kind: {kind!r}")
+    expected_dtype = FP8_WEIGHT_DTYPE if kind == "weight" else module.weight_scale.dtype
+    if not loaded_weight.dtype.is_floating_point:
+        raise ValueError(
+            f"Cannot update {type(module).__name__}.{kind} ({expected_dtype}) "
+            f"from a {loaded_weight.dtype} tensor"
         )
-    attrs = fp8_weight_attrs(module)
-    if attrs:
-        set_weight_attrs(restored, attrs)
-    module.weight = restored
-    module._fp8_dequant_decided = False
+    if local_shape is None:
+        local_shape = (
+            module.weight.shape if kind == "weight" else module.weight_scale.shape
+        )
+    partition_dim, full_dim_size, allow_scalar = _fp8_partition_spec(module, kind)
+    loaded_shape = _normalize_loaded_shape(
+        loaded_weight.shape, allow_scalar=allow_scalar
+    )
+    if loaded_shape == tuple(local_shape):
+        return
+    expected_full = _expected_full_shape(
+        local_shape, partition_dim=partition_dim, full_dim_size=full_dim_size
+    )
+    if expected_full is not None and loaded_shape == expected_full:
+        return
+    raise ValueError(
+        f"Incompatible shape for {type(module).__name__}.{kind}: "
+        f"local={tuple(local_shape)}, loaded={tuple(loaded_weight.shape)}"
+    )
+
+
+def slice_loaded_fp8_tensor(
+    module: nn.Module,
+    kind: str,
+    loaded_weight: torch.Tensor,
+    local_shape: torch.Size | None = None,
+) -> torch.Tensor:
+    """Return the rank-local slice of a weight-only FP8 tensor without double-narrowing."""
+    if local_shape is None:
+        local_shape = (
+            module.weight.shape if kind == "weight" else module.weight_scale.shape
+        )
+    if isinstance(module, WeightOnlyFP8MergedColumnParallelLinear):
+        return _slice_merged_tensor(
+            loaded_weight,
+            local_shape,
+            partition_dim=0,
+            output_sizes=module.output_sizes,
+            tp_rank=module.tp_rank,
+            tp_size=module.tp_size,
+            layer_name=type(module).__name__,
+        )
+    if isinstance(module, WeightOnlyFP8ColumnParallelLinear):
+        return _slice_partitioned_tensor(
+            loaded_weight,
+            local_shape,
+            partition_dim=0,
+            tp_rank=module.tp_rank,
+            tp_size=module.tp_size,
+            layer_name=type(module).__name__,
+        )
+    if isinstance(module, WeightOnlyFP8RowParallelLinear):
+        return _slice_partitioned_tensor(
+            loaded_weight,
+            local_shape,
+            partition_dim=1 if kind == "weight" else None,
+            tp_rank=module.tp_rank,
+            tp_size=module.tp_size,
+            layer_name=type(module).__name__,
+        )
+    if loaded_weight.shape == local_shape:
+        return loaded_weight
+    raise ValueError(
+        f"Incompatible shape for {type(module).__name__}.{kind}: "
+        f"local={tuple(local_shape)}, loaded={tuple(loaded_weight.shape)}"
+    )
+
+
+def update_promoted_fp8_weight_in_place(
+    module: nn.Module, loaded_weight: torch.Tensor
+) -> None:
+    """Rebuild a promoted weight-only FP8 linear's compute-dtype weight in place.
+
+    Preserves ``module.weight`` and its storage address (keeping captured CUDA
+    graphs valid) while bounding temporary memory to a single projection.
+    ``module.weight_scale`` must already hold the target rank-local scales.
+    """
+    local_weight = slice_loaded_fp8_tensor(
+        module, "weight", loaded_weight, module.weight.shape
+    )
+    local_fp8 = local_weight.to(device=module.weight.device, dtype=FP8_WEIGHT_DTYPE)
+    scale = module.weight_scale.data.to(
+        device=module.weight.device, dtype=module.weight.dtype
+    )
+    # copy_ + mul_ matches dequantize_rowwise_fp8_weight without allocating a second matrix
+    module.weight.data.copy_(local_fp8)
+    module.weight.data.mul_(scale.unsqueeze(1))

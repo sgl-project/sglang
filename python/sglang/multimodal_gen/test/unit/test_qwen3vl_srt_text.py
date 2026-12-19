@@ -587,6 +587,65 @@ def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case, bias):
 
 
 @single_rank
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.usefixtures("srt_runtime")
+def test_live_update_rebuilds_promoted_weight_only_fp8_projections_in_place(
+    monkeypatch,
+):
+    monkeypatch.setenv("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE", "1")
+    config = _text_config(1)
+
+    def load(checkpoint):
+        with set_default_torch_dtype(torch.bfloat16):
+            model = Qwen3VLTextModel(config, weight_only_fp8=True).cuda()
+        model.load_weights(checkpoint.items())
+        return model
+
+    torch.manual_seed(0)
+    ref = HFQwen3VLTextModel(config).cuda().to(torch.bfloat16)
+    for param in ref.parameters():
+        param.data.normal_(0, 0.05)
+    old = {name: tensor.clone() for name, tensor in _checkpoint(ref, fp8=True)}
+    with torch.no_grad():
+        for name in (
+            "layers.0.self_attn.q_proj.weight",
+            "layers.0.self_attn.o_proj.weight",
+            "layers.0.mlp.gate_proj.weight",
+        ):
+            ref.state_dict()[name].normal_(0, 0.05)
+    new = dict(_checkpoint(ref, fp8=True))
+    update = {n: t for n, t in new.items() if not torch.equal(t, old[n])}
+
+    live = load(old)
+    embeds, position_ids, _, _ = _inputs(config, deepstack_layers=0)
+    with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
+        before_out = live(
+            inputs_embeds=embeds, position_ids=position_ids
+        ).last_hidden_state.clone()
+
+    promoted = {
+        name: (param, param.data_ptr())
+        for name, param in live.named_parameters()
+        if name.endswith("proj.weight") and param.dtype == torch.bfloat16
+    }
+    assert promoted, "expected CUDA warmup to promote weight-only FP8 projections"
+
+    _load_weights_into_module(live, iter(update.items()))
+    live_params = dict(live.named_parameters())
+    for name, (orig_param, orig_ptr) in promoted.items():
+        assert live_params[name] is orig_param
+        assert live_params[name].data_ptr() == orig_ptr
+        assert live_params[name].dtype == torch.bfloat16
+
+    fresh = load(new)
+    with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
+        got = live(inputs_embeds=embeds, position_ids=position_ids).last_hidden_state
+        want = fresh(inputs_embeds=embeds, position_ids=position_ids).last_hidden_state
+    assert torch.equal(got, want)
+    assert not torch.equal(got, before_out)
+
+
+@single_rank
 @pytest.mark.usefixtures("srt_runtime")
 def test_quantized_layer_check_counts_the_checkpoint_projections():
     # every projection dense inside srt's quantization-aware layers
