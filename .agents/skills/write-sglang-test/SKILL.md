@@ -15,7 +15,7 @@ This skill covers how to write and register a test. Related pages, each the home
 
 ## Steps
 
-1. Name the future diff that would turn each case red ([unit-test-admission](../../../.claude/rules/unit-test-admission.md)). Prefer adding cases to an existing file or launch.
+1. Decide whether the case is admissible ([unit-test-admission](../../../.claude/rules/unit-test-admission.md)); default to no new unit test when the change is straightforward or already covered by integration or E2E tests. Prefer adding cases to an existing file or launch.
 2. Place the file ([Test Placement](#test-placement)).
 3. Pick the model ([Model Selection](#model-selection)), the tier ([Choosing a Tier](#choosing-a-tier)), and the runner ([Choosing a Runner](#choosing-a-runner)).
 4. Write it from a template ([Templates](#templates)), following the [Core Rules](#core-rules).
@@ -105,7 +105,7 @@ cat scripts/ci/runner_configs.yml         # runner_config -> physical runner lab
 
 ## Templates
 
-**Unit test** (no server or engine): use the template in [test/registered/unit/README.md](../../../test/registered/unit/README.md), which also covers stubbing GPU-only imports. Assert the resulting value, state, protocol output, or error, not merely that a mock was called. Test real logic (validation boundaries, state transitions, error paths); skip cases that only check Python itself (an abstract method raises `NotImplementedError`, a dataclass stores its field). Consolidate repetitive cases into parameterized ones. No production code changes in test PRs.
+**Unit test** (no server or engine): use the template in [test/registered/unit/README.md](../../../test/registered/unit/README.md), which also covers stubbing GPU-only imports. Before adding a case, check it against [unit-test-admission](../../../.claude/rules/unit-test-admission.md); default to no unit test when the change is straightforward or already covered by integration or E2E tests. Assert the resulting value, state, protocol output, or error, not merely that a mock was called; skip cases that only check Python itself (an abstract method raises `NotImplementedError`, a dataclass stores its field). Consolidate repetitive cases into parameterized ones. No production code changes in test PRs.
 
 **E2E test** (server needed):
 
@@ -255,7 +255,8 @@ register_cuda_ci(est_time=60, stage="base-b-diffusion-unit", runner_config="1-gp
 
 ## Checklist
 
-- [ ] Every case answers "what future diff turns this red?" ([unit-test-admission](../../../.claude/rules/unit-test-admission.md))
+- [ ] Every case meets [unit-test-admission](../../../.claude/rules/unit-test-admission.md): a bug regression with a concrete failure mechanism, a consistency check or non-trivial invariant, a security boundary, or a clean repo-wide structural rule; no new unit test when the change is straightforward or already covered by integration or E2E tests
+- [ ] No `__new__` constructor bypasses, echoed constants/defaults, mock-call or wiring assertions, AST/source-string code-shape scans, or single-model / niche-hardware cases in `base-a-test-cpu`
 - [ ] Unittest classes inherit `CustomTestCase`. Enabled files invoke `unittest.main()` or propagate the exit status of `pytest.main([__file__])` under the main guard.
 - [ ] `register_*_ci(...)` at module level, on only the backends the test needs, with the smallest model that covers it
 - [ ] Placed as in [Test Placement](#test-placement); logic that needs no server is a unit test
