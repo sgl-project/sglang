@@ -747,6 +747,18 @@ def load_model_from_full_model_state_dict(
                         target_param_name
                     )
 
+        process_weight_on_load = None
+        if not is_fsdp_model and (
+            target_param_name == "weight" or target_param_name.endswith(".weight")
+        ):
+            module_name = target_param_name.rpartition(".")[0]
+            module = model.get_submodule(module_name)
+            process_weight_on_load = getattr(
+                getattr(module, "quant_method", None), "_process_weight_on_load", None
+            )
+        # Offload only after conversion to avoid a full-precision round trip.
+        offload_before_quant = cpu_offload and process_weight_on_load is None
+
         if is_rank_local_fsdp_shard:
             if not isinstance(meta_sharded_param, dist_tensor.DTensor):
                 raise TypeError(
@@ -775,7 +787,7 @@ def load_model_from_full_model_state_dict(
                 device=checkpoint_load_device,
                 dtype=target_dtype,
             )
-            if cpu_offload:
+            if offload_before_quant:
                 sharded_tensor = sharded_tensor.cpu()
         elif not isinstance(meta_sharded_param, dist_tensor.DTensor):
             if replicated_group is not None and uses_replicated_copy(full_tensor):
@@ -848,6 +860,7 @@ def load_model_from_full_model_state_dict(
                             f"param_cls={type(actual_param).__name__}"
                         ) from exc
                     sharded_tensor = temp_param.data
+                    del temp_param
                     if host_spill is not None and spilled is not None:
                         host_spill.seal(
                             target_param_name, meta_sharded_param.shape, target_dtype
@@ -865,7 +878,7 @@ def load_model_from_full_model_state_dict(
             # Therefore:
             # - For non-FSDP models, keep the historical behavior (allow CPU offload).
             # - For FSDP models, do NOT offload non-sharded parameters here.
-            if cpu_offload and not is_fsdp_model:
+            if offload_before_quant and not is_fsdp_model:
                 sharded_tensor = sharded_tensor.cpu()
         else:
             full_tensor = full_tensor.to(
@@ -920,6 +933,19 @@ def load_model_from_full_model_state_dict(
             sharded_sd[target_param_name] = nn.Parameter(
                 sharded_tensor, requires_grad=False
             )
+
+        if process_weight_on_load is not None:
+            module.weight = sharded_sd[target_param_name]
+            process_weight_on_load(module)
+            prefix = f"{module_name}." if module_name else ""
+            for name in ("weight", "weight_scale"):
+                param = getattr(module, name)
+                if cpu_offload:
+                    param.data = param.data.cpu()
+                sharded_sd[f"{prefix}{name}"] = param
+            # The pending state must retain only converted device storage.
+            custom_param_sd.pop(target_param_name)
+        del loaded_tensor, full_tensor, sharded_tensor
 
     model.reverse_param_names_mapping = reverse_param_names_mapping
 
