@@ -1957,6 +1957,102 @@ class TestQwen4StateWire(unittest.TestCase):
                         "decode", [(0x1100, 0x2100, 132), (0x1200, 0x2200, 132)]
                     )
 
+    def test_mla_shared_kv_elision_accepted_by_stride_check_and_send(self):
+        """A shared-KV consumer elided on either peer passes the stride check and
+        moves no bytes; a real stride mismatch is still rejected."""
+        for src_lens, dst_lens, expect_ok in (
+            ([64, 0, 128], [64, 0, 128], True),
+            ([64, 0, 128], [64, 64, 128], True),
+            ([64, 64, 128], [64, 0, 128], True),
+            ([64, 64, 128], [64, 32, 128], False),
+        ):
+            with self.subTest(src_lens=src_lens, dst_lens=dst_lens):
+                manager = _construct_common_kv_manager(
+                    self, manager_cls=MooncakeKVManager, mode=DisaggregationMode.PREFILL
+                )
+                manager.is_mla_backend = True
+                manager.state_strides_validated = set()
+                manager.kv_args = SimpleNamespace(
+                    mla_compression_ratios=None,
+                    prefill_start_layer=0,
+                    kv_data_ptrs=[0x1000, 0x1100, 0x1200],
+                    kv_item_lens=src_lens,
+                    kv_layer_ids=[],
+                    num_draft_entries=1,
+                )
+                reason = manager._state_stride_mismatch(
+                    num_src_entries=3,
+                    num_dst_entries=3,
+                    item_lens=src_lens,
+                    dst_item_lens=dst_lens,
+                    state_type=None,
+                )
+                if not expect_ok:
+                    self.assertIsNotNone(reason)
+                    self.assertIn("item length mismatch", reason)
+                    continue
+                self.assertIsNone(reason)
+                manager.enable_custom_mem_pool = False
+                manager.max_transfer_batch_indices = 0
+                writes = Mock(return_value=0)
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(writes),
+                    kv=[0x1000, 0x1100, 0x1200],
+                    peer_kv=[0x2000, 0x2100, 0x2200],
+                    sessions=("decode",),
+                )
+                with patch(
+                    "sglang.srt.disaggregation.mooncake.conn.get_memory",
+                    return_value=SimpleNamespace(enable_unified_memory=False),
+                ):
+                    ret = manager.send_kvcache(
+                        mooncake_session_id="decode",
+                        prefill_kv_indices=np.array([1], dtype=np.int32),
+                        dst_kv_ptrs=[0x2000, 0x2100, 0x2200],
+                        dst_kv_indices=np.array([2], dtype=np.int32),
+                        executor=None,
+                        dst_kv_item_lens=dst_lens,
+                    )
+                self.assertEqual(ret, 0)
+                writes.assert_called_once_with(
+                    "decode",
+                    [
+                        (0x1000 + 64, 0x2000 + 128, 64),
+                        (0x1200 + 128, 0x2200 + 256, 128),
+                    ],
+                )
+
+    def test_mooncake_dcp_skips_elided_shared_kv_layers(self):
+        manager = SimpleNamespace(
+            kv_args=SimpleNamespace(
+                page_size=64,
+                kv_item_lens=[64 * 16, 0, 64 * 16, 64 * 32],
+                num_draft_entries=1,
+            )
+        )
+        token_lens = MooncakeKVManager.prepare_dcp_token_item_lens(
+            manager, [64 * 16, 64 * 16, 0, 64 * 32 * 2], dst_dcp_size=2
+        )
+        self.assertEqual(token_lens, [16, 0, 0, 32])
+        plan = SimpleNamespace(
+            target_src_token_indices=np.array([0, 1], dtype=np.int64),
+            target_dst_token_indices=np.array([2, 3], dtype=np.int64),
+        )
+        copies = MooncakeKVManager._dcp_target_copies(
+            manager,
+            plan=plan,
+            pack_buffer=None,
+            src_ptrs=[0x1000, 0x2000, 0x3000],
+            token_bytes=token_lens[:3],
+            src_keys=["s0", "s1", "s2"],
+            dst_keys=["d0", "d1", "d2"],
+        )
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(
+            (copies[0].src, copies[0].dst, copies[0].token_bytes), ("s0", "d0", 16)
+        )
+
     def test_dense_shape_keeps_positional_pairing_intact(self):
         """Both peers still publish one entry per layer, so pairing is unchanged.
 
@@ -5179,6 +5275,7 @@ def _construct_common_kv_manager(
     kv_args = SimpleNamespace(
         kv_cache_dtype_str="bfloat16",
         kv_layout=None,
+        watermark_policy=None,
         kv_item_lens=[],
         state_item_lens=[],
         state_types=[],

@@ -39,11 +39,6 @@ _KIMI_K3 = "kimi_k3"
 _SCALA_RADIX_BACKEND = "scala"
 
 
-def requires_pre_capture_kv_sizing(cfg) -> bool:
-    """Whether SCALA requires KV sizing before CUDA graph capture."""
-    return cfg.enable_scala
-
-
 def scala_prefill_bucket_gaps(
     buckets: list[int], *, max_tokens: int
 ) -> list[tuple[int, int]]:

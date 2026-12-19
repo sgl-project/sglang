@@ -766,7 +766,7 @@ test("diffusion builder uses unified single-flow rows, dimension help, resolved 
 
   const headerStart = builderSrc.indexOf("<header>");
   const headerEnd = builderSrc.indexOf("</header>", headerStart);
-  const codeStart = builderSrc.indexOf('<div className="sgd-builder-code">', headerEnd);
+  const codeStart = builderSrc.indexOf('className="sgd-builder-code"', headerEnd);
   assert.ok(headerStart >= 0 && headerEnd > headerStart && codeStart > headerEnd);
   const headerSrc = builderSrc.slice(headerStart, headerEnd);
   assert.match(headerSrc, /className="sgd-builder-output-actions"/);

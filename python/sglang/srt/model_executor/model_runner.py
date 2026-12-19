@@ -213,7 +213,6 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
-    dist_barrier_after_load,
     load_kv_cache_scales,
     load_model_with_memory_saver,
     maybe_downgrade_dtype_for_legacy_gpu,
@@ -224,6 +223,8 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
+    sync_after_load,
+    sync_before_load,
 )
 from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     check_quantized_moe_compatibility,
@@ -249,6 +250,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
     DecodeCudaGraphRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
@@ -389,6 +391,9 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    prefill_cuda_graph_runner: Optional[BaseRunner] = None
+    decode_cuda_graph_runner: Optional[BaseRunner] = None
     # SCALA is off until _init_scala_runtime installs an engine. Class-level
     # defaults, so a runner built without __init__ reads the disabled values.
     scala_runtime = None
@@ -1696,6 +1701,7 @@ class ModelRunner:
                 self.model_config, self.load_config, get_parallel().tp_size
             )
 
+        sync_before_load(model_config=self.model_config, load_config=self.load_config)
         maybe_trigger_remote_instance_nccl_send_group(
             tp_rank=get_parallel().tp_rank,
             load_format=draft_load_format,
@@ -1759,6 +1765,16 @@ class ModelRunner:
             pyt_hooks = PytHooks()
             pyt_hooks.register_hooks(self.model, module_prefix="model")
 
+        with sync_after_load(
+            load_group=self.load_group, deferred=self.startup_weight_load is not None
+        ):
+            self._finish_model_load(
+                tic_total=tic_total, before_avail_memory=before_avail_memory
+            )
+
+    def _finish_model_load(
+        self, *, tic_total: float, before_avail_memory: float
+    ) -> None:
         # Same leaf `configure_kv_cache_dtype` reads: the bag, not the startup
         # record, so the FP8 gate and the pool cannot disagree after an
         # override. (The runner's own stamp is not set yet -- load_model runs
@@ -1817,35 +1833,15 @@ class ModelRunner:
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
-        if self.startup_weight_load is None:
-            dist_barrier_after_load(
-                elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-                tp_rank=get_parallel().tp_rank,
-                is_ep_joiner=get_exec().moe.is_ep_joiner,
-            )
-
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
 
     def finalize_startup_weight_load(self) -> None:
-        """Commit the real weights, then run the post-load barrier.
-
-        The barrier moves here because ``load_model`` returns with sentinel
-        values under overlap, so this is the first point at which "weights are
-        loaded" is true for this rank. It follows the commit and its validation
-        deliberately: a rank that fails to commit must not report readiness. A
-        commit failure is terminal for the process, so peer ranks observe it as
-        a barrier timeout rather than a clean collective abort, which matches
-        the existing startup contract for load failures.
-        """
+        """Report readiness only after replacing and validating the sentinels."""
         assert self.startup_weight_load is not None
-        self.startup_weight_load.finalize()
-        dist_barrier_after_load(
-            elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-            tp_rank=get_parallel().tp_rank,
-            is_ep_joiner=get_exec().moe.is_ep_joiner,
-        )
+        with sync_after_load(load_group=self.load_group):
+            self.startup_weight_load.finalize()
         self.startup_weight_load = None
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:

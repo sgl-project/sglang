@@ -16,7 +16,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-from sglang.srt.arg_groups import overrides
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -756,10 +755,6 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             sorted(source for source, _ in SCALA_STATE_TRANSITIONS),
             sorted(destination for _, destination in SCALA_STATE_TRANSITIONS),
         )
-
-    def test_scala_disables_post_capture_kv_sizing(self):
-        args = SimpleNamespace(enable_scala=True)
-        self.assertFalse(overrides.post_capture_kv_sizing_planned(args))
 
 
 if __name__ == "__main__":

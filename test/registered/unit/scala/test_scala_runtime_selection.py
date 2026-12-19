@@ -19,6 +19,10 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    auto_kv_sizing_candidate,
+    decide_auto_kv_sizing,
+)
 from sglang.srt.arg_groups.cuda_graph_hook import handle_cuda_graph_config
 from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
@@ -33,6 +37,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     enable_breakable_cuda_graph,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.scala.kimi import (
     KIMI_LINEAR_48B_KDA_LAYER_IDS,
     KIMI_LINEAR_48B_MLA_LAYER_IDS,
@@ -132,6 +137,30 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                     patch(f"sglang.srt.arg_groups.cuda_graph_hook.{stage}")
                 )
             handle_cuda_graph_config(args)
+
+    def test_scala_disables_post_capture_kv_sizing(self):
+        """SCALA sizes its pools before capture even when auto sizing is forced."""
+        for enabled in (False, True):
+            with (
+                self.subTest(enable_scala=enabled),
+                override_platform(is_cuda=True),
+                envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(True),
+            ):
+                args = self._args(
+                    qwen_config(),
+                    device="cuda",
+                    enable_scala=enabled,
+                    chunked_prefill_size=128,
+                    cuda_graph_backend_prefill="breakable",
+                    cuda_graph_bs_prefill=[2, 128],
+                    cuda_graph_max_bs_decode=1,
+                )
+                args._model_config.attention_arch = AttentionArch.MHA
+                args.resolve_once()
+                self._handle(args)
+                for decide in (auto_kv_sizing_candidate, decide_auto_kv_sizing):
+                    decision = decide(args)
+                    self.assertEqual(decision.active, not enabled, decision.reason)
 
     def test_kimi_selects_exact_full_decode_graphs_through_capacity(self):
         for capacity in (1, 4, 8):
