@@ -3452,6 +3452,27 @@ def test_swa_match_ignores_tombstones_with_a_request_window(backend, hicache):
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("ring", [False, True])
+def test_swa_window_count_across_a_tombstone(backend, ring):
+    # Path: 12 SWA tokens, a 4-token SWA tombstone, then 6 SWA tokens (window 8).
+    # A per-request SWA ring rebuilds the window, so the tombstone must not
+    # restart the window count; the paged gate still stops at the tombstone.
+    cache, allocator = _swa_cache(backend=backend, ring=ring)
+    indices = allocator.alloc(22)
+    cache.insert(InsertParams(key=_key(list(range(12))), value=indices[:12]))
+    cache.insert(
+        InsertParams(
+            key=_key(list(range(22))),
+            value=indices,
+            prev_prefix_len=12,
+            component_evicted_seqlens={ComponentType.SWA: 16},
+        )
+    )
+    matched = cache.match_prefix(MatchPrefixParams(key=_key(list(range(22)))))
+    assert matched.device_prefix_len == (22 if ring else 12)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("request_window", [False, True])
 def test_swa_host_only_prefix_matches_with_a_request_window(backend, request_window):
     # Without an SWA host pool, a prefix demoted to host keeps no SWA value.

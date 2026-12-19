@@ -325,9 +325,11 @@ class SWAComponent(TreeComponent):
             # HiCache: a host-only tombstone is a valid match boundary too
             # — load_back will restore SWA from host before use.
             if cd.value is None and (match_device_only or cd.host_value is None):
+                if not gates_prefix_match:
+                    # A per-request SWA ring is not stored in tree nodes, so a
+                    # tree hole does not restart the window count.
+                    return node.backuped or not node.evicted
                 state["len"] = 0
-                if not gates_prefix_match and (node.backuped or not node.evicted):
-                    return True
                 return False
             state["len"] += len(node.key)
             return state["len"] >= sliding_window_size
