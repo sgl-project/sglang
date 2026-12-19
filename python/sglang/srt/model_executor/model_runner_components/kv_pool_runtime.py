@@ -7,10 +7,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.srt.arg_groups.overrides import (
-    caller_supplied,
-    post_capture_kv_sizing_plan,
-)
+from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
@@ -64,7 +61,7 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
-    return post_capture_kv_sizing_plan(server_args) and current_platform.is_cuda()
+    return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
 
 
 class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
@@ -98,19 +95,11 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    if caller_supplied(model_runner.server_args, "mem_fraction_static"):
-        headroom_gb = model_runner.pre_model_load_memory * (
-            1 - model_runner.mem_fraction_static
-        )
-        headroom_source = "--mem-fraction-static"
-    else:
-        # The free reading above empties the cache first, so the replays' blocks
-        # are back in it; keep their size plus a fixed margin for the rest.
-        headroom_gb = (
-            model_runner.post_capture_transient_bytes / (1 << 30)
-            + POST_CAPTURE_FIXED_MARGIN_GB
-        )
-        headroom_source = "measured transient + fixed margin"
+    # The free reading empties the cache first; keep the replay growth plus margin.
+    headroom_gb = (
+        model_runner.post_capture_transient_bytes / (1 << 30)
+        + POST_CAPTURE_FIXED_MARGIN_GB
+    )
     base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
     decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
@@ -172,21 +161,19 @@ def compute_post_capture_kv_resize(
     # storage when it is on, but the sampler runs outside the captured
     # graphs, and a borrowed run can still need this measured amount, so it
     # is reserved regardless of the borrowing setting. It is added on top of
-    # whatever headroom_gb already holds at this point (the measured
-    # transient, an explicit --mem-fraction-static, or an activation
-    # reserve): a max() against it here would make this term a no-op
-    # whenever it already holds more than this sampling measurement by
-    # itself, silently leaving the sampler with no more room than before it
-    # was ever measured.
+    # whatever headroom_gb already holds (the measured transient plus the
+    # fixed margin, or an activation reserve): a max() against it would make
+    # this term a no-op whenever that already exceeds the sampling
+    # measurement by itself, leaving the sampler no more room than before.
     sampling_gb = model_runner.sampling_prewarm_result.sampling_headroom_bytes / (
         1 << 30
     )
     headroom_gb += sampling_gb
     logger.info(
-        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from %s, %.2f GB sampling)",
+        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from measured "
+        "transient + fixed margin, %.2f GB sampling)",
         headroom_gb,
         base_headroom_gb,
-        headroom_source,
         sampling_gb,
     )
     if not allocator_expandable_segments():
