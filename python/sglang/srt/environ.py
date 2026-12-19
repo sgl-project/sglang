@@ -2833,6 +2833,11 @@ class Envs:
     # Target-verify rows counted before the re-placement on the verify load.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
+    # Before the KV pool is sized, run every Muse Spark (and DFlash draft) GEMM over every width it can take so no
+    # hipBLASLt code-object shard / JIT kernel is loaded while serving (rocm_muse_spark/code_object_prewarm.py).
+    SGLANG_ROCM_MUSE_PREWARM_CODE_OBJECTS = EnvBool(True)
+    # Muse Spark on ROCm: default --warmups to muse_rocm_eager_prefill (one request per eager prefill width class).
+    SGLANG_ROCM_MUSE_EAGER_WARMUP = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
