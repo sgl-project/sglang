@@ -49,11 +49,13 @@ See [Install → Method 3: Using Docker](../../../docs/get-started/install#metho
 </Accordion>
 
 <Note>
-On RTX 5090, RTX PRO 6000 and DGX Spark, **Verified** covers single-GPU inference with a BF16 KV cache. We tested all 13 Standard and DFlash-2 text recipes with cached checkpoints using both the [source build](https://github.com/sgl-project/sglang/commit/871b8b40bbc70334b8384e1d7f8f60dcc05a7b00) and the [`lmsysorg/sglang:dev-muse-glimmer-15` image](https://github.com/sgl-project/sglang/actions/runs/50404428988) from commit `871b8b40`. Each recipe answered the first 10 GSM8K test questions correctly in both runs. All five DFlash-2 recipes accepted draft tokens.
+**Verified** covers single-GPU runs with cached checkpoints in the [`lmsysorg/sglang:dev-muse-glimmer-15` image](https://github.com/sgl-project/sglang/actions/runs/50404428988) built from [`871b8b40`](https://github.com/sgl-project/sglang/commit/871b8b40bbc70334b8384e1d7f8f60dcc05a7b00). Each configuration answered the same first 10 GSM8K test questions correctly. All DFlash-2 runs accepted draft tokens.
 
-On RTX PRO 6000 and DGX Spark, we also tested **Image / video + text** with the BF16 checkpoint in that Docker image. Standard and DFlash-2 each passed 10 synthetic media checks per GPU, covering image layout, multiple images, video frame order and mixed image–video requests. Each configuration also passed the same 10 GSM8K questions with the vision tower enabled.
+- **B200 and H200** passed with BF16 weights in both modalities, using Standard and DFlash-2. **B200** also passed with NVFP4 weights and either BF16 or NVFP4 target KV for both strategies.
+- **RTX 5090, RTX PRO 6000 and DGX Spark** used BF16 KV. All 13 text recipes also passed on the source build at the same commit.
+- **Image / video + text** passed 10 additional synthetic media checks per BF16 configuration on B200, H200, RTX PRO 6000 and DGX Spark. These covered image layout, multiple images, video frame order and mixed image–video requests.
 
-The B200 BF16 Standard recipe is additionally verified from the Docker image `lmsysorg/sglang:dev-muse-glimmer-15` at the same commit, on both Modality options (sgl-eval 0.1.3 GSM8K, 200 examples: 0.990 text-only, 0.985 with the vision tower loaded).
+In a separate 200-question GSM8K run with sgl-eval 0.1.3 in the same image, B200 BF16 Standard scored 99.0% in text-only mode and 98.5% with the vision tower loaded.
 </Note>
 
 Choose a checkpoint format and a decoding strategy.
@@ -127,7 +129,7 @@ The collection also holds a packed INT4 checkpoint and an ExecuTorch export. Tho
 
 **Request limits.** The RTX 5090 recipes limit concurrency to 16 requests. DFlash-2 uses `--context-length 65536` on both RTX cards and for BF16 on DGX Spark to leave room for CUDA graph capture.
 
-**NVFP4 weights and KV cache.** The NVFP4 recipes use BF16 KV by default. Only the B200 recipes offer the experimental **NVFP4 (4-bit)** cache option. It requires native NVFP4 prefill and `flashinfer-cubin`. Quantizing the target cache saves memory and can affect accuracy. The DFlash-2 assistant keeps its own BF16 KV cache.
+**NVFP4 weights and KV cache.** The NVFP4 recipes use BF16 KV by default. Only the B200 recipes offer the experimental **NVFP4 (4-bit)** cache option. It requires native NVFP4 prefill and `flashinfer-cubin`. Quantizing the target cache saves memory and can affect accuracy. The DFlash-2 assistant keeps its own BF16 KV cache. On H200, keep BF16 KV because SGLang rejects `--kv-cache-dtype nvfp4` at startup.
 
 **GGUF uses Standard decoding.** DFlash-2 cannot rank candidates with the Q4_K target’s quantized output head. The separate [packed INT4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) uses `fractional_q4`, which this SGLang build cannot load.
 

@@ -375,7 +375,7 @@ export const config = {
 
     {
       match: { hw: "b200", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -391,7 +391,7 @@ export const config = {
 
     {
       match: { hw: "b200", variant: "default", quant: "nvfp4", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -405,7 +405,7 @@ export const config = {
 
     {
       match: { hw: "b200", variant: "default", quant: "nvfp4", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -424,7 +424,7 @@ export const config = {
 
     {
       match: { hw: "h200", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -438,7 +438,7 @@ export const config = {
 
     {
       match: { hw: "h200", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
