@@ -23,6 +23,9 @@ import unittest.mock as mock
 from typing import Dict, Optional, Tuple
 
 import torch
+from transformers import OPTConfig
+
+from sglang.test.test_utils import CustomTestCase
 
 
 class _FakeBaseLayerWithLoRA:
@@ -177,6 +180,27 @@ def _probe_model(
             layer.mlp = mlp
         model.model.layers.append(layer)
     return model
+
+
+class TestQKVBufferShapes(CustomTestCase):
+    def test_kv_head_count(self):
+        """OPT-125M omits the KV head count but needs full-width K and V."""
+        dims = dict(hidden_size=768, num_attention_heads=12)
+        opt = OPTConfig(**dims)
+        for config, tp_size, output_width in (
+            (opt, 1, 2304),
+            (opt, 2, 1152),
+            (types.SimpleNamespace(**dims, num_key_value_heads=None), 2, 1152),
+            (types.SimpleNamespace(**dims, num_key_value_heads=4), 2, 640),
+        ):
+            with self.subTest(config=config, tp_size=tp_size):
+                pool = _make_pool(tp_size=tp_size, attn_tp_size=tp_size, moe_tp_size=1)
+                pool.base_hf_config = config
+                expected = {
+                    ("A", "qkv_proj"): (2, 24, 768),
+                    ("B", "qkv_proj"): (2, output_width, 8),
+                }
+                self.assertEqual(_shapes(pool, torch.nn.Module(), expected), expected)
 
 
 class TestShardingGroups(unittest.TestCase):
