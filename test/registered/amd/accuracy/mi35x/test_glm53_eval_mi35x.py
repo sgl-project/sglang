@@ -5,10 +5,10 @@ MI355X / FP8 / low-latency / single-node cell: TP8, DSA tilelang prefill+decode,
 131072 chunked prefill, 0.80 static memory fraction, and a 20-minute watchdog
 for weight loading. No MTP: the cookbook disables speculative decoding on AMD.
 
-The day-0 dashboard (https://rocm.github.io/sglang-ci/day0/) lists MI355X FP8 as
-a recipe cell with no CI behind it. The cookbook ships this cell as
-`verified: false` with no AMD benchmark numbers, so this nightly is also the
-first recurring measurement of it.
+The GLM-5.3 cookbook recipe's MI355X / FP8 cell had no AMD CI test before
+this one. The cookbook ships this cell as `verified: false` with no AMD
+benchmark numbers, so this nightly is also the first recurring measurement
+of it.
 
 GLM-5.3 keeps the GLM-5.2 base architecture (`glm_moe_dsa`, 78 layers, 256
 routed experts) and ships as FP8, so it runs into the hazard the GLM-5.2-FP8
