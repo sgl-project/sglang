@@ -188,6 +188,7 @@ DISAGG_TRANSFER_BACKEND_CHOICES = [
     "mooncake",
     "nixl",
     "ascend",
+    "shm",
     "fake",
     "mori",
     "mooncake_tcp",

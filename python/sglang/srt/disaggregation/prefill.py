@@ -864,6 +864,10 @@ class PrefillBootstrapQueue:
             empty_corrector_context=self.corrector_on_wire,
         )
 
+        if self.transfer_backend == TransferBackend.SHM:
+            from sglang.srt.disaggregation.shm.pages import check_pool
+
+            check_pool(self.token_to_kv_pool)
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,
