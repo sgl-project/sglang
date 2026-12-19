@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from dataclasses import replace
 from queue import Empty, Queue
 
 import numpy as np
@@ -47,11 +48,16 @@ MAX_RANGES_PER_READ = 4096
 
 
 def _storage_suffix(
-    *, rank_replicated: bool, tp_rank: int, attn_cp_rank: int | None, pp_rank: int
+    *,
+    rank_replicated: bool,
+    tp_rank: int,
+    tp_size: int,
+    attn_cp_rank: int | None,
+    pp_rank: int,
 ) -> str:
     parts = []
     if not rank_replicated:
-        parts.append(f"tp{tp_rank}")
+        parts.append(f"tp{tp_rank}of{tp_size}")
     if attn_cp_rank is not None:
         parts.append(f"cp{attn_cp_rank}")
     parts.append(f"pp{pp_rank}")
@@ -65,6 +71,7 @@ def _shared_pool_suffix(
     *,
     tp_shared: bool,
     tp_rank: int,
+    tp_size: int,
     attn_cp_rank: int | None,
     pp_rank: int,
     dcp_sharded: bool,
@@ -73,7 +80,7 @@ def _shared_pool_suffix(
 ) -> str:
     """Key suffix for a pool whose pages are byte-identical across attention TP.
     The versioned shared term keeps it from aliasing an older per-rank object."""
-    parts = ["tpshared_v1" if tp_shared else f"tp{tp_rank}"]
+    parts = ["tpshared_v1" if tp_shared else f"tp{tp_rank}of{tp_size}"]
     if dcp_sharded:
         parts.append(f"dcp{dcp_size}r{dcp_rank}")
     if attn_cp_rank is not None:
@@ -106,6 +113,7 @@ def _storage_sharing(
         name: _shared_pool_suffix(
             tp_shared=name in tp_shared,
             tp_rank=tp_rank,
+            tp_size=tp_size,
             attn_cp_rank=attn_cp_rank,
             pp_rank=pp_rank,
             dcp_sharded=name in dcp_sharded,
@@ -232,6 +240,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
+            tp_size=tp_size,
             attn_cp_rank=key_cp_rank,
             pp_rank=params.pp_rank,
         )
@@ -262,10 +271,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pp_rank = params.pp_rank
         local_suffixes = {
-            name: self.storage.pool_suffixes.get(name, storage_suffix)
-            for name in self.pools
+            name: (
+                pool.indices_from_pool,
+                f"{self.storage.pool_suffixes.get(name, storage_suffix)}_{pool.key_tag}",
+            )
+            for name, pool in self.pools.items()
         }
-        # PP0 probes every stage's keys, so it records each stage's suffixes.
+        # A physical pool (e.g. the last stage's draft) can be absent on PP0.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
@@ -404,18 +416,29 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         keys: list[str] = []
         plans = []
         for index, (rid, transfers) in enumerate(requests):
-            expanded = self.pool_group.resolve_transfers(transfers)
-            kv = next(
-                transfer for transfer in transfers if transfer.name == PoolName.KV
-            )
-            page_keys = list(kv.keys)
-            if not expanded or not page_keys:
+            sources = {t.name: t for t in transfers if t.keys}
+            if PoolName.KV not in sources or any(
+                source not in sources
+                for stage in self.pp_stage_suffixes
+                for source, _ in stage.values()
+            ):
                 continue
+            page_keys = list(sources[PoolName.KV].keys)
             rows = []
             for stage_suffixes in self.pp_stage_suffixes:
-                for transfer in expanded:
+                for name, (source, suffix) in stage_suffixes.items():
+                    logical = sources[source]
+                    transfer = replace(
+                        logical,
+                        name=name,
+                        hit_policy=(
+                            PoolHitPolicy.ALL_PAGES
+                            if source == PoolName.KV
+                            else logical.hit_policy
+                        ),
+                    )
                     component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                        page_keys, transfer, stage_suffixes[transfer.name]
+                        page_keys, transfer, suffix
                     )
                     rows.append((transfer, len(keys)))
                     keys.extend(self.storage._tag_keys(component_keys))
