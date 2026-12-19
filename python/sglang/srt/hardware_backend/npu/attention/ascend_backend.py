@@ -769,6 +769,7 @@ class AscendAttnBackend(AttentionBackend):
             out_cache_loc=forward_batch.out_cache_loc,
             origin_out_cache_loc=getattr(forward_batch, "origin_out_cache_loc", None),
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
+            num_padding=getattr(forward_batch, "num_padding", 0),
         )
 
     def _get_ragged_verify_layout(
@@ -1469,6 +1470,7 @@ class AscendAttnBackend(AttentionBackend):
         out_cache_loc: Optional[torch.Tensor] = None,
         origin_out_cache_loc: Optional[torch.Tensor] = None,
         max_seq_len_host: Optional[int] = None,
+        num_padding: int = 0,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -1613,6 +1615,8 @@ class AscendAttnBackend(AttentionBackend):
                     req_pool_indices=req_pool_indices[:bs],
                     verify_prefix=seq_lens[:bs],
                 )
+                if num_padding:
+                    lens.view(bs, -1)[-num_padding:].zero_()
                 metadata.dcp_spec_seq_lens.copy_(lens)
                 dcp_pages = dcp_spec_block_tables.shape[1]
                 metadata.dcp_spec_block_tables[:, :dcp_pages].copy_(
