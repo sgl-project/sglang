@@ -508,6 +508,34 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
 
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    if cfg.enable_kv_cache_cpu_backup and not cfg.enable_memory_saver:
+        raise ValueError(
+            "--enable-kv-cache-cpu-backup requires --enable-memory-saver, which "
+            "makes the KV cache releasable and resumable."
+        )
+    if cfg.enable_kv_cache_cpu_backup and cfg.disable_radix_cache:
+        raise ValueError(
+            "--enable-kv-cache-cpu-backup keeps the radix cache across the "
+            "release, so it needs one. It is incompatible with "
+            "--disable-radix-cache."
+        )
+    if cfg.enable_kv_cache_cpu_backup and cfg.enable_hierarchical_cache:
+        raise ValueError(
+            "--enable-kv-cache-cpu-backup keeps the KV cache in host memory "
+            "only and is incompatible with --enable-hierarchical-cache, whose "
+            "host tiers it does not back up."
+        )
+    if not cfg.enable_kv_cache_cpu_backup:
+        if cfg.kv_cache_backup_copy_mode != "auto":
+            raise ValueError(
+                "--kv-cache-backup-copy-mode only takes effect together with "
+                "--enable-kv-cache-cpu-backup."
+            )
+        if cfg.kv_cache_backup_release_host_buffer:
+            raise ValueError(
+                "--kv-cache-backup-release-host-buffer only takes effect "
+                "together with --enable-kv-cache-cpu-backup."
+            )
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"

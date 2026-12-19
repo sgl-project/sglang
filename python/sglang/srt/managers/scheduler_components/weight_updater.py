@@ -66,6 +66,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
+from sglang.srt.mem_cache.kv_cache_host_backup import KVCacheHostBackup
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
@@ -81,6 +82,10 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+# Host memory that must stay free for a KV cache backup, as a multiple of the
+# KV cache size. The backup is pinned while other processes may grow too.
+KV_CACHE_BACKUP_HOST_HEADROOM = 1.2
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
 RPC_METHODS = ("save_remote_model", "save_sharded_model")
@@ -143,10 +148,185 @@ class SchedulerWeightUpdaterManager:
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
+    # Whether the last release kept the prefix cache with its KV cache, and
+    # the slots the allocator had free then; the resume compares them.
+    kv_cache_backup_kept: bool = False
+    kv_cache_free_slots: Optional[int] = None
+    kv_cache_host_backup: Any = field(default_factory=KVCacheHostBackup)
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    _warned_kv_cache_backup_unsupported: bool = False
+    # Whether this updater holds the scheduler's batches back because it
+    # released GPU memory; `pause_state` counts the holds, so a release and a
+    # pause request do not unpause each other.
+    _holds_batches_for_release: bool = False
     tp_cpu_group: Any = field(init=False)
+
+    def _kv_cache_cpu_backup_enabled(self) -> bool:
+        scheduler = self.scheduler
+        return scheduler is not None and getattr(
+            scheduler.server_args, "enable_kv_cache_cpu_backup", False
+        )
+
+    def _kv_cache_backup_refusal(self) -> str:
+        """Why the backup must be skipped here; empty when it may run.
+
+        A draft model keeps a second KV cache under the same tag and a PD
+        instance holds slots for transfers in flight; the backup keeps the
+        prefix cache, which must not survive on those servers, so they flush
+        it as before.
+        """
+        if self.draft_worker is not None:
+            return (
+                "speculative decoding keeps a draft KV cache the backup does not cover"
+            )
+        if self.scheduler.disaggregation_mode != DisaggregationMode.NULL:
+            return "a PD instance holds KV slots for transfers in flight"
+        return ""
+
+    def warn_kv_cache_backup_host_memory(self) -> None:
+        """Warn at startup when the KV cache backup will not fit in host memory.
+
+        The pause checks the same headroom again, because other processes may
+        have taken the memory by then; this only reports a deployment that
+        cannot work before anyone waits on it.
+        """
+        if not self._kv_cache_cpu_backup_enabled():
+            return
+        shortage = self._kv_cache_backup_host_memory_shortage()
+        if shortage:
+            logger.warning(
+                "The KV cache backup is enabled, but %s. The next pause will "
+                "flush the prefix cache instead of restoring it.",
+                shortage,
+            )
+
+    def _kv_cache_copies_one_at_a_time(self) -> bool:
+        """Whether the ranks copy the KV cache one rank at a time.
+
+        Device-to-host copies running at the same time from the ranks of one
+        host starve each other on some platforms, 4 GB/s per rank against
+        36 GB/s alone, while on others each rank has its own copy engine and
+        taking turns only makes the pause longer. ``auto`` measures both.
+
+        The turns span the ranks that run a control request together, which is
+        the TP group unless control is broadcast per DP shard; ranks of other
+        shards copy at the same time, so the order only serializes within a
+        shard there.
+        """
+        if self.kv_cache_host_backup.serial_copy is None:
+            self.kv_cache_host_backup.serial_copy = self._measure_kv_cache_copy_order()
+        # A measurement that could not be made leaves the ranks together, the
+        # order that needs the fewest barriers, rather than guessing.
+        return self.kv_cache_host_backup.serial_copy is True
+
+    def _measure_kv_cache_copy_order(self) -> Optional[bool]:
+        """Which order copies faster, or None when it could not be measured."""
+        mode = getattr(
+            getattr(self.scheduler, "server_args", None),
+            "kv_cache_backup_copy_mode",
+            "auto",
+        )
+        if mode != "auto":
+            return mode == "serial"
+        parallel = get_parallel()
+        if parallel.tp_size == 1:
+            return False
+        together = self._time_kv_cache_copy(one_at_a_time=False)
+        separately = self._time_kv_cache_copy(one_at_a_time=True)
+        if together is None or separately is None:
+            logger.warning(
+                "The KV cache copy order could not be measured; the ranks copy "
+                "together."
+            )
+            return None
+        serial = separately < together * 0.8
+        logger.info(
+            "The ranks copy the KV cache %s: %.3f s together, %.3f s one at a time.",
+            "one at a time" if serial else "together",
+            together,
+            separately,
+        )
+        return serial
+
+    def _time_kv_cache_copy(self, one_at_a_time: bool) -> Optional[float]:
+        """Seconds the slowest rank spends copying a probe of its own cache,
+        or None when a rank had nothing to copy or could not copy it.
+
+        Every rank runs the same barriers and the same gather whatever it has
+        to copy: a rank that returns early would leave its peers waiting in
+        them for good.
+        """
+        parallel = get_parallel()
+        elapsed = 0.0
+        valid = True
+        for rank in range(parallel.tp_size if one_at_a_time else 1):
+            if rank == parallel.tp_rank or not one_at_a_time:
+                start = time.perf_counter()
+                try:
+                    valid = self.kv_cache_host_backup.probe()
+                except Exception as error:
+                    logger.error(
+                        "Timing the KV cache copy failed (%r).", error, exc_info=True
+                    )
+                    valid = False
+                elapsed = time.perf_counter() - start
+            control_request_barrier()
+        slowest = max(control_request_all_gather_object(elapsed))
+        if not all(control_request_all_gather_object(valid)):
+            return None
+        return slowest
+
+    def _kv_cache_backup_host_memory_shortage(self) -> str:
+        """Why this rank cannot pin its KV cache backup; empty when it can.
+
+        Pausing the KV cache copies it into memory pinned with cudaMallocHost,
+        and torch_memory_saver exits the process when that allocation fails.
+        """
+        from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+
+        gb = 1024**3
+        required_bytes = int(
+            self.tp_worker.model_runner.token_to_kv_pool.mem_usage * gb
+        )
+        if required_bytes <= 0:
+            return ""
+        # The buffer of an earlier pause is already paid for: the next pause
+        # takes no host memory, so it must not be refused for the memory the
+        # first one pinned.
+        if self.kv_cache_host_backup.pinned_bytes() >= required_bytes:
+            return ""
+        try:
+            available_bytes = host_memory_headroom_bytes()
+        except (OSError, RuntimeError):
+            # Unknown headroom: let the pause try.
+            return ""
+        if available_bytes >= required_bytes * KV_CACHE_BACKUP_HOST_HEADROOM:
+            return ""
+        return (
+            f"backing up the KV cache takes {required_bytes / gb:.1f} GB of pinned "
+            f"host memory, or {required_bytes * KV_CACHE_BACKUP_HOST_HEADROOM / gb:.1f} "
+            f"GB with headroom, but only {available_bytes / gb:.1f} GB is available"
+        )
+
+    def _discard_kv_cache_backup(self, reason: str, error: BaseException) -> None:
+        logger.error(
+            "%s (%r); the prefix cache is flushed instead.",
+            reason,
+            error,
+            exc_info=True,
+        )
+        try:
+            self.kv_cache_host_backup.discard()
+        except Exception as discard_error:
+            logger.error("Dropping the KV cache backup failed (%r).", discard_error)
+
+    def _kv_cache_free_slots(self) -> Optional[int]:
+        """The slots the allocator has free, or None when it cannot tell."""
+        allocator = getattr(self.scheduler, "token_to_kv_pool_allocator", None)
+        available_size = getattr(allocator, "available_size", None)
+        return None if available_size is None else int(available_size())
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
@@ -557,6 +737,24 @@ class SchedulerWeightUpdaterManager:
             [count for count, _ in outcomes],
         )
 
+    def _hold_batches_while_released(self) -> None:
+        """Keep new batches off the released allocations until they are mapped
+        again. A request that arrives while the release runs would otherwise be
+        scheduled as soon as the release returns, and fault on the unmapped
+        memory: the release takes seconds when it backs the KV cache up.
+        """
+        scheduler = self.scheduler
+        if scheduler is None or self._holds_batches_for_release:
+            return
+        self._holds_batches_for_release = True
+        scheduler.pause_state.hold()
+
+    def _let_held_batches_go(self) -> None:
+        if not self._holds_batches_for_release:
+            return
+        self._holds_batches_for_release = False
+        self.scheduler.pause_state.unhold()
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
         idle = self.is_fully_idle(
@@ -578,8 +776,10 @@ class SchedulerWeightUpdaterManager:
 
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
+        message = "Success"
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
+            enabled = self._kv_cache_cpu_backup_enabled()
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.
                 assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
@@ -593,9 +793,155 @@ class SchedulerWeightUpdaterManager:
                         queue.release_memory_occupation()
             # A retraction backup may still read the KV arena on the device.
             torch.get_device_module().synchronize()
+            refusal = self._kv_cache_backup_refusal() if enabled else ""
+            if enabled:
+                # A rank that refuses alone would skip the barriers below and
+                # leave its peers in them, so the ranks agree on the verdict.
+                refusal = next(
+                    (
+                        answer
+                        for answer in control_request_all_gather_object(refusal)
+                        if answer
+                    ),
+                    "",
+                )
+            if enabled and refusal and not self._warned_kv_cache_backup_unsupported:
+                self._warned_kv_cache_backup_unsupported = True
+                logger.warning(
+                    "The KV cache is not backed up because %s; the prefix cache "
+                    "is flushed instead.",
+                    refusal,
+                )
+            if enabled and refusal:
+                message = (
+                    f"The KV cache was not backed up because {refusal}; the "
+                    "prefix cache was flushed."
+                )
+            kept = False
+            shortage = ""
+            if enabled and not refusal:
+                # The headroom check cannot see what the other ranks of this
+                # host are about to pin, so it is a warning rather than a
+                # gate: the release goes on without the backup, as it does when
+                # the pinning itself fails, instead of leaving the memory
+                # released and the trainer waiting for it.
+                shortage = self._kv_cache_backup_host_memory_shortage()
+                # Every rank runs this gather, so one rank's verdict holds on
+                # all of them and they take the same path below.
+                shortage = next(
+                    (
+                        answer
+                        for answer in control_request_all_gather_object(shortage)
+                        if answer
+                    ),
+                    "",
+                )
+                if shortage:
+                    logger.warning(
+                        "The KV cache is not backed up because %s; the prefix "
+                        "cache is flushed instead.",
+                        shortage,
+                    )
+                    message = (
+                        f"The KV cache was not backed up because {shortage}; "
+                        "the prefix cache was flushed."
+                    )
+            if enabled and not refusal and not shortage:
+                # One pinned buffer for the whole cache: torch_memory_saver's
+                # per-allocation backup spends most of the pause pinning it.
+                pool = self.tp_worker.model_runner.token_to_kv_pool
+                try:
+                    # Pinning is host work, so the ranks do it together.
+                    saved = self.kv_cache_host_backup.reserve(pool)
+                except Exception as error:
+                    # Nothing was paused yet, so the release goes on without
+                    # the backup.
+                    logger.error(
+                        "Pinning the KV cache backup failed (%r); the prefix "
+                        "cache is flushed instead.",
+                        error,
+                        exc_info=True,
+                    )
+                    saved = False
+                # A rank that could not pin makes the others skip its copy:
+                # they agree here, before anyone spends the bandwidth. The
+                # gather runs whatever this rank pinned: a rank that skipped it
+                # would leave its peers waiting in it for good.
+                saved = all(control_request_all_gather_object(saved)) and saved
+                # The ranks may take turns copying: see
+                # _kv_cache_copies_one_at_a_time.
+                parallel = get_parallel()
+                try:
+                    # Nothing to copy, so nothing to measure either: a probe
+                    # on a pool that cannot be backed up only costs barriers.
+                    one_at_a_time = saved and self._kv_cache_copies_one_at_a_time()
+                except Exception as error:
+                    logger.error(
+                        "Choosing the KV cache copy order failed (%r); the "
+                        "ranks copy together.",
+                        error,
+                        exc_info=True,
+                    )
+                    one_at_a_time = False
+                for rank in range(parallel.tp_size if one_at_a_time else 1):
+                    if (rank == parallel.tp_rank or not one_at_a_time) and saved:
+                        try:
+                            saved = self.kv_cache_host_backup.save(pool)
+                        except Exception as error:
+                            saved = False
+                            # Still reach this turn's barrier: the other ranks
+                            # wait in it for their own turn.
+                            self._discard_kv_cache_backup(
+                                "Copying the KV cache to its backup failed", error
+                            )
+                    control_request_barrier()
+                # A rank that kept its tree while a peer flushed would match a
+                # prefix the peer recomputes, so the ranks agree here as well.
+                every_rank = all(control_request_all_gather_object(saved))
+                saved = saved and every_rank
+                if saved:
+                    # The tree, the allocators and the requests' prefix indices
+                    # stay as they are: the resume puts the KV of their slots
+                    # back byte for byte, so they keep referring to valid
+                    # cache whatever the tree cache is. Only the slots the
+                    # allocator has free are remembered, to tell at the resume
+                    # whether anything gave out or took slots meanwhile.
+                    kept = True
+                    self.kv_cache_free_slots = self._kv_cache_free_slots()
+                else:
+                    logger.warning(
+                        "The KV cache cannot be backed up on every rank; "
+                        "release_memory_occupation flushes the prefix cache instead."
+                    )
+                    message = (
+                        "The KV cache was not backed up; the prefix cache was "
+                        "flushed. See the scheduler log for the reason."
+                    )
+            self._hold_batches_while_released()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            # Cannot be refused: its idle gate is the check at the top.
-            self.flush_cache()
+            self.kv_cache_backup_kept = kept
+            if not kept:
+                # A release that skipped the backup, for want of host memory
+                # say, leaves the copy of an earlier one behind: drop it, so
+                # the resume does not spend a copy putting it back for a tree
+                # it flushes anyway.
+                try:
+                    self.kv_cache_host_backup.discard()
+                except Exception as error:
+                    logger.error("Dropping the KV cache backup failed (%r).", error)
+                # Cannot be refused: its idle gate is the check at the top. A
+                # flush that raises anyway must not leave the tree pointing at
+                # the paused KV cache, so the failure is logged and the resume
+                # flushes again.
+                try:
+                    self.flush_cache()
+                except Exception as error:
+                    logger.error(
+                        "Flushing the prefix cache while releasing the KV cache "
+                        "failed (%r); it is flushed again on resume.",
+                        error,
+                        exc_info=True,
+                    )
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
@@ -604,11 +950,13 @@ class SchedulerWeightUpdaterManager:
                 self.tp_worker.model_runner.model
             )
             control_request_barrier()
+            self._hold_batches_while_released()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             sync_graph_pool_reader_events()
+            self._hold_batches_while_released()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
@@ -616,7 +964,7 @@ class SchedulerWeightUpdaterManager:
         # The verdict leaves on return; every peer that received the request must have released by then.
         control_request_barrier()
 
-        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+        return ReleaseMemoryOccupationReqOutput(success=True, message=message)
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         tags = recv_req.tags
@@ -650,6 +998,83 @@ class SchedulerWeightUpdaterManager:
                 with torch.inference_mode():
                     for _, runner in self._select_runners():
                         runner.req_to_token_pool.req_to_token[0].zero_()
+            # The copies back into the cache contend the same way as the ones
+            # out of it, so they keep the order the pause measured.
+            parallel = get_parallel()
+            one_at_a_time = self.kv_cache_host_backup.serial_copy
+            restored = self.kv_cache_backup_kept
+            for rank in range(parallel.tp_size if one_at_a_time else 1):
+                if restored and (rank == parallel.tp_rank or not one_at_a_time):
+                    try:
+                        self.kv_cache_host_backup.restore()
+                    except Exception as error:
+                        # A cache copied back only in part is flushed below;
+                        # this turn's barrier is still met so the other ranks
+                        # get theirs.
+                        self._discard_kv_cache_backup(
+                            "Copying the KV cache back from its backup failed", error
+                        )
+                        restored = False
+                control_request_barrier()
+            # A rank whose copy failed recomputes what its peers match from
+            # their backups, so every rank drops its tree when one could not.
+            # The gather runs on every rank, with or without a copy of its own.
+            restored = all(control_request_all_gather_object(restored)) and restored
+            if restored:
+                free_slots = self._kv_cache_free_slots()
+                moved = (
+                    self.kv_cache_free_slots is not None
+                    and free_slots is not None
+                    and free_slots != self.kv_cache_free_slots
+                )
+                # One rank's allocator moving would leave it matching prefixes
+                # its peers recompute, so every rank drops the tree when one
+                # did. The gather runs on all of them: `restored` came from one.
+                moved = any(control_request_all_gather_object(moved))
+                if moved:
+                    logger.warning(
+                        "The allocator had %s free slots before the release and "
+                        "%s after the resume; the prefix cache is flushed "
+                        "instead of being kept.",
+                        self.kv_cache_free_slots,
+                        free_slots,
+                    )
+                restored = not moved
+            self.kv_cache_backup_kept = False
+            self.kv_cache_free_slots = None
+            flushed = True
+            if not restored:
+                # Released with no backup, or one that could not be put back.
+                # A rank whose tree kept its stale prefixes must not answer
+                # from them while its peers serve, so the ranks agree here too.
+                flushed = self.flush_cache()
+                flushed = all(control_request_all_gather_object(flushed)) and flushed
+            if getattr(
+                getattr(self.scheduler, "server_args", None),
+                "kv_cache_backup_release_host_buffer",
+                False,
+            ):
+                try:
+                    self.kv_cache_host_backup.release()
+                except Exception as error:
+                    logger.error(
+                        "Freeing the KV cache backup host buffer failed (%r).", error
+                    )
+            if not flushed:
+                # The tree still refers to KV that was not restored. A batch
+                # launched now would match those prefixes and read whatever the
+                # remapped cache holds, so the batches stay held until another
+                # resume flushes the tree.
+                logger.error(
+                    "Flushing the prefix cache after the resume failed; new "
+                    "batches stay paused until the resume is retried."
+                )
+                return ResumeMemoryOccupationReqOutput(
+                    success=False,
+                    message="The prefix cache could not be flushed after the "
+                    "resume, so it may refer to KV cache that was not restored. "
+                    "New batches stay paused; retry /resume_memory_occupation.",
+                )
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
@@ -661,6 +1086,9 @@ class SchedulerWeightUpdaterManager:
                     if queue is not None:
                         queue.resume_memory_occupation()
             self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+
+        if not self.offload_tags:
+            self._let_held_batches_go()
 
         return ResumeMemoryOccupationReqOutput()
 

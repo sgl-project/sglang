@@ -107,6 +107,81 @@ Enable memory saver support when launching the server:
 </table>
 {/* python/sglang/srt/managers/io_struct.py#L1393 currently only supports `kv_cache`, `weights` */}
 
+### Keep the KV Cache Across Sleep and Wake Up
+
+By default, releasing the KV cache discards the prefix cache: every prompt is prefilled again after the wake up, however much of it the server had cached before. `--enable-kv-cache-cpu-backup` copies the KV cache to pinned host memory while the server sleeps and copies it back on the wake up. The prefix cache stays in place across the sleep, so the KV it refers to is back byte for byte and the prompts repeat the hit rate they had before.
+
+**Requirements:**
+
+- `--enable-memory-saver`, which makes the KV cache releasable.
+- Free host memory of 1.2 times the KV cache size per rank, checked when the server starts and again at each release that has to pin a new buffer; a buffer that is still pinned from the last release is reused without a check. The memory is pinned only while a backup exists; `--kv-cache-backup-release-host-buffer` frees it after each wake up at the cost of pinning it again at the next sleep.
+- The radix cache: the feature is refused together with `--disable-radix-cache` and with `--enable-hierarchical-cache`. It works with every tree cache, since the tree is not touched.
+
+**Server flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--enable-kv-cache-cpu-backup` | Off | Back up the KV cache to host memory on release and restore it on resume. |
+| `--kv-cache-backup-copy-mode {auto,concurrent,serial}` | `auto` | How the TP ranks copy. `auto` measures both orders once and keeps the faster; `serial` copies one rank at a time, which is faster where the ranks of one host starve each other. The turns are taken within the ranks that run a control request together, the TP group, or the attention TP group of a DP shard when control is broadcast per shard. |
+| `--kv-cache-backup-release-host-buffer` | Off | Free the pinned host buffer after each resume instead of keeping it for the next release. |
+
+**Launch the server:**
+
+```bash
+python -m sglang.launch_server --model-path <model> --tp 2 \
+  --enable-memory-saver --enable-kv-cache-cpu-backup \
+  --admin-api-key <key>
+```
+
+**Use it from a training loop:** the rollout finishes, the trainer asks the server to sleep and takes the GPUs; the trainer then asks it to wake up before the next rollout.
+
+```bash
+# Sleep: KV cache and weights leave the GPUs, the KV cache is copied to host memory.
+curl -s -X POST http://127.0.0.1:30000/release_memory_occupation \
+  -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
+  -d '{"tags": ["kv_cache", "weights"]}'
+```
+
+```text Output
+null
+```
+
+The call answers `null` once every rank has released. The scheduler log then says whether the KV cache was backed up:
+
+```text
+Backed up 9.4 GiB of KV cache into pinned host memory in 0.28 s.
+```
+
+```bash
+# Wake up: the GPUs get the KV cache and the weights back.
+curl -s -X POST http://127.0.0.1:30000/resume_memory_occupation \
+  -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
+  -d '{"tags": ["kv_cache", "weights"]}'
+```
+
+```text Output
+null
+```
+
+A prompt that was served before the sleep keeps its cache hit afterwards:
+
+```bash
+curl -s http://127.0.0.1:30000/generate -H "Content-Type: application/json" \
+  -d '{"text": "<the same prompt as before the sleep>", "sampling_params": {"max_new_tokens": 32}}' | jq '.meta_info.cached_tokens'
+```
+
+```text Output
+7490
+```
+
+**When the backup does not happen:** the release still succeeds and the prefix cache is flushed as without the flag. The scheduler log gives the reason, and the service keeps serving:
+
+- Speculative decoding, a PD instance, or a pool with buffers the backup does not cover.
+- A rank could not pin its host buffer, or copy the cache.
+- The allocator's free slots changed between the release and the resume, so the prefix cache is flushed at the resume rather than trusted.
+
+**When a release or a resume fails:** the endpoint answers with an error instead of dropping the connection, and the server keeps running. A release refused because requests are still running leaves everything as it was; the message says why, and the scheduler log carries the detail. Resume before releasing again. A resume that cannot flush a prefix cache whose KV cache was not restored keeps new batches paused and reports it; the prefixes would otherwise be served from the unset cache. Call `/resume_memory_occupation` again to flush the cache and let the batches go.
+
 ## Open-To-Use Refit Functionality
 
 After training completes each step, rollout engines must be refit with new weights. SGLang supports three refit strategies so you can match your infrastructure style (co-located vs disaggregated) and scaling needs. Each strategy maps to a concrete API with clear request schemas. For a deeper dive into SGLang's weight update utilities, see [RL System Deep Thinking: Weight Update Mechanisms](https://github.com/zhaochenyang20/Awesome-ML-SYS-Tutorial/blob/main/rlhf/sys-design/readme-1-EN.md).

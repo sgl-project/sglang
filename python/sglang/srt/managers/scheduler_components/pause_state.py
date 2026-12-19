@@ -18,6 +18,9 @@ class PauseState:
 
     def __init__(self) -> None:
         self._paused = False
+        # Releases of GPU memory hold the batches back without a pause request:
+        # a batch launched on a released allocation faults.
+        self._holds = 0
         # Received inputs not yet dispatched, in order: a held pause and all after it.
         self._held_inputs: List = []
         # Closed pause windows a later prefill step may still overlap; not busy time.
@@ -26,14 +29,21 @@ class PauseState:
 
     @property
     def paused(self) -> bool:
-        return self._paused
+        return self._paused or self._holds > 0
+
+    def hold(self) -> None:
+        self._holds += 1
+
+    def unhold(self) -> None:
+        self._holds = max(0, self._holds - 1)
 
     def holds_inputs(self) -> bool:
         return bool(self._held_inputs)
 
     def may_launch(self) -> bool:
-        """No new batch while paused or while a pause is held."""
-        return not (self._paused or self._held_inputs)
+        """No new batch while paused, while a pause is held, or while a
+        release holds the memory a batch would run on."""
+        return not (self._paused or self._holds > 0 or self._held_inputs)
 
     def take_inputs(self, received: List, *, stop_at_pause: bool) -> List:
         """Queue `received` after the held inputs and return the ones to dispatch

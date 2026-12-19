@@ -2229,6 +2229,16 @@ class KVCache(abc.ABC):
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
 
+    def kv_backup_tensors(self) -> List[torch.Tensor]:
+        """The device tensors that hold this pool's cache, in copy order.
+
+        Overridden by the pools whose layout the host backup covers. A pool
+        that does not override it is never backed up: its prefix cache is
+        flushed instead of being restored from a copy that may have left a
+        buffer out.
+        """
+        raise NotImplementedError(type(self).__name__)
+
     @abc.abstractmethod
     def __init__(
         self,
@@ -2568,6 +2578,29 @@ def _set_mha_kv_buffer_prefix_valid(
 
 class MHATokenToKVPool(KVCache, MHAKVView):
     _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
+
+    def kv_backup_tensors(self) -> List[torch.Tensor]:
+        if self._kv_fused:
+            # k_buffer and v_buffer are views into these; copying the fused
+            # tensors also covers the padding rows between them.
+            return list(self._kv_fused)
+        tensors: List[torch.Tensor] = []
+        for name in (
+            "k_buffer",
+            "v_buffer",
+            "kv_buffer",
+            "k_scale_buffer",
+            "v_scale_buffer",
+            "native_k_scale_buffer",
+            "native_v_scale_buffer",
+            "dq_k_buffer",
+            "dq_v_buffer",
+        ):
+            value = getattr(self, name, None)
+            if value is None:
+                continue
+            tensors.extend([value] if torch.is_tensor(value) else list(value))
+        return tensors
 
     def __init__(
         self,
@@ -5239,6 +5272,22 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
 
 
 class MLATokenToKVPool(KVCache, MLAKVView):
+    def kv_backup_tensors(self) -> List[torch.Tensor]:
+        tensors: List[torch.Tensor] = []
+        for name in (
+            "kv_buffer",
+            "kv_scale_buffer",
+            "k_scale_buffer",
+            "v_scale_buffer",
+            "native_k_scale_buffer",
+            "native_v_scale_buffer",
+        ):
+            value = getattr(self, name, None)
+            if value is None:
+                continue
+            tensors.extend([value] if torch.is_tensor(value) else list(value))
+        return tensors
+
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
