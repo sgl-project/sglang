@@ -74,30 +74,33 @@ def fmoe_dsr1_l64_output(moe, hidden_states: torch.Tensor) -> Optional[torch.Ten
         return None
     from sglang.kernels.ops.moe import fmoe_dsr1_l64_gfx942 as l64
 
-    gate, experts = moe.gate, moe.experts
+    gate, experts, cfg = moe.gate, moe.experts, getattr(moe, "config", None)
     w1, w2 = experts.w13_weight, experts.w2_weight
+    w1_scale, w2_scale = experts.w13_weight_scale_inv, experts.w2_weight_scale_inv
     bias = gate.e_score_correction_bias
     if (
-        bias is None
-        or bias.dim() != 1
-        or gate.weight.dtype != torch.bfloat16
+        cfg is None
+        or (cfg.n_routed_experts, cfg.num_experts_per_tok) != (256, 8)
+        or (cfg.n_group, cfg.topk_group, cfg.scoring_func) != (8, 4, "sigmoid")
+        or not cfg.norm_topk_prob
+        or getattr(moe, "num_fused_shared_experts", 0) != 1
         or not l64.supported(
-            hidden_states,
-            hidden_states.new_empty(hidden_states.shape[0], gate.weight.shape[0]),
-            w1,
-            w2,
+            hidden_states, gate.weight, bias, w1, w2, w1_scale, w2_scale
         )
     ):
+        return None
+    logits = gate(hidden_states)
+    if not l64.logits_ok(hidden_states, logits):
         return None
     # The kernels read the bias as fp32. Convert on every call: a cached copy would go
     # stale inside captured graphs when the weights are updated in place.
     return l64.fmoe_dsr1_l64(
         hidden_states,
-        gate(hidden_states),
+        logits,
         bias.float(),
         w1,
         w2,
-        experts.w13_weight_scale_inv,
-        experts.w2_weight_scale_inv,
+        w1_scale,
+        w2_scale,
         moe.routed_scaling_factor,
     )

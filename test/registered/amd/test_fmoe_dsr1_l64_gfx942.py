@@ -48,9 +48,20 @@ class _Gate:
         return torch.mm(hidden_states, self.weight.t())
 
 
+_CFG = types.SimpleNamespace(
+    n_routed_experts=256,
+    num_experts_per_tok=8,
+    n_group=8,
+    topk_group=4,
+    scoring_func="sigmoid",
+    norm_topk_prob=True,
+)
+
+
 def _route_truth(logits, bias):
     """Sigmoid scores, 8 groups ranked by their top-2 sum (with bias), top 4 groups,
-    top 8 experts (with bias), weights = unbiased scores renormalized x RSF, then the shared expert."""
+    top 8 experts (with bias), weights = unbiased scores renormalized x RSF, then the shared expert.
+    """
     s = torch.sigmoid(logits.float())
     sc = s + bias.float()
     gs = sc.view(-1, 8, 32).topk(2, dim=-1).values.sum(-1)
@@ -105,6 +116,8 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             (torch.randn(E - 1, device="cuda", generator=gen) * 0.01).bfloat16(),
         )
         cls.moe = types.SimpleNamespace(
+            config=_CFG,
+            num_fused_shared_experts=1,
             gate=cls.gate,
             experts=types.SimpleNamespace(
                 w13_weight=w1s,
@@ -129,7 +142,9 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
     def _ours(self, x):
         out = self.hm.fmoe_dsr1_l64_output(self.moe, x)
         self.assertIsNotNone(out)
-        ws = self.l64._ws(x.device.index, x.shape[0])
+        ws = self.l64._ws(
+            x.device.index, x.shape[0], torch.cuda.current_stream().cuda_stream
+        )
         return out.clone(), ws["ti"].clone(), ws["tw"].clone()
 
     def _stock(self, x, ids, w):
@@ -173,7 +188,9 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
         return out
 
     def test_table_and_switch(self):
-        ex = self.moe.experts
+        ex, g = self.moe.experts, self.gate
+        args = (g.weight, g.e_score_correction_bias, ex.w13_weight, ex.w2_weight)
+        scales = (ex.w13_weight_scale_inv, ex.w2_weight_scale_inv)
         for m, want in (
             (64, True),
             (128, True),
@@ -184,27 +201,36 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             (1, False),
         ):
             x = self._x(3, m)
-            lg = torch.empty(m, E - 1, dtype=torch.bfloat16, device="cuda")
-            self.assertEqual(
-                self.l64.supported(x, lg, ex.w13_weight, ex.w2_weight), want, m
-            )
+            self.assertEqual(self.l64.supported(x, *args, *scales), want, m)
             self.assertEqual(
                 self.hm.fmoe_dsr1_l64_output(self.moe, x) is not None, want, m
             )
         x = self._x(3)
-        self.assertFalse(
-            self.l64.supported(
-                x, torch.empty(M, E - 1, device="cuda"), ex.w13_weight, ex.w2_weight
-            )
-        )
-        self.assertFalse(
-            self.l64.supported(
-                x,
-                torch.empty(M, E - 1, dtype=torch.bfloat16, device="cuda"),
-                self.w1,
-                self.w2,
-            )
-        )
+        w2_bf16 = ex.w2_weight.view(torch.uint8).to(torch.bfloat16)
+        w2_bf16.is_shuffled = True
+        w2_256 = ex.w2_weight[: E - 1]
+        w2_256.is_shuffled = True
+        for name, bad in (
+            ("unshuffled", (args[0], args[1], self.w1, self.w2, *scales)),
+            ("w2 bf16", (*args[:3], w2_bf16, *scales)),
+            ("w2 256 experts", (*args[:3], w2_256, *scales)),
+            ("w1_scale shape", (*args, scales[0][:, :2], scales[1])),
+            ("w2_scale dtype", (*args, scales[0], scales[1].bfloat16())),
+            ("gate fp32", (g.weight.float(), *args[1:], *scales)),
+            ("no bias", (args[0], None, *args[2:], *scales)),
+        ):
+            self.assertFalse(self.l64.supported(x, *bad), name)
+        for field, val in (
+            ("n_group", 1),
+            ("topk_group", 8),
+            ("scoring_func", "softmax"),
+            ("norm_topk_prob", False),
+        ):
+            cfg = types.SimpleNamespace(**{**vars(_CFG), field: val})
+            with mock.patch.object(self.moe, "config", cfg):
+                self.assertIsNone(self.hm.fmoe_dsr1_l64_output(self.moe, x), field)
+        with mock.patch.object(self.moe, "num_fused_shared_experts", 0):
+            self.assertIsNone(self.hm.fmoe_dsr1_l64_output(self.moe, x))
         with mock.patch.object(self.l64, "_launch", wraps=self.l64._launch) as launch:
             self.assertIsNotNone(self.hm.fmoe_dsr1_l64_output(self.moe, x))
             self.assertGreater(launch.call_count, 0)
@@ -244,6 +270,41 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             )
             self.assertLessEqual(err, base_err, (m, seed))
             self.assertLessEqual(rel, base_rel, (m, seed))
+
+    def test_two_streams(self):
+        xs = [self._x(31, M), self._x(32, M)]
+        st = [torch.cuda.Stream(), torch.cuda.Stream()]
+        ref = []
+        for x, s in zip(xs, st):
+            with torch.cuda.stream(s):
+                ref.append(self.hm.fmoe_dsr1_l64_output(self.moe, x).clone())
+            s.synchronize()
+        outs = [None, None]
+        for _ in range(3):
+            for k in (0, 1):
+                with torch.cuda.stream(st[k]):
+                    outs[k] = self.hm.fmoe_dsr1_l64_output(self.moe, xs[k])
+            torch.cuda.synchronize()
+            for k in (0, 1):
+                self.assertTrue(
+                    torch.equal(outs[k].view(torch.int16), ref[k].view(torch.int16)), k
+                )
+        graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+        for k in (0, 1):
+            with torch.cuda.stream(st[k]):
+                self.hm.fmoe_dsr1_l64_output(self.moe, xs[k])
+                with torch.cuda.graph(graphs[k], stream=st[k]):
+                    outs[k] = self.hm.fmoe_dsr1_l64_output(self.moe, xs[k])
+        torch.cuda.synchronize()
+        for _ in range(5):
+            for k in (0, 1):
+                with torch.cuda.stream(st[k]):
+                    graphs[k].replay()
+            torch.cuda.synchronize()
+            for k in (0, 1):
+                self.assertTrue(
+                    torch.equal(outs[k].view(torch.int16), ref[k].view(torch.int16)), k
+                )
 
     def test_python_O(self):
         want = self._ours(self._x(11))[0].cpu()
