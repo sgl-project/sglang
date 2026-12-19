@@ -109,6 +109,8 @@ class WaterfillBalancer:
             topk,
             self.old_experts_per_rank,
             self.world_size,
+            topk_ids.stride(0),
+            topk_ids.stride(1),
             BLOCK_SIZE=BLOCK_SIZE,
         )
         return buf
