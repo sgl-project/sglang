@@ -70,6 +70,16 @@ SGLang supports various environment variables that can be used to configure its 
 
 ## DeepGEMM Configuration (Advanced Optimization)
 
+On NVIDIA Hopper or Blackwell, DeepGEMM can compile kernels during the profiling forwards that FlashInfer uses for autotuning. The elapsed time for that phase can therefore include compilation as well as tuning.
+
+To reduce this overlap when measuring startup, precompile DeepGEMM for your model on the same hardware before launching the server. For example, for DeepSeek-V3 on eight GPUs:
+
+```bash
+python3 -m sglang.compile_deep_gemm --model deepseek-ai/DeepSeek-V3 --tp 8 --trust-remote-code
+```
+
+Use the same model, tensor parallelism, and DeepGEMM cache directory for precompilation and serving. If the two launches run in separate containers, mount the same cache directory for both. Kernels that the precompile run does not cover can still compile at startup.
+
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ENABLE_JIT_DEEPGEMM` | Enable Just-In-Time compilation of DeepGEMM kernels (enabled by default on NVIDIA Hopper (SM90) and Blackwell (SM100) GPUs when the DeepGEMM package is installed; set to `"0"` to disable) | `"true"` |
