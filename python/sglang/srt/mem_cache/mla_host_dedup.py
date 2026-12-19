@@ -218,10 +218,12 @@ class MLAHostDedupBroadcaster:
         """
         is_src = self.is_src if owner is None else owner == self.dedup_rank
         root = {"src": self.src_global_rank} if owner is None else {"group_src": owner}
+        layer_buf = buf_list[layer_id]
+        if layer_buf.shape[0] == 0:
+            return
         n = target.shape[0]
         rows_per_chunk = staging.numel() // elem
         assert rows_per_chunk > 0
-        layer_buf = buf_list[layer_id]
         row_shape = layer_buf.shape[1:]
 
         for start in range(0, n, rows_per_chunk):

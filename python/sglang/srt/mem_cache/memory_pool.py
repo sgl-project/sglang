@@ -34,6 +34,7 @@ from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 import triton
@@ -54,6 +55,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
 )
+from sglang.kernels.ops.kvcache.paged_rows import paged_layout
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
@@ -5242,6 +5244,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
     _backed_view_rows: Optional[int] = None
+    rocm_fp8_cast_on_write = False
 
     def __init__(
         self,
@@ -5259,6 +5262,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         override_kv_cache_dim: Optional[int] = None,
         dcp_replicated: bool = False,
         post_capture_active: bool = False,
+        rocm_fp8_cast_on_write: bool = False,
     ):
         if post_capture_active:
             size = (size + page_size - 1) // page_size * page_size
@@ -5279,6 +5283,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
+        # the write kernel's cast saturates out-of-range values where the torch cast writes NaN
+        self.rocm_fp8_cast_on_write = (
+            rocm_fp8_cast_on_write
+            and is_hip()
+            and not use_dsa
+            and dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        )
         self.dsa_kv_cache_store_fp8 = (
             use_dsa
             and dtype == torch.float8_e4m3fn
@@ -5455,7 +5466,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         kv_data_lens = [
             self.layer_buffer_rows(i) * row_bytes for i in range(self.layer_num)
         ]
-        kv_item_lens = [row_bytes * self.page_size for _ in range(self.layer_num)]
+        kv_item_lens = [
+            0 if self.layer_buffer_rows(i) == 0 else row_bytes * self.page_size
+            for i in range(self.layer_num)
+        ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
     def get_key_buffer(self, layer_id: int):
@@ -5580,15 +5594,35 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             "door means an attention backend took a write path that never "
             "declared which loc space it emits."
         )
+        dst = self.kv_buffer[layer_id - self.start_layer]
+        if (
+            self.rocm_fp8_cast_on_write
+            and cache_k.numel() > 0
+            and cache_k.dtype == torch.bfloat16
+            and cache_k.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
+            and self.qk_rope_head_dim > 0
+            and cache_k.stride(-1) == 1
+            and paged_layout(dst) is None
+            and not get_parallel().dcp_enabled
+        ):
+            # reserved_skip_index=-1: the torch index_put path writes slot 0 too
+            rows = cache_k.reshape(cache_k.shape[0], -1)
+            set_mla_kv_buffer_triton_fp8_quant(
+                dst,
+                loc,
+                rows[:, : self.kv_lora_rank],
+                rows[:, self.kv_lora_rank :],
+                self.dtype,
+                reserved_skip_index=-1,
+            )
+            return
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
 
         if self.store_dtype != self.dtype:
-            self.kv_buffer[layer_id - self.start_layer][loc] = cache_k.view(
-                self.store_dtype
-            )
+            dst[loc] = cache_k.view(self.store_dtype)
         else:
-            self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
+            dst[loc] = cache_k
 
     def _write_mla_kv_buffer(
         self,
@@ -5647,6 +5681,26 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 cache_k_rope,
                 dcp_world_size=world,
                 dcp_rank=rank,
+            )
+        elif (
+            self.rocm_fp8_cast_on_write
+            and cache_k_nope.dtype == torch.bfloat16
+            and cache_k_rope is not None
+            and cache_k_rope.dtype == torch.bfloat16
+            and cache_k_rope.numel() > 0
+            # The cast kernel takes row strides, but not column strides.
+            and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
+            and paged_layout(dst_buffer) is None
+        ):
+            world = self._write_loc_dcp_span
+            set_mla_kv_buffer_triton_fp8_quant(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                self.dtype,
+                dcp_world_size=world,
+                dcp_rank=get_parallel().attn_dcp_rank if world > 1 else 0,
             )
         else:
             if cache_k_nope.dtype != self.dtype:
@@ -6130,6 +6184,40 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         return not self.skip_topk_layers[local_layer_idx]
+
+    def _mla_buffer_info(self):
+        info = super()._mla_buffer_info()
+        skip_kv_layers = self.skip_kv_layers
+        if not any(skip_kv_layers):
+            return info
+        active_positions = [
+            pos
+            for pos, layer in enumerate(info.layer_indices)
+            if not skip_kv_layers[layer]
+        ]
+        if len(active_positions) == len(info.layer_indices):
+            return info
+        # PyTorch CUDA has no uint64 indexing, so gather through an int64 view.
+        data_ptrs = (
+            None
+            if info.data_ptrs is None
+            else info.data_ptrs.view(torch.int64)[
+                torch.tensor(
+                    active_positions, dtype=torch.long, device=info.data_ptrs.device
+                )
+            ].view(info.data_ptrs.dtype)
+        )
+        return msgspec.structs.replace(
+            info,
+            buffers=tuple(info.buffers[pos] for pos in active_positions),
+            data_ptrs=data_ptrs,
+            layer_indices=tuple(info.layer_indices[pos] for pos in active_positions),
+            scales=(
+                None
+                if info.scales is None
+                else tuple(info.scales[pos] for pos in active_positions)
+            ),
+        )
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import (
