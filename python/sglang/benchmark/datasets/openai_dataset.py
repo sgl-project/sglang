@@ -56,12 +56,17 @@ def sample_openai_requests(
         for line in f:
             if num_requests > 0 and len(dataset) >= num_requests:
                 break
-            if line.strip():
-                try:
-                    dataset.append(json.loads(line))
-                except json.JSONDecodeError:
-                    # Skip invalid JSON lines
-                    continue
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            messages = data.get("messages")
+            if isinstance(messages, list) and messages:
+                dataset.append(data)
 
     # Fields that should NOT be passed through extra_request_body
     # These are either handled separately or are metadata
@@ -71,9 +76,7 @@ def sample_openai_requests(
 
     filtered_dataset: List[DatasetRow] = []
     for data in dataset:
-        messages = data.get("messages", [])
-        if not messages:
-            continue
+        messages = data["messages"]
 
         # Use max_tokens from the request, or fall back to fixed_output_len
         output_len = fixed_output_len or data.get("max_tokens", 256)
