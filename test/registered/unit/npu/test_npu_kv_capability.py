@@ -54,6 +54,7 @@ try:
         calculate_mla_kv_cache_dim,
     )
     from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_TOKEN_FP8,
         QUANT_MODE_TOKEN_INT8,
         configure_kv_cache_dtype,
         resolve_indexer_quant_mode,
@@ -156,6 +157,7 @@ def _build_pool(
     dtype,
     *,
     arch35=True,
+    page_size=4,
     start_layer=0,
     layer_num=2,
     index_head_dim=INDEX_HEAD_DIM,
@@ -177,7 +179,7 @@ def _build_pool(
     ):
         return NPUMLATokenToKVPool(
             16,
-            page_size=4,
+            page_size=page_size,
             dtype=dtype,
             kv_lora_rank=KV_LORA_RANK,
             qk_rope_head_dim=qk_rope_head_dim,
@@ -404,7 +406,10 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
         cases = (
             (INT8, False, None, INT8, torch.float16),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, torch.float16),
-            (FP8, True, None, FP8, torch.float32),
+            # arch35 FP8 defaults to the quant_lightning_indexer MXFP8
+            # recipe: E8M0 scales stored as raw uint8, one byte per
+            # 32-element block ((d/64, 2) per-token tail).
+            (FP8, True, None, FP8, torch.uint8),
         )
         for dtype, arch35, recipe, index_dtype, scale_dtype in cases:
             pool = _build_pool(dtype, arch35=arch35, indexer_quant_mode=recipe)
@@ -422,9 +427,16 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
                         host.kv_buffer.element_size() * host.kv_buffer.shape[-1],
                         PACKED_KV_CACHE_DIM,
                     )
-                    index_bytes = INDEX_HEAD_DIM * index_dtype.itemsize + (
-                        scale_dtype.itemsize if scale_dtype is not None else 0
-                    )
+                    index_bytes = INDEX_HEAD_DIM * index_dtype.itemsize
+                    if scale_dtype is not None:
+                        # Token-wise scale: one value per token-head. The MX
+                        # recipes instead store one byte per 32-element
+                        # block.
+                        index_bytes += (
+                            INDEX_HEAD_DIM // 32
+                            if scale_dtype == torch.uint8
+                            else scale_dtype.itemsize
+                        )
                     host_index_bytes = host.index_k_buffer.numel() * (
                         host.index_k_buffer.element_size()
                     )
@@ -1214,15 +1226,21 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
             )
 
     def test_fused_lim_keeps_all_requests_on_each_tp_rank(self):
-        for dtype, uses_fp8_kv in (
-            (torch.bfloat16, False),
-            (torch.float8_e4m3fn, True),
+        for dtype, uses_fp8_kv, page_size, indexer_mode in (
+            (torch.bfloat16, False, 4, None),
+            (torch.float8_e4m3fn, True, 16, None),
+            (torch.float8_e4m3fn, True, 16, QUANT_MODE_TOKEN_FP8),
         ):
-            with self.subTest(dtype=dtype):
+            with self.subTest(dtype=dtype, indexer_mode=indexer_mode):
                 manager = MagicMock()
                 manager.budget.uses_fp8_kv = uses_fp8_kv
                 manager.start_layer = 0
-                pool = _build_pool(dtype, arch35=uses_fp8_kv)
+                pool = _build_pool(
+                    dtype,
+                    arch35=uses_fp8_kv,
+                    page_size=page_size,
+                    indexer_quant_mode=indexer_mode,
+                )
                 result = self._run_indexer(pool, fused_manager=manager)
                 plan = manager.lim_adapter.select.return_value
                 manager.prepare_copy_sfa_plan.assert_called_once_with(plan)
@@ -1232,6 +1250,21 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
                 self.assertEqual(args["block_table"].shape[0], 2)
                 self.assertEqual("query_scale" in args, uses_fp8_kv)
                 self.assertEqual("key_scale" in args, uses_fp8_kv)
+                if uses_fp8_kv:
+                    # The fused-LIM query must follow the pool's resolved
+                    # recipe: per-(token, head) FP32 descale for the
+                    # token-wise recipe (no trailing k_n dim), block-32 E8M0
+                    # for the MX recipes.
+                    if indexer_mode == QUANT_MODE_TOKEN_FP8:
+                        self.assertEqual(args["query_scale"].dtype, torch.float32)
+                        self.assertEqual(args["query_scale"].shape, (2, 4))
+                        self.assertEqual(args["key_scale"].dtype, torch.float32)
+                    else:
+                        self.assertEqual(
+                            args["query_scale"].dtype, torch.float8_e8m0fnu
+                        )
+                        self.assertEqual(args["query_scale"].shape, (2, 4, 2, 2))
+                        self.assertEqual(args["key_scale"].dtype, torch.float8_e8m0fnu)
 
     def test_indexer_writes_and_reads_bf16_without_quantization(self):
         """A BF16 main KV without an indexer recipe uses the BF16 indexer."""

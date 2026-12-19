@@ -393,9 +393,15 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--indexer-kv-cache-dtype`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None disables the quantized indexer cache and keeps the default indexer behavior. "int8" stores the indexer keys in INT8 with FP16 scales to speed up the lightning indexer.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None inherits from --kv-cache-dtype: an FP8 KV cache uses block-32 MXFP8 (quant_lightning_indexer quant_mode 3), an INT8 KV cache uses the INT8 indexer (v1 npu_quant_lightning_indexer, quant_mode 0), any other KV cache dtype leaves the quantized indexer disabled. "int8" stores the indexer keys in INT8 with FP16 scales and requires a non-FP8 main KV cache; "fp8_e4m3" (quant_mode 1), "mxfp8" (quant_mode 3) and "fp4_e2m1" (quant_mode 5) require --kv-cache-dtype=fp8_e4m3.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int8</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int8</code>, <code>fp8_e4m3</code>, <code>mxfp8</code>, <code>fp4_e2m1</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--fake-quant-kv-dtype`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Fake-quantize the KV cache to a custom dtype in the write path (Ascend NPU + DSA models only): the BF16 KV is quantized-dequantized with the chosen recipe before being stored, so the rest of the math runs on the rounded values with no storage change. None (the default) disables fake quantization. "custom" uses the user-provided QDQ implementation fake_quant_kv in sglang/srt/hardware_backend/npu/utils.py, which must be filled in before use.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>custom</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-fp32-lm-head`</td>

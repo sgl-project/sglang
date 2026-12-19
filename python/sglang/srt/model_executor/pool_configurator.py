@@ -26,6 +26,7 @@ from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
+    get_dsa_index_kpool_compress,
     get_minimax_sparse_attention_config,
     get_minimax_sparse_disable_value_layer_ids,
     get_minimax_sparse_layer_ids,
@@ -857,6 +858,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_npu_kv_capability,
             )
             from sglang.srt.mem_cache.kv_cache_dtype import (
+                QUANT_MODE_MXFP4,
+                QUANT_MODE_MXFP8,
+                QUANT_MODE_TOKEN_FP8,
                 QUANT_MODE_TOKEN_INT8,
                 resolve_indexer_quant_mode,
             )
@@ -864,11 +868,29 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
-                    kvc.server_args.indexer_kv_cache_dtype, dtype
+                    kvc.server_args.indexer_kv_cache_dtype,
+                    dtype,
+                    kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
+                    and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
                 if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     indexer_size_per_token = ceil_div(
                         index_head_dim + torch._utils._element_size(torch.float16),
+                        get_dsa_index_kpool(kvc.model_config.hf_config),
+                    )
+                    element_size = 1
+                elif indexer_quant_mode in (
+                    QUANT_MODE_TOKEN_FP8,
+                    QUANT_MODE_MXFP8,
+                    QUANT_MODE_MXFP4,
+                ):
+                    # Explicit v2 recipe over a non-FP8 main store: fp8 keys
+                    # (packed fp4 for mode 5) plus the per-token scale (FP32
+                    # for mode 1, E8M0 (d/64, 2) for modes 3/5).
+                    indexer_size_per_token = ceil_div(
+                        index_head_dim
+                        // (2 if indexer_quant_mode == QUANT_MODE_MXFP4 else 1)
+                        + 4,
                         get_dsa_index_kpool(kvc.model_config.hf_config),
                     )
                     element_size = 1
