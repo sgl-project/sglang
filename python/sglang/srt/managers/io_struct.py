@@ -72,6 +72,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
+    validate_optional_list_i64_1d,
     validate_optional_list_i64_1d_2d,
 )
 from sglang.srt.utils.msgpack_utils import (
@@ -228,6 +229,11 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+# Hard cap on total bytes shared_prefix_input_ids may clone into a batch
+# (matches Rust's MAX_BROADCAST_CLONE_BYTES = 64 MiB at 8 bytes per int64 id).
+MAX_SHARED_PREFIX_BROADCAST_BYTES = 64 << 20
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -243,6 +249,13 @@ class GenerateReqInput:
     input_ids: Annotated[
         Optional[Union[List[List[int]], List[int]]],
         PlainValidator(validate_optional_list_i64_1d_2d),
+    ] = None
+    # Optional token prefix prepended to every prompt in input_ids so batched
+    # shared-prefix callers (e.g. many questions over one long state) send the
+    # prefix once instead of duplicating it across every row in JSON.
+    shared_prefix_input_ids: Annotated[
+        Optional[List[int]],
+        PlainValidator(validate_optional_list_i64_1d),
     ] = None
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
     input_embeds: Optional[
@@ -537,6 +550,9 @@ class GenerateReqInput:
                 raise ValueError("batched decision_layout needs one layout per input")
 
         if self.is_single:
+            if self.shared_prefix_input_ids:
+                self.input_ids = self.shared_prefix_input_ids + self.input_ids
+            self.shared_prefix_input_ids = None
             self._normalize_single_inputs()
         else:
             self._normalize_batch_inputs()
@@ -559,6 +575,12 @@ class GenerateReqInput:
             raise ValueError(
                 "Either text, input_ids or input_embeds should be provided."
             )
+        if self.shared_prefix_input_ids is not None and (
+            self.input_ids is None
+            or self.text is not None
+            or self.input_embeds is not None
+        ):
+            raise ValueError("shared_prefix_input_ids can only be used with input_ids.")
         if (
             self.return_flat_raw_top_logprobs
             and self.multi_item_delimiter_indices is not None
@@ -613,7 +635,7 @@ class GenerateReqInput:
                     if isinstance(self.session_params, dict)
                     else None
                 )
-                if not session_id:
+                if not session_id and not self.shared_prefix_input_ids:
                     raise ValueError("input_ids cannot be empty.")
                 self.is_single = True
                 self.batch_size = 1
@@ -735,6 +757,16 @@ class GenerateReqInput:
         else:
             # Expand parallel_sample_num
             num = self.batch_size * self.parallel_sample_num
+
+        if self.shared_prefix_input_ids and num > 1:
+            per_clone = len(self.shared_prefix_input_ids) * 8
+            if per_clone * num > MAX_SHARED_PREFIX_BROADCAST_BYTES:
+                raise ValueError(
+                    f"shared_prefix_input_ids ({per_clone} bytes) broadcast to {num} "
+                    f"prompts would allocate more than the "
+                    f"{MAX_SHARED_PREFIX_BROADCAST_BYTES}-byte limit; send a shorter "
+                    f"shared_prefix_input_ids or a smaller batch."
+                )
 
         # Expand input based on type
         self._expand_inputs(num)
@@ -1164,7 +1196,15 @@ class GenerateReqInput:
             rid=self.rid[i],
             session_id=self.session_id,
             text=self.text[i] if self.text is not None else None,
-            input_ids=self.input_ids[i] if self.input_ids is not None else None,
+            input_ids=(
+                (
+                    self.shared_prefix_input_ids + self.input_ids[i]
+                    if self.shared_prefix_input_ids
+                    else self.input_ids[i]
+                )
+                if self.input_ids is not None
+                else None
+            ),
             input_embeds=(
                 self.input_embeds[i] if self.input_embeds is not None else None
             ),

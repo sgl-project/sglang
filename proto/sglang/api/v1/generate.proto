@@ -19,6 +19,9 @@ message GenerateRequest {
   StringOrList rid = 1;
   StringOrList text = 2;
   TokenIdsOrList input_ids = 3;
+  // Optional token prefix prepended to every prompt in `input_ids` so batched
+  // shared-prefix callers send the prefix once instead of repeating it in JSON.
+  TokenIds shared_prefix_input_ids = 42;
   optional bool stream = 4 [
     (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
     (sglang.json.v1.field_json).default_bool = false
