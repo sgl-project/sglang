@@ -29,6 +29,7 @@
 //                      announces itself as unverified (tooltip + in-cell note).
 //                      Blocked options flash their disableReason under the row
 //                      when tapped, so the reason also reaches touch readers.
+//                      Set disableReason to false for a silent disabled radio.
 //   overlayDims        optional — rows that do NOT participate in cell lookup; the
 //                      picked option layers onto the matched cell, so an orthogonal
 //                      knob does not multiply the cell count. Same option shape plus
@@ -90,6 +91,9 @@
 //                      A benchmarks entry may carry its own latencyPercentile to
 //                      override the page value per cell (entry → config → "P50").
 //                      Legacy "Mean" data is being re-measured to P50; drop once done
+//   specDefaultMaxRunningRequests optional — positive integer overriding the
+//                      generic 48 ceiling in the speculative-decoding
+//                      --max-running-requests hint banner (default 48)
 //   multiNodeHints     optional — {[hwId]: string[]} prepended as `# ...` lines
 //   dockerImages       optional — `docker run` image, keyed by
 //                      `hw|variant|quant` then `variant|quant` then
@@ -2588,6 +2592,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const specMrrValue = specMrrFlag
     ? (specMrrFlag.split(/[\s=]/).filter(Boolean)[1] || "")
     : "";
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
   // Name the algorithm in the banner rather than hardcoding "MTP" — the same reset
   // applies to DSpark and friends, and a DSpark user reading "(MTP)" would be
   // misled. The cookbook calls the EAGLE-based path MTP, so keep that mapping.
@@ -3105,7 +3110,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const checked = selectedId === item.id;
     const disabled = !isEnabled(dim, item.id);
     const rawReason = item.disableReason ?? item.disabledReason;
-    const disableReason = disabled
+    const disableReason = disabled && rawReason !== false
       ? (typeof rawReason === "function"
           ? rawReason(sel)
           : rawReason) || "Not supported for the current selection"
@@ -3128,7 +3133,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         onClick={(e) => {
           if (disabled) {
             e.preventDefault();
-            if (!checked) flashBlockedNote(dim, disableReason);
+            if (!checked && disableReason) flashBlockedNote(dim, disableReason);
             return;
           }
           handleSelect(dim, item.id);
@@ -4343,13 +4348,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             {mtpHint && (
               <div style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
-                <div>Speculative decoding ({specAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</div>
+                <div>Speculative decoding ({specAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</div>
               </div>
             )}
             {specPinnedHint && (
               <div style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("info")}</span>
-                <div>Speculative decoding ({specAlgoName}) is on and this recipe pins <code>--max-running-requests</code> to <strong>{specMrrValue}</strong>. Adjust it to match your target concurrency. Removing the flag falls back to <strong>48</strong>.</div>
+                <div>Speculative decoding ({specAlgoName}) is on and this recipe pins <code>--max-running-requests</code> to <strong>{specMrrValue}</strong>. Adjust it to match your target concurrency. Removing the flag falls back to <strong>{specDefaultMrr}</strong>.</div>
               </div>
             )}
             {recipeId && ratingAvailable && (
