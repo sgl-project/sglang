@@ -31,6 +31,12 @@ from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
     requested_light_decoder,
     requested_vae_decoder,
 )
+from sglang.multimodal_gen.runtime.models.vaes.seamless import (
+    SEAMLESS_PAD_CELLS,
+    current_vae_seamless,
+    seamless_crop,
+    seamless_pad,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
@@ -329,6 +335,11 @@ class DecodingStage(PipelineStage):
             streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
             if on_frames is not None and streams_frames:
                 decode_kwargs["on_frames"] = on_frames
+            seamless = current_vae_seamless()
+            if any(seamless):
+                self._check_seamless_decode(server_args, decode_kwargs)
+                unpadded_size = latents.shape[-2:]
+                latents = seamless_pad(latents, seamless, SEAMLESS_PAD_CELLS)
             with temporary_module_dtype(
                 self.vae, vae_dtype, enabled=should_cast_vae
             ) as vae:
@@ -359,6 +370,17 @@ class DecodingStage(PipelineStage):
                             )
                     raise
                 image = _ensure_tensor_decode_output(decode_output)
+                if any(seamless):
+                    # the wrapped ring, at the scale the VAE decoded to
+                    scale = image.shape[-1] // latents.shape[-1]
+                    image = seamless_crop(image, seamless, SEAMLESS_PAD_CELLS * scale)
+                    if tuple(image.shape[-2:]) != tuple(
+                        size * scale for size in unpadded_size
+                    ):
+                        raise ValueError(
+                            f"{type(self.vae).__name__} does not decode at a fixed "
+                            "scale, so vae_seamless cannot crop its output"
+                        )
 
         if (
             on_frames is not None
@@ -509,6 +531,18 @@ class DecodingStage(PipelineStage):
             and cls.decode_raw is DecodingStage.decode_raw
         )
 
+    def supports_vae_seamless(self, server_args: ServerArgs) -> bool:
+        # the wrap pad and crop live in decode_raw
+        return type(self).decode_raw is DecodingStage.decode_raw
+
+    @staticmethod
+    def _check_seamless_decode(server_args: ServerArgs, decode_kwargs: dict) -> None:
+        if server_args.num_gpus > 1:
+            # a parallel decode shards the latent across ranks; untested with the wrap pad
+            raise ValueError("vae_seamless is not supported with multi-GPU VAE decode")
+        if "on_frames" in decode_kwargs:
+            raise ValueError("vae_seamless is not supported with streamed frame output")
+
     def _requested_light_decoder(
         self, batch: Req, server_args: ServerArgs
     ) -> LightDecoder | None:
@@ -525,6 +559,8 @@ class DecodingStage(PipelineStage):
     @torch.no_grad()
     def _decode_light(self, batch: Req, server_args: ServerArgs, light: LightDecoder):
         """Decode with the light decoder; the VAE is neither made resident nor run."""
+        if any(current_vae_seamless()):
+            raise ValueError('vae_seamless is not supported with vae_decoder="light"')
         latents = server_args.pipeline_config.prepare_decoding_latents(
             batch, server_args=server_args, vae=self.vae
         )

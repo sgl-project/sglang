@@ -311,6 +311,7 @@ async def generations(
             enable_teacache=request.enable_teacache,
             enable_cache_dit=request_extra_value(request, "enable_cache_dit"),
             vae_decoder=request_extra_value(request, "vae_decoder"),
+            vae_seamless=request_extra_value(request, "vae_seamless"),
             cache_dit_params=request_extra_value(request, "cache_dit_params"),
             cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
             attention_backend_override=request_extra_value(
@@ -436,6 +437,7 @@ async def edits(
     enable_teacache: Optional[bool] = Form(False),
     enable_cache_dit: Optional[bool] = Form(None),
     vae_decoder: Optional[str] = Form(None),
+    vae_seamless: Optional[str] = Form(None),
     cache_dit_params: Optional[Json[dict]] = Form(None),
     enable_upscaling: Optional[bool] = Form(False),
     upscaling_model_path: Optional[str] = Form(None),
@@ -532,6 +534,7 @@ async def edits(
             enable_teacache=enable_teacache,
             enable_cache_dit=enable_cache_dit,
             vae_decoder=vae_decoder,
+            vae_seamless=vae_seamless,
             cache_dit_params=cache_dit_params,
             num_frames=num_frames,
             lora=lora,

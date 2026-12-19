@@ -20,6 +20,10 @@ from sglang.multimodal_gen.configs.sample.lora import (
     LoRAAdapterRequest,
     normalize_request_lora,
 )
+from sglang.multimodal_gen.configs.sample.vae_seamless import (
+    VAE_SEAMLESS_CHOICES,
+    parse_vae_seamless,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
@@ -462,6 +466,10 @@ class SamplingParams:
     # --light-decoder-path. "light" changes the output and is never implied by
     # a quality level; None takes the server's --default-vae-decoder.
     vae_decoder: str | None = None
+    # Treat the image as periodic in the VAE, for textures that tile: "x" wraps
+    # the left/right edges around, "y" the top/bottom ones, "xy" both. Not
+    # --vae-tiling, which splits a decode into tiles to save memory.
+    vae_seamless: str | None = None
     # Send a preview every N denoising steps, decoded from the denoised
     # estimate by the light decoder (0: none). Previews leave the output
     # unchanged; the video API serves the latest one while the job runs.
@@ -881,6 +889,7 @@ class SamplingParams:
 
         self.quality = normalize_quality(self.quality)
         self.lora = normalize_request_lora(self.lora)
+        parse_vae_seamless(self.vae_seamless)
         if self.vae_decoder not in (None, "full", "light"):
             raise ValueError(
                 f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
@@ -1653,6 +1662,17 @@ class SamplingParams:
                 "'light' runs the lightweight decoder loaded with "
                 "--light-decoder-path, cheaper but approximate. Unset takes "
                 "--default-vae-decoder."
+            ),
+        )
+        add_argument(
+            "--vae-seamless",
+            type=str,
+            choices=list(VAE_SEAMLESS_CHOICES),
+            help=(
+                "Encode and decode the image as periodic, so a texture that "
+                "tiles has no seam: 'x' wraps the left/right edges around, 'y' "
+                "the top/bottom ones, 'xy' both. Unrelated to --vae-tiling, "
+                "which splits a decode into tiles to save memory."
             ),
         )
         add_argument(
