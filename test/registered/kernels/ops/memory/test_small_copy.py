@@ -330,7 +330,39 @@ class TestSmallFieldCopy(CustomTestCase):
         self.assertFalse(
             SmallFieldCopyPlan(allow_pinned_src=True)([d0, d1], [src, pageable])
         )
+        # The warmed plan must refuse it too: pinned and pageable host tensors
+        # both report device -1, so the fast path has to re-check is_pinned.
+        self.assertFalse(plan([d0, d1], [src, pageable]))
         self.assertEqual(int(d1.item()), -1)
+        host[0] = 7
+        self.assertTrue(plan([d0, d1], [src, host]))
+        torch.cuda.synchronize()
+        self.assertEqual(int(d1.item()), 7)
+
+    @unittest.skipIf(torch.version.cuda is None, "cached_small_field_copy is CUDA-only")
+    def test_cached_plan_revalidates_destination_flags(self):
+        """A destination reappearing at a cached address as a neg/conj view or
+        with requires_grad is refused, as is a conj source on a warmed plan:
+        the raw-storage copy would ignore those view flags."""
+        cached = small_field_copy_module.cached_small_field_copy
+        dst = torch.zeros(16, dtype=torch.float32, device="cuda")
+        src = torch.ones(16, dtype=torch.float32, device="cuda")
+        self.assertTrue(cached([dst], [src]))
+        self.assertFalse(cached([torch.ops.aten._neg_view(dst)], [src]))
+        self.assertFalse(cached([dst.detach().requires_grad_(True)], [src]))
+
+        cdst = torch.zeros(16, dtype=torch.complex64, device="cuda")
+        csrc = torch.ones(16, dtype=torch.complex64, device="cuda")
+        self.assertTrue(cached([cdst], [csrc]))
+        self.assertFalse(cached([torch.ops.aten._conj(cdst)], [csrc]))
+
+        plan = SmallFieldCopyPlan()
+        self.assertTrue(plan([cdst], [csrc]))
+        self.assertFalse(plan([cdst], [torch.ops.aten._conj(csrc)]))
+        # Width-cast fields get the same refusal on a fresh plan.
+        idst = torch.zeros(16, dtype=torch.int32, device="cuda")
+        isrc = torch.ones(16, dtype=torch.int64, device="cuda")
+        self.assertFalse(SmallFieldCopyPlan()([idst], [torch.ops.aten._neg_view(isrc)]))
 
     def test_vec_launch_matches_default_bytes(self):
         """The vectorized launch writes the same bytes as the default one, including
