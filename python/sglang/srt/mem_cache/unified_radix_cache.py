@@ -1023,37 +1023,257 @@ class UnifiedRadixCache(BasePrefixCache):
             return EvictResult()
         return super().evict_for_alloc(demand)
 
+    def _reclaim_buffer_mode_device_pins(
+        self,
+        result: EvictResult,
+        *,
+        has_shortfall: Callable[[], bool],
+        can_relieve_with_anchors: Callable[[], bool],
+        retry_evict: Callable[[], tuple[EvictResult, Optional[bool]]],
+    ) -> None:
+        """Reclaim transient buffer-mode GPU pins when normal eviction fell short.
+
+        In ``buffer_only`` mode, two non-running activities can pin otherwise
+        evictable GPU radix chains:
+          1. ``ongoing_write_through`` holds device locks while async D2H
+             backup copies are in flight (drained one ack at a time so
+             remaining copies stay async once room is freed).
+          2. ``anchor_locks`` holds soft FULL pins for queued L3 prefetches
+             (optional optimization on ``pp_size <= 1``; buffer mode recovers
+             unpinned anchors via ``shrunk`` refetch).
+
+        TP ranks mutate both structures deterministically on the scheduler
+        thread; PP stages independently drain local D2H locks before selecting
+        eviction victims so every stage evicts identical LRU leaves and never
+        drops anchor locks locally.
+        """
+        pipeline = getattr(self, "buffer_pipeline", None)
+        if pipeline is None:
+            return
+
+        drained_d2h_acks = 0
+        reclaimed_anchors = 0
+        full_tokens_evicted = 0
+        satisfied = False
+
+        while pipeline.drain_one_inflight_write_through_lock():
+            drained_d2h_acks += 1
+            extra, fits = retry_evict()
+            result.add(extra)
+            full_tokens_evicted += extra.num_tokens_evicted
+            if fits is True or (fits is None and not has_shortfall()):
+                satisfied = True
+                break
+
+        if (
+            not satisfied
+            and getattr(self, "pp_size", 1) <= 1
+            and pipeline.anchor_locks
+            and can_relieve_with_anchors()
+        ):
+            while True:
+                if pipeline.release_newest_anchor_lock() is None:
+                    break
+                reclaimed_anchors += 1
+                extra, fits = retry_evict()
+                result.add(extra)
+                full_tokens_evicted += extra.num_tokens_evicted
+                if fits is True or (fits is None and not has_shortfall()):
+                    break
+                if not can_relieve_with_anchors():
+                    break
+
+        if drained_d2h_acks > 0 or reclaimed_anchors > 0:
+            logger.debug(
+                "HiCache buffer_mode reclaimed device pins during evict_for_alloc: "
+                "drained_d2h_acks=%d released_anchor_locks=%d full_tokens_evicted=%d",
+                drained_d2h_acks,
+                reclaimed_anchors,
+                full_tokens_evicted,
+            )
+
+    def _reclaim_jointly_buffer_pins(
+        self,
+        result: EvictResult,
+        demand: KVDemand,
+        demands: dict[str, int],
+        pipeline: BufferModePipeline,
+        *,
+        windows_first: bool,
+    ) -> None:
+        allocator = self.token_to_kv_pool_allocator
+        cached_admits: Optional[tuple[dict[str, int], bool]] = None
+
+        def _has_shortfall() -> bool:
+            return not allocator.fits_after_frees(demands)
+
+        def _can_relieve_with_anchors() -> bool:
+            nonlocal cached_admits
+            if not pipeline.anchor_locks:
+                return False
+            if not hasattr(allocator, "sub_pool_roles"):
+                return True
+            owner, _, _ = allocator.sub_pool_roles()
+            optimistic = evictable_by_sub_pool(self)
+            optimistic[owner] = (
+                optimistic.get(owner, 0) + pipeline.anchor_locked_tokens_
+            )
+            if cached_admits is not None and cached_admits[0] == optimistic:
+                return cached_admits[1]
+            admits = allocator.admits(demand, evictable=optimistic)
+            cached_admits = (optimistic, admits)
+            return admits
+
+        def _retry_evict() -> tuple[EvictResult, Optional[bool]]:
+            nonlocal cached_admits
+            extra, fits = self._reclaim_with_fit(
+                demands,
+                windows_first=windows_first,
+                skip_initial_fit=True,
+                known_admits=cached_admits,
+            )
+            if (
+                extra.num_tokens_evicted
+                or extra.mamba_num_evicted
+                or any(extra.window_num_tokens_evicted.values())
+            ):
+                cached_admits = None
+            return extra, fits
+
+        self._reclaim_buffer_mode_device_pins(
+            result,
+            has_shortfall=_has_shortfall,
+            can_relieve_with_anchors=_can_relieve_with_anchors,
+            retry_evict=_retry_evict,
+        )
+
     def reclaim_jointly(
         self, demand: KVDemand, *, windows_first: bool = False
     ) -> EvictResult:
         allocator = self.token_to_kv_pool_allocator
         demand = demand.completed(allocator.window_pool_names())
-        return self._reclaim(
-            allocator.page_demands(demand), windows_first=windows_first
+        page_demands = allocator.page_demands(demand)
+        result, fits = self._reclaim_with_fit(page_demands, windows_first=windows_first)
+        if fits is True:
+            return result
+        pipeline = getattr(self, "buffer_pipeline", None)
+        if pipeline is None or not (
+            pipeline.ongoing_write_through
+            or (getattr(self, "pp_size", 1) <= 1 and pipeline.anchor_locks)
+        ):
+            return result
+        demands = {n: p for n, p in page_demands.items() if p > 0}
+        if (
+            demands
+            and (fits is False or not allocator.fits_after_frees(demands))
+            and allocator.admits(demand, empty_pool=True)
+        ):
+            self._reclaim_jointly_buffer_pins(
+                result, demand, demands, pipeline, windows_first=windows_first
+            )
+        return result
+
+    def _evict_pool_shortfalls_buffer_pins(
+        self,
+        result: EvictResult,
+        demand_by_type: dict[ComponentType, int],
+        token_slot: Optional[ComponentType],
+        state_slot: Optional[ComponentType],
+        window_slots: dict[ComponentType, str],
+    ) -> None:
+        def _has_shortfall() -> bool:
+            return any(self._pool_available(ct) < n for ct, n in demand_by_type.items())
+
+        if not _has_shortfall():
+            return
+
+        # anchor_locks only pins FULL via inc_full_pin; on non-shared pools an
+        # independent state or window shortfall cannot be relieved by dropping
+        # queued FULL anchors.
+        full_need = demand_by_type.get(BASE_COMPONENT_TYPE, 0)
+
+        def _can_relieve_with_anchors() -> bool:
+            return (
+                full_need > 0 and self._pool_available(BASE_COMPONENT_TYPE) < full_need
+            )
+
+        def _retry_evict() -> tuple[EvictResult, Optional[bool]]:
+            retry_short = {
+                ct: n - avail
+                for ct, n in demand_by_type.items()
+                if (avail := self._pool_available(ct)) < n
+            }
+            if not retry_short:
+                return EvictResult(), True
+            evicted = self._evict(
+                EvictParams(
+                    num_tokens=retry_short.get(token_slot, 0),
+                    window_num_tokens={
+                        name: retry_short[ct]
+                        for ct, name in window_slots.items()
+                        if ct in retry_short
+                    },
+                    mamba_num=retry_short.get(state_slot, 0),
+                ),
+                demand={ct: demand_by_type[ct] for ct in retry_short},
+            )
+            return evicted, None
+
+        self._reclaim_buffer_mode_device_pins(
+            result,
+            has_shortfall=_has_shortfall,
+            can_relieve_with_anchors=_can_relieve_with_anchors,
+            retry_evict=_retry_evict,
         )
 
     def evict_pool_shortfalls(self, demand: KVDemand) -> EvictResult:
         demand_by_type = {
             ct: n for ct, n in self._demand_by_type(demand).items() if n > 0
         }
-        shortfall = {
-            ct: n - self._pool_available(ct) for ct, n in demand_by_type.items()
+        short = {
+            ct: n - avail
+            for ct, n in demand_by_type.items()
+            if (avail := self._pool_available(ct)) < n
         }
-        short = {ct: n for ct, n in shortfall.items() if n > 0}
         if not short:
             return EvictResult()
-        return self._evict(
+
+        pipeline = getattr(self, "buffer_pipeline", None)
+        # In PP buffer_only, each stage drains its own D2H backup ACKs
+        # independently. Retire all local D2H pins before selecting the first
+        # eviction victim so every PP stage evicts the same LRU leaves.
+        if (
+            pipeline is not None
+            and getattr(self, "pp_size", 1) > 1
+            and pipeline.ongoing_write_through
+        ):
+            while pipeline.drain_one_inflight_write_through_lock():
+                pass
+
+        token_slot = self.slot_id(TREE_TOKEN)
+        state_slot = self.slot_id(TREE_STATE)
+        window_slots = self._window_sub_pools_by_slot()
+
+        result = self._evict(
             EvictParams(
-                num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
+                num_tokens=short.get(token_slot, 0),
                 window_num_tokens={
-                    name: short[ct]
-                    for ct, name in self._window_sub_pools_by_slot().items()
-                    if ct in short
+                    name: short[ct] for ct, name in window_slots.items() if ct in short
                 },
-                mamba_num=short.get(self.slot_id(TREE_STATE), 0),
+                mamba_num=short.get(state_slot, 0),
             ),
             demand={ct: demand_by_type[ct] for ct in short},
         )
+        if pipeline is None or not (
+            pipeline.ongoing_write_through
+            or (getattr(self, "pp_size", 1) <= 1 and pipeline.anchor_locks)
+        ):
+            return result
+
+        self._evict_pool_shortfalls_buffer_pins(
+            result, demand_by_type, token_slot, state_slot, window_slots
+        )
+        return result
 
     def _demand_by_type(self, demand: KVDemand) -> dict[ComponentType, int]:
         """Per tree component, what an allocation's ``demand`` takes of it."""
@@ -1075,8 +1295,20 @@ class UnifiedRadixCache(BasePrefixCache):
     def _reclaim(
         self, units: dict[str, int], *, windows_first: bool = False
     ) -> EvictResult:
+        return self._reclaim_with_fit(units, windows_first=windows_first)[0]
+
+    def _reclaim_with_fit(
+        self,
+        units: dict[str, int],
+        *,
+        windows_first: bool = False,
+        skip_initial_fit: bool = False,
+        known_admits: Optional[tuple[dict[str, int], bool]] = None,
+    ) -> tuple[EvictResult, Optional[bool]]:
         """Evict cached entries until the allocator can take ``units`` (pages
-        per sub-pool, slots for state), and report what was evicted.
+        per sub-pool, slots for state), and report what was evicted together
+        with whether ``units`` is already known to fit (``True`` / ``False`` /
+        ``None`` when eviction ran to completion and fit was not re-checked).
 
         Evicts nothing for a demand that fits now, or that would not fit with
         every evictable entry gone; admission credits the same evictable entries.
@@ -1086,22 +1318,26 @@ class UnifiedRadixCache(BasePrefixCache):
         allocator = self.token_to_kv_pool_allocator
         result = EvictResult()
         demands = {n: d for n, d in units.items() if d > 0}
-        if allocator.fits_after_frees(demands):
-            return result
-        if not allocator.admits(
-            self._units_demand(demands), evictable=evictable_by_sub_pool(self)
-        ):
-            return result
+        if not skip_initial_fit and allocator.fits_after_frees(demands):
+            return result, True
+        evictable = evictable_by_sub_pool(self)
+        if known_admits is not None and known_admits[0] == evictable:
+            admits = known_admits[1]
+        else:
+            admits = allocator.admits(self._units_demand(demands), evictable=evictable)
+        if not admits:
+            return result, False
         owner, windows, state = self._sub_pool_roles()
         if self.evicts_by_joint_lru and allocator.compaction_can_run():
             # joint_lru: one walk over token and window entries by access
             # time, every victim's bytes serving either side, stopping at the
             # first victim after which the demand fits.
             reclaimable = self._reclaimable_units()
-            self._evict_units(
+            if self._evict_units(
                 {n: reclaimable.get(n, 0) for n in (owner, *windows)}, demands, result
-            )
-            return result
+            ):
+                return result, True
+            return result, None
         short = {n for n, d in demands.items() if not allocator.units_fit({n: d})}
         spent_first, kept = ({owner}, set(windows))
         if windows_first:
@@ -1110,13 +1346,23 @@ class UnifiedRadixCache(BasePrefixCache):
             short -= kept
         order = [short, spent_first, set() if state is None else {state}, kept]
         for names in order:
-            if allocator.fits_after_frees(demands):
-                break
+            if not names:
+                continue
             reclaimable = self._reclaimable_units()
-            self._evict_units(
+            before_tok = result.num_tokens_evicted
+            before_win = sum(result.window_num_tokens_evicted.values())
+            before_mamba = result.mamba_num_evicted
+            if self._evict_units(
                 {n: reclaimable.get(n, 0) for n in names}, demands, result
-            )
-        return result
+            ):
+                return result, True
+            if (
+                result.num_tokens_evicted != before_tok
+                or sum(result.window_num_tokens_evicted.values()) != before_win
+                or result.mamba_num_evicted != before_mamba
+            ) and allocator.fits_after_frees(demands):
+                return result, True
+        return result, None
 
     def _units_demand(self, units: dict[str, int]) -> KVDemand:
         """A demand in the allocator's units (pages, slots for state, units for
@@ -1148,10 +1394,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _evict_units(
         self, units: dict[str, int], demands: dict[str, int], result: EvictResult
-    ) -> None:
+    ) -> bool:
         """Evict ``units`` (pages, slots for state) per sub-pool, the walks
         stopping once the allocator can take ``demands``; add what was
-        evicted to ``result``."""
+        evicted to ``result`` and return whether the stop check already
+        observed ``demands`` fit."""
         allocator = self.token_to_kv_pool_allocator
         page = allocator.page_size
         owner, windows, state = self._sub_pool_roles()
@@ -1163,7 +1410,7 @@ class UnifiedRadixCache(BasePrefixCache):
             mamba_num=0 if state is None else units.get(state, 0),
         )
         if not (params.num_tokens or params.window_num_tokens or params.mamba_num):
-            return
+            return False
         if params.num_tokens and not windows and self.is_write_back:
             # Evicted as one token target so write-back victims share one copy
             # and wait; a per-victim stop would split it. With state, a victim's
@@ -1180,12 +1427,16 @@ class UnifiedRadixCache(BasePrefixCache):
             if target:
                 result.add(self.evict_until(EvictParams(num_tokens=target)))
                 if allocator.fits_after_frees(demands):
-                    return
-        result.add(
-            self.evict_until(
-                params, satisfied=lambda: allocator.fits_after_frees(demands)
-            )
-        )
+                    return True
+        fitted = False
+
+        def _check_fit() -> bool:
+            nonlocal fitted
+            fitted = allocator.fits_after_frees(demands)
+            return fitted
+
+        result.add(self.evict_until(params, satisfied=_check_fit))
+        return fitted
 
     def _owner_tokens_short(self, demands: dict[str, int], reclaimable: int) -> int:
         """The fewest token sub-pool tokens, at most ``reclaimable``, whose

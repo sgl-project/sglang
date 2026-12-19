@@ -2138,16 +2138,18 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,
         extend_num_tokens: int,
         consumer: Consumer = Consumer.FORWARD,
+        num_new_pages: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         """Paged extend; returns virtual TOKEN ids. A window binds exactly the
         virtual pages the owner consumed. ``consumer`` writes the new pages
         first (`Band.acquire`)."""
         with record_function("ChainAllocator.alloc_extend"):
-            num_new_pages = get_num_new_pages(
-                seq_lens=seq_lens_cpu,
-                page_size=self.page_size,
-                prefix_lens=prefix_lens_cpu,
-            )
+            if num_new_pages is None:
+                num_new_pages = get_num_new_pages(
+                    seq_lens=seq_lens_cpu,
+                    page_size=self.page_size,
+                    prefix_lens=prefix_lens_cpu,
+                )
             need_tokens = num_new_pages * self.page_size
             return self._allocate(
                 full_tokens=need_tokens,
@@ -2245,13 +2247,15 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
+        num_new_pages: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         """Paged decode: one new token per request, consuming a page only when the
         decode wraps."""
         with record_function("ChainAllocator.alloc_decode"):
-            num_new_pages = get_num_new_pages(
-                seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
-            )
+            if num_new_pages is None:
+                num_new_pages = get_num_new_pages(
+                    seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
+                )
 
             def decode_tokens(free_pages: torch.Tensor) -> torch.Tensor:
                 bs = len(seq_lens)

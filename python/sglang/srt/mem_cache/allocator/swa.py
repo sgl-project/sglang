@@ -366,12 +366,16 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
+        num_new_pages: Optional[int] = None,
     ):
         assert self.page_size > 1
 
-        num_new_pages = get_num_new_pages(
-            seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
-        )
+        if num_new_pages is None:
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
         if not self.new_pages_available(num_new_pages, num_new_pages):
             return None
 
@@ -494,9 +498,19 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: Optional[torch.Tensor],  # last_loc for full layers
         req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        num_new_pages: Optional[int] = None,
     ):
         assert self.page_size > 1
         if req_to_token_write is not None:
+            if num_new_pages is not None:
+                return self.full_attn_allocator.alloc_decode(
+                    seq_lens,
+                    seq_lens_cpu,
+                    None,
+                    req_to_token_write=req_to_token_write,
+                    swa=(self.swa_attn_allocator, self.full_to_swa_index_mapping),
+                    num_new_pages=num_new_pages,
+                )
             return self.full_attn_allocator.alloc_decode(
                 seq_lens,
                 seq_lens_cpu,
@@ -506,18 +520,30 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
         if self._swa_req_ring:
             # See alloc_extend: slot-addressed ring, so full-attention KV only.
+            if num_new_pages is not None:
+                return self.full_attn_allocator.alloc_decode(
+                    seq_lens, seq_lens_cpu, last_loc, num_new_pages=num_new_pages
+                )
             return self.full_attn_allocator.alloc_decode(
                 seq_lens, seq_lens_cpu, last_loc
             )
 
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
 
-        alloc_full_indices = self.full_attn_allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, last_loc
-        )
-        alloc_swa_indices = self.swa_attn_allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, swa_last_loc
-        )
+        if num_new_pages is not None:
+            alloc_full_indices = self.full_attn_allocator.alloc_decode(
+                seq_lens, seq_lens_cpu, last_loc, num_new_pages=num_new_pages
+            )
+            alloc_swa_indices = self.swa_attn_allocator.alloc_decode(
+                seq_lens, seq_lens_cpu, swa_last_loc, num_new_pages=num_new_pages
+            )
+        else:
+            alloc_full_indices = self.full_attn_allocator.alloc_decode(
+                seq_lens, seq_lens_cpu, last_loc
+            )
+            alloc_swa_indices = self.swa_attn_allocator.alloc_decode(
+                seq_lens, seq_lens_cpu, swa_last_loc
+            )
 
         if alloc_full_indices is None or alloc_swa_indices is None:
             return None

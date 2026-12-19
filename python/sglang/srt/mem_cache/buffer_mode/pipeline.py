@@ -44,14 +44,16 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     InsertResult,
     MatchPrefixParams,
+    evictable_by_sub_pool,
 )
-from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.capacity import owner_rows_ready, shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
     SidecarPoolSpec,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -330,6 +332,14 @@ class BufferModePipeline:
                 full_pool.size - context_length,
             ),
         )
+        # Keep a live GPU headroom reserve unpinned so queued L3 prefetches
+        # cannot pin the last evictable pages under an active chunked prefill
+        # or decode batch.
+        self._anchor_min_headroom_tokens = min(
+            full_pool.size // 10,
+            32768,
+            max(0, full_pool.size - self.anchor_lock_cap_tokens),
+        )
         if self.anchor_lock_cap_tokens == 0:
             logger.warning(
                 "BufferModePipeline anchor_lock_cap_tokens=0 (pool=%d, "
@@ -340,8 +350,10 @@ class BufferModePipeline:
             )
         else:
             logger.info(
-                "BufferModePipeline anchor_lock_cap_tokens=%d",
+                "BufferModePipeline anchor_lock_cap_tokens=%d "
+                "anchor_min_headroom_tokens=%d",
                 self.anchor_lock_cap_tokens,
+                self._anchor_min_headroom_tokens,
             )
         self.reset()
 
@@ -386,6 +398,7 @@ class BufferModePipeline:
         self.anchor_locks: dict[CacheRequestHandle, _AnchorLock] = {}
         self.anchor_locked_tokens_ = 0
         self._anchor_lock_cap_skips = 0
+        self._active_load_back_request: Optional[CacheRequestHandle] = None
 
     def _swa_components(self):
         return (
@@ -1467,6 +1480,25 @@ class BufferModePipeline:
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
         cc.prefetch_buffer.put(operation)
 
+    def _has_anchor_headroom_after_pin(self, evict_before: int) -> bool:
+        """Check whether live GPU headroom remains above the reserve after
+        pinning an anchor that removed ``evict_before - evict_after`` tokens."""
+        cache = self._cache
+        min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
+        allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+        if min_headroom <= 0 or allocator is None:
+            return True
+        evict_after = cache.full_evictable_size()
+        if not isinstance(evict_after, int) or evict_before - evict_after <= 0:
+            return True
+        if shares_memory(allocator):
+            headroom_demand = KVDemand.same_tokens(allocator, min_headroom)
+            return allocator.admits(
+                headroom_demand, evictable=evictable_by_sub_pool(cache)
+            )
+        avail_now = allocator.owner_available_size()
+        return not isinstance(avail_now, int) or avail_now + evict_after >= min_headroom
+
     def try_lock_anchor(
         self, request: CacheRequestHandle, remaining_full_tokens: int
     ) -> tuple[str, int]:
@@ -1527,13 +1559,66 @@ class BufferModePipeline:
                     "launching unlocked" if over_cap else "parking",
                 )
             return ("cap_skip" if over_cap else "cap_busy"), matched_full
-        cache.tree_core.inc_full_pin(anchor_node)
-        self.anchor_locks[request] = _AnchorLock(
-            node_id=anchor_node,
-            tokens=anchor_tokens,
+        min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
+        allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+        check_local_headroom = (
+            getattr(cache, "pp_size", 1) <= 1
+            and min_headroom > 0
+            and allocator is not None
         )
-        self.anchor_locked_tokens_ += anchor_tokens
-        return "locked", matched_full
+        evict_before = cache.full_evictable_size() if check_local_headroom else None
+        cache.tree_core.inc_full_pin(anchor_node)
+        keep_pin = False
+        try:
+            if check_local_headroom and isinstance(evict_before, int):
+                if not self._has_anchor_headroom_after_pin(evict_before):
+                    return "cap_skip", matched_full
+            self.anchor_locks[request] = _AnchorLock(
+                node_id=anchor_node,
+                tokens=anchor_tokens,
+            )
+            self.anchor_locked_tokens_ += anchor_tokens
+            keep_pin = True
+            return "locked", matched_full
+        finally:
+            if not keep_pin:
+                cache.tree_core.dec_full_pin(anchor_node)
+
+    def drain_one_inflight_write_through_lock(self) -> bool:
+        """Synchronize the oldest in-flight D2H backup copy to drop its device
+        locks, leaving any later copies asynchronous once room is freed."""
+        if not self.ongoing_write_through:
+            return False
+        cc = self._cache.cache_controller
+        if cc is None:
+            return False
+        cc.start_writing()
+        if not cc.ack_write_queue:
+            return False
+        self._cache.writing_check(finish_count=1)
+        return True
+
+    def release_newest_anchor_lock(self) -> Optional[CacheRequestHandle]:
+        """Release the most recently acquired soft anchor pin under GPU memory
+        pressure, preserving any request currently executing ``init_load_back``.
+
+        Safe because buffer-mode prefetches already support unpinned launches
+        (``cap_skip``) and recover evicted anchors cleanly via ``shrunk``
+        refetch in ``prepare_staged_prefetch``.
+        """
+        protected = getattr(self, "_active_load_back_request", None)
+        target = next(
+            (
+                request
+                for request in reversed(self.anchor_locks)
+                if request != protected
+            ),
+            None,
+        )
+        if target is None:
+            return None
+        self.release_anchor_lock(target)
+        return target
 
     def release_anchor_lock(self, request: CacheRequestHandle) -> None:
         """Drop a staged prefetch's anchor lock (idempotent; called at every
@@ -2151,45 +2236,50 @@ class BufferModePipeline:
         load_back_id: int,
         load_xfers: list[PoolTransfer],
     ) -> tuple[Optional[_OngoingBufferLoadBack], str]:
-        if not self._ensure_full_capacity(plan.full_tokens):
-            return None, "full"
-        cache = self._cache
-        load_contexts: list[BufferLoadBackContext] = []
-        for component in cache.components.values():
-            load_context = component.prepare_buffer_load_back(req, f.aux_xfers)
-            if load_context is None:
-                for prepared in load_contexts:
-                    prepared.finalize_allocation(success=False)
-                return None, component.component_type.name.lower()
-            load_contexts.append(load_context)
-            # Not staging, so these stay out of the aux_xfers the ack frees.
-            load_xfers.extend(load_context.load_xfers)
-        trim_tokens = plan.device_prefix_len - f.matched_len
-        device_indices = cache.cache_controller.load(
-            host_indices=f.host_indices[trim_tokens:],
-            node_id=load_back_id,
-            extra_pools=load_xfers or None,
-        )
-        for load_context in load_contexts:
-            load_context.finalize_allocation(success=device_indices is not None)
-        if device_indices is None:
-            return None, "full_or_aux"
-        return (
-            _OngoingBufferLoadBack(
-                request=f.request,
-                num_tokens=plan.full_tokens,
-                occupied_tokens=f.occupied_tokens,
-                aux_xfers=f.aux_xfers,
-                # Keep the full staged bounce until ack, trimmed head included.
-                host_indices=f.host_indices,
-                hash_values=f.hash_values,
-                aux_device_releases=[],
-                device_indices=device_indices,
-                load_transfers=load_xfers,
-                load_contexts=load_contexts,
-            ),
-            "",
-        )
+        prev_active = self._active_load_back_request
+        self._active_load_back_request = f.request
+        try:
+            if not self._ensure_full_capacity(plan.full_tokens):
+                return None, "full"
+            cache = self._cache
+            load_contexts: list[BufferLoadBackContext] = []
+            for component in cache.components.values():
+                load_context = component.prepare_buffer_load_back(req, f.aux_xfers)
+                if load_context is None:
+                    for prepared in load_contexts:
+                        prepared.finalize_allocation(success=False)
+                    return None, component.component_type.name.lower()
+                load_contexts.append(load_context)
+                # Not staging, so these stay out of the aux_xfers the ack frees.
+                load_xfers.extend(load_context.load_xfers)
+            trim_tokens = plan.device_prefix_len - f.matched_len
+            device_indices = cache.cache_controller.load(
+                host_indices=f.host_indices[trim_tokens:],
+                node_id=load_back_id,
+                extra_pools=load_xfers or None,
+            )
+            for load_context in load_contexts:
+                load_context.finalize_allocation(success=device_indices is not None)
+            if device_indices is None:
+                return None, "full_or_aux"
+            return (
+                _OngoingBufferLoadBack(
+                    request=f.request,
+                    num_tokens=plan.full_tokens,
+                    occupied_tokens=f.occupied_tokens,
+                    aux_xfers=f.aux_xfers,
+                    # Keep the full staged bounce until ack, trimmed head included.
+                    host_indices=f.host_indices,
+                    hash_values=f.hash_values,
+                    aux_device_releases=[],
+                    device_indices=device_indices,
+                    load_transfers=load_xfers,
+                    load_contexts=load_contexts,
+                ),
+                "",
+            )
+        finally:
+            self._active_load_back_request = prev_active
 
     def _insert_loaded_prefix(
         self,
