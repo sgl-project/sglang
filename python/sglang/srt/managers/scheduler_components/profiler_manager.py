@@ -36,6 +36,10 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_hip, is_mps, is_npu
 from sglang.srt.utils.common import is_mlu
+from sglang.srt.utils.field_validators import (
+    get_contained_path,
+    validate_filename_component,
+)
 from sglang.srt.utils.profile_merger import ProfileMerger
 
 if TYPE_CHECKING:
@@ -132,6 +136,15 @@ class SchedulerProfilerManager:
             if res.success:
                 self.detailed_annotations = detailed_annotations
             return res
+
+        try:
+            validate_filename_component(profile_prefix, "profile_prefix")
+            validate_filename_component(profile_id, "profile_id")
+            if profile_stages:
+                for stage in profile_stages:
+                    validate_filename_component(stage, "profile_stage")
+        except ValueError as e:
+            return ProfileReqOutput(success=False, message=str(e))
 
         if self.profile_in_progress:
             return ProfileReqOutput(
@@ -279,7 +292,7 @@ class SchedulerProfilerManager:
 
             rpdTracerControl.skipCreate()
 
-            self.rpd_profile_path = os.path.join(
+            self.rpd_profile_path = get_contained_path(
                 self.torch_profiler_output_dir,
                 "rpd-"
                 + str(time.time())
@@ -470,9 +483,10 @@ class SchedulerProfilerManager:
                     + ".trace.json.gz"
                 )
 
-                self.torch_profiler.export_chrome_trace(
-                    os.path.join(self.torch_profiler_output_dir, filename)
+                trace_path = get_contained_path(
+                    self.torch_profiler_output_dir, filename
                 )
+                self.torch_profiler.export_chrome_trace(trace_path)
             torch.distributed.barrier(self.dp_tp_cpu_group)
 
         if self.rpd_profiler is not None:
@@ -489,13 +503,15 @@ class SchedulerProfilerManager:
             self.rpd_profile_path = None
 
         if self.profiler_activities is not None and "MEM" in self.profiler_activities:
-            memory_profile_path = os.path.join(
-                self.torch_profiler_output_dir,
+            mem_filename = (
                 stage_prefix
                 + str(time.time())
                 + f"-TP-{get_parallel().tp_rank}-memory"
                 + stage_suffix
-                + ".pickle",
+                + ".pickle"
+            )
+            memory_profile_path = get_contained_path(
+                self.torch_profiler_output_dir, mem_filename
             )
             if _is_mlu:
                 torch.mlu.memory._dump_snapshot(memory_profile_path)
