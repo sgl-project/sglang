@@ -78,6 +78,14 @@ class TestMistralDetector(CustomTestCase):
         )
         self.assertEqual(result.normal_text, "")
 
+    def test_compact_argument_contains_array_marker(self):
+        query = "Find examples of [TOOL_CALLS] []"
+        text = "Looking. [TOOL_CALLS]search[ARGS]" + json.dumps({"query": query})
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "Looking.")
+        self.assertEqual([call.name for call in result.calls], ["search"])
+        self.assertEqual(json.loads(result.calls[0].parameters), {"query": query})
+
     def test_compact_format_with_leading_text(self):
         text = 'Let me help. [TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}'
         result = self.detector.detect_and_parse(text, self.tools)

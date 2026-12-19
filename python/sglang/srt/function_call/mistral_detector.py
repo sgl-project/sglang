@@ -75,7 +75,7 @@ class MistralDetector(BaseFormatDetector):
         tool_part = text[marker_idx:]
 
         # Canonical: `[TOOL_CALLS] [{...}, ...]`
-        if self.bot_token in tool_part:
+        if tool_part.startswith(self.bot_token):
             json_array_str = self._extract_json_array(tool_part)
             if not json_array_str:
                 return StreamingParseResult(normal_text=normal_text, calls=[])
