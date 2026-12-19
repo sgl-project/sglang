@@ -39,6 +39,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -218,6 +219,28 @@ def _kernel_writes_metadata(device) -> bool:
         envs.SGLANG_ENABLE_MLP_SYNC_METADATA_FILL.get()
         and torch.device(device).type == "cuda"
     )
+
+
+def write_mlp_sync_counts(
+    dsts: Sequence[torch.Tensor],
+    values: Sequence[Sequence[int]],
+) -> None:
+    """Write per-rank host token counts into device tensors without stream sync."""
+    if not dsts:
+        return
+    device = dsts[0].device
+    if _kernel_writes_metadata(device):
+        # One kernel writes all count tensors: a pinned host-to-device copy
+        # would queue on the copy engine behind bulk transfers (such as host KV
+        # restores) and hold up this forward.
+        write_host_ints(tuple(dsts), tuple(values))
+    else:
+        pin_memory = is_pin_memory_available(device)
+        for dst, row in zip(dsts, values, strict=True):
+            dst.copy_(
+                torch.tensor(row, dtype=torch.int64, pin_memory=pin_memory),
+                non_blocking=pin_memory,
+            )
 
 
 def _maybe_build_forward_token_modalities(
@@ -964,11 +987,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def init_mlp_sync_metadata(
         self,
         batch: ScheduleBatch,
-        device: Union[str, torch.device],
+        device: Optional[Union[str, torch.device]] = None,
         *,
         is_draft_worker: bool = False,
     ) -> None:
-        """Populate per-rank token counts for DP-attention MLP synchronization."""
+        """Populate host per-rank token counts for DP-attention MLP sync.
+
+        GPU count tensors are materialized lazily on the paths that read them
+        (``prepare_mlp_sync_batch`` for eager / prefill-graph forwards and
+        ``DecodeCudaGraphRunner._set_dp_real_rows`` when decode graph replay
+        skips DP padding rows). Decode CUDA-graph replay fills its own static
+        count buffers, so skipping eager HtoD uploads here avoids dead copies
+        on every replayed step.
+        """
+        del device
         self.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
         )
@@ -1012,30 +1044,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
-        if _kernel_writes_metadata(device):
-            # One kernel writes both: a pinned host-to-device copy would queue on
-            # the copy engine behind bulk transfers (such as host KV restores)
-            # and hold up this forward.
-            self.global_num_tokens_gpu = torch.empty(
-                len(global_num_tokens), dtype=torch.int64, device=device
-            )
-            self.global_num_tokens_for_logprob_gpu = torch.empty(
-                len(global_num_tokens_for_logprob), dtype=torch.int64, device=device
-            )
-            write_host_ints(
-                (self.global_num_tokens_gpu, self.global_num_tokens_for_logprob_gpu),
-                (global_num_tokens, global_num_tokens_for_logprob),
-            )
-        else:
-            pin_memory = is_pin_memory_available(device)
-            self.global_num_tokens_gpu = torch.tensor(
-                global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
-            ).to(device, non_blocking=True)
-            self.global_num_tokens_for_logprob_gpu = torch.tensor(
-                global_num_tokens_for_logprob,
-                dtype=torch.int64,
-                pin_memory=pin_memory,
-            ).to(device, non_blocking=True)
+        self.global_num_tokens_gpu = None
+        self.global_num_tokens_for_logprob_gpu = None
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
 
@@ -2142,8 +2152,26 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # padding
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
-        device = self.global_num_tokens_gpu.device
+        device = (
+            self.global_num_tokens_gpu.device
+            if self.global_num_tokens_gpu is not None
+            else self.seq_lens.device
+        )
         self.use_pin_memory = is_pin_memory_available(device)
+        if self.global_num_tokens_gpu is None:
+            self.global_num_tokens_gpu = torch.empty(
+                len(global_num_tokens), dtype=torch.int64, device=device
+            )
+        dsts = [self.global_num_tokens_gpu]
+        vals = [global_num_tokens]
+        if self.global_num_tokens_for_logprob_gpu is None:
+            self.global_num_tokens_for_logprob_gpu = torch.empty(
+                len(self.global_num_tokens_for_logprob_cpu),
+                dtype=torch.int64,
+                device=device,
+            )
+            dsts.append(self.global_num_tokens_for_logprob_gpu)
+            vals.append(self.global_num_tokens_for_logprob_cpu)
         if (
             dp_padding_mode.is_max_len()
             and not self.is_extend_in_batch
@@ -2154,31 +2182,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.dp_real_rows_gpu = torch.empty(
                 len(dp_real_rows), dtype=torch.int64, device=device
             )
-        if _kernel_writes_metadata(device):
-            # One kernel writes the padded counts in place: a pinned host-to-device
-            # copy would queue on the copy engine behind bulk transfers and hold up
-            # this forward.
-            if self.dp_real_rows_gpu is None:
-                write_host_ints((self.global_num_tokens_gpu,), (global_num_tokens,))
-            else:
-                write_host_ints(
-                    (self.global_num_tokens_gpu, self.dp_real_rows_gpu),
-                    (global_num_tokens, dp_real_rows),
-                )
-        else:
-            global_num_tokens_pinned = torch.tensor(
-                global_num_tokens, pin_memory=self.use_pin_memory
-            )
-            self.global_num_tokens_gpu.copy_(
-                global_num_tokens_pinned, non_blocking=self.use_pin_memory
-            )
-            if self.dp_real_rows_gpu is not None:
-                self.dp_real_rows_gpu.copy_(
-                    torch.tensor(
-                        dp_real_rows, dtype=torch.int64, pin_memory=self.use_pin_memory
-                    ),
-                    non_blocking=self.use_pin_memory,
-                )
+            dsts.append(self.dp_real_rows_gpu)
+            vals.append(dp_real_rows)
+        write_mlp_sync_counts(dsts, vals)
         # Exchanged here, not in the model forward: every rank reaches this point
         # after reshaping its batch and before it picks a prefill graph or eager.
         if (
