@@ -31,8 +31,7 @@ def _payloads_tagged_by_rank(world_size):
 class TestDeserializeOwnRank(unittest.TestCase):
     def setUp(self):
         self.worker = TpModelWorker.__new__(TpModelWorker)
-        # The CUDA-IPC reduction patch is process-wide and breaks serializing
-        # CPU tensors afterwards.
+        # Avoid installing a process-wide IPC reducer in this unit test.
         patcher = patch("sglang.srt.managers.tp_worker.monkey_patch_torch_reductions")
         patcher.start()
         self.addCleanup(patcher.stop)
