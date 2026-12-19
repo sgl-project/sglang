@@ -2454,7 +2454,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                         :bs
                     ]
                 if logits_output.hidden_states is not None:
-                    logits_output.hidden_states = logits_output.hidden_states[:bs]
+                    num_hidden_rows = (
+                        (
+                            self._original_num_tokens
+                            if self._original_num_tokens is not None
+                            else self.seq_lens_sum
+                        )
+                        if self.capture_hidden_mode.is_full()
+                        else bs
+                    )
+                    logits_output.hidden_states = logits_output.hidden_states[
+                        :num_hidden_rows
+                    ]
             elif self.forward_mode.is_draft_extend_v2():  # draft extend_v2
                 bs = bs * self.spec_info.num_tokens_per_req
                 if logits_output.next_token_logits is not None:
@@ -2504,14 +2515,24 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     :num_tokens
                 ]
 
-        # Full aux capture keeps both outputs on the same token rows.
-        if (
-            logits_output.hidden_states is not None
-            and logits_output.last_hidden_states is not None
-        ):
-            logits_output.last_hidden_states = logits_output.last_hidden_states[
-                : logits_output.hidden_states.shape[0]
-            ]
+        # Full capture keeps all token-level hidden outputs on the unpadded rows.
+        if logits_output.hidden_states is not None:
+            num_full_rows = (
+                self._original_num_tokens
+                if (
+                    self.capture_hidden_mode.is_full()
+                    and self._original_num_tokens is not None
+                )
+                else logits_output.hidden_states.shape[0]
+            )
+            if logits_output.last_hidden_states is not None:
+                logits_output.last_hidden_states = logits_output.last_hidden_states[
+                    :num_full_rows
+                ]
+            if logits_output.mtp_target_hidden_states is not None:
+                logits_output.mtp_target_hidden_states = (
+                    logits_output.mtp_target_hidden_states[:num_full_rows]
+                )
 
     @property
     def can_run_tbo(self):

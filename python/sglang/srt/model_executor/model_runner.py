@@ -423,12 +423,18 @@ class ModelRunner:
         """Whether this runner's forward path publishes forward-observer output."""
         from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
+        is_single_layer_eagle = (
+            self.spec_algorithm.is_eagle()
+            and not self.spec_algorithm.is_eagle3()
+            and not self.spec_algorithm.is_frozen_kv_mtp()
+            and not get_spec().enable_multi_layer_eagle
+        )
         return (
             not self.is_draft_worker
             and self.is_generation
             and not use_mlx()
             and get_exec().dllm.dllm_algorithm is None
-            and self.spec_algorithm.is_none()
+            and (self.spec_algorithm.is_none() or is_single_layer_eagle)
             and get_parallel().pp_size == 1
         )
 
@@ -1706,6 +1712,11 @@ class ModelRunner:
                 expert_cache.loading_done()
         self.loader = loaded.loader
         self.model = loaded.model
+        if self.is_draft_worker:
+            logits_processor = getattr(self.model, "logits_processor", None)
+            if logits_processor is not None:
+                logits_processor.expected_aux_hidden_states = None
+                logits_processor.keep_last_hidden_states = False
         current_platform.post_load_model(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:

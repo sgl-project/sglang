@@ -32,9 +32,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
-from sglang.kernels.ops.activation.softcap import (
-    softcap_to_float32_logits,
-)
+from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
@@ -270,6 +268,17 @@ class LogitsProcessorOutput:
     # (--enable-return-aux-hidden-states).
     # For in-process consumers of this output; not copied into the response path.
     last_hidden_states: Optional[torch.Tensor] = None
+
+    # Shifted post-norm hidden states from the target checkpoint's native MTP
+    # layer on prefill (--enable-return-mtp-hidden-states). Row 0 of each
+    # request is zero; row a >= 1 is MTP(input_ids[a], target_hidden[a - 1]).
+    # For in-process consumers of this output; not copied into the response path.
+    mtp_hidden_states: Optional[torch.Tensor] = None
+
+    # Multi-stream hyper-connection target hidden states feeding native MTP
+    # when `hidden_states` holds packed auxiliary hidden states (Qwen4Exp,
+    # DeepSeek-V4). For in-process consumers only.
+    mtp_target_hidden_states: Optional[torch.Tensor] = None
 
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # Log probs of the output tokens. With SGLANG_RETURN_ORIGINAL_LOGPROB set,

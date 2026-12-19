@@ -2721,6 +2721,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 output.hidden_states = torch.cat(
                     (output.hidden_states, hc_hidden_states), dim=-1
                 )
+            elif forward_batch.capture_hidden_mode.is_full():
+                output.mtp_target_hidden_states = hc_hidden_states
         return output
 
     def _load_qwen4_exp_ple_buffer(
