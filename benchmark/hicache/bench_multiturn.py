@@ -5,7 +5,9 @@ import queue
 import random
 import threading
 import time
+from collections import deque
 from datetime import datetime
+from itertools import islice
 
 import numpy as np
 import requests
@@ -338,7 +340,7 @@ class WorkloadGenerator:
 
         num_sub_questions = sum(max(t - 1, 0) for t in self.client_total_rounds)
 
-        self.sub_question_inputs = sample_random_requests(
+        sub_question_inputs = sample_random_requests(
             input_len=sub_question_input_length,
             output_len=args.output_length,
             num_prompts=max(num_sub_questions, 1),
@@ -348,6 +350,13 @@ class WorkloadGenerator:
             random_sample=not args.disable_random_sample,
             return_text=False,
         )
+
+        # Assign each sampled follow-up to a client and turn before responses
+        # arrive, so changing server latency cannot change the seeded workload.
+        remaining = reversed(sub_question_inputs)
+        self.client_followups = [
+            deque(islice(remaining, rounds - 1)) for rounds in self.client_total_rounds
+        ]
 
         if self.api_format == "openai":
             # OpenAI mode: history is a messages list for /v1/chat/completions
@@ -535,7 +544,7 @@ class WorkloadGenerator:
 
                 client_total = self.client_records[client_id]["total_rounds"]
                 if self.client_records[client_id]["round"] < client_total:
-                    sub_q = self.sub_question_inputs.pop()
+                    sub_q = self.client_followups[client_id].popleft()
                     if self.api_format == "openai":
                         # Append sub-question as a new user message
                         sub_q_text = self.tokenizer.decode(list(sub_q.prompt))
