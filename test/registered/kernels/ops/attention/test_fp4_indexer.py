@@ -369,6 +369,19 @@ def test_fp4_logits_noncontiguous_queries_and_weights(heads, rows):
 
 
 @pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("width", [4097, 32769])
+def test_fp4_logits_quantized_queries_match_independent_reference(heads, width):
+    from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_fp4
+
+    q, weights, slots, lens, table = _make_logits_case(5, heads, width, seed=204)
+    q = fake_quant_fp4(torch.randn_like(q))
+    weights = torch.randn_like(weights)
+    actual = fp4_index_logits_decode(q, weights, slots, lens, table, PAGE_SIZE)
+    expected = _reference_logits(q, weights, slots, lens, table)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.skipif(_is_xpu, reason="CUDA graph replay requires a CUDA device")
 def test_fp4_logits_graph_replay_updates_visibility_and_mapping(heads):
     args = _make_logits_case(13, heads, 193)

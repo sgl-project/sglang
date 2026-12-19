@@ -413,16 +413,12 @@ def _fp4_index_logits_tile(
     k_low = (low * scale).to(tl.bfloat16)  # [BLOCK_L, HALF_D] elements 2i
     k_high = (high * scale).to(tl.bfloat16)  # elements 2i+1
 
-    # queries: even / odd elements, [H, HALF_D] bf16
-    q_even = tl.load(
-        q_ptr + b * stride_qb + offs_h[:, None] * stride_qh + 2 * offs_i[None, :]
-    )
-    q_odd = tl.load(
-        q_ptr + b * stride_qb + offs_h[:, None] * stride_qh + 2 * offs_i[None, :] + 1
-    )
-
-    acc = tl.dot(q_even, tl.trans(k_low))  # [H, BLOCK_L] fp32
-    acc += tl.dot(q_odd, tl.trans(k_high))
+    # Interleave nibble pairs into contiguous K so Q uses one full-width dot.
+    # Keep the reference's BF16 rounding points after the FP32 accumulation.
+    k = tl.reshape(tl.join(k_low, k_high), (slot.shape[0], HALF_D * 2))
+    offs_d = tl.arange(0, HALF_D * 2)
+    q = tl.load(q_ptr + b * stride_qb + offs_h[:, None] * stride_qh + offs_d[None, :])
+    acc = tl.dot(q, tl.trans(k))  # [H, BLOCK_L] fp32
     # reference rounding points: bf16 dot -> relu -> * bf16 weight -> bf16 -> sum -> bf16
     s = acc.to(tl.bfloat16).to(tl.float32)
     s = tl.maximum(s, 0.0)
