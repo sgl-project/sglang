@@ -1581,8 +1581,8 @@ class LogitsProcessor(nn.Module):
             if not (_is_npu or _is_cpu):
                 fused_softcap(logits, self.final_logit_softcapping)
             else:
-                logits = self.final_logit_softcapping * torch.tanh(
-                    logits / self.final_logit_softcapping
+                logits.div_(self.final_logit_softcapping).tanh_().mul_(
+                    self.final_logit_softcapping
                 )
 
         return logits

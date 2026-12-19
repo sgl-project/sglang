@@ -65,18 +65,20 @@ class TestLogitsProcessorOnNpu(CustomTestCase):
         """NPU tensors report is_cuda; bf16 logits there must still be cast and
         softcapped to FP32 without launching the CUDA-only Triton kernels."""
         with self.subTest("softcap"):
+            logits_buffer = torch.full((ROWS, VOCAB), float("nan"))
             logits, lm_head_logits = _npu_decode_logits(
-                softcap=SOFTCAP, logits_buffer=None
+                softcap=SOFTCAP, logits_buffer=logits_buffer
             )
-            torch.testing.assert_close(
-                logits, SOFTCAP * torch.tanh(lm_head_logits / SOFTCAP)
-            )
+            expected = SOFTCAP * torch.tanh(lm_head_logits / SOFTCAP)
+            torch.testing.assert_close(logits, expected)
+            torch.testing.assert_close(logits_buffer, expected)
         with self.subTest("graph logits buffer"):
+            logits_buffer = torch.full((ROWS, VOCAB), float("nan"))
             logits, lm_head_logits = _npu_decode_logits(
-                softcap=None,
-                logits_buffer=torch.full((ROWS, VOCAB), float("nan")),
+                softcap=None, logits_buffer=logits_buffer
             )
             self.assertTrue(torch.equal(logits, lm_head_logits))
+            self.assertTrue(torch.equal(logits_buffer, lm_head_logits))
 
 
 if __name__ == "__main__":
