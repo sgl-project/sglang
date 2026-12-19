@@ -571,6 +571,7 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                         kv_layer_ids=[47, 93, 93],
                         kv_data_ptrs=[10000, 100000, 200000],
                         num_draft_entries=2,
+                        draft_rows_dcp_collapsed=False,
                         engine_rank=src_rank + 2 * src_tp,
                     ),
                     attn_tp_size=src_tp,
@@ -686,6 +687,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
                 kv_layer_ids=[],
                 kv_data_ptrs=[10000, 20000],
                 num_draft_entries=1,
+                draft_rows_dcp_collapsed=False,
                 engine_rank=0,
             ),
             attn_tp_size=1,
@@ -790,6 +792,7 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         kv_layer_ids=[],
                         kv_data_ptrs=[10000],
                         num_draft_entries=0,
+                        draft_rows_dcp_collapsed=False,
                         engine_rank=0,
                         dsa_index_k_replicated_on_decode=False,
                         dsa_index_k_token_bytes=(value_bytes, scale_bytes),
@@ -870,7 +873,11 @@ class TestDcpPackLifetime(CustomTestCase):
             enable_custom_mem_pool=True
         )
         manager.kv_args = SimpleNamespace(
-            page_size=1, kv_layer_ids=[], kv_data_ptrs=[1000, 2000], num_draft_entries=0
+            page_size=1,
+            kv_layer_ids=[],
+            kv_data_ptrs=[1000, 2000],
+            num_draft_entries=0,
+            draft_rows_dcp_collapsed=False,
         )
         source = np.array([11], dtype=np.uint8)
         observed = []
@@ -997,12 +1004,16 @@ class TestMooncakeEarlySend(CustomTestCase):
             has_elided_dst_kv=False,
         )
         manager = SimpleNamespace(
+            dcp_size=1,
             enable_trace=False,
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
             request_status={room: KVPoll.WaitingForInput for room in rooms},
-            transfer_infos={room: {"peer": peer} for room in rooms},
+            transfer_infos={
+                room: {"peer": SimpleNamespace(room=room, **vars(peer))}
+                for room in rooms
+            },
             _prefill_unique_rank=lambda: 0,
             session_lock=Lock(),
             failed_sessions=set(),
@@ -1025,7 +1036,13 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+        for name in (
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "_check_transfer_peer",
+            "_fail_kv_transfer",
+            "_dcp_pack_windows",
+        ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 

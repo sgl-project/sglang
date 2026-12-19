@@ -682,6 +682,7 @@ class TestNixlTransferWorker(CustomTestCase):
             agent: SimpleNamespace(
                 layout_error=None,
                 decode_tp_size=len(agents),
+                decode_tp_rank=i,
                 dst_kv_ptrs=[0x3000 + i * 0x100],
                 dst_aux_ptrs=[0],
                 dst_aux_item_lens=None,
@@ -704,6 +705,7 @@ class TestNixlTransferWorker(CustomTestCase):
             kv_data_ptrs=[0x1000],
             page_size=4,
             num_draft_entries=0,
+            draft_rows_dcp_collapsed=False,
             aux_data_ptrs=[0],
             aux_item_lens=[64],
         )
@@ -1575,6 +1577,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             dst_dcp_rank=0,
             layout_error=None,
             dst_unified_layout=mgr._unified_wire_layout(),
+            decode_tp_rank=0,
             dst_dsa_kv_format=None,
             decode_tp_size=1,
             gpu_id=0,
