@@ -71,6 +71,7 @@ def _module_memory_gb(module: torch.nn.Module) -> float:
 
 class HunyuanImage3Pipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "HunyuanImage3Pipeline"
+    supports_model_checksum = False
 
     _required_config_modules = [
         "text_encoder",

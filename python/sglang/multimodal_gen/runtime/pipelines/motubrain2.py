@@ -225,6 +225,7 @@ class Motubrain2Pipeline(ComposedPipelineBase):
     """SGLang Diffusion pipeline for Motubrain2 robot policies."""
 
     pipeline_name = "Motubrain2Pipeline"
+    supports_model_checksum = False
     pipeline_config_cls = Motubrain2PipelineConfig
     sampling_params_cls = Motubrain2SamplingParams
     _required_config_modules: list[str] = []

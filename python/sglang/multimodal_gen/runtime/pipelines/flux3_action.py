@@ -65,6 +65,7 @@ def _resolve_file(spec: str, default_filename: str) -> str:
 
 class Flux3ActionPipeline(ComposedPipelineBase):
     pipeline_name = "Flux3ActionPipeline"
+    supports_model_checksum = False
     pipeline_config_cls = Flux3ActionPipelineConfig
     sampling_params_cls = Flux3ActionSamplingParams
     _required_config_modules: list[str] = []
