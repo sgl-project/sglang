@@ -232,8 +232,11 @@ else:
 def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) -> int:
     if forward_batch.seq_lens.numel() == 0:
         return 1 + draft_token_num
-    if forward_batch.seq_lens_cpu is not None:
-        return int(forward_batch.seq_lens_cpu.max().item()) + draft_token_num
+    seq_lens_cpu = forward_batch.seq_lens_cpu
+    if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
+        return int(seq_lens_cpu.max().item()) + draft_token_num
+    # Verify padding can populate device lengths on an idle attention-DP
+    # rank while the CPU mirror stays empty.
     # Use the static width to avoid rank-divergent D2H syncs.
     # Top-k masks unused columns by cache_seqlens.
     return static_width
