@@ -936,12 +936,10 @@ class CompressorAscendBackendMixin:
             # sequence length back to the sequence-number range represented by
             # this request's packed verify rows.
             first_seq_number = int(final_len) - verify_len + 1
-            seq_numbers = torch.arange(
-                first_seq_number,
-                first_seq_number + verify_len,
-                dtype=torch.int64,
-            )
-            local = torch.nonzero(seq_numbers % ratio == 0, as_tuple=False).flatten()
+            # Rows completing a compressed block are those i with
+            # (first_seq_number + i) % ratio == 0: an arange, not a mask + nonzero.
+            begin = min((-first_seq_number) % ratio, verify_len)
+            local = torch.arange(begin, verify_len, ratio, dtype=torch.int64)
             if local.numel() > 0:
                 indices.append(local + row_offset)
             row_offset += verify_len
@@ -971,12 +969,19 @@ class CompressorAscendBackendMixin:
         if seq_lens_cpu.device.type != "cpu":
             seq_lens_cpu = seq_lens_cpu.cpu()
 
-        start_positions = seq_lens_cpu - n_draft + 1
-        abs_positions = start_positions.view(-1, 1) + torch.arange(
-            n_draft, dtype=start_positions.dtype
-        ).view(1, -1)
-        boundary_mask = (abs_positions % ratio == 0) & (seq_lens_cpu.view(-1, 1) > 0)
-        indices = torch.nonzero(boundary_mask.flatten(), as_tuple=False).flatten()
+        indices = []
+        for row, seq_len in enumerate(seq_lens_cpu.tolist()):
+            if int(seq_len) <= 0:
+                continue
+            # Row `row`'s boundary j satisfies (seq_len - n_draft + 1 + j)
+            # % ratio == 0: an arange per live row, not a mask + nonzero
+            # over the whole [request_num, n_draft] grid.
+            start = int(seq_len) - n_draft + 1
+            begin = min((-start) % ratio, n_draft)
+            local = torch.arange(begin, n_draft, ratio, dtype=torch.int64)
+            if local.numel() > 0:
+                indices.append(local + row * n_draft)
+        indices = torch.cat(indices) if indices else torch.empty(0, dtype=torch.int64)
 
         if indices.numel() == 0:
             return
