@@ -18,6 +18,7 @@ import zmq
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.manager.state import StateManager
+from sglang_simulator.simulation.sglang.kv_waves import DECODE_ALLOCATION_POLICIES
 
 # Fixed latency and uncontended data time, in seconds.
 _WAVE_TIMES = struct.Struct("!dd")
@@ -537,6 +538,19 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
     return Sender, create_receiver
 
 
+def check_allocation_policy(policy: str, *, blocking: bool) -> None:
+    """Reject a decode allocation policy the active simulation mode cannot model."""
+    if blocking and policy != "early":
+        # The simulated bootstrap server has no prefill readiness notification.
+        raise ValueError(
+            "BLOCKING PD simulation requires decode allocation policy 'early'"
+        )
+    if policy not in DECODE_ALLOCATION_POLICIES:
+        raise ValueError(
+            f"PD simulation does not model decode allocation policy {policy!r}"
+        )
+
+
 _TRANSPORT_HOOKS_INSTALLED = False
 
 
@@ -583,15 +597,25 @@ def install_transport_hooks():
         )
 
     class SimulationKVManager(fake_manager):
-        # The default early allocation has no deferred bootstrap state or room waiters.
+        # Fake transfers have no deferred bootstrap state or room waiters. Under
+        # prefill_complete, OFFLINE models the deferred handoff in the KV plan
+        # and in the Decode transfer gate instead.
         deferred_bootstrap = None
 
         def __init__(
             self, args, disaggregation_mode, server_args, is_mla_backend=False
         ):
-            if server_args.disaggregation_decode_allocation_policy != "early":
+            policy = server_args.disaggregation_decode_allocation_policy
+            check_allocation_policy(policy, blocking=blocking)
+            # Mirrors SGLang's KV manager. The PD runner launches decode as
+            # `early`, so under prefill_complete this runs on prefill.
+            if policy == "prefill_complete" and any(
+                getattr(state, "value", state) != "dsa"
+                for state in getattr(args, "state_types", ())
+            ):
                 raise ValueError(
-                    "PD simulation requires decode allocation policy 'early'"
+                    "prefill_complete currently supports full-attention and DSA "
+                    "KV pools only"
                 )
             super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
             if blocking:
@@ -735,10 +759,15 @@ class C_DecodeTransferQueueHook(BaseHook):
                     # ReqList moves requests in directly; register the completion time on first poll.
                     custom = decode_req.req.sampling_params.custom_params or {}
                     simulation = custom.get("simulation") or {}
+                    created = float(simulation.get("created_time", now))
+                    start = created
+                    if simulation.get("kv_xfer_after_alloc"):
+                        # The first poll follows Decode's KV allocation. Under
+                        # prefill_complete nothing is sent before it, so a late
+                        # allocation shifts the whole planned handoff.
+                        start = max(created, now)
                     done = max(
-                        now,
-                        float(simulation.get("created_time", now))
-                        + float(simulation.get("kv_xfer_visible_s", 0.0)),
+                        now, start + float(simulation.get("kv_xfer_visible_s", 0.0))
                     )
                     StateManager.set_pending_transfer_completion(rid, done)
                 if poll == KVPoll.Success and done is not None and now < done:
