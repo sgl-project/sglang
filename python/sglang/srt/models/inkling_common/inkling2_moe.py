@@ -205,8 +205,18 @@ class Inkling2Experts(nn.Module):
             if quantized and hip_path:
                 from sglang.srt.models.inkling_common import inkling2_moe_hip
 
-                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
+                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(
+                    shape, nvfp4
+                )
                 loader = partial(loader, reorder=weight_reorder)
+                if weight_reorder is inkling2_moe_hip.experts_hip.encode_nvfp4:
+                    # load_weights re-encodes; "direct" would copy raw checkpoint
+                    # bytes into the re-encoded buffer.
+                    self._direct_weight_update_error = (
+                        "Inkling2 NVFP4 experts are re-encoded at load "
+                        "(SGLANG_OPT_INKLING2_ROCM_ENCODED_EXPERTS); update them with "
+                        "load_weights (load_format=None), not load_format='direct'"
+                    )
             if nvfp4 and self.tp_size != 1:
                 raise ValueError(
                     "NVFP4 experts require expert parallelism so activation scales "
