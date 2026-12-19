@@ -69,7 +69,7 @@ def set_kv_buffer_prefix_valid_tiled(
 
 
 @triton.jit
-def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
+def tl_saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     """Clamp into the FP8 range, leaving NaN untouched.
 
     Mirrors ``saturate_to_fp8_range`` on the eager side. Comparisons against
@@ -85,6 +85,28 @@ def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     """
     val = tl.where(val > FP8_MAX, FP8_MAX, val).to(DTYPE)
     return tl.where(val < -FP8_MAX, -FP8_MAX, val).to(DTYPE)
+
+
+@triton.jit
+def tl_scale_saturate_to_fp8(
+    val,
+    scale,
+    FP8_MAX: tl.constexpr,
+    SRC_DTYPE: tl.constexpr,
+    DST_DTYPE: tl.constexpr,
+    SCALE_IS_TENSOR: tl.constexpr,
+):
+    """Divide by a K/V scale, round to SRC_DTYPE, saturate, and cast to FP8 DST_DTYPE."""
+    val = val.to(tl.float32)
+    if SCALE_IS_TENSOR:
+        # Tensor division rounds the divisor first and uses correctly rounded division.
+        val = tl.div_rn(val, scale.to(SRC_DTYPE).to(tl.float32))
+    else:
+        # Eager host-scalar division multiplies by a rounded FP32 reciprocal.
+        val = val * tl.div_rn(1.0, scale)
+    val = val.to(SRC_DTYPE)
+    val = tl_saturate_to_fp8_range(val, FP8_MAX, SRC_DTYPE)
+    return val.to(DST_DTYPE)
 
 
 @triton.jit
@@ -138,27 +160,22 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
     dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
 
-    # Tensor division rounds the divisor first and uses correctly rounded division.
-    k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0).to(tl.float32)
-    if K_SCALE_IS_TENSOR:
-        k_scale = k_scale.to(src_k_ptr.dtype.element_ty).to(tl.float32)
-        k_val = tl.div_rn(k_val, k_scale)
-    else:
-        # Eager host-scalar division multiplies by a rounded FP32 reciprocal.
-        k_val = k_val * tl.div_rn(1.0, k_scale)
-    k_val = k_val.to(src_k_ptr.dtype.element_ty)
-    k_val = _saturate_to_fp8_range(k_val, FP8_MAX, src_k_ptr.dtype.element_ty)
-    k_val = k_val.to(dst_k_ptr.dtype.element_ty)
-
-    v_val = tl.load(src_v_row_ptr, mask=mask_elem, other=0).to(tl.float32)
-    if V_SCALE_IS_TENSOR:
-        v_scale = v_scale.to(src_v_ptr.dtype.element_ty).to(tl.float32)
-        v_val = tl.div_rn(v_val, v_scale)
-    else:
-        v_val = v_val * tl.div_rn(1.0, v_scale)
-    v_val = v_val.to(src_v_ptr.dtype.element_ty)
-    v_val = _saturate_to_fp8_range(v_val, FP8_MAX, src_v_ptr.dtype.element_ty)
-    v_val = v_val.to(dst_v_ptr.dtype.element_ty)
+    k_val = tl_scale_saturate_to_fp8(
+        tl.load(src_k_row_ptr, mask=mask_elem, other=0),
+        k_scale,
+        FP8_MAX,
+        src_k_ptr.dtype.element_ty,
+        dst_k_ptr.dtype.element_ty,
+        K_SCALE_IS_TENSOR,
+    )
+    v_val = tl_scale_saturate_to_fp8(
+        tl.load(src_v_row_ptr, mask=mask_elem, other=0),
+        v_scale,
+        FP8_MAX,
+        src_v_ptr.dtype.element_ty,
+        dst_v_ptr.dtype.element_ty,
+        V_SCALE_IS_TENSOR,
+    )
 
     tl.store(dst_k_row_ptr, k_val, mask=mask_elem)
     tl.store(dst_v_row_ptr, v_val, mask=mask_elem)

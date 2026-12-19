@@ -4,6 +4,29 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.cache_move import tl_scale_saturate_to_fp8
+
+_TORCH_TO_TL_DST_DTYPE = {
+    torch.bfloat16: tl.bfloat16,
+    torch.float8_e4m3fn: tl.float8e4nv,
+    torch.float8_e4m3fnuz: tl.float8e4b8,
+}
+
+
+def supports_fused_kv_write_dtype(
+    kv_cache_dtype: torch.dtype, device: torch.device
+) -> bool:
+    """Whether the fused write serves a ``kv_cache_dtype`` pool on ``device``."""
+    if kv_cache_dtype == torch.bfloat16:
+        return True
+    # FP8 is ROCm-only until measured on CUDA: there an FP8 bundle would also
+    # disable the side-stream commit-projection overlap in dspark_verify.
+    return (
+        kv_cache_dtype in _TORCH_TO_TL_DST_DTYPE
+        and device.type == "cuda"
+        and torch.version.hip is not None
+    )
+
 
 @triton.jit
 def _fused_kv_norm_rope_write_kernel(
@@ -15,6 +38,8 @@ def _fused_kv_norm_rope_write_kernel(
     loc_ptr,
     commit_lens_ptr,
     locs_row_width,
+    k_scales_ptr,
+    v_scales_ptr,
     KV: tl.constexpr,
     D: tl.constexpr,
     ROT: tl.constexpr,
@@ -23,6 +48,11 @@ def _fused_kv_norm_rope_write_kernel(
     EPS: tl.constexpr,
     HAS_COMMIT_LENS: tl.constexpr,
     IS_NEOX: tl.constexpr,
+    DST_DTYPE: tl.constexpr = tl.bfloat16,
+    IS_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = 0.0,
+    K_SCALE_IS_TENSOR: tl.constexpr = False,
+    V_SCALE_IS_TENSOR: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     l = tl.program_id(1).to(tl.int64)
@@ -58,10 +88,13 @@ def _fused_kv_norm_rope_write_kernel(
         pass_ar = ROT + tl.arange(0, D - ROT)
         knw_pass = tl.load(knw_ptr + l * D + pass_ar).to(tl.float32)
 
-    k_buf = tl.load(meta_ptr + l * 4 + 0).to(tl.pointer_type(tl.bfloat16))
-    v_buf = tl.load(meta_ptr + l * 4 + 1).to(tl.pointer_type(tl.bfloat16))
+    k_buf = tl.load(meta_ptr + l * 4 + 0).to(tl.pointer_type(DST_DTYPE))
+    v_buf = tl.load(meta_ptr + l * 4 + 1).to(tl.pointer_type(DST_DTYPE))
     ks0 = tl.load(meta_ptr + l * 4 + 2)
     vs0 = tl.load(meta_ptr + l * 4 + 3)
+    if IS_FP8:
+        k_scale = tl.load(k_scales_ptr + l).to(tl.float32)
+        v_scale = tl.load(v_scales_ptr + l).to(tl.float32)
 
     row = kv_ptr + t * (L * 2 * KV) + l * (2 * KV)
     for h in tl.static_range(NH):
@@ -72,15 +105,32 @@ def _fused_kv_norm_rope_write_kernel(
         k2 = tl.load(row + h * D + off2).to(tl.float32) * inv * knw2
         k1 = k1.to(tl.bfloat16).to(tl.float32)
         k2 = k2.to(tl.bfloat16).to(tl.float32)
-        o1 = k1 * cos - k2 * sin
-        o2 = k2 * cos + k1 * sin
-        tl.store(k_buf + loc * ks0 + h * D + off1, o1.to(tl.bfloat16))
-        tl.store(k_buf + loc * ks0 + h * D + off2, o2.to(tl.bfloat16))
+        o1 = (k1 * cos - k2 * sin).to(tl.bfloat16)
+        o2 = (k2 * cos + k1 * sin).to(tl.bfloat16)
+        if IS_FP8:
+            o1 = tl_scale_saturate_to_fp8(
+                o1, k_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, K_SCALE_IS_TENSOR
+            )
+            o2 = tl_scale_saturate_to_fp8(
+                o2, k_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, K_SCALE_IS_TENSOR
+            )
+        tl.store(k_buf + loc * ks0 + h * D + off1, o1)
+        tl.store(k_buf + loc * ks0 + h * D + off2, o2)
         if ROT < D:
-            kp = tl.load(row + h * D + pass_ar).to(tl.float32) * inv * knw_pass
-            tl.store(k_buf + loc * ks0 + h * D + pass_ar, kp.to(tl.bfloat16))
+            kp = (tl.load(row + h * D + pass_ar).to(tl.float32) * inv * knw_pass).to(
+                tl.bfloat16
+            )
+            if IS_FP8:
+                kp = tl_scale_saturate_to_fp8(
+                    kp, k_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, K_SCALE_IS_TENSOR
+                )
+            tl.store(k_buf + loc * ks0 + h * D + pass_ar, kp)
 
         v = tl.load(row + KV + h * D + d_ar)
+        if IS_FP8:
+            v = tl_scale_saturate_to_fp8(
+                v, v_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, V_SCALE_IS_TENSOR
+            )
         tl.store(v_buf + loc * vs0 + h * D + d_ar, v)
 
 
@@ -99,6 +149,11 @@ def fused_kv_norm_rope_write(
     locs_row_width: Optional[int] = None,
     is_neox_style: bool = True,
     rotary_dim: Optional[int] = None,
+    kv_cache_dtype: torch.dtype = torch.bfloat16,
+    k_scales: Optional[torch.Tensor] = None,
+    v_scales: Optional[torch.Tensor] = None,
+    k_scale_is_tensor: bool = False,
+    v_scale_is_tensor: bool = False,
 ) -> None:
     """Write per-layer normed+roped K and raw V rows into the KV pools.
 
@@ -111,10 +166,43 @@ def fused_kv_norm_rope_write(
     rotary_dim (default head_dim) rotates only the leading dims; the rest are
     normed and stored unrotated. k_norm_weights are the multipliers the norm
     applies, so a Gemma (1 + w) norm passes 1 + w.
+
+    An FP8 kv_cache_dtype divides K/V by the per-layer float32 k_scales /
+    v_scales [num_layers] and saturates like set_kv_buffer_prefix_valid_tiled_fp8;
+    *_scale_is_tensor selects that kernel's rounding for a device-tensor scale.
     """
     T = kv.shape[0]
     if T == 0:
         return
+    if not supports_fused_kv_write_dtype(kv_cache_dtype, kv.device):
+        raise ValueError(
+            f"fused_kv_norm_rope_write does not support {kv_cache_dtype} on {kv.device}."
+        )
+    dst_dtype = _TORCH_TO_TL_DST_DTYPE[kv_cache_dtype]
+    is_fp8 = kv_cache_dtype != torch.bfloat16
+    if not is_fp8:
+        fp8_max = 0.0
+        # The kernel reads the scale pointers only when IS_FP8; any device tensor fills the slot.
+        k_scales_arg = kv
+        v_scales_arg = kv
+    else:
+        if k_scales is None or v_scales is None:
+            raise ValueError(
+                "FP8 fused_kv_norm_rope_write requires k_scales and v_scales."
+            )
+        for name, scales in (("k_scales", k_scales), ("v_scales", v_scales)):
+            if scales.dtype != torch.float32 or scales.device != kv.device:
+                raise ValueError(
+                    f"{name} must be float32 on {kv.device}, got "
+                    f"{scales.dtype} on {scales.device}."
+                )
+            if scales.numel() != num_layers:
+                raise ValueError(
+                    f"{name} must have {num_layers} entries, got {scales.numel()}."
+                )
+        fp8_max = float(torch.finfo(kv_cache_dtype).max)
+        k_scales_arg = k_scales.contiguous()
+        v_scales_arg = v_scales.contiguous()
     has_commit_lens = commit_lens is not None
     if has_commit_lens != (locs_row_width is not None):
         raise ValueError(
@@ -142,6 +230,8 @@ def fused_kv_norm_rope_write(
         locs.to(torch.int64).contiguous(),
         commit_lens_arg,
         locs_row_width,
+        k_scales_arg,
+        v_scales_arg,
         KV=kv_size,
         D=head_dim,
         ROT=head_dim if rotary_dim is None else rotary_dim,
@@ -150,4 +240,9 @@ def fused_kv_norm_rope_write(
         EPS=eps,
         HAS_COMMIT_LENS=has_commit_lens,
         IS_NEOX=is_neox_style,
+        DST_DTYPE=dst_dtype,
+        IS_FP8=is_fp8,
+        FP8_MAX=fp8_max,
+        K_SCALE_IS_TENSOR=k_scale_is_tensor,
+        V_SCALE_IS_TENSOR=v_scale_is_tensor,
     )

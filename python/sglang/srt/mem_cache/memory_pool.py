@@ -466,31 +466,29 @@ def _fp8_no_scale_fused() -> bool:
     return _is_hip or torch.cuda.get_device_capability() >= (8, 9)
 
 
+def layer_scale_to_float(layer_scale, layer_scale_float) -> Optional[float]:
+    """Host float for a layer's own K/V scale, or None when it lives only on device
+    without a float shadow."""
+    if isinstance(layer_scale, (float, int)):
+        return float(layer_scale)
+    if not isinstance(layer_scale, torch.Tensor) or layer_scale.ndim != 0:
+        return None
+    if layer_scale.device.type == "cpu":
+        return float(layer_scale.item())
+    if layer_scale.is_cuda and isinstance(layer_scale_float, (float, int)):
+        return float(layer_scale_float)
+    return None
+
+
 def _resolve_fused_scale(
     scale,
     layer_scale,
     layer_scale_float,
 ) -> Optional[float]:
-    if isinstance(scale, (float, int)):
-        return float(scale)
-
-    if (
-        isinstance(scale, torch.Tensor)
-        and scale.ndim == 0
-        and scale.device.type == "cpu"
-    ):
-        return float(scale.item())
-
-    if (
-        isinstance(scale, torch.Tensor)
-        and scale.ndim == 0
-        and scale.is_cuda
-        and scale is layer_scale
-        and isinstance(layer_scale_float, (float, int))
-    ):
-        return float(layer_scale_float)
-
-    return None
+    # The float shadow only describes the layer's own tensor, not a caller-supplied one.
+    if isinstance(scale, torch.Tensor) and scale.is_cuda and scale is not layer_scale:
+        return None
+    return layer_scale_to_float(scale, layer_scale_float)
 
 
 class ReqToTokenPool:
