@@ -11,16 +11,19 @@ import importlib.util
 import os
 import pathlib
 import sys
+from types import SimpleNamespace
 
 import msgspec
 import pytest
+import torch
 
-from sglang.kernels.jit.utils import arch
+from sglang.kernels.jit.utils import arch, cache_once
 from sglang.kernels.jit.utils.arch import CompileArch
 from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
+from sglang.kernels.ops.gemm import gptq_marlin
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -681,6 +684,51 @@ def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
         "--fmad=false",
         "--expt-relaxed-constexpr",
     ]
+
+
+def test_dense_marlin_builds_one_module_per_weight_type(monkeypatch):
+    """A module that ignores the caller's weight type has to hold the kernels of
+    all of them, which made the first prefill of a cold start wait for minutes."""
+    builds = []
+
+    class _Module:
+        def gptq_marlin_gemm(self, *args):
+            pass
+
+    def load_jit(*args, cuda_wrappers, **kwargs):
+        builds.append((args, cuda_wrappers))
+        return _Module()
+
+    monkeypatch.setattr(gptq_marlin, "load_jit", load_jit)
+    # A fresh cache, so the stub never reaches the process-wide one.
+    monkeypatch.setattr(
+        gptq_marlin,
+        "_jit_gptq_marlin_module",
+        cache_once(gptq_marlin._jit_gptq_marlin_module.__wrapped__),
+    )
+    x = torch.empty((1, 1), dtype=torch.bfloat16)
+    for type_id in (17, 23, 17):
+        gptq_marlin.gptq_marlin_gemm(
+            a=x,
+            c=None,
+            b_q_weight=x,
+            b_scales=x,
+            global_scale=None,
+            b_zeros=None,
+            g_idx=None,
+            perm=None,
+            workspace=x,
+            b_q_type=SimpleNamespace(id=type_id),
+            size_m=1,
+            size_n=1,
+            size_k=1,
+        )
+
+    expected = []
+    for type_id in (17, 23):
+        wrapper = ("gptq_marlin_gemm", f"gptq_marlin_gemm<bf16_t, {type_id}>")
+        expected.append((("gptq_marlin", "bf16_t", str(type_id)), [wrapper]))
+    assert builds == expected
 
 
 if __name__ == "__main__":
