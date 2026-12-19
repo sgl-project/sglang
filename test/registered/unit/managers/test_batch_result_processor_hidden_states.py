@@ -29,7 +29,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProcessor:
@@ -420,6 +420,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
     def test_decode_abort_releases_cache_without_committing_token(self):
         processor = _make_processor(self)
         req = _DecodeReq()
+        req.rid = "decode-abort"
         req.output_ids = [7]
         req.return_sampling_mask = True
         req.multimodal_inputs = None

@@ -1,7 +1,7 @@
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import math
 import queue
@@ -838,6 +838,7 @@ class TestDPBalanceMetrics(CustomTestCase):
             grammar_manager=[],
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
         )
         scheduler.server_args = _publish_server_args(
             self,
@@ -873,6 +874,24 @@ class TestDPBalanceMetrics(CustomTestCase):
             )
         reporter.current_scheduler_metrics_enabled = True
         return reporter, registry, {k: str(v) for k, v in labels.items()}
+
+    def test_realtime_spec_verify_counts_request_rows_between_logs(self):
+        reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
+        reporter.decode_log_interval = 10
+        name = "sglang:realtime_spec_verify_calls_total"
+
+        for step, (algorithm, rows, expected) in enumerate(
+            (
+                (SpeculativeAlgorithm.NONE, 4, None),
+                (SpeculativeAlgorithm.EAGLE, 3, 3),
+                (SpeculativeAlgorithm.EAGLE, 2, 5),
+            ),
+            start=1,
+        ):
+            reporter.forward_ct_decode = step
+            batch = ScheduleBatch(reqs=[object()] * rows, spec_algorithm=algorithm)
+            reporter.report_decode_stats(can_run_cuda_graph=False, running_batch=batch)
+            self.assertEqual(registry.get_sample_value(name, labels), expected)
 
     def test_step_stats_exported_once_per_step(self):
         reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
@@ -960,6 +979,7 @@ class TestIdleMetrics(CustomTestCase):
             request_lists=lambda: {kind: [] for kind in ListKind},
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
             pool_stats_observer=types.SimpleNamespace(
                 get_pool_stats=lambda: types.SimpleNamespace(
                     update_scheduler_stats=lambda _: None,
@@ -990,6 +1010,9 @@ class TestIdleMetrics(CustomTestCase):
         self.scheduler.max_total_num_tokens = 1
         self.scheduler.disagg_decode_transfer_queue = types.SimpleNamespace(
             queue=[], num_pending_deferred_releases=lambda: 0
+        )
+        self.scheduler.disagg_prefill_bootstrap_queue = types.SimpleNamespace(
+            num_reserved_reqs=0
         )
         published = []
         self.scheduler.kv_events_publisher.emit_kv_metrics.side_effect = lambda: (

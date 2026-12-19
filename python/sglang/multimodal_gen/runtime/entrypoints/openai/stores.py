@@ -83,6 +83,65 @@ class AsyncDictStore:
 
 
 class VideoJobStore(AsyncDictStore):
+    def __init__(self) -> None:
+        super().__init__()
+        # job id -> output index -> (step, mime, payload) of its latest preview
+        self._previews: dict[str, dict[int, tuple[int, str, bytes]]] = {}
+
+    async def update_fields(
+        self, key: str, updates: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        item = await super().update_fields(key, updates)
+        if item is not None and item.get("status") not in ("queued", "in_progress"):
+            # the result replaces the previews
+            self._previews.pop(key, None)
+            item.pop("preview", None)
+        return item
+
+    async def pop(self, key: str) -> Optional[Dict[str, Any]]:
+        item = await super().pop(key)
+        if item is not None:
+            self._previews.pop(key, None)
+        return item
+
+    async def record_scheduler_preview(
+        self,
+        job_id: str,
+        output_index: int,
+        *,
+        step: int,
+        total: int,
+        mime: str,
+        payload: bytes,
+    ) -> None:
+        async with self._lock:
+            entry = self._items.get(job_id)
+            if not entry or (job := entry[1])["status"] not in (
+                "queued",
+                "in_progress",
+            ):
+                return
+            previews = self._previews.setdefault(job_id, {})
+            if output_index in previews and previews[output_index][0] >= step:
+                return  # an older preview arriving late
+            previews[output_index] = (step, mime, payload)
+            job["preview"] = {
+                "step": max(entry[0] for entry in previews.values()),
+                "total_steps": total,
+                "mime_type": mime,
+                "outputs": sorted(previews),
+            }
+
+    async def get_preview(
+        self, job_id: str, output_index: int
+    ) -> Optional[tuple[str, bytes]]:
+        """(mime type, payload) of the latest preview of a running job's output."""
+        async with self._lock:
+            if self._owned(job_id) is None:
+                return None
+            entry = self._previews.get(job_id, {}).get(output_index)
+            return None if entry is None else entry[1:]
+
     async def record_scheduler_progress(self, job_id: str, progress: int) -> None:
         # The internal scheduler knows only a server-issued job ID, not the tenant.
         # Give the listener a progress-only write, never an unscoped record accessor.

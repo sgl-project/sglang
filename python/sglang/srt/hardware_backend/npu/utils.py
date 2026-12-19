@@ -2,6 +2,7 @@ import functools
 import logging
 import sys
 from enum import IntEnum
+from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
@@ -69,6 +70,35 @@ def is_npu_arch22() -> bool:
 def is_npu_arch35() -> bool:
     """Whether the runtime is on NPU architecture 35."""
     return _is_npu_arch(3510)
+
+
+@functools.lru_cache(maxsize=2)
+def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]:
+    """Find the opted-in fused GMM operator for the requested weight format."""
+    if not envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() or not is_npu_arch22():
+        return None
+    try:
+        import sgl_kernel_npu
+    except ImportError:
+        return None
+
+    manifest = getattr(sgl_kernel_npu, "_manifest", {})
+    native_ops = manifest.get("operators_by_type", {}).get("cann", ())
+    if "grouped_matmul_swiglu_quant" not in native_ops and not any(
+        "sgl_grouped_matmul_swiglu_quant" in item.get("ops", ())
+        for item in manifest.get("third_party", ())
+    ):
+        return None
+    from sgl_kernel_npu.operators.moe import grouped_matmul_swiglu_quant
+
+    # The first version of this operator only supports W8A8.
+    if (
+        require_w4a8
+        and "weight_assist_matrix"
+        not in signature(grouped_matmul_swiglu_quant).parameters
+    ):
+        return None
+    return grouped_matmul_swiglu_quant
 
 
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
@@ -276,41 +306,6 @@ def set_default_server_args(args: "ServerArgs"):
             )
 
 
-def _patch_npu_seed_trace_rules():
-    """Keep aliased CUDA/NPU seed functions consistent with Dynamo's RNG rules."""
-    try:
-        from torch._dynamo import trace_rules
-        from torch._dynamo.variables import (
-            SkipFunctionVariable,
-            TorchInGraphFunctionVariable,
-        )
-        from torch_npu.dynamo.trace_rule import (
-            torch_non_c_binding_in_graph_functions_npu as npu_rules,
-        )
-    except ImportError:
-        # Older torch_npu releases do not register aliases through this rule map.
-        return
-
-    changed = False
-    for name in ("manual_seed", "manual_seed_all"):
-        npu_name = f"torch.npu.random.{name}"
-        if npu_rules.get(npu_name) is TorchInGraphFunctionVariable and any(
-            trace_rules.manual_torch_name_rule_map.get(f"{prefix}.{name}")
-            is SkipFunctionVariable
-            and getattr(module, name) is getattr(torch.npu.random, name)
-            for prefix, module in (
-                ("torch.cuda", torch.cuda),
-                ("torch.cuda.random", torch.cuda.random),
-            )
-        ):
-            # CUDA's top-level and random entries may alias different functions.
-            # Patch the source dict to also cover lazy NPU rule registration.
-            npu_rules[npu_name] = SkipFunctionVariable
-            changed = True
-    if changed:
-        trace_rules.clear_lru_cache()
-
-
 @_call_once
 def init_npu_backend():
     """
@@ -335,14 +330,13 @@ def init_npu_backend():
 
     # The A3 bundle registers overlapping Torch schemas (e.g. sparse_flash_mla).
     # Don't register them again through the standalone CANN wheel.
+    # Select A5's vendor bindings after device selection. A3 uses sgl-kernel-npu.
     torch_npu.npu._lazy_call(register_dsv41_vendor_ops)
 
     # These imports lead to unpredictable behavior in diffusion models
     # and a significant reduction in performance.
     if "sglang.multimodal_gen" not in sys.modules:
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
-
-        _patch_npu_seed_trace_rules()
 
         # Re-mock torch.cuda.is_available cuz transfer_to_npu mocks it True
         torch.cuda.is_available = lambda: False
