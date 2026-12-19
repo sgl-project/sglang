@@ -75,9 +75,10 @@ class MiniMaxM3Nvfp4Config(Fp8Config):
         self.attention_quant_algo = "FP8"
         self.group_size = group_size
         self.is_minimax_m3_nvfp4 = True
-        # MX-scaled matmul is Blackwell-only; elsewhere the projections run as
-        # block-FP8 [128,128], converted at load.
-        self.convert_mxfp8_to_block_fp8 = not get_platform().is_blackwell
+        # Blackwell and arch35 execute the checkpoint's MXFP8 projections directly.
+        self.convert_mxfp8_to_block_fp8 = not (
+            get_platform().is_blackwell or get_platform().is_npu
+        )
 
     def get_min_capability(self) -> int:
         # Overrides the inherited MXFP8 gate of 100; the block-FP8 projections
@@ -120,7 +121,14 @@ class MiniMaxM3Nvfp4Config(Fp8Config):
             prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
         ):
             return super().get_quant_method(layer, prefix)
-        layer.scheme = MiniMaxM3Nvfp4MoE()
+        if get_platform().is_npu:
+            from sglang.srt.hardware_backend.npu.quantization.minimax_m3_nvfp4 import (
+                NPUMiniMaxNvfp4MoE,
+            )
+
+            layer.scheme = NPUMiniMaxNvfp4MoE()
+        else:
+            layer.scheme = MiniMaxM3Nvfp4MoE()
         return CompressedTensorsFusedMoEMethod(self)
 
 

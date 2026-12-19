@@ -85,21 +85,26 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 )
             if cfg.speculative_draft_kv_cache_dtype in (None, "auto"):
                 overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-            # The draft checkpoint declares the target's MXFP8 projections; off
-            # Blackwell they load as block-FP8 like the target's.
+            # arch35 loads the draft's MXFP8 projections directly. Other
+            # non-Blackwell backends convert them to block FP8 like the target.
             if (
                 not get_platform().is_blackwell
                 and cfg.speculative_draft_model_quantization is None
             ):
-                overrides["speculative_draft_model_quantization"] = "minimax_m3_nvfp4"
+                overrides["speculative_draft_model_quantization"] = (
+                    "mxfp8" if get_platform().is_npu else "minimax_m3_nvfp4"
+                )
             # DFLASH resolves its backend against the draft's attention layout.
             if (
                 algorithm == "DSPARK"
                 and cfg.speculative_draft_attention_backend is None
             ):
-                overrides["speculative_draft_attention_backend"] = (
-                    "trtllm_mha" if get_platform().is_blackwell else "fa3"
-                )
+                if get_platform().is_npu:
+                    overrides["speculative_draft_attention_backend"] = "ascend"
+                else:
+                    overrides["speculative_draft_attention_backend"] = (
+                        "trtllm_mha" if get_platform().is_blackwell else "fa3"
+                    )
             # Draft tokens come from a cross-rank candidate gather and the greedy
             # accept from gathered target logits, so the ranks agree without
             # rank 0's broadcasts; keep only the RNG-dependent sites.
@@ -107,6 +112,9 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 envs.SGLANG_SPEC_TP_SYNC.set("rng")
         if cfg.page_size not in (None, 128):
             raise ValueError("M3.1 NVFP4 requires --page-size 128")
+        if get_platform().is_npu:
+            overrides["page_size"] = 128
+            return overrides
         if get_platform().is_hip and get_platform().is_gfx95:
             return _hip.nvfp4_overrides(cfg, overrides)
         if not get_platform().is_blackwell:
