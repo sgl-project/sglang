@@ -158,6 +158,7 @@ from sglang.srt.parser.hunyuan_reasoning import (
 from sglang.srt.parser.jinja_template_utils import (
     MEDIA_URL_PART_TYPES,
     jinja_template_reads_reasoning_content,
+    jinja_template_reads_thinking,
     jinja_template_reads_variable,
     process_content_for_template_format,
 )
@@ -1465,6 +1466,11 @@ class OpenAIServingChat(OpenAIServingBase):
             self.tokenizer_manager.tokenizer
         )
         self._template_reads_reasoning_content = jinja_template_reads_reasoning_content(
+            self._default_chat_template()
+        )
+        # gpt-oss templates read prior-turn reasoning from message.thinking
+        # instead of reasoning_content (and reject it spliced into content).
+        self._template_reads_thinking = jinja_template_reads_thinking(
             self._default_chat_template()
         )
         # An answer frame that constrains only the answer needs the template to
@@ -3469,6 +3475,19 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 openai_compatible_messages.append(processed_msg)
 
+            if self._template_reads_thinking and (
+                not self._template_reads_reasoning_content
+            ):
+                # Templates such as gpt-oss read prior-turn reasoning from
+                # message.thinking; reasoning_content alone would be dropped.
+                for msg in openai_compatible_messages:
+                    if (
+                        msg.get("role") == "assistant"
+                        and msg.get("reasoning_content") is not None
+                        and msg.get("thinking") is None
+                    ):
+                        msg["thinking"] = msg["reasoning_content"]
+
             # Handle continue_final_message: separate final assistant message
             add_generation_prompt = request._format_add_generation_prompt
             assistant_prefix = None
@@ -4941,10 +4960,14 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
 
     def supports_native_reasoning_history(self) -> bool:
-        """Whether the chat encoder or template takes history as ``reasoning_content``
-        rather than via :meth:`wrap_reasoning_history`; see
+        """Whether the chat encoder or template takes history as a message field
+        (``reasoning_content``, or ``thinking`` for gpt-oss templates, mapped in
+        :meth:`_apply_jinja_template`) rather than via
+        :meth:`wrap_reasoning_history`; see
         :func:`chat_encoding.spec_owns_reasoning_history` for why. Rewrapping
-        can change whitespace at the end marker and break prefix-cache reuse.
+        can change whitespace at the end marker and break prefix-cache reuse,
+        and the gpt-oss template rejects the rewrapped channel markers in
+        content outright.
         """
         return chat_encoding.spec_owns_reasoning_history(self.chat_encoding_spec) or (
             self.template_manager.chat_template_name is None
@@ -4954,7 +4977,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 self.is_qwen4_tokenizer
                 or (
                     self._reasoning_detector is not None
-                    and self._template_reads_reasoning_content
+                    and (
+                        self._template_reads_reasoning_content
+                        or self._template_reads_thinking
+                    )
                 )
             )
         )

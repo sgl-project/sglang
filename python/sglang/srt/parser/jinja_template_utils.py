@@ -191,7 +191,15 @@ def jinja_template_reads_variable(chat_template: str, name: str) -> bool:
     )
 
 
-def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
+def _jinja_template_reads_message_field(chat_template: str, field: str) -> bool:
+    """Whether the template reads ``field`` off a message (``message.<field>``,
+    ``message["<field>"]``, ``message.get("<field>")`` or ``"<field>" in
+    message``).
+
+    A top-level render variable of the same name does not count: templates
+    commonly take a ``thinking``/``enable_thinking`` toggle kwarg while
+    reading prior-turn reasoning from a message field, or from neither.
+    """
     if not isinstance(chat_template, str):
         return False
 
@@ -199,28 +207,39 @@ def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
     if jinja_ast is None:
         return False
 
-    def is_reasoning_content(node: jinja2.nodes.Node) -> bool:
-        return (
-            isinstance(node, jinja2.nodes.Const) and node.value == "reasoning_content"
-        )
+    def is_field(node: jinja2.nodes.Node) -> bool:
+        return isinstance(node, jinja2.nodes.Const) and node.value == field
 
     return (
-        any(
-            node.attr == "reasoning_content"
-            for node in jinja_ast.find_all(jinja2.nodes.Getattr)
-        )
-        or any(
-            is_reasoning_content(node.arg)
-            for node in jinja_ast.find_all(jinja2.nodes.Getitem)
-        )
+        any(node.attr == field for node in jinja_ast.find_all(jinja2.nodes.Getattr))
+        or any(is_field(node.arg) for node in jinja_ast.find_all(jinja2.nodes.Getitem))
         or any(
             isinstance(call.node, jinja2.nodes.Getattr)
             and call.node.attr == "get"
             and call.args
-            and is_reasoning_content(call.args[0])
+            and is_field(call.args[0])
             for call in jinja_ast.find_all(jinja2.nodes.Call)
         )
+        # The gpt-oss template gates on ``"thinking" in message``.
+        or any(
+            is_field(node.expr) and any(op.op in ("in", "notin") for op in node.ops)
+            for node in jinja_ast.find_all(jinja2.nodes.Compare)
+        )
     )
+
+
+def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
+    return _jinja_template_reads_message_field(chat_template, "reasoning_content")
+
+
+def jinja_template_reads_thinking(chat_template: str) -> bool:
+    """Whether the template reads prior-turn reasoning from ``message.thinking``.
+
+    The gpt-oss (Harmony) template does this instead of reading
+    ``reasoning_content``, and rejects channel markers spliced into content,
+    so history for such templates must be passed in the ``thinking`` field.
+    """
+    return _jinja_template_reads_message_field(chat_template, "thinking")
 
 
 def process_content_for_template_format(

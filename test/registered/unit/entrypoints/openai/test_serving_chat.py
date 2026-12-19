@@ -2046,6 +2046,45 @@ class ServingChatTestCase(CustomTestCase):
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertIs(kwargs["enable_thinking"], True)
 
+    def test_thinking_field_template_gets_reasoning_history(self):
+        """gpt-oss templates read message.thinking, not reasoning_content.
+
+        Prior-turn reasoning must reach the template in that field (the
+        Anthropic path relies on supports_native_reasoning_history to pass
+        it as reasoning_content instead of splicing channel markers into
+        content, which the gpt-oss template rejects).
+        """
+        self.tm._config_overrides.update({"reasoning_parser": "gpt-oss"})
+        self.tm.tokenizer.chat_template = (
+            "{% for message in messages %}"
+            "{% if message.thinking %}{{ message.thinking }}{% endif %}"
+            "{{ message.content }}{% endfor %}"
+        )
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        self.assertTrue(chat.supports_native_reasoning_history())
+
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "What is 17 * 23?"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "17*23 = 391",
+                    "content": "391",
+                },
+                {"role": "user", "content": "And divided by 17?"},
+            ],
+        )
+        with patch.object(
+            chat, "_render_and_encode_chat_template", return_value=([1], None)
+        ) as render:
+            chat._apply_jinja_template(request, None, is_multimodal=False)
+        messages = render.call_args.args[0]
+        self.assertEqual(messages[1]["thinking"], "17*23 = 391")
+        self.assertEqual(messages[1]["content"], "391")
+
     def test_template_tool_call_grammar_covers_skipped_reasoning(self):
         """Output from the message start must open with the reasoning, and calls
         after it take the tool-call grammar."""
