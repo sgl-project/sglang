@@ -1,5 +1,7 @@
+import hashlib
 import os
 import platform
+import socket
 import sys
 from array import array
 from functools import lru_cache, singledispatch
@@ -32,9 +34,12 @@ def _load_native_hash_module() -> Any:
         extra_cflags = ["-O3", "-std=c++17", "-DNDEBUG"]
         if _cpu_supports_avx2():
             extra_cflags.append("-mavx2")
+        # On shared caches with node-local flock, recovery on one host can
+        # remove a live torch lock or build directory on another. Scope the
+        # extension name (and thus both paths) to the host, keeping the v2 ABI.
+        host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:12]
         return load_extension_with_recovery(
-            # the media-aware ABI must not load the token-only binary from a shared cache
-            name="hicache_hash_cpp_v2",
+            name=f"hicache_hash_cpp_v2_{host}",
             sources=[f"{abs_path}/hash_binding.cpp"],
             extra_cflags=extra_cflags,
             extra_ldflags=["-lcrypto"],
