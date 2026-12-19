@@ -362,6 +362,9 @@ A minimal simulator configuration looks like this:
   `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
   Both coefficients are optional. The predictor adds the base to the per-token
   cost of scheduled tokens on each nonempty rank and takes the maximum across ranks.
+  With pipeline parallelism, `stage_weights` overrides the default layer-based
+  split, `pp_comm_ms` adds latency per stage-to-stage hop, and
+  `decode_pp_comm_ms` optionally overrides that latency for decode batches.
 - `scheduler` supplies predictor backend metadata and simulator timing options.
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
