@@ -19,7 +19,7 @@ from sglang.srt.models.qwen3_vl import (
     Qwen3VLMoeVisionPatchMerger,
     Qwen3VLVisionPatchEmbed,
 )
-from sglang.srt.models.utils import (
+from sglang.srt.multimodal.vision_grid import (
     compute_cu_seqlens_from_grid_numpy,
     vision_position_ids,
 )

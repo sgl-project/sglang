@@ -22,7 +22,7 @@ from sglang.srt.models.qwen2_5_vl import (
 from sglang.srt.models.qwen2_5_vl import (
     Qwen2_5_VLMLP,
 )
-from sglang.srt.models.utils import (
+from sglang.srt.multimodal.vision_grid import (
     compute_cu_seqlens_from_grid_numpy,
     vision_position_ids,
     vision_window_index,
