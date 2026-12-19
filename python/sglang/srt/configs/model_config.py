@@ -223,6 +223,11 @@ def is_mistral_large_4(config) -> bool:
     )
 
 
+def uses_dsa_fp8_cast_on_write(config) -> bool:
+    """Raw-fp8 DSA KV cast on write; the trtllm fused-q path builds fp8 q to match."""
+    return is_kimi_k31(config) or is_mistral_large_4(config)
+
+
 def get_dsa_config(config):
     # Multimodal wrappers (Pixtral) keep the DSA fields on their text config.
     if _hf_attr(config, "index_topk") is None:
@@ -1497,6 +1502,11 @@ class ModelConfig:
             "GlmOcrForConditionalGeneration",
         ]:
             self.hf_config.architectures[0] = "GlmOcrForConditionalGenerationNextN"
+
+        if is_draft_model and self.hf_config.architectures[0] == "JinaOCRForCausalLM":
+            self.hf_config.architectures[0] = "JinaOCRForCausalLMNextN"
+            # The FastMTP draft has one attention layer; size its KV pool for it.
+            self.hf_text_config.num_hidden_layers = 1
 
         if (
             is_draft_model
@@ -3118,6 +3128,7 @@ multimodal_model_archs = [
     "BailingMMNativeForConditionalGeneration",
     "BailingMM2NativeForConditionalGeneration",
     "BailingMoeV3VLForConditionalGeneration",
+    "JinaOCRForCausalLM",
 ]
 
 piecewise_cuda_graph_disabled_model_archs = [
