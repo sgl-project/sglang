@@ -1014,6 +1014,7 @@ def _unified_memory(backend):
         hicache_io_backend="kernel",
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
+        hicache_mamba_dtype="auto",
     )
 
 
