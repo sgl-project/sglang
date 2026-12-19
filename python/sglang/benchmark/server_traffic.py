@@ -548,6 +548,7 @@ async def benchmark(
         "p90_tpot_ms": metrics.p90_tpot_ms,
         "p95_tpot_ms": metrics.p95_tpot_ms,
         "p99_tpot_ms": metrics.p99_tpot_ms,
+        "itl_convention": metrics.itl_convention,
         "mean_itl_ms": metrics.mean_itl_ms,
         "median_itl_ms": metrics.median_itl_ms,
         "std_itl_ms": metrics.std_itl_ms,
@@ -700,6 +701,7 @@ def print_traffic_result(
         print_section("Time per Output Token (excl. 1st token)")
         print_rows(_latency_rows(metrics, "tpot", "TPOT", percentiles))
         print_section("Inter-Token Latency")
+        print_rows([("ITL convention:", metrics.itl_convention, "")])
         print_rows(_latency_rows(metrics, "itl", "ITL", percentiles + ("max",)))
     if cache_report is not None:
         print_cache_report(cache_report)
