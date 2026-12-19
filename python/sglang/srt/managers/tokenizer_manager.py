@@ -67,6 +67,8 @@ from sglang.srt.beam_search.output import (
     try_build_beam_search_out_dict,
 )
 from sglang.srt.configs.model_config import (
+    DECISION_CONTEXT_SEPARATOR,
+    DECISION_READOUT_MARKER,
     ModelConfig,
     is_encoderless_language_only_model,
     is_minimax_sparse,
@@ -2071,6 +2073,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        self._validate_pplx_isolated_request(
+            obj, input_ids, is_multimodal=is_multimodal
+        )
         if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
             validate_packed_decision_request(
                 obj,
@@ -2361,6 +2366,59 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"at most {limit} in one prefill"
             )
         parse_decision_layout(obj.decision_layout, len(input_ids))
+
+    def _validate_pplx_isolated_request(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: Optional[List[int]],
+        *,
+        is_multimodal: bool,
+    ) -> None:
+        decision_config = self.model_config.decision_config
+        if (
+            decision_config is None
+            or decision_config.get("inference_mode") != "isolated"
+        ):
+            return
+        token_ids = self.model_config.hf_text_config.__dict__.get(
+            "pplx_isolated_token_ids"
+        )
+        if not token_ids or len(token_ids) != 2:
+            raise ValueError("missing PPLX isolated delimiter token IDs")
+        separator_id, marker_id = token_ids
+        if self.tokenizer is not None:
+            for token, expected in zip(
+                (DECISION_CONTEXT_SEPARATOR, DECISION_READOUT_MARKER), token_ids
+            ):
+                encoded = self.tokenizer.encode(token, add_special_tokens=False)
+                if (
+                    len(encoded) != 1
+                    or encoded[0] != expected
+                    or self.tokenizer.convert_ids_to_tokens(expected) != token
+                ):
+                    raise ValueError(
+                        f"served tokenizer {token} does not match model delimiter ID {expected}"
+                    )
+        if isinstance(obj, GenerateReqInput) and is_health_check_request(obj.rid):
+            if input_ids is not None:
+                input_ids[:] = [separator_id, marker_id]
+            return
+        if (
+            not isinstance(obj, GenerateReqInput)
+            or is_multimodal
+            or obj.input_embeds is not None
+            or obj.session_params is not None
+            or obj.sampling_params.get("max_new_tokens") != 0
+            or not obj.return_logprob
+            or not obj.token_indices_to_pool
+            or not input_ids
+            or input_ids.count(separator_id) != 1
+            or input_ids[-1] != marker_id
+            or input_ids.index(marker_id) <= input_ids.index(separator_id)
+        ):
+            raise ValueError(
+                "This checkpoint serves PPLX isolated decisions; send requests to /v1/systemone"
+            )
 
     def _validate_mm_limits(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
