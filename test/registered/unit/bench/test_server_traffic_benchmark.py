@@ -171,6 +171,30 @@ class TestServerAcceptLength(CustomTestCase):
 
 
 class TestTrafficArgs(CustomTestCase):
+    def test_rust_client_rejects_unsupported_profile_settings(self):
+        from sglang.benchmark.rust_client import (
+            UnsupportedByRustClient,
+            check_supported,
+        )
+
+        parser = argparse.ArgumentParser()
+        TrafficArgs.add_cli_args(parser)
+        flags = ["--rust-client", "--profile"]
+        check_supported(TrafficArgs(rust_client=True, profile=True))
+        check_supported(TrafficArgs.from_cli_args(parser.parse_args(flags)))
+        for option, value in (
+            ("--profile-activities", "CPU"),
+            ("--profile-start-step", "5"),
+            ("--profile-stages", "prefill"),
+            ("--profile-output-dir", "traces"),
+            ("--profile-prefix", "trial"),
+        ):
+            with self.subTest(option=option):
+                parsed = parser.parse_args([*flags, option, value])
+                name = option.removeprefix("--").replace("-", "_")
+                with self.assertRaisesRegex(UnsupportedByRustClient, name):
+                    check_supported(TrafficArgs.from_cli_args(parsed))
+
     def test_defaults_are_the_cli_defaults(self):
         parser = argparse.ArgumentParser()
         TrafficArgs.add_cli_args(parser)
