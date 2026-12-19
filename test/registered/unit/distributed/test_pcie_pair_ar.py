@@ -89,7 +89,11 @@ class TestTopology(CustomTestCase):
 
 class TestShouldUse(CustomTestCase):
     def _comm(self, max_bytes=24 * ROW):
-        comm = PciePairCommunicator.__new__(PciePairCommunicator)
+        # A group of the wrong size leaves the communicator disabled before any
+        # topology probe or buffer; enable it by hand to test the size checks.
+        with patch.object(pcie_pair_ar.dist, "get_world_size", return_value=2):
+            comm = PciePairCommunicator(group=None, device=0)
+        self.assertTrue(comm.disabled)
         comm.disabled = False
         comm.max_bytes = max_bytes
         return comm
