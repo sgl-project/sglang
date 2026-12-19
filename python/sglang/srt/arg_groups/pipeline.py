@@ -55,6 +55,12 @@ def run_resolution_pipeline(server_args: Any) -> None:
             server_args, "prefill_token_default", max_prefill_tokens=16384
         )
 
+    from sglang.srt.arg_groups.platform_hook import handle_disable_cuda_perf_boost
+
+    # First step: the driver reads this when a CUDA context is created, and
+    # later steps may initialize CUDA. Spawned processes inherit it.
+    run_hook(handle_disable_cuda_perf_boost, server_args)
+
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
     run_hook(validate_removed_options, server_args)

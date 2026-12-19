@@ -40,6 +40,26 @@ def handle_hardware_runtime_validation(server_args: Any):
     use_mlx()
 
 
+def handle_disable_cuda_perf_boost(server_args: Any):
+    """Opt out of the NVIDIA driver's boost-while-a-context-exists policy.
+
+    The driver reads CUDA_DISABLE_PERF_BOOST when a CUDA context is created,
+    so this must run before anything initializes CUDA in this process; the
+    scheduler and worker processes inherit the environment.
+    """
+    cfg = resolving_view(server_args)
+    if not cfg.disable_cuda_perf_boost:
+        return
+    if get_platform().is_hip:
+        logger.warning(
+            "--disable-cuda-perf-boost has no effect on AMD/HIP devices: "
+            "CUDA_DISABLE_PERF_BOOST is an NVIDIA driver variable. Ignoring."
+        )
+        return
+    # setdefault: an explicit user value, including "0", wins over the flag.
+    os.environ.setdefault("CUDA_DISABLE_PERF_BOOST", "1")
+
+
 def handle_npu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device == "npu":
