@@ -367,5 +367,18 @@ def test_deep_select_spec_matches_wrapper_architectures():
     )
 
 
+def test_ulysses_fp8_registered_as_sm89_plus():
+    sm86 = PlatformInfo("cuda", 8, 6)
+    sm89 = PlatformInfo("cuda", 8, 9)
+    for fn in ("quantize_records", "dequantize_records"):
+        spec = K.registry.get_backend(
+            f"quantization.ulysses_fp8_{fn}", KernelBackend.TRITON
+        )
+        assert not spec.is_available(sm86)
+        assert not spec.is_available(_HIP)
+        assert spec.is_available(sm89)
+        assert spec.is_available(_SM90)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

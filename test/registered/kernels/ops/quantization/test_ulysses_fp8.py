@@ -15,16 +15,22 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
-if not torch.cuda.is_available() or torch.version.hip is not None:
-    pytest.skip("CUDA E4M3 records", allow_module_level=True)
-
-from sglang.kernels.ops.quantization.ulysses_fp8 import (  # noqa: E402
-    SPLIT_HEADS,
-    SPLIT_TOKENS,
-    dequantize_records,
-    quantize_records,
-    record_bytes,
+_SUPPORTED = (
+    torch.cuda.is_available()
+    and torch.version.hip is None
+    and torch.cuda.get_device_capability() >= (8, 9)
 )
+# A marker, not pytest.skip(): the suite runs this file as a script.
+pytestmark = pytest.mark.skipif(not _SUPPORTED, reason="CUDA SM89+ E4M3 records")
+
+if _SUPPORTED:
+    from sglang.kernels.ops.quantization.ulysses_fp8 import (
+        SPLIT_HEADS,
+        SPLIT_TOKENS,
+        dequantize_records,
+        quantize_records,
+        record_bytes,
+    )
 
 
 def _round_trip(tensors):
@@ -143,6 +149,18 @@ def test_rounding_error_is_one_e4m3_step():
     rms = (y.float() - x.float()).pow(2).mean().sqrt() / x.float().pow(2).mean().sqrt()
     assert rms < 0.03, rms
     assert torch.equal(_round_trip((torch.zeros_like(x),))[0], torch.zeros_like(x))
+    # Rows whose amax / 448 flushes to 0 under FTZ clamp to the 1e-12 scale floor.
+    tiny = torch.zeros(1, 2, 2, 128, device="cuda", dtype=torch.bfloat16)
+    tiny[0, 0, 0, 0] = 1e-37
+    tiny[0, 1, 0, 0] = -torch.finfo(torch.bfloat16).smallest_normal
+    records = torch.empty(4 * record_bytes(1, 128), dtype=torch.uint8, device="cuda")
+    quantize_records((tiny,), records)
+    scales = records.view(torch.float32).view(4, -1)[:, -1]
+    assert torch.equal(scales, torch.full_like(scales, 1e-12))
+    tiny_out = torch.empty_like(tiny)
+    dequantize_records(records, (tiny_out,))
+    assert torch.isfinite(tiny_out).all()
+    assert (tiny_out.float() - tiny.float()).abs().max() < 1e-30
 
 
 if __name__ == "__main__":

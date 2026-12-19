@@ -139,6 +139,38 @@ def supports_pipelined_attention(
     return True
 
 
+_Fp8ShardKey = tuple[int, torch.Size, tuple[int, ...], torch.dtype]
+_Fp8ExchangeKey = tuple[_Fp8ShardKey, _Fp8ShardKey, _Fp8ShardKey, torch.device, int]
+
+
+# Key on address and layout, not Tensor objects;
+# forward_qk_filled() callers rebuild views, and same-ptr views can differ.
+def _fp8_exchange_key(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, world: int
+) -> _Fp8ExchangeKey:
+    return (
+        (q.data_ptr(), q.shape, q.stride(), q.dtype),
+        (k.data_ptr(), k.shape, k.stride(), k.dtype),
+        (v.data_ptr(), v.shape, v.stride(), v.dtype),
+        q.device,
+        world,
+    )
+
+
+def _ulysses_pipeline_groups(layer: "USPAttention", q: torch.Tensor) -> int | None:
+    groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+    if (
+        groups in (0, 1)
+        or not q.is_cuda
+        or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        or not supports_pipelined_attention(layer.backend, layer.attn_impl, q.device)
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    return groups
+
+
 def _resolve_sp_attention_mode(
     *, causal: bool, sparse_backend: bool
 ) -> tuple[str, bool]:
@@ -883,6 +915,8 @@ class USPAttention(nn.Module):
     """
 
     _usp_a2a_stream = None
+    # One-shot (key, supported) from forward_qk_filled() so forward() skips re-probing.
+    _fp8_exchange_decision: tuple[_Fp8ExchangeKey, bool] | None = None
 
     def __init__(
         self,
@@ -1041,6 +1075,10 @@ class USPAttention(nn.Module):
         communication is bypassed — use this for cross-attention where KV
         content is replicated across ranks (distinct from replicated_k/v args).
         """
+        # Pop at entry so early returns cannot leak a stale handoff to later calls.
+        fp8_decision = self._fp8_exchange_decision
+        if fp8_decision is not None:
+            self._fp8_exchange_decision = None
         forward_context: ForwardContext = get_forward_context()
         ctx_attn_metadata = forward_context.attn_metadata
         if (
@@ -1598,7 +1636,7 @@ class USPAttention(nn.Module):
             and not qkv_pre_all_to_all
             and get_ring_parallel_world_size() == 1
         ):
-            out = self._forward_in_qkv_format(q, k, v)
+            out = self._forward_in_qkv_format(q, k, v, fp8_decision)
             if out is not None:
                 return out
 
@@ -1683,7 +1721,11 @@ class USPAttention(nn.Module):
         return out
 
     def _forward_in_qkv_format(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        fp8_decision: tuple[_Fp8ExchangeKey, bool] | None,
     ) -> torch.Tensor | None:
         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
 
@@ -1702,20 +1744,26 @@ class USPAttention(nn.Module):
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
         if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
             qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
-        world = get_ulysses_parallel_world_size()
-        if (
-            qkv_format is None
-            and ulysses_fp8_exchange.request_wants_fp8_exchange()
-            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
-        ):
+        if qkv_format is None:
+            if not ulysses_fp8_exchange.request_wants_fp8_exchange():
+                return None
+            world = get_ulysses_parallel_world_size()
+            if fp8_decision is not None and fp8_decision[0] == _fp8_exchange_key(
+                q, k, v, world
+            ):
+                fp8_supported = fp8_decision[1]
+            else:
+                fp8_supported = ulysses_fp8_exchange.Fp8ExchangeFormat.supports(
+                    q, k, v, world
+                )
+            if not fp8_supported:
+                return None
             metadata = get_forward_context().attn_metadata
             qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
                 lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
                 world,
                 q.shape[-1],
             )
-        if qkv_format is None:
-            return None
         return ulysses_attention_in_format(qkv_format, q, k, v)
 
     def _new_bcg_output(
@@ -1759,6 +1807,7 @@ class USPAttention(nn.Module):
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        checked_groups: int | None = None,
     ) -> torch.Tensor | None:
         """Ulysses attention with the exchange pipelined over head groups.
 
@@ -1772,15 +1821,13 @@ class USPAttention(nn.Module):
         None, so the caller runs ``sequential()`` itself, when this call
         cannot pipeline.
         """
-        groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-        if (
-            envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
-            or not q.is_cuda
-            or groups in (0, 1)
-            or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
-            or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing()
-        ):
+        # checked_groups must come from _ulysses_pipeline_groups(), not a raw count.
+        groups = (
+            checked_groups
+            if checked_groups is not None
+            else _ulysses_pipeline_groups(self, q)
+        )
+        if groups is None:
             return None
         # shapes the transport already turned down stay down (too short to
         # split, buffers that do not fit, a backend that failed the first-sight
@@ -1871,6 +1918,9 @@ class USPAttention(nn.Module):
         copy runs. Returns None, having written nothing, when the call would not
         take the pipelined dense path; the caller then runs ``forward`` itself.
         """
+        # Drop any unconsumed handoff if a prior yield never reached forward().
+        if self._fp8_exchange_decision is not None:
+            self._fp8_exchange_decision = None
         if (
             self.skip_sequence_parallel
             or get_sequence_parallel_world_size() == 1
@@ -1879,8 +1929,27 @@ class USPAttention(nn.Module):
             or get_request_skip_softmax_params() is not None
         ):
             return None
+        # Exit before probing FP8 when pipelining cannot run;
+        # forward() checks backend offers and FP8 once.
+        groups = _ulysses_pipeline_groups(self, q)
+        if groups is None:
+            return None
+        fp8_world: int | None = None
+        # The filled pipeline is 16-bit only, and FP8 applies only to Ulysses;
+        # probe before yielding so unsupported GPUs or shapes keep this pipeline.
+        if (
+            self.sp_attention_mode == "ulysses"
+            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+        ):
+            fp8_world = get_ulysses_parallel_world_size()
+            if ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, fp8_world):
+                self._fp8_exchange_decision = (
+                    _fp8_exchange_key(q, k, v, fp8_world),
+                    True,
+                )
+                return None
         ctx_attn_metadata = get_forward_context().attn_metadata
-        return self._pipelined_ulysses(
+        out = self._pipelined_ulysses(
             q,
             k,
             v,
@@ -1897,7 +1966,15 @@ class USPAttention(nn.Module):
                 )
             ),
             fill_all=fill_all,
+            checked_groups=groups,
         )
+        # Record False only on fallthrough; a successful pipeline skips forward().
+        if out is None and fp8_world is not None:
+            self._fp8_exchange_decision = (
+                _fp8_exchange_key(q, k, v, fp8_world),
+                False,
+            )
+        return out
 
     def _rocm_head_group_pipelined(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attend
