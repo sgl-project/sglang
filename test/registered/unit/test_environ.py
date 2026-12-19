@@ -132,6 +132,15 @@ class TestEnvField(unittest.TestCase):
             if envs.SGLANG_TEST_RETRACT or (1 == 1):
                 pass
 
+    def test_mm_queue_full_shed_is_opt_in(self):
+        field = envs.SGLANG_MM_QUEUE_FULL_SHED
+        self.assertIs(field.default, False)
+        for value, enabled in (("", False), ("0", False), ("1", True)):
+            with self.subTest(value=value), field.override(value):
+                self.assertIs(field.get(), enabled)
+        with field.override("invalid"), self.assertRaisesRegex(ValueError, field.name):
+            field.get()
+
     def test_invalid_value_raises_naming_variable_and_type(self):
         for field, value, kind in (
             (envs.SGLANG_TEST_RETRACT, "not-a-bool", "boolean"),
