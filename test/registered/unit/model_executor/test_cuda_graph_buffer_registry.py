@@ -287,6 +287,21 @@ class TestFillFromAndExtract(unittest.TestCase):
         self.assertEqual(fb.batch_size, 2)
         self.assertIsNot(fb_view, fb)
 
+    def test_fill_copies_kv_slots_despite_matching_data_ptr(self):
+        registry = self._build_registry()
+        dst = registry.get_slot("out_cache_loc").buffer[:2]
+        dst.copy_(torch.tensor([1, 2]))
+        src = torch.arange(1, 5)[2:]
+        fb = _MiniForwardBatch(batch_size=2, out_cache_loc=src)
+
+        # Reproduce an MPS handle + byte offset collision without depending
+        # on which buffers the allocator reuses.
+        with patch.object(src, "data_ptr", return_value=dst.data_ptr()):
+            registry.fill_from(
+                fb, raw_bs=2, padded_bs=2, raw_num_tokens=2, padded_num_tokens=2
+            )
+        self.assertEqual(dst.tolist(), [3, 4])
+
     def test_fill_skips_a_source_that_is_the_slots_own_view(self):
         # A source written in place (e.g. by the previous graph into this graph's
         # buffer) is not copied onto itself; the other slots still are.

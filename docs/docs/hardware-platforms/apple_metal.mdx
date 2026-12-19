@@ -76,7 +76,28 @@ SGLANG_USE_MLX=1 python -m sglang.launch_server \
 
 ## Quantization
 
-The MLX backend supports two quantization paths on Apple Silicon:
+### Eager Torch MPS
+
+You can load a pre-quantized dense Qwen3 checkpoint directly with the standard
+Torch model runner on a single Apple Silicon device. Install the `srt_mps`
+extra for the MLX operators. SGLang detects the format from the checkpoint.
+
+```bash
+SGLANG_USE_MLX=0 python -m sglang.launch_server \
+  --model-path mlx-community/Qwen3-0.6B-4bit \
+  --device mps --dtype bfloat16 --tp-size 1 \
+  --context-length 4096 --max-total-tokens 4096 --max-running-requests 1
+```
+
+Use affine 4-bit weights with groups of 64, BF16 scales and group biases for
+all decoder projections and the tied vocabulary. Torch stores the packed
+weights. Embedding lookup dequantizes only the requested rows, and the output
+projection uses the same packed table. Activations and the KV cache use BF16.
+To change weights, restart the server with the new checkpoint.
+
+### Native MLX
+
+The native MLX backend supports two quantization paths on Apple Silicon:
 
 1. **Pre-quantized HF repos.** Any `mlx-community/<model>-4bit` (or `-8bit`) repo loads directly through `mlx_lm.load(...)` — no extra flag needed.
    ```bash

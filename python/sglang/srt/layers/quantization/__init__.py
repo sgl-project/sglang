@@ -151,9 +151,11 @@ if is_xpu():
 
 
 if is_mps():
+    from sglang.srt.layers.quantization.mlx_affine import MlxAffineInt4Config
+
     BASE_QUANTIZATION_METHODS.update(
         {
-            "mlx_q4": MlxQuantizationConfig,
+            "mlx_q4": MlxAffineInt4Config,
             "mlx_q8": MlxQuantizationConfig,
         }
     )

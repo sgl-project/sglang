@@ -1,27 +1,7 @@
-"""Marker config and auto-detect hook for MLX backend quantization presets.
+"""Recognize MLX checkpoint metadata and native MLX quantization presets.
 
-The MLX backend (``python/sglang/srt/hardware_backend/mlx/``) performs its own
-quantization at model load time via :func:`mlx_lm.utils.quantize_model`. The
-standard PyTorch ``QuantizationConfig`` machinery is never invoked on that
-path.
-
-This module serves two purposes:
-
-1. Registry registration. Listing ``mlx_q4`` and ``mlx_q8`` in
-   ``QUANTIZATION_METHODS`` lets :meth:`ModelConfig._verify_quantization`
-   recognize them as known methods without backend-specific exceptions in
-   the generic config code.
-
-2. Auto-detection for mlx-community HF repos.
-   :meth:`override_quantization_method` claims ``config.json`` blocks of
-   the form ``{"group_size": <int>, "bits": <int>}`` with no
-   ``quant_method`` key and resolves them to the matching preset.
-   Already-quantized mlx-community repos load on Apple Silicon without the
-   user passing ``--quantization`` on the CLI. Resolves #25119.
-
-The PyTorch path constructors (``from_config``, ``get_quant_method``) raise
-``NotImplementedError`` with a clear pointer to ``SGLANG_USE_MLX=1``, since
-this class is not a real PyTorch quantization implementation.
+Native MLX delegates model loading and on-the-fly quantization to mlx-lm.
+Torch MPS shares the detector and uses MlxAffineInt4Config for packed mlx_q4.
 """
 
 from __future__ import annotations
@@ -37,15 +17,10 @@ from sglang.srt.layers.quantization.base_config import (
 
 
 class MlxQuantizationConfig(QuantizationConfig):
-    """Marker config for MLX backend on-the-fly quantization presets.
-
-    Not a real quantization config — the MLX backend handles quantization
-    itself. Any standard-PyTorch-path method that touches this class raises
-    a helpful error pointing the user at ``SGLANG_USE_MLX=1``.
-    """
+    """Base marker for presets that only the native MLX loader can instantiate."""
 
     _ERR = (
-        "MLX on-the-fly quantization (--quantization mlx_q4 / mlx_q8) is "
+        "MLX on-the-fly quantization is "
         "handled by the MLX backend at model-load time via mlx_lm.utils."
         "quantize_model, not by this QuantizationConfig class. If you "
         "reached this error, SGLANG_USE_MLX=1 is likely not set."
