@@ -386,6 +386,7 @@ class BufferModePipeline:
         self.anchor_locks: dict[CacheRequestHandle, _AnchorLock] = {}
         self.anchor_locked_tokens_ = 0
         self._anchor_lock_cap_skips = 0
+        self.admission_anchor_skips = 0
 
     def _swa_components(self):
         return (
@@ -1534,6 +1535,17 @@ class BufferModePipeline:
         )
         self.anchor_locked_tokens_ += anchor_tokens
         return "locked", matched_full
+
+    def record_admission_anchor_skip(self) -> None:
+        self.admission_anchor_skips += 1
+        if self.admission_anchor_skips == 1 or self.admission_anchor_skips % 1000 == 0:
+            logger.info(
+                "HiCache PP admission anchor skips=%d anchor_locked_tokens=%d "
+                "write_through_inflight=%d",
+                self.admission_anchor_skips,
+                self.anchor_locked_tokens_,
+                len(self.ongoing_write_through),
+            )
 
     def release_anchor_lock(self, request: CacheRequestHandle) -> None:
         """Drop a staged prefetch's anchor lock (idempotent; called at every

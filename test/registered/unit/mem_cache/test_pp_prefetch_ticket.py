@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
@@ -16,11 +17,15 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import PrefetchAck
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.managers.req import Req
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
+    InsertParams,
 )
 from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
@@ -33,13 +38,19 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
 )
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
@@ -761,7 +772,148 @@ class TestPPPrefetchTicket(CustomTestCase):
                 self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
 
     def test_downstream_request_and_ticket_order_preserves_pp0_admission(self):
+        self._assert_downstream_ticket_completion(allow_anchor_pin=True)
+
+    def test_guarded_ticket_still_completes_without_pinning(self):
+        self._assert_downstream_ticket_completion(allow_anchor_pin=False)
+
+    def test_later_ticket_cannot_pin_pages_needed_by_admitted_prefill(self):
+        maybe_stub_sgl_kernel()
+
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.request_list import move
+        from sglang.test.scheduler_test_utils import empty_request_lists
+
+        page_size = self.c.page_size
+        allocator = PagedTokenToKVPoolAllocator(
+            size=40,
+            page_size=page_size,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        allocator.use_triton_kernels = False
+        pool = ReqToTokenPool(
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                tree_core_backend="python",
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=page_size,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+        # A needs 28 slots and only 24 are free. B's anchor is the sole
+        # eviction candidate, and B's remaining prompt won't fit this pass.
+        a = Req("a", "", array("q", range(28)), SamplingParams(max_new_tokens=1))
+        b = Req("b", "", array("q", range(100, 148)), SamplingParams(max_new_tokens=1))
+        anchor = RadixKey(b.origin_input_ids[:16])
+        anchor_slots = allocator.alloc(len(anchor))
+        cache.insert(InsertParams(key=anchor, value=anchor_slots))
+
+        # Attach the real buffer pipeline without starting storage workers.
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = cache
+        pipeline._swa_component = None
+        pipeline._further_window_components = ()
+        pipeline.anchor_lock_cap_tokens = len(anchor)
+        pipeline.reset()
+        cache.buffer_pipeline = pipeline
+        cache.cache_controller = self.c
+        cache.host_memory_mode = "buffer_only"
+        cache._all_reduce = Mock()
+        self.c.write_policy = "write_through"
+        self.c.storage_backend.batch_get_v1.side_effect = lambda keys, *_args: (
+            [True] * len(keys)
+        )
+        self.c.submit_prefetch(
+            b.cache_request_handle,
+            RadixKey(b.origin_input_ids[16:24]),
+            None,
+            None,
+            list(anchor.token_ids),
+            None,
+        )
+        self.run_commands()
+        self.sync_acks(*self.run_io(1))
+        self.assertTrue(self.c.is_pp_prefetch_ready(b.rid))
+        self.assertEqual(allocator.available_size(), 24)
+        self.assertEqual(cache.full_evictable_size(), 16)
+
+        scheduler = Scheduler.__new__(Scheduler)
+        empty_request_lists(scheduler)
+        move([a, b], scheduler.waiting_queue)
+        scheduler.grammar_manager = Mock(has_waiting_grammars=lambda: False)
+        scheduler.enable_priority_preemption = False
+        scheduler.is_hybrid_swa = False
+        scheduler.min_free_slots_delayer = None
+        scheduler.invariant_checker = Mock()
+        scheduler.schedule_planner = Mock(
+            bounded_lpm_active=False,
+            calc_priority=lambda waiting, *_args, **_kwargs: list(waiting),
+        )
+        scheduler.processed_tokens_counter = 0
+        scheduler.chunked_prefill_size = 64
+        scheduler.dynamic_chunk_sizer = None
+        scheduler.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                attn_backend=SimpleNamespace(), prefill_aware_swa=False
+            )
+        )
+        scheduler.page_size = page_size
+        scheduler.tree_cache = cache
+        scheduler.token_to_kv_pool_allocator = allocator
+        scheduler.req_to_token_pool = pool
+        scheduler.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+        scheduler.max_prefill_tokens = 64
+        scheduler.is_mixed_chunk = False
+        scheduler.priority_scheduling_preemption_threshold = 0
+        scheduler.max_prefill_bs = 0
+        scheduler.max_running_requests = 4
+        scheduler.enable_lora = False
+        scheduler.enable_hicache_storage = True
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.truncation_align_size = None
+        scheduler.model_config = SimpleNamespace(
+            token_id_vocab_size=256, vocab_size=256, is_encoder_decoder=False
+        )
+        scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
+        scheduler.sampling_params_pool = Mock()
+        scheduler.enable_priority_scheduling = False
+        scheduler.load_inquirer = Mock(_get_num_pending_tokens=lambda **_: 0)
+        scheduler.beam_coordinator = Mock(
+            pending_member_rows=lambda _: 0, pending_member_rows_of=lambda _: 0
+        )
+        scheduler._maybe_log_schedule_decision = Mock()
+
+        with get_context().override_server_args(
+            pp_size=4,
+            pp_max_micro_batch_size=4,
+            page_size=page_size,
+            attention_backend="torch_native",
+        ):
+            batch, _ = scheduler._get_new_batch_prefill_raw(
+                None, ScheduleBatch(reqs=[])
+            )
+
+        self.assertEqual(batch.reqs, [a])
+        self.assertEqual(list(scheduler.waiting_queue), [b])
+        self.assertTrue(self.c.pp_prefetch_states[b.rid].consumed)
+        self.assertTrue(pipeline.has_staged(b.cache_request_handle))
+        self.assertNotIn(b.cache_request_handle, pipeline.anchor_locks)
+        self.assertEqual(batch.out_cache_loc.numel(), len(a.origin_input_ids))
+        self.assertTrue(torch.isin(batch.out_cache_loc, anchor_slots).any())
+
+    def _assert_downstream_ticket_completion(self, *, allow_anchor_pin):
         c, cache = self.c, self.cache
+        poll_kwargs = {} if allow_anchor_pin else {"allow_anchor_pin": False}
         self.submit(attempt_id=3)
         handle = CacheRequestHandle("hit", 3)
         ticket = pickle.loads(pickle.dumps(c.pp_prefetch_states["hit"].ticket))
@@ -783,11 +935,19 @@ class TestPPPrefetchTicket(CustomTestCase):
         self.sync_acks(PrefetchAck("hit", operation, completed_tokens=8))
         self.assertFalse(c.is_pp_prefetch_ready("hit"))
         self.sync_acks(PrefetchAck("hit", operation, completed_req=True))
-        self.assertFalse(cache.check_prefetch_progress(handle))  # PP0 has not admitted.
+        self.assertFalse(cache.check_prefetch_progress(handle, **poll_kwargs))
+        cache.buffer_pipeline.record_admission_anchor_skip.assert_not_called()
+        cache._all_reduce.reset_mock()
         cache._all_reduce.side_effect = lambda tensor, _: tensor.fill_(1)
-        self.assertTrue(cache.check_prefetch_progress(handle))
+        self.assertTrue(cache.check_prefetch_progress(handle, **poll_kwargs))
+        cache._all_reduce.assert_called_once()
         cache._handle_prefetch_result.assert_called_once_with(operation)
-        cache.buffer_pipeline.try_lock_anchor.assert_called_once_with(handle, 8)
+        if allow_anchor_pin:
+            cache.buffer_pipeline.try_lock_anchor.assert_called_once_with(handle, 8)
+            cache.buffer_pipeline.record_admission_anchor_skip.assert_not_called()
+        else:
+            cache.buffer_pipeline.try_lock_anchor.assert_not_called()
+            cache.buffer_pipeline.record_admission_anchor_skip.assert_called_once_with()
         key = cache.ongoing_prefetch[handle].prefetch_key
         self.assertEqual((key.extra_key, key.cache_salt), ("adapter", "tenant"))
         self.assertTrue(key.is_bigram)

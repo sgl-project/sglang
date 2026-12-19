@@ -5531,6 +5531,11 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        guard_pp_anchor_pin = (
+            buffer_pipeline is not None
+            and type(self.tree_cache) is UnifiedRadixCache
+            and get_parallel().pp_size > 1
+        )
         if (
             adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -5601,9 +5606,16 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
+                # A selected request may already have charged evictable pages
+                # that the batch has yet to allocate.
+                if guard_pp_anchor_pin and adder.can_run_list:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(
+                        req.cache_request_handle, allow_anchor_pin=False
+                    )
+                else:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(
+                        req.cache_request_handle
+                    )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch

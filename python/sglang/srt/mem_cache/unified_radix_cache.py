@@ -3665,13 +3665,17 @@ class UnifiedRadixCache(BasePrefixCache):
         self._all_reduce(ready, torch.distributed.ReduceOp.MAX)
         return [bool(flag) for flag in ready.tolist()]
 
-    def _check_pp_prefetch_progress(self, request: CacheRequestHandle) -> bool:
+    def _check_pp_prefetch_progress(
+        self, request: CacheRequestHandle, *, allow_anchor_pin: bool = True
+    ) -> bool:
         if not self._pp_prefetch_ready([request])[0]:
             return False
-        self._finish_pp_prefetch(request)
+        self._finish_pp_prefetch(request, allow_anchor_pin=allow_anchor_pin)
         return True
 
-    def _finish_pp_prefetch(self, request: CacheRequestHandle) -> None:
+    def _finish_pp_prefetch(
+        self, request: CacheRequestHandle, *, allow_anchor_pin: bool = True
+    ) -> None:
         req_id = request.rid
         state = self.cache_controller.take_ready_pp_prefetch(req_id)
         if state is None:
@@ -3707,7 +3711,10 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=prefetch_key.cache_salt,
             media_identity=ticket.media_identity,
         )
-        self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
+        if allow_anchor_pin:
+            self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
+        else:
+            self.buffer_pipeline.record_admission_anchor_skip()
         self.cache_controller.append_host_mem_release(
             operation.host_indices[operation.completed_tokens :]
         )
@@ -3753,11 +3760,15 @@ class UnifiedRadixCache(BasePrefixCache):
         return PrefetchLoadStats()
 
     @rank_consensus(same_params=True, same_results=True)
-    def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
+    def check_prefetch_progress(
+        self, request: CacheRequestHandle, *, allow_anchor_pin: bool = True
+    ) -> bool:
         if self.linker is not None and self.linker.load_mode == "prefetch":
             return self.linker.check_prefetch_progress(request)
         if self._is_pp_ticketed(request):
-            return self._check_pp_prefetch_progress(request)
+            return self._check_pp_prefetch_progress(
+                request, allow_anchor_pin=allow_anchor_pin
+            )
 
         if request not in self.ongoing_prefetch:
             return True
@@ -6145,6 +6156,13 @@ class UnifiedRadixCache(BasePrefixCache):
             lines.append(
                 f"Available {ct}: {available_size + self.tree_core.component_evictable_size(ct)} "
                 f"(available_size={available_size} + component_evictable_size_={self.tree_core.component_evictable_size(ct)})"
+            )
+        pipeline = self.buffer_pipeline
+        if pipeline is not None:
+            lines.append(
+                f"HiCache buffer_only: anchor_locked_tokens={pipeline.anchor_locked_tokens_}, "
+                f"write_through_inflight={len(pipeline.ongoing_write_through)}, "
+                f"admission_anchor_skips={pipeline.admission_anchor_skips}"
             )
         return "\n".join(lines) + "\n"
 
