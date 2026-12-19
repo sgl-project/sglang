@@ -111,6 +111,9 @@ assert response_json.keys() == {
 
 ## Get Server Info
 Gets the server information including CLI arguments, token limits, and memory pool sizes.
+
+On CUDA workers, `internal_states[].memory_usage` includes `torch_allocated_bytes` (memory used by tensors) and `torch_reserved_bytes` (total memory held by the PyTorch allocator, including cached blocks).
+
 - Note: `/get_model_info` and `/get_server_info` are deprecated aliases of `/model_info` and `/server_info`.
 
 ```python Example
