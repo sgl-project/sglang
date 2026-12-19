@@ -335,37 +335,40 @@ class MLPSyncBatchInfo:
         # `[:, 0, :]` slice -- that slice is non-contiguous once
         # attn_tp * attn_cp > 1, adding a gather kernel inside the wait.
         global_info_cpu = global_info_tensor.cpu()
-        tp0_info_cpu = global_info_cpu[:, 0, :]
-        self.tp0_info_cpu = tp0_info_cpu
+        self.tp0_info_cpu = global_info_cpu[:, 0, :]
+        # Share the CPU storage. Reduce all TP-leader columns in two passes
+        # instead of dispatching a tensor op for every scheduler flag.
+        info = global_info_cpu.numpy()
+        leaders = info[:, 0, :]
+        minima = leaders.min(axis=0)
+        maxima = leaders.max(axis=0)
         # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
-        departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
-        self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
-        self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
+        departure_observe(int(leaders[:, -1].sum()) == 0)
+        self.global_num_tokens = leaders[:, 0].tolist()
+        self.global_num_tokens_for_logprob = leaders[:, 1].tolist()
         if use_all_reduce:
             # Retiree slots can carry all-reduce garbage across a mask flip.
             self.global_num_tokens, self.global_num_tokens_for_logprob = (
                 [t if 0 <= t <= 1 << 30 else 0 for t in col]
                 for col in (self.global_num_tokens, self.global_num_tokens_for_logprob)
             )
-        self.can_run_decode_cuda_graph = bool(tp0_info_cpu[:, 2].min())
-        self.is_extend_in_batch = bool(tp0_info_cpu[:, 3].max())
-        self.can_run_prefill_cuda_graph = bool(tp0_info_cpu[:, 6].min())
-        self.prefill_cuda_graph_max_prefix_len = int(tp0_info_cpu[:, 7].max())
-        self.can_run_draft_cuda_graph = bool(tp0_info_cpu[:, 8].min())
-        self.any_health_check = bool(tp0_info_cpu[:, 9].max())
-        self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
-        self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
+        self.can_run_decode_cuda_graph = bool(minima[2])
+        self.is_extend_in_batch = bool(maxima[3])
+        self.can_run_prefill_cuda_graph = bool(minima[6])
+        self.prefill_cuda_graph_max_prefix_len = int(maxima[7])
+        self.can_run_draft_cuda_graph = bool(minima[8])
+        self.any_health_check = bool(maxima[9])
+        self.global_attention_pairs = leaders[:, 10].tolist()
+        self.any_shutting_down = bool(maxima[11])
         # Every rank's vote, not only each DP group's leading rank's.
-        self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        self.any_full_gc_vote = bool(info[..., 14].max())
         if self.eplb_vote:
             # The last column is reserved for departure_pending.
             first = info_width - 1 - len(self.eplb_vote)
-            self.eplb_votes = global_info_cpu.view(-1, info_width)[:, first:-1].tolist()
+            self.eplb_votes = info.reshape(-1, info_width)[:, first:-1].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
-            self.dp_cooperation_info = DPCooperationInfo.create(
-                tp0_info_cpu[:, 5].tolist()
-            )
+            self.dp_cooperation_info = DPCooperationInfo.create(leaders[:, 5].tolist())
 
 
 def _update_gather_batch(

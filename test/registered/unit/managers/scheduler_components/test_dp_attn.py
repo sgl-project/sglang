@@ -108,6 +108,10 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         self.assertEqual(local[-1], original[-1])
         self.assertEqual(info._get_fallback_tensor("cpu").shape, local.shape)
         rows = local.repeat(4, 1)
+        # Only leaders contribute scheduler metadata. All ranks contribute
+        # full-GC and EPLB votes, including the last nonleader.
+        rows[2, [0, 2, 3, 7, 10]] = torch.tensor([5, 0, 1, 64, 42])
+        rows[3, [0, 7, 9, 14]] = torch.tensor([6, 128, 1, 1])
         rows[3, -3:-1] = torch.tensor([0, 1])
         with (
             dp_attn.get_parallel().override(
@@ -123,7 +127,14 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         ):
             info.all_gather(device="cpu", group=object())
         self.assertEqual(info.eplb_votes, [[3, 2, 7, 1, 0]] * 3 + [[3, 2, 7, 0, 1]])
-        self.assertFalse(info.any_full_gc_vote)
+        self.assertTrue(info.any_full_gc_vote)
+        self.assertEqual(info.global_num_tokens, [0, 5])
+        self.assertEqual(info.global_attention_pairs, [0, 42])
+        self.assertFalse(info.can_run_decode_cuda_graph)
+        self.assertTrue(info.is_extend_in_batch)
+        self.assertEqual(info.prefill_cuda_graph_max_prefix_len, 64)
+        self.assertFalse(info.any_health_check)
+        self.assertTrue(torch.equal(info.tp0_info_cpu, rows[::2]))
 
     def test_skip_all_gather_policy(self):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):

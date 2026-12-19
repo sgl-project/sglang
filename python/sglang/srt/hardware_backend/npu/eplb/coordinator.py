@@ -91,8 +91,8 @@ class AsyncEplbCoordinator:
     ):
         self._control, self.runtime, self.timeout = control, runtime, timeout
         self._planning_drain_timeout = planning_drain_timeout
-        self.phase = Phase.IDLE
         self.epoch = 0
+        self._enter_idle()
         self._layers: tuple[int, ...] = ()
         self.layers_installed = 0
         self.submission_wait_seconds = 0.0
@@ -106,6 +106,13 @@ class AsyncEplbCoordinator:
         self._pending_submission: (
             tuple[Future[None], Future[WeightWriteback]] | None
         ) = None
+
+    def _enter_idle(self) -> None:
+        self.phase = Phase.IDLE
+        # The wire fields stay constant until the next snapshot. Keep both
+        # the outgoing tuple and the row format returned by tolist().
+        self._idle_vote = (self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0)
+        self._idle_row = list(self._idle_vote)
 
     @property
     def active(self) -> bool:
@@ -172,8 +179,8 @@ class AsyncEplbCoordinator:
 
     def dp_vote(self) -> tuple[int, ...]:
         """Snapshot readiness before the scheduler launches the next forward."""
-        if self.phase == Phase.IDLE:
-            return self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0
+        if self.phase is Phase.IDLE:
+            return self._idle_vote
         layer = self._vote_layer
         # The scheduler can gather many times between forwards. A completed
         # future stays ready until poll consumes this unanimous vote.
@@ -187,11 +194,8 @@ class AsyncEplbCoordinator:
         mismatch = "EPLB ranks reached different DP sync boundaries"
         if len(rows) != self.runtime.world_size:
             self._fatal(mismatch, None)
-        if self.phase == Phase.IDLE:
-            # Between epochs all five fields are known. Compare whole rows
-            # without unpacking each rank's vote on every decode step.
-            idle = [self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0]
-            if rows.count(idle) != len(rows):
+        if self.phase is Phase.IDLE:
+            if rows.count(self._idle_row) != len(rows):
                 self._fatal(mismatch, None)
             return
         expected = (self.epoch, self.phase, self._vote_layer)
@@ -249,7 +253,7 @@ class AsyncEplbCoordinator:
         del future
 
         if self.layers_installed == len(self._layers):
-            self.phase = Phase.IDLE
+            self._enter_idle()
             return True
 
         # Stage only the next layer. The runtime reuses the same device buffers.
@@ -360,7 +364,7 @@ class AsyncEplbCoordinator:
     def reset(self) -> None:
         self.cancel()
         self._error = None
-        self.phase = Phase.IDLE
+        self._enter_idle()
 
     def _fatal(self, message: str, cause: BaseException | None) -> NoReturn:
         self.phase = Phase.FAILED

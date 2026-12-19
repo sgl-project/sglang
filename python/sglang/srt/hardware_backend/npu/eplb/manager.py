@@ -23,6 +23,7 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.hardware_backend.npu.eplb.coordinator import (
     AsyncEplbCoordinator,
     ControlPoint,
+    Phase,
     RebalanceAborted,
     UnsafeRebalanceFailure,
 )
@@ -322,6 +323,8 @@ class NpuAsyncEPLBManager(EPLBManager):
         # staging buffer one step earlier. On extend, start new transfers
         # after the forward so normal dispatch need not wait for their enqueue.
         coordinator = self._async_coordinator
+        if coordinator.phase is Phase.IDLE:
+            return
         self._advanced_before_forward = (
             coordinator.has_dp_vote and not is_extend_in_batch
         )
@@ -343,9 +346,10 @@ class NpuAsyncEPLBManager(EPLBManager):
     def on_forward_pass_end(self) -> None:
         # Idle ticks, snapshots and forwards without a DP gather still advance
         # here, after the current pass has contributed its expert counts.
-        if not self._advanced_before_forward:
-            super().on_forward_pass_end()
-        self._advanced_before_forward = False
+        if self._advanced_before_forward:
+            self._advanced_before_forward = False
+        else:
+            next(self._main_generator)
 
     def reset_generator(self):
         self._advanced_before_forward = False

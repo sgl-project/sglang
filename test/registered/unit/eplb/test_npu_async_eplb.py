@@ -1095,14 +1095,24 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         with patch.object(coordinator, "_FAILED_OWNERS", []):
             for column in range(5):
                 c = self._staging()
-                c.phase = coordinator.Phase.IDLE
+                self.assertTrue(c.poll())
                 local = list(c.dp_vote())
+                self.assertEqual(local, [4, 0, -1, 0, 0])
                 c.observe_dp_votes([local, local])
                 self.assertFalse(c.has_dp_vote)
                 peer = local.copy()
                 peer[column] += 1
                 with self.assertRaises(coordinator.UnsafeRebalanceFailure):
                     c.observe_dp_votes([local, peer])
+
+    def test_reset_idle_vote_tracks_epoch_and_requires_every_rank(self):
+        c = self._staging()
+        c.reset()
+        row = list(c.dp_vote())
+        self.assertEqual(row, [4, 0, -1, 0, 0])
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                c.observe_dp_votes([row])
 
     def test_scheduler_vote_needs_every_rank_and_is_consumed_once(self):
         c = self._staging()
