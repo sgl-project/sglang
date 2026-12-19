@@ -6,7 +6,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from queue import Full, Queue
+from queue import Empty, Full, Queue
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,14 @@ class LeaseRefresher:
                 self._queue.task_done()
 
     def reset(self) -> None:
+        # The scheduler serializes submit, reset and close. Discard pending
+        # renewals and wait only for the batch already owned by the worker.
+        while True:
+            try:
+                self._queue.get_nowait()
+            except Empty:
+                break
+            self._queue.task_done()
         self._queue.join()
         self._recent.clear()
 
