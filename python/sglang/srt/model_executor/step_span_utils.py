@@ -90,10 +90,15 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
     #   * TARGET_VERIFY -> N_Q is ``num_tokens_per_req`` (the draft-token count);
     #                      the request is past its prompt (generation phase)
     if mode == ForwardMode.DECODE or mode == ForwardMode.TARGET_VERIFY:
-        if seq_lens_cpu is None:
+        # The overlap scheduler, and spec workers that defer the length gather,
+        # leave no CPU mirror. Only a detailed-annotation profile reaches here,
+        # on the forward stream outside CUDA graphs, so read the device lengths:
+        # one sync per profiled step.
+        lens = seq_lens_cpu if seq_lens_cpu is not None else forward_batch.seq_lens
+        if lens is None:
             return ""
         nq = _decode_query_width(forward_batch)
-        nkvs = [int(x) for x in seq_lens_cpu.tolist()]
+        nkvs = [int(x) for x in lens.tolist()]
         nqs = [nq] * len(nkvs)
         sq, sk, sqsq, sqsk = _agg(nqs, nkvs)
         # ``sq`` is always emitted (self-contained suffix): it equals ``bs``
