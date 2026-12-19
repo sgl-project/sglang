@@ -238,6 +238,32 @@ class TestFillReqPrefillWeightVersions(CustomTestCase):
 
         self.assertIs(req.prefill_weight_versions, spans)
 
+    def test_explicit_slot_indices_resolve_without_a_committed_row(self):
+        """Matched cache slots fill prompt spans even when the request never allocated a row."""
+        table = _table()
+        table.record(slot_indices=_slots(4, 5), version="v0")
+        table.record(slot_indices=_slots(6), version="v1")
+        req = _ReqStub(num_prompt_tokens=3, kv_committed_len=0)
+
+        table.fill_req_prefill_weight_versions(req, slot_indices=_slots(4, 5, 6))
+
+        self.assertEqual(
+            req.prefill_weight_versions,
+            [
+                WeightVersionSpan(version="v0", start=0, end=2),
+                WeightVersionSpan(version="v1", start=2, end=3),
+            ],
+        )
+
+    def test_explicit_slot_indices_reject_wrong_length(self):
+        """Explicit slot indices must cover the exact prompt length."""
+        table = _table()
+        table.record(slot_indices=_slots(4, 5), version="v0")
+        req = _ReqStub(num_prompt_tokens=3, kv_committed_len=0)
+
+        with self.assertRaisesRegex(AssertionError, "2 KV slots for a 3-token prompt"):
+            table.fill_req_prefill_weight_versions(req, slot_indices=_slots(4, 5))
+
 
 if __name__ == "__main__":
     unittest.main()
