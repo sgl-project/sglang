@@ -509,6 +509,12 @@ for _op in (
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="dsv4_wo_a")
 del _op
 register_op(
+    "gemm.wo_a_einsum_mxfp8_sm103",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}),
+    module="dsv4_wo_a_einsum_sm103",
+)
+register_op(
     "gemm.hopper_bf16_gemv",
     KernelBackend.JIT,
     capabilities=spec.CUDA_SM90_ONLY | spec.CUDA_SM12X,
