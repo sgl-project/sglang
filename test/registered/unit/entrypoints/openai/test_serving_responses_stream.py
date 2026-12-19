@@ -253,16 +253,21 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 )
                 self.assertEqual(deltas, full_item.arguments)
 
-    def test_detector_selected_tool_parser_matches_full_and_streamed_arguments(self):
+    def test_required_and_named_tool_arguments_match_full_response(self):
+        """A prefilled <think> must not turn whole-response JSON calls into text."""
         serving = make_serving()
         serving.reasoning_parser = None
-        serving.tool_call_parser = "iquest_q1"
         arguments = '{"city":"北京"}'
-        for choice, raw in (
-            ({"type": "function", "name": "get_weather"}, arguments),
-            ("required", '[{"name":"get_weather","parameters":' + arguments + "}]"),
+        named = {"type": "function", "name": "get_weather"}
+        calls = '[{"name":"get_weather","parameters":' + arguments + "}]"
+        for parser, choice, raw, prefilled_think in (
+            ("iquest_q1", named, arguments, False),
+            ("iquest_q1", "required", calls, False),
+            (None, named, calls, True),
+            (None, "required", calls, True),
         ):
-            with self.subTest(choice=choice):
+            with self.subTest(parser=parser, choice=choice):
+                serving.tool_call_parser = parser
                 request = ResponsesRequest(
                     model="x",
                     input="weather?",
@@ -277,6 +282,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                         }
                     ],
                 )
+                request._inline_reasoning_open = prefilled_think
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
