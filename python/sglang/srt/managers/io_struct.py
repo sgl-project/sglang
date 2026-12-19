@@ -1899,6 +1899,7 @@ class RequestOutputStats(
     video_tokens: int
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
+    spec_target_only_ct: int = 0
 
 
 def flat_top_logprobs_layout(

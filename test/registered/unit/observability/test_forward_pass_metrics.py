@@ -1015,6 +1015,9 @@ class TestIdleMetrics(CustomTestCase):
         self.scheduler.disagg_decode_transfer_queue = types.SimpleNamespace(
             queue=[], num_pending_deferred_releases=lambda: 0
         )
+        self.scheduler.disagg_prefill_bootstrap_queue = types.SimpleNamespace(
+            num_reserved_reqs=0
+        )
         published = []
         self.scheduler.kv_events_publisher.emit_kv_metrics.side_effect = lambda: (
             published.append(

@@ -1,6 +1,7 @@
 import contextlib
 import types
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import torch
@@ -16,6 +17,7 @@ from sglang.srt.utils.device import (
     is_sm120_supported,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DENSE_ATOL,
     DENSE_RTOL,
@@ -51,87 +53,17 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
     HEAD_DIM = 64
     HIDDEN_SIZE = 256
 
-    DECODE_CASES = (
-        DenseAttentionCase(
-            name="trtllm_mha_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="trtllm_mha_gqa_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="trtllm_mha_mqa_decode_bsz1",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=1,
-            page_size=16,
-            prefix_lens=(7,),
-        ),
-        DenseAttentionCase(
-            name="trtllm_mha_decode_page32_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
+    DECODE_CASES = dense_cases.decode_cases("trtllm_mha", prefix="trtllm_mha") + (
+        dense_cases.decode(
+            "trtllm_mha",
+            "trtllm_mha_decode_page32_boundary",
             page_size=32,
             prefix_lens=(31, 32),
         ),
     )
 
-    # CG decode replay across MHA/GQA/MQA layouts and a page-32 case.
-    # Previously documented as "currently mismatches on replay"; the
-    # FlashInfer TRT-LLM Gen FMHA decode backend has since stabilized
-    # the capture/replay metadata path and all four shapes match the
-    # HF-style dense reference.
-    CUDA_GRAPH_DECODE_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_gqa_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_mqa_decode_bsz1",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=1,
-            page_size=16,
-            prefix_lens=(7,),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_decode_page32_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=32,
-            prefix_lens=(31, 32),
-        ),
+    CUDA_GRAPH_DECODE_CASES = tuple(
+        replace(case, name=f"runner_cuda_graph_{case.name}") for case in DECODE_CASES
     )
     SPLIT_OP_CASES = (
         (
@@ -184,29 +116,21 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
     # slice rebind).
     EAGLE_DRAFT_RUNNER_CASES = (
         (
-            DenseAttentionCase(
-                name="runner_eagle_draft_decode_trtllm_mha_cuda_graph_chain",
-                backend="trtllm_mha",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
+            dense_cases.decode(
+                "trtllm_mha",
+                "runner_eagle_draft_decode_trtllm_mha_cuda_graph_chain",
                 prefix_lens=(4, 7),
             ),
-            1,  # topk
-            3,  # num_draft_tokens
+            1,
+            3,
         ),
     )
 
     # Frozen-KV MTP draft CG runner (chain, topk=1).
     FROZEN_KV_MTP_RUNNER_CASES = (
-        DenseAttentionCase(
-            name="runner_frozen_kv_mtp_decode_trtllm_mha_cuda_graph",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
+        dense_cases.decode(
+            "trtllm_mha",
+            "runner_frozen_kv_mtp_decode_trtllm_mha_cuda_graph",
             prefix_lens=(4, 7),
         ),
     )
