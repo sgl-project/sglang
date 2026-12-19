@@ -46,6 +46,7 @@ from sglang.srt.parser.python_chat_template import (
     PythonChatTemplate,
     get_python_chat_template,
     install_python_chat_template,
+    resolve_exact_python_chat_template,
     resolve_python_chat_template,
 )
 from sglang.srt.parser.template_detection import (
@@ -343,6 +344,13 @@ class TemplateManager:
             tokenizer_manager.tokenizer.chat_template = chat_template.replace(
                 "\\n", "\n"
             )
+            python_template = resolve_exact_python_chat_template(
+                hf_config=tokenizer_manager.model_config.hf_config,
+                chat_template=chat_template,
+            )
+            if python_template is not None:
+                self._load_python_chat_template(tokenizer_manager, python_template)
+                return
         self._chat_template_name = None
         # Detect content format from the loaded template
         self._jinja_template_content_format = detect_jinja_template_content_format(
