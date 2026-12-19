@@ -101,6 +101,9 @@
 //!   healthy one.
 //! - `idle_spill` — `--route-by-uncached-tokens` sent the request to an idle DP
 //!   rank in another bucket, skipping the cache-aware selection.
+//! - `affinity_load` — reorg `cache_aware` in `balanced` affinity mode had an
+//!   admitted prefix owner, but diverted the request to a less-loaded fallback
+//!   engine.
 //!
 //! `sgl_router_input_ids_forwarding_total` records one outcome per dispatched
 //! `/v1/chat/completions` request, so `outcome!="forwarded"` over the sum is
@@ -429,6 +432,7 @@ pub(crate) enum PolicySelectionFailureReason {
 pub enum CacheAwareDecision {
     CacheHit,
     CacheMiss,
+    AffinityLoad,
     CacheWorkerQueued,
     AllQueued,
     IdleSpill,
@@ -439,6 +443,7 @@ impl CacheAwareDecision {
         match self {
             Self::CacheHit => "cache_hit",
             Self::CacheMiss => "cache_miss",
+            Self::AffinityLoad => "affinity_load",
             Self::CacheWorkerQueued => "cache_worker_queued",
             Self::AllQueued => "all_queued",
             Self::IdleSpill => "idle_spill",
@@ -1475,7 +1480,7 @@ impl MetricsRegistry {
 
         // cache_aware_decisions_total
         out.push_str(
-            "# HELP sgl_router_cache_aware_decisions_total Final Cache-Aware routing decisions, one per selection that resolved a worker: cache_hit = prefix owner won; cache_miss = no usable owner (a tree miss books here even under saturation, because the gate never fired); cache_worker_queued = queue gate diverted the request off its prefix; all_queued = queue gate fired but every worker is queueing (fleet-saturation signal, not a cache hit); idle_spill = --route-by-uncached-tokens sent a warm request off its busy buckets to an idle DP rank.\n",
+            "# HELP sgl_router_cache_aware_decisions_total Final Cache-Aware routing decisions, one per selection that resolved a worker: cache_hit = prefix owner won; cache_miss = no usable owner (a tree miss books here even under saturation, because the gate never fired); cache_worker_queued = queue gate diverted the request off its prefix; all_queued = queue gate fired but every worker is queueing (fleet-saturation signal, not a cache hit); idle_spill = --route-by-uncached-tokens sent a warm request off its busy buckets to an idle DP rank; affinity_load = reorg balanced affinity diverted a warm request off its prefix owner due to load.\n",
         );
         out.push_str("# TYPE sgl_router_cache_aware_decisions_total counter\n");
         let guard = self.cache_aware_decisions_total.lock();
@@ -2171,6 +2176,7 @@ mod tests {
         reg.record_cache_aware_decision("tiny", CacheAwareDecision::CacheWorkerQueued);
         reg.record_cache_aware_decision("tiny", CacheAwareDecision::CacheWorkerQueued);
         reg.record_cache_aware_decision("tiny", CacheAwareDecision::AllQueued);
+        reg.record_cache_aware_decision("tiny", CacheAwareDecision::AffinityLoad);
         reg.observe_diverted_overlap_blocks("tiny", 40);
 
         let out = reg.render();
@@ -2179,6 +2185,9 @@ mod tests {
         ));
         assert!(out.contains(
             r#"sgl_router_cache_aware_decisions_total{model_id="tiny",decision="cache_worker_queued"} 2"#
+        ));
+        assert!(out.contains(
+            r#"sgl_router_cache_aware_decisions_total{model_id="tiny",decision="affinity_load"} 1"#
         ));
         assert!(out.contains(
             r#"sgl_router_cache_aware_decisions_total{model_id="tiny",decision="all_queued"} 1"#
