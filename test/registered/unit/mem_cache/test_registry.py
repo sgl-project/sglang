@@ -58,6 +58,7 @@ def _make_ctx(
     disable_radix_cache=False,
     full_tokens_per_layer=None,
     enable_kv_cache_sharding=False,
+    hicache_storage_backend=None,
 ):
     # The factory reads the published bags for the cache-backend leaves, so the
     # fixture publishes them; the instance stays for the whole-object contract
@@ -70,6 +71,7 @@ def _make_ctx(
         enable_flexkv=False,
         enable_unified_cache_external_linker=False,
         enable_kv_cache_sharding=enable_kv_cache_sharding,
+        hicache_storage_backend=hicache_storage_backend,
     )
     params = MagicMock()
     # Static pools: the tree's slots follow the pool shape.
@@ -289,6 +291,55 @@ class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
             default_radix_cache_factory(ctx)
 
         self.assertEqual(_slots(ctx), [("FULL", "token")])
+
+
+class TestHicacheStorageBackendRequiresUnifiedCache(
+    _RegistryIsolationMixin, CustomTestCase
+):
+    """sglang#54725: --hicache-storage-backend with a plain RadixCache crashed
+    the scheduler with AttributeError on the first request."""
+
+    def test_rejected_on_non_unified_cache(self):
+        inner = MagicMock()
+        register_radix_cache_backend("plainradix", MagicMock(return_value=inner))
+
+        with self.assertRaisesRegex(
+            ValueError, "--hicache-storage-backend requires UnifiedRadixCache"
+        ):
+            create_tree_cache(
+                _make_ctx(
+                    self,
+                    backend="plainradix",
+                    hicache_storage_backend="mooncake",
+                )
+            )
+
+    def test_allowed_on_unified_cache(self):
+        inner = MagicMock(spec=UnifiedRadixCache)
+        register_radix_cache_backend("unifiedlike", MagicMock(return_value=inner))
+
+        result = create_tree_cache(
+            _make_ctx(
+                self,
+                backend="unifiedlike",
+                hicache_storage_backend="mooncake",
+            )
+        )
+        self.assertIs(result, inner)
+
+    def test_no_backend_allows_non_unified_cache(self):
+        inner = MagicMock()
+        register_radix_cache_backend("plainradix", MagicMock(return_value=inner))
+
+        result = create_tree_cache(_make_ctx(self, backend="plainradix"))
+        self.assertIs(result, inner)
+
+    def test_plain_radix_cache_exposes_pass_prefix_keys_flag(self):
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        self.assertIs(
+            RadixCache.create_simulated().hicache_storage_pass_prefix_keys, False
+        )
 
 
 if __name__ == "__main__":
