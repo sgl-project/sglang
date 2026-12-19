@@ -610,3 +610,22 @@ register_op(
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
+
+for _fn in (
+    "merge_static_mask_suffix_attention_in_place",
+    "launch_static_mask_suffix_self_attn",
+    "merge_precomputed_static_mask_suffix_in_place",
+    "pack_tidar_canvas_verify_q",
+    "launch_tidar_canvas_tail_self_attn",
+    "unpack_and_merge_tidar_canvas",
+    "fused_tidar_canvas_tail_merge_and_unpack",
+    "prepare_tidar_verify_aux_metadata",
+    "tidar_static_mask_attention_fwd",
+    "ar_chunked_decode_attention_fwd",
+):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.TRITON,
+        module="suffix_attention_merge",
+    )
+del _fn
