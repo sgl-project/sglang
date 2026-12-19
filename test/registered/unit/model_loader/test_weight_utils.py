@@ -112,6 +112,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
         from sglang.srt.models.glm4_moe_lite_nextn import Glm4MoeLiteForCausalLMNextN
         from sglang.srt.models.glm4_moe_nextn import Glm4MoeForCausalLMNextN
+        from sglang.srt.models.nextn_utils import get_nextn_weight_prefix
 
         for cls in (
             DeepseekV3ForCausalLMNextN,
@@ -119,25 +120,30 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
             Glm4MoeForCausalLMNextN,
             Glm4MoeLiteForCausalLMNextN,
         ):
-            for layers, prefix in (
-                (1, "model.layers.0."),
-                (61, "model.layers.61."),
-                (78, "model.layers.78."),
-            ):
-                with self.subTest(model=cls.__name__, layers=layers):
-                    model = cls.__new__(cls)
-                    model.config = SimpleNamespace(
-                        num_hidden_layers=layers, num_nextn_predict_layers=1
-                    )
-                    self.assertEqual(model.required_weight_prefix, prefix)
+            with self.subTest(model=cls.__name__):
+                self.assertIs(
+                    cls.__dict__["required_weight_prefix"].fget, get_nextn_weight_prefix
+                )
 
-            derived_cls = type("UnadaptedNextN", (cls,), {})
-            derived = derived_cls.__new__(derived_cls)
-            derived.config = SimpleNamespace(
-                num_hidden_layers=61, num_nextn_predict_layers=1
-            )
-            with self.subTest(parent=cls.__name__):
-                self.assertIsNone(derived.required_weight_prefix)
+        class Draft:
+            required_weight_prefix = property(get_nextn_weight_prefix)
+
+            def __init__(self, layers):
+                self.config = SimpleNamespace(
+                    num_hidden_layers=layers, num_nextn_predict_layers=1
+                )
+
+        class UnadaptedDraft(Draft):
+            pass
+
+        for layers, prefix in (
+            (1, "model.layers.0."),
+            (61, "model.layers.61."),
+            (78, "model.layers.78."),
+        ):
+            with self.subTest(layers=layers):
+                self.assertEqual(Draft(layers).required_weight_prefix, prefix)
+                self.assertIsNone(UnadaptedDraft(layers).required_weight_prefix)
 
     def test_other_nextn_models_do_not_opt_in_to_one_prefix(self):
         from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
