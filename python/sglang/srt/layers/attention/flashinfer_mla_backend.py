@@ -259,11 +259,13 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
+        self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
         self.enable_chunk_kv = (
             not skip_prefill
             and get_disagg().disaggregation_mode != "decode"
             and not get_schedule().disable_chunked_prefix_cache
             and not get_exec().kernel.flashinfer_mla_disable_ragged
+            and self.qk_rope_head_dim != 0
         )
         self.page_size = model_runner.page_size
 
@@ -491,6 +493,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
             use_ragged = (
                 not get_exec().kernel.flashinfer_mla_disable_ragged
+                # Keep ragged prefill disabled for NoPE MLA (qk_rope_head_dim == 0),
+                # matching attention_backend_handler._handle_attention_backend.
+                and getattr(self, "qk_rope_head_dim", None) != 0
                 and extend_no_prefix
                 # Captured prefill (tc_piecewise or breakable) must use paged
                 # prefill: it stays compatible with prefix cache, and the ragged
@@ -777,7 +782,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         if q_rope is not None:
             q = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
-                -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+                q.shape[0], layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
             )
 
         if self.forward_metadata.use_ragged:
@@ -857,7 +862,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
-                -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+                q_nope.shape[0], layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
             )
         else:
             reshaped_q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
