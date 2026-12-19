@@ -2,6 +2,7 @@
 (upstream FA 9e034d47), and a compiled kernel already in memory is served by
 the persistent JIT cache without touching storage."""
 
+import sys
 from dataclasses import fields, replace
 
 import pytest
@@ -9,9 +10,9 @@ import pytest
 from sglang.kernels.jit import cute_aot_cache
 from sglang.kernels.ops.attention.flash_attn.cute import interface
 from sglang.kernels.ops.attention.flash_attn.cute.config import FwdConfig, MlaFwdConfig
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def _fwd_config(**changes):
@@ -63,3 +64,7 @@ def test_persistent_cache_memory_hit_skips_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "_try_load_from_storage", no_storage)
     assert cache[("key",)] is fn
     assert ("key",) in cache
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
