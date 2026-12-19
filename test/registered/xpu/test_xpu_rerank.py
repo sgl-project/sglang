@@ -14,6 +14,7 @@ import gc
 import math
 import multiprocessing as mp
 import unittest
+from pathlib import Path
 
 import torch
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -31,18 +32,13 @@ TP_SIZE = 1
 SCORE_TOLERANCE = 1e-2
 ATTENTION_BACKEND = "intel_xpu"
 TORCH_DTYPE = torch.bfloat16
-# Prompt template mirrored from examples/chat_template/qwen3_reranker.jinja.
-QWEN3_RERANKER_TEMPLATE = r"""<|im_start|>system
-Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>
-<|im_start|>user
-<Instruct>: {{ instruct | default("Given a web search query, retrieve relevant passages that answer the query.") }}
-<Query>: {{ messages[0]["content"] }}
-<Document>: {{ messages[1]["content"] }}<|im_end|>
-<|im_start|>assistant{{ '\\n' }}
-"""
 
-JINJA_ENV = ImmutableSandboxedEnvironment(autoescape=False)
-QWEN3_RERANKER_JINJA = JINJA_ENV.from_string(QWEN3_RERANKER_TEMPLATE)
+QWEN3_RERANKER_TEMPLATE = (
+    Path(__file__).resolve().parents[3] / "examples/chat_template/qwen3_reranker.jinja"
+)
+QWEN3_RERANKER_JINJA = ImmutableSandboxedEnvironment(autoescape=False).from_string(
+    QWEN3_RERANKER_TEMPLATE.read_text(encoding="utf-8")
+)
 
 # Small decoder-reranker dataset (from the Qwen3-Reranker cookbook style).
 # The documents intentionally include clear relevant/irrelevant contrast.
