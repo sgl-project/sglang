@@ -108,6 +108,8 @@ class _SamplingMaskCapture(NamedTuple):
     token_ids: Optional[torch.Tensor]
     selected_weight: Optional[torch.Tensor]
     batch_rows: torch.Tensor
+    support_mass: Optional[torch.Tensor] = None
+    original_width: Optional[int] = None
 
 
 def _select_sampling_mask_rows(
@@ -501,11 +503,43 @@ class Sampler(nn.Module):
                         token_ids,
                         selected_weight,
                     ) = sample_result
+                    capture_weights = select_capture_rows(filtered_probs)
+                    capture_ids = select_capture_rows(token_ids)
+                    support_mass = None
+                    original_width = None
+                    max_top_k = sampling_info.facts.max_top_k
+                    if (
+                        max_top_k is not None
+                        and 0 < max_top_k < capture_weights.shape[-1]
+                    ):
+                        # Preserve the full-width reduction and the complete packed
+                        # output, including unused slots. Top-k has already zeroed
+                        # all positions outside this bound in the full sorted result.
+                        width = max(
+                            max_top_k,
+                            min(
+                                self.sampling_mask_max_tokens, capture_weights.shape[-1]
+                            ),
+                        )
+                        if width < capture_weights.shape[-1]:
+                            support = capture_weights > 0
+                            support_mass = torch.where(
+                                support,
+                                capture_weights,
+                                torch.zeros_like(capture_weights),
+                            ).sum(dim=-1, dtype=torch.float32)
+                            original_width = capture_weights.shape[-1]
+                            # A one-row slice can already be contiguous but still
+                            # retain the full backing allocation.
+                            capture_weights = capture_weights[:, :width].clone()
+                            capture_ids = capture_ids[:, :width].clone()
                     sampling_mask_capture = _SamplingMaskCapture(
-                        weights=select_capture_rows(filtered_probs),
-                        token_ids=select_capture_rows(token_ids),
+                        weights=capture_weights,
+                        token_ids=capture_ids,
                         selected_weight=select_capture_rows(selected_weight),
                         batch_rows=capture_rows,
+                        support_mass=support_mass,
+                        original_width=original_width,
                     )
                 else:
                     batch_next_token_ids = sample_result
@@ -567,19 +601,37 @@ class Sampler(nn.Module):
         else:
             sampled_matches = token_ids == sampled_tokens_int32
             sampled_in_capture = sampled_matches.any(dim=-1)
-            selected_positions = sampled_matches.to(torch.int32).argmax(
-                dim=-1, keepdim=True
-            )
-            selected_from_weights = torch.gather(
-                weights, 1, selected_positions
-            ).squeeze(1)
+            if selected_weight is None:
+                selected_positions = sampled_matches.to(torch.int32).argmax(
+                    dim=-1, keepdim=True
+                )
+                selected_from_weights = torch.gather(
+                    weights, 1, selected_positions
+                ).squeeze(1)
+                if sampling_mask_capture.original_width is not None:
+                    # A synchronized in-vocabulary token omitted by compaction
+                    # exists in the full sorted suffix and has zero weight.
+                    # An out-of-vocabulary token retains the full path's default.
+                    omitted = (
+                        ~sampled_in_capture
+                        & (sampled_tokens.view(-1) >= 0)
+                        & (
+                            sampled_tokens.view(-1)
+                            < sampling_mask_capture.original_width
+                        )
+                    )
+                    selected_from_weights = selected_from_weights.masked_fill(
+                        omitted, 0
+                    )
         if selected_weight is None:
             selected_weight = selected_from_weights
 
         support = weights > 0
-        support_mass = torch.where(support, weights, torch.zeros_like(weights)).sum(
-            dim=-1, dtype=torch.float32
-        )
+        support_mass = sampling_mask_capture.support_mass
+        if support_mass is None:
+            support_mass = torch.where(support, weights, torch.zeros_like(weights)).sum(
+                dim=-1, dtype=torch.float32
+            )
         selected_weight = selected_weight.float()
         selected_logprobs = torch.log(selected_weight / support_mass)
         invalid = ~(
@@ -622,7 +674,14 @@ class Sampler(nn.Module):
             packed_token_ids = packed_positions.to(torch.int32)
         else:
             # The PyTorch producer already sorts weights and IDs together.
-            packed_token_ids = token_ids[:, :packed_size].contiguous()
+            packed_token_ids = token_ids[:, :packed_size]
+            # A single-row prefix can be contiguous and still retain the full row.
+            if packed_size < token_ids.shape[-1] and packed_token_ids.is_contiguous():
+                packed_token_ids = packed_token_ids.clone(
+                    memory_format=torch.contiguous_format
+                )
+            else:
+                packed_token_ids = packed_token_ids.contiguous()
             packed_weights = weights[:, :packed_size]
 
         support_logprobs = None

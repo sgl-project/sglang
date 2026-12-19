@@ -26,6 +26,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -329,6 +330,167 @@ class TestSamplingMaskCapture(CustomTestCase):
         self.assertIsNotNone(output.next_token_sampling_logprobs[1])
         self.assertIsNone(output.next_token_sampling_logprobs[2])
         self.assertIsNotNone(output.next_token_sampling_logprobs[3])
+
+    def test_pytorch_post_sort_compaction_matches_full_capture(self):
+        # Compare every device output, including unused packed slots, against
+        # the same full-sort sampler and full-width normalization.
+        probs = torch.rand((3, 4096), device="cuda")
+        probs[:, :8] = torch.tensor(
+            [0.5, 0.3, 0.3, 0.2, 0.1, 0.08, 0.05, 0.03], device="cuda"
+        )
+        probs[:, 8:] *= 0.00001
+        rows = torch.tensor([0, 2], device="cuda")
+        positions = torch.tensor([2, 3, 4], device="cuda")
+        for cap, seeded in ((2, False), (12, False), (12, True)):
+            with self.subTest(cap=cap, seeded=seeded):
+                self.sampler.sampling_mask_max_tokens = cap
+                info = SimpleNamespace(
+                    sampling_seeds=(
+                        torch.tensor([11, 12, 13], device="cuda") if seeded else None
+                    ),
+                    facts=SamplingFacts(
+                        need_top_k=True, need_top_p=True, need_min_p=True, max_top_k=6
+                    ),
+                    top_ks=torch.tensor([3, 5, 6], dtype=torch.int32, device="cuda"),
+                    top_ps=torch.tensor([0.8, 0.9, 1.0], device="cuda"),
+                    min_ps=torch.tensor([0.1, 0.2, 0.1], device="cuda"),
+                    sampling_mask_batch_indices=rows,
+                )
+                with patch.object(
+                    sampler_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        kernel=SimpleNamespace(sampling_backend="pytorch")
+                    ),
+                ):
+                    torch.manual_seed(123)
+                    sampled, compact = self.sampler._sample_from_probs(
+                        probs.clone(), info, positions, False
+                    )
+                    info.facts = SamplingFacts(
+                        need_top_k=True,
+                        need_top_p=True,
+                        need_min_p=True,
+                        max_top_k=None,
+                    )
+                    torch.manual_seed(123)
+                    ref_sampled, full = self.sampler._sample_from_probs(
+                        probs.clone(), info, positions, False
+                    )
+                self.assertEqual(compact.weights.shape, (2, max(6, cap)))
+                self.assertEqual(full.weights.shape, (2, 4096))
+                torch.testing.assert_close(sampled, ref_sampled, rtol=0, atol=0)
+                indices = torch.arange(2, device="cuda")
+                actual = self.sampler._build_sampling_mask_output(
+                    sampled, compact, indices
+                )
+                expected = self.sampler._build_sampling_mask_output(
+                    ref_sampled, full, indices
+                )
+                for field in (
+                    "token_ids",
+                    "lengths",
+                    "selected_logprobs",
+                    "support_logprobs",
+                    "statuses",
+                ):
+                    torch.testing.assert_close(
+                        getattr(actual, field),
+                        getattr(expected, field),
+                        rtol=0,
+                        atol=0,
+                        equal_nan=True,
+                    )
+
+    def test_pytorch_compaction_handles_synchronized_tokens(self):
+        self.sampler.sampling_mask_max_tokens = 8
+        probs = torch.rand((1, 256), device="cuda")
+        sampled, compact = self._sample(probs, "pytorch", top_k=4, top_p=1.0)
+        self.assertEqual(
+            compact.weights.untyped_storage().nbytes(),
+            compact.weights.numel() * compact.weights.element_size(),
+        )
+        self.assertEqual(
+            compact.token_ids.untyped_storage().nbytes(),
+            compact.token_ids.numel() * compact.token_ids.element_size(),
+        )
+        # Disable compaction while preserving the full-sort sampling path.
+        self.sampler.sampling_mask_max_tokens = 256
+        _, full = self._sample(probs, "pytorch", top_k=4, top_p=1.0)
+        self.sampler.sampling_mask_max_tokens = 8
+        indices = torch.tensor([0], device="cuda")
+        for token in (
+            full.token_ids[0, 0],
+            full.token_ids[0, -1],
+            torch.tensor(256, device="cuda"),
+        ):
+            synchronized = token.view(1).to(torch.int32)
+            actual = self.sampler._build_sampling_mask_output(
+                synchronized, compact._replace(selected_weight=None), indices
+            )
+            expected = self.sampler._build_sampling_mask_output(
+                synchronized, full._replace(selected_weight=None), indices
+            )
+            for field in (
+                "token_ids",
+                "lengths",
+                "selected_logprobs",
+                "support_logprobs",
+                "statuses",
+            ):
+                torch.testing.assert_close(
+                    getattr(actual, field),
+                    getattr(expected, field),
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                )
+
+    def test_pytorch_single_mask_row_packs_token_id_storage(self):
+        vocab_size = 64
+        cap = 8
+        self.sampler.sampling_mask_max_tokens = cap
+        weights = torch.arange(1, vocab_size + 1, dtype=torch.float32)
+        probs = (weights / weights.sum()).repeat(2, 1)
+        for other_top_k, capture_width in (
+            (16, 16),
+            (TOP_K_ALL, vocab_size),
+        ):
+            with self.subTest(other_top_k=other_top_k):
+                info = SimpleNamespace(
+                    sampling_seeds=None,
+                    facts=SamplingFacts.from_top_ks(
+                        4, other_top_k, need_top_p=False, need_min_p=False
+                    ),
+                    top_ks=torch.tensor([4, other_top_k], dtype=torch.int32),
+                    top_ps=torch.ones(2),
+                    min_ps=torch.zeros(2),
+                    sampling_mask_batch_indices=torch.tensor([0]),
+                )
+                with patch.object(
+                    sampler_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        kernel=SimpleNamespace(sampling_backend="pytorch")
+                    ),
+                ):
+                    sampled, capture = self.sampler._sample_from_probs(
+                        probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
+                    )
+                self.assertEqual(capture.token_ids.shape, (1, capture_width))
+                self.assertTrue(capture.token_ids[:, :cap].is_contiguous())
+
+                output = self.sampler._build_sampling_mask_output(
+                    sampled, capture, support_capture_indices=torch.tensor([0])
+                )
+                self.assertEqual(output.statuses.tolist(), [SamplingMaskStatus.OK])
+                self.assertEqual(output.lengths.tolist(), [4])
+                torch.testing.assert_close(output.token_ids, capture.token_ids[:, :cap])
+                self.assertTrue(output.token_ids.is_contiguous())
+                self.assertEqual(
+                    output.token_ids.untyped_storage().nbytes(),
+                    cap * output.token_ids.element_size(),
+                )
 
     def test_pytorch_capture_compacts_requested_rows(self):
         batch_size = 4
