@@ -52,7 +52,7 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
     mode = "own" if owned_res else "fullres"
     wtag = "wv17" if wave_mode else "v161"
     v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "")
-    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4"
+    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v187"
 
     @fx.struct
     class Shared:

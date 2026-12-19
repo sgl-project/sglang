@@ -80,7 +80,7 @@ from ..score_prefill.kernel import (
 # grid by rows per request and request count (graphs fix both): benchmark_rank_owned.py sweeps, 4 GPUs
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
-GRID_BY_QL = {4: ((40, 512), (64, 768))}
+GRID_BY_QL = {4: ((40, 512), (128, 768)), 8: ((32, 512), (64, 768))}
 
 
 def grid_for(num_reqs: int, ql: int) -> int:

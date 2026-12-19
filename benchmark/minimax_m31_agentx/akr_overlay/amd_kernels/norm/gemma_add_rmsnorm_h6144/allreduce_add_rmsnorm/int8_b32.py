@@ -118,46 +118,31 @@ def int8_b32_finish_wave(data, tid, use_e8m0: bool = False):
 
 
 @flyc.jit
-def sum4_int8_to_bf16(local_pack, peers_data, tid, rot, use_e8m0: bool = False):
-    """Sum local BF16 pack + 3 rotated INT8-b32 peers in FP32 -> packed BF16 Vec<4xi32>."""
-    loc = bf16x8(local_pack)
-    p0 = int8_b32_finish_wave(peers_data[0], tid, use_e8m0)
-    p1 = int8_b32_finish_wave(peers_data[1], tid, use_e8m0)
-    p2 = int8_b32_finish_wave(peers_data[2], tid, use_e8m0)
-    # Unrotate peer order back to canonical (me+1, me+2, me+3) for bit-exact FP32 addition
-    c0 = [
-        (rot == 0).select(p0[i], (rot == 1).select(p2[i], p1[i]))
-        for i in range_constexpr(8)
-    ]
-    c1 = [
-        (rot == 0).select(p1[i], (rot == 1).select(p0[i], p2[i]))
-        for i in range_constexpr(8)
-    ]
-    c2 = [
-        (rot == 0).select(p2[i], (rot == 1).select(p1[i], p0[i]))
-        for i in range_constexpr(8)
-    ]
-    s = [((loc[i] + c0[i]) + c1[i]) + c2[i] for i in range_constexpr(8)]
-    return Vec.from_elements([pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)], fx.Int32)
+def _unrotate_peers(peers_data, rot):
+    """Unrotate compact (q0, q1, sdw) tuples BEFORE decoding (-16 VGPRs, -30 selects)."""
+    d0, d1, d2 = peers_data[0], peers_data[1], peers_data[2]
+    r0, r1 = rot == 0, rot == 1
+    c0 = tuple(r0.select(d0[k], r1.select(d2[k], d1[k])) for k in range_constexpr(3))
+    c1 = tuple(r0.select(d1[k], r1.select(d0[k], d2[k])) for k in range_constexpr(3))
+    c2 = tuple(r0.select(d2[k], r1.select(d1[k], d0[k])) for k in range_constexpr(3))
+    return c0, c1, c2
 
 
 @flyc.jit
 def sum4_int8_to_f32(local_pack, peers_data, tid, rot, use_e8m0: bool = False):
     """Sum local BF16 pack + 3 rotated INT8-b32 peers in canonical FP32 order -> list[8] FP32."""
-    loc = bf16x8(local_pack)
-    p0 = int8_b32_finish_wave(peers_data[0], tid, use_e8m0)
-    p1 = int8_b32_finish_wave(peers_data[1], tid, use_e8m0)
-    p2 = int8_b32_finish_wave(peers_data[2], tid, use_e8m0)
-    c0 = [
-        (rot == 0).select(p0[i], (rot == 1).select(p2[i], p1[i]))
-        for i in range_constexpr(8)
-    ]
-    c1 = [
-        (rot == 0).select(p1[i], (rot == 1).select(p0[i], p2[i]))
-        for i in range_constexpr(8)
-    ]
-    c2 = [
-        (rot == 0).select(p2[i], (rot == 1).select(p1[i], p0[i]))
-        for i in range_constexpr(8)
-    ]
-    return [((loc[i] + c0[i]) + c1[i]) + c2[i] for i in range_constexpr(8)]
+    c0, c1, c2 = _unrotate_peers(peers_data, rot)
+    s = bf16x8(local_pack)
+    p = int8_b32_finish_wave(c0, tid, use_e8m0)
+    s = [s[i] + p[i] for i in range_constexpr(8)]
+    p = int8_b32_finish_wave(c1, tid, use_e8m0)
+    s = [s[i] + p[i] for i in range_constexpr(8)]
+    p = int8_b32_finish_wave(c2, tid, use_e8m0)
+    return [s[i] + p[i] for i in range_constexpr(8)]
+
+
+@flyc.jit
+def sum4_int8_to_bf16(local_pack, peers_data, tid, rot, use_e8m0: bool = False):
+    """Sum local BF16 pack + 3 rotated INT8-b32 peers in FP32 -> packed BF16 Vec<4xi32>."""
+    s = sum4_int8_to_f32(local_pack, peers_data, tid, rot, use_e8m0)
+    return Vec.from_elements([pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)], fx.Int32)

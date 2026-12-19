@@ -1348,8 +1348,13 @@ def build_speculative_verify_target_probs(
                 scaled = next_token_logits / expanded_temperature
                 p_rows = torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0).to(torch.float32).contiguous()
                 _n = scaled.shape[0]
-                _buf = _get_top_p_buf(_n, scaled.device) if _n > 64 else None
-                top_p_mask(scaled, p_rows, buffer=_buf)
+                if _n <= 64:
+                    top_p_mask(scaled, p_rows, buffer=None)
+                else:
+                    # 64-row split slices keep 1024-WG S=16 occupancy & zero HBM exp() workspace
+                    for _s in range(0, _n, 64):
+                        _e = min(_n, _s + 64)
+                        top_p_mask(scaled[_s:_e], p_rows[_s:_e], buffer=None)
                 ones = _get_ones_vec(_n, scaled.device)
                 target_probs = temperature_softmax(scaled, ones, batch_invariant=True)
                 _used_akr_top_p = True

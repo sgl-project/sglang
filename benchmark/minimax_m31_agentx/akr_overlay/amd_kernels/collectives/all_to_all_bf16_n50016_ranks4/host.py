@@ -146,7 +146,7 @@ class RowAllToAll:
         assert out.dtype in (torch.bfloat16, torch.float32) and out.ndim == 2 and out.shape[1] == 200064 and out.is_contiguous()
         stream = torch.cuda.current_stream(self.device)
         fp32 = out.dtype == torch.float32
-        pull_wgs = 32 if rows < (256 if fp32 else 1024) else 128
+        pull_wgs = 32 if rows < 256 else 128
         fn = (self.pulls_fp32 if fp32 else self.pulls)[pull_wgs]
         _run(fn, out.data_ptr(), *self.ptrs, *self.flags, self.counter, counts,
              self.slot_bytes, self.rank, out.shape[0], stream)

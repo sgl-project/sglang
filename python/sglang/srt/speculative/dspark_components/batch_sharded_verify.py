@@ -101,7 +101,7 @@ def supports_batch_sharded_verify(
     if (
         # At 24 x 3 rows, the saved normalization work only just pays
         # for the extra collectives on MI355X. Leave small batches alone.
-        not (bs >= 13 or (bs in (4, 8, 12) and gamma == 7))
+        not (bs >= 13 or (bs in (4, 8, 12) and gamma in (3, 7)))
         or gamma not in (3, 7)
         or not facts.need_top_p
         or facts.need_top_k

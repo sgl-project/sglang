@@ -67,6 +67,13 @@ from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.split4.kernel import (
     _flag_read,
     _sel4,
 )
+from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.topk.prefill_kernel import (
+    SEL_DWORDS,
+)
+from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.topk.wide14_wave import (
+    CAND_DWORDS,
+    row_top16_w4,
+)
 from amd_kernels.warm_up import launcher
 from flydsl._mlir import ir as _mlir_ir
 from flydsl._mlir.dialects import llvm as _llvm
@@ -76,7 +83,7 @@ from flydsl.expr.typing import Vector as Vec
 
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
-GRID_BY_QL = {4: ((40, 512), (64, 768)), 8: ((32, 768),)}
+GRID_BY_QL = {4: ((40, 512), (128, 768)), 8: ((64, 768),)}
 
 NW = 4
 QD = CP_CH // NW
@@ -137,27 +144,44 @@ def _dma16(rsrc, lds_addr, voff, aux=0):
 
 @functools.cache
 @launcher
-def _compile_score_push_fast(ql: int, small: bool = False):
+def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
     assert 1 <= ql <= MAX_QL, ql
     QL = ql
     NR = 32 if small else MAX_REQS
     NR_LOG = NR.bit_length() - 1
     NG = (HEADS * QL + 15) // 16
-    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v17_cm{_CODE_CM}_h{HALF_MAX}"
+    tk_tag = "_tkpp" if topk else ""
+    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v187{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
     if small:
         name += "_n32"
 
     SC_DWORDS = 2 * NW * 256
     STAGE_DWORDS = 2 * NG * 16 * NW * QD
 
-    @fx.struct
-    class Shared:
-        lut: fx.Array[fx.Int32, 512, 16]
-        stage: fx.Array[fx.Int32, STAGE_DWORDS, 16]
-        sc: fx.Array[fx.Int32, SC_DWORDS, 16]
-        incl: fx.Array[fx.Int32, NR]
-        seq: fx.Array[fx.Int32, NR]
-        wsum: fx.Array[fx.Int32, NW]
+    if topk:
+
+        @fx.struct
+        class Shared:
+            lut: fx.Array[fx.Int32, 512, 16]
+            stage: fx.Array[fx.Int32, STAGE_DWORDS, 16]
+            sc: fx.Array[fx.Int32, SC_DWORDS, 16]
+            incl: fx.Array[fx.Int32, NR]
+            seq: fx.Array[fx.Int32, NR]
+            wsum: fx.Array[fx.Int32, NW]
+            tk_cand: fx.Array[fx.Int32, CAND_DWORDS, 16]
+            tk_sel: fx.Array[fx.Int32, SEL_DWORDS, 16]
+            tk_tmp: fx.Array[fx.Int32, 260, 16]
+
+    else:
+
+        @fx.struct
+        class Shared:
+            lut: fx.Array[fx.Int32, 512, 16]
+            stage: fx.Array[fx.Int32, STAGE_DWORDS, 16]
+            sc: fx.Array[fx.Int32, SC_DWORDS, 16]
+            incl: fx.Array[fx.Int32, NR]
+            seq: fx.Array[fx.Int32, NR]
+            wsum: fx.Array[fx.Int32, NW]
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -216,13 +240,29 @@ def _compile_score_push_fast(ql: int, small: bool = False):
             arg_bt, num_records_bytes=i64_bt_bytes
         )
         qbytes = fx.Int64(i32_rmax) * (HEADS * D)
-        qs = (arg_q0, arg_q1, arg_q2, arg_q3)
+        pp_slot = calls & 1
+        q_slot_off = fx.Int64(pp_slot) * qbytes
+        qs = (
+            arg_q0 + q_slot_off,
+            arg_q1 + q_slot_off,
+            arg_q2 + q_slot_off,
+            arg_q3 + q_slot_off,
+        )
         fs = (arg_f0, arg_f1, arg_f2, arg_f3)
         mine = _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
         qr = buffer_ops.create_buffer_resource_from_addr(
-            _sel4(i32_me, arg_q0, arg_q1, arg_q2, arg_q3), num_records_bytes=qbytes
+            _sel4(i32_me, qs[0], qs[1], qs[2], qs[3]), num_records_bytes=qbytes
         )
-        ds = (arg_d0, arg_d1, arg_d2, arg_d3)
+        if const_expr(topk):
+            d_slot_off = fx.Int64(pp_slot) * i64_d_bytes
+            ds = (
+                arg_d0 + d_slot_off,
+                arg_d1 + d_slot_off,
+                arg_d2 + d_slot_off,
+                arg_d3 + d_slot_off,
+            )
+        else:
+            ds = (arg_d0, arg_d1, arg_d2, arg_d3)
 
         # Start IQ broadcast SYS stores early so they drain in parallel with LUT load + wave scan
         ir = buffer_ops.create_buffer_resource_from_addr(
@@ -570,8 +610,7 @@ def _compile_score_push_fast(ql: int, small: bool = False):
                             val = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                             val.store(Vec.from_elements([_bits(vv) for vv in vsets[g]], fx.Int32))
                             fx.copy(atom16, val, fx.slice(stage16, (None, base)))
-                if const_expr(MODE != 0):
-                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
                 fx.gpu.barrier()
                 if wave == m % NW:
                     if const_expr(UNIT):
@@ -768,6 +807,14 @@ def _compile_score_push_fast(ql: int, small: bool = False):
                 lo = done_min()
             fx.gpu.barrier()
 
+        def wait_all():
+            if tx < WORLD:
+                f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
+                while f < calls:
+                    f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
+            fx.gpu.barrier()
+            _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
+
         if pid == i32_nwg - 1:
             collect()
             _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="workgroup")
@@ -779,12 +826,33 @@ def _compile_score_push_fast(ql: int, small: bool = False):
                     calls, fr, SC_FLAGS + i32_me, mask=tx == 0, cache_modifier=SYS
                 )
             buffer_ops.buffer_store(calls, cr, CNT_SC, mask=tx == 0, cache_modifier=SYS)
-            if tx < WORLD:
-                f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
-                while f < calls:
-                    f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
-            fx.gpu.barrier()
-            _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
+            if const_expr(not topk):
+                wait_all()
+
+        if const_expr(topk):
+            rows = i32_num_reqs * QL
+            ktk = _min(i32_nwg, _min(rows, fx.Int32(256)))
+            first = i32_nwg - ktk
+            if pid >= first:
+                wait_all()
+                t = pid - first
+                my_scores = _sel4(i32_me, ds[0], ds[1], ds[2], ds[3])
+                while t < rows:
+                    seq = fx.Int32(seq_l[t // QL])
+                    kv0 = seq - QL + t % QL + 1
+                    nblk = ((kv0 < 0).select(fx.Int32(0), kv0) + BLK - 1) // BLK
+                    row = my_scores + fx.Int64(t) * fx.Int64(i32_s) * 4
+                    row_top16_w4(
+                        tx,
+                        row,
+                        i32_tk_width,
+                        nblk,
+                        smem.tk_cand.ptr,
+                        smem.tk_sel.ptr,
+                        smem.tk_tmp.ptr,
+                        arg_topk + fx.Int64(t) * i64_t_row * 4,
+                    )
+                    t = t + ktk
 
     @flyc.jit
     def launch(
@@ -865,13 +933,7 @@ def _compile_score_push_fast(ql: int, small: bool = False):
 
 def compile_score_push(ql: int, topk: bool = False, small: bool = False):
     """Exact drop-in signature for `split4.decode_score.compile_score_push`."""
-    if topk:
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.split4 import (
-            decode_score as stock_ds,
-        )
-
-        return stock_ds.compile_score_push(ql, True, small)
-    return _compile_score_push_fast(ql, small)
+    return _compile_score_push_fast(ql, small, topk)
 
 
 assert CNT_SC < CNT_WORDS and SC_DONE + SC_MAX_WG <= FLAG_BYTES // 4

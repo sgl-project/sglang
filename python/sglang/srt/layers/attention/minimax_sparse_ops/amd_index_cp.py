@@ -252,12 +252,13 @@ class IndexStep:
                 )
             _report_local_small(self.rows // 8, self.cp.rank)
             return top
+        _fused_v17 = os.getenv("M31_V18_FUSED_V17_TOPK", "1") != "0"
+        _tk_max = 1024 if _fused_v17 else int(os.getenv("M31_V16_TK_MAX_ROWS", "0"))
         if (
             os.getenv("M31_SEVEN_TOPK", "1") != "0"
             and (
-                (self.cp.query_len == 8 and 24 <= self.rows <= int(os.getenv("M31_V16_TK_MAX_ROWS", "0")))
-                or (self.cp.query_len == 4 and 4 <= self.rows <= int(os.getenv("M31_V16_TK_MAX_ROWS", "0")))
-                or (self.cp.query_len == 8 and self.rows in (8, 16) and int(os.getenv("M31_V16_TK_MAX_ROWS", "0")) > 0)
+                (self.cp.query_len == 8 and 8 <= self.rows <= _tk_max)
+                or (self.cp.query_len == 4 and 4 <= self.rows <= _tk_max)
             )
             and 0 < self.width <= self.cp.max_width
             and self.width <= 16384
@@ -266,8 +267,10 @@ class IndexStep:
             from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.split4 import host
 
             top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=iq.device)
+            _d_ptrs = self.cp.ping_ptrs if _fused_v17 else self.cp.mark_ptrs
+            _d_bytes = self.cp.ping_slot_bytes if _fused_v17 else self.rows * self.width * 4
             host.nvfp4_index_score_decode_rank_owned_push(
-                iq, pages, self.cp.mark_ptrs, self.width, self.rows * self.width * 4,
+                iq, pages, _d_ptrs, self.width, _d_bytes,
                 self.table, self.final, init_blocks, local_blocks, self.cp.rank,
                 self.cp.counts, self.cp.flag_ptrs, self.cp.iq_ptrs, self.cp.max_rows,
                 query_len=self.cp.query_len, sharded=False,

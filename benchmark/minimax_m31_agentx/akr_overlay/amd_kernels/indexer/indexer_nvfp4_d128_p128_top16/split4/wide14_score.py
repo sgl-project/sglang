@@ -726,8 +726,7 @@ def compile_score_push(ql: int, topk: bool, small: bool):
                                         )
                                     )
                                     fx.copy(atom16, val, fx.slice(stage16, (None, base)))
-                        if const_expr(MODE != 0):
-                            fx.rocdl.s_waitcnt(lgkmcnt=0)
+                        fx.rocdl.s_waitcnt(lgkmcnt=0)
                         fx.gpu.barrier()
                         if wave == m % NW:
                             # the 16 B's 4-block group within this rank's 16 of

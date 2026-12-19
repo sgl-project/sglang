@@ -4,6 +4,7 @@ V16.1: `owned_res=True` (60 post-attn layers): Reducer norms M/4 rows, publishes
 hides local residual/out stores; Pullers ONLY decode INT8(y) -> out (ZERO residual R+W,
 ZERO weight load, ZERO norm, ZERO barrier!). `owned_res=False` (Layer 59 final): Reducer
 adds residual[owned] and broadcasts exact BF16 res_pk for aux_hidden_states capture."""
+import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
@@ -27,9 +28,12 @@ from .int8_b32 import (
 
 
 def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, owned_res=True):
+    direct_push = os.getenv("M31_V18_AR_REG_DP", "0") != "0"
+    MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_reg_int8_{codec}_{mode}_" + ("wave" if wave_handoffs else "block") + "_v161_h6144_ranks4"
+    v18tag = "_dp" if direct_push else ""
+    name = f"ar_reg_int8_{codec}_{mode}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v187"
 
     @fx.struct
     class Shared:
@@ -79,7 +83,12 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
                 return Vec.from_elements([pk_bf16(y[2 * i], y[2 * i + 1]) for i in range_constexpr(4)], fx.Int32)
 
             if puller:
-                int8_b32_store(local, mine + STG_OFF + rowoff, tx, always, use_e8m0)
+                stg_dst = (
+                    sel4(c, *bs) + STG_OFF + fx.Int64(me * MAX_Q_SLOT + j) * ROWB
+                    if const_expr(direct_push)
+                    else mine + STG_OFF + rowoff
+                )
+                int8_b32_store(local, stg_dst, tx, always, use_e8m0)
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 if const_expr(wave_handoffs):
                     register_arrive(*bs, c, me, rw, wave, e, always)
@@ -126,7 +135,14 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
                     fx.gpu.barrier()
                 rot = wave % (WORLD - 1)
                 peers = [
-                    int8_b32_fetch_wave(sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs) + STG_OFF + rowoff, tx, always)
+                    int8_b32_fetch_wave(
+                        (
+                            mine + STG_OFF + fx.Int64(((me + 1 + (t + rot) % (WORLD - 1)) % WORLD) * MAX_Q_SLOT + j) * ROWB
+                            if const_expr(direct_push)
+                            else sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs) + STG_OFF + rowoff
+                        ),
+                        tx, always,
+                    )
                     for t in range_constexpr(WORLD - 1)
                 ]
                 sum_f32 = sum4_int8_to_f32(local, peers, tx, rot, use_e8m0)
