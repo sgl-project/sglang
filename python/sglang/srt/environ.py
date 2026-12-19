@@ -1486,6 +1486,13 @@ class Envs:
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
+    # Opt-in approximate trim of trailing `-1` padding in DCP-remapped sparse
+    # top-k indices on middle prefill layers (0 disables; e.g. 1024 for K=2048
+    # with DCP=2). Protects shallow and final readout layers via START/END bounds.
+    SGLANG_NPU_PYRAMID_PREFILL_TOPK = EnvInt(0)
+    SGLANG_NPU_PYRAMID_START_LAYER = EnvInt(24)
+    # Inclusive end layer for pyramid prefill top-k trim (< 0 resolves to last_layer - 4).
+    SGLANG_NPU_PYRAMID_END_LAYER = EnvInt(-1)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa

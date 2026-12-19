@@ -29,6 +29,7 @@ from sglang.srt.hardware_backend.npu.modules import (  # noqa: E402
 from sglang.srt.layers.dcp.metadata import (  # noqa: E402
     DecodeContextParallelMetadata,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 
 _TOKENS = 2
 _Q_LORA = 4
@@ -831,6 +832,179 @@ class TestForwardDsaCore(CustomTestCase):
         gather.assert_called_once()
         self.assertIsNone(metadata.extend_kv)
         self.assertEqual(tuple(result[0].shape), (_TOKENS, 6))
+
+
+class TestPyramidDcpPrefillTopkTrim(CustomTestCase):
+    def _pool(self, layer_num: int):
+        return SimpleNamespace(
+            start_layer=0, layer_num=layer_num, end_layer=layer_num - 1
+        )
+
+    def test_disabled_by_default(self):
+        topk = torch.arange(2048, dtype=torch.int32).unsqueeze(0).expand(4, -1).clone()
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        with patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)):
+            out = mod._maybe_trim_pyramid_dcp_prefill_topk(
+                topk, layer_id=30, is_nextn=False, forward_batch=fb, dcp_size=2
+            )
+        self.assertIs(out, topk)
+
+    def test_trims_only_middle_extend_layers_with_dynamic_end(self):
+        topk = torch.arange(2048, dtype=torch.int32).unsqueeze(0).expand(4, -1).clone()
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK, "get", return_value=1024
+            ),
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_START_LAYER, "get", return_value=24
+            ),
+            patch.object(mod.envs.SGLANG_NPU_PYRAMID_END_LAYER, "get", return_value=-1),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+        ):
+            # Protected shallow and final readout layers remain full width.
+            for lid in (0, 23, 57, 60):
+                out = mod._maybe_trim_pyramid_dcp_prefill_topk(
+                    topk, layer_id=lid, is_nextn=False, forward_batch=fb, dcp_size=2
+                )
+                self.assertEqual(tuple(out.shape), (4, 2048))
+            # Middle layers L24..L56 are trimmed to 1024 and match prefix exactly.
+            for lid in (24, 40, 56):
+                out = mod._maybe_trim_pyramid_dcp_prefill_topk(
+                    topk, layer_id=lid, is_nextn=False, forward_batch=fb, dcp_size=2
+                )
+                self.assertEqual(tuple(out.shape), (4, 1024))
+                self.assertTrue(out.is_contiguous())
+                self.assertTrue(torch.equal(out, topk[:, :1024]))
+
+    def test_shallow_model_safely_noop(self):
+        topk = torch.arange(2048, dtype=torch.int32).unsqueeze(0).expand(2, -1).clone()
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK, "get", return_value=1024
+            ),
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_START_LAYER, "get", return_value=24
+            ),
+            patch.object(mod.envs.SGLANG_NPU_PYRAMID_END_LAYER, "get", return_value=-1),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(16)),
+        ):
+            for lid in range(16):
+                out = mod._maybe_trim_pyramid_dcp_prefill_topk(
+                    topk, layer_id=lid, is_nextn=False, forward_batch=fb, dcp_size=2
+                )
+                self.assertEqual(tuple(out.shape), (2, 2048))
+
+    def test_guards_non_extend_nextn_and_non_dcp(self):
+        topk = torch.arange(2048, dtype=torch.int32).unsqueeze(0).expand(2, -1).clone()
+        with (
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK, "get", return_value=1024
+            ),
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_START_LAYER, "get", return_value=24
+            ),
+            patch.object(mod.envs.SGLANG_NPU_PYRAMID_END_LAYER, "get", return_value=56),
+        ):
+            for mode in (
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.MIXED,
+            ):
+                fb = _forward_batch(forward_mode=mode)
+                out = mod._maybe_trim_pyramid_dcp_prefill_topk(
+                    topk, layer_id=30, is_nextn=False, forward_batch=fb, dcp_size=2
+                )
+                self.assertEqual(tuple(out.shape), (2, 2048))
+
+            fb_ext = _forward_batch(forward_mode=ForwardMode.EXTEND)
+            self.assertEqual(
+                tuple(
+                    mod._maybe_trim_pyramid_dcp_prefill_topk(
+                        topk,
+                        layer_id=30,
+                        is_nextn=True,
+                        forward_batch=fb_ext,
+                        dcp_size=2,
+                    ).shape
+                ),
+                (2, 2048),
+            )
+            self.assertEqual(
+                tuple(
+                    mod._maybe_trim_pyramid_dcp_prefill_topk(
+                        topk,
+                        layer_id=30,
+                        is_nextn=False,
+                        forward_batch=fb_ext,
+                        dcp_size=1,
+                    ).shape
+                ),
+                (2, 2048),
+            )
+
+    def test_forward_dsa_prepare_applies_pyramid_trim_after_dcp_remap(self):
+        remapped = (
+            torch.arange(2048, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(_TOKENS, -1)
+            .clone()
+        )
+        m = _module(layer_id=30, is_nextn=False)
+        m.indexer = MagicMock(return_value=remapped)
+        dcp_backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda fb: True, page_size=1
+        )
+        parallel = SimpleNamespace(attn_dcp_size=2, attn_dcp_rank=0)
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+
+        with (
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
+            patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+            patch.object(
+                mod,
+                "batch_matmul_transpose",
+                MagicMock(
+                    side_effect=lambda q, w, **kw: _zeros(_TOKENS, _HEADS, _KV_LORA)
+                ),
+            ),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=dcp_backend),
+            patch.object(mod.runtime_context, "get_parallel", return_value=parallel),
+            patch.object(
+                mod.dcp_layout, "remap_dcp_sparse_indices", return_value=remapped
+            ),
+            patch.object(
+                mod.dcp_comm,
+                "all_gather_q_for_mla_decode",
+                side_effect=lambda q_nope, q_pe: (q_nope, q_pe),
+            ),
+            patch.object(
+                mod, "maybe_capture_indexer_topk", side_effect=lambda lid, tk: tk
+            ),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK, "get", return_value=1024
+            ),
+        ):
+            result = mod.forward_dsa_prepare_npu(
+                m,
+                positions=torch.arange(_TOKENS),
+                hidden_states=_zeros(_TOKENS, 8),
+                forward_batch=fb,
+                zero_allocator="zero",
+                input_on_attn_tp_slices=False,
+                prev_topk_indices=None,
+            )
+
+        self.assertEqual(tuple(result[4].shape), (_TOKENS, 1024))
+        self.assertTrue(torch.equal(result[4], remapped[:, :1024]))
 
 
 if __name__ == "__main__":
