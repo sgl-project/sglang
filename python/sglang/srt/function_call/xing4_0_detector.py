@@ -87,8 +87,20 @@ def _deserialize(value: str) -> Any:
     return value
 
 
-def _mapping_arguments(parsed: Mapping) -> Dict[str, Any]:
-    arguments = parsed.get("arguments", parsed.get("parameters", parsed))
+def _mapping_arguments(
+    parsed: Mapping[str, Any], *, is_envelope: bool = False
+) -> Dict[str, Any]:
+    if "arguments" in parsed:
+        arguments = parsed["arguments"]
+    elif "parameters" in parsed:
+        arguments = parsed["parameters"]
+    elif is_envelope:
+        return {}
+    else:
+        return dict(parsed)
+
+    if isinstance(arguments, str):
+        arguments = _deserialize(arguments)
     if isinstance(arguments, Mapping):
         return dict(arguments)
     return {}
@@ -136,10 +148,15 @@ def _split_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, str, Any]:
 
 def _parse_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, Dict[str, Any]]:
     tool_name, params_text, parsed = _split_payload(payload, tools)
-    arguments = _mapping_arguments(parsed) if isinstance(parsed, Mapping) else {}
+    is_envelope = not tool_name
+    arguments = (
+        _mapping_arguments(parsed, is_envelope=is_envelope)
+        if isinstance(parsed, Mapping)
+        else {}
+    )
 
     # Pure JSON format: extract tool name from the JSON object.
-    if not tool_name and isinstance(parsed, Mapping):
+    if is_envelope and isinstance(parsed, Mapping):
         raw_name = parsed.get("name")
         tool_name = raw_name.strip() if isinstance(raw_name, str) else ""
 

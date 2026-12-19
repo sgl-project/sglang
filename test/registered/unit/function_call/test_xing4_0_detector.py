@@ -109,6 +109,54 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get_time")
         self.assertEqual(json.loads(result.calls[0].parameters), {"timezone": "UTC"})
 
+    def test_json_format_without_arguments_returns_empty_object(self):
+        text = _raw_call('{"name": "get_time"}')
+
+        result = Xing4_0Detector().detect_and_parse(text, self.tools)
+
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get_time")
+        self.assertEqual(json.loads(result.calls[0].parameters), {})
+
+    def test_json_format_with_json_string_arguments_is_deserialized(self):
+        for field_name in ("arguments", "parameters"):
+            with self.subTest(field_name=field_name):
+                payload = json.dumps(
+                    {
+                        "name": "get_weather",
+                        field_name: json.dumps({"city": "Paris", "count": 2}),
+                    }
+                )
+                result = Xing4_0Detector().detect_and_parse(
+                    _raw_call(payload), self.tools
+                )
+
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(result.calls[0].name, "get_weather")
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters),
+                    {"city": "Paris", "count": 2},
+                )
+
+    def test_name_plus_json_format_handles_bare_and_string_arguments(self):
+        bare_result = Xing4_0Detector().detect_and_parse(
+            _raw_call('get_weather{"city": "Tokyo", "count": 3}'), self.tools
+        )
+        self.assertEqual(bare_result.calls[0].name, "get_weather")
+        self.assertEqual(
+            json.loads(bare_result.calls[0].parameters),
+            {"city": "Tokyo", "count": 3},
+        )
+
+        wrapped_result = Xing4_0Detector().detect_and_parse(
+            _raw_call('get_weather{"arguments": "{\\"city\\": \\"Tokyo\\"}"}'),
+            self.tools,
+        )
+        self.assertEqual(wrapped_result.calls[0].name, "get_weather")
+        self.assertEqual(
+            json.loads(wrapped_result.calls[0].parameters), {"city": "Tokyo"}
+        )
+
     def test_text_without_tool_call_is_returned_unchanged(self):
         result = Xing4_0Detector().detect_and_parse("hello", self.tools)
 
@@ -264,6 +312,30 @@ class TestXing4_0DetectorStreaming(CustomTestCase):
             self.tools,
         )
         self.assertEqual([call.name for call in second.calls], ["get_weather"])
+
+    def test_streaming_json_without_arguments_and_string_arguments(self):
+        text = _raw_call('{"name": "get_time"}') + _raw_call(
+            json.dumps(
+                {
+                    "name": "get_weather",
+                    "arguments": json.dumps({"city": "London"}),
+                }
+            )
+        )
+
+        content, calls = _stream(text, self.tools, chunked=True)
+
+        self.assertEqual(content, "")
+        self.assertEqual(
+            [
+                (call.tool_index, call.name, json.loads(call.parameters))
+                for call in calls
+            ],
+            [
+                (0, "get_time", {}),
+                (1, "get_weather", {"city": "London"}),
+            ],
+        )
 
 
 if __name__ == "__main__":
