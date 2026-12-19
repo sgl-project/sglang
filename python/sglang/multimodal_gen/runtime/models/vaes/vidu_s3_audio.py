@@ -43,6 +43,13 @@ _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
 def _snake(x: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_snake_bitexact,
+        fused_snake_bitexact,
+    )
+
+    if can_use_fused_snake_bitexact(x, alpha):
+        return fused_snake_bitexact(x, alpha)
     shape = x.shape
     x = x.reshape(shape[0], shape[1], -1)
     x = x + (alpha + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)

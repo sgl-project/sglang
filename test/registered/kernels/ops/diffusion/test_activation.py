@@ -17,12 +17,14 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     can_use_fused_situ_softcap_mul,
+    can_use_fused_snake_bitexact,
     fused_bias_glu,
     fused_bias_silu,
     fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
     fused_silu_temporal_pad,
     fused_situ_softcap_mul_bitexact,
+    fused_snake_bitexact,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
@@ -219,6 +221,109 @@ def test_situ_tables_are_ready_for_other_streams(monkeypatch):
         actual = fused_situ_softcap_mul_bitexact(hidden, gate)
     consumer.synchronize()
     assert torch.equal(actual, _situ_reference(hidden, gate))
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact fused Snake / SnakeBeta for audio VAEs
+# ---------------------------------------------------------------------------
+
+
+def _eager_snake(
+    x: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor | None = None,
+    *,
+    logscale: bool = False,
+    eps: float = 1e-9,
+) -> torch.Tensor:
+    shape = x.shape
+    a = torch.exp(alpha) if logscale else alpha
+    b = (torch.exp(beta) if logscale else beta) if beta is not None else a
+    x3 = x.reshape(shape[0], shape[1], -1)
+    out = x3 + (b + eps).reciprocal() * torch.sin(a * x3).pow(2)
+    return out.reshape(shape)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("logscale", [False, True])
+@pytest.mark.parametrize("use_beta", [False, True])
+def test_fused_snake_bitexact_exhaustive_16bit(dtype, logscale, use_beta):
+    """Every finite 16-bit encoding must match eager Snake / SnakeBeta bit-for-bit."""
+    bits = (
+        torch.arange(65536, device="cuda", dtype=torch.int32)
+        .to(torch.int16)
+        .view(dtype)
+    )
+    finite = bits[torch.isfinite(bits)]
+    x = finite.unsqueeze(0).unsqueeze(0).expand(1, 8, -1).contiguous()
+    alpha = torch.tensor(
+        [-2.5, -0.5, 0.0, 0.25, 0.7, 1.0, 1.5, 3.0], device="cuda", dtype=dtype
+    ).view(1, 8, 1)
+    beta = (
+        torch.tensor(
+            [-1.5, -0.2, 0.0, 0.5, 1.0, 1.3, 2.0, 2.5], device="cuda", dtype=dtype
+        ).view(1, 8, 1)
+        if use_beta
+        else None
+    )
+    with torch.inference_mode():
+        actual = fused_snake_bitexact(x, alpha, beta, logscale=logscale)
+        expected = _eager_snake(x, alpha, beta, logscale=logscale)
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    assert torch.equal(actual.nan_to_num(0.0), expected.nan_to_num(0.0))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("shape", [(1, 64, 513), (2, 32, 16, 17)])
+@pytest.mark.parametrize("logscale", [False, True])
+def test_fused_snake_bitexact_shapes_and_dtypes(dtype, shape, logscale):
+    torch.manual_seed(42)
+    x = torch.randn(shape, device="cuda", dtype=dtype) * 4.0
+    alpha = torch.randn(1, shape[1], 1, device="cuda", dtype=dtype) * 0.5 + 1.0
+    beta = torch.randn(1, shape[1], 1, device="cuda", dtype=dtype) * 0.5 + 1.0
+    with torch.inference_mode():
+        assert torch.equal(
+            fused_snake_bitexact(x, alpha, logscale=logscale),
+            _eager_snake(x, alpha, logscale=logscale),
+        )
+        assert torch.equal(
+            fused_snake_bitexact(x, alpha, beta, logscale=logscale),
+            _eager_snake(x, alpha, beta, logscale=logscale),
+        )
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
+def test_fused_snake_bitexact_guards_and_cuda_graph():
+    x = torch.randn(1, 16, 128, device="cuda", dtype=torch.bfloat16)
+    alpha = torch.randn(1, 16, 1, device="cuda", dtype=torch.bfloat16)
+    beta = torch.randn(1, 16, 1, device="cuda", dtype=torch.bfloat16)
+    with torch.enable_grad():
+        assert not can_use_fused_snake_bitexact(x, alpha)
+    with torch.inference_mode():
+        assert can_use_fused_snake_bitexact(x, alpha, beta)
+        assert not can_use_fused_snake_bitexact(x.cpu(), alpha.cpu())
+        assert not can_use_fused_snake_bitexact(x, alpha.float())
+        assert not can_use_fused_snake_bitexact(x, alpha, beta.float())
+        assert not can_use_fused_snake_bitexact(x, alpha[:, :8, :])
+        assert not can_use_fused_snake_bitexact(x.squeeze(0), alpha)
+
+        # Non-contiguous sliced input + CUDA Graph capture/replay parity
+        sliced = torch.randn(1, 16, 256, device="cuda", dtype=torch.bfloat16)[..., ::2]
+        assert torch.equal(
+            fused_snake_bitexact(sliced, alpha, beta, logscale=True),
+            _eager_snake(sliced, alpha, beta, logscale=True),
+        )
+
+        # Warmup before CUDA graph capture
+        _ = fused_snake_bitexact(x, alpha, beta, logscale=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = fused_snake_bitexact(x, alpha, beta, logscale=True)
+        x.copy_(torch.randn_like(x) * 3.0)
+        graph.replay()
+        assert torch.equal(captured, _eager_snake(x, alpha, beta, logscale=True))
 
 
 if __name__ == "__main__":

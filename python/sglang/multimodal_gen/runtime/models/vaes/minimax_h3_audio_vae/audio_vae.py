@@ -142,6 +142,13 @@ def WNConv1d(*args, **kwargs):
 
 def snake(x, alpha):
     # profiling JIT changes rounding after the first call when it fuses this graph
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_snake_bitexact,
+        fused_snake_bitexact,
+    )
+
+    if can_use_fused_snake_bitexact(x, alpha):
+        return fused_snake_bitexact(x, alpha)
     shape = x.shape
     x = x.reshape(shape[0], shape[1], -1)
     x = x + (alpha + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
