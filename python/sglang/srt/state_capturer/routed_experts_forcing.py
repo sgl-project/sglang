@@ -393,8 +393,6 @@ def _gate_problems(configs: Sequence[TopKConfig], *, top_k: int) -> list[str]:
                 f"gates whose routed top-k ({num_routed}) differs from the "
                 f"captured top-k ({top_k})"
             )
-        elif config.sqrtsoftplus_log1p:
-            problems.add("sqrtsoftplus gates with log1p")
         elif problem := gate_mirror_problem(
             scoring_func=config.scoring_func,
             has_correction_bias=config.correction_bias is not None,
