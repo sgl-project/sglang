@@ -8,7 +8,8 @@ capabilities: [moe, reasoning, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Nemotron3NanoDeployment } from '/src/snippets/autoregressive/nemotron3-nano-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/nvidia/nemotron3-nano.jsx";
 
 ## 1. Model Introduction
 
@@ -39,7 +40,7 @@ The Nemotron3-Nano series offers models in various sizes and architectures, opti
 
 **Interactive Command Generator**: select hardware, model variant, and common knobs to generate a launch command.
 
-<Nemotron3NanoDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
