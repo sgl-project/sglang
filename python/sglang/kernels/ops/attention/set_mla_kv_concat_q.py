@@ -129,9 +129,14 @@ def set_mla_kv_concat_q(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     num_warps: int = 0,
+    *,
+    reserved_skip_index: int = 0,
 ) -> torch.Tensor:
     """Scatter [k_nope | k_rope] rows into ``kv_buffer`` at ``loc`` and return
     the concatenated query [q_nope | q_rope], all in one kernel launch.
+
+    Writes targeting ``reserved_skip_index`` are skipped (default 0 is the
+    CUDA-graph padding slot; pass -1 to disable skipping).
 
     Shapes (leading singleton dims on the k sources are flattened away):
         kv_buffer:    [num_pages, total_dim] or [num_pages, 1, total_dim]
@@ -161,7 +166,15 @@ def set_mla_kv_concat_q(
 
     module = set_mla_kv_concat_q_module(nope_bytes, rope_bytes, is_arch_support_pdl())
     module.set_mla_kv_concat_q(
-        buf, loc, src_nope, src_rope, q_nope, q_rope, q_out, num_warps
+        buf,
+        loc,
+        src_nope,
+        src_rope,
+        q_nope,
+        q_rope,
+        q_out,
+        num_warps,
+        reserved_skip_index,
     )
     return q_out
 
@@ -244,6 +257,8 @@ def set_mla_kv_concat_q_fp8(
     num_warps: int = 0,
     dcp_world_size: int = 1,
     dcp_rank: int = 0,
+    *,
+    reserved_skip_index: int = 0,
 ) -> torch.Tensor:
     """Quantize bf16 [k_nope | k_rope] rows to fp8-e4m3 and scatter them into
     ``kv_buffer`` at ``loc``, and return the fp8 concatenated query
@@ -254,6 +269,10 @@ def set_mla_kv_concat_q_fp8(
     dcp_world_size`` and only the owner rank (``loc % dcp_world_size ==
     dcp_rank``) writes its KV row (query conversion still runs for every
     token). world=1/rank=0 is the non-DCP identity.
+
+    Writes targeting virtual ``reserved_skip_index`` are skipped before DCP
+    sharding (default 0 is the CUDA-graph padding slot; pass -1 to disable).
+    A rank>0 token whose physical row is 0 is still written.
 
     Shapes (leading singleton dims on the k sources are flattened away):
         kv_buffer:    [num_pages, 576] fp8_e4m3/uint8 (or [num_pages, 1, 576])
@@ -288,5 +307,6 @@ def set_mla_kv_concat_q_fp8(
         num_warps,
         dcp_world_size,
         dcp_rank,
+        reserved_skip_index,
     )
     return q_out
