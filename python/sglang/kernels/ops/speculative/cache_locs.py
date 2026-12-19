@@ -181,6 +181,7 @@ def generate_draft_decode_kv_indices(
     # The source's page table (`ReadTable.v2p`), applied with TRANSLATE.
     v2p=None,
     TRANSLATE: tl.constexpr = False,
+    DRAFT_STRIDE: tl.constexpr = 0,
 ):
     # window_size > 0 restricts the draft (not the target) to sink_size prefix
     # tokens + the most-recent window_size; window_size == 0 is the identity.
@@ -200,6 +201,7 @@ def generate_draft_decode_kv_indices(
         num_blk = tl.num_programs(axis=0) // NUM_STEPS
     num_seqs = tl.num_programs(axis=1)
     topk = tl.num_programs(axis=2)
+    draft_stride = num_steps if DRAFT_STRIDE == 0 else DRAFT_STRIDE
 
     kv_indices += kv_indices_stride * iters
     kv_indptr += kv_indptr_stride * iters
@@ -263,7 +265,7 @@ def generate_draft_decode_kv_indices(
         if page_size == 1 or topk == 1:
             extend_data = _load_token_ids(
                 token_pool_ptr,
-                seq_len + topk_id * num_steps + tl.arange(0, iter_upper),
+                seq_len + topk_id * draft_stride + extend_offset,
                 extend_offset < iters,
                 v2p,
                 page_size,
@@ -274,7 +276,7 @@ def generate_draft_decode_kv_indices(
             prefix_len = seq_len
             last_page_len = prefix_len % page_size
             num_new_pages_per_topk = (
-                last_page_len + num_steps + page_size - 1
+                last_page_len + draft_stride + page_size - 1
             ) // page_size
             prefix_base = seq_len // page_size * page_size
             start = (
@@ -331,6 +333,7 @@ def generate_draft_decode_window_kv_indices(
     # The source's sliding-window page table (`ReadTable.v2p`).
     v2p=None,
     TRANSLATE: tl.constexpr = False,
+    DRAFT_STRIDE: tl.constexpr = 0,
 ):
     """Per-step sliding-window read rail of the multi-step draft.
 
@@ -345,7 +348,7 @@ def generate_draft_decode_window_kv_indices(
     bid = tl.program_id(axis=1)
     topk_id = tl.program_id(axis=2)
 
-    num_steps = tl.num_programs(axis=0)
+    num_steps = tl.num_programs(axis=0) if DRAFT_STRIDE == 0 else DRAFT_STRIDE
     num_seqs = tl.num_programs(axis=1)
     topk = tl.num_programs(axis=2)
 
