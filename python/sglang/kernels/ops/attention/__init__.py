@@ -295,6 +295,7 @@ register_op(
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",
+    "attention.fused_k_indexer_norm_store",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op

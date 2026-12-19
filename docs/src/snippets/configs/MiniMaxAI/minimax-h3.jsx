@@ -1072,10 +1072,10 @@ return {
       : ["docker", "python"],
 
   dockerImages: {
-    b200: "lmsysorg/sglang:dev",
-    b300: "lmsysorg/sglang:dev",
-    h200: "lmsysorg/sglang:dev",
-    h100: "lmsysorg/sglang:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
+    b300: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    h100: "lmsysorg/sglang-nightly:dev",
     b70: "lmsysorg/sglang:v1.0.0-xpu",
   },
 

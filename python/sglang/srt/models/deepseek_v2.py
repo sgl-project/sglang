@@ -2460,6 +2460,7 @@ class DeepseekV2AttentionMLA(
         attn_type: AttentionType = AttentionType.DECODER,
         sliding_window_size: int = -1,
         enable_flashindexer: bool = False,
+        is_nope_layer: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2631,6 +2632,7 @@ class DeepseekV2AttentionMLA(
             quant_config=quant_config,
             attn_type=attn_type,
             prefix=add_prefix("attn_mqa", prefix),
+            is_nope_layer=is_nope_layer,
         )
         # use num_local_heads * dcp_world_size because q_nope, q_rope is all gathered from dcp ranks
         if self.dcp_size > 1:
