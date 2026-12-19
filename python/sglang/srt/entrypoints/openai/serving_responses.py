@@ -1963,7 +1963,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool.function.name: tool.function
             for tool in request._tool_state.chat_tools or []
         }
-        for call_id, name in request._called_tool_names.items():
+        # A failed stream can have opened calls but returns no output to replay.
+        new_calls = request._called_tool_names if output else {}
+        for call_id, name in new_calls.items():
             member = request._tool_state.names[name]
             calls[call_id] = _StoredCall(
                 name=name,
@@ -3795,6 +3797,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         or stored.status not in ("queued", "in_progress", "cancelled")
                     ):
                         self.response_store[failed.id] = failed
+                        self._store_history(request, failed.output)
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
             )

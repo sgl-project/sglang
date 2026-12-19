@@ -1510,6 +1510,45 @@ def test_response_store_persistence_and_continuation(response_serving, stream, e
     asyncio.run(run())
 
 
+def test_failed_stream_replaces_history_on_id_reuse(response_serving):
+    """A failed retry must not replay the earlier answer under its response ID."""
+    serving = response_serving(enabled=True)
+    serving.tool_call_parser = "qwen4"
+    replies = iter(("old answer", "<tool_call>\n<function=weather>\n<parameter=city>"))
+
+    async def generate(*args, **kwargs):
+        yield engine_chunk(next(replies), finish=True)
+
+    serving.tokenizer_manager.generate_request = generate
+
+    async def run():
+        params = dict(
+            model="x",
+            request_id="resp_reused",
+            stream=True,
+            tools=[{"type": "function", "name": "weather"}],
+        )
+        # Prepare both requests before either stream starts and claims the ID.
+        streams = [
+            await serving.create_responses(ResponsesRequest(input=text, **params))
+            for text in ("first", "retry")
+        ]
+        terminal = [
+            event_payloads([e async for e in stream])[-1]["type"] for stream in streams
+        ]
+        assert terminal == ["response.completed", "response.failed"]
+        stored = await serving.retrieve_responses(params["request_id"])
+        assert stored.status == "failed"
+        assert stored.error["code"] == "incomplete_tool_call"
+        follow = ResponsesRequest(
+            model="x", previous_response_id=stored.id, input="next"
+        )
+        messages = serving._construct_input_messages(follow)
+        assert [m["content"] for m in messages] == ["retry", "next"]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "outcome", ["success", "failure", "cancel_queued", "cancel_running"]
 )
