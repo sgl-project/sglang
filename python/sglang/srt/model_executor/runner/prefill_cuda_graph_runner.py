@@ -425,7 +425,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # backend (KDA + DSA: Kimi-K3.1, GLM-5.3-Flash) wraps DSA as its
         # full-attention backend, and does not depend on _kimi_k31_rocm_bcg.
         backend = self.model_runner.attn_backend.resolve(ForwardMode.EXTEND)
-        return isinstance(backend, DeepseekSparseAttnBackend)
+        if isinstance(backend, DeepseekSparseAttnBackend):
+            return True
+        # The NPU ascend backend reports DSA through use_dsa instead of
+        # subclassing DeepseekSparseAttnBackend.
+        return bool(getattr(backend, "use_dsa", False))
 
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
@@ -1721,12 +1725,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if self.max_context_size is not None or self.max_seq_len is not None
             else None
         )
+        # PP transfer drops extend_prefix_lens_cpu; derive the total prefix so
+        # the MHA-companion guard below still routes prefix batches to eager.
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if (
+            not prefix_lens
+            and self.has_mha_companion_layers
+            and not is_cuda()
+            and not self._attn_backend_is_dsa
+            and not forward_batch.forward_mode.is_target_verify()
+        ):
+            prefix_total = sum(forward_batch.seq_lens_cpu) - sum(
+                forward_batch.extend_seq_lens_cpu
+            )
+            if prefix_total > 0:
+                prefix_lens = [prefix_total]
         if not self.can_replay_locally(
             batch_size=forward_batch.batch_size,
             num_tokens=len(forward_batch.input_ids),
             input_embeds=forward_batch.input_embeds,
             replace_embeds=forward_batch.replace_embeds,
-            prefix_lens=forward_batch.extend_prefix_lens_cpu,
+            prefix_lens=prefix_lens,
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,

@@ -125,10 +125,13 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -3381,6 +3384,46 @@ def _stage_facts(
     )
 
 
+def _kimi_k3_mla_attention_with_output(
+    self_attn: "KimiK3MLAAttention",
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    zero_allocator: BumpAllocator,
+    output: torch.Tensor,
+) -> None:
+    """BCG eager break for K3.1's DSA layers: the indexer's block tables and
+    shard seq lens are per-batch metadata a captured segment cannot hold."""
+    from sglang.srt.layers.layer_boundary import (
+        AttentionInputs,
+        get_attn_tp_context,
+    )
+
+    forward_batch = get_forward_batch()
+    qkv_latent_func = getattr(self_attn, "prepare_qkv_latent", None)
+    if qkv_latent_func is not None:
+        get_attn_tp_context().set_attn_inputs(
+            AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
+        )
+    try:
+        result = self_attn(
+            hidden_states=hidden_states,
+            positions=positions,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+        )
+    finally:
+        if qkv_latent_func is not None:
+            get_attn_tp_context().clear_attn_inputs()
+    if isinstance(result, tuple):
+        result = result[0]
+    output.copy_(result)
+
+
+bcg_kimi_k3_mla_attention_with_output = eager_on_graph(
+    _kimi_k3_mla_attention_with_output
+)
+
+
 class KimiK3DecoderLayer(nn.Module):
     """Decoder layer carrying the K3 attention-residual stream."""
 
@@ -3594,12 +3637,25 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-        )
+        if self._break_attention_under_bcg(forward_batch):
+            # A captured DSA indexer reads per-batch metadata; re-run the MLA
+            # forward eagerly at replay (deepseek_v4's attention-with-output break).
+            output = torch.empty_like(hidden_states)
+            bcg_kimi_k3_mla_attention_with_output(
+                self.self_attn,
+                hidden_states,
+                positions,
+                zero_allocator,
+                output,
+            )
+            result = output
+        else:
+            result = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+            )
         if isinstance(result, tuple):
             result = result[0]
 
@@ -3610,6 +3666,23 @@ class KimiK3DecoderLayer(nn.Module):
             forward_batch, self.next_full_attention_layer_id
         )
         return result
+
+    def _break_attention_under_bcg(self, forward_batch: ForwardBatch) -> bool:
+        if not (
+            forward_batch.forward_mode.is_extend()
+            and is_in_breakable_cuda_graph()
+            and isinstance(self.self_attn, KimiK3MLAAttention)
+        ):
+            return False
+        # Hybrid models wrap full-attn + linear backends; the flag sits on the MLA side.
+        attn_backend = get_attn_backend()
+        if hasattr(attn_backend, "full_attn_backend"):
+            attn_backend = attn_backend.full_attn_backend
+        return not getattr(
+            attn_backend,
+            "use_captured_forward_metadata_for_breakable_cuda_graph",
+            False,
+        )
 
     def forward(
         self,
