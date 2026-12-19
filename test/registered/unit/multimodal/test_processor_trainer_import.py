@@ -137,14 +137,12 @@ def test_trainer_uses_shared_pools_without_inference_imports():
                     QwenTokenSpaceProcessStrategy
                 )(Qwen3VLConfig(), hf_processor, **options)
             try:
-                assert thread_pool.call_count == 1 + (expected_workers > 1), options
+                assert thread_pool.call_count == 2, options
                 assert cpu_pool.call_count == 0, options
                 assert configured.mm_processor_worker_num == expected_workers, options
                 executor = configured.mm_processor_executor
-                if expected_workers == 1:
-                    assert executor is None, options
-                else:
-                    assert executor._executor._max_workers == expected_workers, options
+                assert executor is not None, options
+                assert executor._executor._max_workers == expected_workers, options
             finally:
                 configured.shutdown()
 
