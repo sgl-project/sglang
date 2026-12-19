@@ -1255,6 +1255,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         memo[key] = answer
         return answer
 
+    def request_length_reserve(self, *, shard_size: int) -> int:
+        # The bands are priced by admission itself, not off a token capacity.
+        return 0
+
     def _reset_geometry_memo(self) -> None:
         """Forget the answers that depend on the pool's geometry: its size,
         the FULL cap, and the pipeline stages every question is asked of."""

@@ -188,6 +188,12 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
             0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
         )
 
+    def request_length_reserve(self, *, shard_size: int) -> int:
+        """KV slots a lone request's prompt and output never get from
+        `max_new_tokens_for_memory`: a page per shard, the strict-fit slot, and
+        up to `page_size - 1` slots of prompt padding."""
+        return self.page_size * (shard_size + 1)
+
     def window_pool_names(self) -> Tuple[str, ...]:
         """The window pools this allocator keeps, by the names a
         `KVDemand` uses for them; none for a pool without windows."""

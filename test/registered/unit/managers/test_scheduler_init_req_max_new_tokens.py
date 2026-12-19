@@ -8,6 +8,7 @@ import torch
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.utils import get_request_length_limits
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -181,6 +182,36 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             req.sampling_params.max_new_tokens,
             context_len - input_len,
         )
+
+    def test_budget_accepted_at_the_kv_length_limit_is_not_clipped(self):
+        """Bug regression (#58952): with the KV pool smaller than the context,
+        an explicit max_new_tokens inside max_req_len was lowered here by up to
+        two pages and finished as an ordinary `length`. The KV part of
+        max_req_len withholds what this clip does, so whatever the length check
+        accepts runs in full, whatever the prompt's page padding."""
+        capacity = 1024
+        for page_size, shard_widening in ((1, 1), (16, 1), (64, 1), (4, 3)):
+            scheduler = self._new_scheduler(
+                max_total_num_tokens=capacity,
+                page_size=page_size,
+                kv_shard_widening=shard_widening,
+            )
+            reserve = scheduler.token_to_kv_pool_allocator.request_length_reserve(
+                shard_size=shard_widening
+            )
+            scheduler.max_req_len, _ = get_request_length_limits(
+                context_len=1 << 20,
+                kv_capacity=capacity * shard_widening,
+                dllm_block_size=0,
+                num_reserved_tokens=0,
+                kv_output_reserve=reserve,
+            )
+            for input_len in range(1, 3 * page_size + 2):
+                with self.subTest(page_size=page_size, input_len=input_len):
+                    budget = scheduler.max_req_len - input_len
+                    req = self._new_req(max_new_tokens=budget, input_len=input_len)
+                    scheduler.init_req_max_new_tokens(req)
+                    self.assertEqual(req.sampling_params.max_new_tokens, budget)
 
     def test_budget_rule_binds_tighter_than_limit(self):
         max_total_num_tokens, page_size, input_len = 24, 4, 8
