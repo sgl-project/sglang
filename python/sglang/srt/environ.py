@@ -1480,6 +1480,7 @@ class Envs:
     SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM = EnvBool(False)
     # Delay all-gather after qlora for better performance for Deepseek v3.2
     SGLANG_USE_AG_AFTER_QLORA = EnvBool(False)
+    SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS = EnvBool(False)
     # DCP extend on NPU: rows per prefix-gather collective, capping the scratch.
     # <= 0 gathers the whole prefix in one.
     SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS = EnvInt(1 << 18)
