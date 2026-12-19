@@ -11,6 +11,7 @@ import runpy
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
     PartitionAssignment,
     build_local_partition_assignment,
 )
+from sglang.multimodal_gen.test.runner.pytest_runner import _server_log_chunks
 from sglang.multimodal_gen.test.server.gpu_cases import (
     CUDA_STANDALONE_FILES,
     PARAMETRIZED_CASE_GROUPS,
@@ -149,6 +151,61 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
         assert result == (1 if partition_id < len(files) else 0)
 
     assert sorted(executed) == sorted(str(tmp_path / filename) for filename in files)
+
+
+@pytest.mark.parametrize("failure", [None, "failed", "missing"])
+def test_b200_servers_share_runner_without_sharing_state(
+    monkeypatch, tmp_path, failure
+):
+    monkeypatch.setenv("SUITE", "base-b-diffusion-test-4-gpu-b200")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1,2,0")
+    monkeypatch.setattr(run_suite.torch.cuda, "device_count", lambda: 4)
+    delays = []
+    monkeypatch.setattr(run_suite, "time", SimpleNamespace(sleep=delays.append))
+    for key in (
+        "SGLANG_TEST_SERVE_ARGS",
+        "SGLANG_TEST_SERVER_PORT",
+        "SGLANG_GEN_BASELINE",
+        "SGLANG_GEN_GT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    calls = {}
+    barrier = threading.Barrier(2, timeout=10)
+
+    def record(files, junit_xml_path, env):
+        device = env["CUDA_VISIBLE_DEVICES"]
+        ids = [node.split("[")[1].rstrip("]") for node in files]
+        calls[device] = (ids, env, junit_xml_path)
+        barrier.wait()
+        results = dict.fromkeys(ids, "pass")
+        if failure == "missing" and device == "3":
+            results.pop(ids[0])
+        return int(failure == "failed" and device == "1"), ids, results
+
+    monkeypatch.setattr(run_suite, "run_pytest", record)
+    args = SimpleNamespace(
+        suite="1-gpu-b200", partition_id=0, total_partitions=1, filter=None
+    )
+    target = Path(__file__).resolve().parents[1] / "server"
+    assert run_suite._run_file_suite(args, target) == int(failure is not None)
+    assert delays == [15]
+    a, b = calls["3"], calls["1"]
+    assert sorted(a[0] + b[0]) == sorted(
+        case.id for case in run_suite.ONE_GPU_B200_CASES
+    )
+    assert a[0][-1].startswith("minimax_h3_") and b[0][0].startswith("minimax_h3_")
+    for key in (
+        "SGLANG_TEST_SERVER_PORT",
+        "SGLANG_TEST_SERVE_ARGS",
+        "SGLANG_PERF_LOG_DIR",
+        "PYTEST_ADDOPTS",
+    ):
+        assert a[1][key] != b[1][key]
+    assert a[2] != b[2]
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,1,2,0"
 
 
 @pytest.mark.parametrize("num_gpus", [1, 2])
@@ -361,6 +418,22 @@ def test_final_reasons_exclude_recovered_cases(
     assert "test_generation" not in tail
     assert "test_standalone" in tail
     assert "standalone failure reason" in tail
+
+
+def test_server_log_chunks_keep_measurements_together():
+    request = [
+        b"--- Performance Log: a ---\n",
+        b"  e2e=111ms, load=10ms\n",
+        b"--- End Performance Log: a ---\n",
+    ]
+    begin = b"[server-test] BEGIN diffusion testcase: a\n"
+    assert list(_server_log_chunks([begin, *request, *request])) == [
+        begin,
+        b"".join(request),
+        b"".join(request),
+    ]
+    # An interrupted worker still reports the last partial measurement.
+    assert list(_server_log_chunks(request[:2])) == [b"".join(request[:2])]
 
 
 def test_parent_progress_precedes_child_output():

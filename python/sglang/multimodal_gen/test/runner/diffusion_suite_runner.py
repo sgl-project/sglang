@@ -11,10 +11,13 @@ import random
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import tabulate
+import torch
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -52,6 +55,7 @@ else:
         DEFAULT_EST_TIME_SECONDS,
         DEFAULT_STANDALONE_EST_TIME_SECONDS,
         FILE_SUITES,
+        ONE_GPU_B200_CASES,
         ONE_GPU_CASES,
         PARAMETRIZED_CASE_GROUPS,
         STANDALONE_FILE_EST_TIMES,
@@ -435,6 +439,54 @@ def _resolve_suite_files(
     return suite_files_abs
 
 
+def _run_b200_servers(test_file: str) -> int:
+    """Run two independent pytest sessions inside the existing four-GPU job."""
+    devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+    case_ids = [case.id for case in ONE_GPU_B200_CASES]
+    if len(case_ids) < 2 or any(
+        case.server_args.num_gpus != 1 for case in ONE_GPU_B200_CASES
+    ):
+        return run_pytest([test_file])[0]
+
+    # reverse one lane so the two H3 cases at the tail load at opposite ends
+    groups = (case_ids[1::2], list(reversed(case_ids[::2])))
+
+    def run_group(index: int) -> int:
+        device = devices[index].strip()
+        port = 11000 + 2000 * index
+        group = groups[index]
+        # stagger the first pair of model loads outside the measured startup
+        if index:
+            time.sleep(15)
+        print(f"B200 GPU {device} on port {port}: {group}", flush=True)
+        with TemporaryDirectory(prefix="diffusion-b200-") as directory:
+            env = dict(
+                os.environ,
+                CUDA_VISIBLE_DEVICES=device,
+                SGLANG_TEST_SERVER_PORT=str(port),
+                SGLANG_TEST_SERVE_ARGS=f"--scheduler-port {port + 2} --master-port {port + 3}",
+                SGLANG_PERF_LOG_DIR=directory,
+                PYTEST_ADDOPTS=f"{os.getenv('PYTEST_ADDOPTS', '')} -o cache_dir={directory}/pytest",
+            )
+            nodes = [
+                f"{test_file}::TestDiffusionServerOneGpuB200::test_diffusion_generation[{case_id}]"
+                for case_id in group
+            ]
+            code, _, results = run_pytest(
+                nodes, junit_xml_path=f"{directory}/junit.xml", env=env
+            )
+            if code:
+                return code
+            if incomplete := [case for case in group if results.get(case) != "pass"]:
+                print(f"B200 GPU {device} missing a passing result for {incomplete}")
+                return 1
+            return 0
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(run_group, range(2))
+    return first or second
+
+
 def _run_file_suite(args, target_dir: Path) -> int:
     suite_files_rel = FILE_SUITES[args.suite]
     _maybe_pin_update_weights_model_pair(suite_files_rel)
@@ -456,6 +508,23 @@ def _run_file_suite(args, target_dir: Path) -> int:
     )
     if not my_files:
         return 0
+
+    # only the full server suite follows the exclusive multi-GPU pre-tests
+    if (
+        args.suite == "1-gpu-b200"
+        and os.environ.get("SUITE") == "base-b-diffusion-test-4-gpu-b200"
+        and suite_files_rel == ["test_server_b200.py"]
+        and args.total_partitions == 1
+        and not args.filter
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_TEMP")
+        and not os.environ.get("SGLANG_TEST_SERVE_ARGS")
+        and not os.environ.get("SGLANG_TEST_SERVER_PORT")
+        and os.environ.get("SGLANG_GEN_BASELINE") != "1"
+        and os.environ.get("SGLANG_GEN_GT") != "1"
+        and torch.cuda.device_count() >= 2
+    ):
+        return _run_b200_servers(my_files[0])
 
     exit_code, _, _ = run_pytest(
         my_files,
