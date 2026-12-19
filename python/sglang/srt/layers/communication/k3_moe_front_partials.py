@@ -34,7 +34,7 @@ class MoeFrontPartials:
     def flat(self, like: torch.Tensor) -> torch.Tensor:
         """``[latent | shared]`` flattened for one all-reduce over the pair."""
         rows = like.shape[0]
-        if self._all_reduce_buffer is not None:
+        if self._all_reduce_buffer is not None and self._all_reduce_buffer.fits(rows):
             # The fused AR is pull-only: every rank must resolve the same offset.
             return self._all_reduce_buffer.rows(rows, like.dtype).view(-1)
         group = get_parallel().tp_group
