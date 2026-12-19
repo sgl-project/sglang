@@ -5,6 +5,7 @@ import torch
 import triton
 from sgl_kernel_npu.operators.mamba import (
     conv_state_rollback,
+    copy_tracked_conv_states,
     move_intermediate_cache,
 )
 
@@ -328,11 +329,14 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
-            # Track conv state from the verify-time window before rolling back
-            # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            # Snapshot tracked windows before rollback. The working and
+            # checkpoint slots are allocated separately.
+            copy_tracked_conv_states(
+                conv_states,
+                dst_indices_tensor,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(

@@ -393,6 +393,7 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
         with (
             patch.object(hla_mod, "move_intermediate_cache") as move_mock,
             patch.object(hla_mod, "conv_state_rollback") as rollback_mock,
+            patch.object(hla_mod, "copy_tracked_conv_states") as copy_mock,
         ):
             # Case 1: no track indices, resolves state_slots via forward_state_slots
             backend.update_mamba_state_after_mtp_verify(
@@ -401,6 +402,7 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
                 mamba_steps_to_track=None,
                 model=None,
             )
+            copy_mock.assert_not_called()
             backend.forward_state_slots.assert_called_once_with(2, None)
             self.assertEqual(move_mock.call_count, 1)
             self.assertEqual(rollback_mock.call_count, 1)
@@ -413,17 +415,30 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
         with (
             patch.object(hla_mod, "move_intermediate_cache") as move_mock,
             patch.object(hla_mod, "conv_state_rollback") as rollback_mock,
+            patch.object(hla_mod, "copy_tracked_conv_states") as copy_mock,
         ):
-            # Case 2: with track indices, slot 0 (>=0) copies working slot 0; slot 1 (<0) stays untouched
+            # The first rollback mutates the working window. Check that the
+            # tracked row was copied before that mutation.
+            def copy_tracked(states, src, dst, steps):
+                active = steps >= 0
+                states[:, dst[active]] = states[:, src[active]]
+
+            def rollback(states, indices, steps, draft_token_num):
+                if rollback_mock.call_count == 1:
+                    states[:, indices] = -1
+
+            copy_mock.side_effect = copy_tracked
+            rollback_mock.side_effect = rollback
             expected_working0 = conv_states[:, 0].clone()
             expected_track5 = conv_states[:, 5].clone()
             backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=torch.tensor([1, 0], dtype=torch.int32),
-                mamba_track_indices=torch.tensor([4, 5], dtype=torch.int32),
+                mamba_track_indices=torch.tensor([2, 3], dtype=torch.int32),
                 mamba_steps_to_track=torch.tensor([1, -1], dtype=torch.int32),
                 model=None,
                 state_slots=slots,
             )
+            copy_mock.assert_called_once()
             self.assertEqual(move_mock.call_count, 2)
             self.assertEqual(rollback_mock.call_count, 2)
             torch.testing.assert_close(conv_states[:, 4], expected_working0)
