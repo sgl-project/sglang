@@ -17,7 +17,10 @@ from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
 from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
 from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
 from sglang.srt.configs.mamba2 import Mamba2Config
-from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+from sglang.srt.configs.mamba_utils import (
+    get_gdn_state_quant_mode,
+    mamba2_state_dtype,
+)
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_VL_V2_Config
 from sglang.srt.configs.nemotron_h import NemotronHConfig
@@ -83,9 +86,17 @@ def linear_state_dtype(model_config: ModelConfig) -> torch.dtype:
     without building its cache params (they need the parallel layout).
 
     Only for families whose kernels ``--linear-attn-*-backend`` chooses: GDN
-    honors a checkpoint's ``mamba_ssm_dtype``; KDA and lightning ignore it.
+    honors a checkpoint's ``mamba_ssm_dtype`` (and ``SGLANG_GDN_STATE_QUANT=int8``
+    for configs that support it); KDA and lightning ignore it.
     """
-    return mamba2_state_dtype(hybrid_gdn_config(model_config)).temporal
+    gdn_cfg = hybrid_gdn_config(model_config)
+    if (
+        get_gdn_state_quant_mode() == "int8"
+        and gdn_cfg is not None
+        and getattr(gdn_cfg, "supports_int8_state_quant", False)
+    ):
+        return torch.int8
+    return mamba2_state_dtype(gdn_cfg).temporal
 
 
 def mamba2_config(model_config: ModelConfig):
