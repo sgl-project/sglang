@@ -535,7 +535,7 @@ def capture_cuda_graphs(
             model_runner.maybe_init_uocr_greedy_graph()
             if current_platform.capabilities.graph_capture:
                 sequence.reuse_next_entry = (
-                    model_runner.device == "cuda" and prefill_gc_completed
+                    current_platform.is_cuda() and prefill_gc_completed
                 )
                 decode = capture_decode_graph(
                     model_runner=model_runner, prefill_runner=prefill.runner

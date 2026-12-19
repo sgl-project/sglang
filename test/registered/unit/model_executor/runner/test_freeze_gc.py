@@ -16,10 +16,12 @@ import gc
 import subprocess
 import sys
 from textwrap import dedent
+from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import pytest
 
+from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     freeze_gc,
     startup_capture_gc_sequence,
@@ -148,17 +150,23 @@ def test_capture_preserves_permanent_generation() -> None:
 
 def test_startup_gc_reuse_is_one_shot() -> None:
     gc.enable()
+    gc.set_threshold(0)
     with patch.object(gc, "collect", wraps=gc.collect) as collect:
         with startup_capture_gc_sequence() as sequence:
             with freeze_gc(False):
-                pass
+                old_cycle = _Cycle()
             assert sequence.full_cleanup_completed
             assert collect.call_args_list == [call(), call()]
+            del old_cycle
+            assert _Cycle.finalized == 0
             collect.reset_mock()
 
             sequence.reuse_next_entry = sequence.full_cleanup_completed
             with freeze_gc(False):
-                pass
+                assert not gc.isenabled()
+                assert _Cycle.finalized == 0
+            assert gc.isenabled()
+            assert _Cycle.finalized == 1
             assert collect.call_args_list == [call(0), call()]
             collect.reset_mock()
 
@@ -181,28 +189,102 @@ def test_startup_gc_reuse_is_one_shot() -> None:
         assert collect.call_args_list == [call(), call()]
 
 
-@pytest.mark.parametrize("prefill", ["skipped", "caller_disabled", "opt_in"])
-def test_startup_gc_without_completed_prefill_uses_full_entry(prefill: str) -> None:
+@pytest.mark.parametrize(
+    "is_cuda,prefill_mode,expected_decode_entry",
+    [
+        (True, "normal", 0),
+        (True, "skipped", 2),
+        (True, "caller_disabled", 2),
+        (True, "opt_in", 2),
+        (False, "normal", 2),
+    ],
+)
+def test_startup_gc_reuse_orchestration(
+    monkeypatch, is_cuda: bool, prefill_mode: str, expected_decode_entry: int
+) -> None:
     gc.enable()
+    gc.set_threshold(0)
+    eager_runner = SimpleNamespace()
+    intermediate_generations = []
+    decode_generations = []
+
+    def result(phase):
+        return cuda_graph_setup.GraphCapture(
+            runner=None, memory_phase=phase, memory_usage_gb=0, capture_time=0
+        )
+
     with patch.object(gc, "collect", wraps=gc.collect) as collect:
-        with startup_capture_gc_sequence() as sequence:
-            if prefill == "caller_disabled":
+
+        def generations_since(start):
+            return [
+                invocation.args[0] if invocation.args else 2
+                for invocation in collect.call_args_list[start:]
+            ]
+
+        def capture_prefill_graph(**kwargs):
+            if prefill_mode == "normal":
+                with freeze_gc(False):
+                    pass
+            elif prefill_mode == "caller_disabled":
                 gc.disable()
                 try:
                     with freeze_gc(False):
-                        pass
+                        assert not gc.isenabled()
                 finally:
                     gc.enable()
-            elif prefill == "opt_in":
+            elif prefill_mode == "opt_in":
                 with freeze_gc(True):
                     pass
-            assert not sequence.full_cleanup_completed
-            collect.reset_mock()
+            return result("prefill")
 
-            sequence.reuse_next_entry = sequence.full_cleanup_completed
+        def maybe_init_uocr_greedy_graph():
+            start = len(collect.call_args_list)
             with freeze_gc(False):
                 pass
-            assert collect.call_args_list == [call(), call()]
+            intermediate_generations.extend(generations_since(start))
+
+        def capture_decode_graph(**kwargs):
+            start = len(collect.call_args_list)
+            with freeze_gc(False):
+                assert not gc.isenabled()
+            decode_generations.extend(generations_since(start))
+            return result("decode")
+
+        model_runner = SimpleNamespace(
+            device="cuda",
+            is_draft_worker=False,
+            maybe_init_uocr_greedy_graph=maybe_init_uocr_greedy_graph,
+        )
+        platform = SimpleNamespace(
+            capabilities=SimpleNamespace(graph_capture=True), is_cuda=lambda: is_cuda
+        )
+        monkeypatch.setattr(cuda_graph_setup, "current_platform", platform)
+        monkeypatch.setattr(
+            cuda_graph_setup,
+            "GraphSharedOutput",
+            SimpleNamespace(create_for_model_runner=lambda runner: None),
+        )
+        monkeypatch.setattr(
+            cuda_graph_setup, "EagerRunner", lambda *a, **kw: eager_runner
+        )
+        monkeypatch.setattr(
+            cuda_graph_setup,
+            "refresh_deep_gemm_layout_memory_budget",
+            lambda runner: None,
+        )
+        monkeypatch.setattr(
+            cuda_graph_setup, "finalize_cuda_graph_capture", lambda runner: None
+        )
+        monkeypatch.setattr(
+            cuda_graph_setup, "capture_prefill_graph", capture_prefill_graph
+        )
+        monkeypatch.setattr(
+            cuda_graph_setup, "capture_decode_graph", capture_decode_graph
+        )
+        cuda_graph_setup.capture_cuda_graphs(model_runner=model_runner)
+        assert gc.isenabled()
+        assert intermediate_generations == [2, 2]
+        assert decode_generations == [expected_decode_entry, 2]
 
 
 if __name__ == "__main__":
