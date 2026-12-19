@@ -111,14 +111,15 @@ def _sparse_gqa_prefill(
         )
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        safe_next_max = tl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = tl.math.exp2(max_value - safe_next_max)
+        probabilities = tl.math.exp2(scores - safe_next_max[:, None])
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = accumulator / tl.where(normalizer > 0.0, normalizer, 1.0)[:, None]
     tl.store(
         out
         + query * so_m
@@ -225,7 +226,7 @@ def _sparse_gqa_chunk_prefill(
         k_start = tl.load(cu_k + batch).to(tl.int64)
     kv_len = tl.load(kv_lens + batch).to(tl.int64)
     visible = query_relative + kv_len - (q_end - q_start) + 1
-    row_topk = tl.minimum(topk, visible)
+    row_topk = tl.maximum(0, tl.minimum(topk, visible))
     row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
     offs_h = tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -268,14 +269,15 @@ def _sparse_gqa_chunk_prefill(
         values = values.to(q_values.dtype)
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        safe_next_max = tl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = tl.math.exp2(max_value - safe_next_max)
+        probabilities = tl.math.exp2(scores - safe_next_max[:, None])
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = accumulator / tl.where(normalizer > 0.0, normalizer, 1.0)[:, None]
     tl.store(
         out
         + query * so_m
