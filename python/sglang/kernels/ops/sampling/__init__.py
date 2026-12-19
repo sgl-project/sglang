@@ -207,3 +207,21 @@ for _op in (
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op
+
+register_kernel(
+    KernelSpec(
+        op="sampling.top_k_renorm_prob_torch",
+        backend=KernelBackend.TORCH,
+        target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_k_renorm_prob",
+        capabilities=frozenset({CapabilityRequirement.MLU}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="sampling.top_p_renorm_prob",
+        backend=KernelBackend.TRITON,
+        target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_p_renorm_prob",
+        capabilities=frozenset({CapabilityRequirement.MLU}),
+    )
+)
