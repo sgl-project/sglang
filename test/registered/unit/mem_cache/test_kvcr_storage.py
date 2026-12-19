@@ -1156,6 +1156,44 @@ class TestKVCRStorage(CustomTestCase):
         self.assertEqual(resume_boundaries([False, True, True, False], trailing=2), [3])
         self.assertEqual(resume_boundaries([True, False, True], trailing=None), [1])
 
+    def test_resume_boundaries_clamps_trailing_window_to_prefix_start(self):
+        # The first (trailing-1) positions have a window shorter than trailing:
+        # it clamps to [0, end), so an all-hit prefix is resumable before end
+        # reaches trailing. A rewrite that required run == trailing would drop
+        # these early points and silently shorten the restored prefix.
+        self.assertEqual(resume_boundaries([True, True, True, True], trailing=2), [1, 2, 3, 4])
+        # trailing larger than n: every all-hit prefix up to its own length is valid.
+        self.assertEqual(resume_boundaries([True, True, True], trailing=10), [1, 2, 3])
+        # trailing larger than n clamps the window to [0, end): a hole anywhere in
+        # the prefix makes no end resumable, not even the trailing run after it.
+        self.assertEqual(resume_boundaries([False, True, True, True], trailing=10), [])
+
+    def test_resume_boundaries_trailing_zero_is_rejected(self):
+        with self.assertRaises(ValueError):
+            resume_boundaries([True], trailing=0)
+
+    def test_resume_boundaries_matches_slice_semantics_on_long_inputs(self):
+        # The O(N) run-counter must reproduce the per-end all(slice) result on
+        # inputs large enough that a quadratic rewrite is the point of the change.
+        # Random data + several trailing values; the reference is the slice form.
+        import random
+
+        rng = random.Random(2026)
+        for _ in range(200):
+            n = rng.randint(0, 60)
+            page_exists = [rng.random() < 0.6 for _ in range(n)]
+            for trailing in range(1, n + 3):
+                reference = [
+                    end
+                    for end in range(1, n + 1)
+                    if all(page_exists[max(0, end - trailing):end])
+                ]
+                self.assertEqual(
+                    resume_boundaries(page_exists, trailing=trailing),
+                    reference,
+                    msg=f"n={n} trailing={trailing} page_exists={page_exists}",
+                )
+
 
 # KVCR's cache owner: <ns[:32]>:<ns[32:]>/<fixed cluster>/<process uuid>.
 _CACHE_OWNER = re.compile(r"^([0-9a-f]{32}:[0-9a-f]{32})/0{16}/[0-9a-f]{32}$")
