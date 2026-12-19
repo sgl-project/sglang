@@ -101,6 +101,12 @@ class PythonicDetector(BaseFormatDetector):
                 try:
                     arguments = {}
                     for keyword in call.keywords:
+                        # ast.parse accepts repeated keywords; a dict would silently
+                        # replace the earlier argument with the last one.
+                        if keyword.arg in arguments:
+                            raise ValueError(
+                                f"Duplicate keyword argument: {keyword.arg}"
+                            )
                         arguments[keyword.arg] = self._get_parameter_value(
                             keyword.value
                         )

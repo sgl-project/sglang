@@ -602,6 +602,27 @@ class TestPythonicDetector(unittest.TestCase):
         self.tools = _location_and_search_tools()
         self.detector = PythonicDetector()
 
+    def test_duplicate_keyword_skips_only_ambiguous_call(self):
+        text = (
+            "Weather: [get_weather(location='Paris'), "
+            "get_weather(location='Tokyo', location='Berlin'), "
+            "get_weather(location='Lima')]"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "Weather: ")
+        self.assertEqual(
+            [json.loads(call.parameters) for call in result.calls],
+            [{"location": "Paris"}, {"location": "Lima"}],
+        )
+
+    def test_streamed_duplicate_keyword_after_falsey_value(self):
+        first = self.detector.parse_streaming_increment(
+            "[get_weather(location='', loc", self.tools
+        )
+        self.assertEqual(first.calls, [])
+        last = self.detector.parse_streaming_increment("ation='Berlin')]", self.tools)
+        self.assertEqual(last.calls, [])
+
     def test_has_tool_call_detects_marker(self):
         # Guards the pythonic ``[func(kw=v)]`` regex predicate, which
         # detect_and_parse does not exercise in isolation.
