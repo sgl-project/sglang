@@ -58,6 +58,7 @@ class TestDsparkCommitKvMxfp8(CustomTestCase):
             block_quant=True,
             quant_config=SimpleNamespace(weight_block_size=[1, 32]),
             mxfp8_dense_backend=backend,
+            mxfp8_prefill_autotune_min_tokens=None,
             w8a8_block_fp8_linear=None,
             w8a8_mxfp8_linear=linear,
         )
