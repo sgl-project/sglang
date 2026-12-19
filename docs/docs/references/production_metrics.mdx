@@ -177,6 +177,8 @@ With `load_mode="prefetch"`, `sglang:linker_load_tokens_total{mode="prefetch"}` 
 
 At first prefill admission, `sglang:linker_prefetch_admission_tokens_total` counts the part of the published span inside the admitted cached prefix as `outcome="covered"` and the rest as `outcome="uncovered"`. For example, if two tokens were already resident, the linker published the next four, and the admitted prefix contains four tokens, two published tokens are covered and two are uncovered.
 
+dLLM staging bypasses prefill admission accounting. Its successful prefetches contribute to the publication counter only.
+
 Use both outcomes to calculate the fraction covered per rank over five minutes. This keeps queued requests, cancellations before admission, and retracted attempts out of the denominator.
 
 ```promql
