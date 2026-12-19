@@ -5,6 +5,7 @@ import operator
 import os
 from abc import ABC, abstractmethod
 from functools import cached_property
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -99,8 +100,10 @@ def register_video_decoder_backend(
 
 
 def select_video_decoder_backend(name: str) -> None:
-    """Open this process's videos with the backend registered as name."""
+    """Select the process-wide backend at startup, before opening any videos."""
     global _selected_backend
+    if name != "auto":
+        get_video_decoder_backend(name)
     _selected_backend = name
 
 
@@ -115,8 +118,7 @@ def get_video_decoder_backend(name: str) -> VideoDecoderBackendFactory:
             name = "torchcodec"
     factory = _VIDEO_DECODER_BACKENDS.get(name)
     if factory is None:
-        # ImportError, not ValueError: load_video reports ValueError as a bad payload.
-        raise ImportError(
+        raise ValueError(
             f"--video-decoder-backend {name!r} is not registered. "
             f"Registered backends: {sorted(_VIDEO_DECODER_BACKENDS)}"
         )
@@ -146,7 +148,6 @@ class VideoDecoderWrapper:
             source = get_video_bytes(source)
         self._source = source
         self._num_decode_threads = num_decode_threads
-        # Resolved per video: plugins register after this module is imported.
         name = _selected_backend
         try:
             self._backend = get_video_decoder_backend(name)(
@@ -357,13 +358,13 @@ class DecordBackend(VideoDecoderBackend):
             if isinstance(source, bytes):
                 import tempfile
 
+                # Decord copies file-like inputs and can log their contents on errors.
                 with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
                     self._tmp_path = f.name
                     f.write(source)
                 source = self._tmp_path
             self._decoder = VideoReader(source, ctx=cpu(0))
         except BaseException:
-            # The wrapper never holds a backend that failed to open.
             self.close()
             raise
 
@@ -385,8 +386,7 @@ class DecordBackend(VideoDecoderBackend):
         # Release the reader first: it holds the temp file open.
         self._decoder = None
         if self._tmp_path is not None:
-            if os.path.exists(self._tmp_path):
-                os.unlink(self._tmp_path)
+            Path(self._tmp_path).unlink(missing_ok=True)
             self._tmp_path = None
 
 
