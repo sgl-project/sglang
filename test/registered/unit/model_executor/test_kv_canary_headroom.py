@@ -37,7 +37,6 @@ class TestCanaryHeadroom(CustomTestCase):
         target,
         drafts=(),
         *,
-        graph_borrow=False,
         eager_gap=False,
         pool=None,
         draft_pools=None,
@@ -91,9 +90,6 @@ class TestCanaryHeadroom(CustomTestCase):
                 "pre_capture_activation_reserve_mb",
                 return_value=8 * 1024,
             ),
-            patch.object(
-                kv_pool_runtime, "graph_pool_borrow_enabled", return_value=graph_borrow
-            ),
             patch.object(kv_pool_runtime, "mm_runtime_reservation_gb", return_value=1),
         ):
             resize = kv_pool_runtime.compute_post_capture_kv_resize(
@@ -124,36 +120,29 @@ class TestCanaryHeadroom(CustomTestCase):
             pool.finalize_backing = Mock()
             pools.append(pool)
         budget = self._resize(None, (None, None), pool=pools[0], draft_pools=pools[1:])
-        self.assertEqual(budget, 15 * _GIB)
+        # 20 free - (4 base + 6 sampling) headroom - 1 multimodal + 2 backed.
+        self.assertEqual(budget, 11 * _GIB)
         for draft in pools[1:]:
             draft.finalize_backing.assert_not_called()
 
     def test_canary_off_preserves_every_budget_byte(self):
-        for graph_borrow, eager_gap, headroom in (
-            (False, False, 6),
-            (True, False, 4),
-            (True, True, 8),
-        ):
-            with self.subTest(graph_borrow=graph_borrow, eager_gap=eager_gap):
+        # The 6 GiB sampling headroom adds to the 4 GiB base, or to the 8 GiB
+        # activation reserve an eager decode gap raises the base to.
+        for eager_gap, headroom in ((False, 10), (True, 14)):
+            with self.subTest(eager_gap=eager_gap):
                 self.assertEqual(
-                    self._resize(
-                        None, (None,), graph_borrow=graph_borrow, eager_gap=eager_gap
-                    ),
+                    self._resize(None, (None,), eager_gap=eager_gap),
                     (20 - headroom - 1 + 2) * _GIB,
                 )
 
     def test_workspace_is_added_to_other_headroom_at_installed_capacity(self):
         manager = _manager(1_000_000, 3)
         workspace = manager.per_forward_workspace_bytes()
-        for graph_borrow, eager_gap in ((False, False), (True, False), (True, True)):
-            with self.subTest(graph_borrow=graph_borrow, eager_gap=eager_gap):
-                baseline = self._resize(
-                    None, graph_borrow=graph_borrow, eager_gap=eager_gap
-                )
+        for eager_gap in (False, True):
+            with self.subTest(eager_gap=eager_gap):
+                baseline = self._resize(None, eager_gap=eager_gap)
                 self.assertEqual(
-                    self._resize(
-                        manager, graph_borrow=graph_borrow, eager_gap=eager_gap
-                    ),
+                    self._resize(manager, eager_gap=eager_gap),
                     baseline - workspace,
                 )
 

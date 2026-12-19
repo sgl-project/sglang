@@ -188,15 +188,13 @@ class TestPostCaptureHeadroom(CustomTestCase):
             self._expected(1.5 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB + 0.5),
         )
 
-    def test_sampling_headroom_adds_on_top_of_an_explicit_fraction(self):
-        """An explicit --mem-fraction-static keeps its own headroom as the base
-        (test_explicit_fraction_keeps_its_headroom), but a measured sampling
-        need still adds to it."""
+    def test_sampling_headroom_adds_on_top_of_an_activation_reserve(self):
+        """An eager decode gap raises the base to the activation reserve
+        (test_eager_decode_gap_keeps_activation_reserve), and a measured
+        sampling need still adds to it."""
         self.assertEqual(
-            self._budget(
-                explicit_fraction=0.875, transient_gb=1.5, sampling_headroom_gb=1.0
-            ),
-            self._expected(32 * (1 - 0.875) + 1.0),
+            self._budget(eager_gap=True, transient_gb=1, sampling_headroom_gb=1.0),
+            self._expected(_ACTIVATION_RESERVE_GB + 1.0),
         )
 
 
