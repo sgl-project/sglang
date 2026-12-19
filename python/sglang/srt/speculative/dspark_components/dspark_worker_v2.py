@@ -538,8 +538,29 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
+        self._vp_verify = None
+        self._vp_sampled_fold_logged_bs: set[int] = set()
+        self._vp_group = lm_head_vp_group() if lm_head_vp_spans_replicas() else None
+        if (
+            self._verify_planner.mode_value == "static"
+            and get_parallel().attn_dp_enabled
+            and get_parallel().pp_size == 1
+            and target_is_dsv41
+            and self._draft_is_moe
+            and self._decode_graph_allowed
+            and is_cuda()
+            and self._vp_group is not None
+            and self._rejection_noise is not None
+            and not get_spec().speculative_use_block_verification
+        ):
+            max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+            self._vp_verify = self._maybe_build_cross_replica_vp(max_bs=max_bs)
         static_mode = (
             self._verify_planner.mode_value == "static"
+            and (
+                not get_parallel().attn_dp_enabled
+                or self._vp_verify is not None
+            )
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
@@ -553,9 +574,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         static_epilogue_supported = (
             dsv41_static or self._static_epilogue_needs_draft_fold
         )
-        self._vp_verify = None
-        self._vp_sampled_fold_logged_bs: set[int] = set()
-        self._vp_group = lm_head_vp_group() if lm_head_vp_spans_replicas() else None
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
         if (
@@ -564,13 +582,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
-            if (
-                static_epilogue_supported
-                and self._vp_group is not None
-                and self._rejection_noise is not None
-                and not get_spec().speculative_use_block_verification
-            ):
-                self._vp_verify = self._maybe_build_cross_replica_vp(max_bs=max_bs)
             if self._vp_shard is None or self._vp_verify is not None:
                 self._verify_epilogue = DsparkVerifyEpilogue(
                     max_bs=max_bs,
