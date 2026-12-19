@@ -33,7 +33,7 @@ import threading
 import time
 import traceback
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -140,6 +140,7 @@ from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
     build_model_info_fields,
     build_server_info,
+    dedicated_metrics_server,
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
@@ -351,7 +352,8 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        metrics_renderer = add_prometheus_middleware(app)
+        if get_observability().metrics_server_port is None:
+            metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -1047,6 +1049,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
+                _add_error_param(out["error"], e)
                 logger.error(f"[http_server] Error: {e}")
                 yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
                 done_sent = True
@@ -2494,10 +2497,21 @@ async def vertex_generate(
 
 
 def _create_error_response(e):
+    error = {"message": str(e)}
+    _add_error_param(error, e)
     return ORJSONResponse(
-        {"error": {"message": str(e)}},
+        {"error": error},
         status_code=getattr(e, "status_code", HTTPStatus.BAD_REQUEST),
     )
+
+
+def _add_error_param(error: dict, e: Exception) -> None:
+    """Add the request field a refusal names (`e.param`, when the error carries
+    one) to its error body, so a client can tell which field was refused
+    without reading the message."""
+    param = getattr(e, "param", None)
+    if param is not None:
+        error["param"] = param
 
 
 # Minimal 32x32 black PNG (base64, GLM4v requires at least 32x32 sized image)
@@ -3296,6 +3310,7 @@ def _setup_and_run_http_server(
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
+    reserved_metrics_socket: Optional[socket.socket] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3340,9 +3355,20 @@ def _setup_and_run_http_server(
             },
         )
 
+    metrics_stack = ExitStack()
     try:
         # Update logging configs
         set_uvicorn_logging_configs(server_args)
+
+        obs = get_observability()
+        if obs.enable_metrics and obs.metrics_server_port is not None:
+            metrics_stack.enter_context(
+                dedicated_metrics_server(
+                    get_serving().host,
+                    obs.metrics_server_port,
+                    reserved_socket=reserved_metrics_socket,
+                )
+            )
 
         if get_serving().ssl_certfile:
             logger.info(
@@ -3517,16 +3543,22 @@ def _setup_and_run_http_server(
                         _run_uvicorn_workers(
                             app_path, reserved_socket=reserved_socket, **uvicorn_options
                         )
+            # Close the dedicated metrics server (and its exposition helper) before
+            # _shutdown_schedulers_after_http_workers sweeps descendant processes.
+            metrics_stack.close()
             _shutdown_schedulers_after_http_workers(
                 router=tokenizer_manager, subprocess_watchdog=subprocess_watchdog
             )
     finally:
-        if get_serving().tokenizer_worker_num > 1:
-            if multi_tokenizer_args_shm is not None:
-                multi_tokenizer_args_shm.unlink()
-            unlink_pushed_counts(port_args.instance_id)
-            if _global_state is not None:
-                _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        try:
+            if get_serving().tokenizer_worker_num > 1:
+                if multi_tokenizer_args_shm is not None:
+                    multi_tokenizer_args_shm.unlink()
+                unlink_pushed_counts(port_args.instance_id)
+                if _global_state is not None:
+                    _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        finally:
+            metrics_stack.close()
 
 
 def launch_server(
@@ -3553,6 +3585,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
@@ -3569,6 +3602,7 @@ def launch_server(
             run_scheduler_process_func=run_scheduler_process_func,
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
+        reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
 
         if get_parallel().node_rank >= 1:
             # _launch_subprocesses already blocked until the schedulers exited.
@@ -3597,13 +3631,25 @@ def launch_server(
                 drain.install()
             # Every listener is bound before its scheduler reports ready, so the
             # sidecar can connect at once.
-            with rust_server_sidecar(node_hosts_rust_server()):
-                if launch_callback is not None:
-                    launch_callback()
-                if drain is not None:
-                    drain.wait()
-                else:
-                    scheduler_init_result.block_until_scheduler_exits()
+            obs = get_observability()
+            with ExitStack() as metrics_stack:
+                if obs.enable_metrics and obs.metrics_server_port is not None:
+                    metrics_sock = reserved_metrics_socket
+                    reserved_metrics_socket = None
+                    metrics_stack.enter_context(
+                        dedicated_metrics_server(
+                            get_serving().host,
+                            obs.metrics_server_port,
+                            reserved_socket=metrics_sock,
+                        )
+                    )
+                with rust_server_sidecar(node_hosts_rust_server()):
+                    if launch_callback is not None:
+                        launch_callback()
+                    if drain is not None:
+                        drain.wait()
+                    else:
+                        scheduler_init_result.block_until_scheduler_exits()
         else:
             _setup_and_run_http_server(
                 server_args,
@@ -3615,7 +3661,10 @@ def launch_server(
                 execute_warmup_func=execute_warmup_func,
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
+                reserved_metrics_socket=reserved_metrics_socket,
             )
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if reserved_metrics_socket is not None:
+            reserved_metrics_socket.close()

@@ -408,7 +408,9 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         virtual-id pools must override."""
         return kv_indices
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
+        """``kv`` is the request's KV record, for a pool whose copy skips rows
+        it already released."""
         raise NotImplementedError()
 
     def load_cpu_copy(

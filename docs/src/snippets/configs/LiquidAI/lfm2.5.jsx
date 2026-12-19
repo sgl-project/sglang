@@ -61,7 +61,7 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
 `python3 -m sglang.benchmark.server_traffic \\
@@ -107,7 +107,7 @@ sgl-eval run aime25 \\
     numPromptsByConc: { 1: 10, 16: 32, 64: 128, 100: 1000, 256: 512 },
   },
 
-  // The eval set rendered in the benchmark card + "⚡ Reproduce" (the engine
+  // The eval set rendered in the benchmark card + "Reproduce" (the engine
   // ships no default — every config declares its own).
   accuracyLabels: [
     ["gpqa_pct",   "GPQA Diamond",   "%"],

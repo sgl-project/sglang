@@ -54,6 +54,10 @@ _is_flashinfer_available = is_flashinfer_available()
 _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
 _use_aiter = use_aiter()
+if _use_aiter:
+    from sglang.kernels.ops.layernorm.dsr1_norm_quant_gfx942 import (
+        try_add_rmsnorm_quant,
+    )
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
@@ -265,6 +269,24 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _update_and_read_residual_dsr1_gfx942(
+    norm, hidden_states, residual, post_residual_addition
+):
+    if (
+        residual is not None
+        and post_residual_addition is None
+        and not isinstance(norm, GemmaRMSNorm)
+    ):
+        out = try_add_rmsnorm_quant(
+            hidden_states, residual, norm.weight, norm.variance_epsilon
+        )
+        if out is not None:
+            return out
+    return _update_and_read_residual_plain(
+        norm, hidden_states, residual, post_residual_addition
+    )
+
+
 def _norm_quant_kernel(quant_format: str):
     """Add the previous layer's output to the residual and read the attention
     input from it: the input norm, fused with the quantization this format
@@ -276,6 +298,8 @@ def _norm_quant_kernel(quant_format: str):
         return _update_and_read_residual_aiter_fp8_group
     if _use_aiter and quant_format == "fp8_per_token":
         return _update_and_read_residual_aiter_fp8_per_token
+    if _use_aiter and quant_format == "fp8_dsr1_gfx942":
+        return _update_and_read_residual_dsr1_gfx942
     return _update_and_read_residual_plain
 
 

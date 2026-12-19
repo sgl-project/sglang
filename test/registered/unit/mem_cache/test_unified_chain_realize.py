@@ -678,8 +678,9 @@ class TestEndsPackOnTheDevice(CustomTestCase):
     urgent host flush lays it out, whatever its holes, the pages pending
     under an unfinished forward and those a move vacated under it: the same
     tables and frontier, every live page's bytes under its virtual id, and
-    byte accounting kept. A relief takes that route only when no page is
-    fixed and no transfer was recorded, and its takes match a host relief's.
+    byte accounting kept. These histories record no transfer, and a relief
+    takes that route only when no page is fixed; its takes match a host
+    relief's.
     Every rank must lay its bands out alike, and a device pack is chosen from
     logical state alone, so any difference from the host route would split
     them. A nightly sweep runs the same checks over many more histories."""
@@ -821,9 +822,9 @@ class TestEndsPackOnTheDevice(CustomTestCase):
             packs = []
             real = band_module.Band.pack_on_device
 
-            def counting(band):
+            def counting(band, *args):
                 packs.append(band.sub_pool_name)
-                real(band)
+                real(band, *args)
 
             with patch.object(band_module.Band, "pack_on_device", counting):
                 taken = device_route._plan_and_take(demands)
@@ -1029,6 +1030,227 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
 
     def test_cpu(self):
         self._check("cpu")
+
+
+class TestDevicePackStreamReaderFences(CustomTestCase):
+    """Device packing (`Band.pack_on_device` / `_pack_ends_on_device`) must not
+    blanket-fence its whole vacated interval behind unrelated `StreamTransfer`
+    readers (such as HiCache D2H backups): disjoint readers emit no fence,
+    forced moves past a reader fence only the exact intersection, own-take
+    interior holes are kept on both device pack and host flush, and rank-local
+    `event.query()` pruning never diverges layout across ranks."""
+
+    class _UnfiredEvent:
+        def query(self) -> bool:
+            return False
+
+    class _FiredEvent:
+        def query(self) -> bool:
+            return True
+
+    def _allocator_with_holes(self):
+        setup_allocator_context()
+        allocator = _allocator("cpu", "swa", lazy=True)
+        # Fill full (grow_down) and window (grow_up) nearly to meeting (40 of 48
+        # pages in each band) so freeing two interior chunks creates 10 holes.
+        chunks = [allocator.alloc(5) for _ in range(8)]
+        self.assertTrue(all(c is not None for c in chunks))
+        return allocator, chunks
+
+    def test_disjoint_stream_reader_emits_no_fence_on_vacated(self):
+        allocator, chunks = self._allocator_with_holes()
+        full = allocator.full_attn_allocator
+        win = allocator.swa_attn_allocator
+        # Free interior chunk (near full's base) so full has holes, while
+        # chunk[0] lives deepest near full's base (inside the kept packed span).
+        allocator.free(chunks[2])
+        allocator.free(chunks[4])
+        ev = self._UnfiredEvent()
+        full.record_transfer(ev, chunks[0], writes=False)
+        first, end = full._span_range()
+        packed = full._packed_span(full.live_page_count)
+        self.assertGreater(packed[0], first)
+        # chunk[0]'s pages sit inside [packed[0], end), disjoint from vacated.
+        pages0 = full.ids.virtual_to_physical[chunks[0]].tolist()
+        self.assertTrue(all(p >= packed[0] for p in pages0))
+        with band_module.allocator_operation(allocator.bands, moves=True):
+            full.pack_on_device()
+        clearance = full._range_clearance(
+            first, packed[0], (band_module.Consumer.FORWARD,)
+        )
+        self.assertEqual(clearance.waits(), ())
+        self.assertEqual(allocator.verify_byte_accounting(), [])
+
+    def test_rank_uniform_layout_when_stream_reader_pruned_on_one_rank(self):
+        """TP rank 0 whose HiCache `StreamTransfer` event has already fired and
+        pruned MUST pick the exact same flush plan, packed extents, taken pages,
+        and growth EMA as TP rank 1 whose backup is still in flight."""
+        rank0, chunks0 = self._allocator_with_holes()
+        rank1, chunks1 = self._allocator_with_holes()
+        for alloc, chunks in ((rank0, chunks0), (rank1, chunks1)):
+            alloc.free(chunks[1])
+            alloc.free(chunks[3])
+        # Rank 0's StreamTransfer has already fired (pruned on next prune);
+        # Rank 1's StreamTransfer is still unfired on chunks[-2].
+        rank0.full_attn_allocator.record_transfer(
+            self._FiredEvent(), chunks0[-2], writes=False
+        )
+        rank0.full_attn_allocator.usage.prune()
+        rank1.full_attn_allocator.record_transfer(
+            self._UnfiredEvent(), chunks1[-2], writes=False
+        )
+        self.assertFalse(rank0.full_attn_allocator.has_stream_readers())
+        self.assertTrue(rank1.full_attn_allocator.has_stream_readers())
+        full0, win0 = rank0.full_attn_allocator, rank0.swa_attn_allocator
+        gap_bytes = (
+            full0._span_range()[0] * full0.entry_bytes_per_page
+            - win0._span_range()[1] * win0.entry_bytes_per_page
+        )
+        need_win = (
+            win0._free_phys_pages.numel() + gap_bytes // win0.entry_bytes_per_page + 2
+        )
+        demands = {win0.sub_pool_name: need_win}
+        self.assertIsNone(rank0.plan_in_place(demands))
+        taken0 = rank0._plan_and_take(demands)
+        taken1 = rank1._plan_and_take(demands)
+        self.assertEqual(_layout(rank0), _layout(rank1))
+        self.assertEqual(rank0._growth, rank1._growth)
+        self.assertEqual(taken0.keys(), taken1.keys())
+        for name in taken0:
+            self.assertEqual(taken0[name].tolist(), taken1[name].tolist())
+
+    def test_op_waited_skips_stream_reader_readback_safely(self):
+        """When an earlier stream wait already ran inside the same operation
+        (`op.waited=True`), `_pack_ends_on_device` must not attempt a host read
+        for stream reader bounds and falls back cleanly to the conservative
+        vacated-span fence."""
+        allocator, chunks = self._allocator_with_holes()
+        full = allocator.full_attn_allocator
+        win = allocator.swa_attn_allocator
+        allocator.free(chunks[1])
+        allocator.free(chunks[3])
+        full.record_transfer(self._UnfiredEvent(), chunks[-1], writes=False)
+        gap_bytes = (
+            full._span_range()[0] * full.entry_bytes_per_page
+            - win._span_range()[1] * win.entry_bytes_per_page
+        )
+        demands = {
+            win.sub_pool_name: (
+                win._free_phys_pages.numel() + gap_bytes // win.entry_bytes_per_page + 2
+            )
+        }
+        with band_module.allocator_operation(allocator.members) as op:
+            op.waited = True
+            plan = allocator._pack_ends_on_device(demands)
+        self.assertIsNotNone(plan)
+        self.assertEqual(allocator.verify_byte_accounting(), [])
+
+    def test_forced_overlap_fences_only_tight_intersection(self):
+        allocator, chunks = self._allocator_with_holes()
+        full = allocator.full_attn_allocator
+        # Free chunks[1] and chunks[2] to create 10 interior holes in full.
+        allocator.free(chunks[1])
+        allocator.free(chunks[2])
+        first, end = full._span_range()
+        packed = full._packed_span(full.live_page_count)
+        vac_lo, vac_hi = first, packed[0]
+        self.assertGreaterEqual(vac_hi - vac_lo, 4)
+        # Pick ONE live page strictly in the upper half of vacated (vac_hi - 1)
+        # as the reader target, leaving [vac_lo, vac_hi - 1) strictly disjoint!
+        target_p = vac_hi - 1
+        target_v = int(full.ids.physical_to_virtual[target_p].item())
+        self.assertGreaterEqual(target_v, 0)
+        ev = self._UnfiredEvent()
+        full.record_transfer(
+            ev, torch.tensor([target_v], dtype=torch.int64), writes=False
+        )
+        with band_module.allocator_operation(allocator.bands, moves=True):
+            full.pack_on_device()
+        # Lower part of vacated [vac_lo, target_p) MUST have ZERO wait!
+        c_free = full._range_clearance(
+            vac_lo, target_p, (band_module.Consumer.FORWARD,)
+        )
+        self.assertEqual(c_free.waits(), ())
+        # Exact reader page [target_p, target_p + 1) MUST carry the reader fence!
+        c_hit = full._range_clearance(
+            target_p, target_p + 1, (band_module.Consumer.FORWARD,)
+        )
+        self.assertEqual(len(c_hit.waits()), 1)
+        self.assertEqual(allocator.verify_byte_accounting(), [])
+
+    def test_keep_own_take_holes_prevents_self_stall_on_stream_reader(self):
+        """When window has surplus holes (H > D_win) and an active StreamTransfer
+        reader at its frontier while full needs a few pages from window, window
+        must keep D_win interior holes instead of evacuating all H pages and
+        immediately re-extending into its own reader fence."""
+        allocator, chunks = self._allocator_with_holes()
+        full = allocator.full_attn_allocator
+        win = allocator.swa_attn_allocator
+        # Create 15 holes in win (chunks 1, 2, 3) and 5 holes in full (chunk 1),
+        # leaving chunks[-1] at win's frontier with an active StreamTransfer reader!
+        allocator.free(chunks[1])
+        win_only = [chunks[2], chunks[3]]
+        for c in win_only:
+            allocator.free(c)
+        ev = self._UnfiredEvent()
+        # Reader sits right at win's frontier (chunks[-1]) AND inside [packed_end, end)!
+        win.record_transfer(ev, chunks[-1], writes=False)
+        # Demand: win takes 10 pages (<= its 15 holes!), full takes 15 holes + gap + 3
+        # pages so win MUST retract by 3 pages to feed full, while win's own 10-page
+        # take MUST come from kept interior holes with ZERO wait on ev!
+        gap_pages = (
+            full._span_range()[0] * full.entry_bytes_per_page
+            - win._span_range()[1] * win.entry_bytes_per_page
+        ) // full.entry_bytes_per_page
+        demands = {
+            win.sub_pool_name: 10,
+            full.sub_pool_name: full._free_phys_pages.numel() + gap_pages + 3,
+        }
+        self.assertIsNone(allocator.plan_in_place(demands))
+        self.assertTrue(allocator.lay_out_for(demands))
+        # win MUST have kept >= 10 interior holes, so win.take_physical_pages(10)
+        # hits ZERO wait on ev!
+        self.assertGreaterEqual(win._free_phys_pages.numel(), 10)
+        waited = []
+        orig_wait = band_module.wait_signals
+
+        def record_wait(sig, stream, **kw):
+            waited.append(sig)
+            return orig_wait(sig, stream, **kw)
+
+        with patch.object(band_module, "wait_signals", record_wait):
+            got_win = win.take_physical_pages(10)
+        self.assertIsNotNone(got_win)
+        self.assertEqual(waited, [])
+        self.assertEqual(allocator.verify_byte_accounting(), [])
+
+    def test_window_forward_bind_keeps_retained_tail_away_from_frontier(self):
+        """A full-prompt forward allocation on a window end places early tokens
+        (which SWA retires after prefill) at the frontier-most physical pages
+        and the retained tail (which HiCache backs up) deeper toward the base,
+        so retiring the prefix leaves the frontier free of backup readers."""
+        setup_allocator_context()
+        allocator = _allocator("cpu", "swa", lazy=True)
+        win = allocator.swa_attn_allocator
+        tokens = allocator.alloc(16)
+        self.assertIsNotNone(tokens)
+        prefix, tail = tokens[:12], tokens[12:]
+        prefix_phys = win.ids.virtual_to_physical[prefix].tolist()
+        tail_phys = win.ids.virtual_to_physical[tail].tolist()
+        self.assertGreater(min(prefix_phys), max(tail_phys))
+        # Retire the SWA prefix and start a HiCache backup on the retained tail.
+        allocator.free_window(win.sub_pool_name, prefix)
+        ev = self._UnfiredEvent()
+        win.record_transfer(ev, tail, writes=False)
+        first, end = win._span_range()
+        # Packing window retreats past the retired prefix with ZERO fence on vacated!
+        with band_module.allocator_operation(allocator.bands, moves=True):
+            win.pack_on_device()
+        new_end = win._span_range()[1]
+        self.assertLess(new_end, end)
+        c = win._range_clearance(new_end, end, (band_module.Consumer.FORWARD,))
+        self.assertEqual(c.waits(), ())
+        self.assertEqual(allocator.verify_byte_accounting(), [])
 
 
 if __name__ == "__main__":
