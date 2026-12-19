@@ -149,18 +149,21 @@ class _ContextPickler(pickle.Pickler):
 
 
 class _ContextUnpickler(RequestUnpickler):
-    """restore original CPU semantics and remap CUDA state to the receiving worker"""
+    """restore original CPU semantics and remap accelerator state to the receiving worker"""
 
     def __init__(self, data, tensors, device, sampling_params_cls):
         super().__init__(data, _context_globals(sampling_params_cls))
         self.tensors = tensors
         self.device = device
+        self.device_type = torch.device(device).type
         self.generators = {}
 
     def persistent_load(self, reference):
         kind, *fields = reference
         if kind == "device":
-            return torch.device(self.device if fields[0] == "cuda" else fields[0])
+            return torch.device(
+                self.device if fields[0] == self.device_type else fields[0]
+            )
         key, device_type = fields
         tensor = self.tensors[key]
         if kind == "tensor":
@@ -169,7 +172,7 @@ class _ContextUnpickler(RequestUnpickler):
             return tensor
         if kind == "generator":
             if key not in self.generators:
-                device = self.device if device_type == "cuda" else device_type
+                device = self.device if device_type == self.device_type else device_type
                 self.generators[key] = torch.Generator(device=device).set_state(
                     tensor.cpu()
                 )
