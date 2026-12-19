@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact replica of ROCm aten's affine-free RMSNorm on short half rows.
+"""Bit-exact replica of ROCm aten's RMSNorm on short half rows.
 
 For a row of N = 64, 128 or 256 fp16/bf16 values, torch's ROCm
 ``vectorized_layer_norm_kernel<T, float, rms_norm=true>`` lets lane t of the
@@ -49,6 +49,7 @@ def _aten_rstd(x, eps, width: tl.constexpr, rows: tl.constexpr):
 def _aten_rms_norm_rocm_kernel(
     y_ptr,
     x_ptr,
+    w_ptr,
     n_rows,
     rows_per_outer,
     outer_stride,
@@ -56,6 +57,7 @@ def _aten_rms_norm_rocm_kernel(
     eps,
     width: tl.constexpr,
     rows: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
 ):
     row = tl.program_id(0) * rows + tl.arange(0, rows)
     live = row < n_rows
@@ -67,6 +69,9 @@ def _aten_rms_norm_rocm_kernel(
     x = tl.load(x_ptr + src[:, None] + offs[None, :], mask=live[:, None], other=0.0)
     x = x.to(tl.float32)
     y = _aten_rstd(x, eps, width, rows)[:, None] * x
+    if HAS_WEIGHT:
+        # aten scales last: gamma * (rstd * x), rounded once
+        y = tl.load(w_ptr + offs).to(tl.float32)[None, :] * y
     tl.store(
         y_ptr + row64[:, None] * width + offs[None, :],
         y.to(y_ptr.dtype.element_ty),
@@ -150,8 +155,12 @@ def can_use_aten_rms_norm_rocm(x: torch.Tensor) -> bool:
     )
 
 
-def aten_rms_norm_rocm(x: torch.Tensor, eps: float) -> torch.Tensor:
-    """``F.rms_norm(x, x.shape[-1:], eps=eps)`` (no weight), contiguous out.
+def aten_rms_norm_rocm(
+    x: torch.Tensor, eps: float, weight: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``F.rms_norm(x, x.shape[-1:], weight, eps=eps)``, contiguous out.
+
+    ``weight``, if given, is a contiguous ``[width]`` tensor of ``x``'s dtype.
 
     ``x`` may be a strided view whose rows are evenly spaced within its
     second-to-last dim and whose leading dims collapse into one stride.
@@ -164,9 +173,17 @@ def aten_rms_norm_rocm(x: torch.Tensor, eps: float) -> torch.Tensor:
     out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     n_rows = outer * inner
     grid = (triton.cdiv(n_rows, _ROWS_PER_PROG),)
+    if weight is not None and (
+        weight.shape != (width,)
+        or weight.dtype != x.dtype
+        or weight.device != x.device
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("weight must be a contiguous [width] tensor like x")
     _aten_rms_norm_rocm_kernel[grid](
         out,
         lead,
+        lead if weight is None else weight,
         n_rows,
         inner,
         lead.stride(0),
@@ -174,6 +191,7 @@ def aten_rms_norm_rocm(x: torch.Tensor, eps: float) -> torch.Tensor:
         eps,
         width=width,
         rows=_ROWS_PER_PROG,
+        HAS_WEIGHT=weight is not None,
     )
     return out
 

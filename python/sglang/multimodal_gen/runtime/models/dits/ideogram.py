@@ -9,7 +9,11 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
+    FUSED_GATE_RMSNORM_FP32,
     BitExactFusionGate,
+    aten_rms_norm_rocm,
+    can_use_aten_rms_norm_rocm,
+    fused_packed_silu_mul_bitexact,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
@@ -43,6 +47,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
     WeightOnlyFP8MergedColumnParallelLinear,
     WeightOnlyFP8RowParallelLinear,
+    w8a8_shared_input_gemm,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     Qwen3VLTextRotaryEmbedding,
@@ -57,6 +62,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_gfx95_supported
 
 _is_cuda = current_platform.is_cuda()
 
@@ -68,6 +74,7 @@ INPUT_IMAGE_LATENT_INDICATOR = 5
 
 _IDEOGRAM_ROPE = BitExactFusionGate("Ideogram fused RoPE")
 _IDEOGRAM_SWIGLU = BitExactFusionGate("Ideogram fused SiLU-mul")
+_IDEOGRAM_QK_NORM = BitExactFusionGate("Ideogram ROCm q/k RMSNorm")
 _IDEOGRAM_ZERO_SHIFTS: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 
 
@@ -103,9 +110,35 @@ def _ideogram_rope(
     return qwen3_apply_rotary_pos_emb(q, k, cos, sin)
 
 
+def _ideogram_qk_norm(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    norm_q: "Ideogram4RMSNorm",
+    norm_k: "Ideogram4RMSNorm",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """q/k RMSNorm; on gfx950 read from the strided QKV views without the
+    ``.contiguous()`` copies aten needs, by a bit-exact replica."""
+    if (
+        is_gfx95_supported()
+        and can_use_aten_rms_norm_rocm(q)
+        and can_use_aten_rms_norm_rocm(k)
+        and q.dtype == norm_q.weight.dtype == norm_k.weight.dtype
+    ):
+        return _IDEOGRAM_QK_NORM.run(
+            lambda: (
+                aten_rms_norm_rocm(q, norm_q.eps, norm_q.weight.contiguous()),
+                aten_rms_norm_rocm(k, norm_k.eps, norm_k.weight.contiguous()),
+            ),
+            lambda: (norm_q(q), norm_k(k)),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return norm_q(q), norm_k(k)
+
+
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
-    if _is_cuda and a.is_cuda and a.dtype is torch.bfloat16:
+    if a.is_cuda and a.dtype is torch.bfloat16 and (_is_cuda or is_gfx95_supported()):
         return _IDEOGRAM_SWIGLU.run(
             lambda: fused_silu_mul_bitexact(a, b),
             lambda: F.silu(a) * b,
@@ -315,8 +348,7 @@ class Ideogram4Attention(nn.Module):
             batch_size, seq_len, 3, self.local_num_heads, self.head_dim
         )
         q, k, v = qkv.unbind(dim=2)
-        q = self.norm_q(q)
-        k = self.norm_k(k)
+        q, k = _ideogram_qk_norm(q, k, self.norm_q, self.norm_k)
         q, k = _ideogram_rope(q, k, cos, sin)
         out = self.attn(q, k, v, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta)
         out = out.reshape(batch_size, seq_len, self.local_num_heads * self.head_dim)
@@ -361,7 +393,14 @@ class Ideogram4MLP(nn.Module):
         )
 
     def forward(self, x):
+        gate_up = w8a8_shared_input_gemm([self.w1, self.w3], x)
+        if gate_up is not None:
+            return self.w2(fused_packed_silu_mul_bitexact(gate_up))
         return self.w2(_ideogram_swiglu(self.w1(x), self.w3(x)))
+
+
+def _norm_weight(norm: Ideogram4RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    return norm.weight.data.to(device=x.device, dtype=x.dtype).contiguous()
 
 
 def _norm_scale(
@@ -460,13 +499,12 @@ class Ideogram4TransformerBlock(nn.Module):
         self.ffn_norm1 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.attention_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
-        # high-tier fusion sites: each RMSNorm modulate/gate chain
-        # collapses into one Triton kernel (Z-Image bf16-native suite). Off by
-        # default (bit-exact reference path); mounted per batch by the
-        # denoising stage.
-        FUSED_GATE_RMSNORM.mark(
-            self, ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
-        )
+        # RMSNorm modulate/gate fusion sites, mounted per batch by quality tier:
+        # BF16-native at high; FP32 math from lossless on gfx950
+        norm_attrs = ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
+        FUSED_GATE_RMSNORM.mark(self, norm_attrs)
+        if is_gfx95_supported():
+            FUSED_GATE_RMSNORM_FP32.mark(self, norm_attrs)
         self.adaln_modulation = _linear(
             adaln_dim,
             4 * hidden_size,
@@ -483,6 +521,19 @@ class Ideogram4TransformerBlock(nn.Module):
         enable_fused = (
             FUSED_GATE_RMSNORM.is_enabled(self) and not torch.compiler.is_compiling()
         )
+        if (
+            not enable_fused
+            and FUSED_GATE_RMSNORM_FP32.is_enabled(self)
+            and not torch.compiler.is_compiling()
+        ):
+            return self._forward_fp32_fused(
+                x,
+                cos=cos,
+                sin=sin,
+                modulation=(scale_msa, gate_msa, scale_mlp, gate_mlp),
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+            )
         attn_out = self.attention(
             _norm_scale(x, scale_msa, self.attention_norm1, enable_fused),
             cos=cos,
@@ -495,6 +546,60 @@ class Ideogram4TransformerBlock(nn.Module):
             _norm_scale(x, scale_mlp, self.ffn_norm1, enable_fused)
         )
         return _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, enable_fused)
+
+    def _forward_fp32_fused(
+        self, x, *, cos, sin, modulation, attn_mask, attn_mask_meta
+    ):
+        """The block with FP32-math norm fusions: three passes around the GEMMs.
+
+        The attention gate-residual and the FFN norm-scale share one pass. A
+        fused call that declines its operands falls back to the reference chain.
+        """
+        scale_msa, gate_msa, scale_mlp, gate_mlp = modulation
+        attn_in = fused_rmsnorm_scale(
+            x,
+            _norm_weight(self.attention_norm1, x),
+            scale_msa,
+            self.attention_norm1.eps,
+            fp32_math=True,
+        )
+        if attn_in is None:
+            attn_in = _norm_scale(x, scale_msa, self.attention_norm1, False)
+        attn_out = self.attention(
+            attn_in,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            attn_mask_meta=attn_mask_meta,
+        )
+        # one kernel takes both norms' eps; all four block norms share norm_eps
+        fused = fused_rmsnorm_tanh_residual(
+            attn_out,
+            gate_msa,
+            x,
+            _norm_weight(self.attention_norm2, x),
+            self.attention_norm2.eps,
+            scale_weight=_norm_weight(self.ffn_norm1, x),
+            scale=scale_mlp,
+            fp32_math=True,
+        )
+        if fused is None:
+            x = _gate_residual(attn_out, gate_msa, x, self.attention_norm2, False)
+            ffn_in = _norm_scale(x, scale_mlp, self.ffn_norm1, False)
+        else:
+            x, ffn_in = fused
+        ffn_out = self.feed_forward(ffn_in)
+        out = fused_rmsnorm_tanh_residual(
+            ffn_out,
+            gate_mlp,
+            x,
+            _norm_weight(self.ffn_norm2, x),
+            self.ffn_norm2.eps,
+            fp32_math=True,
+        )
+        if out is None:
+            out = _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, False)
+        return out
 
 
 def _sinusoidal_embedding(t: torch.Tensor, dim: int, scale: float = 1e4):
@@ -587,6 +692,8 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
     _compile_conditions = [is_layer]
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
+        AttentionBackendEnum.AITER,
+        AttentionBackendEnum.AITER_QUANT,
         AttentionBackendEnum.TORCH_SDPA,
         AttentionBackendEnum.AMX_ATTN,
     }

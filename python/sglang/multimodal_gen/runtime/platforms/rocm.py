@@ -257,6 +257,19 @@ class RocmPlatform(Platform):
                 )
 
         try:
+            from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
+                maybe_optimize_flux2_vae,
+            )
+
+            if is_gfx95_supported():
+                vae = maybe_optimize_flux2_vae(vae)
+        except Exception:
+            logger.warning(
+                "Failed to apply the FLUX.2 VAE fast path; using the unmodified VAE.",
+                exc_info=True,
+            )
+
+        try:
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
                 MiniMaxH3ImageVAE,
             )

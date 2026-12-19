@@ -13,6 +13,7 @@ import torch.nn as nn
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
+    FUSED_GATE_RMSNORM_FP32,
     FUSED_LINEAR_GELU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
@@ -69,6 +70,7 @@ _ADAPTER_SAFE_FUSIONS = {
     LTX2_QKNORM_SPLIT_ROPE: "runs on the projections' outputs",
     LTX2_RMS_NORM_MODULATE: "norm and modulation, no linear",
     FUSED_GATE_RMSNORM: "norm, gate and residual, no linear",
+    FUSED_GATE_RMSNORM_FP32: "norm, gate and residual, no linear",
     HUNYUAN_QKNORM: "runs on the projections' outputs",
     LINGBOT_VIDEO_RMSNORM: "norm, no linear",
     LINGBOT_VIDEO_GATED_RESIDUAL: "residual update, no linear",
