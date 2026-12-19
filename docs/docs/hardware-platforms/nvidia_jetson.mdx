@@ -58,6 +58,25 @@ Structured output with XGrammar
 Please refer to [SGLang doc structured output](../advanced_features/structured_outputs).
 * * * * *
 
+Long-context prefill stalls on unified memory
+---------------------------------------------
+
+Jetson devices share memory between the CPU and GPU. During a very long single prompt, prefill throughput can intermittently drop from thousands of tokens per second to tens of tokens per second while the GPU stays idle. The request continues afterwards, but the prefill takes much longer than the token count suggests. A prefill of several hundred thousand tokens can appear to stall.
+
+This behavior comes from the CUDA caching allocator growing and fragmenting its segments in shared memory. Expandable segments avoid the repeated large allocations. Set the variable before launching the server:
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+python -m sglang.launch_server \
+  --model-path MODEL_PATH \
+  --context-length 1048576 \
+  --mem-fraction-static 0.85
+```
+
+In a test on Jetson Thor with a single 1M-token prompt, prefill and retrieval completed in about eight minutes with this setting instead of stalling for hours. Startup with a very large context can take longer with expandable segments because the allocator reserves larger segments up front.
+
+* * * * *
+
 Thanks to the support from [Nurgaliyev Shakhizat](https://github.com/shahizat), [Dustin Franklin](https://github.com/dusty-nv) and [Johnny Núñez Cano](https://github.com/johnnynunez).
 
 References
