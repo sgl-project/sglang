@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING, Hashable
 
@@ -55,10 +56,14 @@ def start_role_metrics_server(server_args: ServerArgs) -> None:
 
 
 class DiffusionMetrics:
-    """Callbacks are serialized by the scheduler or RequestTracker lock.
+    """Thread-safe request lifecycle metrics for the diffusion scheduler.
 
     Keys identify original requests, not generated outputs or GPU batches.
     Request IDs, prompts and adapter paths are never exported as labels.
+
+    With ``--async-output-save``, ``finish`` may run on the finalize worker
+    thread while ``enqueue`` / ``dispatch`` run on the event-loop thread, so
+    shared counters are protected by ``_lock``.
     """
 
     def __init__(
@@ -69,6 +74,7 @@ class DiffusionMetrics:
 
         labels = ("role", "replica")
         self._labels = (role, replica)
+        self._lock = threading.Lock()
         self._requests: dict[Hashable, tuple[float, bool, bool]] = {}
         self._queued = 0
         self._running = 0
@@ -173,44 +179,47 @@ class DiffusionMetrics:
         self.running.labels(*self._labels).set(self._running)
 
     def enqueue(self, key: Hashable, *, is_warmup: bool, now: float | None = None):
-        self._requests[key] = (
-            time.monotonic() if now is None else now,
-            is_warmup,
-            False,
-        )
-        self._queued += 1
-        self._publish_depths()
+        with self._lock:
+            self._requests[key] = (
+                time.monotonic() if now is None else now,
+                is_warmup,
+                False,
+            )
+            self._queued += 1
+            self._publish_depths()
 
     def dispatch(self, key: Hashable):
-        state = self._requests.get(key)
-        if state is None or state[2]:
-            return
-        start, is_warmup, _ = state
-        self._requests[key] = (start, is_warmup, True)
-        self._queued -= 1
-        self._running += 1
-        self.queue_time.labels(*self._labels, str(is_warmup).lower()).observe(
-            max(0.0, time.monotonic() - start)
-        )
-        self._publish_depths()
+        with self._lock:
+            state = self._requests.get(key)
+            if state is None or state[2]:
+                return
+            start, is_warmup, _ = state
+            self._requests[key] = (start, is_warmup, True)
+            self._queued -= 1
+            self._running += 1
+            self.queue_time.labels(*self._labels, str(is_warmup).lower()).observe(
+                max(0.0, time.monotonic() - start)
+            )
+            self._publish_depths()
 
     def finish(self, key: Hashable, *, error: bool):
-        state = self._requests.pop(key, None)
-        if state is None:
-            return
-        start, is_warmup, dispatched = state
-        if dispatched:
-            self._running -= 1
-        else:
-            self._queued -= 1
-        labels = (
-            *self._labels,
-            "error" if error else "success",
-            str(is_warmup).lower(),
-        )
-        self.requests.labels(*labels).inc()
-        self.latency.labels(*labels).observe(max(0.0, time.monotonic() - start))
-        self._publish_depths()
+        with self._lock:
+            state = self._requests.pop(key, None)
+            if state is None:
+                return
+            start, is_warmup, dispatched = state
+            if dispatched:
+                self._running -= 1
+            else:
+                self._queued -= 1
+            labels = (
+                *self._labels,
+                "error" if error else "success",
+                str(is_warmup).lower(),
+            )
+            self.requests.labels(*labels).inc()
+            self.latency.labels(*labels).observe(max(0.0, time.monotonic() - start))
+            self._publish_depths()
 
     def observe_batch(self, size: int, stop_reason: str | None):
         reason = (stop_reason or "unspecified").partition(":")[0]
@@ -230,9 +239,12 @@ class DiffusionMetrics:
             for nickname in entry["nicknames"]
             if nickname
         }
-        self.lora_loaded.labels(*self._labels).set(len(status["loaded_adapters"]))
-        self.lora_modules.labels(*self._labels).set(len(active))
-        self.lora_adapters.labels(*self._labels).set(len(adapters))
-        self._observed_modules.update(active)
-        for module in self._observed_modules:
-            self.lora_module.labels(*self._labels, module).set(int(module in active))
+        with self._lock:
+            self.lora_loaded.labels(*self._labels).set(len(status["loaded_adapters"]))
+            self.lora_modules.labels(*self._labels).set(len(active))
+            self.lora_adapters.labels(*self._labels).set(len(adapters))
+            self._observed_modules.update(active)
+            for module in self._observed_modules:
+                self.lora_module.labels(*self._labels, module).set(
+                    int(module in active)
+                )
