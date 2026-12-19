@@ -7,7 +7,6 @@ MindIE calls are mocked; these tests do not establish native accuracy.
 import builtins
 import importlib
 import sys
-from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +14,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
+    AscendFAMetadata,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
 )
@@ -40,7 +42,6 @@ def backend(monkeypatch):
         torch, "npu", SimpleNamespace(get_soc_version=lambda: 260), raising=False
     )
     executors = []
-    dense_metadata = []
 
     def make_dense(**config):
         executor = SimpleNamespace(config=config)
@@ -58,23 +59,8 @@ def backend(monkeypatch):
         executors.append(executor)
         return executor
 
-    @dataclass
-    class DenseMetadata:
-        precision: str | None = None
-        fp8_fa_mode: str | None = "HIGH_PRECISION"
-        head_chunk_size: int = 4
-        qk_rotation: bool | None = None
-
-        def __post_init__(self):
-            dense_metadata.append(self)
-
     factory = Mock(side_effect=make_dense)
-    fa_backend = SimpleNamespace(
-        __name__="AscendFABackend",
-        get_impl_cls=lambda: factory,
-        get_metadata_cls=lambda: DenseMetadata,
-    )
-    monkeypatch.setattr(module, "AscendFABackend", fa_backend)
+    monkeypatch.setattr(module.AscendFABackend, "get_impl_cls", lambda: factory)
     laser_factory = Mock(side_effect=make_laser)
     laser_backend = SimpleNamespace(
         __name__="LaserAttentionBackend",
@@ -90,8 +76,6 @@ def backend(monkeypatch):
         module=module,
         sparse=vendor.sparse_attention,
         dense=factory,
-        dense_backend=fa_backend,
-        dense_metadata=dense_metadata,
         laser=laser_factory,
         executors=executors,
     )
@@ -287,6 +271,7 @@ def test_removed_aliases_are_rejected_even_with_canonical_options(backend, alias
     [(0, True), (9, True), (10, False), (47, False), (48, True), (49, True)],
 )
 def test_schedule_boundaries(backend, step, dense):
+    """Dense steps must pass valid Ascend FA metadata, including at step zero."""
     query = torch.zeros(1, 128, 2, 128)
     _impl(backend).forward(
         query,
@@ -296,6 +281,9 @@ def test_schedule_boundaries(backend, step, dense):
     )
     assert bool(backend.dense.call_count) == dense
     assert bool(backend.sparse.call_count) != dense
+    if dense:
+        metadata = backend.executors[0].forward.call_args.args[3]
+        assert metadata == AscendFAMetadata(precision="bf16")
 
 
 def test_dense_executor_uses_local_configuration_and_is_reused(backend):
@@ -316,17 +304,13 @@ def test_dense_executor_uses_local_configuration_and_is_reused(backend):
             _metadata(backend, video_spans=[], dense_kwargs=config),
         )
     backend.dense.assert_called_once()
-    assert len(backend.dense_metadata) == 1
     constructor_config = backend.executors[0].config
     assert constructor_config["quant_config"] is checkpoint_config
     assert set(config).isdisjoint(constructor_config)
     assert "attention_config" not in constructor_config
-    assert all(
-        getattr(backend.dense_metadata[0], name) == option
-        for name, option in config.items()
-    )
-    assert backend.executors[0].forward.call_args.args[3] is backend.dense_metadata[0]
-    assert backend.executors[0].forward.call_count == 2
+    first, second = backend.executors[0].forward.call_args_list
+    assert first.args[3] == AscendFAMetadata(**config)
+    assert second.args[3] is first.args[3]
     impl.forward(
         query,
         query,
@@ -334,6 +318,8 @@ def test_dense_executor_uses_local_configuration_and_is_reused(backend):
         _metadata(backend, video_spans=[], dense_kwargs={"precision": "bf16"}),
     )
     assert backend.dense.call_count == 2
+    metadata = backend.executors[1].forward.call_args.args[3]
+    assert metadata == AscendFAMetadata(precision="bf16")
     backend.sparse.assert_not_called()
 
 
@@ -390,7 +376,6 @@ def test_a2_a3_dense_defaults_to_public_laser_backend(backend, monkeypatch, soc)
     _impl(backend).forward(query, query, query, _metadata(backend, video_spans=[]))
     backend.laser.assert_called_once()
     backend.dense.assert_not_called()
-    assert not backend.dense_metadata
     assert backend.executors[0].forward.call_args.args[3] is None
 
 
@@ -421,27 +406,24 @@ def test_laser_rejects_unsupported_dense_configuration(backend, monkeypatch, con
     backend.dense.assert_not_called()
 
 
-@pytest.mark.parametrize("failure_point", ["lookup", "construction"])
+@pytest.mark.parametrize("failure_point", ["lookup", "build"])
 def test_dense_metadata_errors_propagate_without_delegate_or_cache(
     backend, monkeypatch, failure_point
 ):
-    metadata_cls = backend.dense_backend.get_metadata_cls()
-    get_metadata_cls = Mock(return_value=metadata_cls)
-    error = NotImplementedError("metadata lookup failed")
+    fa_backend = backend.module.AscendFABackend
     if failure_point == "lookup":
-        get_metadata_cls.side_effect = error
+        error = NotImplementedError("metadata builder lookup failed")
+        monkeypatch.setattr(fa_backend, "get_builder_cls", Mock(side_effect=error))
     else:
         error = ValueError("metadata construction failed")
-        get_metadata_cls.return_value = Mock(side_effect=error)
-    monkeypatch.setattr(backend.dense_backend, "get_metadata_cls", get_metadata_cls)
+        monkeypatch.setattr(
+            fa_backend.get_builder_cls(), "build", Mock(side_effect=error)
+        )
     query = torch.zeros(1, 128, 2, 128)
     impl = _impl(backend)
     with pytest.raises(type(error)) as raised:
         impl.forward(query, query, query, _metadata(backend, video_spans=[]))
     assert raised.value is error
-    get_metadata_cls.assert_called_once_with()
-    if failure_point == "construction":
-        get_metadata_cls.return_value.assert_called_once_with(precision="bf16")
     backend.dense.assert_not_called()
     backend.laser.assert_not_called()
     backend.sparse.assert_not_called()

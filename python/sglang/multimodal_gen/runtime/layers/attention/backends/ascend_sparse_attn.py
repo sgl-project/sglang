@@ -320,8 +320,8 @@ class AscendSparseAttentionImpl(AttentionImpl):
                     raise ValueError(
                         "Quantized dense attention does not support causal, cross-attention, or Ring/LSE"
                     )
-                metadata_cls = self._dense_backend.get_metadata_cls()
-                dense_metadata = metadata_cls(**config)
+                builder_cls = self._dense_backend.get_builder_cls()
+                dense_metadata = builder_cls().build(attention_backend_config=config)
             dense_impl = self._dense_backend.get_impl_cls()(**impl_args)
             self._dense_impl = dense_impl
             self._dense_metadata = dense_metadata
