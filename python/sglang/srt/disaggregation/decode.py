@@ -98,7 +98,11 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.schedule_batch import (
+    DecodePressure,
+    NextBatchPlan,
+    ScheduleBatch,
+)
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
@@ -135,6 +139,7 @@ from sglang.srt.mem_cache.capacity import (
 )
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
+    decode_retraction_strategy,
     finish_restore_kv_cache,
     kv_to_page_indices,
     match_kv_cache,
@@ -4265,17 +4270,32 @@ class SchedulerDisaggregationDecodeMixin:
             prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)
 
             # overlap + spec + grammar is unsupported (would desync DP ranks).
-            process_last_batch_early = self.should_process_last_batch_early(
-                self.last_batch
-            )
-            if process_last_batch_early:
+            if self.should_process_last_batch_early(self.last_batch):
                 pop_and_process()
 
             # Get the next batch to run
             with span("select_batch", self.forward_ct + 1):
-                plan = self.get_next_disagg_decode_batch_to_run(
-                    running_batch=self.running_batch
-                )
+                plan = self._try_select_disagg_decode_batch(self.running_batch)
+                if isinstance(plan, DecodePressure):
+                    # A live state slot may already have consumed the last
+                    # output. Commit its sample before choosing snapshot victims.
+                    processed = False
+                    if (
+                        self.inflight_steps
+                        and decode_retraction_strategy(
+                            self.token_to_kv_pool_allocator,
+                            get_disagg().disaggregation_decode_retraction_backup,
+                        )
+                        == "snapshot"
+                    ):
+                        assert len(self.inflight_steps) == 1
+                        pop_and_process()
+                        processed = True
+                    plan = self._resolve_disagg_decode_pressure(
+                        plan, result_processed=processed
+                    )
+                # Only an old step can be owed. The next push is for this turn.
+                process_after_launch = bool(self.inflight_steps)
                 self.running_batch = plan.running_batch
                 batch = plan.batch_to_run
                 batch = self.ngram_embedding_manager.prepare_for_forward(
@@ -4307,10 +4327,9 @@ class SchedulerDisaggregationDecodeMixin:
                 self._sched_idled = True
 
             # Process the last batch
-            if self.last_batch:
-                if not process_last_batch_early:
-                    pop_and_process()
-            elif batch is None:
+            if process_after_launch:
+                pop_and_process()
+            elif self.last_batch is None and batch is None:
                 self.on_idle()
 
             # Update last_batch
@@ -4333,11 +4352,20 @@ class SchedulerDisaggregationDecodeMixin:
 
         return GenerationBatchResult()
 
-    @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_decode_batch_to_run(
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
-        """Process prebuilt batch and schedule the next decode batch."""
+        """Serial and PP loops already processed the previous result for this slot."""
+        plan = self._try_select_disagg_decode_batch(running_batch)
+        if isinstance(plan, DecodePressure):
+            return self._resolve_disagg_decode_pressure(plan, result_processed=False)
+        return plan
+
+    @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
+    def _try_select_disagg_decode_batch(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> NextBatchPlan | DecodePressure:
+        """Admit prebuilt rows once, then stop on pressure before DP sync."""
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4364,13 +4392,26 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
-        # Schedule decode batch
-        if running_batch.is_empty():
-            ret = None
-        else:
-            running_batch = self.update_running_batch(running_batch)
-            ret = running_batch if not running_batch.is_empty() else None
+        updated = None
+        if not running_batch.is_empty():
+            updated = self._try_update_running_batch(running_batch)
+            if isinstance(updated, DecodePressure):
+                return updated
+        return self._finish_disagg_decode_plan(running_batch, updated)
 
+    @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
+    def _resolve_disagg_decode_pressure(
+        self: Scheduler, pressure: DecodePressure, *, result_processed: bool
+    ) -> NextBatchPlan:
+        updated = self._resolve_decode_pressure(
+            pressure, result_processed=result_processed
+        )
+        return self._finish_disagg_decode_plan(pressure.batch, updated)
+
+    def _finish_disagg_decode_plan(
+        self: Scheduler, running_batch: ScheduleBatch, updated: Optional[ScheduleBatch]
+    ) -> NextBatchPlan:
+        ret = updated if updated is not None and not updated.is_empty() else None
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)

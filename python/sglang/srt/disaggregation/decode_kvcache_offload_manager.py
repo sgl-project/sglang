@@ -297,6 +297,10 @@ class DecodeKVCacheOffloadManager:
     def drain_before_retraction(self):
         """Drain offloads, then refuse retraction on every rank if any rank still tracks a D2H copy."""
         self.check_offload_progress()
+        self.require_no_pending_offload()
+
+    def require_no_pending_offload(self):
+        """Check all peers before releasing pages still read by device copies."""
         cc = self.cache_controller
         # Retraction frees the device KV these copies read. Storage backups read only
         # host memory, so they do not count.

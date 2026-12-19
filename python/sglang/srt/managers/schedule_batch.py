@@ -2194,6 +2194,19 @@ def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
         return tuple(fields.get(name) for name in names)
 
 
+class DecodePressure(msgspec.Struct, frozen=True):
+    """Provisional capacity decision, valid only during this selection.
+
+    Processing a result may change both the live batch and the available KV.
+    Choose victims only after resolving that dependency.
+    """
+
+    batch: ScheduleBatch
+    initial_bs: int
+    kv_full: bool
+    forced: bool
+
+
 class NextBatchPlan(msgspec.Struct):
     batch_to_run: Optional[ScheduleBatch]
     running_batch: ScheduleBatch

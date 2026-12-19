@@ -270,6 +270,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.managers.schedule_batch import (
+    DecodePressure,
     NextBatchPlan,
     ScheduleBatch,
     retract_all,
@@ -6027,6 +6028,15 @@ class Scheduler(
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
+        update = self._try_update_running_batch(batch)
+        if isinstance(update, DecodePressure):
+            return self._resolve_decode_pressure(update, result_processed=False)
+        return update
+
+    def _try_update_running_batch(
+        self, batch: ScheduleBatch
+    ) -> ScheduleBatch | DecodePressure | None:
+        """Prepare once, defer (None), or stop before committing to retraction."""
         initial_bs = batch.batch_size()
 
         finishing_reqs = self._reqs_finishing_inflight(batch)
@@ -6045,76 +6055,46 @@ class Scheduler(
             batch.batch_is_full = False
             return None
 
-        # Check if decode out of memory
-        if kv_full_retract_flag or (
-            TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
-        ):
-            if self.decode_offload_manager is not None:
-                # Pending offload copies may still read the device KV that retraction frees.
-                self.decode_offload_manager.drain_before_retraction()
-            old_available_tokens = self.token_to_kv_pool_allocator.available_size()
-            old_ratio = self.new_token_ratio_tracker.current
-            mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
-            old_mamba_available = (
-                mamba_allocator.available_size()
-                if mamba_allocator is not None
-                else None
-            )
-            retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
-                batch=batch, request_retirer=self.request_retirer
-            )
-            new_available_tokens = self.token_to_kv_pool_allocator.available_size()
-            new_token_gained = new_available_tokens - old_available_tokens
-            mamba_num_gained = (
-                mamba_allocator.available_size() - old_mamba_available
-                if mamba_allocator is not None
-                else None
-            )
+        forced = TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
+        if kv_full_retract_flag or forced:
+            return DecodePressure(batch, initial_bs, kv_full_retract_flag, forced)
 
-            self.metrics_reporter.num_retracted_reqs = len(retracted_reqs)
-            if self.metrics_reporter.enable_metrics and len(retracted_reqs) > 0:
-                self.metrics_reporter.metrics_collector.increment_retracted_reqs(
-                    num_retracted_reqs=len(retracted_reqs),
-                    num_retracted_input_tokens=sum(
-                        len(r.origin_input_ids) for r in retracted_reqs
-                    ),
-                    num_retracted_output_tokens=sum(
-                        len(r.output_ids) for r in retracted_reqs
-                    ),
-                )
-            self.new_token_ratio_tracker.current = new_token_ratio
-            # 503: nothing resumes the request (no KV backup, no recompute).
-            num_unresumable = sum(
-                req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-                for req in reqs_to_abort
-            )
-            if self.metrics_reporter.enable_metrics and num_unresumable:
-                self.metrics_reporter.metrics_collector.increment_retraction_aborts(
-                    num_unresumable
-                )
-            for req in reqs_to_abort:
-                # retract_decode recorded the reason and freed any member rows.
-                self.request_retirer.abort_retracted(req, reason=req.to_finish)
+        self.new_token_ratio_tracker.decay_step()
+        return self._prepare_running_batch(batch, initial_bs)
 
-            msg_prefix = (
-                "KV cache pool is full. Retract requests. "
-                if kv_full_retract_flag
-                else "Testing retraction. "
-            )
-            msg_details = f"#retracted_reqs: {len(retracted_reqs)}, #new_tokens_gained: {new_token_gained}"
-            if mamba_num_gained is not None:
-                msg_details += f", #mamba_num_gained: {mamba_num_gained}"
-            if kv_full_retract_flag:
-                msg_details += (
-                    f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
-                )
-            logger.warning(msg_prefix + msg_details)
+    def _resolve_decode_pressure(
+        self, pressure: DecodePressure, *, result_processed: bool
+    ) -> ScheduleBatch:
+        batch = pressure.batch
+        if result_processed:
+            batch.filter_batch()
+            if batch.is_empty():
+                batch.batch_is_full = False
+                return batch
 
-            for req in retracted_reqs:
-                self._add_request_to_queue(req, is_retracted=True)
+        offload = self.decode_offload_manager
+        if offload is not None:
+            # Processing the previous result can submit new copies. Completed
+            # copies can in turn release the KV needed by the remaining rows.
+            offload.check_offload_progress()
+
+        kv_full = pressure.kv_full
+        if result_processed or offload is not None:
+            kv_full = not batch.check_decode_mem()
+
+        # retract_decode takes its first victim unconditionally for a multi-row
+        # batch. Recheck before entering it, even if the first check failed.
+        if kv_full or pressure.forced:
+            if offload is not None:
+                offload.require_no_pending_offload()
+            self._retract_running_batch(batch, kv_full)
         else:
             self.new_token_ratio_tracker.decay_step()
+        return self._prepare_running_batch(batch, pressure.initial_bs)
 
+    def _prepare_running_batch(
+        self, batch: ScheduleBatch, initial_bs: int
+    ) -> ScheduleBatch:
         if batch.batch_size() < initial_bs:
             batch.batch_is_full = False
 
@@ -6124,6 +6104,66 @@ class Scheduler(
         # Update batch tensors
         batch.prepare_for_decode()
         return batch
+
+    def _retract_running_batch(self, batch: ScheduleBatch, kv_full_retract_flag: bool):
+        old_available_tokens = self.token_to_kv_pool_allocator.available_size()
+        old_ratio = self.new_token_ratio_tracker.current
+        mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
+        old_mamba_available = (
+            mamba_allocator.available_size() if mamba_allocator is not None else None
+        )
+        retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
+            batch=batch, request_retirer=self.request_retirer
+        )
+        new_available_tokens = self.token_to_kv_pool_allocator.available_size()
+        new_token_gained = new_available_tokens - old_available_tokens
+        mamba_num_gained = (
+            mamba_allocator.available_size() - old_mamba_available
+            if mamba_allocator is not None
+            else None
+        )
+
+        self.metrics_reporter.num_retracted_reqs = len(retracted_reqs)
+        if self.metrics_reporter.enable_metrics and len(retracted_reqs) > 0:
+            self.metrics_reporter.metrics_collector.increment_retracted_reqs(
+                num_retracted_reqs=len(retracted_reqs),
+                num_retracted_input_tokens=sum(
+                    len(r.origin_input_ids) for r in retracted_reqs
+                ),
+                num_retracted_output_tokens=sum(
+                    len(r.output_ids) for r in retracted_reqs
+                ),
+            )
+        self.new_token_ratio_tracker.current = new_token_ratio
+        # 503: nothing resumes the request (no KV backup, no recompute).
+        num_unresumable = sum(
+            req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            for req in reqs_to_abort
+        )
+        if self.metrics_reporter.enable_metrics and num_unresumable:
+            self.metrics_reporter.metrics_collector.increment_retraction_aborts(
+                num_unresumable
+            )
+        for req in reqs_to_abort:
+            # retract_decode recorded the reason and freed any member rows.
+            self.request_retirer.abort_retracted(req, reason=req.to_finish)
+
+        msg_prefix = (
+            "KV cache pool is full. Retract requests. "
+            if kv_full_retract_flag
+            else "Testing retraction. "
+        )
+        msg_details = f"#retracted_reqs: {len(retracted_reqs)}, #new_tokens_gained: {new_token_gained}"
+        if mamba_num_gained is not None:
+            msg_details += f", #mamba_num_gained: {mamba_num_gained}"
+        if kv_full_retract_flag:
+            msg_details += (
+                f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
+            )
+        logger.warning(msg_prefix + msg_details)
+
+        for req in retracted_reqs:
+            self._add_request_to_queue(req, is_retracted=True)
 
     def record_batch_in_overlap(self, batch: ScheduleBatch):
         # FIXME(lsyin): hacky way to keep a reference to avoid GPU tensors being freed by torch GC
