@@ -24,17 +24,25 @@ from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutLayout,
     gdp_conv_dim,
+    resolve_sdsa_indexer_dtype,
+    sdsa_index_dtype,
     sdsa_index_head_dim,
 )
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (  # noqa: E402
+    NVFP4KVCacheMethod,
+)
+from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
+    NemotronShortcutForConditionalGeneration,
     NemotronShortcutGDPMixer,
     NemotronShortcutWideResidualConnection,
     _check_parallel_layout,
     _fp8_linear_scale_name,
+    _load_kv_cache_scale,
     gdp_in_proj_blocks,
     shard_gdp_rows,
 )
@@ -180,6 +188,34 @@ class TestSdsaGating(CustomTestCase):
         draft = _config(arch="NemotronShortcutForCausalLMMTP")
         self.assertIsNone(sdsa_index_head_dim(draft))
         self.assertIsInstance(get_linear_attn_config(draft)[1], NemotronShortcutLayout)
+
+    def test_index_keys_follow_the_indexer_projection(self):
+        # NVFP4 index keys when the checkpoint quantizes the indexer.
+        for quantized, dtype in ((True, "nvfp4"), (False, "bf16")):
+            config = _config()
+            self.assertEqual(
+                resolve_sdsa_indexer_dtype(config.text_config, quantized), dtype
+            )
+            self.assertEqual(sdsa_index_dtype(config), dtype)
+        explicit = _text_config(sdsa_indexer_dtype="bf16")
+        self.assertEqual(resolve_sdsa_indexer_dtype(explicit, True), "bf16")
+        with self.assertRaises(ValueError):
+            resolve_sdsa_indexer_dtype(_text_config(sdsa_indexer_dtype="fp8"), True)
+        # The pool must not be sized before the model has resolved it.
+        with self.assertRaises(AttributeError):
+            sdsa_index_dtype(_config())
+        with self.assertRaises(RuntimeError):
+            sdsa_index_dtype(_config(_text_config(sdsa_indexer_dtype="auto")))
+
+    def test_index_key_bytes(self):
+        # BF16: 128 values * 2 bytes; NVFP4: 64 packed bytes + 8 E4M3 scales.
+        for dtype, per_layer in (("bf16", 256), ("nvfp4", 72)):
+            self.assertEqual(
+                SdsaTokenToKVPool.sdsa_bytes_per_token(
+                    index_head_dim=128, index_dtype=dtype, num_layers=3
+                ),
+                3 * per_layer,
+            )
 
 
 HEADS, HOUSEHOLDER = 4, 3
@@ -433,6 +469,69 @@ CHECKPOINT_ROWS = {
     (4096, 3072): 28,
     (55, 1100): 37,
 }
+
+
+def _attention_only_model(attention_layer_ids, num_layers):
+    """The module path from the checkpoint's KV-scale names to each attention."""
+    layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(num_layers))
+    for layer_id in attention_layer_ids:
+        attn = torch.nn.Module()
+        attn.layer_id = layer_id
+        layers[layer_id].self_attn = torch.nn.Module()
+        layers[layer_id].self_attn.attn = attn
+    language_model = torch.nn.Module()
+    language_model.layers = layers
+    # The real model nesting, over stubs of the text stack and the LM head.
+    with (
+        patch(f"{_MODEL}.NemotronShortcutTextModel", return_value=language_model),
+        patch(f"{_MODEL}._check_parallel_layout"),
+        patch(f"{_MODEL}.get_parallel"),
+        patch(f"{_MODEL}.ParallelLMHead", return_value=torch.nn.Module()),
+        patch(f"{_MODEL}.LogitsProcessor", return_value=torch.nn.Module()),
+    ):
+        return NemotronShortcutForConditionalGeneration(
+            config=SimpleNamespace(
+                get_text_config=lambda: SimpleNamespace(vocab_size=8, hidden_size=8),
+                language_model_only=True,
+            ),
+        )
+
+
+class TestKvCacheScales(CustomTestCase):
+    def test_checkpoint_scales_reach_the_nvfp4_kv_cache(self):
+        scales = {
+            "model.language_model.layers.1.self_attn.k_proj.k_scale": 0.5,
+            "model.language_model.layers.1.self_attn.v_proj.v_scale": 0.25,
+            "model.language_model.layers.3.self_attn.k_proj.k_scale": 0.125,
+            "model.language_model.layers.3.self_attn.v_proj.v_scale": 2.0,
+        }
+        platform = SimpleNamespace(is_sm100=False)
+        for kv_cache_dtype, expected in (
+            ("nvfp4", {1: (0.5, 0.25), 3: (0.125, 2.0)}),
+            ("bf16", {1: (1.0, 1.0), 3: (1.0, 1.0)}),
+        ):
+            model = _attention_only_model([1, 3], num_layers=4)
+            with (
+                patch(
+                    f"{_MODEL}.get_model",
+                    return_value=SimpleNamespace(kv_cache_dtype=kv_cache_dtype),
+                ),
+                patch(
+                    "sglang.srt.layers.quantization.fp4_kv_cache_quant_method"
+                    ".get_platform",
+                    return_value=platform,
+                ),
+                # The inner model hides its layers without the prefill graph.
+                patch(f"{_MODEL}._prefill_graph_enabled", return_value=False),
+            ):
+                for name, value in scales.items():
+                    _load_kv_cache_scale(model, name, torch.tensor(value))
+                method = NVFP4KVCacheMethod(
+                    num_layers=4, device="cpu", native_scale_layout=False
+                )
+                method.load_scales_from_model(SimpleNamespace(model=model))
+            for layer_id, pair in expected.items():
+                self.assertEqual(method.get_bmm_scales(layer_id), pair)
 
 
 class TestImageRows(CustomTestCase):

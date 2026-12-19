@@ -130,17 +130,21 @@ class TestLogitSpaceRouting(CustomTestCase):
 _MODULE = "sglang.srt.layers.attention.sdsa_backend"
 
 
-def _runner(*, kv_dtype=torch.bfloat16, num_kv_heads=1):
+def _runner(*, kv_dtype=torch.bfloat16, num_kv_heads=1, index_topk=2048):
     model_config = SimpleNamespace(
         hf_config="hf_config",
         dtype=torch.bfloat16,
-        hf_text_config=SimpleNamespace(index_topk=2048),
+        head_dim=256,
+        hf_text_config=SimpleNamespace(index_topk=index_topk),
         get_num_kv_heads=lambda tp: num_kv_heads,
     )
+    pool = SdsaTokenToKVPool.__new__(SdsaTokenToKVPool)
+    pool.sdsa_index_dtype = "bf16"
     return SimpleNamespace(
         model_config=model_config,
         kv_cache_dtype=kv_dtype,
-        token_to_kv_pool=SdsaTokenToKVPool.__new__(SdsaTokenToKVPool),
+        device="cpu",
+        token_to_kv_pool=pool,
         req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(1, 4096)),
     )
 
@@ -187,6 +191,8 @@ class TestSdsaAttnBackendInit(CustomTestCase):
     def _init(self, runner):
         def base_init(backend, model_runner):
             backend.data_type = model_runner.kv_cache_dtype
+            backend.is_nvfp4_kvcache = backend.data_type == torch.float4_e2m1fn_x2
+            backend.is_xqa_impl = False
 
         with (
             patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
@@ -195,14 +201,53 @@ class TestSdsaAttnBackendInit(CustomTestCase):
                 return_value=SimpleNamespace(attn_tp_size=1),
             ),
         ):
-            sdsa_backend.SdsaAttnBackend(runner)
+            return sdsa_backend.SdsaAttnBackend(runner)
 
     def test_kv_cache_dtypes(self):
         self._init(_runner(kv_dtype=torch.float8_e4m3fn))
+        # NVFP4 is converted into FP8 pages, whole programs of top-512 or 2048;
+        # the row after the converted tokens is the zero row.
+        backend = self._init(_runner(kv_dtype=torch.float4_e2m1fn_x2))
+        self.assertEqual(
+            backend.nvfp4_workspace.kv.shape,
+            (sdsa_backend._NVFP4_CONVERTED_ROWS * 2048 + 1, 1, 1, 512),
+        )
+        with self.assertRaises(NotImplementedError):
+            self._init(_runner(kv_dtype=torch.float4_e2m1fn_x2, index_topk=1024))
         # The sparse path casts the query to E4M3 only.
         for kv_dtype in (torch.float8_e5m2, torch.uint8):
             with self.assertRaises(NotImplementedError):
                 self._init(_runner(kv_dtype=kv_dtype))
+
+    def test_nvfp4_union_groups_cover_rows_and_fit_the_workspace(self):
+        # A fresh prefill, a request with more keys than the workspace holds,
+        # and a single row; chunks of 5 rows clip the first two.
+        top_k, capacity, max_rows, chunk_rows = 4, 16, 3, 5
+        spans = [(0, 7, 1), (7, 4, 30), (11, 1, 5)]
+        chunks = sdsa_backend._plan_union_groups(
+            spans=spans,
+            chunk_rows=chunk_rows,
+            max_rows=max_rows,
+            top_k=top_k,
+            capacity=capacity,
+        )
+        self.assertEqual(len(chunks), 3)
+        covered = []
+        for c, launches in enumerate(chunks):
+            for groups in launches:
+                self.assertLessEqual(sum(g[1] for g in groups), max_rows)
+                self.assertLessEqual(
+                    sum(min(n * top_k, keys) for _, n, _, keys in groups), capacity
+                )
+                for start, n, request, keys in groups:
+                    first, rows, first_keys = spans[request]
+                    last = c * chunk_rows + start + n - 1
+                    # One request's rows; keys are its last row's causal keys.
+                    self.assertTrue(first <= last - n + 1 and last < first + rows)
+                    self.assertEqual(keys, first_keys + last - first)
+                    covered += range(last - n + 1, last + 1)
+        # Every row once, in order, so a launch's groups are contiguous rows.
+        self.assertEqual(covered, list(range(12)))
 
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.
@@ -226,6 +271,8 @@ def _launch_view(**overrides):
         speculative_num_steps=None,
         speculative_eagle_topk=None,
         speculative_num_draft_tokens=None,
+        kv_cache_dtype="auto",
+        speculative_draft_kv_cache_dtype=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -241,6 +288,7 @@ class TestLaunchDefaults(CustomTestCase):
         ckpt_quant="modelopt_mixed",
         model_type="nemotron4_text",
         env=None,
+        kv_cache_scheme=None,
         **flags,
     ):
         model_config = SimpleNamespace(
@@ -248,6 +296,9 @@ class TestLaunchDefaults(CustomTestCase):
                 model_type=model_type, num_nextn_predict_layers=2
             ),
             quantization=ckpt_quant,
+            hf_quant_config=(
+                {} if kv_cache_scheme is None else {"kv_cache_scheme": kv_cache_scheme}
+            ),
         )
         declared = {}
         environ = {} if env is None else {_PER_TOKEN: env}
@@ -310,6 +361,32 @@ class TestLaunchDefaults(CustomTestCase):
         )
         self.assertEqual(declared, {})
         self.assertEqual(self._apply(model_type="other"), ({}, None))
+
+    def test_nvfp4_kv_cache_follows_the_checkpoint(self):
+        nvfp4 = {"type": "float", "num_bits": 4}
+        for scheme in ("NVFP4", nvfp4):
+            declared, _ = self._apply(kv_cache_scheme=scheme)
+            self.assertEqual(declared["kv_cache_dtype"], "nvfp4")
+        # The checkpoint has no KV scales for the MTP head: its cache stays BF16.
+        declared, _ = self._apply(
+            kv_cache_scheme="NVFP4", speculative_algorithm="EAGLE"
+        )
+        self.assertEqual(declared["speculative_draft_kv_cache_dtype"], "bf16")
+        declared, _ = self._apply(kv_cache_dtype="nvfp4", speculative_algorithm="EAGLE")
+        self.assertEqual(declared["speculative_draft_kv_cache_dtype"], "bf16")
+        # Explicit KV dtypes, and FP8 checkpoints, are left alone.
+        for flags in (
+            dict(kv_cache_scheme="NVFP4", kv_cache_dtype="bf16"),
+            dict(kv_cache_scheme={"type": "float", "num_bits": 8}),
+        ):
+            declared, _ = self._apply(**flags)
+            self.assertNotIn("kv_cache_dtype", declared)
+        declared, _ = self._apply(
+            kv_cache_scheme="NVFP4",
+            speculative_algorithm="EAGLE",
+            speculative_draft_kv_cache_dtype="nvfp4",
+        )
+        self.assertNotIn("speculative_draft_kv_cache_dtype", declared)
 
     def test_nvfp4_experts_on_cutedsl_default_to_per_token(self):
         self.assertEqual(self._apply()[1], "True")
