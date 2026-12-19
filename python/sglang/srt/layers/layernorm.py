@@ -15,7 +15,7 @@
 
 import logging
 from functools import lru_cache
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -531,6 +531,18 @@ class RMSNorm(BaseFusedOp):
             out_dtype=orig_dtype,
             residual_dtype=torch.float32 if self.fp32_residual else orig_dtype,
         )
+
+    def _torch_compile_forward(self, num_tokens: int) -> Optional[Callable]:
+        # Keep forward_cuda (which dispatches to the fixed row-independent
+        # rms_norm_batch_invariant / fused_add_rms_norm_batch_invariant kernels)
+        # instead of switching to forward_native under torch.compile.
+        from sglang.srt.compilation.torch_compile_decoration import (
+            is_batch_invariant_compile,
+        )
+
+        if _is_cuda and is_batch_invariant_compile():
+            return None
+        return super()._torch_compile_forward(num_tokens=num_tokens)
 
     def fuse_input_quant(self, linear: nn.Module) -> None:
         """Fuse the static per-tensor FP8 input quantization of ``linear``, the
