@@ -24,6 +24,7 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -53,6 +54,8 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _use_aiter = use_aiter()
+_UNSET = object()
+_npu_situ_and_mul = _UNSET
 
 
 # The jit act-and-mul kernel requires the per-rank hidden size to be a
@@ -123,7 +126,7 @@ if _use_aiter:
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    npu_activation_ops = optional_npu_ops("activation")
 
 if is_mlu():
     import torch_mlu_ops
@@ -168,6 +171,8 @@ class SiluAndMul(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        if npu_activation_ops is None:
+            return self.forward_native(x)
         out = npu_activation_ops.swiglu(x)
         return out
 
@@ -226,9 +231,12 @@ class SituAndMul(BaseFusedOp):
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        from sgl_kernel_npu.operators.activation import situ_and_mul
-
-        return situ_and_mul(x)
+        global _npu_situ_and_mul
+        if _npu_situ_and_mul is _UNSET:
+            _npu_situ_and_mul = optional_npu_ops("activation", "situ_and_mul")
+        if _npu_situ_and_mul is None:
+            return self.forward_native(x)
+        return _npu_situ_and_mul(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward_native(x)
@@ -288,6 +296,8 @@ class GeluAndMul(BaseFusedOp):
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
+            return self.forward_native(x)
+        if npu_activation_ops is None:
             return self.forward_native(x)
         y_npu, gelu_npu = npu_activation_ops.geglu(
             x,
@@ -372,6 +382,8 @@ class QuickGELU(BaseFusedOp):
         return out
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        if npu_activation_ops is None:
+            return self.forward_native(x)
         return npu_activation_ops.fast_gelu(x)
 
     def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:

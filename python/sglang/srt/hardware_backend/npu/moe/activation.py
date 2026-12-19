@@ -4,6 +4,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
@@ -11,7 +12,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    npu_activation_ops = required_npu_ops("activation", feature="NPU MoE activation")
 
 
 # =============================================================================

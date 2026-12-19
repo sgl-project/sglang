@@ -7,8 +7,11 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
-from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
+from sglang.srt.mem_cache.pool_host._kvcacheio import (
+    require_kvcacheio_ops,
+)
 from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_preflight,
@@ -45,9 +48,15 @@ elif _is_xpu:
         transfer_kv_per_layer_direct_pf_lf,
     )
 if _is_npu:
-    from sgl_kernel_npu.operators.data_move import (
-        transfer_kv_all_layer_direct_lf_pf,
-        transfer_kv_per_layer_direct_pf_lf,
+    (transfer_kv_all_layer_direct_lf_pf, transfer_kv_per_layer_direct_pf_lf) = (
+        required_npu_ops(
+            "data_move",
+            (
+                "transfer_kv_all_layer_direct_lf_pf",
+                "transfer_kv_per_layer_direct_pf_lf",
+            ),
+            feature="HiCache host<->device KV transfer",
+        )
     )
 
 logger = logging.getLogger(__name__)

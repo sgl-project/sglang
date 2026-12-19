@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import torch
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.npu_ops import optional_npu_ops
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_emb,
@@ -48,21 +49,11 @@ if _is_cuda:
     from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
 
 if _is_npu:
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+    npu_rope_ops = optional_npu_ops("rope")
 
-    # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with
-    # `sgl_kernel_npu`. Older NPU CANN / sgl_kernel_npu builds may not include
-    # it. If we let the ImportError propagate, importing this module fails,
-    # which in turn causes `ModelRegistry` to silently skip every model that
-    # depends on it (and fall back to HF Transformers without quantisation
-    # awareness — see PR #22352). We tolerate the missing kernel so model
-    # loading still works; call sites must check for `None` and use the
-    # generic rope path. A warning is emitted so the missing kernel is
-    # visible in logs instead of being silently swallowed.
-    try:
-        from sgl_kernel_npu.operators.rope import fused_rope_qk_mqa
-    except ImportError:
-        fused_rope_qk_mqa = None
+    # Older wheels may only provide the generic RoPE operators.
+    fused_rope_qk_mqa = getattr(npu_rope_ops, "fused_rope_qk_mqa", None)
+    if npu_rope_ops is not None and fused_rope_qk_mqa is None:
         logger.warning(
             "sgl_kernel_npu.operators.rope.fused_rope_qk_mqa is unavailable; "
             "falling back to the generic rope implementation. Upgrade "
@@ -403,6 +394,8 @@ class RotaryEmbedding(BaseFusedOp):
                 )
             else:
                 return self.forward_native(positions, query, key, offsets)
+        if npu_rope_ops is None:
+            return self.forward_native(positions, query, key, offsets)
         if self.is_neox_style:
             rotary_mode = "half"
         else:

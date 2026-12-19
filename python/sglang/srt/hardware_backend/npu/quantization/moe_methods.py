@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
@@ -35,8 +36,8 @@ from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    npu_activation_ops = required_npu_ops("activation", feature="NPU MoE activation")
+    npu_quant_ops = required_npu_ops("quant", feature="NPU MoE quantization")
 
 logger = logging.getLogger(__name__)
 

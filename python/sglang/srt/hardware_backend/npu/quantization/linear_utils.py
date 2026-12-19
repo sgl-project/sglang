@@ -6,6 +6,7 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _dequant_e4m3fn_to_float32,
 )
@@ -13,7 +14,7 @@ from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    npu_quant_ops = required_npu_ops("quant", feature="NPU linear quantization")
 
 _NPU_ARCH35_MXFP8_BLOCK_SIZE = 32
 

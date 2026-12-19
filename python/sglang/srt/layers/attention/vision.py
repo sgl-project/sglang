@@ -13,6 +13,7 @@ from einops import rearrange
 from torch.nn.attention import SDPBackend
 
 from sglang._lazy_import import LazyImport
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
@@ -51,7 +52,9 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
+    fused_infer_attention_score = required_npu_ops(
+        "attention", "fused_infer_attention_score", feature="Vision attention"
+    )
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
