@@ -730,9 +730,9 @@ def _score_static_swaps(
     destinations = picks[current].T // local
     bound = static_rank_load_bound(slots, destinations, sources, ranks, per_rank=True)
     best = peak_gain(observed.peak, bound.max(1), observed.total, ranks)
-    # Only refine a passing exchange with one send and receive on every rank.
+    # A full pairing gives every rank a singleton to offer in a rotation.
     changed = np.flatnonzero(current != target)
-    if not best or ranks <= 2 or len(changed) != ranks:
+    if ranks <= 2 or len(changed) != ranks:
         return best
 
     # Undo the disjoint pairs in the load bound. Replica dispatch stays fixed,
@@ -741,18 +741,22 @@ def _score_static_swaps(
     # is also the destination of this rank's outgoing expert.
     incoming = inverse[current[changed], 0]
     bound += slots[:, changed].astype(np.int64) - slots[:, incoming]
-    mass = slots.sum(0).reshape(ranks, local)
+    # Sum the source histograms instead of scanning every recorded step again.
+    mass = sources.sum(0).reshape(ranks, local)
     load = mass.sum(1)
     steps = slots.reshape(len(slots), ranks, local).sum(2)
     single = (np.bincount(current)[current] == 1).reshape(ranks, local)
     excess = np.maximum(load - load.mean(), 0)
-    # Moving the hottest singleton can overshoot a small imbalance. Also
-    # try the singleton closest to each rank's excess over the mean.
-    hottest = np.where(single, mass, -1).argmax(1)
+    # Moving the hottest singleton can overshoot a small imbalance. If the
+    # pairs failed, only try to offload each rank's excess over the mean.
     closest = np.where(single, np.abs(mass - excess[:, None]), np.inf).argmin(1)
+    candidates = (closest,)
+    if best:
+        hottest = np.where(single, mass, -1).argmax(1)
+        candidates = (hottest, closest)
     winner = None
     rank_ids = np.arange(ranks)
-    for offsets in (hottest, closest):
+    for offsets in candidates:
         offered = rank_ids * local + offsets
         counts = slots[:, offered].astype(np.int64)
         # In the sum of squared loads, only the cross term between remaining
@@ -762,9 +766,19 @@ def _score_static_swaps(
             continue
         peak = (bound - counts + counts[:, take]).max(1)
         gain = peak_gain(observed.peak, peak, observed.total, ranks)
-        if gain > best:
-            best = gain
-            winner = offered, take
+        if gain <= best:
+            continue
+        if not best:
+            # This would add a migration. Require the same saving and P95
+            # checks in both halves so a short burst cannot carry the window.
+            mid = len(peak) // 2
+            if not all(
+                peak_gain(observed.peak[s], peak[s], observed.total[s], ranks)
+                for s in (slice(None, mid), slice(mid, None))
+            ):
+                continue
+        best = gain
+        winner = offered, take
     if winner is not None:
         offered, take = winner
         # Restore both sides of the original pairs before installing the cycle.

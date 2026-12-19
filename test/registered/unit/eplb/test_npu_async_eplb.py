@@ -421,39 +421,60 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         # Sum of peaks drops from 22 to 21 but P95 rises from 14/21 to 10/14.
         self.assertIsNone(plan([[0, 9, 5, 2, 5, 0], [0, 7, 1, 3, 3, 0]]))
 
-    def test_static_swap_replaces_two_pairs_with_a_three_rank_cycle(self):
+    def _plan_static_exchange(self, steps):
         from sglang.srt.eplb import expert_location as el
 
-        current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0]])
-        counts = torch.tensor(
-            [
-                [10, 3, 8, 7, 4, 5, 2, 11, 1, 2, 0, 3],
-                [9, 2, 4, 7, 5, 1, 6, 9, 8, 7, 2, 5],
-            ],
-            dtype=torch.int32,
-        )[:, None]
-        sources = torch.zeros(4, 1, 12, dtype=torch.long)
+        counts = torch.tensor(steps, dtype=torch.int32)[:, None]
+        size = counts.size(-1)
+        local = size // 4
+        current = torch.arange(size).view(1, size)
+        current[0, -1] = 0
+        sources = torch.zeros(4, 1, size, dtype=torch.long)
         sources[0, :, :-1] = counts[:, :, :-1].sum(0)
         sources[3, :, -1] = counts[:, :, -1].sum(0)
-        # A local-only primary plan triggers the single-row retry. Swapping
-        # (2, 4) and (7, 9) yields peaks 20 and 21. The cycle yields 16 and 18.
+        # Only permute local slots so the primary plan cannot lower rank load.
         target = current.clone()
-        target[0, [1, 2]] = target[0, [2, 1]]
-        inverse = torch.full((1, 11, 2), -1)
+        target[0, local : local + 2] = current[0, local : local + 2].flip(0)
+        inverse = torch.full((1, size - 1, 2), -1)
         inverse[0, :, 0] = target[0, :-1].argsort()
-        inverse[0, 0, 1] = 11
+        inverse[0, 0, 1] = size - 1
         with (
             patch.object(el, "_prefer_same_node_experts", return_value=False),
             patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
         ):
-            plan = plan_migration(
+            return plan_migration(
                 RecordedWindow(counts, sources),
                 current,
-                PlanningSpec(12, 3, None, 1, EplbAlgorithm.deepseek, "static"),
+                PlanningSpec(size, local, None, 1, EplbAlgorithm.deepseek, "static"),
                 4,
                 (0,),
-                num_logical_experts=11,
+                num_logical_experts=size - 1,
             )
+
+    def test_static_swap_retries_failed_pairs_only_for_sustained_savings(self):
+        steps = [
+            [0, 4, 1, 5, 1, 7, 5, 0],
+            [0, 3, 0, 4, 6, 6, 5, 0],
+            [0, 6, 4, 7, 7, 2, 3, 0],
+            [0, 6, 4, 6, 4, 3, 0, 0],
+        ]
+        # The pairs increase the sum of peaks from 41 to 43. The rotation
+        # saves one assignment in the first half and four in the second.
+        plan = self._plan_static_exchange(steps)
+        self.assertEqual(plan.physical_to_logical.tolist(), [[0, 1, 6, 3, 2, 5, 4, 0]])
+
+        # The same totals and P95 hide a regression from 19 to 20 in the first half.
+        steps[1], steps[2] = steps[2], steps[1]
+        self.assertIsNone(self._plan_static_exchange(steps))
+
+    def test_static_swap_replaces_two_pairs_with_a_three_rank_cycle(self):
+        # Swapping (2, 4) and (7, 9) yields peaks 20 and 21. The cycle yields 16 and 18.
+        plan = self._plan_static_exchange(
+            [
+                [10, 3, 8, 7, 4, 5, 2, 11, 1, 2, 0, 3],
+                [9, 2, 4, 7, 5, 1, 6, 9, 8, 7, 2, 5],
+            ]
+        )
         row = plan.physical_to_logical[0]
         self.assertEqual(row.tolist(), [0, 1, 9, 3, 4, 5, 6, 2, 8, 7, 10, 0])
         self.assertEqual(plan.logical_to_physical[0, 0].tolist(), [0, 11])
