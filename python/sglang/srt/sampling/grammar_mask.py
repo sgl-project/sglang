@@ -132,7 +132,9 @@ def _traverse_tree_dfs(
                 # Mask/matcher desync (e.g. a disagg retracted-request double-accept):
                 # clear the bit in the parent row and prune this branch instead of
                 # raising. The accept failed, so no rollback is owed for this node.
-                allocate_token_bitmask[parent_pos, word_idx] &= ~(1 << bit_idx)
+                # ~(1 << 31) overflows signed int32; use 0x7FFFFFFF for bit 31.
+                clear_mask = 0x7FFFFFFF if bit_idx == 31 else ~(1 << bit_idx)
+                allocate_token_bitmask[parent_pos, word_idx] &= clear_mask
                 curr = sibling
                 continue
             accepted_token = True
