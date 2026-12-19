@@ -171,6 +171,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             set_torch_compile_config()
 
         self.backend = resolve_decode_backend(self)
+        self._capture_fns: dict = {}
 
         with torch.device(model_runner.device):
             input_ids = torch.zeros((self.max_num_token,), dtype=torch.int64)
@@ -349,6 +350,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     def _replay_graph(self, shape_key, forward_batch):
         with self.model_context():
             return self.backend.replay(shape_key, forward_batch)
+
+    def run_in_capture(self, shape_key):
+        """Run the captured draft-extend body directly inside an outer CUDA graph capture."""
+        forward_batch, run_once = self._capture_fns[shape_key]
+        with (
+            self.model_context(),
+            forward_context(
+                ForwardContext(attn_backend=self.draft_extend_attn_backend),
+                forward_batch=forward_batch,
+            ),
+        ):
+            return run_once()
 
     def _draft_extend_shared_read_ends(self) -> SharedReadEnds:
         shared_read_ends = self._resolve_shared_read_ends(
@@ -586,6 +599,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 shape_key = self._make_graph_key(
                     bs, attention_variant=attention_variant
                 )
+                self._capture_fns[shape_key] = (forward_batch, run_once)
                 post_warmup_hook = getattr(
                     self.draft_extend_attn_backend,
                     "on_after_cuda_graph_warmup",
