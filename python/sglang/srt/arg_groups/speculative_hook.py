@@ -1750,6 +1750,12 @@ def _handle_ngram(server_args: ServerArgs) -> None:
             "Ngram speculative decoding only supports CUDA, CPU, XPU, or NPU devices."
         )
 
+    if cfg.speculative_ngram_max_bfs_breadth <= 0:
+        raise ValueError(
+            "--speculative-ngram-max-bfs-breadth must be positive, "
+            f"got {cfg.speculative_ngram_max_bfs_breadth}."
+        )
+
     _disable_overlap_schedule_for_cpu(server_args)
 
     if cfg.max_running_requests is None:
