@@ -1576,12 +1576,10 @@ class Req(ReqDllmMixin):
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False
 
-        # When using input_embeds, we cannot easily mix the original input embeddings
-        # with the newly generated output token IDs during re-prefill of retracted request.
-        # output_ids will have no use, but will lead to wrong size cache indexes.
-        # Therefore, we discard the generated output_ids and restart prefill and generation
-        # to ensure shape consistency in KV cache.
-        if self.input_embeds is not None:
+        # Re-prefill restarts generation for input_embeds because it cannot mix
+        # prompt embeddings and output token IDs. A KV backup resumes decoding
+        # instead, so it needs the same token history and sequence length.
+        if self.input_embeds is not None and self.kv.retraction_backup is None:
             self.output_ids = array("q")
             self.ignored_stop_token_len = None
             self.weight_version_events = truncate_weight_version_events(
