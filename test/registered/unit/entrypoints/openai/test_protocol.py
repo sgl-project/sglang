@@ -887,6 +887,53 @@ class TestAssistantToolCallNames(unittest.TestCase):
                 self.assertIn("'function.name' is required", str(ctx.exception))
 
 
+class TestDeepSeekPrefixCompletion(unittest.TestCase):
+    """The DeepSeek API spelling of prefix completion: a final assistant
+    message with `prefix: true` means continue_final_message."""
+
+    def _request(self, messages, **kwargs):
+        return ChatCompletionRequest(model="m", messages=messages, **kwargs)
+
+    def test_trailing_assistant_prefix_continues_the_message(self):
+        request = self._request(
+            [
+                {"role": "user", "content": "Please write quick sort code"},
+                {"role": "assistant", "content": "```python\n", "prefix": True},
+            ]
+        )
+        self.assertTrue(request.continue_final_message)
+        self.assertTrue(request.messages[-1].prefix)
+
+    def test_prefix_wins_over_an_explicit_continue_final_message(self):
+        request = self._request(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Sure,", "prefix": True},
+            ],
+            continue_final_message=False,
+        )
+        self.assertTrue(request.continue_final_message)
+
+    def test_prefix_false_or_absent_leaves_the_default(self):
+        for label, last in {
+            "false": {"role": "assistant", "content": "Sure,", "prefix": False},
+            "absent": {"role": "assistant", "content": "Sure,"},
+        }.items():
+            with self.subTest(case=label):
+                request = self._request([{"role": "user", "content": "hi"}, last])
+                self.assertFalse(request.continue_final_message)
+
+    def test_only_the_final_message_counts(self):
+        request = self._request(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Sure,", "prefix": True},
+                {"role": "user", "content": "go on"},
+            ]
+        )
+        self.assertFalse(request.continue_final_message)
+
+
 class TestThinkingObject(unittest.TestCase):
     MESSAGES = [{"role": "user", "content": "hi"}]
 
