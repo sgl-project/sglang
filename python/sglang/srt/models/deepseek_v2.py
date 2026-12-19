@@ -244,12 +244,14 @@ from sglang.srt.utils.aiter import (
     use_aiter,
     use_aiter_bpreshuffle_gfx95,
     use_aiter_gfx95,
+    use_aiter_gfx942,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
@@ -2578,6 +2580,14 @@ class DeepseekV2AttentionMLA(
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
+                if (
+                    _use_aiter_gfx942
+                    and is_glm_moe_dsa(config)
+                    and indexer_cls is not IndexerKPool
+                ):
+                    # MI300X, GLM-5.3 TP8, 100k keys: level at 250 rows, 3.6x at 6,000;
+                    # 64 is Kimi-K3's gfx950 value, not tuned below 250 rows
+                    self.indexer.tp_split_min_rows = 64
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
