@@ -20,6 +20,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
@@ -702,6 +703,8 @@ class DeepseekMLARocmForwardMixin:
         )
         q_lora = None
         topk_indices = None
+        # the fused DSA verify front stored this layer forward's latent KV (core skips it)
+        front_kv_stored = False
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -711,13 +714,20 @@ class DeepseekMLARocmForwardMixin:
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
             if self.should_run_indexer(prev_topk_indices):
-                topk_indices = self.indexer(
-                    x=hidden_states,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    layer_id=self.layer_id,
+                # the fused front may store the latent KV with the indexer prologue
+                front_kv = dsa_fused_front_hip.arm_front(
+                    self, forward_batch, latent_cache, k_nope
                 )
+                try:
+                    topk_indices = self.indexer(
+                        x=hidden_states,
+                        q_lora=q_lora,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        layer_id=self.layer_id,
+                    )
+                finally:
+                    front_kv_stored = dsa_fused_front_hip.disarm_front(self, front_kv)
             else:
                 topk_indices = maybe_capture_indexer_topk(
                     self.layer_id, prev_topk_indices
@@ -1027,6 +1037,7 @@ class DeepseekMLARocmForwardMixin:
             llama_4_scaling,
             q_nope if fuse_bmm_rope_cache else None,
             pack_q8_for_asm,
+            front_kv_stored,
         )
 
     def _applies_rope_in_prepare(
@@ -1077,8 +1088,15 @@ class DeepseekMLARocmForwardMixin:
         llama_4_scaling,
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
+        front_kv_stored: bool = False,
     ):
-        save_kv_cache = self.save_kv_cache
+        save_kv_cache = self.save_kv_cache and not front_kv_stored
+        # arm_front stores the KV only where the plain attn_mqa call below runs
+        assert not front_kv_stored or (
+            self.current_attention_backend == "dsa"
+            and self.rotary_emb is None
+            and self.dcp_size == 1
+        )
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
