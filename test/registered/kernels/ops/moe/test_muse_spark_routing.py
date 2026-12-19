@@ -6,7 +6,11 @@ import torch
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
-from sglang.kernels.ops.moe.muse_spark_routing import FusedMuseSparkRouting
+from sglang.kernels.ops.moe.muse_spark_routing import (
+    FusedMuseSparkRouting,
+    fused_muse_spark_routing,
+    pack_topk_ids_native,
+)
 from sglang.kernels.spec import KernelBackend
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -184,6 +188,240 @@ def test_post_expert_fallback_preserves_product_rounding(dtype):
     torch.testing.assert_close(out[0, 0], expected, rtol=0, atol=0)
     assert torch.isfinite(out).all()
     assert torch.count_nonzero(out[1]) == 0
+
+
+@pytest.mark.parametrize("topk", [3, 6, 8])
+@pytest.mark.parametrize("num_experts", [12, 64])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("multiplier", [None, 0.0, 1.5])
+@pytest.mark.parametrize("eps", [None, 1e-6])
+def test_fused_muse_spark_routing_dtypes_and_non_pow2_topk(
+    topk, num_experts, dtype, multiplier, eps
+):
+    """Direct fused_muse_spark_routing supports fp32/bf16/fp16, non-pow2 topk
+    and num_experts, and multiplier == 0.0."""
+    torch.manual_seed(0)
+    num_tokens = 16
+    bias = torch.linspace(-0.5, 0.5, num_experts, dtype=torch.float32, device="cuda")
+    op = FusedMuseSparkRouting(
+        expert_bias=bias,
+        route_scale=2.5,
+        router_output_multiplier=multiplier,
+        router_score_division_eps=eps,
+    )
+    logits = torch.randn(num_tokens, num_experts, dtype=dtype, device="cuda")
+    hidden = torch.empty(num_tokens, 1, device="cuda")
+
+    got_w, got_ids, got_packed = fused_muse_spark_routing(
+        logits,
+        bias,
+        topk=topk,
+        route_scale=2.5,
+        router_output_multiplier=multiplier,
+        router_score_division_eps=eps,
+    )
+    ref_w, ref_ids = op.forward_native(hidden, logits.float(), topk, True)
+
+    assert got_packed is None
+    assert torch.equal(got_ids, ref_ids)
+    torch.testing.assert_close(got_w, ref_w, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("topk", [3, 6, 8])
+@pytest.mark.parametrize("num_valid", [0, 3, 8])
+def test_non_pow2_topk_with_num_valid_tokens_and_packed(topk, num_valid):
+    """Padded rows (>= num_valid_tokens) work for non-power-of-two topk, emit
+    topk_id=-1 and packed=-1<<16, leave preallocated weights and trailing buffer
+    columns untouched, and match full packed words on valid rows including
+    experts remapped to -1."""
+    torch.manual_seed(1)
+    num_tokens, num_experts = 8, 20
+    logits = torch.randn(num_tokens, num_experts, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(num_experts, dtype=torch.float32, device="cuda")
+    local_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+    local_map[:10] = torch.arange(10, dtype=torch.int32, device="cuda")
+    num_valid_t = torch.tensor(num_valid, dtype=torch.int32, device="cuda")
+
+    weight_sentinel = 9.5
+    id_sentinel = 77
+    backing_w = torch.full(
+        (num_tokens, topk + 2), weight_sentinel, dtype=torch.float32, device="cuda"
+    )
+    backing_ids = torch.full(
+        (num_tokens, topk + 2), id_sentinel, dtype=torch.int32, device="cuda"
+    )
+
+    got_w, got_ids, got_packed = fused_muse_spark_routing(
+        logits,
+        bias,
+        topk=topk,
+        route_scale=1.75,
+        router_score_division_eps=1e-6,
+        topk_weights=backing_w,
+        topk_ids=backing_ids,
+        local_expert_mapping=local_map,
+        num_valid_tokens=num_valid_t,
+        want_packed=True,
+    )
+    op = FusedMuseSparkRouting(
+        expert_bias=bias,
+        route_scale=1.75,
+        router_score_division_eps=1e-6,
+    )
+    op.set_local_expert_mapping(local_map)
+    op.set_num_valid_tokens(num_valid_t)
+    ref_w, ref_ids, _ = op.forward_native(
+        torch.empty(num_tokens, 1, device="cuda"),
+        logits.float(),
+        topk,
+        True,
+        want_packed=True,
+    )
+
+    assert got_packed is not None
+    assert torch.equal(got_ids, ref_ids)
+    assert (backing_ids[:, topk:] == id_sentinel).all()
+    assert (backing_w[:, topk:] == weight_sentinel).all()
+    if num_valid > 0:
+        torch.testing.assert_close(
+            got_w[:num_valid], ref_w[:num_valid], atol=1e-4, rtol=1e-4
+        )
+        expected_packed_valid = pack_topk_ids_native(
+            ref_ids[:num_valid], got_w[:num_valid]
+        )
+        assert torch.equal(got_packed[:num_valid], expected_packed_valid)
+    if num_valid < num_tokens:
+        assert (got_ids[num_valid:] == -1).all()
+        assert (got_packed[num_valid:] == (-1 << 16)).all()
+        assert (got_w[num_valid:] == weight_sentinel).all()
+
+
+@pytest.mark.parametrize("backend", [KernelBackend.TRITON, KernelBackend.JIT])
+@pytest.mark.parametrize("topk", [6, 8])
+@pytest.mark.parametrize("eps", [None, 0.0])
+def test_zero_score_sum_returns_zero_without_nan(backend, topk, eps):
+    """Underflowing sigmoid scores (score_sum == 0) emit 0.0, not NaN, across
+    both Triton and CUDA JIT backends."""
+    num_tokens, num_experts = 4, 64
+    logits = torch.full(
+        (num_tokens, num_experts), -100.0, dtype=torch.float32, device="cuda"
+    )
+    bias = torch.arange(num_experts, dtype=torch.float32, device="cuda") * 0.01
+    hidden = torch.empty(num_tokens, 1, device="cuda")
+    op = FusedMuseSparkRouting(
+        expert_bias=bias,
+        route_scale=2.0,
+        router_score_division_eps=eps,
+    )
+
+    ref_w, ref_ids, ref_packed = op.forward_native(
+        hidden, logits, topk, True, want_packed=True
+    )
+    got_w, got_ids, got_packed = op(
+        hidden, logits, topk, True, want_packed=True, backend=backend
+    )
+
+    assert torch.isfinite(ref_w).all()
+    assert torch.equal(ref_w, torch.zeros_like(ref_w))
+    assert torch.isfinite(got_w).all()
+    assert torch.equal(got_w, torch.zeros_like(got_w))
+    assert torch.equal(got_ids, ref_ids)
+    assert torch.equal(got_packed, ref_packed)
+
+
+@pytest.mark.parametrize("backend", [KernelBackend.TRITON, KernelBackend.JIT])
+@pytest.mark.parametrize("topk", [6, 8])
+def test_negative_mapped_expert_packed_word_parity(backend, topk):
+    """Valid tokens whose selected experts map to -1 under EP must zero the
+    packed bf16 weight bits consistently across native, Triton, and JIT."""
+    torch.manual_seed(7)
+    num_tokens, num_experts = 8, 64
+    logits = torch.randn(num_tokens, num_experts, dtype=torch.float32, device="cuda")
+    bias = torch.randn(num_experts, dtype=torch.float32, device="cuda")
+    # Map odd experts to -1 so valid rows contain both local and non-local ids.
+    local_map = torch.where(
+        torch.arange(num_experts, device="cuda") % 2 == 0,
+        torch.arange(num_experts, device="cuda", dtype=torch.int32) // 2,
+        torch.full((num_experts,), -1, dtype=torch.int32, device="cuda"),
+    )
+    hidden = torch.empty(num_tokens, 1, device="cuda")
+    op = FusedMuseSparkRouting(
+        expert_bias=bias,
+        route_scale=2.5,
+        router_score_division_eps=1e-6,
+    )
+    op.set_local_expert_mapping(local_map)
+
+    ref_w, ref_ids, ref_packed = op.forward_native(
+        hidden, logits, topk, True, want_packed=True
+    )
+    got_w, got_ids, got_packed = op(
+        hidden, logits, topk, True, want_packed=True, backend=backend
+    )
+
+    assert (got_ids == -1).any()
+    assert torch.equal(got_ids, ref_ids)
+    torch.testing.assert_close(got_w, ref_w, rtol=1e-5, atol=1e-6)
+    expected_packed = pack_topk_ids_native(ref_ids, got_w)
+    assert torch.equal(got_packed, expected_packed)
+    assert (got_packed[got_ids < 0] == (-1 << 16)).all()
+
+
+@pytest.mark.parametrize("topk", [6, 8])
+def test_bf16_multiplier_near_cutoff_parity(topk):
+    """Native, forward_triton, and direct BF16 fused_muse_spark_routing must
+    agree on expert selection near a top-k cutoff when router_output_multiplier
+    is set (cast to fp32 before multiplying)."""
+    num_experts = 16
+    logits = torch.full((1, num_experts), -10.0, dtype=torch.bfloat16, device="cuda")
+    bias = torch.zeros(num_experts, dtype=torch.float32, device="cuda")
+    # Fill topk - 1 strictly descending guaranteed winners well above the cutoff.
+    logits[0, : topk - 1] = torch.linspace(
+        6.0, 4.0, topk - 1, dtype=torch.bfloat16, device="cuda"
+    )
+    # Candidate A: bf16(1.0078125) * 0.75 = 0.755859375 in fp32 (sigmoid ~ 0.680454)
+    # vs bf16(0.7578125) if multiplied before casting (sigmoid ~ 0.680878).
+    # Competing Candidate B sits at biased score 0.68065 between the two.
+    logits[0, topk - 1] = torch.tensor(1.0078125, dtype=torch.bfloat16, device="cuda")
+    logits[0, topk] = torch.tensor(0.0, dtype=torch.bfloat16, device="cuda")
+    bias[topk] = 0.68065 - 0.5  # sigmoid(0.0) + bias = 0.68065
+
+    op = FusedMuseSparkRouting(
+        expert_bias=bias,
+        route_scale=2.5,
+        router_output_multiplier=0.75,
+        router_score_division_eps=1e-6,
+    )
+    hidden = torch.empty(1, 1, device="cuda")
+    ref_w, ref_ids = op.forward_native(hidden, logits, topk, True)
+    triton_w, triton_ids = op(hidden, logits, topk, True, backend=KernelBackend.TRITON)
+    direct_w, direct_ids, _ = fused_muse_spark_routing(
+        logits,
+        bias,
+        topk=topk,
+        route_scale=2.5,
+        router_output_multiplier=0.75,
+        router_score_division_eps=1e-6,
+    )
+
+    # Under fp32 multiply-after-cast, Candidate B (0.68065) beats Candidate A (~0.68045).
+    assert ref_ids[0, topk - 1].item() == topk
+    assert torch.equal(triton_ids, ref_ids)
+    assert torch.equal(direct_ids, ref_ids)
+    torch.testing.assert_close(triton_w, ref_w, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(direct_w, ref_w, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("topk", [6, 8])
+def test_empty_batch_returns_empty(topk):
+    gating_output = torch.empty((0, 16), dtype=torch.bfloat16, device="cuda")
+    bias = torch.zeros(16, dtype=torch.float32, device="cuda")
+    got_w, got_ids, got_packed = fused_muse_spark_routing(
+        gating_output, bias, topk=topk, route_scale=1.0, want_packed=True
+    )
+    assert got_w.shape == (0, topk)
+    assert got_ids.shape == (0, topk)
+    assert got_packed is not None and got_packed.shape == (0, topk)
 
 
 if __name__ == "__main__":
