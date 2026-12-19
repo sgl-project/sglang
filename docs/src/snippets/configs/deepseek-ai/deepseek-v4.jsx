@@ -2388,14 +2388,18 @@ sgl-eval run mmmu_pro \\
     },
     // ====================================================================
     // MI355X + FP4 — Pro Official (0813)
-    // Bundled DSpark head. Low-latency is TP-only + DSPARK; balanced /
-    // high-throughput stay target-only in the Deploy panel (DP Attention).
+    // Bundled DSpark head. Low-latency is TP-only + DSPARK on the AMD monokernel
+    // (one user: cookbook §3.6); balanced / high-throughput stay target-only in
+    // the Deploy panel (DP Attention).
     // The DP + DSpark agentic path is documented in cookbook §3.7.
     // ====================================================================
     {
       match: { hw: "mi355x", variant: "pro-official", quant: "fp4", strategy: "low-latency", nodes: "single" },
-      verified: false,
-      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0"],
+      // Run end to end as generated, on a development image with the plugin of
+      // sgl-amd-mono#341: "verified" once a released image carries the plugin.
+      verificationStatus: "in-progress",
+      // The monokernel refuses a server without SGLANG_DSV4_UNIFIED_KV_FP8=1.
+      env: ["SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1", "SGLANG_DSV4_UNIFIED_KV_FP8=1", "SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -2410,6 +2414,9 @@ sgl-eval run mmmu_pro \\
         "--kv-cache-dtype fp8_e4m3",
         "--chunked-prefill-size 16384",
         "--speculative-algorithm DSPARK",
+        // The monokernel's verify step is 7 tokens a request: a block of 6 and the anchor.
+        "--speculative-dspark-block-size 6",
+        "--enable-amd-monokernel",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
