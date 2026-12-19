@@ -15,6 +15,7 @@
 
 import logging
 import math
+from functools import cache, partial
 from typing import Optional
 
 import torch
@@ -23,7 +24,8 @@ import torch.nn.functional as F
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
+from sglang.kernels.jit import warmup
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -33,7 +35,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel, publish_role
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel, publish_role
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
@@ -65,10 +67,21 @@ _jit_act_max_vec_bytes: Optional[int] = None
 
 
 def _jit_act_supported(out: torch.Tensor) -> bool:
+    return _jit_act_width_supported(out.shape[-1], out.dtype)
+
+
+def _jit_act_width_supported(width: int, dtype: torch.dtype) -> bool:
     global _jit_act_max_vec_bytes
     if _jit_act_max_vec_bytes is None:
         _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
-    return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
+    return width % (_jit_act_max_vec_bytes // dtype.itemsize) == 0
+
+
+@cache
+def _silu_warmup_builder(dtype: torch.dtype):
+    from sglang.kernels.ops.activation.activation import activation_module
+
+    return partial(activation_module, dtype, fast_math=True)
 
 
 if _is_cuda:
@@ -92,7 +105,9 @@ if _is_cuda:
     def _act_and_mul(jit_fn, sgl_fn, input: torch.Tensor, out=None) -> torch.Tensor:
         if out is None:
             out = input.new_empty(*input.shape[:-1], input.shape[-1] // 2)
-        (jit_fn if _jit_act_supported(out) else sgl_fn)(input, out)
+        (jit_fn if _jit_act_width_supported(out.shape[-1], out.dtype) else sgl_fn)(
+            input, out
+        )
         return out
 
     def silu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
@@ -141,6 +156,20 @@ class SiluAndMul(BaseFusedOp):
             self._forward_method = self.forward_native
         elif _use_aiter and envs.SGLANG_OPT_USE_AITER_SILU_MUL.get():
             self._forward_method = self.forward_aiter
+
+    def prewarm(self, width: int, dtype: torch.dtype) -> None:
+        """Queue the CUDA module when the MLP knows its activation shape and dtype."""
+        if (
+            not _is_cuda
+            or publish_role() != "scheduler"
+            or get_device().device != "cuda"
+            or dtype not in (torch.float16, torch.bfloat16)
+            or get_fused_op_backend() is not None
+        ):
+            return
+        forward = self._forward_method or self._resolve_forward_method()
+        if forward == self.forward_cuda and _jit_act_width_supported(width, dtype):
+            warmup.submit(_silu_warmup_builder(dtype))
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2

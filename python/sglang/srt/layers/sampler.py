@@ -791,6 +791,33 @@ class Sampler(nn.Module):
             logprob_result.write_output_to(logits_output)
 
 
+def _uses_builtin_sampler(backend: Optional[str]) -> bool:
+    return backend not in _CUSTOM_SAMPLER_FACTORIES and (
+        backend is None or backend in BUILT_IN_SAMPLING_BACKENDS
+    )
+
+
+def prewarm_sampling_argmax(model_runner) -> None:
+    """Queue the fp32 JIT argmax module used by the built-in greedy sampler."""
+    if (
+        not is_cuda()
+        or model_runner.device != "cuda"
+        or not model_runner.model_config.is_generation
+    ):
+        return
+    if not _uses_builtin_sampler(get_exec().kernel.sampling_backend):
+        return
+    from sglang.kernels.jit import warmup
+    from sglang.kernels.ops.sampling.argmax_jit import (
+        argmax_vector_bytes,
+        argmax_warmup_builder,
+    )
+
+    if not argmax_vector_bytes(model_runner.model_config.vocab_size, torch.float32):
+        return
+    warmup.submit(argmax_warmup_builder(torch.float32))
+
+
 def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> None:
     """Register a custom sampler factory for a backend string."""
 
@@ -819,7 +846,7 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
             )
         return sampler
 
-    if backend is None or backend in BUILT_IN_SAMPLING_BACKENDS:
+    if _uses_builtin_sampler(backend):
         return Sampler()
 
     raise ValueError(

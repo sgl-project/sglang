@@ -380,6 +380,11 @@ class DeepseekV2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        if quant_config is None and swiglu_limit is None:
+            self.act_fn.prewarm(
+                self.gate_up_proj.output_size_per_partition // 2,
+                self.gate_up_proj.params_dtype,
+            )
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
