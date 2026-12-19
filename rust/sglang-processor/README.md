@@ -370,13 +370,21 @@ Chat splits reasoning with `think/`, and serves only the parser names
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
 (`openai/chat/tools.rs`), and the model's array comes back as `content`,
-as SGLang returns it without a parser. DeepSeek-V4 and V4.1, under their own
-encoding spec, reasoning parser and tool-call parser, constrain a forced call
-or strict tools by xgrammar's `deepseek_v4` / `deepseek_v4_1` model tag
-(`openai/tag/deepseek.rs`, over the xgrammar formats in
-`openai/tag/mod.rs`). A forced call or strict tools under any other
+as SGLang returns it without a parser. A forced call or strict tools are
+constrained by an xgrammar model tag (over the formats in `openai/tag/mod.rs`)
+under two tool-call parsers: DeepSeek-V4 and V4.1, under their own encoding
+spec, reasoning parser and tool-call parser, by `deepseek_v4` /
+`deepseek_v4_1` (`openai/tag/deepseek.rs`), and `qwen3_coder` under a chat
+template by `qwen_3_coder` (`openai/tag/qwen3_coder.rs`), whose think-token
+excludes are dropped under a reasoning parser as `serving_chat` drops them.
+Their output is parsed as under `auto`. A tag is `Unsupported` where Python
+builds none and falls back: tools xgrammar reads as builtins (a `type` other
+than `function`, `parameters` that are no object), a named choice matching
+several tools, and parameters with `$ref`s into their root structure, which
+Python localizes first. A forced call or strict tools under any other
 tool-call parser or chat encoding spec, and tool schemas with definitions
-nested below their root, are `Unsupported`.
+nested below their root, are `Unsupported`. The tags model only the engine's
+default `SGLANG_TOOL_STRICT_LEVEL`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>
