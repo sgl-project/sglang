@@ -1261,3 +1261,49 @@ def check_two_batch_overlap(server_args: Any):
             "(moe_a2a_backend='none'), attention DP (--attn-dp-size) is required "
             "(DeepSeek-V4 non-EP DP TBO path)."
         )
+
+
+def validate_interactive_reserved_running_slots(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    reserved = cfg.interactive_reserved_running_slots
+    if reserved < 0:
+        raise ValueError(
+            f"--interactive-reserved-running-slots must be >= 0, got {reserved}"
+        )
+    if cfg.interactive_slot_max_uncached_tokens <= 0:
+        raise ValueError(
+            "--interactive-slot-max-uncached-tokens must be positive, got "
+            f"{cfg.interactive_slot_max_uncached_tokens}"
+        )
+    if cfg.interactive_slot_max_new_tokens <= 0:
+        raise ValueError(
+            "--interactive-slot-max-new-tokens must be positive, got "
+            f"{cfg.interactive_slot_max_new_tokens}"
+        )
+    if reserved == 0:
+        return
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "--interactive-reserved-running-slots is not supported with "
+            f"--disaggregation-mode={cfg.disaggregation_mode!r}"
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--interactive-reserved-running-slots is not supported with "
+            "pipeline parallelism (--pp-size > 1)"
+        )
+    if cfg.enable_priority_scheduling:
+        raise ValueError(
+            "--interactive-reserved-running-slots is not supported with "
+            "--enable-priority-scheduling"
+        )
+    if cfg.max_running_requests is not None:
+        dp_size = max(1, cfg.attn_dp_size)
+        per_rank_max = max(1, cfg.max_running_requests // dp_size)
+        per_rank_reserved = max(1, reserved // dp_size)
+        if per_rank_reserved >= per_rank_max:
+            raise ValueError(
+                "--interactive-reserved-running-slots must leave at least 1 "
+                f"ordinary running slot per rank (got per-rank reserved="
+                f"{per_rank_reserved} >= max_running_requests={per_rank_max})"
+            )

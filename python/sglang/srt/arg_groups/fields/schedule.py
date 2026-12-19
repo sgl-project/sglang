@@ -55,6 +55,37 @@ class Schedule(msgspec.Struct):
         "changed at runtime through /set_internal_state, where null lifts it. "
         "None means no extra cap. Not supported with pipeline parallelism.",
     ] = None
+    interactive_reserved_running_slots: A[
+        int,
+        "Opt-in number of running-request slots (global, split across attention-DP "
+        "ranks like --max-running-requests) reserved inside the admission cap for "
+        "short or high-prefix-reuse interactive requests. Ordinary requests fill "
+        "up to max(1, admission_cap - reserved_slots); once reached, only "
+        "interactive requests may occupy the remaining reserved slots. Set to 0 "
+        "to disable (default). Not supported with pipeline parallelism, "
+        "disaggregated serving, or priority scheduling.",
+    ] = 0
+    interactive_slot_max_uncached_tokens: A[
+        int,
+        Arg(
+            help=(
+                "Maximum post-match uncached prompt tokens for a request to "
+                "qualify for --interactive-reserved-running-slots (default: 8192). "
+                "Short requests up to this total length also require bounded "
+                "output (<= --interactive-slot-max-new-tokens); longer multi-turn "
+                "requests qualify when uncached tokens fit within this bound and "
+                "at least 80% of the prompt (>= 1024 cached tokens) is prefix-cached."
+                + f"\n\n{human_readable_int.__doc__}"
+            ),
+            type_parser=human_readable_int,
+        ),
+    ] = 8192
+    interactive_slot_max_new_tokens: A[
+        int,
+        "Maximum max_new_tokens for a short request (prompt length <= "
+        "--interactive-slot-max-uncached-tokens) to qualify for "
+        "--interactive-reserved-running-slots (default: 512).",
+    ] = 512
     # Recorded by the cache hook from the raw input: a value resolved for the model
     # (DeepSeek-V4's default) leaves it False.
     _max_running_requests_explicitly_set: A[
