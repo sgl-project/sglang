@@ -300,7 +300,9 @@ class OpenAIServingEmbedding(OpenAIServingBase):
 
         return EmbeddingResponse(
             data=embedding_objects,
-            model=self.tokenizer_manager.model_path,
+            # The identity the server answers under, not the raw model path
+            # (a connector URL would leak its credentials into every response).
+            model=self.tokenizer_manager.served_model_name,
             usage=UsageInfo(
                 prompt_tokens=prompt_tokens,
                 total_tokens=prompt_tokens,
