@@ -14,9 +14,15 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+    draft_splitk,
+    draft_splitk_applies,
+)
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
+    score_edges_triton,
+    score_edges_triton_applies,
     selector_walk_triton,
 )
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
@@ -25,6 +31,7 @@ from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -92,6 +99,9 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
+# gfx950 SGLANG_ROCM_MUSE_TRITON_LMHEAD: the draft's decode-width context KV projection and fc slice on the split-K
+# Triton GEMM (lmhead_splitk_fp32.DRAFT_SPLITK) instead of hipBLASLt.
+_TRITON_DRAFT_GEMM = _is_gfx95 and envs.SGLANG_ROCM_MUSE_TRITON_LMHEAD.get()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
@@ -564,7 +574,14 @@ class DFlashAttention(nn.Module):
             bias = (
                 self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
             )
-            kv = F.linear(hidden_states, weight, bias)
+            if (
+                _TRITON_DRAFT_GEMM
+                and bias is None
+                and draft_splitk_applies(hidden_states, weight)
+            ):
+                kv = draft_splitk(hidden_states, weight)
+            else:
+                kv = F.linear(hidden_states, weight, bias)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
         else:
             # Fallback: compute full QKV and discard Q (keeps compatibility with quantized weights).
@@ -1632,10 +1649,20 @@ class DFlashDraftModel(nn.Module):
         parallel = get_parallel()
         rows = weight.shape[0] // parallel.tp_size
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
-        if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
+        staged = decode_gathers.staging_view(
+            target_hidden.shape[0], rows, target_hidden.dtype
+        )
+        if _TRITON_DRAFT_GEMM and draft_splitk_applies(target_hidden, shard):
+            y = draft_splitk(target_hidden, shard, out=staged)
+        elif muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
+        elif staged is not None and target_hidden.dim() == 2:
+            # The slice lands where the column gather reads it (no staging copy).
+            y = torch.mm(target_hidden, shard.t(), out=staged)
         else:
             y = F.linear(target_hidden, shard)
+        if (gathered := decode_gathers.gather_columns(y)) is not None:
+            return gathered
         return parallel.tp_group.all_gather(y, dim=-1)
 
     @torch.no_grad()
@@ -2096,10 +2123,32 @@ class CandidateSelector(nn.Module):
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        w = self.hidden_projection.weight
+        flat = (
+            hidden_states.view(-1, hidden_states.shape[-1])
+            if hidden_states.is_contiguous()
+            else None
+        )
+        if _TRITON_DRAFT_GEMM and flat is not None and draft_splitk_applies(flat, w):
+            hidden = draft_splitk(flat, w).view(*hidden_states.shape[:-1], w.shape[0])
+        else:
+            hidden = self.hidden_projection(hidden_states)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
+        if score_edges_triton_applies(
+            self.predecessor_codebook, candidate_ids, hidden, self.top_k
+        ):
+            # One launch instead of three Inductor kernels and a batched GEMM; bitwise equal.
+            return score_edges_triton(
+                predecessor_table=self.predecessor_codebook,
+                successor_table=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                hidden=hidden,
+                anchor_token_ids=anchor_token_ids,
+                top_k=self.top_k,
+            )
         return _score_edges(
             predecessor_table=self.predecessor_codebook,
             successor_table=self.successor_codebook,

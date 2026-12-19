@@ -251,6 +251,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         super().__init__()
         self.quant_config = quant_config
         self.output_dtype = output_dtype
+        # A model may install a lookup that returns the all-reduced rows of a 1-D id tensor directly (each row read
+        # from the rank that owns it, e.g. srt/layers/communication/muse_spark_peer_embedding.py).
+        self.peer_lookup = None
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
@@ -533,6 +536,13 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        if (
+            self.peer_lookup is not None
+            and input_.dim() == 1
+            and not self.use_attn_tp_group
+            and not get_attn_tp_context().input_scattered
+        ):
+            return self.peer_lookup(input_)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

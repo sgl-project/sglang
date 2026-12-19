@@ -45,6 +45,8 @@ _TRITON_KERNELS = [
     ("acceptance_estimator", "refit_acceptance"),
     ("reconstruct_tree", "reconstruct_indices_from_tree_mask_triton"),
     ("reconstruct_tree", "reconstruct_indices_from_tree_mask_func"),
+    ("draft_argmax_gather", "pack_shard_argmax"),
+    ("draft_argmax_gather", "select_global_argmax"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"speculative.{_fn}", KernelBackend.TRITON, module=_mod)

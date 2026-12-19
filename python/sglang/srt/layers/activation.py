@@ -141,6 +141,8 @@ class SiluAndMul(BaseFusedOp):
             self._forward_method = self.forward_native
         elif _use_aiter and envs.SGLANG_OPT_USE_AITER_SILU_MUL.get():
             self._forward_method = self.forward_aiter
+        elif _is_hip and envs.SGLANG_USE_TRITON_SILU_AND_MUL.get():
+            self._forward_method = self.forward_triton
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2
@@ -152,6 +154,13 @@ class SiluAndMul(BaseFusedOp):
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
         silu_and_mul(x, out)
         return out
+
+    def forward_triton(self, x: torch.Tensor) -> torch.Tensor:
+        from sglang.kernels.ops.activation.silu_and_mul_triton import (
+            silu_and_mul_triton,
+        )
+
+        return silu_and_mul_triton(x)
 
     def forward_aiter(self, x: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
         d = x.shape[-1] // 2
