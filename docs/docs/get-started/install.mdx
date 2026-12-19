@@ -88,8 +88,6 @@ Each image family has its own repository under `lmsysorg`:
 | [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) | Stable Ascend NPU releases | `vX.Y.Z-cann9.2.0-a3` |
 | [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) | Nightly Ascend NPU builds | `main-cann9.2.0-a3` |
 | [`lmsysorg/sglang-cpu`](https://hub.docker.com/r/lmsysorg/sglang-cpu/tags) | Stable CPU releases (Intel Xeon, Arm64) | `vX.Y.Z-xeon`, `vX.Y.Z-arm64` |
-| [`lmsysorg/sglang-agentx`](https://hub.docker.com/r/lmsysorg/sglang-agentx/tags) | AgentX images | `<name>` |
-| [`lmsysorg/sglang-ci`](https://hub.docker.com/r/lmsysorg/sglang-ci/tags) | CI-only images | |
 
 <Note>
 This layout starts with **v1.0.1**. Images for versions **earlier than v1.0.1** keep their original paths: every platform's releases stay in `lmsysorg/sglang` with a platform suffix (for example `lmsysorg/sglang:v1.0.0-rocm720-mi35x`, `lmsysorg/sglang:v1.0.0-runtime`, `lmsysorg/sglang:v1.0.0-xpu`, `lmsysorg/sglang:v1.0.0-xeon`, `lmsysorg/sglang:v1.0.0-arm64-cpu`, `lmsysorg/sglang:v1.0.0-cann9.1.0-a3`), and nightly images published before the split stay in `lmsysorg/sglang` (CUDA, NPU) or `lmsysorg/sglang-rocm` (ROCm). Pinned tags in these docs that predate v1.0.1 use those old paths on purpose.
