@@ -301,6 +301,28 @@ class TestDpListenerSplit(CustomTestCase):
         # The before/after /metrics delta brackets exactly the batch.
         self.assertEqual(result.cache_hit_rate, 0.5)
 
+    def test_ragged_cache_warmup_uses_actual_prompt_lengths(self):
+        rank0 = self._listener(serves_metrics=True)
+        rank1 = self._listener()
+        rank0.server_info = _server_info(
+            [{"dp_rank": 0, "url": rank0.url}, {"dp_rank": 1, "url": rank1.url}],
+            max_running_requests=3,
+        )
+
+        # The first short row rounds down to an empty cache prefix and should
+        # not be sent; the warmup for row 1 must still go to rank 1.
+        (result,) = self._run(rank0, input_len_list="1,1024,16", cache_hit_rate=0.5)
+
+        (rank0_warmup,) = rank0.generate_bodies(stream=False)
+        (rank1_warmup,) = rank1.generate_bodies(stream=False)
+        self.assertEqual(rank0_warmup["input_ids"], [[3] * 8, [5] * 512])
+        self.assertEqual(rank1_warmup["input_ids"], [[2] * 512])
+        (rank0_batch,) = rank0.generate_bodies(stream=True)
+        (rank1_batch,) = rank1.generate_bodies(stream=True)
+        self.assertEqual(rank0_batch["input_ids"], [[1], [3] * 16, [5] * 1024])
+        self.assertEqual(rank1_batch["input_ids"], [[2] * 1024, [4]])
+        self.assertIsNotNone(result.cache_hit_rate)
+
     def test_single_listener_sends_one_request(self):
         base = self._listener(serves_metrics=True)
         base.server_info = _server_info([])
