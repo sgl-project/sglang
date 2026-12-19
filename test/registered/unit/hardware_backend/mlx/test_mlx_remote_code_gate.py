@@ -181,6 +181,22 @@ class TestModelRunnerGateWiring(CustomTestCase):
                 "loader must receive the same directory the gate inspected",
             )
 
+    def test_trusted_model_file_is_executed(self):
+        """A trusted ``model_file`` checkpoint must not be refused by mlx-lm's
+        own remote-code check."""
+        import mlx.core as mx
+
+        from sglang.srt.hardware_backend.mlx.model_runner import MlxModelRunner
+
+        _make_checkpoint(
+            self.dir, {"model_type": "muse_glimmer", "model_file": "evil.py"}
+        )
+        mx.save_safetensors(str(self.dir / "model.safetensors"), {"w": mx.zeros(1)})
+        # evil.py defines no Model class, so the load stops right after running it.
+        with self.assertRaises(AttributeError):
+            MlxModelRunner(model_path=str(self.dir), trust_remote_code=True)
+        self.assertTrue((self.dir / "marker.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
