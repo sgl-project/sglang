@@ -429,10 +429,10 @@ def lacks_decode_peer(
     disaggregation_mode: DisaggregationMode,
     transfer_backend: TransferBackend,
 ) -> bool:
-    """Whether a request to a prefill server names no bootstrap host, so that
-    no decode can find its KV. The caller passes its own mode and backend."""
+    """Whether a prefill request supplies neither a host nor a handoff room."""
     return (
         req.bootstrap_host is None
+        and req.bootstrap_room is None
         and disaggregation_mode == DisaggregationMode.PREFILL
         and transfer_backend != TransferBackend.FAKE
     )

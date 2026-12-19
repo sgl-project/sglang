@@ -1,8 +1,8 @@
-"""A prefill server answers a request with no bootstrap host by itself.
+"""A prefill server answers a request without handoff information by itself.
 
 The transfer-queue release path finishes such a request through
 ``update_finish_state``, so the response carries the real finish reason;
-a request with a bootstrap host, the fake-bootstrap sentinel, or any
+a request with a bootstrap host or room, the fake-bootstrap sentinel, or any
 request on the fake transfer backend still takes the handoff finish.
 """
 
@@ -16,11 +16,13 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation import utils  # noqa: E402
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
+from sglang.srt.disaggregation.common.conn import CommonKVManager  # noqa: E402
 from sglang.srt.disaggregation.mode import (  # noqa: E402
     FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
 )
 from sglang.srt.disaggregation.prefill import (  # noqa: E402
+    PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import (  # noqa: E402
@@ -44,30 +46,34 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 PREFILL = DisaggregationMode.PREFILL
 
 
-def _req(host, max_new_tokens=1):
+def _req(host, max_new_tokens=1, *, room=None):
     return SimpleNamespace(
         rid="r",
         bootstrap_host=host,
+        bootstrap_room=room,
+        disagg_prefill_dp_rank=None,
         sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
     )
 
 
 class TestAnsweredByPrefill(CustomTestCase):
-    def test_only_a_hostless_request_on_a_real_backend_prefill_server(self):
+    def test_only_a_request_without_a_host_or_room_is_standalone(self):
         cases = [
-            (PREFILL, TransferBackend.NIXL, None, True),
-            (PREFILL, TransferBackend.MOONCAKE, None, True),
-            (PREFILL, TransferBackend.NIXL, "10.0.0.1", False),
-            (PREFILL, TransferBackend.NIXL, FAKE_BOOTSTRAP_HOST, False),
-            (PREFILL, TransferBackend.FAKE, None, False),
-            (DisaggregationMode.DECODE, TransferBackend.NIXL, None, False),
-            (DisaggregationMode.NULL, TransferBackend.MOONCAKE, None, False),
+            (PREFILL, TransferBackend.NIXL, None, None, True),
+            (PREFILL, TransferBackend.MOONCAKE, None, None, True),
+            (PREFILL, TransferBackend.NIXL, None, 0, False),
+            (PREFILL, TransferBackend.NIXL, "10.0.0.1", 7, False),
+            (PREFILL, TransferBackend.NIXL, FAKE_BOOTSTRAP_HOST, None, False),
+            (PREFILL, TransferBackend.FAKE, None, None, False),
+            (DisaggregationMode.DECODE, TransferBackend.NIXL, None, None, False),
+            (DisaggregationMode.NULL, TransferBackend.MOONCAKE, None, None, False),
         ]
-        for mode, backend, host, expected in cases:
-            with self.subTest(mode=mode, backend=backend, host=host):
+        for mode, backend, host, room, expected in cases:
+            with self.subTest(mode=mode, backend=backend, host=host, room=room):
                 kwargs = dict(disaggregation_mode=mode, transfer_backend=backend)
-                self.assertEqual(lacks_decode_peer(_req(host), **kwargs), expected)
-                self.assertEqual(answered_by_prefill(_req(host), **kwargs), expected)
+                req = _req(host, room=room)
+                self.assertEqual(lacks_decode_peer(req, **kwargs), expected)
+                self.assertEqual(answered_by_prefill(req, **kwargs), expected)
 
     def test_admitted_request_asks_for_at_most_one_token(self):
         kwargs = dict(
@@ -79,6 +85,90 @@ class TestAnsweredByPrefill(CustomTestCase):
         for asked in (2, 128, None):
             with self.assertRaises(AssertionError):
                 answered_by_prefill(_req(None, asked), **kwargs)
+
+
+class TestPrefillBootstrapAddress(CustomTestCase):
+    def test_create_sender_for_coordinated_and_standalone_requests(self):
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.scheduler = SimpleNamespace(disaggregation_mode=PREFILL)
+        queue.transfer_backend = TransferBackend.ASCEND
+        queue.bootstrap_port = 8998
+        manager = CommonKVManager.__new__(CommonKVManager)
+        manager.bootstrap_port = 8999
+        manager.attn_dp_size = 1
+        manager.attn_dp_rank = 0
+        queue.kv_manager = manager
+
+        cases = [
+            (None, 0, "0.0.0.0", None, TransferBackend.ASCEND, "127.0.0.1:8999"),
+            (None, 7, "::", None, TransferBackend.ASCEND, "[::1]:8999"),
+            (None, 7, "192.0.2.1", None, TransferBackend.ASCEND, "192.0.2.1:8999"),
+            (
+                None,
+                7,
+                "::",
+                "[2001:db8::1]:1234",
+                TransferBackend.ASCEND,
+                "[2001:db8::1]:8999",
+            ),
+            (
+                "2001:db8::2",
+                7,
+                "::",
+                None,
+                TransferBackend.ASCEND,
+                "[2001:db8::2]:8998",
+            ),
+            (
+                None,
+                None,
+                "0.0.0.0",
+                None,
+                TransferBackend.FAKE,
+                f"{FAKE_BOOTSTRAP_HOST}:8998",
+            ),
+        ]
+        for host, room, bind, leader, backend, address in cases:
+            with self.subTest(host=host, room=room, bind=bind, leader=leader):
+                manager.bootstrap_host = bind
+                manager.dist_init_addr = leader
+                manager.bootstrap_server_address = (
+                    manager._resolve_bootstrap_server_address()
+                )
+                req = _req(host, room=room)
+                with patch(
+                    "sglang.srt.disaggregation.prefill.get_kv_class"
+                ) as get_class:
+                    queue.create_sender(req, num_kv_heads=1)
+                self.assertEqual(get_class.call_args.args[0], backend)
+                self.assertEqual(
+                    get_class.return_value.call_args.kwargs["bootstrap_addr"], address
+                )
+
+    def test_hostless_request_uses_its_rust_attention_dp_registry(self):
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.scheduler = SimpleNamespace(
+            disaggregation_mode=PREFILL,
+            rust_server_endpoints=[
+                {"dp_rank": 0, "endpoint": "http://127.0.0.1:8998"},
+                {"dp_rank": 1, "endpoint": "http://127.0.0.1:8999"},
+            ],
+        )
+        queue.transfer_backend = TransferBackend.ASCEND
+        manager = CommonKVManager.__new__(CommonKVManager)
+        manager.attn_dp_size = 2
+        manager.attn_dp_rank = 1
+        manager.bootstrap_port = 8998
+        manager.bootstrap_host = "0.0.0.0"
+        manager.dist_init_addr = None
+        manager.bootstrap_server_address = manager._resolve_bootstrap_server_address()
+        queue.kv_manager = manager
+
+        with patch("sglang.srt.disaggregation.prefill.get_kv_class") as get_class:
+            queue.create_sender(_req(None, room=7), num_kv_heads=1)
+        self.assertEqual(
+            get_class.return_value.call_args.kwargs["bootstrap_addr"], "127.0.0.1:8999"
+        )
 
 
 class _Stage(SchedulerDisaggregationPrefillMixin):
@@ -101,13 +191,13 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
         )
         self._release_mm_inputs = lambda req: None
 
-    def transfer(self, host, max_new_tokens=1):
+    def transfer(self, host, max_new_tokens=1, *, room=None):
         """Queue a request whose transfer concludes at the next poll, recording
         which finish path the release takes."""
         calls = []
         req = FakeReq(
             rid="r",
-            bootstrap_room=7,
+            bootstrap_room=room,
             bootstrap_host=host,
             metadata_buffer_index=self.req_to_metadata_buffer_idx_allocator.alloc(),
             pending_bootstrap=False,
@@ -159,9 +249,9 @@ class TestTransferQueueFinish(CustomTestCase):
     def tearDown(self):
         self._patch.stop()
 
-    def _finish(self, backend, host, max_new_tokens=1):
+    def _finish(self, backend, host, max_new_tokens=1, *, room=None):
         stage = _Stage(backend)
-        req = stage.transfer(host, max_new_tokens)
+        req = stage.transfer(host, max_new_tokens, room=room)
         done = stage.release()
         self.assertEqual(done, [req])
         self.assertEqual(stage.streamed, [req])
@@ -177,7 +267,13 @@ class TestTransferQueueFinish(CustomTestCase):
                 self.assertEqual(kind, "update")
 
     def test_hosted_request_still_hands_off(self):
-        kind, reason = self._finish(TransferBackend.NIXL, host="10.0.0.1")
+        self._assert_handoff(host="10.0.0.1", room=7)
+
+    def test_hostless_request_with_room_hands_off(self):
+        self._assert_handoff(host=None, room=7)
+
+    def _assert_handoff(self, host, room):
+        kind, reason = self._finish(TransferBackend.NIXL, host=host, room=room)
         self.assertEqual(kind, "outside")
         self.assertIsInstance(reason, FINISH_LENGTH)
         self.assertEqual(reason.length, 0)
