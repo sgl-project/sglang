@@ -301,11 +301,15 @@ def apply_fp8_w8a16_linear(
     either the per-tensor scalar or its channelwise expansion (equal values),
     so both broadcast correctly. ``input_scale`` is intentionally unused.
     """
-    weight = layer.weight.t()
-    scale = layer.weight_scale.to(x.dtype)
+    return F.linear(x, dequantize_fp8_w8a16_weight(layer, x.dtype), bias)
+
+
+def dequantize_fp8_w8a16_weight(layer: nn.Module, dtype: torch.dtype) -> torch.Tensor:
+    """Preserve the native rounding order for full and row-chunked GEMMs."""
+    scale = layer.weight_scale.to(dtype)
     if scale.numel() > 1:
         scale = scale.view(-1, 1)
-    return F.linear(x, weight.to(x.dtype) * scale, bias)
+    return layer.weight.t().to(dtype) * scale
 
 
 class StepMixedPrecisionFp8LinearMethod(LinearMethodBase):

@@ -36,6 +36,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     sequence_model_parallel_all_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
+    PendingPartials,
+)
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.layernorm import (
@@ -54,6 +57,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precision import (
+    GENERATION_PATH,
     MODELOPT_FP8_QUANT_CONFIGS,
     StepMixedPrecisionController,
     install_step_mixed_precision,
@@ -69,16 +73,27 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
+    ProjectionPlan,
+    Tp2Plan,
+    cosmos3_row_parallel,
+    plan_tp2,
+    project_mlp_rows,
+    project_ready_rows,
+    supports_tp2_projections,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import add_prefix
@@ -88,6 +103,44 @@ logger = init_logger(__name__)
 
 def is_cosmos_layer(name: str, _module: object) -> bool:
     return is_module_list_entry_in(name, ("layers", "gen_layers"))
+
+
+def _plan_async_tp(layers, hidden, controller) -> list[Tp2Plan] | None:
+    """Select the Cosmos3 projections that can be chunked for this request."""
+    if (
+        torch.compiler.is_compiling()
+        or not hidden.is_cuda
+        or hidden.numel() == 0
+        or get_tp_world_size() != 2
+    ):
+        return None
+    args = get_global_server_args()
+    if (
+        not args.enable_async_tp
+        or not request_allows_lossless()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    if controller is not None and not controller.use_high_precision(GENERATION_PATH):
+        # Cosmos3's AOT FP8 projection is independent of PyTorch BF16 reduction.
+        precision = "w8a8"
+        allowed = True
+    else:
+        # Both native and dequantized weights use BF16 mm. Changing M can
+        # change how cuBLAS reduces partial sums for these projections.
+        precision = "bf16" if controller is None else "w8a16"
+        allowed = not args.allow_bf16_reduced_precision_reduction or request_allows(
+            "high"
+        )
+        if not allowed:
+            logger.info_once(
+                "Cosmos3 uses standard TP for lossless steps with BF16 GEMMs "
+                "when reduced-precision reduction is enabled. Set "
+                "--allow-bf16-reduced-precision-reduction false to allow chunking."
+            )
+
+    return plan_tp2(layers, hidden, controller, precision, allowed=allowed)
 
 
 def _can_enable_t1_fused_qk_norm_rope(
@@ -571,10 +624,17 @@ class Cosmos3GatedMLP(nn.Module):
         )
         self.act_fn = SiluAndMul()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        out, _ = self.down_proj(self.act_fn(gate_up))
-        return out
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        gate_up: torch.Tensor | None = None,
+        output_plan: ProjectionPlan | None = None,
+    ) -> torch.Tensor | PendingPartials:
+        if gate_up is None:
+            gate_up, _ = self.gate_up_proj(x)
+        activated = self.act_fn(gate_up)
+        return cosmos3_row_parallel(self.down_proj, activated, x, plan=output_plan)
 
 
 class Cosmos3DenseMLP(nn.Module):
@@ -845,7 +905,10 @@ class Cosmos3CrossAttention(nn.Module):
         use_fused_qk_norm_rope: bool,
         round_norm_before_rope: bool = False,
         multiview_layout: Any | None = None,
-    ) -> torch.Tensor:
+        *,
+        qkv: torch.Tensor | None = None,
+        output_plan: ProjectionPlan | None = None,
+    ) -> torch.Tensor | PendingPartials:
         """Cross-attention from GEN to cached UND K/V.
 
         Args:
@@ -857,7 +920,8 @@ class Cosmos3CrossAttention(nn.Module):
         """
         batch_size, seq_len_gen = hidden_states.shape[:2]
 
-        qkv, _ = self.to_qkv(hidden_states)
+        if qkv is None:
+            qkv, _ = self.to_qkv(hidden_states)
         qkv = qkv.view(
             batch_size,
             seq_len_gen,
@@ -938,8 +1002,7 @@ class Cosmos3CrossAttention(nn.Module):
             # USPAttention applies the configured backend and SP collectives.
             out = self.attn.forward_with_replicated_kv_prefix(q, k_und, v_und, k, v)
         out = out.reshape(batch_size, seq_len_gen, -1)
-        out, _ = self.to_out(out)
-        return out
+        return cosmos3_row_parallel(self.to_out, out, hidden_states, plan=output_plan)
 
     def _forward_multiview(
         self,
@@ -1137,7 +1200,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | PendingPartials,
         k_und: torch.Tensor,
         v_und: torch.Tensor,
         cos_sin_cache: torch.Tensor,
@@ -1146,16 +1209,32 @@ class Cosmos3GenDecoderLayer(nn.Module):
         round_norm_before_rope: bool = False,
         residual: torch.Tensor | None = None,
         multiview_layout: Any | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tp2_plan: Tp2Plan | None = None,
+    ) -> tuple[torch.Tensor | PendingPartials, torch.Tensor]:
         # Fused add+rmsnorm: each `(hidden_states, residual) = norm(...)`
         # collapses the residual add and RMSNorm into one kernel. The
         # caller threads `residual` across layers and resolves it before
         # the post-loop all-gather + `norm_moe_gen`.
-        if residual is None:
+        # With a precomputed column, the residual only supplies the original
+        # batch, sequence and hidden dimensions to the output projection.
+        attention_args = {}
+        if isinstance(hidden_states, PendingPartials):
+            attention_args["qkv"] = project_ready_rows(
+                hidden_states,
+                self.input_layernorm,
+                self.cross_attention.to_qkv,
+                residual,
+            )
+            hidden_states = residual
+        elif residual is None:
+            # The first QKV has no upstream down projection to overlap.
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        if tp2_plan is not None:
+            attention_args["output_plan"] = tp2_plan.attention
 
         hidden_states = self.cross_attention(
             hidden_states,
@@ -1166,10 +1245,36 @@ class Cosmos3GenDecoderLayer(nn.Module):
             use_fused_qk_norm_rope,
             round_norm_before_rope,
             multiview_layout=multiview_layout,
+            **attention_args,
         )
+        del attention_args
 
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
+        mlp_args = {}
+        if isinstance(hidden_states, PendingPartials):
+            # The staging allocation can switch both ranks to pull at Out.
+            if hidden_states.state.pushed:
+                down = project_mlp_rows(
+                    hidden_states,
+                    self.post_attention_layernorm,
+                    self.mlp,
+                    residual,
+                    tp2_plan.down,
+                )
+                return down, residual
+            mlp_args["gate_up"] = project_ready_rows(
+                hidden_states,
+                self.post_attention_layernorm,
+                self.mlp.gate_up_proj,
+                residual,
+            )
+            hidden_states = residual
+        else:
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
+        if tp2_plan is not None:
+            mlp_args["output_plan"] = tp2_plan.down
+        hidden_states = self.mlp(hidden_states, **mlp_args)
 
         return hidden_states, residual
 
@@ -1933,8 +2038,14 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 pack_kv=True,
             )
         )
+        plans = (
+            _plan_async_tp(self.gen_layers, hidden_gen, self.step_precision_controller)
+            if multiview_layout is None and not self._gen_layers_torch_compiled
+            else None
+        )
         for i, layer in enumerate(self.gen_layers):
             k_und, v_und = cached_kv_for_key[i]
+            layer_args = {"tp2_plan": plans[i]} if plans is not None else {}
             hidden_gen, residual = layer(
                 hidden_gen,
                 k_und,
@@ -1945,6 +2056,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 round_norm_before_rope,
                 residual=residual,
                 multiview_layout=multiview_layout,
+                **layer_args,
             )
 
         # Collapse the trailing residual carry. RMSNorm and the linear
@@ -2225,6 +2337,20 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             reasoner_wrapped,
             "W8A16" if controller.reasoner_a16 else "W8A8",
         )
+
+    @property
+    def async_tp_mode(self) -> str | None:
+        if type(self) is not Cosmos3OmniTransformer or self._gen_layers_torch_compiled:
+            return None
+        if self.modelopt_fp8_checkpoint:
+            return "fp8" if self.step_precision_controller is not None else None
+        if self.step_precision_controller is None and all(
+            type(layer.mlp) is Cosmos3GatedMLP
+            and supports_tp2_projections(layer, None, "bf16")
+            for layer in self.gen_layers
+        ):
+            return "bf16"
+        return None
 
     def set_denoising_step(self, step_index: int, num_steps: int) -> None:
         """Select this step's precision before any transformer call for it."""
