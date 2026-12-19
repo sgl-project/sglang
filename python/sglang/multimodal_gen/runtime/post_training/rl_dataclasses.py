@@ -50,22 +50,19 @@ def _cat_per_output(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     return torch.cat(tensors, dim=0)
 
 
-def _slice_dim(
-    tensor: torch.Tensor | None, start: int, end: int
-) -> torch.Tensor | None:
-    """Slice a [start:end) range along the batch dimension, else pass through."""
-    if tensor is None or tensor.dim() < 1 or start >= tensor.shape[0]:
-        return tensor
-    return tensor[start:end]
-
-
 # Conditioning entries that are NOT [B, ...] tensors. RoPE caches (Qwen-Image's
 # ``freqs_cis``/``freqs_complex``) are [seq, channels] tables shared by the whole
 # batch, so they must never be sliced or concatenated along dim 0.
 _SHARED_COND_KEYS = frozenset({"freqs_cis", "freqs_complex"})
-# Python lists holding one entry per batch row (e.g. Qwen's ``txt_seq_lens`` and
-# ``img_shapes``).
-_PER_ROW_LIST_KEYS = frozenset({"txt_seq_lens", "img_shapes"})
+
+
+def _is_row_list(kwargs: dict, key: str) -> bool:
+    # Z-Image sends a list of unbatched captions. Other pipelines may send
+    # one batched tensor per encoder under the same key.
+    return isinstance(kwargs[key], list) and (
+        key in ("txt_seq_lens", "img_shapes")
+        or (key == "encoder_hidden_states" and "caption_valid_lens" in kwargs)
+    )
 
 
 def _tensor_tree_cat(values: list[Any]) -> Any:
@@ -81,7 +78,7 @@ def _tensor_tree_cat(values: list[Any]) -> Any:
             column = [v[k] for v in values]
             if k in _SHARED_COND_KEYS:
                 out[k] = column[0]
-            elif k in _PER_ROW_LIST_KEYS and isinstance(column[0], list):
+            elif _is_row_list(first, k):
                 out[k] = [row for entry in column for row in entry]
             else:
                 out[k] = _tensor_tree_cat(column)
@@ -92,23 +89,29 @@ def _tensor_tree_cat(values: list[Any]) -> Any:
     return first
 
 
-def _tensor_tree_slice(value: Any, start: int, end: int) -> Any:
-    """Recursively slice a [start:end) range out of a conditioning tree."""
+def _slice_rows(value: Any, rows: slice, sample_batch_size: int | None) -> Any:
+    """Keep the batch axis internally; remove it only for a single HTTP sample."""
     if isinstance(value, torch.Tensor):
-        return _slice_dim(value, start, end)
+        if value.ndim == 0 or rows.start >= value.shape[0]:
+            return value
+        if sample_batch_size is None:
+            return value[rows]
+        if value.shape[0] == sample_batch_size:
+            return value[rows.start].contiguous()
+        return value
     if isinstance(value, dict):
         out = {}
-        for k, v in value.items():
-            if k in _SHARED_COND_KEYS:
-                out[k] = v
-            elif k in _PER_ROW_LIST_KEYS and isinstance(v, list):
-                out[k] = v[start:end] if start < len(v) else v
+        for key, item in value.items():
+            if key in _SHARED_COND_KEYS:
+                out[key] = item
+            elif _is_row_list(value, key):
+                # Keep one entry per selected sample, even for the HTTP response.
+                out[key] = item[rows] if rows.start < len(item) else item
             else:
-                out[k] = _tensor_tree_slice(v, start, end)
+                out[key] = _slice_rows(item, rows, sample_batch_size)
         return out
     if isinstance(value, (list, tuple)):
-        items = [_tensor_tree_slice(v, start, end) for v in value]
-        return type(value)(items)
+        return type(value)([_slice_rows(v, rows, sample_batch_size) for v in value])
     return value
 
 
@@ -135,32 +138,6 @@ def _cat_envs(
             else None
         ),
         guidance=_cat_per_output([env.guidance for env in envs]),
-    )
-
-
-def _slice_env(
-    env: "RolloutDenoisingEnv | None", start: int, end: int
-) -> "RolloutDenoisingEnv | None":
-    """Keep the [start:end) rows of a conditioning env."""
-    if env is None:
-        return None
-    return RolloutDenoisingEnv(
-        image_kwargs=(
-            _tensor_tree_slice(env.image_kwargs, start, end)
-            if env.image_kwargs is not None
-            else None
-        ),
-        pos_cond_kwargs=(
-            _tensor_tree_slice(env.pos_cond_kwargs, start, end)
-            if env.pos_cond_kwargs is not None
-            else None
-        ),
-        neg_cond_kwargs=(
-            _tensor_tree_slice(env.neg_cond_kwargs, start, end)
-            if env.neg_cond_kwargs is not None
-            else None
-        ),
-        guidance=_slice_dim(env.guidance, start, end),
     )
 
 
@@ -218,46 +195,57 @@ def slice_rollout_trajectory_range(
     start: int,
     end: int,
 ) -> RolloutTrajectoryData | None:
-    """Keep the [start:end) output rows of a batched rollout trajectory.
+    """Keep the [start:end) rows of a dynamically batched trajectory."""
+    return _select_trajectory(rollout_trajectory_data, slice(start, end))
 
-    Used both to select a single output (``end = start + 1``) and to split a
-    dynamically-batched result back into its per-request slices.
-    """
-    if rollout_trajectory_data is None:
+
+def select_rollout_sample(
+    data: RolloutTrajectoryData | None, sample_idx: int, batch_size: int
+) -> RolloutTrajectoryData | None:
+    """Select one HTTP response, removing the batch axis from per-sample tensors."""
+    return _select_trajectory(data, slice(sample_idx, sample_idx + 1), batch_size)
+
+
+def _select_trajectory(
+    data: RolloutTrajectoryData | None,
+    rows: slice,
+    sample_batch_size: int | None = None,
+) -> RolloutTrajectoryData | None:
+    if data is None:
         return None
 
-    debug_tensors = rollout_trajectory_data.rollout_debug_tensors
-    if debug_tensors is not None:
-        debug_tensors = RolloutDebugTensors(
-            rollout_variance_noises=_slice_dim(
-                debug_tensors.rollout_variance_noises, start, end
-            ),
-            rollout_prev_sample_means=_slice_dim(
-                debug_tensors.rollout_prev_sample_means, start, end
-            ),
-            rollout_noise_std_devs=_slice_dim(
-                debug_tensors.rollout_noise_std_devs, start, end
-            ),
-            rollout_model_outputs=_slice_dim(
-                debug_tensors.rollout_model_outputs, start, end
-            ),
+    def select(value):
+        return _slice_rows(value, rows, sample_batch_size)
+
+    debug = data.rollout_debug_tensors
+    if debug is not None:
+        debug = RolloutDebugTensors(
+            rollout_variance_noises=select(debug.rollout_variance_noises),
+            rollout_prev_sample_means=select(debug.rollout_prev_sample_means),
+            rollout_noise_std_devs=select(debug.rollout_noise_std_devs),
+            rollout_model_outputs=select(debug.rollout_model_outputs),
         )
 
-    dit_trajectory = rollout_trajectory_data.dit_trajectory
-    if dit_trajectory is not None:
-        dit_trajectory = RolloutDitTrajectory(
-            latents=_slice_dim(dit_trajectory.latents, start, end),
-            timesteps=dit_trajectory.timesteps,
-            sigmas=dit_trajectory.sigmas,
+    env = data.denoising_env
+    if env is not None:
+        env = RolloutDenoisingEnv(
+            image_kwargs=select(env.image_kwargs),
+            pos_cond_kwargs=select(env.pos_cond_kwargs),
+            neg_cond_kwargs=select(env.neg_cond_kwargs),
+            guidance=select(env.guidance),
+        )
+
+    dit = data.dit_trajectory
+    if dit is not None:
+        dit = RolloutDitTrajectory(
+            latents=select(dit.latents), timesteps=dit.timesteps, sigmas=dit.sigmas
         )
 
     return RolloutTrajectoryData(
-        rollout_log_probs=_slice_dim(
-            rollout_trajectory_data.rollout_log_probs, start, end
-        ),
-        rollout_debug_tensors=debug_tensors,
-        denoising_env=_slice_env(rollout_trajectory_data.denoising_env, start, end),
-        dit_trajectory=dit_trajectory,
+        rollout_log_probs=select(data.rollout_log_probs),
+        rollout_debug_tensors=debug,
+        denoising_env=env,
+        dit_trajectory=dit,
     )
 
 

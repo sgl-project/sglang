@@ -1,21 +1,14 @@
-"""Unit tests for init_rollout_env_if_enabled's conditioning snapshot.
-
-finalize_rollout_if_enabled always overwrites env.pos_cond_kwargs /
-neg_cond_kwargs with the SP-gathered CPU copy before a trainer reads them, so
-init must not pay for a CPU copy of its own that will just be discarded.
-"""
+"""Rollout snapshots and unsharded conditioning for trainer replay."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-# Importing schedule_batch (pipelines_core) before rollout_hooks avoids a
-# circular import: rollout_hooks imports schedule_batch, which pulls in the
-# denoising stage, which imports rollout_hooks back -- only an issue when
-# rollout_hooks is the first of the two to start initializing.
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (  # noqa: F401
-    Req,
+from sglang.multimodal_gen.configs.pipeline_configs import zimage
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
+    QwenImageEditPlusPipelineConfig,
 )
 from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     init_rollout_env_if_enabled,
@@ -39,7 +32,7 @@ class TestInitRolloutEnv(unittest.TestCase):
         pos = {"prompt_embeds": torch.zeros(2, 2)}
         neg = {"prompt_embeds": torch.ones(2, 2)}
 
-        init_rollout_env_if_enabled(
+        env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs={},
             pos_cond_kwargs=pos,
@@ -47,33 +40,77 @@ class TestInitRolloutEnv(unittest.TestCase):
             guidance=None,
         )
 
-        env = batch._rollout_denoising_env_state["env"]
         self.assertIs(env.pos_cond_kwargs, pos)
         self.assertIs(env.neg_cond_kwargs, neg)
-        self.assertIs(batch._rollout_denoising_env_state["pos_cond_kwargs_src"], pos)
-        self.assertIs(batch._rollout_denoising_env_state["neg_cond_kwargs_src"], neg)
 
     def test_empty_neg_cond_kwargs_stay_none(self):
         batch = _rollout_batch(collect_env=True)
-        init_rollout_env_if_enabled(
+        env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs={},
             pos_cond_kwargs={"a": torch.zeros(1)},
             neg_cond_kwargs={},
             guidance=None,
         )
-        self.assertIsNone(batch._rollout_denoising_env_state["env"].neg_cond_kwargs)
+        self.assertIsNone(env.neg_cond_kwargs)
 
-    def test_neither_collect_flag_set_skips_state_entirely(self):
-        batch = _rollout_batch(collect_env=False, collect_traj=False)
-        init_rollout_env_if_enabled(
-            batch=batch,
-            image_kwargs={},
-            pos_cond_kwargs={"a": torch.zeros(1)},
-            neg_cond_kwargs={},
-            guidance=None,
+    def test_no_env_even_when_collecting_trajectory(self):
+        for collect_traj in (False, True):
+            env = init_rollout_env_if_enabled(
+                batch=_rollout_batch(collect_env=False, collect_traj=collect_traj),
+                image_kwargs={},
+                pos_cond_kwargs={"a": torch.zeros(1)},
+                neg_cond_kwargs={},
+                guidance=None,
+            )
+            self.assertIsNone(env)
+
+
+class TestReplayConditioning(unittest.TestCase):
+    def test_zimage_width_shards_replay_as_full_padded_rows(self):
+        config = zimage.ZImagePipelineConfig()
+        config.vae_config.post_init()
+        batch = SimpleNamespace(
+            height=208,
+            width=272,
+            raw_latent_shape=(1, 16, 1, 26, 34),
+            prompt_embeds=[torch.zeros(1, 7, 4)],
+            prompt_seq_lens=[[7]],
         )
-        self.assertIsNone(batch._rollout_denoising_env_state)
+
+        def rope(ids):
+            return ids, -ids
+
+        with patch.object(zimage, "get_sp_world_size", return_value=1):
+            full = config.prepare_pos_cond_kwargs(batch, "cpu", rope, None)
+        with (
+            patch.object(zimage, "get_sp_world_size", return_value=2),
+            patch.object(zimage, "get_sp_parallel_rank", return_value=1),
+        ):
+            local = config.prepare_pos_cond_kwargs(batch, "cpu", rope, None)
+            actual = config.prepare_rollout_cond_kwargs(batch, local, rope)
+        self.assertIsNotNone(local["image_seq_len_target"])
+        torch.testing.assert_close(actual, full)
+
+    def test_qwen_edit_restores_both_caches_including_reference_tokens(self):
+        config = QwenImageEditPlusPipelineConfig()
+        shapes = [[(1, 2, 2), (1, 1, 2)]]
+
+        def rope(img_shapes, txt_seq_lens, device):
+            self.assertEqual(img_shapes, shapes)
+            self.assertEqual(txt_seq_lens, [3])
+            table = torch.arange(12, device=device).reshape(6, 2).to(torch.complex64)
+            return table, table[:3]
+
+        local = dict(img_shapes=shapes, txt_seq_lens=[3])
+        expected = config.get_freqs_cis(shapes, [3], rope, "cpu", torch.float32)
+        for key, (image, text) in zip(("freqs_cis", "freqs_complex"), expected):
+            local[key] = (image[[0, 1, 4]], text)
+        replay = config.prepare_rollout_cond_kwargs(None, local, rope)
+        self.assertEqual(len(local["freqs_cis"][0]), 3)
+        torch.testing.assert_close(
+            (replay["freqs_cis"], replay["freqs_complex"]), expected
+        )
 
 
 if __name__ == "__main__":

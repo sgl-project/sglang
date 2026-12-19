@@ -20,9 +20,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
-from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
-    ZImageRolloutPipelineMixin,
-)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
     CFGPolicy,
@@ -80,7 +77,7 @@ def zimage_postprocess_text(
 
 
 @dataclass
-class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
+class ZImagePipelineConfig(ImagePipelineConfig):
     cfg_policy: CFGPolicy = field(default_factory=ZImageCFGPolicy)
     should_use_guidance: bool = False
     task_type: ModelTaskType = ModelTaskType.T2I
@@ -195,7 +192,7 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
         base, remainder = divmod(total, parts)
         return [base + int(rank < remainder) for rank in range(parts)]
 
-    def _build_zimage_sp_plan(self, batch) -> dict:
+    def _get_zimage_sp_plan(self, batch) -> dict:
         """Build an SP plan that preserves native spatial layout for Z-Image."""
         sp_size = get_sp_world_size()
         rank = get_sp_parallel_rank()
@@ -279,9 +276,6 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
             "image_sp_unpadded": image_sp_unpadded,
         }
         return plan
-
-    def _get_zimage_sp_plan(self, batch) -> dict:
-        return self._build_zimage_sp_plan(batch)
 
     def _pad_text_embed_for_dit(self, embed: torch.Tensor) -> torch.Tensor:
         target_len = self._ceil_to_multiple(embed.shape[0], self.SEQ_LEN_MULTIPLE)
@@ -429,180 +423,81 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
             return latents[:, :, 0, :, :]
         return latents.view(bs, channels, height, width)
 
-    def get_freqs_cis(
-        self,
-        prompt_embeds,
-        width,
-        height,
-        device,
-        rotary_emb,
-        batch,
-        *,
-        negative: bool = False,
-    ):
-        """Build caption and image RoPE caches for Z-Image conditioning.
+    @staticmethod
+    def _rope_positions(size, start, device):
+        axes = [
+            torch.arange(x0, x0 + span, dtype=torch.int32, device=device)
+            for x0, span in zip(start, size)
+        ]
+        return torch.stack(torch.meshgrid(axes, indexing="ij"), dim=-1).flatten(0, 2)
 
-        Batched prompts use stored text lengths. SP mode builds image caches for
-        the local spatial shard.
-        """
+    def _image_rope(self, batch, cap_len, device, rotary_emb, plan):
+        """Use the same token coordinates for local shards and full trainer replay."""
+        if plan is None:
+            scale = (
+                self.vae_config.arch_config.spatial_compression_ratio * self.PATCH_SIZE
+            )
+            h, w = batch.height // scale, batch.width // scale
+            h0 = w0 = 0
+            frames = 1 // self.F_PATCH_SIZE
+            target = self._ceil_to_multiple(frames * h * w, self.SEQ_LEN_MULTIPLE)
+        else:
+            frames = 1
+            h, w = plan["local_h_tok"], plan["local_w_tok"]
+            h0, w0 = plan["h0_tok"], plan["w0_tok"]
+            target = plan["img_seq_target"]
+
+        ids = self._rope_positions((frames, h, w), (cap_len + 1, h0, w0), device)
+        padding = target - ids.shape[0]
+        if padding:
+            ids = torch.nn.functional.pad(ids, (0, 0, 0, padding))
+        return rotary_emb(ids)
+
+    def _prepare_cond_kwargs(self, batch, device, rotary_emb, *, negative):
         if rotary_emb is None:
             raise ValueError(
                 "Z-Image transformer has no `rotary_emb`. It likely loaded via the "
                 "native diffusers fallback; check the load logs for the real error."
             )
-
-        def create_coordinate_grid(size, start=None, device=None):
-            if start is None:
-                start = (0 for _ in size)
-
-            axes = [
-                torch.arange(x0, x0 + span, dtype=torch.int32, device=device)
-                for x0, span in zip(start, size)
-            ]
-            grids = torch.meshgrid(axes, indexing="ij")
-            return torch.stack(grids, dim=-1)
-
-        sp_size = get_sp_world_size()
-        if sp_size > 1:
-            # SP path: keep caption replicated on every rank and build local-only
-            # image freqs_cis matching the spatial shard.
-            plan = self._get_zimage_sp_plan(batch)
-            cap_ori_len = self._caption_rope_length(
-                prompt_embeds, batch, negative=negative
-            )
-            cap_padding_len = (-cap_ori_len) % self.SEQ_LEN_MULTIPLE
-
-            # caption (replicated prefix)
-            cap_pos_ids = create_coordinate_grid(
-                size=(cap_ori_len + cap_padding_len, 1, 1),
-                start=(1, 0, 0),
+        negative = negative and batch.negative_prompt_embeds is not None
+        embeds = batch.negative_prompt_embeds if negative else batch.prompt_embeds
+        cap_len = self._caption_rope_length(embeds[0], batch, negative=negative)
+        cap_len = self._ceil_to_multiple(cap_len, self.SEQ_LEN_MULTIPLE)
+        cap_ids = self._rope_positions((cap_len, 1, 1), (1, 0, 0), device)
+        plan = self._get_zimage_sp_plan(batch) if get_sp_world_size() > 1 else None
+        return {
+            "freqs_cis": (
+                rotary_emb(cap_ids),
+                self._image_rope(batch, cap_len, device, rotary_emb, plan),
+            ),
+            "image_seq_len_target": plan["img_seq_target"] if plan else None,
+            "image_sp_unpadded": plan["image_sp_unpadded"] if plan else False,
+            "caption_valid_lens": torch.tensor(
+                self.require_text_seq_lens(batch, 0, negative=negative),
                 device=device,
-            ).flatten(0, 2)
-            cap_freqs_cis = rotary_emb(cap_pos_ids)
-
-            # Build image positions for the local native shard.
-            F_tokens = 1
-            H_tokens_local = plan["local_h_tok"]
-            W_tokens_local = plan["local_w_tok"]
-            img_pos_ids = create_coordinate_grid(
-                size=(F_tokens, H_tokens_local, W_tokens_local),
-                start=(
-                    cap_ori_len + cap_padding_len + 1,
-                    plan["h0_tok"],
-                    plan["w0_tok"],
-                ),
-                device=device,
-            ).flatten(0, 2)
-            img_pad_len = plan["img_seq_target"] - img_pos_ids.shape[0]
-            if img_pad_len:
-                pad_ids = create_coordinate_grid(
-                    size=(1, 1, 1), start=(0, 0, 0), device=device
-                ).flatten(0, 2)
-                img_pos_ids = torch.cat(
-                    [img_pos_ids, pad_ids.repeat(img_pad_len, 1)], dim=0
-                )
-            x_freqs_cis = rotary_emb(img_pos_ids)
-            return (cap_freqs_cis, x_freqs_cis)
-
-        cap_ori_len = self._caption_rope_length(prompt_embeds, batch, negative=negative)
-        cap_padding_len = (-cap_ori_len) % self.SEQ_LEN_MULTIPLE
-        cap_padded_pos_ids = create_coordinate_grid(
-            size=(cap_ori_len + cap_padding_len, 1, 1),
-            start=(1, 0, 0),
-            device=device,
-        ).flatten(0, 2)
-
-        F = 1
-        H = height // self.vae_config.arch_config.spatial_compression_ratio
-        W = width // self.vae_config.arch_config.spatial_compression_ratio
-
-        pH, pW = self.PATCH_SIZE, self.PATCH_SIZE
-        pF = self.F_PATCH_SIZE
-        F_tokens, H_tokens, W_tokens = F // pF, H // pH, W // pW
-        image_ori_len = F_tokens * H_tokens * W_tokens
-        image_padding_len = (-image_ori_len) % self.SEQ_LEN_MULTIPLE
-
-        image_ori_pos_ids = create_coordinate_grid(
-            size=(F_tokens, H_tokens, W_tokens),
-            start=(cap_ori_len + cap_padding_len + 1, 0, 0),
-            device=device,
-        ).flatten(0, 2)
-        image_padding_pos_ids = (
-            create_coordinate_grid(
-                size=(1, 1, 1),
-                start=(0, 0, 0),
-                device=device,
-            )
-            .flatten(0, 2)
-            .repeat(image_padding_len, 1)
-        )
-        image_padded_pos_ids = torch.cat(
-            [image_ori_pos_ids, image_padding_pos_ids], dim=0
-        )
-        cap_freqs_cis = rotary_emb(cap_padded_pos_ids)
-        x_freqs_cis = rotary_emb(image_padded_pos_ids)
-        return (cap_freqs_cis, x_freqs_cis)
+                dtype=torch.long,
+            ),
+        }
 
     def prepare_pos_cond_kwargs(self, batch, device, rotary_emb, dtype):
-        return {
-            "freqs_cis": self.get_freqs_cis(
-                batch.prompt_embeds[0],
-                batch.width,
-                batch.height,
-                device,
-                rotary_emb,
-                batch,
-            ),
-            "image_seq_len_target": (
-                self._get_zimage_sp_plan(batch)["img_seq_target"]
-                if get_sp_world_size() > 1
-                else None
-            ),
-            "image_sp_unpadded": (
-                self._get_zimage_sp_plan(batch)["image_sp_unpadded"]
-                if get_sp_world_size() > 1
-                else False
-            ),
-            "caption_valid_lens": torch.tensor(
-                self.require_text_seq_lens(batch, 0),
-                device=device,
-                dtype=torch.long,
-            ),
-        }
+        return self._prepare_cond_kwargs(batch, device, rotary_emb, negative=False)
 
     def prepare_neg_cond_kwargs(self, batch, device, rotary_emb, dtype):
-        use_negative_embeds = batch.negative_prompt_embeds is not None
-        prompt_embeds = (
-            batch.negative_prompt_embeds[0]
-            if use_negative_embeds
-            else batch.prompt_embeds[0]
+        return self._prepare_cond_kwargs(batch, device, rotary_emb, negative=True)
+
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        # Captions are replicated. Concatenating image shards would interleave
+        # rows incorrectly on width splits and keep per-rank padding.
+        caption, _ = cond_kwargs["freqs_cis"]
+        image = self._image_rope(
+            batch, caption[0].shape[0], caption[0].device, rotary_emb, plan=None
         )
-        return {
-            "freqs_cis": self.get_freqs_cis(
-                prompt_embeds,
-                batch.width,
-                batch.height,
-                device,
-                rotary_emb,
-                batch,
-                negative=use_negative_embeds,
-            ),
-            "image_seq_len_target": (
-                self._get_zimage_sp_plan(batch)["img_seq_target"]
-                if get_sp_world_size() > 1
-                else None
-            ),
-            "image_sp_unpadded": (
-                self._get_zimage_sp_plan(batch)["image_sp_unpadded"]
-                if get_sp_world_size() > 1
-                else False
-            ),
-            "caption_valid_lens": torch.tensor(
-                self.require_text_seq_lens(batch, 0, negative=use_negative_embeds),
-                device=device,
-                dtype=torch.long,
-            ),
-        }
+        return dict(
+            cond_kwargs,
+            freqs_cis=(caption, image),
+            image_seq_len_target=None,
+            image_sp_unpadded=False,
+        )
 
 
 def register():
