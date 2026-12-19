@@ -1330,7 +1330,7 @@ class TestScalaPD(CustomTestCase):
             _required_alloc_tokens = DecodePreallocQueue._required_alloc_tokens
             _uses_swa_tail_prealloc = DecodePreallocQueue._uses_swa_tail_prealloc
             _window_tails = DecodePreallocQueue._window_tails
-            _budgets_count_from_zero = DecodePreallocQueue._budgets_count_from_zero
+            _admits_on_prefill_budget = DecodePreallocQueue._admits_on_prefill_budget
             _alloc_for_decode_prealloc = DecodePreallocQueue._alloc_for_decode_prealloc
 
         queue = PreallocHarness(
