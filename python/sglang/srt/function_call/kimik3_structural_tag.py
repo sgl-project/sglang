@@ -417,13 +417,26 @@ def _strict_arguments_format(parameters: Dict[str, Any]) -> Format:
     return SequenceFormat(elements=elements)
 
 
-def _tool_arguments_format(tool: Tool) -> Format:
+def _tool_arguments_format(
+    tool: Tool, *, require_nonempty_if_required: bool = False
+) -> Format:
     parameters = tool.function.parameters
     if not tool.function.strict:
         root_schema = parameters if isinstance(parameters, dict) else {}
-        return StarFormat(
-            content=_dynamic_argument_format(True, root_schema, loose_strings=True)
-        )
+        arg_format = _dynamic_argument_format(True, root_schema, loose_strings=True)
+        required = root_schema.get("required")
+        if (
+            require_nonempty_if_required
+            and isinstance(required, list)
+            and len(required) > 0
+        ):
+            # Under forced tool calls (tool_choice=required/named), mirror the
+            # auto-call contract: a non-strict tool with declared required fields
+            # must emit at least one argument rather than `{}`.
+            return SequenceFormat(
+                elements=[arg_format, StarFormat(content=arg_format)]
+            )
+        return StarFormat(content=arg_format)
     if parameters is None:
         # Server-side strict levels mark tools without parameters strict too;
         # they take no arguments rather than failing the whole constraint.
@@ -440,10 +453,17 @@ def _tool_arguments_format(tool: Tool) -> Format:
     return _strict_arguments_format(parameters)
 
 
-def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> TagFormat:
+def _tool_call_tag(
+    tool: Tool,
+    arguments_format: Optional[Format] = None,
+    *,
+    require_nonempty_if_required: bool = False,
+) -> TagFormat:
     name = _escape_attr(tool.function.name)
     if arguments_format is None:
-        arguments_format = _tool_arguments_format(tool)
+        arguments_format = _tool_arguments_format(
+            tool, require_nonempty_if_required=require_nonempty_if_required
+        )
     return TagFormat(
         begin=f'{CALL_OPEN} tool="{name}" index="',
         content=SequenceFormat(
@@ -637,7 +657,10 @@ def get_kimik3_structural_tag(
     if not selected_tools:
         raise ValueError("Kimi K3 structural tags require at least one tool")
 
-    call_tags = [_tool_call_tag(tool) for tool in selected_tools]
+    call_tags = [
+        _tool_call_tag(tool, require_nonempty_if_required=at_least_one)
+        for tool in selected_tools
+    ]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
     if at_least_one:
         suffix: Format = SequenceFormat(
