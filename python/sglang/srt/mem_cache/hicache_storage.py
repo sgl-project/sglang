@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import stat
 import threading
 import time
 import uuid
@@ -1097,7 +1098,6 @@ class HiCacheFile(HiCacheStorage):
 
             self.metadata_ttl = float(ttl_raw) if ttl_raw is not None else 5.0
             self.metadata_cache = MetadataCache(self.metadata_ttl)
-            self._scan_existing_files_to_metadata_cache()
         else:
             self.metadata_cache = None
 
@@ -1127,6 +1127,8 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+        if self.metadata_cache is not None:
+            self._scan_existing_files_to_metadata_cache()
 
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
         if self._unified_chunk_spans is not None:
@@ -1216,19 +1218,23 @@ class HiCacheFile(HiCacheStorage):
         return tuple(key + suffix for suffix in self._unified_suffixes)
 
     def _scan_existing_files_to_metadata_cache(self) -> None:
+        suffixes = self._unified_suffixes or (self.config_suffix, self.tp_config_suffix)
         try:
-            names = os.listdir(self.file_path)
+            with os.scandir(self.file_path) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".bin"):
+                        continue
+                    stem = entry.name[:-4]
+                    if not stem.endswith(suffixes):
+                        continue
+                    try:
+                        if entry.is_file():
+                            self.metadata_cache.add(stem)
+                    except OSError:
+                        # A single unreadable entry should not prevent attach.
+                        continue
         except FileNotFoundError:
             return
-        for fn in names:
-            if not fn.endswith(".bin"):
-                continue
-            stem = fn[:-4]
-            # Only files belonging to this rank/model.
-            if stem.endswith(
-                self._unified_suffixes or (self.config_suffix, self.tp_config_suffix)
-            ):
-                self.metadata_cache.add(stem)
 
     def get(
         self,
@@ -1372,16 +1378,16 @@ class HiCacheFile(HiCacheStorage):
         tensor_path = os.path.join(self.file_path, f"{key}.bin")
         if self._unified_suffixes is not None:
             try:
-                size = os.stat(tensor_path).st_size
-                found = all(
-                    size == expected
+                file_stat = os.stat(tensor_path)
+                found = stat.S_ISREG(file_stat.st_mode) and all(
+                    file_stat.st_size == expected
                     for suffix, expected in self._unified_chunk_sizes.items()
                     if key.endswith(suffix)
                 )
             except OSError:
                 found = False
         else:
-            found = os.path.exists(tensor_path)
+            found = os.path.isfile(tensor_path)
         if found:
             if self.metadata_cache is not None:
                 self.metadata_cache.add(key)
@@ -1405,31 +1411,18 @@ class HiCacheFile(HiCacheStorage):
                     for stem in self._get_component_keys(key, transfer.name)
                 )
 
-        if self._unified_suffixes is not None:
+        if self._unified_suffixes is not None or self.metadata_cache is not None:
             return {
                 filename
                 for filename in target_files
                 if self._file_exists(filename[:-4])
             }
 
-        if self.metadata_cache is None:
-            return {
-                filename
-                for filename in target_files
-                if os.path.isfile(os.path.join(self.file_path, filename))
-            }
-
-        existing_files = set()
-        for filename in target_files:
-            stem = filename[:-4]
-            if self.metadata_cache.contains(stem):
-                existing_files.add(filename)
-            else:
-                path = os.path.join(self.file_path, filename)
-                if os.path.exists(path):
-                    self.metadata_cache.add(stem)
-                    existing_files.add(filename)
-        return existing_files
+        return {
+            filename
+            for filename in target_files
+            if os.path.isfile(os.path.join(self.file_path, filename))
+        }
 
     def batch_exists_v2(
         self,

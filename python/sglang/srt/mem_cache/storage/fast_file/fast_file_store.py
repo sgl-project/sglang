@@ -48,6 +48,7 @@ import ctypes
 import hashlib
 import logging
 import os
+import stat
 import threading
 import time
 import uuid
@@ -158,14 +159,19 @@ class HiCacheFastFile(HiCacheFile):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
-        if self.metadata_cache is not None:
-            self._scan_existing_files_to_metadata_cache()
         self._read_executor: Optional[ThreadPoolExecutor] = None
-        if self.read_workers > 1:
-            self._read_executor = ThreadPoolExecutor(
-                max_workers=self.read_workers,
-                thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
-            )
+        try:
+            if self.metadata_cache is not None:
+                self._scan_existing_files_to_metadata_cache()
+            if self.read_workers > 1:
+                self._read_executor = ThreadPoolExecutor(
+                    max_workers=self.read_workers,
+                    thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
+                )
+        except BaseException:
+            # The controller cannot close a backend whose constructor failed.
+            self._evictor.close()
+            raise
         if not self._vector_io_supported:
             logger.warning(
                 "HiCacheFastFile vectored I/O is unavailable; using staged copies."
@@ -457,7 +463,13 @@ class HiCacheFastFile(HiCacheFile):
             # Check the filesystem, not the positive metadata cache: an entry
             # can outlive an external deletion.
             try:
-                actual_bytes = os.path.getsize(tensor_path)
+                existing = os.stat(tensor_path)
+                if not stat.S_ISREG(existing.st_mode):
+                    logger.warning(
+                        "Refusing to overwrite non-regular FastFile page %s.", key
+                    )
+                    return False, 0
+                actual_bytes = existing.st_size
             except FileNotFoundError:
                 actual_bytes = None
             except OSError as exc:
@@ -685,7 +697,7 @@ class HiCacheFastFile(HiCacheFile):
         suffixed = self._get_suffixed_key(key)
         if self.metadata_cache is not None and self.metadata_cache.contains(suffixed):
             return True
-        if not os.path.exists(self._page_path(suffixed)):
+        if not os.path.isfile(self._page_path(suffixed)):
             return False
         if self.metadata_cache is not None:
             self.metadata_cache.add(suffixed)
@@ -695,7 +707,7 @@ class HiCacheFastFile(HiCacheFile):
         stem = filename[:-4]
         if self.metadata_cache is not None and self.metadata_cache.contains(stem):
             return filename
-        if not os.path.exists(os.path.join(self.file_path, filename)):
+        if not os.path.isfile(os.path.join(self.file_path, filename)):
             return None
         if self.metadata_cache is not None:
             self.metadata_cache.add(stem)
