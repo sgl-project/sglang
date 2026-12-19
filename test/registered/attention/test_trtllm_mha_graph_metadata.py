@@ -779,6 +779,31 @@ def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(
     assert merge_calls[0][2] == {"is_lse_base_on_e": False}
 
 
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_dcp_hands_no_fused_kv_write_target(dcp_size):
+    backend = _make_backend_for_hook_test()
+    backend.dcp_size = dcp_size
+    backend.data_type = torch.float8_e4m3fn
+    backend.is_xqa_impl = False
+    backend._default_kv_scale = torch.ones(1)
+    cache = torch.zeros(64, 2, 4, dtype=torch.float8_e4m3fn)
+    backend.token_to_kv_pool = _routed(
+        SimpleNamespace(get_kv_buffer=lambda _: (cache, cache))
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_k_head_num=2,
+        tp_v_head_num=2,
+        head_dim=4,
+        v_head_dim=4,
+        k_scale=None,
+        v_scale=None,
+    )
+    fb = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=torch.arange(4))
+    target = backend.fused_kv_write_target(layer, fb)
+    assert (target is None) == (dcp_size > 1)
+
+
 def test_dcp_spec_q_gather_reuses_graph_stable_buffer():
     class FakeGroup:
         def all_gather_into_tensor(self, output, query):

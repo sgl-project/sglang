@@ -1585,7 +1585,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
             return None
-        if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
+        # A fused writer stores every token at its global slot; DCP stores only
+        # this rank's tokens, at slot // dcp_size (see the store path).
+        if (
+            self.dcp_size > 1
+            or is_cp_active(forward_batch)
+            or self.data_type != torch.float8_e4m3fn
+        ):
             return None
         kv_dim = layer.tp_k_head_num * layer.head_dim
         if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
