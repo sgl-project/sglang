@@ -472,7 +472,6 @@ def test_scheduler_keeps_cpu_mirror_until_draft_supports_device_lengths(
     draft_needs_cpu,
 ):
     from sglang.srt.managers import overlap_utils
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     target = SimpleNamespace(needs_cpu_seq_lens=False)
     draft = SimpleNamespace(needs_cpu_seq_lens=draft_needs_cpu)
@@ -488,11 +487,6 @@ def test_scheduler_keeps_cpu_mirror_until_draft_supports_device_lengths(
             overlap_utils,
             "get_spec",
             return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
-        ),
-        patch.object(
-            SpeculativeAlgorithm,
-            "from_string",
-            return_value=SimpleNamespace(is_ngram=lambda: False),
         ),
     ):
         assert (
