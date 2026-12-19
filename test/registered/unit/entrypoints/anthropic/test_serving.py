@@ -529,6 +529,127 @@ class TestAnthropicServing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tool_addition"):
             self._serving()._convert_to_chat_completion_request(request)
 
+    def _converted_tools(self, tools, **overrides):
+        request = self._anthropic_request(stream=False, tools=tools, **overrides)
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        return {tool.function.name: tool.function for tool in chat_request.tools or []}
+
+    def test_bash_tool_is_offered_with_its_input_schema(self):
+        tools = self._converted_tools([{"type": "bash_20250124", "name": "bash"}])
+
+        properties = tools["bash"].parameters["properties"]
+        self.assertEqual(properties["command"]["type"], "string")
+        self.assertEqual(properties["restart"]["type"], "boolean")
+        self.assertNotIn("required", tools["bash"].parameters)
+        self.assertTrue(tools["bash"].description)
+
+    def test_text_editor_schema_follows_the_tool_version(self):
+        versions = {
+            ("text_editor_20250728", "str_replace_based_edit_tool"): (False, True),
+            ("text_editor_20250429", "str_replace_based_edit_tool"): (False, True),
+            ("text_editor_20250124", "str_replace_editor"): (True, False),
+            ("text_editor_20241022", "str_replace_editor"): (True, False),
+        }
+        for (tool_type, name), (has_undo, has_insert_text) in versions.items():
+            with self.subTest(tool_type=tool_type):
+                tools = self._converted_tools([{"type": tool_type, "name": name}])
+
+                schema = tools[name].parameters
+                commands = schema["properties"]["command"]["enum"]
+                self.assertEqual(
+                    commands[:4], ["view", "create", "str_replace", "insert"]
+                )
+                self.assertEqual("undo_edit" in commands, has_undo)
+                self.assertEqual("insert_text" in schema["properties"], has_insert_text)
+                self.assertEqual(
+                    "insert" in schema["properties"]["new_str"]["description"],
+                    not has_insert_text,
+                )
+                self.assertEqual(schema["required"], ["command", "path"])
+
+    def test_memory_tool_is_offered_with_its_input_schema(self):
+        tools = self._converted_tools([{"type": "memory_20250818", "name": "memory"}])
+
+        schema = tools["memory"].parameters
+        self.assertEqual(
+            schema["properties"]["command"]["enum"],
+            ["view", "create", "str_replace", "insert", "delete", "rename"],
+        )
+        self.assertLessEqual(
+            {"path", "old_path", "new_path", "insert_text"}, set(schema["properties"])
+        )
+        self.assertEqual(schema["required"], ["command"])
+
+    def test_client_tool_keeps_caller_description_and_sits_beside_custom_tools(self):
+        tools = self._converted_tools(
+            [
+                {
+                    "type": "bash_20250124",
+                    "name": "bash",
+                    "description": "Sandboxed shell",
+                },
+                {"name": "lookup", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "web_search"},
+            ]
+        )
+
+        self.assertEqual(list(tools), ["bash", "lookup"])
+        self.assertEqual(tools["bash"].description, "Sandboxed shell")
+
+    def test_text_editor_name_must_match_its_version(self):
+        mismatched = {
+            "text_editor_20250728": "str_replace_editor",
+            "text_editor_20250124": "str_replace_based_edit_tool",
+        }
+        for tool_type, name in mismatched.items():
+            with self.subTest(tool_type=tool_type):
+                with self.assertRaisesRegex(ValueError, "requires the name"):
+                    self._anthropic_request(tools=[{"type": tool_type, "name": name}])
+
+    def test_custom_tool_named_like_a_client_tool_wins(self):
+        own_schema = {"type": "object", "properties": {"cmd": {"type": "string"}}}
+        request = self._anthropic_request(
+            stream=False,
+            tools=[
+                {"type": "bash_20250124", "name": "bash"},
+                {"name": "bash", "input_schema": own_schema},
+            ],
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+
+        self.assertEqual(len(chat_request.tools), 1)
+        self.assertEqual(chat_request.tools[0].function.parameters, own_schema)
+
+    def test_client_tool_keeps_strict_and_defer_loading(self):
+        request = self._anthropic_request(
+            stream=False,
+            tools=[
+                {
+                    "type": "memory_20250818",
+                    "name": "memory",
+                    "strict": True,
+                    "defer_loading": True,
+                }
+            ],
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+
+        self.assertTrue(chat_request.tools[0].function.strict)
+        self.assertTrue(chat_request.tools[0].defer_loading)
+
+    def test_tool_choice_can_name_a_client_tool(self):
+        request = self._anthropic_request(
+            stream=False,
+            tools=[{"type": "bash_20250124", "name": "bash"}],
+            tool_choice={"type": "tool", "name": "bash"},
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+
+        self.assertEqual(chat_request.tool_choice.function.name, "bash")
+
     def test_builtin_web_search_tool_without_schema_is_skipped(self):
         request = AnthropicMessagesRequest.model_validate(
             {
