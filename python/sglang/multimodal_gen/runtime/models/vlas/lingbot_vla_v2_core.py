@@ -132,6 +132,7 @@ class ReleaseTextNorm(nn.Module):
 class PrefixModel(nn.Module):
     def __init__(self, config, expert):
         super().__init__()
+        self.context_graph = None
         self.qwen = Qwen3VLModel(config)
         for block in self.qwen.visual.blocks:
             block.attn = ReleaseVisionAttention(config.vision_config)
@@ -183,49 +184,23 @@ class PrefixModel(nn.Module):
         image_grid_thw,
         *,
         quality: str = "lossless",
+        use_cuda_graph=True,
     ):
-        # All configured views, including masked ones, use the same grid.
-        grids = image_grid_thw.reshape(-1, 3)
-        vision = self.qwen.visual
-        x = vision.patch_embed(images.reshape(-1, images.shape[-1]))
-        pos, rope = _release_vision_positions(vision, grids)
-        x = x + pos
-        longest = images.shape[-2]
-        cu_seqlens = (
-            torch.arange(grids.shape[0] + 1, device=grids.device, dtype=torch.int32)
-            * longest
-        )
-        deepstack = []
-        for i, block in enumerate(vision.blocks):
-            x = block(
-                x, cu_seqlens=cu_seqlens, max_seqlen=longest, position_embeddings=rope
-            )
-            if i in vision.deepstack_visual_indexes:
-                deepstack.append(vision.deepstack_merger_list[len(deepstack)](x))
-        image = vision.merger(x)
         batch, cameras = img_masks.shape
-        image = image.reshape(batch, cameras, -1, image.shape[-1])
+        vision = self.qwen.visual
         config = self.qwen.config
-        lm = self.qwen.language_model
-        boundary = torch.tensor(
-            [config.vision_start_token_id, config.vision_end_token_id],
-            device=lang_tokens.device,
-        )
-        start, end = (
-            lm.embed_tokens(boundary)
-            .reshape(2, 1, 1, 1, -1)
-            .expand(-1, batch, cameras, -1, -1)
-        )
-        framed = torch.cat((start, image, end), dim=2).flatten(1, 2)
+        grids = image_grid_thw.reshape(-1, 3)
+        vision_pos, vision_rope = _release_vision_positions(vision, grids)
+        patches = images.shape[-2] // vision.spatial_merge_size**2
         image_ids = lang_tokens.new_full(
-            (batch, cameras, image.shape[2] + 2), config.image_token_id
+            (batch, cameras, patches + 2), config.image_token_id
         )
-        image_ids[:, :, 0], image_ids[:, :, -1] = boundary.unbind()
+        image_ids[:, :, 0] = config.vision_start_token_id
+        image_ids[:, :, -1] = config.vision_end_token_id
         image_ids = image_ids.flatten(1)
-        image_mask = img_masks.repeat_interleave(image.shape[2] + 2, dim=1)
-        queries = self._queries().expand(batch, -1, -1)
+        image_mask = img_masks.repeat_interleave(patches + 2, dim=1)
         query_ids = lang_tokens.new_full(
-            (batch, queries.shape[1]), config.text_config.eos_token_id
+            (batch, 2 * self.query_tokens), config.text_config.eos_token_id
         )
         ids = torch.cat((image_ids, lang_tokens, query_ids), dim=1)
         mask = torch.cat(
@@ -237,6 +212,8 @@ class PrefixModel(nn.Module):
         visual_positions[:, : image_ids.shape[1]] = (
             image_ids == config.image_token_id
         ) & image_mask
+        # Only the valid grids participate in multimodal RoPE. Its padded
+        # position IDs have a fixed shape even when the number of cameras varies.
         position, _ = self.qwen.get_rope_index(
             input_ids=ids,
             mm_token_type_ids=visual_positions.int(),
@@ -244,13 +221,66 @@ class PrefixModel(nn.Module):
             attention_mask=mask.long(),
         )
         position = position.masked_fill(~mask[None], 1)
+        offset = position.masked_fill(~mask[None], 0).amax(dim=(0, 2)) + 1
+        inputs = (
+            images,
+            img_masks,
+            lang_tokens,
+            mask,
+            position,
+            vision_pos,
+            *vision_rope,
+        )
+        if use_cuda_graph and self.context_graph is not None and batch <= 2:
+            flat_kv = self.context_graph.run(self._encode_context, inputs)
+        else:
+            flat_kv = self._encode_context(*inputs)
+        return list(zip(flat_kv[::2], flat_kv[1::2], strict=True)), mask, offset
+
+    def _encode_context(
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        mask,
+        position,
+        vision_pos,
+        vision_cos,
+        vision_sin,
+    ):
+        batch, cameras = img_masks.shape
+        vision = self.qwen.visual
+        x = vision.patch_embed(images.reshape(-1, images.shape[-1])) + vision_pos
+        longest = images.shape[-2]
+        cu_seqlens = (
+            torch.arange(batch * cameras + 1, device=images.device, dtype=torch.int32)
+            * longest
+        )
+        deepstack = []
+        for i, block in enumerate(vision.blocks):
+            x = block(
+                x,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=longest,
+                position_embeddings=(vision_cos, vision_sin),
+            )
+            if i in vision.deepstack_visual_indexes:
+                deepstack.append(vision.deepstack_merger_list[len(deepstack)](x))
+        image = vision.merger(x)
+        image = image.reshape(batch, cameras, -1, image.shape[-1])
+        config = self.qwen.config
+        lm = self.qwen.language_model
+        embeddings = lm.embed_tokens.weight
+        start = embeddings[config.vision_start_token_id].expand(batch, cameras, 1, -1)
+        end = embeddings[config.vision_end_token_id].expand(batch, cameras, 1, -1)
+        framed = torch.cat((start, image, end), dim=2).flatten(1, 2)
+        queries = self._queries().expand(batch, -1, -1)
         hidden = torch.cat((framed, lm.embed_tokens(lang_tokens), queries), dim=1)
         cos, sin = lm.rotary_emb(position.new_empty((), dtype=torch.float32), position)
         causal = torch.ones(
             (hidden.shape[1], hidden.shape[1]), device=hidden.device, dtype=torch.bool
         ).tril()
         attention_mask = mask[:, None, :] & mask[:, :, None] & causal
-        active_patches = img_masks.flatten().repeat_interleave(image.shape[2])
         kv = []
         for index, layer in enumerate(lm.layers):
             a = layer.self_attn
@@ -262,16 +292,24 @@ class PrefixModel(nn.Module):
             # The released decoder promotes Q/K/V before RoPE and eager attention.
             q, k = apply_rotary_pos_emb(q.float(), k.float(), cos, sin, unsqueeze_dim=2)
             v = v.float()
-            kv.append((k, v))
+            kv.extend((k, v))
             if index + 1 < len(lm.layers):
                 hidden = hidden + a.o_proj(
                     _attention(q, k, v, attention_mask).to(hidden.dtype)
                 )
                 hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
                 if index < len(deepstack):
-                    hidden[visual_positions] += deepstack[index][active_patches]
-        offset = position.masked_fill(~mask[None], 0).amax(dim=(0, 2)) + 1
-        return kv, mask, offset
+                    # Update the patch positions in each [start, patches..., end]
+                    # slot without changing tensor shapes for missing cameras.
+                    features = deepstack[index].reshape_as(image)
+                    slots = hidden[:, : framed.shape[1]].unflatten(1, (cameras, -1))
+                    slots = slots[:, :, 1:-1]
+                    slots.copy_(
+                        torch.where(
+                            img_masks[:, :, None, None], slots + features, slots
+                        )
+                    )
+        return tuple(kv)
 
 
 class AdaptiveNorm(nn.Module):
