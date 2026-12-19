@@ -50,6 +50,14 @@ def backend(monkeypatch):
         executors.append(executor)
         return executor
 
+    def make_laser(**config):
+        executor = SimpleNamespace(config=config)
+        executor.forward = Mock(
+            side_effect=lambda q, k, v, metadata, **kwargs: _reference(q, k, v)
+        )
+        executors.append(executor)
+        return executor
+
     @dataclass
     class DenseMetadata:
         precision: str | None = None
@@ -67,7 +75,7 @@ def backend(monkeypatch):
         get_metadata_cls=lambda: DenseMetadata,
     )
     monkeypatch.setattr(module, "AscendFABackend", fa_backend)
-    laser_factory = Mock(side_effect=make_dense)
+    laser_factory = Mock(side_effect=make_laser)
     laser_backend = SimpleNamespace(
         __name__="LaserAttentionBackend",
         get_impl_cls=lambda: laser_factory,
