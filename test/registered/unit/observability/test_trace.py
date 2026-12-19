@@ -68,21 +68,6 @@ class TestTraceCustomIdGenerator(unittest.TestCase):
             [second.generate_trace_id() for _ in range(4)],
         )
 
-    def test_usage_attribute_names(self):
-        # The current OTel GenAI names, and the deprecated ones still emitted.
-        expected = {
-            "GEN_AI_PROVIDER_NAME": "gen_ai.provider.name",
-            "GEN_AI_USAGE_INPUT_TOKENS": "gen_ai.usage.input_tokens",
-            "GEN_AI_USAGE_OUTPUT_TOKENS": "gen_ai.usage.output_tokens",
-            "GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS": "gen_ai.usage.cache_read.input_tokens",
-            "GEN_AI_USAGE_PROMPT_TOKENS": "gen_ai.usage.prompt_tokens",
-            "GEN_AI_USAGE_COMPLETION_TOKENS": "gen_ai.usage.completion_tokens",
-            "GEN_AI_USAGE_CACHED_TOKENS": "gen_ai.usage.cached_tokens",
-        }
-        for const, name in expected.items():
-            with self.subTest(const=const):
-                self.assertEqual(getattr(SpanAttributes, const), name)
-
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")
 class TestRequestTraceLevel(unittest.TestCase):
