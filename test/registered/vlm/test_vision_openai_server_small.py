@@ -26,6 +26,7 @@ from sglang.test.vlm_utils import (
     TestOpenAIMLLMServerBase,
     VideoOpenAITestMixin,
 )
+from sglang.utils import encode_image_base64
 
 register_cuda_ci(est_time=683, stage="extra-a", runner_config="1-gpu-small")
 # Skip prefetching weights for temporarily skipped test classes below.
@@ -201,7 +202,11 @@ class TestDeepseekOCRServer(TestOpenAIMLLMServerBase):
 
     def test_single_image_chat_completion(self):
         client = openai.Client(api_key=self.api_key, base_url=self.base_url)
-        image_url = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/ocr-text.png"
+        # Keep fetching the OCR fixture out of the server's media request deadline.
+        image_path = self.get_or_download_file(
+            "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/ocr-text.png"
+        )
+        image_url = f"data:image/png;base64,{encode_image_base64(image_path)}"
 
         response = client.chat.completions.create(
             model="default",
