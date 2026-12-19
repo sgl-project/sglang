@@ -1204,7 +1204,14 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
     )
 
 
-def ols_resid_backfit(cells: list, mbin_w: int = 64):
+def ols_resid_backfit(cells: list, mbin_w: Optional[int] = None):
+    if mbin_w is None:
+        mbin_w = 64
+        lengths = {cell["M"] for cell in cells}
+        if len(lengths) > 1 and len({round(m / mbin_w) for m in lengths}) == 1:
+            # A single bin makes the planner's cost flat across verify budgets.
+            mbin_w = 1
+
     def mbin(m):
         return round(m / mbin_w) * mbin_w
 
