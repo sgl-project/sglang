@@ -10,6 +10,7 @@ import importlib.util
 import shutil
 import warnings
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
@@ -94,6 +95,17 @@ def retokenize_output_len(
         for extra in (getattr(output, "extra_generated_texts", None) or ())
         if extra
     )
+
+
+def token_timestamps(
+    output: RequestFuncOutput, first_token_offset: float
+) -> List[float]:
+    # Accumulating small ITLs on a large absolute clock can move the last
+    # token across a second boundary or past the end of its own request.
+    start = output.start_time
+    return [
+        start + offset for offset in accumulate(output.itl, initial=first_token_offset)
+    ]
 
 
 def calculate_metrics(
@@ -196,11 +208,7 @@ def calculate_metrics(
                 if output.ttft == 0.0 and not output.itl and output.latency > 0.0
                 else output.ttft
             )
-            token_times = [output.start_time + first_token_offset]
-            current_time = token_times[0]
-            for itl_value in output.itl:
-                current_time += itl_value
-                token_times.append(current_time)
+            token_times = token_timestamps(output, first_token_offset)
 
             # A streaming chunk can bundle multiple tokens (e.g., under
             # speculative decoding), so estimate the per-second distribution by

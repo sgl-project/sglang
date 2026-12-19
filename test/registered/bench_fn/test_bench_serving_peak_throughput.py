@@ -247,6 +247,29 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
         # Bucket 0: 24 tok/s (req_a); Bucket 1: 24 + 10 = 34 tok/s (req_a + req_b).
         self.assertAlmostEqual(metrics.max_output_tokens_per_s, 34.0)
 
+    def test_chunk_split_at_second_boundary_is_independent_of_clock_origin(self):
+        # One token at 0.125s, then a chunk of three at 1s. The timer
+        # distributes the gap evenly over the three new tokens.
+        for start_time in (0.0, 100_000.0, 1_000_000.0):
+            with self.subTest(start_time=start_time):
+                output = _make_output(
+                    start_time=start_time,
+                    ttft=0.125,
+                    itl=[(1.0 - 0.125) / 3] * 3,
+                    latency=1.0,
+                    output_len=4,
+                )
+                full, _ = calculate_metrics(
+                    None, [output], 1.0, _WordTokenizer(), "sglang"
+                )
+                steady = calculate_steady_state_metrics(
+                    [output], _WordTokenizer(), concurrency_ratio=1.0
+                )
+                # The full-run bucket excludes its right edge, but the
+                # steady-state window includes the request's final event.
+                self.assertEqual(full.max_output_tokens_per_s, 3)
+                self.assertEqual(steady.total_output, 4)
+
     def test_early_stop_without_usage_and_usage_only_completion_bucket(self):
         early_eos = _make_output(
             start_time=1.0,

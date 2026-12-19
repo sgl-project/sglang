@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 import numpy as np
 
 from sglang.benchmark.result_table import print_end, print_rows, print_title
-from sglang.benchmark.traffic_metrics import retokenize_output_len
+from sglang.benchmark.traffic_metrics import retokenize_output_len, token_timestamps
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -103,13 +103,6 @@ def find_steady_state_window(
     )
 
 
-def _token_timestamps(output: RequestFuncOutput) -> List[float]:
-    timestamps = [output.start_time + output.ttft]
-    for inter_token_latency in output.itl:
-        timestamps.append(timestamps[-1] + inter_token_latency)
-    return timestamps
-
-
 def _output_tokens_in_window(
     outputs: Sequence[RequestFuncOutput],
     output_lens: Sequence[int],
@@ -126,7 +119,7 @@ def _output_tokens_in_window(
         if not output.success or output.latency <= 0:
             continue
 
-        timestamps = _token_timestamps(output)
+        timestamps = token_timestamps(output, output.ttft)
         timestamps_in_window = [
             timestamp
             for timestamp in timestamps
