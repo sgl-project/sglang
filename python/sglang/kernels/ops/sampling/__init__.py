@@ -43,6 +43,12 @@ for _op in ("sampling.softmax", "sampling.softmax_sample"):
 del _op
 register_op("sampling.argmax", KernelBackend.JIT, spec.CUDA_ONLY, module="argmax_jit")
 register_op(
+    "sampling.apply_penalties",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="penalties",
+)
+register_op(
     "sampling.verify_penalties",
     KernelBackend.JIT,
     spec.CUDA_ONLY,
