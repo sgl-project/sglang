@@ -98,6 +98,8 @@ _use_aiter = use_aiter()
 _use_fused_prologue = _use_aiter and is_gfx95_supported()
 # The Triton prologue (qk_gemma_norm_rope) is validated on gfx950 only.
 _use_triton_prologue = _is_hip and is_gfx95_supported()
+# The fused decode attention + output gate is a gfx950-only aiter op as well.
+_use_fused_output_gate = _use_aiter and is_gfx95_supported()
 _is_amx_available = cpu_has_amx_support()
 
 
@@ -1015,17 +1017,33 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 forward_batch=forward_batch,
             )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        attn_output = None
+        if self.attn_output_gate and _use_fused_output_gate:
+            # gfx950 + aiter backend + decode only: a single kernel does the
+            # paged attention and the sigmoid gate together. It returns None --
+            # and never raises -- whenever it does not apply, in which case the
+            # block below runs exactly as it does without it. CUDA and other HIP
+            # devices never enter it.
+            from sglang.srt.layers.attention.aiter_paged_attention_output_gate import (
+                fused_gated_decode_attention,
+            )
 
-        if self.attn_output_gate:
-            if _is_cuda or _is_hip:
-                # round_sigmoid keeps CUDA bit-identical to torch sigmoid-then-mul.
-                attn_output = fused_sigmoid_mul(
-                    attn_output, gate, inplace=True, round_sigmoid=_is_cuda
-                )
-            else:
-                gate = gate.reshape(gate.shape[0], -1)
-                attn_output = attn_output * torch.sigmoid(gate)
+            attn_output = fused_gated_decode_attention(
+                self.attn, q, k, v, gate, forward_batch
+            )
+
+        if attn_output is None:
+            attn_output = self.attn(q, k, v, forward_batch)
+
+            if self.attn_output_gate:
+                if _is_cuda or _is_hip:
+                    # round_sigmoid keeps CUDA bit-identical to torch sigmoid-then-mul.
+                    attn_output = fused_sigmoid_mul(
+                        attn_output, gate, inplace=True, round_sigmoid=_is_cuda
+                    )
+                else:
+                    gate = gate.reshape(gate.shape[0], -1)
+                    attn_output = attn_output * torch.sigmoid(gate)
 
         output, _ = self.o_proj(attn_output)
         return output
