@@ -858,6 +858,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grpc_runtime_starts_the_configured_tokenizer_workers() {
+        let dir =
+            std::env::temp_dir().join(format!("runtime-grpc-tokenizer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tokenizer.json");
+        let tokenizer = serde_json::json!({
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "hi": 1}},
+        });
+        std::fs::write(&file, tokenizer.to_string()).unwrap();
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            skip_tokenizer_init: false,
+            tokenizer_path: file.to_str().unwrap().into(),
+            tokenizer_worker_num: 4,
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime with four tokenizer workers");
+        let count = rt
+            .threads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|handle| {
+                handle
+                    .thread()
+                    .name()
+                    .is_some_and(|name| name.starts_with("tokenizer-"))
+            })
+            .count();
+        rt.request_shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(count, 4);
+    }
+
     async fn connect_grpc(
         addr: std::net::SocketAddr,
     ) -> SglangServiceClient<tonic::transport::Channel> {
