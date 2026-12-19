@@ -20,6 +20,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.utils import json_response
 from sglang.srt.utils.json_response import (
+    CumulativeStreamEncoder,
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
@@ -190,6 +191,84 @@ class TestModelJSONResponse(unittest.TestCase):
         error = orjson_response({"error": "bad"}, status_code=400)
 
         self.assertIs(model_json_response(error), error)
+
+
+def _stream_chunk(
+    *, token_logprobs, top_logprobs=(), rid="r1", text="", finish_reason=None
+):
+    return {
+        "text": text,
+        "meta_info": {
+            "id": rid,
+            "finish_reason": finish_reason,
+            "output_token_logprobs": token_logprobs,
+            "output_top_logprobs": list(top_logprobs),
+        },
+    }
+
+
+class TestCumulativeStreamEncoder(unittest.TestCase):
+    def assert_same_bytes(self, encoder, out):
+        self.assertEqual(encoder.dumps(out), dumps_json(out))
+
+    def test_appended_entries_match_dumps_json(self):
+        encoder = CumulativeStreamEncoder()
+        token_logprobs, top_logprobs = [], []
+        special = [(float("-inf"), 1, "\u4f60"), (np.float32(-0.25), 2, '"\n'), None]
+        for i in range(20):
+            entry = special[i % 3] if i % 5 == 0 else (-0.1 * i, i, None)
+            token_logprobs.append(entry)
+            top_logprobs.append([entry, (-9.0, i + 1, None)])
+            chunk = _stream_chunk(
+                token_logprobs=token_logprobs, top_logprobs=top_logprobs
+            )
+            self.assert_same_bytes(encoder, chunk)
+
+    def test_chunk_without_new_entries_matches_dumps_json(self):
+        encoder = CumulativeStreamEncoder()
+        token_logprobs = [(-0.5, 7, None)]
+        for text in ("a", "ab"):
+            chunk = _stream_chunk(token_logprobs=token_logprobs, text=text)
+            self.assert_same_bytes(encoder, chunk)
+
+    def test_list_not_grown_by_appends_is_encoded_whole(self):
+        encoder = CumulativeStreamEncoder()
+        original = [(-0.1, 1, None), (-0.2, 2, None)]
+        # A different list that shares the last encoded entry object.
+        replaced = [(-0.9, 9, None), original[1], (-0.7, 7, None)]
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=original))
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=replaced))
+
+        del replaced[1:]
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=replaced))
+
+        replaced[-1] = (-0.6, 6, None)
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=replaced))
+
+    def test_chunk_with_missing_or_empty_logprobs_matches_dumps_json(self):
+        encoder = CumulativeStreamEncoder()
+        self.assert_same_bytes(encoder, {"text": "hi", "meta_info": {"id": "r1"}})
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=[]))
+
+    def test_finished_request_entries_are_freed_in_a_batch(self):
+        """A finished item of a batched stream must not stay cached until the slowest one ends."""
+        encoder = CumulativeStreamEncoder()
+        fast, slow = [(-0.1, 1, None)], [(-0.2, 2, None)]
+        for rid, logprobs in (("fast", fast), ("slow", slow)):
+            chunk = _stream_chunk(
+                token_logprobs=logprobs, top_logprobs=[logprobs], rid=rid
+            )
+            self.assert_same_bytes(encoder, chunk)
+
+        fast.append((-0.3, 3, None))
+        done = _stream_chunk(
+            token_logprobs=fast, top_logprobs=[fast], rid="fast", finish_reason="stop"
+        )
+        self.assert_same_bytes(encoder, done)
+
+        self.assertEqual({rid for rid, _ in encoder._prefixes}, {"slow"})
+        slow.append((-0.4, 4, None))
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=slow, rid="slow"))
 
 
 if __name__ == "__main__":

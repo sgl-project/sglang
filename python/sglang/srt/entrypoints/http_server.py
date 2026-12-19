@@ -238,6 +238,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
+    CumulativeStreamEncoder,
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
@@ -1037,11 +1038,18 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             # when it normalizes obj, before the first output; one that
             # normalizes a copy leaves it unset, which reads as a batch.
             done_sent = False
+            encoder = (
+                CumulativeStreamEncoder()
+                if obj.return_logprob
+                and not _global_state.tokenizer_manager.incremental_streaming_output
+                else None
+            )
             try:
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
-                    event = b"data: " + dumps_json(out) + b"\n\n"
+                    body = dumps_json(out) if encoder is None else encoder.dumps(out)
+                    event = b"data: " + body + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
                         and out["meta_info"]["finish_reason"] is not None
