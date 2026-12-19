@@ -31,7 +31,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 class _InMemoryVideo(VideoDecoderWrapper):
     """The wrapper's public API over in-memory NHWC uint8 frames."""
 
-    def __init__(self, frames: np.ndarray, fps: float):
+    def __init__(self, frames: np.ndarray | torch.Tensor, fps: float):
         self._frames = frames
         self._fps = fps
 
@@ -49,7 +49,7 @@ class _InMemoryVideo(VideoDecoderWrapper):
         return self._frames[indices]
 
     def get_frames_as_tensor(self, indices):
-        return torch.from_numpy(self._frames[indices])
+        return torch.as_tensor(self._frames[indices])
 
 
 def _frames(num_frames: int, height: int, width: int) -> np.ndarray:
@@ -68,6 +68,16 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
         self.assertEqual((height % 28, width % 28), (0, 0))
         self.assertEqual(metadata["fps"], 8.0)
         self.assertEqual(metadata["total_num_frames"], 16)
+
+    def test_gemma4_video_tensor_frames(self):
+        frames = torch.from_numpy(_frames(2, 4, 6))
+        video = _InMemoryVideo(frames, fps=8.0)
+        processor = Gemma4SGLangProcessor.__new__(Gemma4SGLangProcessor)
+        processor._processor = SimpleNamespace()
+
+        sampled, _ = processor._video_decoder_to_tensor(video)
+
+        torch.testing.assert_close(sampled, frames.permute(0, 3, 1, 2))
 
     def test_gemma4_video_prompt_uses_source_timestamps(self):
         """Pre-sampling a video must not reset the clock used in the prompt."""
