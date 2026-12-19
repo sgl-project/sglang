@@ -333,13 +333,16 @@ jobs:
   # =============================================== jit-kernel ====================================================
 
   call-jit-kernel-tests:
-    needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build]
+    needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build]
     # Run on scheduled/parallel-dispatch runs (same pattern as the base-* stages) so the
     # jit_kernel suite is exercised on main 3x daily, not only on PRs that touch kernels/**.
     # check-changes already forces jit_kernel='true' on scheduled runs (run_all_tests).
+    # Pure jit-kernel PRs leave wait-for-base-a skipped and dispatch immediately; PRs that
+    # also touch main_package/sgl_kernel gate behind wait-for-base-a.
     if: |
       (always() &&
-      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) ||
+       (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled')) &&
       needs.check-changes.outputs.jit_kernel == 'true')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/pr-test-jit-kernel.yml
@@ -523,11 +526,14 @@ jobs:
     secrets: inherit
 
   call-multimodal-gen-tests:
-    needs: [check-changes, call-gate, sgl-kernel-build-wheels]
+    # Pure diffusion PRs leave wait-for-base-a skipped and dispatch immediately; PRs
+    # that also touch main_package/sgl_kernel wait for base-a before enqueueing H100s.
+    needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels]
     if: |
       (always() &&
       !cancelled() &&
-      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) ||
+       (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled')) &&
       needs.check-changes.outputs.multimodal_gen_gpu == 'true')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/pr-test-multimodal-gen.yml
@@ -542,8 +548,9 @@ jobs:
       continue_on_error: ${{ needs.check-changes.outputs.continue_on_error }}
       git_ref: ${{ inputs.git_ref || '' }}
       test_parallel_dispatch: ${{ inputs.test_parallel_dispatch == true && 'true' || 'false' }}
-      caller_needs_failure: ${{ (needs.call-gate.result == 'failure' || needs.sgl-kernel-build-wheels.result == 'failure' || needs.check-changes.result == 'failure') && 'true' || 'false' }}
+      caller_needs_failure: ${{ (needs.call-gate.result == 'failure' || needs.sgl-kernel-build-wheels.result == 'failure' || needs.check-changes.result == 'failure' || needs.wait-for-base-a.result == 'failure' || needs.wait-for-base-a.result == 'cancelled') && 'true' || 'false' }}
       skip_pr_test_health_check: ${{ (inputs.skip_pr_test_health_check == true || inputs.test_parallel_dispatch == true || inputs.run_all_tests == true) && 'true' || 'false' }}
+      max_concurrency: ${{ needs.check-changes.outputs.max_concurrency == 'true' }}
     secrets: inherit
 
   base-c-test:
@@ -628,6 +635,93 @@ jobs:
       timeout_per_file: '7200'
       job_timeout_minutes: '240'
     # No secret inheritance: read-only shared weights, released kernel wheels.
+
+  # Evict queued GPU jobs (especially 1-gpu-h100) as soon as an early stage fails,
+  # instead of letting them occupy the queue for hours only to fail-fast on pickup.
+  # Each boundary has its own single-dependency observer so one failure never waits
+  # on unrelated jobs or full producer matrices. Runs only trusted base-branch code
+  # (never checks out PR code), so job-level actions: write stays isolated from every
+  # job that executes PR code.
+  cancel-on-base-a-failure:
+    needs: [wait-for-base-a]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.wait-for-base-a.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: &early-cancel-permissions
+      actions: write
+      contents: read
+      pull-requests: read
+    steps: &early-cancel-steps
+      - name: Check out trusted CI scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Cancel remaining queued jobs on early failure
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const { cancelOnEarlyFailure } = require(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/cancel-pr-test-on-early-failure.cjs`
+            );
+            await cancelOnEarlyFailure({ github, context, core });
+
+  # Pure VLM/processor/docs PRs skip wait-for-base-a while running base-a-test-cpu
+  # alongside queued H100 VLM jobs; watch base-a-test-cpu independently for those.
+  cancel-on-base-a-cpu-failure:
+    needs: [base-a-test-cpu]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.base-a-test-cpu.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: *early-cancel-permissions
+    steps: *early-cancel-steps
+
+  cancel-on-base-b-failure:
+    needs: [wait-for-base-b]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.wait-for-base-b.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: *early-cancel-permissions
+    steps: *early-cancel-steps
+
+  cancel-on-diffusion-cpu-failure:
+    needs: [diffusion-test-cpu]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.diffusion-test-cpu.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: *early-cancel-permissions
+    steps: *early-cancel-steps
 
   # List every required build and test job: `skipped` passes here, so an omission
   # hides that job's failure. The optional NVIDIA pilot deliberately reports its

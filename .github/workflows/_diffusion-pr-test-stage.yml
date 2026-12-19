@@ -60,6 +60,11 @@ on:
         required: false
         type: number
         default: 0
+      max_parallel:
+        description: 'Maximum concurrent matrix shards for this lane (must be a positive integer).'
+        required: false
+        type: number
+        default: 10
 
 # Workflow-level env is NOT inherited from the caller in reusable workflows.
 env:
@@ -82,6 +87,7 @@ jobs:
     timeout-minutes: ${{ inputs.job_timeout_minutes }}
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
       matrix:
         # One job per plan part; an unpartitioned lane runs as a single part 0.
         part: ${{ fromJson(inputs.partition_plan || '{"partitions":[{"part":0}]}').partitions.*.part }}
@@ -101,11 +107,12 @@ jobs:
           # commit first and the checkout keeps no credentials (persist-credentials: false).
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
-      # Under pull_request_target, HF_TOKEN reaches only the prefetch action, run
-      # from this checkout of the workflow's own commit before any step runs PR code.
+      # Under pull_request_target, run health/maintenance checks and HF prefetch
+      # from this trusted checkout of the workflow's own commit before any step
+      # runs PR code: HF_TOKEN reaches only prefetch-hf-models, and failed PRs
+      # exit before downloading.
       - name: Check out the prefetch scripts
         id: prefetch_scripts
-        if: inputs.partition_plan != '' || inputs.prefetch_suite_models || inputs.smoke_cases != ''
         continue-on-error: true
         uses: actions/checkout@v4
         with:
@@ -114,11 +121,24 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            .github/actions/check-maintenance/
+            .github/actions/check-pr-test-health/
             .github/actions/prefetch-hf-models/
+            .github/scripts/check-pr-test-health.cjs
+            .github/scripts/ci-labels.cjs
             scripts/ci/stage_models_overrides.json
             scripts/ci/utils/prefetch_hf_models.py
             scripts/ci/utils/prefetch_policy.json
             scripts/ci/utils/prefetch_requirements.txt
+
+      - uses: ./.ci-prefetch/.github/actions/check-pr-test-health
+        if: steps.prefetch_scripts.outcome == 'success'
+        with:
+          independent-test-job-prefix: 'call-multimodal-gen-tests /'
+          max-quota-wait-minutes: '12'
+
+      - uses: ./.ci-prefetch/.github/actions/check-maintenance
+        if: steps.prefetch_scripts.outcome == 'success'
 
       - name: Read models for the unpartitioned suite
         id: suite_models
@@ -148,7 +168,7 @@ jobs:
           echo "repo_ids=${repos[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Prefetch Hugging Face models
-        if: steps.prefetch_scripts.outcome == 'success'
+        if: (inputs.partition_plan != '' || inputs.prefetch_suite_models || inputs.smoke_cases != '') && steps.prefetch_scripts.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 30
         uses: ./.ci-prefetch/.github/actions/prefetch-hf-models
@@ -156,19 +176,23 @@ jobs:
           hf-token: ${{ secrets.HF_TOKEN }}
           repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || (inputs.prefetch_suite_models && steps.suite_models.outputs.repo_ids || (inputs.smoke_cases != '' && steps.smoke_models.outputs.repo_ids || '')) }}
 
+      # Fallback if .ci-prefetch checkout failed (in which case prefetch above
+      # was skipped and HF_TOKEN was never used).
+      - uses: ./.github/actions/check-pr-test-health
+        if: steps.prefetch_scripts.outcome != 'success'
+        with:
+          independent-test-job-prefix: 'call-multimodal-gen-tests /'
+          max-quota-wait-minutes: '12'
+
+      - uses: ./.github/actions/check-maintenance
+        if: steps.prefetch_scripts.outcome != 'success'
+
       - name: Resolve runner_config
         id: rc
         run: |
           python3 -c 'import yaml' 2>/dev/null ||
             python3 -m pip install --disable-pip-version-check pyyaml
           python3 scripts/ci/runner_configs.py '${{ inputs.runner_config }}' '${{ inputs.stage }}' >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/check-pr-test-health
-        with:
-          independent-test-job-prefix: 'call-multimodal-gen-tests /'
-          max-quota-wait-minutes: '12'
-
-      - uses: ./.github/actions/check-maintenance
 
       - name: Download artifacts (v4)
         if: fromJson(inputs.caller_inputs).sgl_kernel == 'true' && steps.rc.outputs.artifact_version == 'v4'
