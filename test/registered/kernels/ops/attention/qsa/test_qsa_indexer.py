@@ -634,6 +634,85 @@ def test_decode_selection_equivalent():
         assert ref_set == new_set, f"row {row}: selection mismatch"
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] < 8,
+    reason="CUDA SM80+ required for grouped TileLang QSA MQA decode",
+)
+@pytest.mark.parametrize("rows_per_request", [2, 3, 4, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_tilelang_qsa_mqa_decode_grouped_general_bit_exact(
+    rows_per_request: int, dtype: torch.dtype
+):
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        tilelang_qsa_mqa_decode,
+    )
+
+    if not HAS_TILELANG:
+        pytest.skip("TileLang unavailable")
+    if dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 MMA requires SM89+")
+
+    torch.manual_seed(17 + rows_per_request)
+    device = torch.device("cuda")
+    requests, head_dim, page_size, heads = 4, 128, 16, 4
+    batch = requests * rows_per_request
+    max_pages = 64
+    max_model_len = max_pages * page_size
+    num_pages = requests * max_pages
+
+    q = (torch.randn(batch, heads, head_dim, device=device) * 0.25).to(dtype)
+    k_cache = (torch.randn(num_pages, page_size, 1, head_dim, device=device) * 0.25).to(
+        dtype
+    )
+    page_table = torch.empty((batch, max_pages), dtype=torch.int32, device=device)
+    context_lens = torch.empty(batch, dtype=torch.int32, device=device)
+    base_lens = [512, 640, 768, 960]
+    for r in range(requests):
+        pages_r = torch.arange(
+            r * max_pages, (r + 1) * max_pages, dtype=torch.int32, device=device
+        )
+        for qi in range(rows_per_request):
+            row = r * rows_per_request + qi
+            page_table[row] = pages_r
+            if r == requests - 1 and qi == rows_per_request - 1:
+                context_lens[row] = 0
+            else:
+                context_lens[row] = min(max_model_len, base_lens[r] + qi)
+
+    grouped = tilelang_qsa_mqa_decode(
+        q,
+        k_cache,
+        page_table,
+        context_lens,
+        max_model_len,
+        min_scored_len=512,
+        rows_per_request=rows_per_request,
+        num_query_heads=heads,
+    )
+    ungrouped = tilelang_qsa_mqa_decode(
+        q,
+        k_cache,
+        page_table,
+        context_lens,
+        max_model_len,
+        min_scored_len=512,
+        rows_per_request=1,
+        num_query_heads=heads,
+    )
+    for row in range(batch):
+        length = int(context_lens[row].item())
+        if length > 512:
+            assert torch.equal(
+                grouped[row, :length].view(torch.int32),
+                ungrouped[row, :length].view(torch.int32),
+            ), (
+                f"bit mismatch on row {row} (rows_per_request={rows_per_request}, {dtype})"
+            )
+
+
 if __name__ == "__main__":
     import sys
 
