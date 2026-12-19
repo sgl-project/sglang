@@ -596,7 +596,7 @@ class TestPrefillMetadata(CustomTestCase):
             seq_lens=device_lengths,
             seq_lens_cpu=lengths,
             extend_seq_lens=device_extend_lengths,
-            extend_seq_lens_cpu=[128, 129],
+            extend_seq_lens_cpu=[128, 1],  # The second request has 128 cached tokens.
             req_pool_indices=torch.tensor([1, 0]),
         )
 
@@ -606,7 +606,9 @@ class TestPrefillMetadata(CustomTestCase):
         torch.testing.assert_close(
             metadata.block_tables, torch.tensor([[3, 4, 5], [0, 1, 2]])
         )
-        torch.testing.assert_close(metadata.extend_seq_lens_cpu_int, lengths)
+        torch.testing.assert_close(
+            metadata.extend_seq_lens_cpu_int, torch.tensor([128, 1], dtype=torch.int32)
+        )
         self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
 
 
