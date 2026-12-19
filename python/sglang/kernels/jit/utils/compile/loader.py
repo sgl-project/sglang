@@ -20,7 +20,7 @@ from sglang.kernels.jit.utils.arch import (
     resolve_compile_arch,
 )
 from sglang.kernels.jit.utils.common import is_hip_runtime, is_sail_runtime
-from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
+from sglang.kernels.jit.utils.compile import cache, ninja, prewarm, toolchain
 from sglang.kernels.jit.utils.compile.paths import (
     DEFAULT_CFLAGS,
     DEFAULT_INCLUDE,
@@ -110,6 +110,23 @@ def load_jit(
                              more than 48 KB of static shared memory) passes
                              "specific".
     """
+    prewarm.record(
+        args,
+        dict(
+            cpp_files=cpp_files,
+            cuda_files=cuda_files,
+            cpp_wrappers=cpp_wrappers,
+            cuda_wrappers=cuda_wrappers,
+            extra_cflags=extra_cflags,
+            extra_cuda_cflags=extra_cuda_cflags,
+            extra_ldflags=extra_ldflags,
+            extra_include_paths=extra_include_paths,
+            extra_dependencies=extra_dependencies,
+            header_only=header_only,
+            cuda_units=cuda_units,
+            cuda_arch_policy=cuda_arch_policy,
+        ),
+    )
     if cuda_units and not (header_only and cuda_files):
         raise ValueError("cuda_units needs a header-only module with cuda_files.")
     # A private copy, so the flags below never mutate the caller's list.
