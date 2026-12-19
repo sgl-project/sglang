@@ -250,6 +250,22 @@ class TestStorageSharing(CustomTestCase):
                 _REPLICATED | {PoolName.MAMBA} if rank < 8 else {PoolName.MAMBA},
             )
 
+    def test_dcp_shares_the_indexer_pool_with_one_writer_per_shard(self):
+        for dcp_size in (1, 2):
+            for rank in range(4):
+                suffixes, offload, tp_shared = _sharing(
+                    tp_rank=rank, tp_size=4, dcp_size=dcp_size
+                )
+                self.assertIn(PoolName.INDEXER, tp_shared)
+                expected = (
+                    "tpshared_v1_cp0_pp0"
+                    if dcp_size == 1
+                    else f"tpshared_v1_dcp2r{rank % 2}_cp0_pp0"
+                )
+                self.assertEqual(suffixes[PoolName.INDEXER], expected)
+                # One writer per shared DCP shard: the first TP rank of it.
+                self.assertEqual(PoolName.INDEXER in offload, rank < dcp_size)
+
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())
