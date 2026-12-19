@@ -598,7 +598,7 @@ def get_hf_text_config(config: PretrainedConfig):
     """Get the "sub" config relevant to llm for multi modal models.
     No op for pure text models.
     """
-    if config.architectures is not None:
+    if config.architectures:
         class_name = config.architectures[0]
         if class_name.startswith("Llava") and class_name.endswith("ForCausalLM"):
             # We support non-hf version of llava models, so we do not want to

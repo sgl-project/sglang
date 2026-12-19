@@ -874,6 +874,12 @@ class ModelConfig:
                 **config_kwargs,
             )
         )
+        if not self.hf_config.architectures:
+            raise ValueError(
+                f"Model {self.model_path!r} has no architectures specified. "
+                "Set architectures in config.json or pass --json-model-override-args "
+                "with the appropriate model class."
+            )
         if (
             get_platform().is_npu
             and self.hf_config.model_type == "longcat_flash"
