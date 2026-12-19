@@ -477,7 +477,7 @@ class TextEncodingStage(ConditionEncodingStage):
             return None
         # explicit dp trusts the operator on an unmeasured topology; auto does not
         measured = server_args.encoder_parallel == "dp" or group_has_measured_topology(
-            group
+            group, server_args.node_local_gpu_worker_count
         )
         if not encoder_dp_worthwhile(encoder_config, batch_size, measured):
             return None
