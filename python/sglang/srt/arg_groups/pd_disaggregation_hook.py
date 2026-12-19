@@ -120,6 +120,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "--disaggregation-decode-enable-radix-cache"
         )
 
+    _validate_decode_admission_cap(server_args)
+
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
             if cfg.enable_hisparse:
@@ -228,6 +230,47 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     + ", ".join(unsupported)
                     + ". Remove these options or drop --enable-pd-role-switch."
                 )
+
+
+def _validate_decode_admission_cap(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    cap = cfg.disaggregation_decode_admission_cap
+    max_wait_ms = cfg.disaggregation_decode_admission_max_wait_ms
+    if cap < 0:
+        raise ValueError(
+            f"--disaggregation-decode-admission-cap must be >= 0, got {cap}"
+        )
+    if max_wait_ms is not None:
+        if cap == 0:
+            raise ValueError(
+                "--disaggregation-decode-admission-max-wait-ms requires "
+                "--disaggregation-decode-admission-cap > 0"
+            )
+        if max_wait_ms < 0:
+            raise ValueError(
+                "--disaggregation-decode-admission-max-wait-ms must be >= 0, "
+                f"got {max_wait_ms}"
+            )
+    if cap == 0:
+        return
+    if cfg.disaggregation_mode != "decode" and not (
+        cfg.disaggregation_mode == "prefill" and cfg.enable_pd_role_switch
+    ):
+        raise ValueError(
+            "--disaggregation-decode-admission-cap requires --disaggregation-mode "
+            "decode (or prefill with --enable-pd-role-switch)"
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support pipeline "
+            f"parallelism (--pp-size {cfg.pp_size})"
+        )
+    if cfg.disaggregation_decode_host_receive_threshold < 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support decode host "
+            "receive (--disaggregation-decode-host-receive-threshold "
+            f"{cfg.disaggregation_decode_host_receive_threshold})"
+        )
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:

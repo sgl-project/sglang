@@ -146,6 +146,24 @@ class Disagg(msgspec.Struct):
         int,
         "The interval to poll requests in decode server. Can be set to >1 to reduce the overhead of this.",
     ] = 1
+    disaggregation_decode_admission_cap: A[
+        int,
+        "On a PD decode server, keep transferred requests in the waiting queue "
+        "while this many unfinished requests run; never admits past "
+        "--max-running-requests. A smaller decode batch speeds up each decode "
+        "step, at the cost of a longer TTFT for the held requests. Health checks "
+        "at the head of the queue and requests resumed after a retraction are "
+        "never held. 0 (default) admits as usual. Not supported with pipeline "
+        "parallelism or with --disaggregation-decode-host-receive-threshold "
+        "below 1.",
+    ] = 0
+    disaggregation_decode_admission_max_wait_ms: A[
+        Optional[float],
+        "With --disaggregation-decode-admission-cap, admit the head of the "
+        "waiting queue anyway once it has waited this many milliseconds. "
+        "Default: None, a held request waits until the running batch is below "
+        "the cap.",
+    ] = None
     enable_pd_role_switch: A[
         bool,
         "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode).",

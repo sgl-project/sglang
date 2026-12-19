@@ -704,6 +704,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.ngram_embedding_manager = MagicMock()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
+        scheduler.disagg_decode_admit_cap = None
         return scheduler
 
     def test_prebuilt_waits_for_a_free_sparse_resident_row(self):
