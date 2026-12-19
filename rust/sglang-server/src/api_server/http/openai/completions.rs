@@ -190,6 +190,11 @@ async fn completions(
     ) {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
+    if let Err(error) =
+        routing.validate_parallel_sample_rooms(choices_per_prompt, &state.server_args)
+    {
+        return openai_error(StatusCode::BAD_REQUEST, error, false);
+    }
     let response_id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
     let created = unix_seconds_u32();
     let mut submitted = Vec::with_capacity(choice_count);
@@ -234,7 +239,12 @@ async fn completions(
                 return_text_in_logprobs: request.logprobs.map(|_| true),
                 bootstrap_host: bootstrap_host.clone(),
                 bootstrap_port,
-                bootstrap_room,
+                bootstrap_room: bootstrap_room.map(|room| {
+                    crate::message::request::derive_parallel_sample_bootstrap_room(
+                        room,
+                        sample_index,
+                    )
+                }),
                 routed_dp_rank: routing.routed_dp_rank,
                 disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
                 prompt_token_ids: return_token_ids.then(PromptTokenIdsSlot::default),

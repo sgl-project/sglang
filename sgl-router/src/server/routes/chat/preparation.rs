@@ -392,11 +392,18 @@ impl Preprocessor {
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
             || (path == COMPLETIONS_PATH && fields.prompt_batch);
-        // The engine keeps one sample's tensor and sums `usage` over all of them.
+        let layout = if path == CHAT_PATH && fields.return_meta_info {
+            Layout::OPENAI_META_INFO
+        } else {
+            Layout::OPENAI
+        };
+        // OpenAI `sglext` keeps one sample's tensor while `usage` sums over all
+        // samples, so fan-out merges routed experts only when `return_meta_info`
+        // places each choice's counts and tensor under `choices[i].meta_info`.
         let merges_routed_experts = fields.return_routed_experts
             && !fields.routed_experts_start_unusable
             && !streaming
-            && !fans_out;
+            && (!fans_out || layout == Layout::OPENAI_META_INFO);
         Ok(PreparedRequest {
             path,
             model,
@@ -424,11 +431,7 @@ impl Preprocessor {
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
-                layout: if path == CHAT_PATH && fields.return_meta_info {
-                    Layout::OPENAI_META_INFO
-                } else {
-                    Layout::OPENAI
-                },
+                layout,
                 ..PrefillMetadata::default()
             },
         })
@@ -442,14 +445,17 @@ impl Preprocessor {
         body: Bytes,
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        let input_logprobs = value["return_logprob"] == true;
+        let input_logprobs = value["return_logprob"] == true
+            || value["return_logprob"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == true));
         let routed_experts_start = (value["return_routed_experts"] == true)
             .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
             .flatten();
         let mut request = self.generate_value(model, value, Some(body))?;
         if !request.streaming {
             request.prefill_metadata = PrefillMetadata {
-                input_logprobs: input_logprobs && !request.fans_out,
+                input_logprobs,
                 routed_experts_start,
                 layout: Layout::NATIVE,
             };

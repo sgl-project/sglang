@@ -1,13 +1,17 @@
 //! SGLang P/D extensions to Dynamo's standard OpenAI request types, and the
 //! DP rank those requests name.
 
+use std::collections::HashSet;
+
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use sglang_api_types::api::v1::{Int64OrList, OptionalInt64OrList, StringOrList};
 
 use super::super::request_headers::int_header;
+use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::request::{
-    BootstrapColumns, check_broadcast_budget, normalize_bootstrap_columns,
+    BootstrapColumns, check_broadcast_budget, derive_parallel_sample_bootstrap_room,
+    normalize_bootstrap_columns,
 };
 use crate::message::types::OneOrMany;
 use crate::message::wire;
@@ -91,6 +95,89 @@ impl NormalizedPDRouting {
     ) -> Result<(), String> {
         if let Some(rank) = route.header_rank(headers, overrides)? {
             self.routed_dp_rank = Some(rank);
+        }
+        Ok(())
+    }
+
+    /// Validate all derived parallel-sample rooms before submitting choice 0,
+    /// mirroring Python `TokenizerManager._validate_pd_parallel_sample_rooms`.
+    pub(super) fn validate_parallel_sample_rooms(
+        &self,
+        choices_per_prompt: usize,
+        server_args: &ServerArgs,
+    ) -> Result<(), String> {
+        if choices_per_prompt <= 1 || server_args.disaggregation_mode == DisaggregationMode::Null {
+            return Ok(());
+        }
+        if server_args
+            .launch_server_info
+            .0
+            .get("disaggregation_transfer_backend")
+            .and_then(serde_json::Value::as_str)
+            == Some("fake")
+        {
+            return Ok(());
+        }
+        let dp_size = i64::from(server_args.deployment_info.dp_size.max(1));
+        let follow_bootstrap_room = server_args
+            .launch_server_info
+            .0
+            .get("load_balance_method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("follow_bootstrap_room")
+            == "follow_bootstrap_room";
+        let force_query = std::env::var("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            });
+        let check_dp_pin = server_args.disaggregation_mode == DisaggregationMode::Prefill
+            && dp_size > 1
+            && follow_bootstrap_room
+            && !force_query
+            && self.routed_dp_rank.is_some()
+            && self.disagg_prefill_dp_rank.is_none();
+
+        let mut seen_rooms = HashSet::new();
+        for (prompt_index, room_opt) in self.bootstrap.bootstrap_rooms.iter().enumerate() {
+            // Hostless prefills answer locally and open no peer transfer.
+            if server_args.disaggregation_mode == DisaggregationMode::Prefill
+                && self.bootstrap.bootstrap_hosts[prompt_index].is_none()
+            {
+                continue;
+            }
+            let Some(base_room) = *room_opt else {
+                continue;
+            };
+            for sample_index in 0..choices_per_prompt {
+                let room = derive_parallel_sample_bootstrap_room(base_room, sample_index);
+                if room == 0 {
+                    return Err(
+                        "bootstrap_room=0 is reserved as the unwritten metadata sentinel for \
+                         real PD transfers; pass a non-zero bootstrap_room."
+                            .into(),
+                    );
+                }
+                if !seen_rooms.insert(room) {
+                    return Err(format!(
+                        "Duplicate bootstrap_room={room} in parallel PD batch; pass distinct \
+                         per-prompt rooms."
+                    ));
+                }
+                if check_dp_pin {
+                    let routed = self.routed_dp_rank.unwrap();
+                    let mapped = room.rem_euclid(dp_size);
+                    if mapped != routed {
+                        return Err(format!(
+                            "Parallel sampling under follow_bootstrap_room cannot pin \
+                             routed_dp_rank={routed} when derived bootstrap_room={room} maps \
+                             to dp_rank={mapped} (num_dp_ranks={dp_size}). Set \
+                             SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 or pass \
+                             disagg_prefill_dp_rank to allow mixed routing."
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -343,5 +430,79 @@ mod tests {
         let error = fields.normalize(1, 255).err().unwrap().to_string();
         assert!(error.contains("bootstrap_host"), "{error}");
         assert!(error.contains("would allocate more than"), "{error}");
+    }
+
+    #[test]
+    fn parallel_sample_room_validation_matches_python() {
+        let mut args = ServerArgs::default();
+        args.disaggregation_mode = DisaggregationMode::Prefill;
+        args.deployment_info.dp_size = 3;
+
+        // DP=3 with room=100, routed_dp_rank=1, n=2: sample 0 -> rank 1,
+        // sample 1 -> rank 0, so pre-submission validation rejects before choice 0.
+        let dp3: PDRoutingFields = serde_json::from_value(json!({
+            "bootstrap_host": "10.0.0.1",
+            "bootstrap_room": 100,
+            "routed_dp_rank": 1,
+        }))
+        .unwrap();
+        let err = dp3
+            .normalize(1, 2)
+            .unwrap()
+            .validate_parallel_sample_rooms(2, &args)
+            .unwrap_err();
+        assert!(err.contains("follow_bootstrap_room"), "{err}");
+
+        // Hostless prefill opens no transfer and is accepted even when room % dp != pin.
+        let hostless: PDRoutingFields = serde_json::from_value(json!({
+            "bootstrap_room": 100,
+            "routed_dp_rank": 0,
+        }))
+        .unwrap();
+        hostless
+            .normalize(1, 2)
+            .unwrap()
+            .validate_parallel_sample_rooms(2, &args)
+            .unwrap();
+
+        // Power-of-two DP=2 preserves mod 2 across all derived samples.
+        args.deployment_info.dp_size = 2;
+        let dp2: PDRoutingFields = serde_json::from_value(json!({
+            "bootstrap_host": "10.0.0.1",
+            "bootstrap_room": 100,
+            "routed_dp_rank": 0,
+        }))
+        .unwrap();
+        dp2.normalize(1, 3)
+            .unwrap()
+            .validate_parallel_sample_rooms(3, &args)
+            .unwrap();
+
+        // Duplicate per-prompt rooms and room=0 sentinel are rejected before dispatch.
+        let dup: PDRoutingFields = serde_json::from_value(json!({
+            "bootstrap_host": ["10.0.0.1", "10.0.0.1"],
+            "bootstrap_room": [100, 100],
+        }))
+        .unwrap();
+        assert!(
+            dup.normalize(2, 2)
+                .unwrap()
+                .validate_parallel_sample_rooms(2, &args)
+                .unwrap_err()
+                .contains("Duplicate")
+        );
+
+        let zero: PDRoutingFields = serde_json::from_value(json!({
+            "bootstrap_host": "10.0.0.1",
+            "bootstrap_room": 0,
+        }))
+        .unwrap();
+        assert!(
+            zero.normalize(1, 2)
+                .unwrap()
+                .validate_parallel_sample_rooms(2, &args)
+                .unwrap_err()
+                .contains("bootstrap_room=0")
+        );
     }
 }
