@@ -9,9 +9,10 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.benchmark import traffic_requests
+from sglang.benchmark import server_traffic, traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
 from sglang.benchmark.server_traffic import benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
@@ -198,6 +199,32 @@ class TestServerTrafficDeprecatedGlobalArgs(_BenchmarkRunTestCase):
             result = self._benchmark([row], args=None)
         self.assertEqual(result["completed"], 1)
         self.assertTrue(os.path.exists(output_file))
+
+
+class TestServerTrafficDuration(_BenchmarkRunTestCase):
+    def test_server_info_time_is_excluded_from_request_throughput(self):
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        real_get = server_traffic.requests.get
+        postprocessing_time = 0.0
+
+        def clock():
+            return float(bool(self.server.arrivals)) + postprocessing_time
+
+        def get_server_info(url, **kwargs):
+            nonlocal postprocessing_time
+            if url.endswith("/server_info"):
+                postprocessing_time += 5.0
+            return real_get(url, **kwargs)
+
+        with (
+            patch.object(server_traffic, "time", SimpleNamespace(perf_counter=clock)),
+            patch.object(server_traffic.requests, "get", side_effect=get_server_info),
+        ):
+            result = self._run([row], backend="sglang-oai-chat")
+
+        self.assertGreater(postprocessing_time, 0.0)
+        self.assertEqual(result["duration"], 1.0)
+        self.assertEqual(result["request_throughput"], 1.0)
 
 
 if __name__ == "__main__":
