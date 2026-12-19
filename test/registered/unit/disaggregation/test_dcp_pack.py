@@ -6,13 +6,21 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.common.dcp_pack import (
+    dcp_pack_buffer_bytes,
+    try_pack_dcp_src,
+)
 from sglang.srt.disaggregation.common.utils import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    SchedulerDisaggregationPrefillMixin,
+    _drop_send_prefetch,
+    _prefetch_last_send_indices,
+)
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -152,6 +160,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             disagg_prefill_pending_chunk_rids=set(),
             disaggregation_mode=DisaggregationMode.PREFILL,
             transfer_backend=TransferBackend.NIXL,
+            kv_checksum_computer=None,
         )
         with patch(
             "sglang.srt.disaggregation.prefill.async_d2h",
@@ -161,6 +170,91 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         self.assertIsInstance(sender.send.call_args.args[0], np.ndarray)
         np.testing.assert_array_equal(sender.send.call_args.args[0], [5])
         self.assertNotIn("indices_event", sender.send.call_args.kwargs)
+
+    def test_last_send_takes_indices_queued_before_its_forward(self):
+        # Queued at launch from start_send_idx 0; an earlier send then moved the
+        # start a page on, so the last send takes their tail and their event.
+        page_size, total = 4, 10
+        manager = SimpleNamespace(
+            enable_all_cp_ranks_for_transfer=False,
+            kv_shard_size=1,
+            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
+        )
+        sender = SimpleNamespace(
+            supports_host_tensor_indices=True,
+            kv_mgr=manager,
+            send=Mock(),
+            prefetch_send_indices=Mock(),
+            drop_prefetched_send_indices=Mock(),
+        )
+        req = SimpleNamespace(
+            rid="prefetched",
+            bootstrap_host="10.0.0.1",
+            kv=SimpleNamespace(req_pool_idx=0),
+            origin_input_ids=[0] * total,
+            extend_end=total,
+            start_send_idx=0,
+            disagg_decode_prefix_len=0,
+            disagg_kv_sender=sender,
+        )
+        events = []
+        scheduler = SimpleNamespace(
+            enable_staging=False,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                page_size=page_size,
+                translate_kv_indices_for_transfer=lambda x: x,
+                storage=None,
+            ),
+            # KV slots 8..17: pages 2, 3, 4.
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(8, 8 + total).reshape(1, -1)
+            ),
+            disagg_metadata_buffers=Mock(),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
+            disagg_prefill_pending_chunk_rids=set(),
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            transfer_backend=TransferBackend.NIXL,
+            kv_checksum_computer=None,
+            device_module=SimpleNamespace(
+                Event=lambda: events.append(Mock()) or events[-1],
+                current_stream=Mock(),
+            ),
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        req.start_send_idx = page_size
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        np.testing.assert_array_equal(np.asarray(sender.send.call_args.args[0]), [3, 4])
+        self.assertEqual(len(events), 1)
+        self.assertIs(sender.send.call_args.kwargs["indices_event"], events[0])
+        sender.prefetch_send_indices.assert_called_once_with(total)
+
+        # A decode prefix set after the forward (optimistic bootstrap) voids them.
+        req.start_send_idx = 0
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        req.start_send_idx = req.disagg_decode_prefix_len = page_size
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        self.assertEqual(len(events), 3)
+        self.assertIs(sender.send.call_args.kwargs["indices_event"], events[2])
+        sender.drop_prefetched_send_indices.assert_not_called()
+
+        # The checkpoint's drop forgets them and tells the sender.
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        self.assertIsNotNone(req.disagg_send_prefetch)
+        _drop_send_prefetch(req)
+        self.assertIsNone(req.disagg_send_prefetch)
+        sender.drop_prefetched_send_indices.assert_called_once_with()
 
 
 class TestTryDcpPack(CustomTestCase):
@@ -212,6 +306,49 @@ class TestTryDcpPack(CustomTestCase):
         pack_view = copy_mock.call_args.args[2]
         self.assertEqual(pack_view.storage_offset(), pack_offset)
         self.assertEqual(pack_view.numel(), src.size * item_len)
+
+    def test_dcp_pack_skips_elided_zero_entries(self):
+        self.assertEqual(
+            dcp_pack_buffer_bytes(
+                [256, 0, 256], page_size=64, max_tokens=16, dcp_size=2
+            ),
+            2 * 8 * (4 + 4),
+        )
+        pack = torch.zeros(64, dtype=torch.uint8)
+        gather_stream = Mock()
+        buf = type(
+            "Buf",
+            (),
+            {
+                "buffer": pack,
+                "fits": lambda self, n: n <= pack.numel(),
+                "get_ptr": lambda self: 0x2000,
+                "get_size": lambda self: pack.numel(),
+                "get_gather_stream": lambda self: gather_stream,
+                "producer_stream": lambda self: Mock(),
+            },
+        )()
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                return_value=nullcontext(),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+            ) as copy_mock,
+        ):
+            packed = try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000, 0xB000, 0xC000],
+                src_token_indices=np.array([1, 3], dtype=np.int64),
+                token_item_lens=[8, 0, 12],
+            )
+        self.assertIsNotNone(packed)
+        ptrs, indices = packed
+        self.assertEqual(ptrs, [0x2000, 0x2000 + 16, 0x2000 + 16])
+        np.testing.assert_array_equal(indices, [0, 1])
+        self.assertEqual(copy_mock.call_args.args[0], [0xA000, 0xC000])
+        self.assertEqual(copy_mock.call_args.args[3], [8, 12])
 
 
 if __name__ == "__main__":

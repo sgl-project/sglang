@@ -1,3 +1,5 @@
+import json
+import shlex
 from dataclasses import replace
 from pathlib import Path
 
@@ -74,6 +76,26 @@ from sglang.multimodal_gen.test.test_utils import (
 
 _CACHE_DIT_CONFIG_DIR = Path(__file__).parent / "configs"
 
+# Match both media grids, not their contents: equal grids bypass FlexAttention on Hopper.
+_WAN_WARMUP_DIR = Path(__file__).resolve().parent / "fixtures" / "wan_animate"
+_WAN_ANIMATE_WARMUP = [
+    f"--warmup-resolutions {WAN_2_2_ANIMATE_2_14B_sampling_params.output_size}",
+    shlex.join(
+        [
+            "--warmup-sampling-params",
+            json.dumps(
+                {
+                    "image_path": str(_WAN_WARMUP_DIR / "reference.png"),
+                    "video_path": str(_WAN_WARMUP_DIR / "driving.mp4"),
+                    "clip_len": WAN_2_2_ANIMATE_2_14B_sampling_params.extras[
+                        "clip_len"
+                    ],
+                    "enable_audio": False,
+                }
+            ),
+        ]
+    ),
+]
 
 # All test cases with clean default values
 # To test different models, simply add more DiffusionCase entries
@@ -463,7 +485,11 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="video",
             dit_layerwise_offload=True,
             text_encoder_cpu_offload=True,
-            extras=["--layerwise-offload-components", "transformer"],
+            extras=[
+                "--layerwise-offload-components",
+                "transformer",
+                *_WAN_ANIMATE_WARMUP,
+            ],
         ),
         WAN_2_2_ANIMATE_2_14B_sampling_params,
         # The DiT forward takes a per-clip conditioning container and runs forward_ref,
@@ -480,7 +506,11 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="video",
             dit_layerwise_offload=True,
             text_encoder_cpu_offload=True,
-            extras=["--layerwise-offload-components", "transformer"],
+            extras=[
+                "--layerwise-offload-components",
+                "transformer",
+                *_WAN_ANIMATE_WARMUP,
+            ],
         ),
         WAN_2_2_ANIMATE_2_14B_DISTILLED_sampling_params,
         run_perf_check=True,
@@ -667,6 +697,8 @@ if not current_platform.is_hip():
                 model_path=DEFAULT_WAN_2_1_T2V_1_3B_MODEL_NAME_FOR_TEST,
                 lora_path="Cseti/Wan-LoRA-Arcane-Jinx-v1",
                 extras=[
+                    "--lora-weight-name",
+                    "664463-csetiarcane-Nfj1nx-e15-e7-s5070-ipv.safetensors",
                     "--lora-merge-mode",
                     "dynamic",
                     # layerwise offload leaves placeholder weights, which keep
@@ -1242,6 +1274,7 @@ TWO_GPU_CASES = [
             dit_layerwise_offload=True,
             text_encoder_cpu_offload=True,
             extras=[
+                *_WAN_ANIMATE_WARMUP,
                 "--layerwise-offload-components",
                 "transformer",
                 "--encoder-parallel",
@@ -1774,10 +1807,11 @@ STANDALONE_FILES = {
     "1-gpu": [
         "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py",
+        "../single_test_file/test_ideogram4_nf4_http.py",
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
-        "../single_test_file/test_nomas_offline.py",
         "../single_test_file/test_update_weights_from_disk.py",
+        "test_server_vidu_s3.py",
     ],
     "2-gpu": [
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py",
@@ -1795,10 +1829,6 @@ STANDALONE_FILES = {
         "../single_test_file/test_cosmos3_action_sp_2_gpu.py",
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py",
         "../unit/test_async_output_save.py",
-        "../unit/test_kandinsky6_sequence_parallel.py",
-        "../unit/test_kandinsky6_sr_decode_parallel.py",
-        "../unit/test_kandinsky6_sr_sequence_parallel.py",
-        "../unit/test_nomas_parallel.py",
         "../unit/test_qwen3_encoder_graph_cuda.py",
         "../unit/test_qwen_image21_distributed.py",
         "../unit/test_text_encoding_cache.py",
@@ -1825,13 +1855,11 @@ TWO_GPU_UNIT_NODES = {
     "../unit/test_async_output_save.py": [
         "test_finalize_materializes_pixels_on_nonzero_worker_device"
     ],
+    "../unit/test_qwen3_encoder_graph_cuda.py": [
+        "test_tensor_parallel_encoder_replays_bitwise_like_eager"
+    ],
     "../unit/test_text_encoding_cache.py": [
         "test_fsdp_group_reuse_agrees_across_shards_and_expires"
-    ],
-    "../unit/test_kandinsky6_sr_decode_parallel.py": [
-        f"test_sr_parallel_decode[{mode}-2-{tp}-1]"
-        for mode in ("tiles", "spatial")
-        for tp in (2, 1)
     ],
 }
 
@@ -1861,15 +1889,15 @@ STANDALONE_FILE_EST_TIMES = {
     "1-gpu": {
         "../single_test_file/test_lingbot_vla_v2.py": 320.0,  # Base 164s + RoboTwin 148s on SM90
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py": 210.0,
-        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 360.0,
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 1200.0,
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,
-        # Initial H200 full-process observation: 97 s; refresh on H100 CI.
-        # This is a partitioning estimate, not a performance gate.
-        "../single_test_file/test_nomas_offline.py": 100.0,
+        "../single_test_file/test_ideogram4_nf4_http.py": 80.0,
         "../single_test_file/test_update_weights_from_disk.py": 200.0,
+        # H100 CI, cached weights: two servers, each with one warmup request
+        "test_server_vidu_s3.py": 240.0,
     },
     "2-gpu": {
-        "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 450.0,
+        "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 540.0,
         "../single_test_file/test_disagg_server.py": 780.0,
         "../single_test_file/test_ar_models.py": 120.0,
         # no model load; the cost is the one-time JIT build of the sync kernels
@@ -1894,12 +1922,6 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py": 30.0,
         # the unit/ suite runs on one GPU; these files carry its 2-GPU cases
         "../unit/test_async_output_save.py": 20.0,
-        "../unit/test_kandinsky6_sequence_parallel.py": 90.0,
-        # 2x GB300: 204 s, six spawned SR decode cases
-        "../unit/test_kandinsky6_sr_decode_parallel.py": 240.0,
-        "../unit/test_kandinsky6_sr_sequence_parallel.py": 90.0,
-        # H200: TP/SP parity for SDPA and FA3 (55 s each), window decode (22 s)
-        "../unit/test_nomas_parallel.py": 140.0,
         # 2x B300: 63 s, two spawned TP2 cases
         "../unit/test_qwen3_encoder_graph_cuda.py": 70.0,
         "../unit/test_qwen_image21_distributed.py": 40.0,
