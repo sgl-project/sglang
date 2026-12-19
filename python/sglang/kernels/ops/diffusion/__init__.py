@@ -254,6 +254,8 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
+    "pack_qkv_norm_rope_destination_major": "layout.ulysses_qkv_triton",
+    "can_use_pack_qkv_norm_rope": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
@@ -626,12 +628,21 @@ for _symbol in (
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
 _register("usp_merge_heads", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
+    "diffusion.usp_merge_heads",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.diffusion.layout.usp_relayout_triton:usp_merge_heads_triton",
+)
 _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
 )
 _register("minimax_h3_vae_denorm_clamp", KernelBackend.JIT, spec.CUDA_SM100_PLUS)
 _register("h3_vae_assemble_tiles", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("pack_qkv_destination_major", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register(
+    "pack_qkv_norm_rope_destination_major", KernelBackend.TRITON, spec.CUDA_OR_HIP
+)
 _register(
     "pack_qkv_destination_major_cpu",
     KernelBackend.AOT,
