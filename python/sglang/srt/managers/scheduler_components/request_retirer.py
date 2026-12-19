@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
+    discard_unadmitted_restore,
     evict_from_tree_cache,
     release_kv_cache,
 )
@@ -111,6 +112,7 @@ class RequestRetirer:
             # No-op once the group retired; member rows are not freed here.
             self.beam_coordinator.retire_group(req)
         discard_kv_cache_backup(req, self.tree_cache)
+        discard_unadmitted_restore(req, self.tree_cache)
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)

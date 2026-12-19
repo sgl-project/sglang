@@ -208,6 +208,7 @@ def _req(rid, prompt, max_new_tokens=4):
     )
     req.retracted_stain = False
     req.host_hit_length = 0
+    req.selective_kv_restore = None
     req.window_host_hit_lengths = {}
     req.mamba_host_hit_length = 0
     req.storage_hit_length = 0

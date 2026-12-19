@@ -72,6 +72,10 @@ elif _is_xpu:
         transfer_kv_per_layer_mla_pf_lf,
     )
 if _is_npu:
+    from sgl_kernel_npu.operators.data_move import (
+        TransferDirection,
+        transfer_kv_dim_exchange,
+    )
     from sgl_kernel_npu.operators.mem_cache import (
         transfer_kv_all_layer_kv_split,
         transfer_kv_all_layer_kv_split_lf_pf,
@@ -100,6 +104,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     Capacity and reserved CP rows remain caller policy. Transfer methods retain
     the shared HostKVCache signature but use the captured tensors and slot map.
     """
+
+    selective_full_page_sdma = False
 
     def __init__(
         self,
@@ -801,6 +807,13 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
+            if self.selective_full_page_sdma:
+                # The first layer submits all layers on the same transfer stream.
+                if layer_id == 0:
+                    self._transfer_selective_pool_pages(
+                        host_indices, device_indices, TransferDirection.H2D
+                    )
+                return
             if self.layout == "page_first_kv_split":
                 transfer = transfer_kv_per_layer_kv_split_pf_lf
             elif self.layout == "layer_first_kv_split":
@@ -827,6 +840,49 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 )
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
+
+    def _transfer_selective_pool_pages(self, host_indices, device_indices, direction):
+        native = self._native_buffers
+        transfer_kv_dim_exchange(
+            device_indices=device_indices,
+            host_indices=host_indices,
+            device_k=native.k,
+            host_k=self.k_buffer,
+            device_v=native.v,
+            host_v=self.v_buffer,
+            device_index_k=native.index_k,
+            host_index_k=self.index_k_buffer,
+            device_index_k_scale=native.index_scales,
+            host_index_k_scale=self.index_k_scale_buffer,
+            page_size=self.page_size,
+            direction=direction,
+        )
+
+    def load_main_rows_for_layers(self, host_rows, device_slots, layer_ids):
+        from sglang.srt.mem_cache.selective_kv_staging import SelectiveKVStaging
+
+        staging = getattr(self, "_selective_staging", None)
+        if staging is None:
+            if (
+                self.layout != "page_first_kv_split"
+                or self._native_buffers is None
+                or not self.k_buffer.is_contiguous()
+                or not self._native_buffers.k.is_contiguous()
+            ):
+                raise ValueError(
+                    "Selective KV staging requires contiguous page_first_kv_split buffers"
+                )
+            staging = self._selective_staging = SelectiveKVStaging(
+                self.k_buffer, self._native_buffers.k, self.page_size, self.layer_num
+            )
+        return staging.copy(host_rows, device_slots, layer_ids)
+
+    def destroy(self):
+        staging = getattr(self, "_selective_staging", None)
+        if staging is not None:
+            staging.close()
+            self._selective_staging = None
+        super().destroy()
 
     def _backup_from_device_per_layer(
         self,
@@ -1253,6 +1309,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
+            if self.selective_full_page_sdma:
+                self._transfer_selective_pool_pages(
+                    host_indices, device_indices, TransferDirection.D2H
+                )
+                return
             if self.layout == "page_first_kv_split":
                 transfer = transfer_kv_all_layer_kv_split_lf_pf
             elif self.layout == "layer_first_kv_split":

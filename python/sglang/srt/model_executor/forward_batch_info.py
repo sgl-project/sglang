@@ -666,6 +666,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
     rids: Optional[List[str]] = None
+    selective_kv_restores: Optional[list] = None
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
@@ -1061,6 +1062,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         # capture_hidden_mode=None means no override: capture the server's
         # configured maximum so lower-mode requests can share one graph.
+        selective_restores = None
+        if batch.forward_mode.is_extend() and any(
+            req.selective_kv_restore is not None for req in batch.reqs
+        ):
+            selective_restores = [req.selective_kv_restore for req in batch.reqs]
+
         if capture_hidden_mode is None:
             request_capture_hidden_mode = (
                 CaptureHiddenMode.NULL
@@ -1206,6 +1213,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
+            selective_kv_restores=selective_restores,
             rids=[req.rid for req in batch.reqs],
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(

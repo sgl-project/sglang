@@ -391,7 +391,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    discard_unadmitted_restore,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -5304,6 +5308,7 @@ class Scheduler(
 
     def _drop_unadmitted_match(self, req: Req) -> None:
         """Undo what the prefix match staged for a request this pass does not admit."""
+        discard_unadmitted_restore(req, self.tree_cache)
         # init_next_round_input() may stage deferred Mamba COW/clear metadata,
         # and take a state slot a session does not own.
         req.kv.mamba_cow_src_index = None

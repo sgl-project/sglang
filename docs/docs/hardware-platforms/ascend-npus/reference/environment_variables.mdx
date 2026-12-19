@@ -18,6 +18,16 @@ This document provides a list of commonly used environment variables and aims to
   </thead>
   <tbody>
     <tr>
+      <td><code>SGLANG_NPU_DSA_INDEXER_KV_BF16</code></td>
+      <td>Uses BF16 index-K and the unquantized DSA indexer with packed FP8 main KV on Ascend arch35.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE</code></td>
+      <td>Restores index-K before DSA prefill, then restores only selected main-KV rows. Supports packed INT8 MLA on arch22 (including A3) and packed FP8 MLA on arch35 (A5), with <code>index_kpool=1</code>. Requires resident FULL-only HiCache, physical device slots, pinned host memory, <code>SGLANG_HICACHE_HOST_MEM_BACKEND=none</code>, <code>kernel_ascend</code> IO, <code>page_first_kv_split</code>, and disabled overlap scheduling.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_MLAPO</code></td>
       <td>Adopts the <code>MLAPO</code> fusion operator in the attention <br/> preprocessing stage of the MLA model.</td>
       <td><code>false</code></td>
@@ -94,6 +104,12 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
   </tbody>
 </table>
+
+### Selective HiCache restore
+
+Set `SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE=1` on every rank to enable sparse prefix loading for supported Ascend DSA models. Use a pinned host pool with `SGLANG_HICACHE_HOST_MEM_BACKEND=none` and the `kernel_ascend` transfer backend. The supported layout is `page_first_kv_split`. The default is disabled.
+
+The loader restores index-K before prefill, then restores only main-KV rows selected by DSA top-k. It reserves device slots for the entire host prefix. If generation continues, missing main-KV rows are restored before decode. Chunked prefill, mixed decode and extend batches, beam requests, sessions, and dLLM requests use the ordinary load path. The initial implementation requires overlap scheduling to be disabled and does not support external storage, HiSparse, sparse KV offload, speculative decoding, or PP, CP, DP, and DCP attention.
 
 ### Kimi-K3 speculative attention
 

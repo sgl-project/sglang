@@ -862,11 +862,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
 
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
-            if dtype != torch.float8_e4m3fn:
+            if (
+                dtype != torch.float8_e4m3fn
+                or envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.get()
+            ):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype, dtype
                 )
-                if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+                if indexer_quant_mode == QUANT_MODE_TOKEN_INT8 or (
+                    dtype == torch.int8
+                    and not envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.get()
+                ):
                     indexer_size_per_token = ceil_div(
                         index_head_dim + torch._utils._element_size(torch.float16),
                         get_dsa_index_kpool(kvc.model_config.hf_config),

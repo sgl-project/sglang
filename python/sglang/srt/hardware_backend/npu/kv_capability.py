@@ -14,6 +14,8 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 # Quantization block ("tile") of the packed DSA KV record: the latent is
@@ -53,13 +55,14 @@ def resolve_kv_capability(
 ) -> PackedQuantKvCapability:
     if kv_cache_dtype == torch.float8_e4m3fn:
         if is_arch35:
+            use_bf16_index = envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.get()
             return PackedQuantKvCapability(
                 kv_cache_dtype=kv_cache_dtype,
                 main_kv_packed=True,
                 main_kv_scale_dtype=torch.float32,
-                indexer_quant=True,
-                indexer_kv_dtype=kv_cache_dtype,
-                indexer_scale_dtype=torch.float32,
+                indexer_quant=not use_bf16_index,
+                indexer_kv_dtype=torch.bfloat16 if use_bf16_index else kv_cache_dtype,
+                indexer_scale_dtype=None if use_bf16_index else torch.float32,
             )
         return PackedQuantKvCapability(
             kv_cache_dtype=kv_cache_dtype,

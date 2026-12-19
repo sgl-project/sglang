@@ -180,6 +180,7 @@ class TestPrefillAdder(CustomTestCase):
         req.arrival_processed_tokens = 0
         req.retracted_stain = False
         req.host_hit_length = 0
+        req.selective_kv_restore = None
         req.window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
         req.storage_hit_length = 0
@@ -1093,6 +1094,49 @@ class TestPrefillAdder(CustomTestCase):
 
         _add_req(adder, req)
         self.assertIn(req, adder.can_run_list)
+
+    def test_selective_load_back_rolls_back_only_before_admission(self):
+        self.mock_token_allocator.available_size.return_value = 4096
+        self.mock_tree_cache.token_to_kv_pool_allocator = self.mock_token_allocator
+        self.mock_tree_cache.selective_restore_groups = {0: range(2)}
+        self.mock_tree_cache.load_back_is_cache_owned.return_value = True
+        for delivered in (4, 8):
+            with self.subTest(delivered=delivered):
+                adder = self.create_adder(self.create_running_batch())
+                req = self.create_mock_req("selective", priority=0, max_new_tokens=8)
+                req.full_untruncated_fill_ids = list(range(16))
+                req.host_hit_length = 8
+                req.best_match_node = req.last_node
+                req.needs_host_load_back.return_value = True
+                state = MagicMock(prefix_start=0)
+
+                def load_back(params):
+                    self.assertTrue(params.allow_selective)
+                    req.selective_kv_restore = state
+                    return delivered, req.last_node
+
+                self.mock_tree_cache.init_load_back.side_effect = load_back
+                self.mock_token_allocator.free.reset_mock()
+                if delivered < req.host_hit_length:
+                    with self.assertRaisesRegex(RuntimeError, "promised"):
+                        adder.add_one_req(
+                            req, has_chunked_req=False, truncation_align_size=None
+                        )
+                    state.release.assert_called_once()
+                    self.mock_token_allocator.free.assert_called_once_with(
+                        state.device_slots
+                    )
+                    self.assertIsNone(req.selective_kv_restore)
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertIs(req.selective_kv_restore, state)
+                    self.assertEqual(req.kv.cache_protected_len, 0)
+                    state.release.assert_not_called()
+                    self.mock_token_allocator.free.assert_not_called()
 
     def test_load_back_delivery_mismatch_reselects_the_prefill_shape(self):
         # Two incidents: a load that delivers nothing left the SWA gate sized

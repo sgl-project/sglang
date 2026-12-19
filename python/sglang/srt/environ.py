@@ -1464,6 +1464,10 @@ class Envs:
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
+    # Keep the arch35 DSA indexer in BF16 when the main KV cache is FP8.
+    SGLANG_NPU_DSA_INDEXER_KV_BF16 = EnvBool(False)
+    # Restore only DSA-selected host HiCache KV rows during prefill.
+    SGLANG_ENABLE_NPU_HICACHE_SELECTIVE_RESTORE = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
     SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)

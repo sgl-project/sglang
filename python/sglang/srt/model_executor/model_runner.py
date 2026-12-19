@@ -2429,8 +2429,14 @@ class ModelRunner:
                 if self.device == "cpu"
                 else forward_batch.forward_mode.is_cuda_graph
             )
+            selective_restores = forward_batch.selective_kv_restores
+            if selective_restores is not None:
+                for restore in selective_restores:
+                    if restore is not None:
+                        restore.wait_for_index()
             can_run_graph = bool(
-                mode_check()
+                selective_restores is None
+                and mode_check()
                 and self.decode_cuda_graph_runner
                 and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
             )
@@ -2475,7 +2481,8 @@ class ModelRunner:
                 dwdp_mgr.prefetch_first_layers()
 
             if (
-                forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+                selective_restores is None
+                and forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)

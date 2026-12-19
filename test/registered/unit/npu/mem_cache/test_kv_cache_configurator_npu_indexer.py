@@ -369,6 +369,21 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
                 max_running_requests=4 if index_kpool > 1 else None,
             )
 
+    def test_bf16_index_rejects_conflicting_options(self):
+        from sglang.srt.arg_groups import kv_cache_hook
+
+        with envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.override(True):
+            for kwargs, flag in (
+                (dict(indexer_kv_cache_dtype="int8"), "--indexer-kv-cache-dtype"),
+                (
+                    dict(enable_dsa_cache_layer_split=True),
+                    "--enable-dsa-cache-layer-split",
+                ),
+            ):
+                args = ServerArgs(model_path="dummy", **kwargs)
+                with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
+                    kv_cache_hook.handle_indexer_kv_cache_compatibility(args)
+
     def test_int8_mode_supports_hierarchical_cache_in_server_args(self):
         from sglang.srt.arg_groups import kv_cache_hook
 

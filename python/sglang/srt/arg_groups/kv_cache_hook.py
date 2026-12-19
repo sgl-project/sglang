@@ -451,7 +451,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
 
 def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
-    """Check the DSA lightning-indexer INT8 cache recipe.
+    """Check the Ascend DSA indexer cache dtype and layer layout.
 
     npu_quant_lightning_indexer is a CANN op, so an explicitly requested
     indexer recipe only makes sense on Ascend NPU and on a model that
@@ -459,6 +459,16 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
     against the resolved KV cache dtype later, at pool-build time.
     """
     cfg = resolving_view(server_args)
+
+    if envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.get():
+        if cfg.indexer_kv_cache_dtype == "int8":
+            raise ValueError(
+                "SGLANG_NPU_DSA_INDEXER_KV_BF16=1 conflicts with --indexer-kv-cache-dtype int8"
+            )
+        if cfg.enable_dsa_cache_layer_split:
+            raise ValueError(
+                "SGLANG_NPU_DSA_INDEXER_KV_BF16=1 does not support --enable-dsa-cache-layer-split"
+            )
 
     if cfg.indexer_kv_cache_dtype is None:
         return
