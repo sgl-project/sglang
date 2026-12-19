@@ -51,6 +51,7 @@ class MoeA2ABackend(Enum):
     DEEPEP_V2 = "deepep_v2"
     PPLX = "pplx"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    SYMM_EP = "symm_ep"
     CUSTOMIZED = "customized"
 
     @classmethod
@@ -101,6 +102,9 @@ class MoeA2ABackend(Enum):
     def is_flashinfer_megamoe(self):
         return self == MoeA2ABackend.FLASHINFER_MEGAMOE
 
+    def is_symm_ep(self):
+        return self == MoeA2ABackend.SYMM_EP
+
     def runs_persistent_kernel(self) -> bool:
         # The MoE kernel keeps its whole grid resident and syncs across ranks in
         # kernel, so it must not overlap a collective issued on another stream.
@@ -128,6 +132,7 @@ class MoeA2ABackend(Enum):
             MoeA2ABackend.MOONCAKE,
             MoeA2ABackend.ASCEND_FUSEEP,
             MoeA2ABackend.MORI,
+            MoeA2ABackend.SYMM_EP,
         )
 
     def supports_aiter(self) -> bool:
@@ -1032,7 +1037,12 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
     a2a = get_moe_a2a_backend()
     # The flashinfer and pplx combines, and the megamoe kernel's internal
     # combine, sum each token's expert outputs back to its source rank.
-    return a2a.is_flashinfer() or a2a.is_pplx() or a2a.is_flashinfer_megamoe()
+    return (
+        a2a.is_flashinfer()
+        or a2a.is_pplx()
+        or a2a.is_flashinfer_megamoe()
+        or a2a.is_symm_ep()
+    )
 
 
 def should_skip_post_experts_all_reduce(*, is_tp_path: bool) -> bool:

@@ -1010,11 +1010,13 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
+            "symm_ep",
         ]
         | None,
         Arg(
             help="Choose the backend for MoE A2A. 'flashinfer_nvlink_one_sided' is "
-            "FlashInfer's NVLink one-sided all-to-all.",
+            "FlashInfer's NVLink one-sided all-to-all. 'symm_ep' is SGLang's native "
+            "symmetric-memory NVLink P2P/NVLS all-to-all.",
             type_parser=reject_removed_choice("moe_a2a_backend"),
             choices=[
                 "none",
@@ -1029,6 +1031,7 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "symm_ep",
             ],
             resolvable=True,
             fallback="none",

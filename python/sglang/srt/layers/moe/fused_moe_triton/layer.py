@@ -34,6 +34,7 @@ from sglang.srt.layers.moe.kt_ep_wrapper import (
     KTEPWrapperMethod,
     create_kt_config_from_server_args,
 )
+from sglang.srt.layers.moe.symm_ep.dispatcher import SymmEPDispatcher
 from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
@@ -313,6 +314,13 @@ def create_moe_dispatcher(
             num_experts=moe_runner_config.num_experts,
             num_local_experts=moe_runner_config.num_local_experts,
             hidden_size=moe_runner_config.hidden_size,
+            moe_runner_config=moe_runner_config,
+        )
+    elif a2a_backend.is_symm_ep():
+        tp_group = get_parallel().tp_group
+        return SymmEPDispatcher(
+            group=tp_group.cpu_group,
+            device=tp_group.device,
             moe_runner_config=moe_runner_config,
         )
     else:
