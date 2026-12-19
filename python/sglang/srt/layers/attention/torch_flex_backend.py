@@ -26,6 +26,12 @@ class TorchFlexAttnBackend(AttentionBackend):
         self.flex_attention = torch.compile(flex_attention, dynamic=True)
         torch._dynamo.config.cache_size_limit = 1024
         torch._dynamo.config.accumulated_cache_size_limit = 1024
+        # Per sliding-window-size block mask caches, populated lazily in
+        # forward_extend/forward_decode. Hybrid SWA models (e.g. Gemma-3)
+        # mix sliding-window and full-attention layers, so the mask must be
+        # selected per layer, not once per forward batch.
+        self._swa_extend_block_masks = {}
+        self._swa_decode_block_masks = {}
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -36,6 +42,10 @@ class TorchFlexAttnBackend(AttentionBackend):
         # Provide two block_mask Lists per seq_idx for lower latency, later will support per layer level mask generation
         self.extend_block_masks = []
         self.decode_block_masks = []
+        # seq_lens change every forward batch, so cached SWA masks from the
+        # previous batch must not be reused.
+        self._swa_extend_block_masks = {}
+        self._swa_decode_block_masks = {}
 
         if forward_batch.forward_mode.is_extend():
             for seq_idx in range(forward_batch.seq_lens.shape[0]):
@@ -78,6 +88,86 @@ class TorchFlexAttnBackend(AttentionBackend):
     def _decode_mask(b, h, q_idx, kv_idx):
         return q_idx <= kv_idx
 
+    @staticmethod
+    def _causal_sliding_window_mask(sliding_window_size):
+        """Causal mask that also enforces a sliding window.
+
+        A query at position q may only attend to keys in [q - window, q],
+        i.e. window + 1 keys, matching torch_native's
+        `_make_sliding_window_mask` and the extend-kernel rule used by the
+        other backends.
+        """
+
+        def mask(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (q_idx - kv_idx <= sliding_window_size)
+
+        return mask
+
+    @staticmethod
+    def _decode_sliding_window_mask(seq_len_kv, sliding_window_size):
+        """Decode mask for a sliding-window layer.
+
+        The single decode query is the newest token at position
+        seq_len_kv - 1, so only keys in [seq_len_kv - 1 - window,
+        seq_len_kv - 1] are admitted.
+        """
+
+        def mask(b, h, q_idx, kv_idx):
+            return kv_idx >= seq_len_kv - 1 - sliding_window_size
+
+        return mask
+
+    def _get_extend_block_masks(self, seq_lens, sliding_window_size):
+        """Per-seq extend block masks for the given sliding window size.
+
+        Layers without a sliding window (``sliding_window_size`` is None
+        or <= -1) reuse the plain causal masks built in
+        ``init_forward_metadata``. SWA masks are built lazily and cached
+        per window size so hybrid SWA models only pay one mask build per
+        distinct window size per forward batch.
+        """
+        if sliding_window_size is None or sliding_window_size <= -1:
+            return self.extend_block_masks
+        if sliding_window_size in self._swa_extend_block_masks:
+            return self._swa_extend_block_masks[sliding_window_size]
+        masks = [
+            create_block_mask(
+                self._causal_sliding_window_mask(sliding_window_size),
+                None,
+                None,
+                seq_lens[seq_idx],
+                seq_lens[seq_idx],
+                device=self.device,
+                _compile=False,
+            )
+            for seq_idx in range(seq_lens.shape[0])
+        ]
+        self._swa_extend_block_masks[sliding_window_size] = masks
+        return masks
+
+    def _get_decode_block_masks(self, seq_lens, sliding_window_size):
+        """Per-seq decode block masks for the given sliding window size."""
+        if sliding_window_size is None or sliding_window_size <= -1:
+            return self.decode_block_masks
+        if sliding_window_size in self._swa_decode_block_masks:
+            return self._swa_decode_block_masks[sliding_window_size]
+        masks = [
+            create_block_mask(
+                self._decode_sliding_window_mask(
+                    seq_lens[seq_idx], sliding_window_size
+                ),
+                None,
+                None,
+                1,
+                seq_lens[seq_idx],
+                device=self.device,
+                _compile=False,
+            )
+            for seq_idx in range(seq_lens.shape[0])
+        ]
+        self._swa_decode_block_masks[sliding_window_size] = masks
+        return masks
+
     def _run_flex_forward_extend(
         self,
         query: torch.Tensor,
@@ -92,6 +182,7 @@ class TorchFlexAttnBackend(AttentionBackend):
         scaling=None,
         enable_gqa=False,
         causal=False,
+        sliding_window_size=None,
     ):
         """Run the extend forward by using torch flex attention op.
 
@@ -108,6 +199,8 @@ class TorchFlexAttnBackend(AttentionBackend):
             scaling: float or None
             enable_gqa: bool
             causal: bool
+            sliding_window_size: int or None, the layer's sliding window
+                size; None or <= -1 means no sliding window.
 
         Returns:
             output: [num_tokens, num_heads, head_size]
@@ -115,6 +208,8 @@ class TorchFlexAttnBackend(AttentionBackend):
 
         assert seq_lens.shape[0] == extend_prefix_lens.shape[0]
         assert seq_lens.shape[0] == extend_seq_lens.shape[0]
+
+        extend_block_masks = self._get_extend_block_masks(seq_lens, sliding_window_size)
 
         # [num_tokens, num_heads, head_size] -> [num_heads, num_tokens, head_size]
         query = query.movedim(0, query.dim() - 2)
@@ -155,7 +250,7 @@ class TorchFlexAttnBackend(AttentionBackend):
                     per_req_query_redundant.unsqueeze(0),
                     per_req_key.unsqueeze(0),
                     per_req_value.unsqueeze(0),
-                    block_mask=self.extend_block_masks[seq_idx],
+                    block_mask=extend_block_masks[seq_idx],
                     scale=scaling,
                     enable_gqa=enable_gqa,
                 )
@@ -180,6 +275,7 @@ class TorchFlexAttnBackend(AttentionBackend):
         scaling=None,
         enable_gqa=False,
         causal=False,
+        sliding_window_size=None,
     ):
         """Run the decode forward by using torch flex attention op.
 
@@ -194,10 +290,14 @@ class TorchFlexAttnBackend(AttentionBackend):
             scaling: float or None
             enable_gqa: bool
             causal: bool
+            sliding_window_size: int or None, the layer's sliding window
+                size; None or <= -1 means no sliding window.
 
         Returns:
             output: [num_tokens, num_heads, head_size]
         """
+
+        decode_block_masks = self._get_decode_block_masks(seq_lens, sliding_window_size)
 
         # [num_tokens, num_heads, head_size] -> [num_heads, num_tokens, head_size]
         query = query.movedim(0, query.dim() - 2)
@@ -226,7 +326,7 @@ class TorchFlexAttnBackend(AttentionBackend):
                     per_req_query.unsqueeze(0),
                     per_req_key.unsqueeze(0),
                     per_req_value.unsqueeze(0),
-                    block_mask=self.decode_block_masks[seq_idx],
+                    block_mask=decode_block_masks[seq_idx],
                     scale=scaling,
                     enable_gqa=enable_gqa,
                 )
@@ -282,6 +382,7 @@ class TorchFlexAttnBackend(AttentionBackend):
             scaling=layer.scaling,
             enable_gqa=use_gqa,
             causal=causal,
+            sliding_window_size=layer.sliding_window_size,
         )
         return o
 
@@ -323,6 +424,7 @@ class TorchFlexAttnBackend(AttentionBackend):
             scaling=layer.scaling,
             enable_gqa=use_gqa,
             causal=False,
+            sliding_window_size=layer.sliding_window_size,
         )
 
         return o
