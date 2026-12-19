@@ -1206,6 +1206,8 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        // Explicit triton verify keeps the lossless (u, k, g) GDN tuple ring; the implicit fallback disables it (~2 GB intermediate SSM snapshots, ~12% smaller KV pool).
+        "--linear-attn-verify-backend triton",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",
@@ -1229,6 +1231,8 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        // Explicit triton verify keeps the lossless (u, k, g) GDN tuple ring; the implicit fallback disables it (~2 GB intermediate SSM snapshots, ~12% smaller KV pool).
+        "--linear-attn-verify-backend triton",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",
@@ -1320,6 +1324,8 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        // Explicit triton verify keeps the lossless (u, k, g) GDN tuple ring; the implicit fallback disables it (~2 GB intermediate SSM snapshots, ~12% smaller KV pool).
+        "--linear-attn-verify-backend triton",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",
@@ -1486,6 +1492,8 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        // Explicit triton verify keeps the lossless (u, k, g) GDN tuple ring; the implicit fallback disables it (~2 GB intermediate SSM snapshots, ~12% smaller KV pool).
+        "--linear-attn-verify-backend triton",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",
