@@ -33,10 +33,24 @@ from sglang.kernels.ops.communication.all_reduce import (
     AllReduceAlgo,
     get_all_reduce_module,
 )
+from sglang.kernels.ops.communication.lamport_two_shot import (
+    SUPPORTED_WORLD_SIZES as LAMPORT_WORLD_SIZES,
+)
+from sglang.kernels.ops.communication.lamport_two_shot import (
+    get_lamport_two_shot_module,
+)
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
+from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+    Range,
+)
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
     choose_algo,
+)
+from sglang.srt.distributed.device_communicators.lamport_two_shot_all_reduce import (
+    LamportTwoShotAllReduce,
+    agree_on_build,
+    build_lamport_two_shot,
 )
 from sglang.srt.distributed.device_communicators.ring_simple_all_reduce import (
     HIER_RING_SIMPLE_BUFFER_SIZE,
@@ -96,6 +110,25 @@ HIER_TEST_BYTES = [
 ]
 HIER_MAX_BYTES = 32 * 1024 * 1024
 
+LAMPORT_SERVED = Range(96 * 1024, 2 * 1024 * 1024)
+# lamport_two_shot (bf16) in bytes, 16 * 16 B multiples. At 8 ranks: a partial last
+# tile at each launch width (the second after a whole round of tiles), one tile per
+# block, and the top of the range
+LAMPORT_TEST_BYTES = [96 * 1024 + 256, 256 * 1024, 1024 * 1024 + 768, 2 * 1024 * 1024]
+# Both ends of the served range, and the sizes / dtypes it leaves to the other kernels
+LAMPORT_COMM_CASES = [
+    (torch.bfloat16, 96 * 1024 - 256),
+    (torch.bfloat16, 96 * 1024),
+    (torch.bfloat16, 192 * 1024),
+    (torch.bfloat16, 256 * 1024),
+    (torch.bfloat16, 1024 * 1024),
+    (torch.bfloat16, 1024 * 1024 + 16),
+    (torch.bfloat16, 2 * 1024 * 1024),
+    (torch.bfloat16, 2 * 1024 * 1024 + 256),
+    (torch.float16, 1024 * 1024),
+    (torch.float32, 1024 * 1024),
+]
+
 TEST_SIZES = get_ci_test_range(TEST_SIZES, [16, 1024, 32 * 1024, 2 * 1024 * 1024])
 TEST_DTYPES = get_ci_test_range(TEST_DTYPES, [torch.bfloat16])
 
@@ -113,6 +146,10 @@ def _compile_one(dtype: torch.dtype, world_size: int) -> None:
     get_all_reduce_module(dtype, world_size)
 
 
+def _compile_lamport(world_size: int) -> None:
+    get_lamport_two_shot_module(world_size)
+
+
 def _precompile_kernels(num_gpus: List[int]) -> None:
     """Fan out one process per (dtype, world_size) to warm the JIT cache.
 
@@ -120,17 +157,21 @@ def _precompile_kernels(num_gpus: List[int]) -> None:
     use, multiplying the wall-clock cost of the run by ~(#dtypes * #ranks).
     """
     ctx = multiprocessing.get_context("spawn")
-    procs: list[tuple[torch.dtype, int, SpawnProcess]] = []
+    procs: list[tuple[str, SpawnProcess]] = []
     for dtype, world_size in itertools.product(TEST_DTYPES, num_gpus):
         p = ctx.Process(target=_compile_one, args=(dtype, world_size))
         p.start()
-        procs.append((dtype, world_size, p))
-    for dtype, world_size, p in procs:
+        procs.append((f"{dtype=} {world_size=}", p))
+    if not torch.version.hip:
+        for world_size in set(num_gpus) & set(LAMPORT_WORLD_SIZES):
+            p = ctx.Process(target=_compile_lamport, args=(world_size,))
+            p.start()
+            procs.append((f"lamport_two_shot {world_size=}", p))
+    for name, p in procs:
         p.join()
         if p.exitcode != 0:
             raise RuntimeError(
-                f"Custom-all-reduce precompile failed for "
-                f"{dtype=} {world_size=} (exit {p.exitcode})"
+                f"Custom-all-reduce precompile failed for {name} (exit {p.exitcode})"
             )
 
 
@@ -483,6 +524,177 @@ def test_custom_all_reduce_tuned_ring() -> None:
     assert comm.should_custom_ar(inp[0])
     expected = sum(rank_input(r).float() for r in range(comm.world_size)).bfloat16()
     torch.testing.assert_close(expected, _eager_all_reduce(comm, inp), atol=0, rtol=0)
+
+
+@cache_once
+def _init_lamport_once() -> LamportTwoShotAllReduce:
+    """A lamport_two_shot plane whatever the tuned table picks."""
+    cpu_group = _init_cpu_group_once()
+    world_size = dist.get_world_size(cpu_group)
+    if torch.version.hip or world_size not in LAMPORT_WORLD_SIZES:
+        pytest.skip(f"lamport_two_shot runs on CUDA with {LAMPORT_WORLD_SIZES} ranks")
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    builds = [None] * world_size
+    dist.all_gather_object(
+        builds,
+        build_lamport_two_shot(world_size=world_size, device=device),
+        group=cpu_group,
+    )
+    max_blocks, error = agree_on_build(builds)
+    assert error is None, error
+    lamport = LamportTwoShotAllReduce(
+        group=cpu_group,
+        device=device,
+        rank=dist.get_rank(cpu_group),
+        world_size=world_size,
+        served=LAMPORT_SERVED,
+        max_blocks=max_blocks,
+    )
+    register_comm_cleanup(lamport)
+    return lamport
+
+
+def _lamport_input(rank: int, nbytes: int, seed: int) -> torch.Tensor:
+    gen = torch.Generator(device="cuda").manual_seed(seed * 1000 + rank)
+    x = torch.randn(nbytes // 2, generator=gen, device="cuda", dtype=torch.float32)
+    return x.bfloat16()
+
+
+def _lamport_expected(world_size: int, nbytes: int, seed: int) -> torch.Tensor:
+    acc = torch.zeros(nbytes // 2, device="cuda", dtype=torch.float32)
+    for rank in range(world_size):
+        acc += _lamport_input(rank=rank, nbytes=nbytes, seed=seed).float()
+    return acc.bfloat16()
+
+
+@torch.inference_mode()
+def test_lamport_two_shot_back_to_back_and_graph() -> None:
+    """lamport_two_shot rounds the fp32 rank-order sum once, so every rank matches it
+    bit for bit; mixed sizes back to back, then replayed twice from one CUDA graph."""
+    lamport = _init_lamport_once()
+    world_size = dist.get_world_size(_init_cpu_group_once())
+    calls = list(itertools.product(LAMPORT_TEST_BYTES, range(2)))
+    # [tokens, hidden] activations; every test size is whole 128-element rows
+    inputs = [
+        _lamport_input(rank=lamport.rank, nbytes=n, seed=s).view(-1, 128)
+        for n, s in calls
+    ]
+    refs = [
+        _lamport_expected(world_size=world_size, nbytes=n, seed=s).view(-1, 128)
+        for n, s in calls
+    ]
+    # each launch adds 1 << 32 to epoch[0], which lamport_two_shot_view() readers follow
+    epoch = lamport.view().epoch_counter
+    start = int(epoch[0].item())
+    outs = [lamport.all_reduce(x) for x in inputs]
+    torch.cuda.synchronize()
+    assert int(epoch[0].item()) == start + (len(calls) << 32)
+    for out, ref in zip(outs, refs):
+        assert out.shape == ref.shape
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_outs = [lamport.all_reduce(x) for x in inputs]
+    for _ in range(2):
+        for out in graph_outs:
+            out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        for out, ref in zip(graph_outs, refs):
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    assert int(epoch[0].item()) == start + (3 * len(calls) << 32)
+
+
+@torch.inference_mode()
+def test_lamport_two_shot_negative_zero_input() -> None:
+    """-0 marks an empty lamport_two_shot slot, so an input -0 must arrive (as +0), not hang."""
+    lamport = _init_lamport_once()
+    x = torch.full(
+        (LAMPORT_SERVED.min_bytes // 2,), -0.0, dtype=torch.bfloat16, device="cuda"
+    )
+    out = lamport.all_reduce(x)
+    assert torch.equal(out.view(torch.int16), torch.zeros_like(out).view(torch.int16))
+
+
+@cache_once
+def _init_lamport_comm_once() -> CustomAllReduceV2:
+    """A communicator whose table takes lamport_two_shot over LAMPORT_SERVED."""
+    from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as v2
+
+    cpu_group = _init_cpu_group_once()
+    world_size = dist.get_world_size(cpu_group)
+    if torch.version.hip or world_size not in LAMPORT_WORLD_SIZES:
+        pytest.skip(f"lamport_two_shot runs on CUDA with {LAMPORT_WORLD_SIZES} ranks")
+    base = v2.get_all_reduce_config(world_size)
+    config = base._replace(
+        graph=base.graph._replace(lamport_two_shot=LAMPORT_SERVED),
+        eager=base.eager._replace(lamport_two_shot=LAMPORT_SERVED),
+    )
+    get_config = v2.get_all_reduce_config
+    v2.get_all_reduce_config = lambda ws, **kwargs: (
+        config if ws == world_size else get_config(ws, **kwargs)
+    )
+    try:
+        comm = CustomAllReduceV2(
+            cpu_group, torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+        )
+    finally:
+        v2.get_all_reduce_config = get_config
+    if comm.disabled:
+        raise RuntimeError("JIT CustomAllReduceV2 is disabled on this system")
+    register_comm_cleanup(comm)
+    return comm
+
+
+@torch.inference_mode()
+def test_lamport_two_shot_communicator() -> None:
+    """Where the table picks lamport_two_shot, CustomAllReduceV2 runs it eager and
+    captured next to the other kernels, matching NCCL, and its view follows it."""
+    comm = _init_lamport_comm_once()
+    view = comm.lamport_two_shot_view()
+    assert len(view.peer_ptrs) == comm.world_size
+    assert (view.min_bytes, view.max_bytes) == tuple(LAMPORT_SERVED)
+    xs = [
+        torch.zeros(nbytes // dtype.itemsize, dtype=dtype, device=comm.device)
+        for dtype, nbytes in LAMPORT_COMM_CASES
+    ]
+    assert all(comm.should_custom_ar(x) for x in xs)
+    lamport_calls = sum(
+        x.dtype == torch.bfloat16
+        and comm.uses_lamport_two_shot(x.numel() * x.element_size())
+        for x in xs
+    )
+    assert lamport_calls == 5
+    nccl_group = _init_nccl_group_once()
+
+    def check(seed: int, run) -> None:
+        gen = torch.Generator(device=comm.device).manual_seed(100 * seed + comm.rank)
+        for x in xs:
+            # small integers: every summation order gives the same result
+            x.copy_(torch.randint(-8, 8, x.shape, generator=gen, device=comm.device))
+        outs = run()
+        torch.cuda.synchronize()
+        for x, out in zip(xs, outs):
+            ref = x.clone()
+            dist.all_reduce(ref, group=nccl_group)
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+    epoch = view.epoch_counter
+    start = int(epoch[0].item())
+    check(seed=0, run=lambda: [comm.custom_all_reduce(x) for x in xs])
+    assert int(epoch[0].item()) == start + (lamport_calls << 32)
+    graph = torch.cuda.CUDAGraph()
+    with comm.capture(), torch.cuda.graph(graph, capture_error_mode="thread_local"):
+        graph_outs = [comm.custom_all_reduce(x) for x in xs]
+
+    def replay() -> list[torch.Tensor]:
+        graph.replay()
+        return graph_outs
+
+    for seed in (1, 2):
+        check(seed=seed, run=replay)
+    assert int(epoch[0].item()) == start + (3 * lamport_calls << 32)
 
 
 _GFX1250_ONLY = pytest.mark.skipif(
