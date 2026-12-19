@@ -1104,32 +1104,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
 
-    def prealloc_fits(
-        self,
-        demand: KVDemand,
-        *,
-        evictable: Dict[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Dict[str, int]] = None,
-    ) -> bool:
-        """A decode-node preallocation on the admission rule: its tokens, window
-        tails and state slots priced together. The scheduler's budgets count from
-        zero (`capacity.shares_memory`): each is minus what it holds back for pending
-        work, charged as pending demand, never as a per-side cap, since the sides
-        share bytes."""
-        demand = demand.checked(self.window_pool_names())
-        windows = dict(demand.window_tokens)
-        for name, budget in (window_budget_tokens or {}).items():
-            windows[name] += max(0, -budget)
-        return self.admits(
-            KVDemand(
-                demand.full_tokens + max(0, -full_budget_tokens),
-                windows,
-                demand.state_slots,
-                demand.request_rows,
-            ),
-            evictable=evictable,
-        )
+    def prealloc_fits(self, demand: KVDemand, **budgets) -> bool:
+        raise TypeError("Shared memory requires ChainPrefillBudget.admits")
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;
@@ -1310,7 +1286,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             "sglang.srt.mem_cache.capacity instead"
         )
 
-    admit_preallocation = _asks_the_cache
     create_prefill_budget = _asks_the_cache
     evict_to_free_tokens = _asks_the_cache
     check_decode_capacity = _asks_the_cache
