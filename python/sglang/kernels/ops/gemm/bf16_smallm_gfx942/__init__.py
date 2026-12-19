@@ -1,0 +1,86 @@
+"""gfx942 BF16 GEMM for decode-sized M, bit-identical to F.linear."""
+
+import ctypes
+import logging
+import os
+
+import torch
+
+from sglang.kernels.jit.utils.hipcc import HipKernel, check_hip, hip_lib
+from sglang.srt.environ import envs
+
+_DIR = os.path.dirname(__file__)
+KERNELS = {
+    "a": ("bf16_gfx942_n4096_k2048_a.co", "glm_oproj_gfx942_a"),
+    "b": ("bf16_gfx942_n4096_k2048_b.co", "glm_oproj_gfx942_b"),
+    "c": ("bf16_gfx942_n4096_k2048_c.co", "glm_oproj_gfx942_c"),
+}
+# (N, K) -> kernel per M (index M - 1); MI300X.
+SHAPES = {
+    (4096, 2048): "aabcbbbcbccccccc",
+}
+_GRID, _BLOCK = 512, 512
+_fns = {}
+logger = logging.getLogger(__name__)
+
+
+class Args(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        ("x", ctypes.c_void_p),
+        ("w", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("M", ctypes.c_int32),
+    ]
+
+
+def try_bf16_smallm_linear(x, weight):
+    """Return F.linear(x, weight) from a prebuilt kernel, or None for fallback."""
+    if x.dim() != 2:
+        return None
+    (M, K), N = x.shape, weight.shape[0]
+    table = SHAPES.get((N, weight.shape[1]))
+    if not (
+        table is not None
+        and envs.SGLANG_ROCM_BF16_SMALLM_GFX942.get()
+        and 1 <= M <= len(table)
+        and K == weight.shape[1]
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and x.device == weight.device
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    key = table[M - 1]
+    fn = _fns.get(key)
+    if fn is False:
+        return None
+    if fn is None:
+        try:
+            if (
+                torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+                != "gfx942"
+            ):
+                _fns[key] = False
+                return None
+            co, name = KERNELS[key]
+            mod = ctypes.c_void_p()
+            check_hip(
+                hip_lib().hipModuleLoad(
+                    ctypes.byref(mod), os.path.join(_DIR, co).encode()
+                ),
+                "hipModuleLoad",
+            )
+            fn = _fns[key] = HipKernel(mod, name)
+        except (OSError, RuntimeError) as e:
+            _fns[key] = False
+            logger.warning("bf16_smallm_gfx942 %s disabled: %s", key, e)
+            return None
+    out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
+    args = Args(x.data_ptr(), weight.data_ptr(), out.data_ptr(), M)
+    fn.launch(_GRID, args, torch.cuda.current_stream().cuda_stream, block=_BLOCK)
+    return out
