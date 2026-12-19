@@ -26,10 +26,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from torch import nn
 
 import sglang.srt.layers.engram as engram
-from sglang.srt.arg_groups.engram_config import EngramReplication
+from sglang.srt.arg_groups.engram_config import (
+    EngramConfig,
+    EngramPlacement,
+    EngramReplication,
+)
 from sglang.test.test_utils import CustomTestCase
 
 ROWS, DIM, BLOCK = 1001, 64, 32
@@ -82,21 +85,32 @@ def _tables(seed=0):
     return weight.view(torch.float8_e4m3fn), scale.view(torch.float8_e8m0fnu)
 
 
+class _UnpinnedHostTable:
+    """``_HostTable`` without the memfd and the cudaHostRegister pin."""
+
+    def __init__(self, replication, nbytes, name, group):
+        self.replication = replication
+        self.dirty = False
+        self.bytes = torch.zeros(nbytes, dtype=torch.uint8)
+        self.device_ptr = 0
+
+
 def _embedding(layer_id, row_start, rows, replication):
-    """An EngramEmbedding with a host table, without the pinned mapping."""
-    emb = engram.EngramEmbedding.__new__(engram.EngramEmbedding)
-    nn.Module.__init__(emb)
-    emb.layer_id, emb.row_start, emb.rows = layer_id, row_start, rows
-    shared = replication == EngramReplication.PER_NODE
-    n = ROWS if shared else rows
-    emb.weight = nn.Parameter(
-        torch.zeros(n, DIM, dtype=torch.float8_e4m3fn), requires_grad=False
-    )
-    emb.scale = nn.Parameter(
-        torch.zeros(n, DIM // BLOCK, dtype=torch.float8_e8m0fnu), requires_grad=False
-    )
-    emb.host_table = SimpleNamespace(replication=replication, dirty=False)
-    return emb
+    """An EngramEmbedding built by its constructor on one TP rank that owns rows
+    [row_start, row_start + rows), with a host table of ``replication`` that
+    isn't pinned."""
+    parallel = SimpleNamespace(tp_size=1, tp_rank=0, tp_group=None)
+    config = EngramConfig(placement=EngramPlacement.CPU, replication=replication)
+    with (
+        patch.object(engram, "get_parallel", return_value=parallel),
+        patch.object(engram, "resolve_engram_config", return_value=config),
+        patch.object(engram, "_get_model_ops", return_value=None),
+        patch.object(engram, "shard_range", return_value=(row_start, row_start + rows)),
+        patch.object(engram, "_HostTable", _UnpinnedHostTable),
+        patch.object(engram, "_sorted_host_reads", return_value=False),
+        patch.object(torch.cuda, "current_device", return_value=0),
+    ):
+        return engram.EngramEmbedding(ROWS, DIM, layer_id, (0, ROWS))
 
 
 def _bytes(t):
