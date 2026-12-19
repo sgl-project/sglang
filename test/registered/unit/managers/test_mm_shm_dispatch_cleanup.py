@@ -865,6 +865,66 @@ def test_router_failed_forward_releases_received_features(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("pickle_ipc", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_dp_controller_reject_releases_received_features(pickle_ipc, batched):
+    """A request the DP controller cannot route never reaches a scheduler, so the
+    controller must unlink its shared feature segments when it aborts it."""
+    from sglang.srt.managers.data_parallel_controller import (
+        DataParallelController,
+        DPBudget,
+        DPRoutingUnavailable,
+    )
+
+    handles = []
+    context = zmq.Context()
+    tokenizer = context.socket(zmq.PUSH)
+    receiver = context.socket(zmq.PULL)
+    tokenizer.bind("inproc://dpc-reject")
+    receiver.connect("inproc://dpc-reject")
+    controller = DataParallelController.__new__(DataParallelController)
+    controller.workers = [Mock(), Mock()]
+    controller._active_workers = []
+    controller._draining_slots = set()
+    controller.dp_budget = DPBudget(num_dp_ranks=2)
+    controller.refresh_load_budget_on_dispatch = False
+    controller.send_to_tokenizer = Mock()
+    controller.dispatching = controller.total_requests_scheduler
+    try:
+        rids = ("a", "b") if batched else ("a",)
+        requests = [_request(torch.ones(16384), rid=rid) for rid in rids]
+        with patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc):
+            for request in requests:
+                mm_utils.wrap_shm_features(request, pending_handles=handles)
+                request.wrap_pickle_fields()
+            packet = (
+                io_struct.BatchTokenizedEmbeddingReqInput(batch=requests)
+                if batched
+                else requests[0]
+            )
+            io_struct.sock_send(tokenizer, packet)
+            received = io_struct.sock_recv(receiver)
+            if batched:
+                controller.dispatch_batch_embedding(received)
+            else:
+                # The event loop's handling of a single unroutable request.
+                with pytest.raises(DPRoutingUnavailable) as exc:
+                    controller.dispatching_with_trace(received)
+                controller._abort_undispatchable(received, str(exc.value))
+        assert handles
+        assert all(not os.path.exists(f"/dev/shm/{p.shm_name}") for p in handles)
+        aborts = controller.send_to_tokenizer.mock_calls
+        assert len(aborts) == len(requests)
+        for worker in controller.workers:
+            assert not worker.mock_calls
+    finally:
+        for pointer in handles:
+            pointer.close_and_unlink()
+        tokenizer.close(linger=0)
+        receiver.close(linger=0)
+        context.destroy(linger=0)
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("pickle_ipc", [False, True])
 @pytest.mark.parametrize("pending", [False, True])
