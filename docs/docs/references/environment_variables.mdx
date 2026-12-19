@@ -343,6 +343,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM` | In pipeline parallel, skip output send/recv when a batch is entirely non-final chunked-prefill requests. | `false` |
 | `SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION` | Kill the whole process group when the scheduler raises an exception. | `false` |
 | `SGLANG_REQUEST_STATE_WAIT_TIMEOUT` | Tokenizer-manager request-state wait timeout (seconds). | `4` |
+| `SGLANG_PREFILL_SESSION_SLOTS_PER_RANK` | Number of advisory size classes per DP rank for `prefill_session_tokens` (0–32). Choose 0 to place by projected token load alone. Requests can still use a rank after all its planning slots are occupied. | `3` |
 
 ## PD Disaggregation (Runtime)
 
