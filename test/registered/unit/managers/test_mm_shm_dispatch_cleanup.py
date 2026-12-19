@@ -161,11 +161,28 @@ def _cuda_ipc_pool():
             == value
         )
 
+    device_api = SimpleNamespace(
+        device=lambda *_: nullcontext(),
+        set_device=lambda *_: None,
+        current_device=lambda: 0,
+        current_stream=lambda *_: SimpleNamespace(synchronize=lambda: None),
+        synchronize=lambda *_: None,
+    )
+
     with (
+        # The double models the CUDA layout (32-bit ready/ack words, CPU
+        # tensors), so pin the device mode an NPU host would otherwise switch
+        # to 8-byte words, NPU-only acknowledgements and npu tensors.
+        patch.object(memory_pool, "_is_npu", False),
+        patch.object(memory_pool, "_DEVICE_TYPE", "cuda"),
+        patch.object(memory_pool, "CONTROL_WORD_BYTES", 4),
+        patch.object(memory_pool, "CONTROL_WORD_DTYPE", torch.int32),
+        # Every pool tensor is CPU: keep device guards off the host accelerator.
+        patch.object(memory_pool, "get_device_module", return_value=device_api),
         patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
         patch.object(torch.cuda, "set_device"),
-        patch.object(memory_pool, "stream_wait_value32", side_effect=wait),
-        patch.object(memory_pool, "stream_write_value32", side_effect=write),
+        patch.object(memory_pool, "stream_wait_value", side_effect=wait),
+        patch.object(memory_pool, "stream_write_value", side_effect=write),
         patch.object(torch, "tensor", side_effect=cpu_tensor),
     ):
         yield pool

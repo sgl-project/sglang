@@ -86,6 +86,10 @@ class PositionalEmbedsTransport:
                 tokenized_obj.positional_embed_overrides = PositionalEmbeds(
                     embeds=proxy, positions=overrides.positions
                 )
+            # The pool may be shared with the feature transport, so fence
+            # before these proxies leave.
+            if proxies and self._pool is not None:
+                self._pool.fence_for_dispatch()
         except BaseException:
             self.cancel_for_dispatch(proxies)
             raise
