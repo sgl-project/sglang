@@ -32,9 +32,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import (
-    MultimodalSpecialTokens,
-)
+from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     ceil_by_factor,
     floor_by_factor,
@@ -139,21 +137,22 @@ class Cosmos3EdgeProcessor(SGLangBaseProcessor):
         mm_items: list[MultimodalDataItem],
         key: str,
         modality: Modality,
-    ) -> Optional[torch.Tensor]:
+    ) -> tuple[Optional[torch.Tensor], bool]:
+        owning_items = [item for item in mm_items if item.is_modality(modality)]
+        if not owning_items:
+            return None, False
+        grids = [
+            cls._as_grid_batch(item.model_specific_data.get(key))
+            for item in owning_items
+        ]
+        if all(grid is not None for grid in grids):
+            return torch.cat(grids, dim=0), False
+        if any(grid is not None for grid in grids):
+            raise ValueError(f"Incomplete {key} metadata across {modality.name} items")
         grid = cls._as_grid_batch(cls._get_processor_output_value(output, key))
-        if grid is not None:
-            return grid
+        return grid, grid is not None
 
-        grids = []
-        for item in mm_items:
-            if not item.is_modality(modality):
-                continue
-            item_grid = cls._as_grid_batch(item.model_specific_data.get(key))
-            if item_grid is not None:
-                grids.append(item_grid)
-        return torch.cat(grids, dim=0) if grids else None
-
-    def _get_precomputed_mrope(self, output):
+    def _get_precomputed_mrope(self, output, expected_seq_len: Optional[int] = None):
         positions = self._get_processor_output_value(output, "mrope_positions")
         delta = self._get_processor_output_value(output, "mrope_position_delta")
         if positions is None or delta is None:
@@ -166,11 +165,30 @@ class Cosmos3EdgeProcessor(SGLangBaseProcessor):
             positions = positions.squeeze(1)
         if positions.ndim != 2 or positions.shape[0] != 3:
             return None
+        if expected_seq_len is not None and positions.shape[1] != expected_seq_len:
+            return None
 
         delta = torch.as_tensor(delta)
-        if delta.ndim <= 1:
-            delta = delta.reshape(-1, 1)
+        if delta.numel() != 1:
+            return None
+        delta = delta.reshape(1, 1)
         return positions, delta
+
+    def _find_precomputed_mrope(self, output, expected_seq_len: int, *data_lists):
+        mrope_result = self._get_precomputed_mrope(
+            output, expected_seq_len=expected_seq_len
+        )
+        if mrope_result is not None:
+            return mrope_result
+        for data_list in data_lists:
+            for item in data_list or ():
+                if item is not output and self._is_preprocessed_input(item):
+                    mrope_result = self._get_precomputed_mrope(
+                        item, expected_seq_len=expected_seq_len
+                    )
+                    if mrope_result is not None:
+                        return mrope_result
+        return None
 
     def _make_processor_output(
         self,
@@ -179,9 +197,17 @@ class Cosmos3EdgeProcessor(SGLangBaseProcessor):
         image_grid_thw: Optional[torch.Tensor],
         video_grid_thw: Optional[torch.Tensor],
         processor_output=None,
+        precomputed_mrope=None,
+        has_unbound_grid: bool = False,
     ) -> MultimodalProcessorOutput:
         input_ids = torch.as_tensor(input_ids, dtype=torch.long).flatten()
-        mrope_result = self._get_precomputed_mrope(processor_output)
+        if precomputed_mrope is None:
+            precomputed_mrope = self._get_precomputed_mrope(
+                processor_output, expected_seq_len=input_ids.numel()
+            )
+        has_independent_positions = precomputed_mrope is not None or has_unbound_grid
+        has_causal_image_positions = not has_independent_positions
+        mrope_result = precomputed_mrope
         if mrope_result is None:
             has_images = any(item.is_image() for item in mm_items)
             has_videos = any(item.is_video() for item in mm_items)
@@ -219,6 +245,8 @@ class Cosmos3EdgeProcessor(SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             mrope_positions=mrope_positions,
             mrope_position_delta=mrope_position_delta,
+            has_causal_image_positions=has_causal_image_positions,
+            has_independent_positions=has_independent_positions,
         )
 
     async def _process_preprocessed_mm_data(self, base_output):
@@ -227,24 +255,33 @@ class Cosmos3EdgeProcessor(SGLangBaseProcessor):
             input_ids,
             processor_output,
         ) = await self.process_and_combine_mm_data_async(base_output, self.mm_tokens)
-        image_grid_thw = self._get_grid_from_output_or_items(
+        image_grid_thw, image_grid_unbound = self._get_grid_from_output_or_items(
             processor_output,
             mm_items,
             "image_grid_thw",
             Modality.IMAGE,
         )
-        video_grid_thw = self._get_grid_from_output_or_items(
+        video_grid_thw, video_grid_unbound = self._get_grid_from_output_or_items(
             processor_output,
             mm_items,
             "video_grid_thw",
             Modality.VIDEO,
         )
+        input_ids_flat = torch.as_tensor(input_ids, dtype=torch.long).flatten()
+        precomputed_mrope = self._find_precomputed_mrope(
+            processor_output,
+            input_ids_flat.numel(),
+            base_output.images,
+            base_output.videos,
+        )
         return self._make_processor_output(
-            input_ids=input_ids,
+            input_ids=input_ids_flat,
             mm_items=mm_items,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
             processor_output=processor_output,
+            precomputed_mrope=precomputed_mrope,
+            has_unbound_grid=image_grid_unbound or video_grid_unbound,
         )
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
