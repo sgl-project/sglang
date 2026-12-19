@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
+from sglang.srt.utils.device import is_sm100_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -185,7 +186,31 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                         result[0, ::128], reference, atol=0.04, rtol=0.04
                     )
 
-    @unittest.skipUnless(is_sm90_supported(), "CUDA BF16 split dispatch is SM90-only")
+    @unittest.skipUnless(is_sm100_supported(), "HiSparse BF16 PD decode needs SM10x")
+    def test_hisparse_split_keeps_kpool_tail_and_masks_empty_groups(self):
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
+
+        torch.manual_seed(7)
+        kv = torch.randn(4096, 1, 512, device="cuda", dtype=torch.bfloat16)
+        for tokens in (1, 9, 49):
+            with self.subTest(tokens=tokens):
+                q = torch.randn(tokens, 64, 512, device="cuda", dtype=torch.bfloat16)
+                indices = torch.randint(
+                    4096, (tokens, 1, 2112), device="cuda", dtype=torch.int32
+                )
+                indices[..., 2051:] = -1
+                indices[0, :, :2048] = -1  # Only the three KPool tail slots are live.
+                if tokens > 1:
+                    indices[1] = -1
+                expected = _torch_sparse_attention(q, kv, indices, 512**-0.5, 512)
+                actual = tilelang_sparse_fwd(
+                    q, kv, indices, 512**-0.5, split_decode=True
+                )
+                torch.testing.assert_close(
+                    actual.squeeze(0), expected, atol=0.04, rtol=0.04
+                )
+
+    @unittest.skipUnless(is_sm90_supported(), "SM90 BF16 token-head cutoff")
     def test_cuda_bf16_split_gate_scales_with_heads(self):
         """Split cost grows with tokens * padded heads, so 64/128-head ranks must stop splitting at 16/8 tokens, not 64."""
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
@@ -206,7 +231,7 @@ class TestTileLangDSAZeroRope(CustomTestCase):
         # The combine kernel reduces 4 heads per block.
         self.assertFalse(_use_cuda_bf16_split(num_tokens=1, num_heads=6))
 
-    @unittest.skipUnless(is_sm90_supported(), "CUDA BF16 split dispatch is SM90-only")
+    @unittest.skipUnless(is_sm90_supported(), "SM90 BF16 token-head cutoff")
     def test_cuda_bf16_small_batch_split_matches_torch_and_graph(self):
         """Both sides of the 8-head cutoff must take the expected kernel and match torch, eager and under graph replay."""
         from sglang.kernels.ops.attention.dsa import tilelang_kernel

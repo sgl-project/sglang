@@ -2339,6 +2339,48 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
         self.assertEqual(resolved["dsa_prefill_backend"], "flashmla_sparse")
         self.assertEqual(resolved["dsa_decode_backend"], "flashmla_sparse")
 
+    @override_platform(is_cuda=True, is_sm100=True, is_hip=False, is_xpu=False)
+    def test_hisparse_bf16_tilelang_requires_dedicated_glm_decode(self):
+        def validate(*, kpool=4, role="decode", prefill="tilelang", **overrides):
+            args = ServerArgs(
+                model_path="dummy",
+                enable_hisparse=True,
+                kv_cache_dtype="bfloat16",
+                disaggregation_mode=role,
+                dsa_prefill_backend=prefill,
+                dsa_decode_backend="tilelang",
+                **overrides,
+            )
+            args._model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["Glm5NextForConditionalGeneration"],
+                    text_config=SimpleNamespace(index_topk=2048, index_kpool=kpool),
+                )
+            )
+            for phase in ("prefill", "decode"):
+                validate_hisparse_dsa_backend(args, f"dsa_{phase}_backend", phase)
+
+        validate()
+        for overrides in (
+            dict(role="null"),
+            dict(role="prefill"),
+            dict(prefill="flashmla_sparse"),
+            dict(enable_pd_role_switch=True),
+            dict(speculative_algorithm="EAGLE"),
+            dict(tp_size=2),
+            dict(kpool=1),
+        ):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(ValueError, "flashmla_sparse"),
+            ):
+                validate(**overrides)
+        with (
+            override_platform(is_sm100=False),
+            self.assertRaisesRegex(ValueError, "flashmla_sparse"),
+        ):
+            validate()
+
     @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_cuda_fp8_defaults_respect_kpool_tails(self):
         """FP8 KPool tails must not reach a fixed-width FlashMLA decode path."""

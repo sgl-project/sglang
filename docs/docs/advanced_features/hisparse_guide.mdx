@@ -209,6 +209,7 @@ python3 -m sglang.benchmark.server_traffic \
 - Set `--enable-hisparse` only on decode.
 - On the decode instance, `--enable-hisparse` is required for HiSparse; `--hisparse-config` is optional and falls back to the defaults listed above.
 - On CUDA, BF16 DSA HiSparse defaults to `flashmla_sparse`. FP8 KPool models with tail columns, such as GLM-5.3-Flash (`index_kpool > 1`), default to `tilelang` for both phases; incompatible explicit choices fail during argument resolution. Other FP8 DSA models retain `flashmla_kv` defaults, except GLM DSA on SM120/SM121 without KPool tails, which defaults to `flashinfer_sparse_mla`. ROCm and XPU retain their platform-specific backend selection. Set `--dsa-prefill-backend tilelang --dsa-decode-backend tilelang` on both prefill and decode when serving a CUDA FP8 KPool model with HiSparse.
+- For GLM-5.3-Flash on NVIDIA SM100 or SM103, you can use BF16 KV with TileLang on a dedicated TP1 decode worker. Set `--kv-cache-dtype bfloat16 --dsa-prefill-backend tilelang --dsa-decode-backend tilelang` on both workers. Enable HiSparse only on decode and leave speculative decoding and PD role switching disabled.
 - For DeepSeek V4, DSA backend flags are not applicable. DeepSeek V4 uses the `dsv4` attention backend and `fp8_e4m3` KV cache by default.
 - `host_to_device_ratio` should be configured based on the host machine's available memory. For example:
   - **~1 TB** host memory → `host_to_device_ratio: 5`
