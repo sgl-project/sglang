@@ -176,7 +176,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
 
         if kind in _CONTAINER_TYPES or kind.startswith(_CONTAINER_PREFIXES):
             try:
-                return json.loads(raw)
+                return json.loads(raw, strict=False)
             except Exception:
                 logger.warning(
                     f"Parsed value '{raw}' of parameter '{name}' cannot be parsed with json.loads in tool "
