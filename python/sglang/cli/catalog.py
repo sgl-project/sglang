@@ -185,7 +185,12 @@ def _match_base(base_name: str, models: list[Model], quants: set[str]) -> list[M
         return _scope_exact(exact, words, models, quants)
     if len(words) == 1 and words[0] in quants:
         return []
-    return [m for m in models if _spells(key=key, words=_words(m.name))]
+    return [
+        m
+        for m in models
+        if _spells(key=key, words=_words(m.name))
+        or _spells(key=key, words=_words(m.series))
+    ]
 
 
 def _scope_exact(
