@@ -335,7 +335,9 @@ class Session:
                     abort = True
                     abort_message = "A session branch cannot start inside media."
                 else:
-                    inherited = self._media_before(inherited, kept)
+                    inherited = self._media_before(
+                        inputs=inherited, kept=kept, prompt_len=len(input_ids)
+                    )
             new_req.multimodal_inputs = inherited
             new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
@@ -452,7 +454,7 @@ class Session:
             return None
         if Session._cuts_media(inputs, end):
             raise ValueError(f"A fork cannot start inside media (token {end}).")
-        kept = Session._media_before(inputs, end)
+        kept = Session._media_before(inputs=inputs, kept=end)
         if kept is None:
             return None
         items = []
@@ -464,22 +466,8 @@ class Session:
             item = copy.copy(item)
             item.model_specific_data = dict(item.model_specific_data)
             items.append(item)
-        view = replace(
-            kept,
-            mm_items=items,
-            mrope_position_delta_repeated_cache=None,
-            mrope_position_delta_device_cache=None,
-        )
-        # A sessionless request gets no session tail fill: cover the fork's own
-        # ids as text.
-        if view.mrope_positions is not None:
-            view.mrope_positions = view.fit_mrope_positions(
-                view.mrope_positions[:, :end], fork_len
-            )
-            view.mrope_position_delta = (
-                view.mrope_positions.max() + 1 - fork_len
-            ).reshape(1, 1)
-        return view
+        view = replace(kept, mm_items=items)
+        return Session._fit_branch_mrope(view=view, kept=end, prompt_len=fork_len)
 
     def _create_fork_req(
         self,
@@ -546,8 +534,28 @@ class Session:
         )
 
     @staticmethod
-    def _media_before(inputs, kept: int):
-        """The media before token ``kept``; the caller rejects a cut inside an item."""
+    def _fit_branch_mrope(view, *, kept: int, prompt_len: int):
+        # Sessionless forks get no tail fill, so cover the whole prompt.
+        # Branches need the new text rows so retraction resumes from text.
+        positions = view.mrope_positions
+        delta = view.mrope_position_delta
+        if positions is not None:
+            positions = view.fit_mrope_positions(
+                positions=positions[:, :kept], length=prompt_len
+            )
+            delta = (positions.max() + 1 - prompt_len).reshape(1, 1)
+        return replace(
+            view,
+            mrope_positions=positions,
+            mrope_position_delta=delta,
+            mrope_position_delta_repeated_cache=None,
+            mrope_position_delta_device_cache=None,
+        )
+
+    @staticmethod
+    def _media_before(inputs, kept: int, *, prompt_len: Optional[int] = None):
+        """Keep whole items before the cut. Forks fit positions on their own copy
+        and omit ``prompt_len`` here."""
         items = [
             item
             for item in inputs.mm_items
@@ -558,6 +566,10 @@ class Session:
         if not items:
             return None
         branch = replace(inputs, mm_items=items)
+        if prompt_len is not None and branch.mrope_positions is not None:
+            branch = Session._fit_branch_mrope(
+                view=branch, kept=kept, prompt_len=prompt_len
+            )
         if inputs.image_offsets:
             # LLaVA keeps one slot per image; a kept item keeps all its slots.
             count = sum(start < kept for start in inputs.image_offsets)
