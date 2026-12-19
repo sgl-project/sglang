@@ -246,6 +246,20 @@ class SRTPlatform(DeviceMixin):
         """
         return None
 
+    def get_req_to_token_row_width(self, row_width: int, *, page_size: int) -> int:
+        """Return the width of a request's row in the request-to-token table.
+
+        ``row_width`` is what the model context needs: the context length plus
+        the furthest a decode allocation runs ahead. ``page_size`` is the
+        allocator's page size. A platform whose kernels read the rows, or the
+        page tables built from them, at a fixed alignment can widen the row
+        here, for example to a multiple of ``page_size`` times a vector width.
+        The result must be at least ``row_width``. Every request-to-token pool
+        (including the PD decode pool) and the KV-cache sizing use it. The
+        default keeps ``row_width``.
+        """
+        return row_width
+
     def get_compile_backend(self, mode: str | None = None) -> str:
         """Return the compilation backend identifier.
 

@@ -121,4 +121,13 @@ def get_req_to_token_row_width(context_len: int) -> int:
     decode_alloc_targets reaches. Reads the same bag leaves as the pools beside
     the row, so the two agree after a post-publish override.
     """
-    return context_len + get_max_decode_ahead(get_alloc_page_size())
+    from sglang.srt.platforms import current_platform
+
+    page_size = get_alloc_page_size()
+    row_width = context_len + get_max_decode_ahead(page_size)
+    # A platform may widen the row to the alignment its kernels need.
+    aligned = current_platform.get_req_to_token_row_width(
+        row_width, page_size=page_size
+    )
+    assert aligned >= row_width, f"{aligned=} must be at least {row_width=}"
+    return aligned
