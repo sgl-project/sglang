@@ -1394,11 +1394,16 @@ RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c
 # tests are also copied to /sgl-workspace/utlx: triton-ext lists uTLX as
 # disabled, so its conftest.py skips them in the checkout.
 ARG UTLX_REPO="https://github.com/triton-lang/triton-ext.git"
-# triton-ext main at #185. With uTLX loaded, #177 keeps Gluon kernels (e.g.
-# aiter's) compiling, #183 tl.cat and tensor-returning noinline functions
-# (e.g. MiniMax's sparse-attention indexer), and #185 builds against Triton 3.9.
-ARG UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b"
+# gfx1250 needs the newer triton-ext pin for TDM loads and workgroup barriers.
+# The gfx950 build keeps the triton-ext #185 pin for Triton 3.9 compatibility.
+ARG UTLX_COMMIT=""
 RUN if [ "${BUILD_UTLX}" = "1" ]; then \
+        if [ -z "${UTLX_COMMIT}" ]; then \
+          case "${GPU_ARCH}" in \
+            gfx1250-rocm1010) UTLX_COMMIT="782a4ba77efc3a95829be70032d455fe37121fb8" ;; \
+            *) UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b" ;; \
+          esac; \
+        fi; \
         echo "[uTLX] building ${UTLX_COMMIT} against /sgl-workspace/triton-custom"; \
         cd /sgl-workspace/triton-custom \
         && if [ ! -d python/triton/include ]; then \
@@ -1412,7 +1417,7 @@ RUN if [ "${BUILD_UTLX}" = "1" ]; then \
         && unset CPATH LIBRARY_PATH \
         && export TRITON_WHEEL_DIR=/sgl-workspace/triton-custom/python/triton \
         && export LLVM_INSTALL_DIR="$(readlink -f /root/.triton/llvm/llvm-ubuntu-x64)" \
-        # UTLX_TRITON_ROCM selects uTLX's code for ROCm's Triton release/3.8.
+        # UTLX_TRITON_ROCM selects the ROCm Triton build configuration.
         && pip install --no-build-isolation --no-deps \
                --config-settings=cmake.define.UTLX_TRITON_ROCM=ON \
                ./extensions/utlx \

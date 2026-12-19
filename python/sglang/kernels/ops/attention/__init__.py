@@ -73,6 +73,14 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+# Keep the optional uTLX plugin behind lazy registration.
+register_op(
+    "attention.tlx_paged_attention",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.tlx.paged:unified_attention",
+)
+
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 

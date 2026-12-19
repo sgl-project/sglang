@@ -74,6 +74,7 @@ from sglang.srt.arg_groups.memory_hook import (
     adjust_mem_fraction_for_vlm,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
+    handle_mem_fraction_static,
 )
 from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
@@ -2667,6 +2668,59 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
 
         self.assertEqual(args.page_size, 1)  # the field stays pristine
         self.assertEqual(resolved_view(args).page_size, 128)
+
+
+class TestAiterWorkspaceMemFraction(CustomTestCase):
+    """Long-context aiter models keep 15% of the static fraction for workspace;
+    tlx extends the aiter backend and needs the same reservation."""
+
+    def _resolved_mem_fraction(self, context_len, honor_explicit, **backends):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            mem_fraction_static=0.88,
+            cuda_graph_config=CudaGraphConfig(),
+            **backends,
+        )
+        args._raw_input = {"mem_fraction_static": args.mem_fraction_static}
+        args._model_config = MagicMock(context_len=context_len)
+
+        handle_attention_backend_compatibility(args)
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=None,
+            ),
+            envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.override(honor_explicit),
+        ):
+            handle_mem_fraction_static(args)
+
+        return resolution_result(args, "mem_fraction_static")
+
+    @override_platform(is_hip=True)
+    def test_aiter_and_tlx_reserve_workspace(self):
+        for backends in (
+            {"attention_backend": "aiter"},
+            {"attention_backend": "tlx"},
+            {"attention_backend": "triton", "prefill_attention_backend": "tlx"},
+            {"attention_backend": "triton", "decode_attention_backend": "tlx"},
+        ):
+            for context_len, honor_explicit, expected in (
+                (32768, False, 0.88 * 0.85),
+                (32768, True, 0.88),
+                (8192, False, 0.88),
+            ):
+                with self.subTest(
+                    context_len=context_len,
+                    honor_explicit=honor_explicit,
+                    **backends,
+                ):
+                    self.assertAlmostEqual(
+                        self._resolved_mem_fraction(
+                            context_len, honor_explicit, **backends
+                        ),
+                        expected,
+                    )
 
 
 class TestContextParallelServerArgs(CustomTestCase):
