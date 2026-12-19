@@ -21,6 +21,11 @@ def _make_fake_comm(rank: int = 0, max_rows: int = 8, hidden: int = 16):
     comm.max_rows = max_rows
     comm.hidden = hidden
     comm.device = torch.device("cpu")
+    comm.num_ctas = 64
+    comm._fused_available = True
+    comm._late_reader_cycles = 0
+    comm.slots = {}
+    comm._fused_slots = {}
     return comm
 
 
@@ -66,6 +71,49 @@ class TestAttnTpPushComm(CustomTestCase):
         self.assertFalse(comm.takes(full, shard.float()))
         strided = torch.zeros(2, 32, dtype=torch.bfloat16)[:, ::2]
         self.assertFalse(comm.takes(full, strided))
+
+    def test_fused_and_fallback_dispatch(self):
+        comm = _make_fake_comm(rank=1, max_rows=8, hidden=16)
+        sentinel = (object(), object(), object(), object(), object(), object())
+        comm._fused_slots = {"gather": sentinel, "scatter": sentinel}
+        full = torch.zeros(4, 16, dtype=torch.bfloat16)
+        shard = torch.zeros(2, 16, dtype=torch.bfloat16)
+        with (
+            patch.object(attn_tp_push_comm, "attn_tp_push_all_gather") as mock_ag,
+            patch.object(attn_tp_push_comm, "attn_tp_push_reduce_scatter") as mock_rs,
+        ):
+            comm.all_gather_into_tensor(full, shard)
+            comm.reduce_scatter_tensor(shard, full)
+        mock_ag.assert_called_once_with(
+            full,
+            shard,
+            *sentinel[:5],
+            rank=1,
+            num_ctas=64,
+            late_reader_cycles=0,
+        )
+        mock_rs.assert_called_once_with(
+            shard,
+            full,
+            *sentinel[:5],
+            rank=1,
+            num_ctas=64,
+            late_reader_cycles=0,
+        )
+
+        # When JIT is unavailable, falls back to the PyTorch _exchange path.
+        comm._fused_available = False
+        barriers = []
+        fake_handle = SimpleNamespace(barrier=lambda channel: barriers.append(channel))
+        received = torch.ones(2, 16, dtype=torch.bfloat16)
+        with (
+            patch.object(comm, "_exchange", return_value=(received, fake_handle)) as ex,
+            patch.object(attn_tp_push_comm, "attn_tp_push_all_gather") as mock_ag2,
+        ):
+            comm.all_gather_into_tensor(full, shard)
+        mock_ag2.assert_not_called()
+        ex.assert_called_once_with("gather", shard)
+        self.assertEqual(barriers, [1])
 
     def test_initialize_clears_stale_comm_and_falls_back_on_error(self):
         get_resources().attn_tp_push_comm = object()
