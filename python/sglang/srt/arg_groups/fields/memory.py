@@ -88,8 +88,8 @@ class Memory(msgspec.Struct):
     ] = False
     enable_unified_memory: A[
         bool,
-        "Replace the statically-partitioned hybrid-model pools (full-attn KV + "
-        "SWA/Mamba state) with one byte buffer split dynamically between "
+        "Store full-attention MHA/GQA or MLA KV, with optional hybrid "
+        "SWA/Mamba state, in one byte buffer shared dynamically between "
         "sub-pools. Requires stride-aware attention, linear-attention and Mamba "
         "backends; the allowed backends and the supported PD-disaggregation and "
         "speculative-decoding configurations are validated at startup.",
