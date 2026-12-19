@@ -73,7 +73,7 @@ The deployment example below uses a W8A8 checkpoint with `--quantization modelsl
 contains the required MTP weights before enabling NEXTN speculative decoding.
 </Info>
 
-For hardware specifications (memory per device and devices per node),
+For the hardware specifications (memory per die and dies per card),
 see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 
 ## Installation
@@ -120,8 +120,8 @@ docker exec -it "$NAME" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
-  container, for example: `-v /path/to/models:/models`.
+If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+container, for example: `-v /path/to/models:/models`.
 </Tip>
 
 ## Online service deployment
@@ -163,8 +163,9 @@ python3 -m sglang.launch_server \
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-glm-5-3 bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:6688/v1/chat/completions \
