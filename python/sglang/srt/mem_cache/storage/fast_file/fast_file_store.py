@@ -27,6 +27,7 @@ Extra-config keys (``--hicache-storage-backend-extra-config``):
 
   file_storage_path      root directory, shared with ``file`` (default: see above)
   read_workers           parallel read threads (default 1)
+  parallel_prefix_lookup  use read workers for uncached prefix probes (default false)
   enable_metadata_cache  cache positive existence checks (default false)
   metadata_ttl           positive-cache lifetime in seconds, -1 = forever (5.0)
   max_size               byte cap per namespace, SI/IEC suffixes (unbounded)
@@ -124,6 +125,9 @@ class HiCacheFastFile(HiCacheFile):
             raise ValueError(
                 f"HiCacheFastFile read_workers must be at least 1, got {self.read_workers}."
             )
+        self.parallel_prefix_lookup = bool(
+            setting(extra_config, "parallel_prefix_lookup", False)
+        )
         self.enable_metadata_cache = bool(
             setting(extra_config, "enable_metadata_cache", False)
         )
@@ -362,20 +366,45 @@ class HiCacheFastFile(HiCacheFile):
             self._consume_iovecs(pending, transferred)
         return completed
 
-    def _parallel_map(self, fn: Callable, *iterables) -> list:
-        if self._read_executor is None:
+    def _parallel_map(
+        self, fn: Callable, *iterables, retry_serial: bool = False
+    ) -> list:
+        executor = self._read_executor
+        if executor is None:
             return [fn(*args) for args in zip(*iterables)]
-        futures = [self._read_executor.submit(fn, *args) for args in zip(*iterables)]
+        arguments = zip(*iterables)
+        if retry_serial:
+            arguments = list(arguments)
+        try:
+            futures = [executor.submit(fn, *args) for args in arguments]
+        except Exception:
+            # submit() can enqueue work before a worker thread fails to start.
+            # Stop the pool so even that task cannot outlive its caller's buffers.
+            executor.shutdown(wait=True, cancel_futures=True)
+            self._read_executor = None
+            if not retry_serial:
+                raise
+            logger.warning(
+                "FastFile could not submit a prefix probe; falling back to serial reads.",
+                exc_info=True,
+            )
+            return [fn(*args) for args in arguments]
         results = [None] * len(futures)
         first_error = None
+        cancelled_probes = []
         for index, future in enumerate(futures):
             try:
                 results[index] = future.result()
             except Exception as exc:
-                if first_error is None:
+                if retry_serial and future.cancelled():
+                    cancelled_probes.append(index)
+                elif first_error is None:
                     first_error = exc
         if first_error is not None:
             raise first_error
+        # Another caller may have stopped the shared executor after we submitted.
+        for index in cancelled_probes:
+            results[index] = fn(*arguments[index])
         return results
 
     # ----- single page read / write ------------------------------------------
@@ -691,6 +720,27 @@ class HiCacheFastFile(HiCacheFile):
             self.metadata_cache.add(suffixed)
         return True
 
+    def batch_exists(
+        self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> int:
+        if (
+            not self.parallel_prefix_lookup
+            or self._read_executor is None
+            or self.metadata_cache is not None
+        ):
+            return super().batch_exists(keys, extra_info)
+        if not keys or not self.exists(keys[0]):
+            return 0
+        # Keep a first-page miss cheap and limit speculative probes to one window.
+        for start in range(1, len(keys), self.read_workers):
+            results = self._parallel_map(
+                self.exists, keys[start : start + self.read_workers], retry_serial=True
+            )
+            for offset, present in enumerate(results):
+                if not present:
+                    return start + offset
+        return len(keys)
+
     def _present_filename(self, filename: str) -> Optional[str]:
         stem = filename[:-4]
         if self.metadata_cache is not None and self.metadata_cache.contains(stem):
@@ -713,7 +763,9 @@ class HiCacheFastFile(HiCacheFile):
             target_files.update(
                 f"{self._get_component_key(key, transfer.name)}.bin" for key in keys
             )
-        present = self._parallel_map(self._present_filename, sorted(target_files))
+        present = self._parallel_map(
+            self._present_filename, sorted(target_files), retry_serial=True
+        )
         return {filename for filename in present if filename is not None}
 
     def batch_get_v1(
