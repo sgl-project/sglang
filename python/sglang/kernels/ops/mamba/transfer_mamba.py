@@ -24,6 +24,52 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Split chunks are whole 16 KiB block steps of the 1024-thread copy loop (16 B per thread).
+_SPLIT_CHUNK_ALIGN = 16 * 1024
+
+
+def _split_chunk_bytes(*, total_bytes: int, item_size: int, block_quota: int) -> int:
+    """One chunk per CTA for a small copy; whole items once every CTA gets one or more."""
+    per_cta = -(-total_bytes // block_quota)
+    aligned = max(-(-per_cta // _SPLIT_CHUNK_ALIGN), 1) * _SPLIT_CHUNK_ALIGN
+    return min(aligned, item_size)
+
+
+@cache_once
+def _jit_transfer_mamba_split_module() -> Module:
+    return load_jit(
+        "transfer_mamba_split",
+        cuda_files=["kvcacheio/transfer_mamba_split.cuh"],
+        cuda_wrappers=[
+            ("transfer_kv_mamba_pf_lf", "&TransferMambaSplitKernel::run_pf_lf"),
+        ],
+    )
+
+
+def warm_up_mamba_split_kernels() -> None:
+    """Build the split kernel now (else the first split load compiles it)."""
+    _jit_transfer_mamba_split_module()
+
+
+_split_logged: set[str] = set()
+
+
+def _log_split_once(
+    *, direction: str, units: int, item_size: int, chunk_bytes: int, block_quota: int
+) -> None:
+    if direction in _split_logged:
+        return
+    _split_logged.add(direction)
+    logger.info(
+        "HiCache Mamba %s: split kernel quota=%d units=%d item_bytes=%d chunk_bytes=%d grid=%d",
+        direction,
+        block_quota,
+        units,
+        item_size,
+        chunk_bytes,
+        min(block_quota, units),
+    )
+
 
 @cache_once
 def _jit_transfer_mamba_module() -> Module:
@@ -47,7 +93,36 @@ def transfer_kv_mamba_pf_lf(
     item_size: int,
     src_layout_dim: int,
     num_warps_per_item: int = 32,
+    block_quota: int | None = None,
 ):
+    # The stock kernel is the default and the ROCm path; the split kernel
+    # (block_quota set, CUDA only) is measured on GB300 and VR200 only.
+    if block_quota is not None:
+        num_items = src_indices.numel()
+        chunk_bytes = _split_chunk_bytes(
+            total_bytes=num_items * item_size,
+            item_size=item_size,
+            block_quota=block_quota,
+        )
+        _log_split_once(
+            direction="load",
+            units=num_items * -(-item_size // chunk_bytes),
+            item_size=item_size,
+            chunk_bytes=chunk_bytes,
+            block_quota=block_quota,
+        )
+        _jit_transfer_mamba_split_module().transfer_kv_mamba_pf_lf(
+            src,
+            dst,
+            src_indices,
+            dst_indices,
+            layer_id,
+            item_size,
+            src_layout_dim,
+            block_quota,
+            chunk_bytes,
+        )
+        return
     module = _jit_transfer_mamba_module()
     module.transfer_kv_mamba_pf_lf(
         src,
