@@ -4131,6 +4131,11 @@ pub struct DeploymentInfo {
     /// `KvEvents`: the block size, in tokens, of their block hashes.
     #[prost(uint32, optional, tag = "21")]
     pub grpc_kv_events_block_size: ::core::option::Option<u32>,
+    /// True when radix keys, and so KV event block hashes, are \[token, next token\]
+    /// pairs: EAGLE-family speculative decoding on a cache without recurrent
+    /// (Mamba/linear) state. Unset when the cache backend does not report it.
+    #[prost(bool, optional, tag = "22")]
+    pub kv_cache_bigram_keys: ::core::option::Option<bool>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.

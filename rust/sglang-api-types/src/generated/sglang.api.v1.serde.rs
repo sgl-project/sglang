@@ -24866,6 +24866,9 @@ impl ::serde::Serialize for DeploymentInfo {
         if let Some(v) = &self.grpc_kv_events_block_size {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "grpc_kv_events_block_size", v)?;
         }
+        if let Some(v) = &self.kv_cache_bigram_keys {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "kv_cache_bigram_keys", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24903,6 +24906,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
                 let mut f_grpc_kv_events_block_size = None;
+                let mut f_kv_cache_bigram_keys = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25061,6 +25065,14 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                             }
                             f_grpc_kv_events_block_size = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "kv_cache_bigram_keys" => {
+                            if f_kv_cache_bigram_keys.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "kv_cache_bigram_keys",
+                                ));
+                            }
+                            f_kv_cache_bigram_keys = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25088,6 +25100,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
                     grpc_kv_events_block_size: f_grpc_kv_events_block_size.flatten(),
+                    kv_cache_bigram_keys: f_kv_cache_bigram_keys.flatten(),
                 })
             }
         }
