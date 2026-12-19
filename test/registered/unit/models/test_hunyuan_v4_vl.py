@@ -27,8 +27,7 @@ from sglang.srt.models import hunyuan_v4_vl
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_utils import block_accept_tokens
-from sglang.srt.speculative.dfly_validation import validate_dfly_request
-from sglang.srt.speculative.hy4_dfly_utils import (
+from sglang.srt.speculative.dfly_utils import (
     DFLY_DISCARD_SLOT,
     DFlyProducerCapture,
     VLDFlyRequestState,
@@ -37,6 +36,7 @@ from sglang.srt.speculative.hy4_dfly_utils import (
     plan_dfly_block,
     split_dfly_drafts_for_verify,
 )
+from sglang.srt.speculative.dfly_validation import validate_dfly_request
 from sglang.srt.utils.async_probe import sanitize_nan_logits
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -292,9 +292,7 @@ def test_dfly_next_step_state_comes_from_the_last_committed_row():
     assert commit_lens.tolist() == [4, 2, 1]
     assert out_tokens[2, 0] == 0 and next_bonus.tolist() == [4, 2, 0]
 
-    source_rows = dfly_source_rows(
-        row_starts=torch.arange(3) * query_width, commit_lens=commit_lens
-    )
+    source_rows = dfly_source_rows(query_width=query_width, commit_lens=commit_lens)
     query_start_loc = torch.arange(4) * query_width
     assert torch.equal(
         source_rows, query_start_loc[1:] - (query_width - commit_lens) - 1

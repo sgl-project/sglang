@@ -10,7 +10,7 @@ top-k.
 from __future__ import annotations
 
 import copy
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import msgspec
 
@@ -61,6 +61,17 @@ _MXFP4_WEIGHTS = dict(
 )
 
 
+class DFlyLayout(NamedTuple):
+    allow_window: bool
+    allow_repeated_producers: bool
+    allow_layer0_sparse: bool
+
+
+_WINDOWED = DFlyLayout(
+    allow_window=True, allow_repeated_producers=True, allow_layer0_sparse=False
+)
+
+
 class HYV4DFlySpec(msgspec.Struct, frozen=True, kw_only=True):
     num_hidden_layers: int
     num_speculative_tokens: int
@@ -95,35 +106,124 @@ def resolve_hyv4_dfly_spec(
             "HYV4 DFly drafts are bundled only with HYV4 checkpoints; got text "
             f"config {type(text_config).__name__}"
         )
+    return parse_dfly_spec(text_config, speculative_num_draft_tokens, layout=_WINDOWED)
+
+
+def parse_dfly_spec(text_config, block_size, *, layout: DFlyLayout) -> HYV4DFlySpec:
+    """Normalize the two checkpoint dialects while retaining their validation order."""
+    packed = not layout.allow_window
     num_layers = _dfly_key(text_config, "num_hidden_layers")
     if not _is_int(num_layers) or num_layers < 1:
+        if packed:
+            raise ValueError("DFly requires a positive dfly_num_hidden_layers")
         raise ValueError(
             f"HYV4 DFly requires a positive dfly_num_hidden_layers, got {num_layers!r}"
         )
-    for name, required in _FIXED_DFLY_FIELDS.items():
-        value = _dfly_key(text_config, name, required)
-        if type(value) is not type(required) or value != required:
-            raise ValueError(
-                f"HYV4 DFly supports only dfly_{name}={required!r}, got {value!r}"
-            )
+    _validate_draft_fields(text_config, packed)
     mask_token_id = _dfly_key(text_config, "mask_token_id")
     if not _is_int(mask_token_id) or not 0 <= mask_token_id < text_config.vocab_size:
+        if packed:
+            raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
         raise ValueError(
             f"HYV4 DFly dfly_mask_token_id={mask_token_id!r} is outside the "
             f"vocabulary of size {text_config.vocab_size}"
         )
-    target_index_topk = _dfly_key(
-        text_config, "target_index_topk", text_config.index_topk
-    )
-    if (
-        not _is_int(target_index_topk)
-        or target_index_topk <= 0
-        or target_index_topk != text_config.index_topk
+    topk = _dfly_key(text_config, "target_index_topk", text_config.index_topk)
+    if topk != text_config.index_topk or (
+        not packed and (not _is_int(topk) or topk <= 0)
     ):
+        if packed:
+            raise ValueError("DFly target_index_topk disagrees with the target")
         raise ValueError(
-            f"HYV4 DFly dfly_target_index_topk={target_index_topk!r} must be a "
+            f"HYV4 DFly dfly_target_index_topk={topk!r} must be a "
             f"positive int equal to the target index_topk={text_config.index_topk!r}"
         )
+    if packed:
+        # The packed checkpoint loader infers the dense FFN width from its weights.
+        window = 0
+        ffn_size = text_config.intermediate_size
+        correction_size = (
+            _dfly_key(text_config, "hidden_correction_intermediate_size")
+            or text_config.hidden_size
+        )
+    else:
+        window, ffn_size, correction_size = _windowed_sizes(text_config)
+
+    def layers(name):
+        return _target_layers(text_config, name, num_layers, layout=layout)
+
+    if packed:
+        kv_layers = layers("target_kv_layers")
+        index_layers = layers("target_index_layer")
+    else:
+        index_layers = layers("target_index_layer")
+        kv_layers = layers("target_kv_layers")
+    if not layout.allow_repeated_producers and len(set(index_layers)) != num_layers:
+        raise ValueError("DFly requires distinct target KV and index layers")
+    if len(set(kv_layers)) != num_layers:
+        if packed:
+            raise ValueError("DFly requires distinct target KV and index layers")
+        raise ValueError(
+            f"HYV4 DFly needs a distinct target KV layer per draft layer, got {kv_layers}"
+        )
+    if not packed:
+        shared = [i for i in index_layers if text_config.indexer_types[i] != "full"]
+        if shared:
+            raise ValueError(
+                "HYV4 DFly dfly_target_index_layer must name layers whose indexer_types "
+                f"entry is 'full'; layers {shared} reuse a previous layer's top-k"
+            )
+    name = "speculative_num_draft_tokens"
+    if block_size is None and not packed:
+        block_size = _dfly_key(text_config, "block_size")
+        name = "dfly_block_size"
+    if (
+        not packed and not _is_int(block_size)
+    ) or not 2 <= block_size <= _MAX_NUM_SPECULATIVE_TOKENS + 1:
+        if packed:
+            raise ValueError("DFly requires a draft block of 2..17 tokens")
+        raise ValueError(
+            f"HYV4 DFly requires {name} (anchor plus drafts) in "
+            f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {block_size!r}"
+        )
+    return HYV4DFlySpec(
+        num_hidden_layers=num_layers,
+        num_speculative_tokens=block_size - 1,
+        mask_token_id=mask_token_id,
+        target_index_layers=index_layers,
+        target_kv_layers=kv_layers,
+        target_index_topk=topk,
+        context_local_window=window,
+        intermediate_size=ffn_size,
+        hidden_correction_intermediate_size=correction_size,
+    )
+
+
+def _validate_draft_fields(config, packed):
+    # Flash accepts falsy iHC settings and checks slot zero first.
+    flash_errors = {
+        "mtp_fusion": "DFly requires slot0 fusion",
+        "enable_hidden_correction": "DFly requires the hidden correction",
+        "enable_ihc": "DFly requires dense FFNs without iHC",
+        "mlp_type": "DFly requires dense FFNs without iHC",
+        "attn_causal": "DFly requires causal attention",
+    }
+    for name in flash_errors if packed else _FIXED_DFLY_FIELDS:
+        required = _FIXED_DFLY_FIELDS[name]
+        value = _dfly_key(config, name, required)
+        if packed and name == "enable_ihc":
+            value = bool(value)
+        if type(value) is not type(required) or value != required:
+            if packed:
+                raise ValueError(flash_errors[name])
+            raise ValueError(
+                f"HYV4 DFly supports only dfly_{name}={required!r}, got {value!r}"
+            )
+    if packed and _dfly_key(config, "context_local_window") not in (None, 0):
+        raise ValueError("DFly context_local_window is not supported")
+
+
+def _windowed_sizes(text_config):
     window = _dfly_key(text_config, "context_local_window")
     if window is None:
         window = 0
@@ -151,33 +251,7 @@ def resolve_hyv4_dfly_spec(
             "HYV4 DFly dfly_attn_post_proj_norm must be boolean or None, "
             f"got {post_proj_norm!r}"
         )
-    index_layers = _target_layers(
-        text_config, "target_index_layer", num_layers, scalar_ok=True
-    )
-    kv_layers = _target_layers(text_config, "target_kv_layers", num_layers)
-    if len(set(kv_layers)) != num_layers:
-        raise ValueError(
-            f"HYV4 DFly needs a distinct target KV layer per draft layer, got {kv_layers}"
-        )
-    shared = [i for i in index_layers if text_config.indexer_types[i] != "full"]
-    if shared:
-        raise ValueError(
-            "HYV4 DFly dfly_target_index_layer must name layers whose indexer_types "
-            f"entry is 'full'; layers {shared} reuse a previous layer's top-k"
-        )
-    return HYV4DFlySpec(
-        num_hidden_layers=num_layers,
-        num_speculative_tokens=_resolve_num_speculative_tokens(
-            text_config, speculative_num_draft_tokens
-        ),
-        mask_token_id=mask_token_id,
-        target_index_layers=index_layers,
-        target_kv_layers=kv_layers,
-        target_index_topk=target_index_topk,
-        context_local_window=window,
-        intermediate_size=ffn_size,
-        hidden_correction_intermediate_size=correction_size,
-    )
+    return window, ffn_size, correction_size
 
 
 def build_hyv4_dfly_draft_config(text_config: Any, spec: HYV4DFlySpec) -> Any:
@@ -384,39 +458,30 @@ def _is_int(value: Any) -> bool:
     return type(value) is int
 
 
-def _resolve_num_speculative_tokens(
-    text_config: Any, speculative_num_draft_tokens: Optional[int]
-) -> int:
-    block_size = speculative_num_draft_tokens
-    name = "speculative_num_draft_tokens"
-    if block_size is None:
-        block_size = _dfly_key(text_config, "block_size")
-        name = "dfly_block_size"
-    # The block counts the bonus anchor in addition to the drafts.
-    if not _is_int(block_size) or not 2 <= block_size <= (
-        _MAX_NUM_SPECULATIVE_TOKENS + 1
-    ):
-        raise ValueError(
-            f"HYV4 DFly requires {name} (anchor plus drafts) in "
-            f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {block_size!r}"
-        )
-    return block_size - 1
-
-
 def _target_layers(
-    text_config: Any, name: str, num_layers: int, *, scalar_ok: bool = False
+    text_config, name, num_layers, *, layout: DFlyLayout
 ) -> tuple[int, ...]:
     layers = _dfly_key(text_config, name)
-    if scalar_ok and _is_int(layers):
+    if name == "target_index_layer" and _is_int(layers):
         layers = [layers] * num_layers
-    num_target_layers = text_config.num_hidden_layers
+    n = text_config.num_hidden_layers
+    start = 0 if layout.allow_layer0_sparse else 1
+    if layout.allow_layer0_sparse:
+        layers = tuple(layers or ())
     if (
         not isinstance(layers, (list, tuple))
         or len(layers) != num_layers
-        or any(not _is_int(i) or not 1 <= i < num_target_layers for i in layers)
+        or any(not _is_int(i) or not start <= i < n for i in layers)
     ):
+        if layout.allow_layer0_sparse:
+            kind = "kv" if name == "target_kv_layers" else "index"
+            raise ValueError(f"DFly needs one target {kind} layer per draft layer")
         raise ValueError(
             f"HYV4 DFly dfly_{name} needs one target layer in [1, "
-            f"{num_target_layers}) per draft layer ({num_layers}), got {layers!r}"
+            f"{n}) per draft layer ({num_layers}), got {layers!r}"
         )
+    if layout.allow_layer0_sparse and any(
+        text_config.layer_types[i] != "deepseek_sparse_attention" for i in layers
+    ):
+        raise ValueError("DFly target layers must be sparse attention layers")
     return tuple(layers)

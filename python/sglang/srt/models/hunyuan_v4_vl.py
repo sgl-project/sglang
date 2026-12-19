@@ -414,7 +414,29 @@ class HYV4VLLanguageModel(HYV4ForCausalLM):
         return self.model.embed_tokens
 
 
-class HYV4VLForConditionalGeneration(nn.Module):
+class HYV4VisionMixin:
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
+        return pattern.pad_input_tokens(input_ids, mm_inputs)
+
+    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        return self._get_visual_feature(items, "image_grid_thw")
+
+    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        return self._get_visual_feature(items, "video_grid_thw")
+
+    def _get_visual_feature(
+        self, items: List[MultimodalDataItem], grid_key: str
+    ) -> torch.Tensor:
+        pixel_values = torch.cat([item.feature for item in items], dim=0)
+        grid_thw = torch.cat(
+            [getattr(item, grid_key) for item in items], dim=0
+        ).tolist()
+        embeddings = self.visual(pixel_values, grid_thw)
+        return torch.cat(embeddings, dim=0)
+
+
+class HYV4VLForConditionalGeneration(HYV4VisionMixin, nn.Module):
     packed_modules_mapping = HYV4_PACKED_MODULES_MAPPING
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -484,29 +506,15 @@ class HYV4VLForConditionalGeneration(nn.Module):
                 "HYV4 VL was loaded language_model_only; multimodal inputs are "
                 "not supported."
             )
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+        return super().pad_input_ids(input_ids, mm_inputs)
 
-    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "image_grid_thw")
-
-    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "video_grid_thw")
-
-    def _get_visual_feature(
-        self, items: List[MultimodalDataItem], grid_key: str
-    ) -> torch.Tensor:
+    def _get_visual_feature(self, items, grid_key):
         if self.visual is None:
             raise RuntimeError(
                 "HYV4 VL was loaded language_model_only; multimodal inputs are "
                 "not supported."
             )
-        pixel_values = torch.cat([item.feature for item in items], dim=0)
-        grid_thw = torch.cat(
-            [getattr(item, grid_key) for item in items], dim=0
-        ).tolist()
-        embeddings = self.visual(pixel_values, grid_thw)
-        return torch.cat(embeddings, dim=0)
+        return super()._get_visual_feature(items, grid_key)
 
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Embed text and media over the full sequence before the CP runner shards tokens."""

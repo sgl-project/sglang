@@ -47,6 +47,8 @@ def validate_dfly_request(req: Req, *, targets_hy4_flash: bool) -> Optional[str]
 
 def _validate_hy4_dfly_request(req: Req) -> Optional[str]:
     """Error for request features the greedy DFly verify cannot honour."""
+    from sglang.srt.sampling.penalties import uses_penalty
+
     sampling_params = req.sampling_params
     if sampling_params.top_k != 1:
         return (
@@ -59,13 +61,7 @@ def _validate_hy4_dfly_request(req: Req) -> Optional[str]:
     )
     if has_grammar:
         return "DFLY speculative decoding does not support grammar decoding."
-    if (
-        sampling_params.frequency_penalty != 0.0
-        or sampling_params.presence_penalty != 0.0
-        or sampling_params.repetition_penalty != 1.0
-        or sampling_params.min_new_tokens > 0
-        or sampling_params.logit_bias is not None
-    ):
+    if uses_penalty(sampling_params) or sampling_params.logit_bias is not None:
         return "DFLY speculative decoding does not support penalties or logit bias."
     if req.custom_logit_processor:
         return "DFLY speculative decoding does not support custom logit processors."

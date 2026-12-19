@@ -39,7 +39,6 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsLinearMethod,
@@ -57,7 +56,6 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -69,10 +67,6 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VLForConditionalGeneration
 from sglang.srt.runtime_context import get_parallel, get_spec
-from sglang.srt.speculative.hy4_dfly_utils import (
-    dfly_full_width_lengths,
-    dfly_sparse_attention_metadata,
-)
 from sglang.srt.utils import BumpAllocator
 
 _IGNORED_CHECKPOINT_PREFIXES = ("confidence_head.",)
@@ -341,7 +335,25 @@ def _mlp_projections(mlp):
     ]
 
 
-class HYV4DFlyDecoderLayer(nn.Module):
+class DFlyDecoderLayer(nn.Module):
+    def _init_norms(self, config):
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+
+    def _attend(
+        self, positions, hidden_states, forward_batch, zero_allocator, **kwargs
+    ):
+        try:
+            return self.self_attn(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
+        finally:
+            get_attn_tp_context().clear_attn_inputs()
+
+
+class HYV4DFlyDecoderLayer(DFlyDecoderLayer):
     def __init__(
         self, config, layer_id, quant_config=None, prefix="", *, use_mrope=False
     ):
@@ -358,8 +370,7 @@ class HYV4DFlyDecoderLayer(nn.Module):
             raise ValueError("HYV4 DFly draft attention must take external top-k")
         # Mirrors the reference draft, which keeps the gate on the unfused path.
         self.self_attn._gate_backend = self.self_attn._gate_fallback_backend
-        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self._init_norms(config)
         self.mlp = DeepseekV2MLP(
             config.hidden_size,
             config.intermediate_size,
@@ -402,16 +413,13 @@ class HYV4DFlyDecoderLayer(nn.Module):
 
     def forward(self, positions, hidden_states, forward_batch, zero_allocator, topk):
         hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
-        try:
-            hidden_states = self.self_attn(
-                positions,
-                hidden_states,
-                forward_batch,
-                zero_allocator,
-                prev_topk_indices=topk,
-            )
-        finally:
-            get_attn_tp_context().clear_attn_inputs()
+        hidden_states = self._attend(
+            positions,
+            hidden_states,
+            forward_batch,
+            zero_allocator,
+            prev_topk_indices=topk,
+        )
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
@@ -465,6 +473,7 @@ class HYV4DFlyHiddenCorrection(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=True,
             prefix=f"{prefix}.down_proj",
         )
 
@@ -476,7 +485,29 @@ class HYV4DFlyHiddenCorrection(nn.Module):
         return hidden + delta
 
 
-class HYV4DFlyModel(nn.Module):
+class DFlyDraftModel(nn.Module):
+    """Both drafts fuse the anchor, decode the block, then correct each
+    mask row using the embedding of the preceding proposal."""
+
+    def _embed_block(self, input_ids, target_hidden, width):
+        hidden = self.embed_tokens(input_ids.reshape(-1))
+        hidden[::width] = self.mtp_fusion(hidden[::width], target_hidden)
+        return hidden, BumpAllocator(
+            buffer_size=2 * len(self.layers), dtype=torch.float32, device=hidden.device
+        )
+
+    def _greedy_drafts(self, hidden, previous, greedy):
+        drafts = []
+        for step in range(1, hidden.shape[1]):
+            corrected = self.hidden_correction(
+                hidden[:, step], self.embed_tokens(previous)
+            )
+            previous = greedy(corrected)
+            drafts.append(previous)
+        return torch.stack(drafts, dim=1)
+
+
+class HYV4DFlyModel(DFlyDraftModel):
     def __init__(self, config, spec, quant_config=None, prefix="", *, use_mrope=False):
         super().__init__()
         self.query_width = spec.query_width
@@ -510,13 +541,8 @@ class HYV4DFlyModel(nn.Module):
         )
 
     def forward(self, input_ids, positions, forward_batch, target_hidden, topk_indices):
-        hidden_states = self.embed_tokens(input_ids)
-        anchors = slice(None, None, self.query_width)
-        hidden_states[anchors] = self.mtp_fusion(hidden_states[anchors], target_hidden)
-        zero_allocator = BumpAllocator(
-            buffer_size=2 * len(self.layers),
-            dtype=torch.float32,
-            device=hidden_states.device,
+        hidden_states, zero_allocator = self._embed_block(
+            input_ids, target_hidden, self.query_width
         )
         residual_batch.start(forward_batch)
         for layer, topk in zip(self.layers, topk_indices, strict=True):
@@ -562,7 +588,6 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
             prefix=add_prefix("lm_head", prefix),
         )
         self.has_own_embed_tokens = False
-        self._block_inputs = None
 
     def _check_block_inputs(self, *, target_hidden, topk_indices) -> None:
         num_rows = target_hidden.shape[0] * self.spec.query_width
@@ -603,39 +628,6 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
             input_ids, positions, forward_batch, target_hidden, list(topk_indices)
         )
 
-    def stage_block(self, *, target_hidden, topk_indices) -> None:
-        """Hand the next runner forward its per-request target state."""
-        self._check_block_inputs(target_hidden=target_hidden, topk_indices=topk_indices)
-        self._block_inputs = (target_hidden, list(topk_indices))
-
-    @torch.no_grad()
-    def forward(self, input_ids, positions, forward_batch, pp_proxy_tensors=None):
-        """The draft runner's entry: run the staged block over the runner's
-        attention backend, whose metadata it widens to the full sparse rows."""
-        if self._block_inputs is None:
-            raise RuntimeError("HYV4 DFly forward runs only on a staged draft block")
-        target_hidden, topk_indices = self._block_inputs
-        self._block_inputs = None
-        backend = get_attn_backend()
-        lengths, cu_lengths = dfly_full_width_lengths(
-            num_rows=input_ids.shape[0],
-            index_topk=self.spec.draft_index_topk,
-            device=input_ids.device,
-        )
-        backend.forward_metadata = dfly_sparse_attention_metadata(
-            backend.forward_metadata, lengths=lengths, cu_lengths=cu_lengths
-        )
-        hidden_states = self.forward_block(
-            input_ids=input_ids,
-            positions=positions,
-            forward_batch=forward_batch,
-            target_hidden=target_hidden,
-            topk_indices=topk_indices,
-        )
-        return LogitsProcessorOutput(
-            next_token_logits=None, hidden_states=hidden_states
-        )
-
     @torch.no_grad()
     def propose(self, hidden_states, bonus_tokens, active):
         """Greedy ``[bs, N]`` drafts from one block's hidden states; -1 when inactive.
@@ -645,18 +637,9 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
         """
         query_width = self.spec.query_width
         hidden_states = hidden_states.view(-1, query_width, hidden_states.shape[-1])
-        drafts = torch.empty(
-            (hidden_states.shape[0], query_width - 1),
-            dtype=torch.int64,
-            device=hidden_states.device,
+        drafts = self.model._greedy_drafts(
+            hidden_states, bonus_tokens.to(torch.int64), self._greedy_tokens
         )
-        previous = bonus_tokens.to(torch.int64)
-        for step in range(query_width - 1):
-            corrected = self.model.hidden_correction(
-                hidden_states[:, step + 1], self.model.embed_tokens(previous)
-            )
-            previous = self._greedy_tokens(corrected)
-            drafts[:, step] = previous
         return drafts.masked_fill_(~active[:, None], -1)
 
     def _greedy_tokens(self, hidden_states):

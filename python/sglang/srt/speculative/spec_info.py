@@ -402,14 +402,15 @@ class SpeculativeAlgorithm(Enum):
             return DFlashWorkerV2
 
         if self.is_dfly():
+            from sglang.srt.speculative.dfly_worker_v2 import (
+                DFlyWorkerV2,
+                HY4DFlyWorkerV2,
+            )
+
             if dfly_targets_hy4_flash(
                 model_config_of(server_args).hf_config.architectures
             ):
-                from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
-
                 return DFlyWorkerV2
-            from sglang.srt.speculative.hy4_dfly_worker_v2 import HY4DFlyWorkerV2
-
             return HY4DFlyWorkerV2
 
         if self.is_uno():

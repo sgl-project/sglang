@@ -498,7 +498,7 @@ class HYV4HCHeadLayer(nn.Module):
         return output if norm is None else norm(output)
 
 
-class HYV4MRotaryEmbedding(nn.Module):
+class HYV4RotaryAdapter(nn.Module):
     """Sectioned T/H/W rotary for [3, num_tokens] positions. 1-D positions
     keep the text rotary, whose cache the 1-D fused kernels read."""
 
@@ -523,6 +523,10 @@ class HYV4MRotaryEmbedding(nn.Module):
             positions, query.flatten(1), key.flatten(1)
         )
         return rotated_query.view_as(query), rotated_key.view_as(key)
+
+
+class HYV4MRotaryEmbedding(HYV4RotaryAdapter):
+    """Hy4 uses model-supplied position deltas instead of fused TRT-LLM RoPE."""
 
 
 def _build_hyv4_mrope(config, rope_parameters, is_neox_style):

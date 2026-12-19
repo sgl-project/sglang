@@ -528,9 +528,20 @@ def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
 def _handle_dfly(server_args: ServerArgs) -> None:
     from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 
-    if not dfly_targets_hy4_flash(model_config_of(server_args).hf_config.architectures):
+    if dfly_targets_hy4_flash(model_config_of(server_args).hf_config.architectures):
+        _handle_flash_dfly(server_args)
+    else:
         _handle_hy4_dfly(server_args)
-        return
+    # Both drafts size the request state and verify buffers before the KV pool.
+    if resolving_view(server_args).max_running_requests is None:
+        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
+        logger.warning(
+            "Max running requests is reset to 48 for speculative decoding. You "
+            "can override this by explicitly setting --max-running-requests."
+        )
+
+
+def _handle_flash_dfly(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if not cfg.device.startswith("cuda"):
         raise ValueError("DFLY speculative decoding requires CUDA.")
@@ -580,12 +591,6 @@ def _handle_dfly(server_args: ServerArgs) -> None:
     if cfg.enable_mixed_chunk:
         declare_resolution(server_args, "_handle_dfly", enable_mixed_chunk=False)
         logger.warning("Mixed chunked prefill is disabled for DFLY.")
-    if cfg.max_running_requests is None:
-        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You "
-            "can override this by explicitly setting --max-running-requests."
-        )
 
 
 def _handle_uno(server_args: ServerArgs) -> None:
@@ -1461,13 +1466,6 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
         prefill_cuda_graph_backend=cfg.cuda_graph_config[Phase.PREFILL].backend,
         enable_mixed_chunk=cfg.enable_mixed_chunk,
     )
-    # The request state and verify buffers are sized from it before the KV pool.
-    if cfg.max_running_requests is None:
-        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You "
-            "can override this by explicitly setting --max-running-requests."
-        )
     # One draft forward and one target verify over the anchor plus N drafts.
     declare_resolution(
         server_args,
