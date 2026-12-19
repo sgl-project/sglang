@@ -37,8 +37,12 @@ def _make_moe_layer(scoring="softmax", **layer_attrs):
     gpu = torch.zeros(K, H, dtype=torch.bfloat16)
     holder = SimpleNamespace(w=gpu)
     store = _CpuHostStore(rows_like(holder, ["w"]), E)
-    method = object.__new__(PagedExpertsMoEMethod)
-    method.num_resident = K
+    method = PagedExpertsMoEMethod(
+        base_method=None,
+        expert_format=None,
+        num_experts=E,
+        num_resident=K,
+    )
     method.device_executor = DeviceExecutor(
         base_method=None,
         store=store,
