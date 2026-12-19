@@ -1495,6 +1495,13 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
+    elif (
+        block_v == 64
+        and num_warps == 1
+        and q.is_cuda
+        and torch.cuda.get_device_capability(q.device)[0] >= 10
+    ):
+        block_v, num_warps = 128, 2
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
 
@@ -1673,7 +1680,10 @@ def commit_gdn_replayssm_circular(
     has_residual = d_residual_cache is not None and k_residual_cache is not None
     d_residual_buf = d_residual_cache if has_residual else d_cache
     k_residual_buf = k_residual_cache if has_residual else k_cache
-    BV = min(triton.next_power_of_2(V), 64)
+    is_sm100_plus = (
+        d_cache.is_cuda and torch.cuda.get_device_capability(d_cache.device)[0] >= 10
+    )
+    BV = min(triton.next_power_of_2(V), 128 if is_sm100_plus else 64)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     # The tiled commit takes the shapes it supports, given enough programs per SM.
     tiled = _use_tiled_commit(
