@@ -68,6 +68,7 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4E4M3Block16KVCacheMethod,
 )
+from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
@@ -170,6 +171,12 @@ def _resolve_trtllm_sparse_decode():
     except ImportError:
         return None
     return trtllm_batch_decode_with_kv_cache
+
+
+@lru_cache(maxsize=1)
+def _sm120_fp4_sparse_decode():
+    """SM120 reads the selected KV (FP4 or BF16 pool) in place instead of gathering a copy."""
+    return is_sm120()
 
 
 @lru_cache(maxsize=1)
@@ -2420,23 +2427,65 @@ class QwenSparseAttnBackend(AttentionBackend):
                 self.compress_ratio,
                 self.qsa_profile.budget,
             )
-        if not any(prefix_lens) and fp4_kv is None:
-            output = sparse_gqa_fwd_interface_triton(
-                q.contiguous(),
-                k[:num_valid_rows].contiguous(),
-                v[:num_valid_rows].contiguous(),
-                max(sequence_lens, default=1),
-                topk_indices,
-                cu_seqlens_q,
-                layer.scaling,
-            )
+        max_seqlen = max(sequence_lens, default=1)
+        has_prefix = any(prefix_lens)
+        # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel.
+        is_fresh_unpadded = (
+            not has_prefix
+            and _sm120_fp4_sparse_decode()
+            and q.shape[0] > 512
+            and sum(extend_lens) == q.shape[0]
+        )
+        if not has_prefix and fp4_kv is None:
+            q_contig = q.contiguous()
+            k_valid = k[:num_valid_rows].contiguous()
+            v_valid = v[:num_valid_rows].contiguous()
+            output = None
+            if is_fresh_unpadded:
+                from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+                    can_use_sparse_gqa_prefill_sm120,
+                    sparse_gqa_prefill_sm120,
+                )
+                from sglang.srt.batch_invariant_ops import (
+                    is_batch_invariant_mode_enabled,
+                )
+
+                if (
+                    not is_batch_invariant_mode_enabled()
+                    and can_use_sparse_gqa_prefill_sm120(
+                        q_contig,
+                        k_valid,
+                        v_valid,
+                        max_seqlen,
+                        topk_indices,
+                        cu_seqlens_q,
+                    )
+                ):
+                    output = sparse_gqa_prefill_sm120(
+                        q_contig,
+                        k_valid,
+                        v_valid,
+                        max_seqlen,
+                        topk_indices,
+                        cu_seqlens_q,
+                        layer.scaling,
+                    )
+            if output is None:
+                output = sparse_gqa_fwd_interface_triton(
+                    q_contig,
+                    k_valid,
+                    v_valid,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
             return self._pad_extend_output(output, num_output_rows)
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
         batch_size = len(sequence_lens)
         max_q = max(extend_lens, default=1)
-        max_seqlen = max(sequence_lens, default=1)
         metadata = self.forward_metadata
         if (
             metadata is not None
@@ -2520,17 +2569,47 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=kv_scales[0],
             v_scales=kv_scales[1],
         )
-        output = sparse_gqa_fwd_interface_triton_ck(
-            q.contiguous(),
-            packed_k,
-            packed_v,
-            topk_indices,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            sequence_lens_tensor,
-            layer.scaling,
-            max_q=max_q,
-        )
+        q_contig = q.contiguous()
+        output = None
+        if is_fresh_unpadded:
+            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+                can_use_sparse_gqa_prefill_sm120,
+                sparse_gqa_prefill_sm120,
+            )
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if (
+                not is_batch_invariant_mode_enabled()
+                and can_use_sparse_gqa_prefill_sm120(
+                    q_contig,
+                    packed_k,
+                    packed_v,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                )
+            ):
+                output = sparse_gqa_prefill_sm120(
+                    q_contig,
+                    packed_k,
+                    packed_v,
+                    max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
+        if output is None:
+            output = sparse_gqa_fwd_interface_triton_ck(
+                q_contig,
+                packed_k,
+                packed_v,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+                layer.scaling,
+                max_q=max_q,
+            )
         return self._pad_extend_output(output, num_output_rows)
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
@@ -3075,6 +3154,41 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if (
+            _sm120_fp4_sparse_decode()
+            # One request's rows (a decode token or its verify tokens); larger
+            # batches keep the shared paths below.
+            and q.shape[0] <= sm120_qwen_request_rows()
+            and q.dtype == torch.bfloat16
+            # FP4 pools are token-major; a BF16 pool may also be HND [pages, heads, page, D].
+            and (k_buffer.dim() == 3 or (kv_scales is None and k_buffer.dim() == 4))
+            and (
+                kv_scales is not None
+                or (k_buffer.dtype == torch.bfloat16 and k_buffer.shape[-1] == 256)
+            )
+        ):
+            from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import (
+                qsa_fp4_sparse_decode,
+            )
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
+            output = qsa_fp4_sparse_decode(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                None if kv_scales is None else kv_scales[0],
+                None if kv_scales is None else kv_scales[1],
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+                batch_invariant=is_batch_invariant_mode_enabled(),
+            )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
