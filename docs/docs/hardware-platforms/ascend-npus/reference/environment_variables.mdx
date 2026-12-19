@@ -43,6 +43,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_FUSED_INDEXER_PREP</code></td>
+      <td>Enables Triton-Ascend fused Q/K preprocessing (partial RoPE, 128-point Hadamard transform, and per-row INT8 dynamic quantization) with early TP query sharding for the DSA Lightning Indexer. Set to <code>1</code> to enable; defaults to separate CANN operators.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
@@ -69,7 +74,7 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_USE_AG_AFTER_QLORA</code></td>
-      <td>Delays the attention all-gather until after the low-rank Q projection, <br/> so fewer bytes are gathered. Requires a model with <code>q_lora_rank</code> and <br/> <code>--enable-attn-tp-input-scattered</code>. The scattered-input layout is <br/> disabled under attention DP, a MoE all-to-all backend, or prefill context <br/> parallelism, and only prefill (extend) batches use it; outside those <br/> conditions the variable has no effect.</td>
+      <td>Delays the attention all-gather until after the low-rank Q projection, <br/> so fewer bytes are gathered. Requires a model with <code>q_lora_rank</code> and <br/> <code>{"--enable-attn-tp-input-scattered"}</code>. The scattered-input layout is <br/> disabled under attention DP, a MoE all-to-all backend, or prefill context <br/> parallelism, and only prefill (extend) batches use it; outside those <br/> conditions the variable has no effect.</td>
       <td><code>false</code></td>
     </tr>
     <tr>

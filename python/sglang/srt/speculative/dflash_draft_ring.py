@@ -66,6 +66,7 @@ def draft_kv_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: Optional[str],
+    page_size: Optional[int] = None,
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "mooncake",
     disaggregation_decode_host_receive_threshold: float = 1.0,
@@ -95,6 +96,7 @@ def draft_kv_ring_unsupported_reason(
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
+            page_size=page_size,
             disaggregation_mode=disaggregation_mode,
             dcp_size=dcp_size,
             attn_cp_size=attn_cp_size,
@@ -132,6 +134,7 @@ def _mha_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: str,
+    page_size: Optional[int],
     disaggregation_mode: str,
     dcp_size: int,
     attn_cp_size: int,
@@ -142,6 +145,8 @@ def _mha_ring_unsupported_reason(
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
+    if draft_backend == "trtllm_mha" and page_size is not None and page_size > 128:
+        return f"trtllm_mha splits {page_size}-token pages into 64-token kernel pages"
     if dcp_size > 1:
         return "an MHA draft's ring has no context-parallel layout"
     # Under CP-TP group sharing the draft runs plain TP over the CP group

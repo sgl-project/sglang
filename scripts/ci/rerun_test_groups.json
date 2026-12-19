@@ -305,6 +305,9 @@
     "registered/e2e/models/test_vlm_models.py",
     "registered/perf/models/test_vlms_perf.py"
   ],
+  "diffusion": [
+    "registered/unit/diffusion/"
+  ],
   "cli": [
     "registered/unit/cli/",
     "registered/e2e/cli/"

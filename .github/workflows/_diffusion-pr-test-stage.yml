@@ -40,6 +40,10 @@ on:
         description: 'Prefetch the model inventory overrides for an unpartitioned suite.'
         type: boolean
         default: false
+      run_llada_metrics:
+        description: 'Check the LLaDA server case separately on SRT metrics changes.'
+        type: boolean
+        default: false
       pre_suite_commands:
         description: 'Commands run from the repo root after install, before the suite.'
         required: false
@@ -100,7 +104,7 @@ jobs:
       # from this checkout of the workflow's own commit before any step runs PR code.
       - name: Check out the prefetch scripts
         id: prefetch_scripts
-        if: inputs.partition_plan != '' || inputs.prefetch_suite_models
+        if: inputs.partition_plan != '' || inputs.prefetch_suite_models || inputs.run_llada_metrics
         continue-on-error: true
         uses: actions/checkout@v4
         with:
@@ -129,7 +133,7 @@ jobs:
         uses: ./.ci-prefetch/.github/actions/prefetch-hf-models
         with:
           hf-token: ${{ secrets.HF_TOKEN }}
-          repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || steps.suite_models.outputs.repo_ids }}
+          repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || (inputs.prefetch_suite_models && steps.suite_models.outputs.repo_ids || (inputs.run_llada_metrics && 'inclusionAI/LLaDA-Image' || '')) }}
 
       - name: Resolve runner_config
         id: rc
@@ -172,6 +176,7 @@ jobs:
         run: ${{ inputs.pre_suite_commands }}
 
       - name: Run diffusion suite
+        id: suite
         timeout-minutes: ${{ inputs.run_timeout_minutes }}
         env:
           # Never to pull_request_target runs: they carry PR code.
@@ -192,6 +197,39 @@ jobs:
             --hw cuda \
             --suite "$SUITE" \
             --timeout-per-file $(( ${{ inputs.run_timeout_minutes }} * 60 ))
+
+      - name: Check LLaDA metrics
+        id: llada_metrics
+        if: >-
+          ${{ !cancelled() && inputs.run_llada_metrics &&
+          (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') }}
+        timeout-minutes: 20
+        working-directory: python
+        env:
+          # Never to pull_request_target runs: they carry PR code.
+          HF_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
+          HUGGING_FACE_HUB_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
+          RUNAI_STREAMER_MEMORY_LIMIT: 0
+          GITHUB_JOB_URL: ${{ job.check_run_id && format('{0}/{1}/actions/runs/{2}/job/{3}', github.server_url, github.repository, github.run_id, job.check_run_id) || '' }}
+          SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          from sglang.multimodal_gen.test.runner.pytest_runner import run_pytest
+
+          case = "llada_image_bf16_t2i"
+          node = (
+              "sglang/multimodal_gen/test/server/test_server_1_gpu.py"
+              f"::TestDiffusionServerOneGpu::test_diffusion_generation[{case}]"
+          )
+          junit_xml = os.path.join(
+              os.environ.get("RUNNER_TEMP", "."), "junit_llada_metrics.xml"
+          )
+          code, _, results = run_pytest([node], junit_xml_path=junit_xml)
+          if results.get(case) != "pass":
+              raise SystemExit(code or "LLaDA metrics case did not pass")
+          raise SystemExit(code)
+          PYTHON
 
       - name: Upload execution report
         if: always()

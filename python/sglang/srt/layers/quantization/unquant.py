@@ -4,7 +4,7 @@ import collections
 import logging
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -453,11 +453,32 @@ _BF16_SM107_FUSED_A_SPLITK_KEYS = frozenset(
 _use_sm107_splitk_tactics = False
 # The warp split-K table in use; rebound by initialize_bf16_gemm_config.
 _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
+_BF16_SM107_REGISTERED_CLUSTER_TACTICS: dict[
+    tuple[int, int, int], tuple[int, int, int, int]
+] = {}
+_BF16_SM107_REGISTERED_WARP_TACTICS: dict[
+    tuple[int, int, int], tuple[int, int, int, int, int]
+] = {}
+
+
+def register_sm107_bf16_splitk_tactics(
+    *,
+    cluster: Mapping[tuple[int, int, int], tuple[int, int, int, int]],
+    warp: Mapping[tuple[int, int, int], tuple[int, int, int, int, int]],
+) -> None:
+    _BF16_SM107_REGISTERED_CLUSTER_TACTICS.update(cluster)
+    _BF16_SM107_REGISTERED_WARP_TACTICS.update(warp)
+    if _use_sm107_splitk_tactics:
+        _active_warp_splitk_tactics.update(warp)
 
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
-    return key in _BF16_SPLITK_TUNED_TACTICS or key in _active_warp_splitk_tactics
+    return (
+        key in _BF16_SPLITK_TUNED_TACTICS
+        or key in _active_warp_splitk_tactics
+        or (_use_sm107_splitk_tactics and key in _BF16_SM107_REGISTERED_CLUSTER_TACTICS)
+    )
 
 
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -475,7 +496,15 @@ def precompile_splitk_tactics(
     if not _enable_bf16_splitk_gemm:
         return False
     if keys is None:
-        keys = {**_BF16_SPLITK_TUNED_TACTICS, **_active_warp_splitk_tactics}
+        keys = {
+            **_BF16_SPLITK_TUNED_TACTICS,
+            **_active_warp_splitk_tactics,
+            **(
+                _BF16_SM107_REGISTERED_CLUSTER_TACTICS
+                if _use_sm107_splitk_tactics
+                else {}
+            ),
+        }
     device = torch.cuda.current_device()
     for m, n, k in keys:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
@@ -594,6 +623,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
             _active_warp_splitk_tactics = {
                 **_BF16_WARP_SPLITK_TUNED_TACTICS,
                 **_BF16_SM107_WARP_SPLITK_TUNED_TACTICS,
+                **_BF16_SM107_REGISTERED_WARP_TACTICS,
             }
             _use_sm107_splitk_tactics = True
         elif not get_exec().kernel.disable_flashinfer_autotune:
@@ -662,7 +692,20 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
-    warp_tactic = _active_warp_splitk_tactics.get((m, n, k))
+    key = (m, n, k)
+    if _use_sm107_splitk_tactics:
+        sm107_cluster = _BF16_SM107_REGISTERED_CLUSTER_TACTICS.get(key)
+        if sm107_cluster is not None:
+            _run_splitk_dense(
+                x_2d,
+                weight.T,
+                bias,
+                out,
+                True,
+                _splitk_tactic(*sm107_cluster),
+            )
+            return out
+    warp_tactic = _active_warp_splitk_tactics.get(key)
     if warp_tactic is not None:
         _run_warp_splitk_dense(
             x_2d, weight.T, out, True, _warp_splitk_tactic(*warp_tactic), bias
@@ -671,7 +714,7 @@ def _bf16_splitk_gemm_out(
         tactic = _direct_default_tactic(m, n, k)
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
-        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[key])
         _run_splitk_dense(
             x_2d,
             weight.T,

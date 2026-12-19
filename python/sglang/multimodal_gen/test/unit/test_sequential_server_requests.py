@@ -398,8 +398,9 @@ def test_perf_fixture_retains_failed_case_results(pytester, monkeypatch):
             pass
         """
     )
-    result = pytester.runpytest_subprocess("-q")
+    result = pytester.runpytest_subprocess("-q", "-s")
     result.assert_outcomes(passed=2, failed=2)
+    assert result.stdout.str().count("Performance Tolerance Profile: pr_test") == 1
     records = json.loads((pytester.path / "diffusion-results.json").read_text())
     assert len(records) == 8
     assert {(r["class_name"], r["test_name"], r["request_index"]) for r in records} == {

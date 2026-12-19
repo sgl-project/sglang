@@ -64,6 +64,16 @@ def pytest_runtest_makereport(item, call):
 @pytest.fixture(scope="session")
 def perf_results(request):
     """Share results through pytest rather than importing this conftest module."""
+    # Keep collection and spawned workers independent of server baseline loading.
+    from sglang.multimodal_gen.test.server.testcase_configs import BASELINE_CONFIG
+
+    print()
+    if BASELINE_CONFIG.runner_prefix:
+        print(f"--- Performance Runner Baseline: {BASELINE_CONFIG.runner_prefix} ---")
+    print(
+        f"--- Performance Tolerance Profile: {BASELINE_CONFIG.tolerances.profile_name} ---",
+        flush=True,
+    )
     return request.config.stash.setdefault(_PERF_RESULTS, [])
 
 

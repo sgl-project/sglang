@@ -839,11 +839,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             # The CUDA pool follows the device the call runs on.
             processor_device = self.video_preprocessing_device
 
-        # Avoid double BOS when the chat template already wrote one.
-        if self._tokenizer_auto_adds_specials and isinstance(input_text, str):
-            bos = getattr(tokenizer, "bos_token", None)
-            if bos and input_text.startswith(bos):
-                kwargs.setdefault("add_special_tokens", False)
+        if self._prompt_starts_with_added_bos(
+            tokenizer=tokenizer, input_text=input_text
+        ):
+            kwargs.setdefault("add_special_tokens", False)
 
         return retry_on_cpu_after_gpu_oom(
             lambda: self._call_processor(
@@ -855,6 +854,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
             what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
         )
+
+    def _prompt_starts_with_added_bos(self, tokenizer, input_text) -> bool:
+        # Avoid double BOS when the chat template already wrote one.
+        if not (self._tokenizer_auto_adds_specials and isinstance(input_text, str)):
+            return False
+        bos = getattr(tokenizer, "bos_token", None)
+        return bool(bos) and input_text.startswith(bos)
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         with self._temporary_fast_processor_cuda_pool(processor_device):
