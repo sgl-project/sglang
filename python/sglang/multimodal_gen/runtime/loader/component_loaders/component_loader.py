@@ -62,15 +62,15 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-    get_hf_config,
-    prepare_diffusers_component_path_for_loading,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision,
     resolve_precision,
+)
+from sglang.multimodal_gen.runtime.weights.hub import (
+    get_diffusers_component_config,
+    get_hf_config,
+    prepare_diffusers_component_path_for_loading,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,

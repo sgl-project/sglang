@@ -92,6 +92,11 @@ from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
     ComfyMXFP8LinearMethod,
     MXFP8Config,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
+    inspect_minimax_h3_safetensors,
+    resolve_minimax_h3_checkpoint_quantization,
+    validate_minimax_h3_checkpoint_variant,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders import transformer_loader
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     TransformerLoader,
@@ -100,10 +105,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader i
     _validate_fsdp_quantization,
     _warn_if_expected_param_dtype_missing,
 )
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
-    inspect_minimax_h3_safetensors,
-    resolve_minimax_h3_checkpoint_quantization,
-    validate_minimax_h3_checkpoint_variant,
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    _resolve_quant_method_name,
+    build_nvfp4_config_from_safetensors_list,
+    get_quant_config,
 )
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     TransformerQuantLoadSpec,
@@ -129,11 +134,6 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    _resolve_quant_method_name,
-    build_nvfp4_config_from_safetensors_list,
-    get_quant_config,
-)
 from sglang.multimodal_gen.runtime.weights.source import (
     filter_duplicate_precision_variant_safetensors,
 )
@@ -946,7 +946,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
     def test_metadata_layer_names_relative_to_the_diffusion_model(self):
         """Community INT8 converters name _quantization_metadata layers without the
         tensors' model.diffusion_model. prefix; ComfyUI strips it before matching."""
-        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+        from sglang.multimodal_gen.runtime.loader.quantization import (
             inspect_comfy_quant_markers,
         )
 

@@ -40,9 +40,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     HiDreamO1ImageDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 logger = init_logger(__name__)
 

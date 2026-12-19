@@ -33,8 +33,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     AnimaTextConditioningStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.weights import hub as hf_diffusers_utils
 
 
 def test_registry_recognizes_official_and_local_anima(monkeypatch):

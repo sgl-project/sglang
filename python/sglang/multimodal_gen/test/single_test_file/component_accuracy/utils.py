@@ -25,8 +25,8 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
-from sglang.multimodal_gen.runtime.utils.model_overlay import (
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
+from sglang.multimodal_gen.runtime.weights.overlay import (
     load_overlay_manifest_if_present,
     resolve_model_overlay_target,
 )

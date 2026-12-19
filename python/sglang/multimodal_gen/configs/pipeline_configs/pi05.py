@@ -151,7 +151,7 @@ class Pi05PipelineConfig(PipelineConfig):
         super().validate_server_args(server_args)
         # The HTTP process never loads the model, so it must read the camera
         # layout here; otherwise flat OpenPI camera keys and metadata use defaults.
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        from sglang.multimodal_gen.runtime.weights.hub import (
             maybe_download_model,
         )
 

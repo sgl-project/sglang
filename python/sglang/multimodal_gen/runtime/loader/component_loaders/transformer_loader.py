@@ -24,16 +24,16 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
     quant_sub_configs,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
-    OnlineQuantizationComponentLoader,
-)
-from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     comfy_quant_key_filter,
     inspect_minimax_h3_safetensors,
     resolve_minimax_h3_checkpoint_quantization,
     validate_minimax_h3_checkpoint_variant,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    OnlineQuantizationComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_load_group,
 )
@@ -53,10 +53,10 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+from sglang.multimodal_gen.runtime.utils.logging_utils import get_log_level, init_logger
+from sglang.multimodal_gen.runtime.weights.hub import (
     get_diffusers_component_config,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import get_log_level, init_logger
 
 logger = init_logger(__name__)
 

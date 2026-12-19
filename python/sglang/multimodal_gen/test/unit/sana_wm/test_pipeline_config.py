@@ -54,7 +54,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.s
     sana_wm_skip_refiner_enabled,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
-from sglang.multimodal_gen.runtime.utils.model_overlay import (
+from sglang.multimodal_gen.runtime.weights.overlay import (
     resolve_model_overlay_target,
 )
 from sglang.multimodal_gen.test.test_utils import DEFAULT_SANA_WM_MODEL_NAME_FOR_TEST

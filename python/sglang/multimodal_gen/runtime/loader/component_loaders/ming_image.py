@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader 
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+from sglang.multimodal_gen.runtime.weights.hub import (
     get_diffusers_component_config,
 )
 

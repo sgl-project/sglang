@@ -41,11 +41,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.model_overlay import resolve_model_overlay
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision,
     resolve_precision,
 )
+from sglang.multimodal_gen.runtime.weights.overlay import resolve_model_overlay
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs

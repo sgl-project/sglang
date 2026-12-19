@@ -1224,7 +1224,7 @@ def resolve_export_file(model_path: str, relative_path: str) -> str:
     """
     if os.path.isdir(model_path):
         return os.path.join(model_path, relative_path)
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+    from sglang.multimodal_gen.runtime.weights.hub import (
         prepare_diffusers_component_path_for_loading,
     )
 

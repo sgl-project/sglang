@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
     RealtimeTextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 DEFAULT_SANA_WM_TEXT_ENCODER = "Efficient-Large-Model/gemma-2-2b-it"
 

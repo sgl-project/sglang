@@ -132,7 +132,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
             MiniMaxH3ReleaseMetadata,
         )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        from sglang.multimodal_gen.runtime.weights.hub import (
             maybe_download_model_index,
         )
 
@@ -163,7 +163,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
             minimax_h3_image_pdd_grid,
         )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        from sglang.multimodal_gen.runtime.weights.hub import (
             maybe_download_model,
         )
 

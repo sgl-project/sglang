@@ -17,7 +17,7 @@ from sglang.multimodal_gen.configs.models.vaes.base import (
 from sglang.multimodal_gen.configs.models.vaes.vidu_s3 import ViduS3VAEArchConfig
 from sglang.multimodal_gen.configs.models.vaes.wanvae import WanVAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
-from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
     load_vidu_s3_vae_weights,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (

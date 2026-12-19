@@ -67,12 +67,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import 
 from sglang.multimodal_gen.runtime.utils.external_model_package import (
     load_external_model_package,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.process import defer_full_gc_for_imports
+from sglang.multimodal_gen.runtime.weights.hub import (
     load_dict,
     maybe_download_model_index,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.process import defer_full_gc_for_imports
 
 logger = init_logger(__name__)
 

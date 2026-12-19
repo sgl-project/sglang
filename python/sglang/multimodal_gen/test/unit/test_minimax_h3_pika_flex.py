@@ -27,7 +27,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
     minimax_h3_time_shift_sigmas,
 )
-from sglang.multimodal_gen.runtime.utils.model_overlay import (
+from sglang.multimodal_gen.runtime.weights.overlay import (
     is_model_overlay,
     resolve_model_overlay,
 )
