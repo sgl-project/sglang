@@ -132,7 +132,7 @@ import { benchmarks } from "/src/snippets/configs/deepseek-ai/deepseek-v4-benchm
   For a runnable end-to-end example, see the [DeepSeek-V4-Flash demo notebook](https://github.com/sgl-project/sglang/blob/main/docs/demo/deepseek_v4_flash.ipynb).
 </Note>
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> (top of the command box):</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li style={{marginBottom: "0.2rem"}}><strong>Python / Docker</strong> — bare <code>sglang serve …</code> for an existing SGLang env, or a <code>docker run … sglang serve …</code> wrap against the per-hardware image from the <a href="#install">Install SGLang</a> panel above.</li>
@@ -158,7 +158,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> reuse <strong>Python / Docker</strong> · <strong>Copy</strong> · <strong>cURL</strong> · <strong>Env</strong> from the Deploy panel, plus one extra:</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li><strong>Submit ↗</strong> — opens a pre-filled GitHub issue so you can land your override combo as a new verified cookbook cell. Shown only while the badge says <strong>Not Verified</strong>; click it once you've actually run the command on your hardware and confirmed it works.</li>
@@ -206,7 +206,7 @@ import { agentx } from "/src/snippets/agentx/deepseek-ai/deepseek-v4.jsx";
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731">DeepSeek-V4-Flash-0731</a></strong></td>
-      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}><strong>304</strong></td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}><strong>304B</strong></td>
       <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>13B</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Flash Official (0731), with a bundled DSpark draft head; verified on 8×B200, 4×GB300, and 4×H200, plus A3 (ModelSlim W8A8) and 950PR/DT (FP8)</td>
     </tr>
@@ -315,7 +315,7 @@ This BF16 setting applies only to the compressed attention state pools and reduc
 **EPLB + Waterfill (Experimental)**
 
 For recorded/static EPLB reproduction, first record an expert-distribution file by following
-[Capture expert selection distribution in MoE models](../../../docs/basic_usage/native_api.mdx#capture-expert-selection-distribution-in-moe-models).
+[Capture expert selection distribution in MoE models](../../../docs/basic_usage/native_api#capture-expert-selection-distribution-in-moe-models).
 For reproduction runs, use the generated `expert_distribution_recorder_*.pt` as
 the initial expert location. **Please checkout to latest main branch for this feature.**
 
