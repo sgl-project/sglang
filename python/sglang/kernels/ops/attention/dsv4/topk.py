@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -17,6 +18,10 @@ from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
+
+
+def is_indexer_amax_topk_enabled() -> bool:
+    return os.environ.get("SGLANG_DSV4_INDEXER_AMAX_TOPK", "1") != "0"
 
 
 @cache_once
@@ -135,6 +140,140 @@ def topk_raw_bf16_small(
 ) -> None:
     """bf16 top-k for rows of at most 16384 scores, returning raw indices."""
     _jit_topk_bf16_small_module().topk_transform_raw(scores, seq_lens, out_indices)
+
+
+@cache_once
+def _jit_topk_bf16_block_filtered_module():
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        make_name("topk_bf16_block_filtered"),
+        *args,
+        cuda_files=["deepseek_v4/topk_bf16_block_filtered.cuh"],
+        cuda_wrappers=[
+            (
+                "amax_bf16",
+                f"TopKBF16BlockFilteredKernel<{args}>::amax_bf16",
+            ),
+            (
+                "transform_filtered_16",
+                f"TopKBF16BlockFilteredKernel<{args}>::transform_filtered_16",
+            ),
+            (
+                "topk_and_publish_from_amax8",
+                f"TopKBF16BlockFilteredKernel<{args}>::topk_and_publish_from_amax8",
+            ),
+            (
+                "publish_identity_blocks",
+                f"TopKBF16BlockFilteredKernel<{args}>::publish_identity_blocks",
+            ),
+        ],
+    )
+
+
+def amax_bf16_128b(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tokens: int,
+) -> torch.Tensor:
+    """Coalesced 128-bit per-block BF16 max reduction (`block_tokens` in {8, 16})."""
+    assert block_tokens in (8, 16), block_tokens
+    lens_1d = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    rows, max_len = scores.shape
+    num_blocks = (max(max_len, 1) + block_tokens - 1) // block_tokens
+    amax_cols = ((num_blocks + 7) // 8) * 8
+    amax_out = torch.empty((rows, amax_cols), dtype=torch.bfloat16, device=scores.device)
+    if rows == 0 or max_len == 0:
+        return amax_out
+    _jit_topk_bf16_block_filtered_module().amax_bf16(
+        scores,
+        lens_1d,
+        amax_out,
+        block_tokens,
+    )
+    return amax_out
+
+
+def topk_transform_bf16_block_filtered_16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out_page_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Exact 2-stage BF16 top-k + page-table transform using 128-bit coalesced
+    ``amax16`` followed by block-filtered gather (supports ``L <= 262144``, ``k <= 1024``)."""
+    if scores.shape[0] == 0:
+        return
+    lens_1d = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    amax16 = amax_bf16_128b(scores, lens_1d, 16)
+    _jit_topk_bf16_block_filtered_module().transform_filtered_16(
+        scores,
+        amax16,
+        lens_1d,
+        page_table,
+        out_page_indices,
+        page_size,
+    )
+
+
+def topk_and_publish_bf16_from_amax8(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out_page_indices: torch.Tensor,
+    page_size: int,
+    topk_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused L20 token top-k + candidate-block select/sort/phys-page transform:
+    computes coalesced 128-bit ``amax8`` once, then runs a single CTA sharing
+    ``amax8`` loads and Pass 1 MSB histogram for both token top-k and L20 publish."""
+    lens_1d = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    rows = lens_1d.shape[0]
+    device = lens_1d.device
+    out_blocks = torch.empty((rows, topk_blocks), dtype=torch.int32, device=device)
+    out_phys_blocks = torch.empty((rows, topk_blocks), dtype=torch.int32, device=device)
+    out_valid_lens = torch.empty((rows,), dtype=torch.int32, device=device)
+    if rows == 0:
+        return out_blocks, out_phys_blocks, out_valid_lens
+    amax8 = amax_bf16_128b(scores, lens_1d, 8)
+    _jit_topk_bf16_block_filtered_module().topk_and_publish_from_amax8(
+        scores,
+        amax8,
+        lens_1d,
+        page_table,
+        out_page_indices,
+        out_blocks,
+        out_phys_blocks,
+        out_valid_lens,
+        page_size,
+    )
+    return out_blocks, out_phys_blocks, out_valid_lens
+
+
+def publish_identity_candidate_blocks_bf16(
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    topk_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Identity L20 candidate-block publisher for ``L <= topk_blocks * 8``."""
+    lens_1d = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    rows = lens_1d.shape[0]
+    device = lens_1d.device
+    out_blocks = torch.empty((rows, topk_blocks), dtype=torch.int32, device=device)
+    out_phys_blocks = torch.empty((rows, topk_blocks), dtype=torch.int32, device=device)
+    out_valid_lens = torch.empty((rows,), dtype=torch.int32, device=device)
+    if rows == 0:
+        return out_blocks, out_phys_blocks, out_valid_lens
+    _jit_topk_bf16_block_filtered_module().publish_identity_blocks(
+        lens_1d,
+        page_table,
+        out_blocks,
+        out_phys_blocks,
+        out_valid_lens,
+        page_size,
+    )
+    return out_blocks, out_phys_blocks, out_valid_lens
 
 
 def topk_transform_paged(

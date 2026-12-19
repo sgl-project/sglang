@@ -22,6 +22,12 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.kernels.ops.attention.dsv4.topk import (
+    is_indexer_amax_topk_enabled,
+    publish_identity_candidate_blocks_bf16,
+    topk_and_publish_bf16_from_amax8,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -279,6 +285,17 @@ class SparseTableBackend:
             ready=ready,
         )
 
+    def _can_use_fused_pub_base(self, metadata) -> bool:
+        page_size = metadata.compressed_page_size
+        return (
+            self.selector.backend.is_sgl_kernel()
+            and is_indexer_amax_topk_enabled()
+            and envs.SGLANG_TOPK_V2_MODE.get() != 2
+            and self.topk_blocks <= 2048
+            and page_size >= CANDIDATE_BLOCK_SIZE
+            and (page_size & (page_size - 1)) == 0
+        )
+
     def publish_decode(self, inputs: DecodeInputs):
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
@@ -286,6 +303,8 @@ class SparseTableBackend:
         if isinstance(metadata.deep_gemm_metadata, list):
             return self._publish_decode_chunked(inputs, data, seq_lens)
         q, lens, table, indices = data.paged_logits_args(metadata)
+        max_len = metadata.max_compressed_seq_len
+        topk = inputs.out_page_indices.shape[1]
         logits = deep_gemm_fp4_paged_mqa_logits(
             q,
             data.k_cache,
@@ -293,30 +312,93 @@ class SparseTableBackend:
             lens,
             table,
             metadata.deep_gemm_metadata,
-            metadata.max_compressed_seq_len,
+            max_len,
             indices=indices,
             use_bq6=metadata.use_bq6_mqa,
         )
+
+        can_pub = (
+            self._can_use_fused_pub_base(metadata)
+            and logits.dtype == torch.bfloat16
+            and logits.stride(0) % 8 == 0
+            and logits.stride(1) == 1
+        )
+        use_fused_amax8 = (
+            can_pub
+            and 16384 < max_len <= 262144
+            and 0 < topk <= 2048
+        )
+        use_fused_identity_pub = (
+            can_pub and max_len <= self.topk_blocks * CANDIDATE_BLOCK_SIZE
+        )
+
         alt_stream = self.alt_stream
+        if use_fused_amax8:
+            blocks, phys_blocks, row_valid_lens = topk_and_publish_bf16_from_amax8(
+                logits,
+                seq_lens,
+                metadata.page_table,
+                inputs.out_page_indices,
+                metadata.compressed_page_size,
+                self.topk_blocks,
+            )
+            if alt_stream is not None:
+                main_stream = torch.cuda.current_stream()
+                alt_stream.wait_stream(main_stream)
+                blocks.record_stream(alt_stream)
+            with torch.cuda.stream(alt_stream) if alt_stream is not None else nullcontext():
+                schedule = build_sparse_indexer_schedule(
+                    blocks,
+                    seq_lens,
+                    metadata.page_table,
+                    metadata.compressed_page_size,
+                    data.q_fp4.dtype,
+                    self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
+                )
+                if alt_stream is not None:
+                    schedule.record_stream(main_stream)
+                ready = torch.cuda.Event()
+                ready.record(alt_stream or torch.cuda.current_stream())
+                return _SparseTable(
+                    blocks=blocks,
+                    schedule=schedule,
+                    phys_blocks=phys_blocks,
+                    valid_lens=row_valid_lens,
+                    ready=ready,
+                )
+
         if alt_stream is not None:
             main_stream = torch.cuda.current_stream()
             alt_stream.wait_stream(main_stream)
-            # The block-selection chain reads logits after the main stream moves on.
-            logits.record_stream(alt_stream)
+            if not use_fused_identity_pub:
+                # The fallback block-selection chain reads logits after the main stream moves on.
+                logits.record_stream(alt_stream)
+
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
-        # per row: block count for the block top-k, sparse-row length for the consumers
+
         with torch.cuda.stream(alt_stream) if alt_stream is not None else nullcontext():
-            nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
-            blocks = self.selector.amax_blocks(
-                logits, seq_lens, nblocks, self.topk_blocks
-            )
-            # in place: ascending, INT32_MAX padded, plus the blocks as pool slots / 8
-            phys_blocks = sort_candidate_blocks(
-                blocks,
-                seq_lens,
-                metadata.page_table,
-                metadata.compressed_page_size,
-            )
+            if use_fused_identity_pub:
+                blocks, phys_blocks, row_valid_lens = (
+                    publish_identity_candidate_blocks_bf16(
+                        seq_lens,
+                        metadata.page_table,
+                        metadata.compressed_page_size,
+                        self.topk_blocks,
+                    )
+                )
+            else:
+                # per row: block count for the block top-k, sparse-row length for the consumers
+                nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
+                blocks = self.selector.amax_blocks(
+                    logits, seq_lens, nblocks, self.topk_blocks
+                )
+                # in place: ascending, INT32_MAX padded, plus the blocks as pool slots / 8
+                phys_blocks = sort_candidate_blocks(
+                    blocks,
+                    seq_lens,
+                    metadata.page_table,
+                    metadata.compressed_page_size,
+                )
             schedule = build_sparse_indexer_schedule(
                 blocks,
                 seq_lens,
@@ -347,6 +429,9 @@ class SparseTableBackend:
     ) -> _SparseTable:
         """On the current stream, so each chunk's logits are released before the next."""
         metadata = inputs.paged_metadata
+        max_len = metadata.max_compressed_seq_len
+        topk = inputs.out_page_indices.shape[1]
+        can_pub_base = self._can_use_fused_pub_base(metadata)
         block_chunks = []
         phys_block_chunks = []
         valid_len_chunks = []
@@ -354,6 +439,7 @@ class SparseTableBackend:
         assert not metadata.use_topk_v2 or topk_plans is not None
         for chunk_idx, (rows, plan) in enumerate(metadata.row_chunks()):
             q, lens, table, indices = data.paged_logits_args(metadata, rows)
+            chunk_seq_lens = seq_lens[rows]
             logits = deep_gemm_fp4_paged_mqa_logits(
                 q,
                 data.k_cache,
@@ -361,30 +447,63 @@ class SparseTableBackend:
                 lens,
                 table,
                 plan,
-                metadata.max_compressed_seq_len,
+                max_len,
                 indices=indices,
                 use_bq6=metadata.use_bq6_mqa,
             )
-            self.selector.paged_from_metadata(
-                logits,
-                metadata,
-                inputs.out_page_indices,
-                rows=rows,
-                plan=topk_plans[chunk_idx] if topk_plans is not None else None,
+            can_pub = (
+                can_pub_base
+                and logits.dtype == torch.bfloat16
+                and logits.stride(0) % 8 == 0
+                and logits.stride(1) == 1
             )
-            chunk_seq_lens = seq_lens[rows]
-            nblocks, row_valid_lens = candidate_row_lens(
-                chunk_seq_lens, self.topk_blocks
+            use_fused_amax8 = (
+                can_pub
+                and 16384 < max_len <= 262144
+                and 0 < topk <= 2048
             )
-            blocks = self.selector.amax_blocks(
-                logits, chunk_seq_lens, nblocks, self.topk_blocks
+            use_fused_identity_pub = (
+                can_pub and max_len <= self.topk_blocks * CANDIDATE_BLOCK_SIZE
             )
-            phys_blocks = sort_candidate_blocks(
-                blocks,
-                chunk_seq_lens,
-                metadata.page_table[rows],
-                metadata.compressed_page_size,
-            )
+            if use_fused_amax8:
+                blocks, phys_blocks, row_valid_lens = topk_and_publish_bf16_from_amax8(
+                    logits,
+                    chunk_seq_lens,
+                    metadata.page_table[rows],
+                    inputs.out_page_indices[rows],
+                    metadata.compressed_page_size,
+                    self.topk_blocks,
+                )
+            else:
+                self.selector.paged_from_metadata(
+                    logits,
+                    metadata,
+                    inputs.out_page_indices,
+                    rows=rows,
+                    plan=topk_plans[chunk_idx] if topk_plans is not None else None,
+                )
+                if use_fused_identity_pub:
+                    blocks, phys_blocks, row_valid_lens = (
+                        publish_identity_candidate_blocks_bf16(
+                            chunk_seq_lens,
+                            metadata.page_table[rows],
+                            metadata.compressed_page_size,
+                            self.topk_blocks,
+                        )
+                    )
+                else:
+                    nblocks, row_valid_lens = candidate_row_lens(
+                        chunk_seq_lens, self.topk_blocks
+                    )
+                    blocks = self.selector.amax_blocks(
+                        logits, chunk_seq_lens, nblocks, self.topk_blocks
+                    )
+                    phys_blocks = sort_candidate_blocks(
+                        blocks,
+                        chunk_seq_lens,
+                        metadata.page_table[rows],
+                        metadata.compressed_page_size,
+                    )
             block_chunks.append(blocks)
             phys_block_chunks.append(phys_blocks)
             valid_len_chunks.append(row_valid_lens)

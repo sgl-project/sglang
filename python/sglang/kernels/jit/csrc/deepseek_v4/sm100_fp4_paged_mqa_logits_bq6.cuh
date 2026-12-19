@@ -899,6 +899,9 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
 
     asm volatile("bar.sync 0, %0;" ::"n"(kNumMathThreads) : "memory");
     if (warp_id == 0u) {
+      if (warp::elect_one_lane()) {
+        PDLTriggerSecondary<true>();
+      }
       tcgen05::dealloc(tmem_base, kTmemAllocCols);
     }
   }

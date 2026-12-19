@@ -453,26 +453,50 @@ def topk_transform_paged_bf16(
 ) -> None:
     """Paged top-k of bf16 logits: pool slots only, unordered."""
     k = out_page_indices.shape[1]
+    max_len = logits.shape[1]
     if (
         logits.is_cuda
         and logits.dtype == torch.bfloat16
-        and logits.shape[1] <= 16384
         and logits.stride(0) % 8 == 0
         and logits.stride(1) == 1
         and 0 < k <= 2048
         and page_size > 0
         and (page_size & (page_size - 1)) == 0
     ):
-        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_bf16_small
+        if max_len <= 16384:
+            from sglang.kernels.ops.attention.dsv4.topk import (
+                topk_transform_bf16_small,
+            )
 
-        topk_transform_bf16_small(
-            logits,
-            seq_lens.reshape(-1).to(torch.int32).contiguous(),
-            page_table,
-            out_page_indices,
-            page_size,
-        )
-        return
+            topk_transform_bf16_small(
+                logits,
+                seq_lens.reshape(-1).to(torch.int32).contiguous(),
+                page_table,
+                out_page_indices,
+                page_size,
+            )
+            return
+
+        if (
+            max_len <= 262144
+            and logits.stride(0) % 16 == 0
+            and k <= 1024
+            and envs.SGLANG_TOPK_V2_MODE.get() != 2
+        ):
+            from sglang.kernels.ops.attention.dsv4.topk import (
+                is_indexer_amax_topk_enabled,
+                topk_transform_bf16_block_filtered_16,
+            )
+
+            if is_indexer_amax_topk_enabled():
+                topk_transform_bf16_block_filtered_16(
+                    logits,
+                    seq_lens,
+                    page_table,
+                    out_page_indices,
+                    page_size,
+                )
+                return
 
     from sglang.kernels.ops.attention.deep_select import topk_page_transform
 

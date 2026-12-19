@@ -166,7 +166,7 @@ def amax_topk_blocks(
         nblock_cols = max(-(-width // (8 * CANDIDATE_BLOCK_SIZE)) * 8, 8)
         if nblock_cols <= 16384 and envs.SGLANG_TOPK_V2_MODE.get() != 2:
             keys = logits.new_empty(logits.shape[0], nblock_cols, dtype=torch.bfloat16)
-            amax8_varlen(logits, seq_lens, out=keys)
+            amax8_varlen(logits, seq_lens, topk=topk_blocks, out=keys)
             blocks = torch.empty(
                 logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
             )
@@ -177,7 +177,7 @@ def amax_topk_blocks(
         # Keep row stride 8-aligned so 16-byte vectorized BF16 loads stay aligned.
         plan = plan_topk_v2(nblocks)
         keys = logits.new_empty(logits.shape[0], nblock_cols, dtype=torch.bfloat16)
-        amax8_varlen(logits, seq_lens, out=keys)
+        amax8_varlen(logits, seq_lens, topk=topk_blocks, out=keys)
         blocks = torch.empty(
             logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
         )
