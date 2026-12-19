@@ -55,6 +55,13 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         )
         self.enterContext(get_model().override(shared_experts=SharedExpertsConfig()))
         self.enterContext(patch.object(Fp8MoEMethod, "create_weights"))
+        # Routing-policy tests are not testing the pre-Ada FP8 support guard.
+        self.enterContext(
+            patch(
+                "sglang.srt.layers.quantization.fp8.cutlass_fp8_supported",
+                return_value=True,
+            )
+        )
         self.enterContext(
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.standard.get_device",
