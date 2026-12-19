@@ -652,6 +652,18 @@ class TestAdditionalEdgeCases(CustomTestCase):
         )
         self.assertIn("weird|>trailing", all_text)
 
+    def test_tool_call_with_unmatched_literal_marker_in_json(self):
+        parser = HarmonyParser()
+        header = (
+            "<|start|>assistant<|channel|>commentary to=functions.search "
+            "<|constrain|>json<|message|>"
+        )
+        events = parser.parse(header + '{"query":"a<|b"}' + "<|call|>") + parser.parse("")
+        self.assertEqual(
+            [(e.event_type, e.content) for e in events],
+            [("tool_call", '{"query":"a<|b"}')],
+        )
+
     def test_canonical_standalone_end_token_filtered(self):
         """Test that standalone <|end|> in TEXT position is filtered out."""
         from sglang.srt.parser.harmony_parser import CanonicalStrategy

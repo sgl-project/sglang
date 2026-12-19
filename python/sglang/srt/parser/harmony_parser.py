@@ -93,8 +93,8 @@ def iter_tokens(text: str, start_pos: int = 0) -> Iterator[Token]:
                 # Try to find a closing "|>" for this unknown token
                 close_pos = text.find("|>", marker_pos + 2)
                 if close_pos != -1:
-                    # Look ahead to the next structural token after the unknown close
-                    next_marker = text.find("<|", close_pos + 2)
+                    # The apparent "|>" may belong to the next real marker.
+                    next_marker = text.find("<|", marker_pos + 2)
                     if next_marker != -1:
                         # Emit the unknown body + any following plain text up to next marker
                         yield Token("TEXT", marker_pos + 2, next_marker)
