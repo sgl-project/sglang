@@ -377,6 +377,41 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": "hello"},
         )
 
+    def test_union_schema_non_json_literal_does_not_crash_or_stick_buffer(self):
+        """Non-JSON literals in union schemas must not raise KeyError or stick _buffer."""
+        schema = {
+            "oneOf": [
+                {
+                    "properties": {
+                        "kind": {"const": "a"},
+                        "value": {"type": "string"},
+                        "meta": {"type": "object"},
+                    }
+                },
+                {
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "value": {"type": "integer"},
+                        "meta": {"type": "object"},
+                    }
+                },
+            ]
+        }
+        tools = [
+            Tool(type="function", function=Function(name="inspect", parameters=schema))
+        ]
+        bad_call = (
+            "<tool_call>inspect"
+            "<arg_key>meta</arg_key><arg_value>1, 2</arg_value>"
+            "<arg_key>kind</arg_key><arg_value>a</arg_value>"
+            "</tool_call>"
+        )
+        detector = Glm47MoeDetector()
+        result = detector.parse_streaming_increment(bad_call, tools)
+        self.assertIsNotNone(result)
+        self.assertEqual(detector._buffer, "")
+        self.assertEqual(len(detector.detect_and_parse(bad_call, tools).calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
