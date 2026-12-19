@@ -38,7 +38,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.load_snapshot import PushedToRanks, UnsentToRanks
+from sglang.srt.managers.load_snapshot import PushedToRanks
 from sglang.srt.managers.mm_utils import ShmPointerMMData
 from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
@@ -1683,42 +1683,6 @@ async def test_shm_budget_enforces_max_queued_requests_and_waiting_timeout():
         await assert_503(_spawn_gen(mgr, "extra"), "queue is full")
         assert writer.budget.live_waiter_count() == 0
         await finish(mgr, "hold", "done", hold)
-
-    # A took two slots before two text requests filled the scheduler queue.
-    # B's recomputed local share is still one, but there is no global slot.
-    with (
-        _writer_ctx(64, full=True, max_queued_requests=4, tokenizer_worker_num=2) as (
-            a,
-            writer_a,
-            _,
-        ),
-        _writer_ctx(64, full=True, max_queued_requests=4, tokenizer_worker_num=2) as (
-            b,
-            writer_b,
-            _,
-        ),
-    ):
-        rows = bytearray(2 * UnsentToRanks._row_width(1) * 8)
-        for row, worker in enumerate((a, b)):
-            worker.unsent_to_ranks = UnsentToRanks(1, rows, row=row)
-            worker.tokenizer_ipc_name = f"ipc_{row}"
-            worker._dispatch_to_scheduler = Mock(return_value=None)
-        held_a = await writer_a.budget.acquire(64)
-        held_b = await writer_b.budget.acquire(64)
-        tasks = [_spawn_gen(a, rid) for rid in ("a1", "a2")]
-        await asyncio.sleep(0)
-        assert b.unsent_to_ranks.shm_waiters() == 2
-        b._scheduler_waiting_reqs = lambda: 2
-        await assert_503(_spawn_gen(b, "b1"), "queue is full")
-        assert writer_b.budget.live_waiter_count() == 0
-        assert b.unsent_to_ranks.shm_waiters() == 2
-        held_a.release()
-        held_b.release()
-        for task, rid in zip(tasks, ("a1", "a2")):
-            await asyncio.sleep(0)
-            assert a.rid_to_state[rid].dispatched
-            await finish(a, rid, "done", task)
-        assert b.unsent_to_ranks.shm_waiters() == 0
 
     # 2. SGLANG_REQ_WAITING_TIMEOUT expires a queued SHM waiter.
     with (

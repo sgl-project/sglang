@@ -3149,24 +3149,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if ipc_name is None or not tracked:
             return None, None, lambda: None
         active = False
-        counts = self.unsent_to_ranks
-        published = False
 
         def on_wait_start() -> None:
-            nonlocal active, published
-            try:
-                limit = get_schedule().max_queued_requests
-            except ValueError:
-                limit = None
-            if limit is not None and counts is not None:
-                # The per-worker share can shrink while other workers are
-                # still holding slots granted against an older snapshot.
-                depth = self.shm_feature_writer.budget.live_waiter_count()
-                published = counts.set_shm_waiters(depth)
-                if not published or (
-                    counts.shm_waiters() + self._scheduler_waiting_reqs() > limit
-                ):
-                    raise ShmBudgetRejectedError("The request queue is full.")
+            nonlocal active
             active = True
             for rid in tracked:
                 self._dispatch_to_scheduler(
@@ -3175,10 +3160,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         def on_wait_end(admitted: bool) -> None:
             nonlocal active
-            if published:
-                counts.set_shm_waiters(
-                    self.shm_feature_writer.budget.live_waiter_count()
-                )
             if active and not admitted:
                 active = False
                 for rid in tracked:

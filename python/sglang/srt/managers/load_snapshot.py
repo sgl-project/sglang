@@ -502,31 +502,24 @@ class UnsentToRanks:
 
     def __init__(self, num_dp_ranks: int, buffer=None, row: Optional[int] = 0):
         self.num_dp_ranks = num_dp_ranks
-        # Each worker publishes (requests, tokens) per rank and one count
-        # of SHM waiters across ranks, including requests without a DP rank.
-        self._stride = self._row_width(num_dp_ranks)
         if buffer is None:
-            buffer = bytearray(self._stride * 8)
+            buffer = bytearray(_UNSENT_COUNT.size * num_dp_ranks)
         # As in ``PushedToRanks``: one writer per row, each count one aligned
         # 8-byte store.
         self._counts = memoryview(buffer).cast("q")
-        self.num_rows = len(self._counts) // self._stride
+        self.num_rows = len(self._counts) // (2 * num_dp_ranks)
         # None: no row of its own, so it counts nothing (until ``add`` claims
         # one, for counts kept in a shared file).
         self.row = row
         self._lock_fd: Optional[int] = None
 
     @staticmethod
-    def _row_width(num_dp_ranks: int) -> int:
-        return 2 * num_dp_ranks + 1
-
-    @classmethod
-    def create_shared(cls, path: str, num_dp_ranks: int, num_rows: int) -> None:
+    def create_shared(path: str, num_dp_ranks: int, num_rows: int) -> None:
         """Create the zeroed file at ``path`` that ``num_rows`` tokenizer
         workers count in (``shared``)."""
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
         try:
-            os.ftruncate(fd, cls._row_width(num_dp_ranks) * 8 * num_rows)
+            os.ftruncate(fd, _UNSENT_COUNT.size * num_dp_ranks * num_rows)
         finally:
             os.close(fd)
 
@@ -554,7 +547,7 @@ class UnsentToRanks:
     def _claim_row(self) -> bool:
         """Claim the first row no live worker holds, zeroed of what a dead
         worker left in it, as this process's row; whether one was free."""
-        row_size = self._stride * 8
+        row_size = _UNSENT_COUNT.size * self.num_dp_ranks
         for candidate in range(self.num_rows):
             try:
                 # A POSIX record lock: it ends with the process, or once the
@@ -568,8 +561,8 @@ class UnsentToRanks:
                 )
             except OSError:
                 continue
-            start = candidate * self._stride
-            for i in range(start, start + self._stride):
+            start = 2 * candidate * self.num_dp_ranks
+            for i in range(start, start + 2 * self.num_dp_ranks):
                 self._counts[i] = 0
             self.row = candidate
             return True
@@ -588,25 +581,10 @@ class UnsentToRanks:
             return None
         if self.row is None and (self._lock_fd is None or not self._claim_row()):
             return None
-        i = self.row * self._stride + 2 * dp_rank
+        i = 2 * (self.row * self.num_dp_ranks + dp_rank)
         self._counts[i] += sign
         self._counts[i + 1] += sign * num_tokens
         return dp_rank
-
-    def set_shm_waiters(self, count: int) -> bool:
-        """Publish this worker's queue depth before checking peer reservations."""
-        if self.row is None and (self._lock_fd is None or not self._claim_row()):
-            return False
-        self._counts[(self.row + 1) * self._stride - 1] = count
-        return True
-
-    def shm_waiters(self) -> int:
-        """Ignore stale reservations left by exited tokenizer workers."""
-        return sum(
-            self._counts[(row + 1) * self._stride - 1]
-            for row in range(self.num_rows)
-            if self._is_live(row)
-        )
 
     def totals(self) -> list[tuple[int, int]]:
         """Every rank's ``(requests, tokens)``, summed over the live rows
@@ -616,7 +594,7 @@ class UnsentToRanks:
         for dp_rank in range(self.num_dp_ranks):
             reqs = tokens = 0
             for row in live_rows:
-                i = row * self._stride + 2 * dp_rank
+                i = 2 * (row * self.num_dp_ranks + dp_rank)
                 reqs += self._counts[i]
                 tokens += self._counts[i + 1]
             totals.append((reqs, tokens))
@@ -628,7 +606,7 @@ class UnsentToRanks:
         new worker claims and zeroes it."""
         if self._lock_fd is None or row == self.row:
             return True
-        row_size = self._stride * 8
+        row_size = _UNSENT_COUNT.size * self.num_dp_ranks
         try:
             fcntl.lockf(
                 self._lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB, row_size, row * row_size
@@ -637,6 +615,10 @@ class UnsentToRanks:
             return True
         fcntl.lockf(self._lock_fd, fcntl.LOCK_UN, row_size, row * row_size)
         return False
+
+
+# A rank's unsent (requests, tokens) in a row of ``UnsentToRanks``: two int64s.
+_UNSENT_COUNT = struct.Struct("<qq")
 
 
 def pushed_counts_path(instance_id: str) -> str:

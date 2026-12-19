@@ -190,7 +190,9 @@ class Mm(msgspec.Struct):
         "finishes. A request that does not fit waits, and one larger than the "
         "budget runs alone. 0 selects half of /dev/shm, or no budget when "
         "/dev/shm is under 1 GiB or missing; -1 turns the budget off. Divided "
-        "across tokenizer workers.",
+        "across tokenizer workers. A waiting request also counts against "
+        "--max-queued-requests per worker; that check only pre-screens, as the "
+        "scheduler enforces the limit process-wide.",
     ] = 0
     trust_mm_content_hashes: A[
         bool,
