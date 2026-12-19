@@ -26,8 +26,12 @@ on:
         value: ${{ jobs.detect.outputs.diffusion_kernel_only }}
       multimodal_gen:
         value: ${{ jobs.detect.outputs.multimodal_gen }}
+      multimodal_gen_gpu:
+        value: ${{ jobs.detect.outputs.multimodal_gen_gpu }}
       multimodal_gen_server:
         value: ${{ jobs.detect.outputs.multimodal_gen_server }}
+      diffusion_metrics_only:
+        value: ${{ jobs.detect.outputs.diffusion_metrics_only }}
       diffusion_sm103:
         value: ${{ jobs.detect.outputs.diffusion_sm103 }}
       processor:
@@ -36,6 +40,8 @@ on:
         value: ${{ jobs.detect.outputs.server_args_docs }}
       vlm:
         value: ${{ jobs.detect.outputs.vlm }}
+      cookbook_commands:
+        value: ${{ jobs.detect.outputs.cookbook_commands }}
 
 jobs:
   detect:
@@ -49,14 +55,19 @@ jobs:
       sgl_kernel: ${{ steps.filter.outputs.sgl_kernel }}
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
+      multimodal_gen_gpu: ${{ steps.filter.outputs.multimodal_gen_gpu || steps.run-mode.outputs.run_all_tests }}
+      diffusion_metrics_only: ${{ steps.scope.outputs.diffusion_metrics_only }}
       multimodal_gen_server: >-
-        ${{ (steps.scope.outputs.diffusion_kernel_only != 'true' || steps.filter.outputs.diffusion_kernel_source == 'true') &&
+        ${{ steps.scope.outputs.diffusion_metrics_only != 'true' &&
+            (steps.scope.outputs.diffusion_kernel_only != 'true' || steps.filter.outputs.diffusion_kernel_source == 'true') &&
             steps.filter.outputs.multimodal_gen_server || steps.run-mode.outputs.run_all_tests }}
       diffusion_sm103: ${{ steps.filter.outputs.diffusion_sm103 || steps.run-mode.outputs.run_all_tests }}
       processor: ${{ steps.filter.outputs.processor || steps.run-mode.outputs.run_all_tests }}
       server_args_docs: ${{ steps.filter.outputs.server_args_docs || steps.run-mode.outputs.run_all_tests }}
       # Not forced by run_all_tests: the base stages it forces already run every VLM test.
       vlm: ${{ steps.filter.outputs.vlm }}
+      # Nor is this: base-a-test-cpu already runs every cli test.
+      cookbook_commands: ${{ steps.filter.outputs.cookbook_commands }}
     steps:
       - name: Determine run mode
         id: run-mode
@@ -99,7 +110,7 @@ jobs:
               - "python/sglang/kernels/ops/diffusion/{__init__,rope/__init__,rope/qknorm_rope_jit}.py"
               - "python/sglang/kernels/jit/csrc/diffusion/qknorm_rope.cuh"
             # python/sglang/cli/_commands/ is generated from the Cookbook and only read by a CPU
-            # test, so it is listed under server_args_docs instead.
+            # test, so it is listed under cookbook_commands instead.
             cli_source: &cli_source
               - "python/sglang/cli/!(*.md)"
               - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
@@ -121,8 +132,13 @@ jobs:
               - "python/sglang/media_input/**/!(*.md)"
               - "python/sglang/kernels/ops/mm/**/!(*.md)"
               # Shared media not yet moved into media_input; drop each entry with its move.
-              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
+              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing,serving_preprocessing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
+            # srt models and attention layers multimodal_gen imports, with the ones they import;
+            # test_srt_model_imports.py keeps this list in step with those imports.
+            diffusion_srt_models: &diffusion_srt_models
+              - "python/sglang/srt/models/{clip,hunyuan,qwen2,qwen2_5_vl,qwen3,qwen3_vl,siglip,siglip2,utils}.py"
+              - "python/sglang/srt/layers/attention/{measured_choice,merge_state,vision,vision_auto,vision_utils}.py"
             main_package:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-*.yml"
@@ -173,7 +189,9 @@ jobs:
               # test_server_args_docs_coverage.py diffs these against the CLI.
               - "docs/docs/advanced_features/server_arguments.mdx"
               - "docs/docs/advanced_features/server_arguments_undocumented.txt"
-              # test_serve_backends.py parses the generated Cookbook commands.
+            # Gates the cli-test-cpu lane alone: only the cli group's CPU tests read these
+            # files, and server_args_docs would run all of base-a-test-cpu for them.
+            cookbook_commands:
               - "python/sglang/cli/_commands/**"
             simulator:
               - ".github/workflows/pr-test-extra.yml"
@@ -181,7 +199,11 @@ jobs:
               - ".github/workflows/_pr-test-simulator-gpu.yml"
               - "benchmark/simulator/**/!(*.md)"
               - "tools/sglang-simulator/**/!(*.md)"
-            multimodal_gen:
+            # LLaDA's text encoder uses SRT Req and ScheduleBatch. Other observability
+            # changes (e.g. tracing and HTTP metrics) still need the server suites.
+            diffusion_metrics:
+              - "python/sglang/srt/observability/{metrics_collector,req_time_stats,utils}.py"
+            multimodal_gen_gpu: &multimodal_gen_gpu
               - ".github/actions/**"
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-check-changes.yml"
@@ -197,10 +219,13 @@ jobs:
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
               - *shared_media
+              - *diffusion_srt_models
               - *diffusion_kernel_paths
-              - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
               - *cli_source
+            multimodal_gen:
+              - *multimodal_gen_gpu
+              - "test/registered/unit/diffusion/**"
             # the server suites do not import agent skills or the ComfyUI plugin
             multimodal_gen_server:
               - ".github/actions/**"
@@ -224,8 +249,8 @@ jobs:
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
               - *shared_media
+              - *diffusion_srt_models
               - *diffusion_kernel_paths
-              - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
               - *cli_source
             diffusion_sm103:
@@ -253,14 +278,17 @@ jobs:
               - "python/sglang/kernels/aot/**/!(*.md|THIRDPARTYNOTICES.txt|LICENSE)"
 
       # paths-filter counts both sides of renames and reads the current PR on reruns
-      - name: Scope kernel suite to diffusion
+      - name: Scope diffusion and kernel suites
         id: scope
         if: >-
           github.event_name == 'pull_request_target' && !inputs.git_ref &&
-          steps.filter.outputs.diffusion_kernel_paths == 'true' &&
-          steps.filter.outputs.shared_diffusion_kernel == 'false' &&
-          steps.filter.outputs.diffusion_kernel_paths_count == steps.filter.outputs.all_paths_count
+          ((steps.filter.outputs.diffusion_kernel_paths == 'true' &&
+            steps.filter.outputs.shared_diffusion_kernel == 'false' &&
+            steps.filter.outputs.diffusion_kernel_paths_count == steps.filter.outputs.all_paths_count) ||
+           (github.base_ref == 'main' && steps.filter.outputs.diffusion_metrics == 'true' &&
+            steps.filter.outputs.diffusion_metrics_count == steps.filter.outputs.multimodal_gen_gpu_count))
         env:
+          METRICS: ${{ steps.filter.outputs.diffusion_metrics }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -270,5 +298,9 @@ jobs:
           if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
             jq -e --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
               '.base.sha == $base and .head.sha == $head and (.changed_files > 0 and .changed_files < 3000)' >/dev/null; then
-            echo "diffusion_kernel_only=true" >> "$GITHUB_OUTPUT"
+            if [[ "$METRICS" == true ]]; then
+              echo "diffusion_metrics_only=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "diffusion_kernel_only=true" >> "$GITHUB_OUTPUT"
+            fi
           fi

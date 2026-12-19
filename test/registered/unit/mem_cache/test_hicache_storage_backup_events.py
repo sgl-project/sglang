@@ -47,46 +47,56 @@ class _Backend:
         }
 
 
-def _controller(backend):
+class _Controller(HybridCacheController):
     """A bare HybridCacheController: the backup writer and its queues, without
     host pools or storage threads."""
-    controller = object.__new__(HybridCacheController)
-    controller.storage_backend = backend
-    controller.storage_config = SimpleNamespace(is_storage_writer=True)
-    controller.storage_stop_event = threading.Event()
-    controller.page_size = _PAGE_SIZE
-    controller.page_set_func = lambda keys, host_indices, extra_info: True
-    for name in (
-        "backup_queue",
-        "prefetch_hit_queue",
-        "ack_prefetch_queue",
-        "ack_backup_queue",
-        "host_mem_release_queue",
-    ):
-        setattr(controller, name, Queue())
-    controller.extra_host_mem_release_queues = {}
-    return controller
+
+    def __init__(self, backend):
+        self.storage_backend = backend
+        self.storage_config = SimpleNamespace(is_storage_writer=True)
+        self.storage_stop_event = threading.Event()
+        self.page_size = _PAGE_SIZE
+        self.page_set_func = lambda keys, host_indices, extra_info: True
+        for name in (
+            "backup_queue",
+            "prefetch_hit_queue",
+            "ack_prefetch_queue",
+            "ack_backup_queue",
+            "host_mem_release_queue",
+        ):
+            setattr(self, name, Queue())
+        self.extra_host_mem_release_queues = {}
+
+
+class _Cache(UnifiedRadixCache):
+    """A bare cache-mode UnifiedRadixCache on one rank, its tree core and host
+    lock release recorded in ``calls``."""
+
+    def __init__(self, controller, calls, pp_size, storage_event_reducer):
+        self.cache_controller = controller
+        self.host_memory_mode = "cache"
+        self.buffer_pipeline = None
+        self.pp_size = pp_size
+        self._storage_event_reducer = storage_event_reducer
+        self.ongoing_backup = {}
+        self._backup_requested_tokens = {}
+        self.tree_core = calls.tree_core
+        self.dec_host_lock_ref = calls.dec_host_lock_ref
+        self._all_reduce = mock.MagicMock()
 
 
 def _cache(backend=None, *, pp_size=1, launch_time_publisher=False):
     """A bare cache-mode UnifiedRadixCache on one rank. ``calls`` records the
     announcement and the host lock release in order."""
-    cache = object.__new__(UnifiedRadixCache)
-    cache.cache_controller = _controller(backend or _Backend())
-    cache.host_memory_mode = "cache"
-    cache.buffer_pipeline = None
-    cache.pp_size = pp_size
-    # init_hicache builds the reducer only for a launch-time publisher.
-    cache._storage_event_reducer = (
-        StorageEventReducer(1) if launch_time_publisher else None
-    )
-    cache.ongoing_backup = {}
-    cache._backup_requested_tokens = {}
     calls = mock.MagicMock()
     calls.tree_core.page_size = _PAGE_SIZE
-    cache.tree_core = calls.tree_core
-    cache.dec_host_lock_ref = calls.dec_host_lock_ref
-    cache._all_reduce = mock.MagicMock()
+    cache = _Cache(
+        _Controller(backend or _Backend()),
+        calls,
+        pp_size,
+        # init_hicache builds the reducer only for a launch-time publisher.
+        StorageEventReducer(1) if launch_time_publisher else None,
+    )
     return cache, calls
 
 
