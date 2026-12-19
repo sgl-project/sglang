@@ -17,8 +17,9 @@ _MAX_THREAD_N = 256
 
 
 @cache_once
-def _jit_gptq_marlin_module(dtype: torch.dtype) -> Module:
-    args = make_cpp_args(dtype)
+def _jit_gptq_marlin_module(dtype: torch.dtype, b_q_type_id: int) -> Module:
+    # Instantiate only the weight type used by this checkpoint.
+    args = make_cpp_args(dtype, b_q_type_id)
     return load_jit(
         "gptq_marlin",
         *args,
@@ -95,7 +96,7 @@ def gptq_marlin_gemm(
     g_idx_t = _or_empty(g_idx, device, torch.int32)
     perm_t = _or_empty(perm, device, torch.int32)
 
-    module = _jit_gptq_marlin_module(a.dtype)
+    module = _jit_gptq_marlin_module(a.dtype, b_q_type.id)
     module.gptq_marlin_gemm(
         a,
         b_q_weight,
@@ -108,7 +109,6 @@ def gptq_marlin_gemm(
         c_tmp,
         a_tmp,
         workspace,
-        b_q_type.id,
         is_k_full,
         use_atomic_add,
         use_fp32_reduce,
