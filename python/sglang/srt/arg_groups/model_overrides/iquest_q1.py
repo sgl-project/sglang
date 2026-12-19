@@ -16,10 +16,31 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
         cfg.prefill_attention_backend,
         cfg.decode_attention_backend,
     )
-    if any(backend not in (None, "fa3") for backend in requested):
+    npu = cfg.device == "npu"
+    allowed = (None, "ascend") if npu else (None, "fa3")
+    default_backend = "ascend" if npu else "fa3"
+    if npu:
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        if cfg.speculative_algorithm is not None:
+            raise ValueError("IQuestQ1 Ascend LSE does not support speculative decoding yet.")
+        # Explicit graph backend settings outrank the disable flags, so judge
+        # the resolved per-phase backends. Resolved before model overrides.
+        graph = cfg.cuda_graph_config
+        if (
+            graph.decode.backend != Backend.DISABLED
+            or graph.prefill.backend != Backend.DISABLED
+        ):
+            raise ValueError(
+                "IQuestQ1 Ascend LSE requires disabled CUDA graphs on both phases: "
+                "pass --disable-decode-cuda-graph and --disable-prefill-cuda-graph, "
+                "or --cuda-graph-backend-decode=disabled "
+                "--cuda-graph-backend-prefill=disabled."
+            )
+    if any(backend not in allowed for backend in requested):
         raise ValueError(
             "IQuestQ1 applies its attention sink from the softmax LSE and "
-            "requires FA3 attention for both prefill and decode."
+            "requires Ascend on NPU or FA3 on CUDA for both prefill and decode."
         )
     if cfg.speculative_algorithm is not None:
         if cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN"):
@@ -40,10 +61,10 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
         raise ValueError("IQuest Q1 does not support pipeline parallelism.")
     overrides = {}
     if is_attention_backend_not_set(cfg):
-        overrides["attention_backend"] = "fa3"
+        overrides["attention_backend"] = default_backend
         return overrides
     if cfg.attention_backend is None and cfg.prefill_attention_backend is None:
-        overrides["prefill_attention_backend"] = "fa3"
+        overrides["prefill_attention_backend"] = default_backend
     if cfg.attention_backend is None and cfg.decode_attention_backend is None:
-        overrides["decode_attention_backend"] = "fa3"
+        overrides["decode_attention_backend"] = default_backend
     return overrides
