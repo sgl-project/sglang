@@ -1721,7 +1721,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (
             self._draft_worker is not None
-            and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
+            and envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.get()
         ):
             self._init_post_verify_graphs()
 

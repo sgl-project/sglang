@@ -107,8 +107,10 @@ from sglang.srt.speculative.dflash_utils import (
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
+    is_dmtp_draft_config,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     CorrectorDraftSampler,
@@ -601,6 +603,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _aux_pending: bool = False
     _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
+    _verify_epilogue: Optional[DFlashVerifyEpilogue] = None
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -999,6 +1002,58 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._init_verify_planner()
         self._fused_select = self._maybe_build_fused_select()
 
+    def _can_capture_kda_commit(self, backend) -> bool:
+        if not (
+            self._need_mamba_verify_commit
+            and envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.get()
+            and self.block_size > 1
+        ):
+            return False
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+
+        if isinstance(backend, HybridAttnBackend):
+            backend = backend.target_verify_backend()
+        return (
+            isinstance(backend, HybridLinearAttnBackend)
+            and backend.linear_attn_backend.state_pool.replayssm_is_kda
+        )
+
+    def _maybe_build_verify_epilogue(self) -> Optional[DFlashVerifyEpilogue]:
+        target_runner = self.target_worker.model_runner
+        decode_graph = get_exec().graph.cuda_graph_config.decode
+        if not (
+            envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE.get()
+            and is_cuda()
+            and not is_dmtp_draft_config(self.draft_model_runner.model_config.hf_config)
+            and decode_graph.backend == Backend.FULL
+            and self._use_triton_accept_bonus
+            and get_parallel().pp_size == 1
+            and target_runner.decode_graph_runner_cls is None
+            and not get_parallel().attn_dp_enabled
+            and not self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
+            and SIMULATE_ACC_LEN <= 0
+        ):
+            return None
+        fold_kda = self._can_capture_kda_commit(target_runner.attn_backend)
+        epilogue = DFlashVerifyEpilogue(
+            max_bs=max(decode_graph.bs),
+            block_size=int(self.block_size),
+            device=self.device,
+            logits_processor=self._target_logits_processor,
+            fold_kda=fold_kda,
+            track_interval=(
+                mamba_track_grid(self.page_size)
+                if fold_kda and get_exec().mamba.enable_mamba_extra_buffer
+                else None
+            ),
+        )
+        target_runner.dflash_verify_epilogue = epilogue
+        target_runner.capture_tail_hooks.append(epilogue.capture_hook)
+        return epilogue
+
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
         compact) on DSpark's verify planner and target-verify executor. DFLASH
@@ -1150,6 +1205,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         processors[0].defer_verify_gather = True
         return processors[0]
 
+    def _can_fold_greedy_accept(self, verify: VerifyStep, layout) -> bool:
+        return (
+            self._verify_epilogue is not None
+            and layout is None
+            and verify.batch.sampling_info.facts.all_greedy
+            and self._can_skip_verify_logits(verify)
+            and (
+                self._verify_epilogue.track_interval is None
+                or self._verify_epilogue.track_interval
+                == mamba_track_grid(verify.batch.tree_cache.page_size)
+            )
+        )
+
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
         sampling_info = verify.batch.sampling_info
@@ -1273,6 +1341,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"{type(target_attn_backend).__name__} does not support; use "
                 "SGLANG_RAGGED_VERIFY_MODE=cap-accept or static."
             )
+        self._verify_epilogue = self._maybe_build_verify_epilogue()
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -4152,6 +4221,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
                 batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
+            verify_input.fold_greedy_accept = self._can_fold_greedy_accept(
+                verify, layout
+            )
             verify_forward_batch, _ = verify_input.prepare_for_verify(
                 batch,
                 self.target_worker,
@@ -4210,32 +4282,43 @@ class DFlashWorkerV2(BaseSpecWorker):
             host_tree=host_tree,
             barrier=self.target_worker.sampling_barrier,
         )
-        target_predict = None
-        sparse_support = None
-        if argmax_on_shard:
-            target_predict = target_lp.deferred_argmax(logits)
-        elif sparse_on_shard:
-            # Eligible batches edit no logits, so `logits` is the model's shard.
-            sparse_support = self._sparse_verify.support(
-                tp_group=get_parallel().tp_group,
-                logits_shard=logits,
-                max_top_k=draft_input.max_top_k,
-            )
-            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
-                target_predict = target_lp.deferred_argmax(logits).view(
-                    bs, int(self.block_size)
+        epilogue = self._verify_epilogue
+        if verify_input.replayed_greedy_accept:
+            assert epilogue is not None and can_run_cuda_graph
+            assert epilogue.captured(self.model_runner.decode_cuda_graph_runner.bs)
+            accept = epilogue.read_accept(bs, self._next_accept_bonus_buffers(bs))
+        else:
+            target_predict = None
+            sparse_support = None
+            if argmax_on_shard:
+                target_predict = target_lp.deferred_argmax(logits)
+            elif sparse_on_shard:
+                # Eligible batches edit no logits, so `logits` is the model's shard.
+                sparse_support = self._sparse_verify.support(
+                    tp_group=get_parallel().tp_group,
+                    logits_shard=logits,
+                    max_top_k=draft_input.max_top_k,
                 )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
-            sampling_info=info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-            sparse_support=sparse_support,
-        )
+                if (
+                    SIMULATE_ACC_LEN > 0
+                    and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+                ):
+                    target_predict = target_lp.deferred_argmax(logits).view(
+                        bs, int(self.block_size)
+                    )
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=None
+                if argmax_on_shard or sparse_on_shard
+                else logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                sparse_support=sparse_support,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard or sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
@@ -4266,7 +4349,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
 
-        if self._need_mamba_verify_commit:
+        # A planned graph may have fallen back. Only the actual replay
+        # of the committing variant takes ownership of this state update.
+        if self._need_mamba_verify_commit and not (
+            verify_input.replayed_greedy_accept and epilogue.fold_kda
+        ):
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
                 batch=batch,

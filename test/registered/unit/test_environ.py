@@ -31,7 +31,7 @@ NV_MEGA_RUNTIME_CHILDREN = (
     "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
     "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
     "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH",
-    "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
+    "SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH",
     "SGLANG_OPT_SPEC_RELAY_IN_PLACE",
     "SGLANG_OPT_FREEZE_ENV_READS",
     "SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED",
@@ -113,6 +113,21 @@ class TestEnvField(unittest.TestCase):
                     for name in NV_MEGA_RUNTIME_CHILDREN:
                         with self.subTest(master=enabled, child=name):
                             self.assertIs(self.env_fields[name].get(), enabled)
+
+    def test_spec_post_verify_legacy_name_and_precedence(self):
+        flag = envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH
+        with patch.dict(
+            os.environ, {"SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH": "1"}
+        ):
+            flag.clear()
+            with self.assertWarns(FutureWarning):
+                self.assertTrue(flag.get())
+            with flag.override(False):
+                self.assertFalse(flag.get())
+            flag.clear()
+            os.environ[flag.deprecated_name] = "invalid"
+            with self.assertWarns(FutureWarning), self.assertRaises(ValueError):
+                flag.get()
 
     def test_implicit_bool_raises(self):
         message = re.escape(

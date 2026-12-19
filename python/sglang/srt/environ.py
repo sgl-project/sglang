@@ -2023,10 +2023,11 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
-    # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
-    # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
-    SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    # EAGLE post-verify graphs and the optional DFLASH ReplaySSM-KDA
+    # commit in the greedy verify graph. Both follow the megakernel switch.
+    SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH = EnvBoolWithAlias(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+        deprecated_name="SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
     )
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
@@ -2053,7 +2054,7 @@ class Envs:
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
-    # SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.
+    # SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.
     SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
@@ -2126,6 +2127,9 @@ class Envs:
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
+    # Give eligible greedy DFLASH batches a target graph with acceptance.
+    # Set to 0 to capture only the ordinary verify graphs.
+    SGLANG_OPT_DFLASH_VERIFY_EPILOGUE = EnvBool(True)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
