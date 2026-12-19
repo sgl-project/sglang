@@ -320,10 +320,12 @@ def sglang_flash_attention_forward(
     self_attn: RadixAttention = attention_instances[module.layer_idx]
     if scaling is not None:
         self_attn.scaling = float(scaling)
-    hidden = query.shape[-2]
+    num_heads, seq_len = query.shape[1:3]
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
-    query, key, value = (x.reshape(hidden, -1) for x in (query, key, value))
-    return self_attn.forward(query, key, value, forward_batch=forward_batch), None
+    query, key, value = (x.reshape(seq_len, -1) for x in (query, key, value))
+    output = self_attn.forward(query, key, value, forward_batch=forward_batch)
+    # Transformers consumes [batch, sequence, heads, value_head_dim].
+    return output.unflatten(-1, (num_heads, -1)).unsqueeze(0), None
 
 
 ALL_ATTENTION_FUNCTIONS["sglang"] = sglang_flash_attention_forward
