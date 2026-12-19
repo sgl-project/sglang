@@ -405,10 +405,13 @@ class DeepSeekRecipeChatEncodingAdapter:
         ]
         return delta.content, calls
 
-    def _new_output_parser(
-        self, request: ChatCompletionRequest
-    ) -> DeepSeekRecipeOutputParser:
-        response_format = request.response_format
+    def starts_in_reasoning(self, request: ChatCompletionRequest) -> bool:
+        stage = self._parse_start(request)
+        return stage is not None and stage.starts_in_reasoning()
+
+    def _parse_start(self, request: ChatCompletionRequest) -> Any:
+        """recipe's ThinkingInitialStage for `request`'s output, None when the prompt
+        opens no thinking block."""
         continued = (
             _trailing_assistant_turn(
                 _null_content_as_empty(
@@ -423,13 +426,19 @@ class DeepSeekRecipeChatEncodingAdapter:
             if request.continue_final_message
             else None
         )
+        return self.deepseek_recipe.parse_start(
+            thinking=self._hooks.thinking_requested(request),
+            task=request.task,
+            continued=continued,
+        )
+
+    def _new_output_parser(
+        self, request: ChatCompletionRequest
+    ) -> DeepSeekRecipeOutputParser:
+        response_format = request.response_format
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
-            thinking_stage=self.deepseek_recipe.parse_start(
-                thinking=self._hooks.thinking_requested(request),
-                task=request.task,
-                continued=continued,
-            ),
+            thinking_stage=self._parse_start(request),
             parse_tool_calls=request.task is None
             and self._hooks.tool_call_parsing_active(request),
             parse_json_output=response_format is not None
