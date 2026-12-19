@@ -525,6 +525,33 @@ class TestBlockFp8AsMxfp8Linear(_LinearBackendCheck):
             with self.assertRaises(ValueError):
                 plain_layer.quant_method.apply(plain_layer, Mxfp8SwizzledInput(q, s))
 
+    @unittest.skipUnless(get_device_sm() >= 120, "Requires SM12x b12x MXFP8")
+    def test_sm12x_b12x_k_alignment_keeps_unaligned_k_on_triton(self):
+        raw_mm = getattr(fp8_utils, "_raw_flashinfer_mm_mxfp8", None)
+        if raw_mm is None or not raw_mm.is_backend_supported("b12x", get_device_sm()):
+            self.skipTest(f"FlashInfer b12x not supported on SM{get_device_sm()}")
+
+        torch.manual_seed(11)
+        with mock.patch.object(
+            fp8_utils,
+            "FP8_GEMM_RUNNER_BACKEND",
+            Fp8GemmRunnerBackend.FLASHINFER_CUTLASS,
+        ):
+            for k, expected_ready in ((288, False), (576, False), (256, True)):
+                with self.subTest(k=k):
+                    n = 256
+                    layer, w_dequant = self._build_layer(n, k)
+                    layer.quant_method.process_weights_after_loading(layer)
+                    self.assertTrue(layer.quant_method.block_fp8_as_mxfp8)
+                    self.assertEqual(layer.block_fp8_mxfp8_ready, expected_ready)
+                    self.assertEqual(
+                        hasattr(layer, "weight_scale_inv_swizzled"), expected_ready
+                    )
+                    x = torch.randn((8, k), device="cuda", dtype=torch.bfloat16) / 10
+                    out = layer.quant_method.apply(layer, x)
+                    ref = x.float() @ w_dequant.t()
+                    assert_output_close(self, out, ref, rtol=5e-2, atol=1e-1)
+
     def test_deepgemm_producer_flashinfer_layout(self):
         if "flashinfer_cutedsl" not in _block32_backends():
             self.skipTest(f"cutedsl not in SM{get_device_sm()} backend set")

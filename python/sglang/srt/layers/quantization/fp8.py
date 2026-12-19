@@ -64,6 +64,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
+    block_fp8_mxfp8_k_alignment,
     block_fp8_scale_to_e8m0_128,
     block_fp8_scale_to_mxfp8_e8m0,
     can_auto_enable_marlin_fp8,
@@ -1143,7 +1144,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # The model reads .weight / .weight_scale_inv directly.
             return
         n, k = layer.weight.shape
-        if k % 32 != 0:
+        if k % block_fp8_mxfp8_k_alignment(self.mxfp8_dense_backend) != 0:
             return
         try:
             scale_u8 = block_fp8_scale_to_mxfp8_e8m0(
