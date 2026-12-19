@@ -19,6 +19,14 @@ activation-scale mode a kernel implements (`act_scale`: `static`,
 outside the tuned domain use fallback rows. Row names are labels, not
 selectors.
 
+An optional `when` list shares a row's plan and tiles across selector
+alternatives. Each branch adds conditions to the common selectors without
+replacing them. Branches expand in file order. The first match wins.
+A scenario's `max_tokens` limits it to that many physical rows including
+padding. Larger batches continue to the next match. Every schedule ends
+with an unbounded row. Initialization binds all reachable variants and
+reserves workspace across both scenario and tile boundaries.
+
 Each row declares:
 
 - `base_gemm_rows`: `expert_major` or `route_major`;
@@ -30,6 +38,14 @@ An unbounded token rule ends that rank's ladder. `{ "sites": {} }` or no
 surviving rank rule uses launch defaults; a supplied site section must be
 complete. Invalid keys, tiles or shadowed ladders fail at loading, even in an
 unselected row.
+
+The optional `decode_down_a` list also applies to fallback rows. For a rank
+without an explicit token ladder, the first matching kernel family, rank
+range and local expert ceiling can reduce down-A `BLOCK_SIZE_N` through
+`max_tokens` physical rows. All other tile settings come from the selected
+row. An explicit token ladder always takes precedence. Initialization
+validates the resulting launch config when binding each applicable
+override, including phase wildcards and fallback rows.
 
 The plan determines which route views and buffers are consumed. Per-expert
 adapters have factors for each resident expert; shared-outer adapters share

@@ -22,6 +22,7 @@ from sglang.srt.lora.moe.plan import (
     FinalizeFamily,
     FinalizeSpec,
     MoePlan,
+    PlanSchedule,
     SelectedPlan,
     Site,
     _build_plan,
@@ -176,7 +177,7 @@ def _build_runner(plan, launch_config, base_gemm_rows: str, gpu, num_experts: in
     # Bind the same plan to both phases to isolate execution from selection.
     tiles = SimpleNamespace(config_for=lambda num_tokens: launch_config)
     selected = SelectedPlan(name="test", base_gemm_rows="test", plan=plan, tiles=tiles)
-    runner.plans = {Phase.PREFILL: selected, Phase.DECODE: selected}
+    runner.plans = dict.fromkeys(Phase, PlanSchedule((selected,)))
     return runner
 
 

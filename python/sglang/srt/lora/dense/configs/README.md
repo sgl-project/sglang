@@ -6,10 +6,19 @@ above selects `sm100`, and other devices select `default`.
 
 ## Selection and overrides
 
-Rows are tried in file order; the first compatible match wins. Selectors cover
-phase, layer kind, token count, pool rank and input/output widths. Put narrow
-rules before broad ones. A row name is only a label, not a selector. The
-windowed Inkling sink-down site cannot use an all-slots shrink.
+The first compatible entry in `rows` wins. Selectors cover phase, layer kind,
+token count, pool rank and input/output widths. Put narrow rules before broad
+ones. The windowed Inkling sink-down site cannot use an all-slots shrink.
+
+An optional `when` list groups alternative selectors under one name and spec.
+Each alternative inherits the outer selectors and expands in place. It cannot
+repeat an outer field or change the name or payload.
+
+The optional `overlaps` list uses the same first-match order and supports `when`.
+Each rule requires `kinds: ["linear"]` and an `overlap` of `none` or `a`. It
+applies only to a matched linear plan with overlap `none`, preserving the tile
+and reduction. Existing `a` and `ab_delta` plans and unmatched fallbacks stay
+unchanged. Both lists contribute token boundaries to the cache.
 
 `SGLANG_LORA_DENSE_CONFIG_DIR` can supply an override file for an architecture.
 Missing files or unmatched queries use the defaults in `../plan.py`. Tables

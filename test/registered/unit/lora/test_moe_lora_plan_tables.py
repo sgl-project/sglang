@@ -53,18 +53,71 @@ def _select(family, vendor, rank, *, shared=False, experts=256, act_scale="stati
     )
 
 
+def test_decode_down_a_override(override_table):
+    data, write = override_table
+
+    def width():
+        write()
+        row = _select("mxfp4", "marlin", 64, shared=True)[ep.Phase.DECODE]
+        return row.for_tokens(32).tiles.config_for(32).down_a["BLOCK_SIZE_N"]
+
+    data["decode_down_a"] = [
+        dict(family="per_row", max_rank=64, max_tokens=32, block_size_n=16)
+    ]
+    assert width() == 16
+    # The packaged per-expert row already has its own token ladder.
+    explicit = _select("mxfp4", "marlin", 64)[ep.Phase.DECODE]
+    assert explicit.for_tokens(8).tiles.bounds[:2] == (4, 16)
+    assert explicit.for_tokens(8).tiles.config_for(8).down_a["BLOCK_SIZE_N"] == 64
+    del data["decode_down_a"]
+    assert width() == 64
+
+
+def test_schedule_first_match_and_bounds(override_table):
+    data, write = override_table
+    row = next(
+        r for r in data["scenarios"] if r["name"] == "decode.shared.cutedsl_w4a16"
+    )
+    row["when"] = [{"max_tokens": n} for n in (8, 4, 32)]
+    row["tiles"] = [{"max_tokens": 16}, {"max_tokens": 48}, {}]
+    write()
+    schedule = _select("mxfp4", "cutedsl_w4a16", 16, shared=True)[ep.Phase.DECODE]
+    assert [p.max_tokens for p in schedule.variants] == [8, 32, None]
+    assert schedule.bounds == (8, 16, 32, 1 << 30)
+    assert [schedule.for_tokens(n) for n in (8, 9, 33)] == list(schedule.variants)
+
+
+def test_invalid_when(override_table):
+    data, write = override_table
+    row = next(
+        r for r in data["scenarios"] if r["name"] == "decode.shared.cutedsl_w4a16"
+    )
+    for clauses in (
+        [],
+        [{}],
+        [{"when": []}],
+        [{"layout": "shared"}],
+        [{"plan": {}}],
+        [{"unknown": 1}],
+    ):
+        row["when"] = clauses
+        write()
+        with pytest.raises(ValueError, match=r"decode.shared.cutedsl_w4a16.*when"):
+            ep._load_plans("sm100")
+
+
 def test_shared_decode_plan_respects_vendor_and_family():
     def row(family, vendor, experts=256):
         return _select(family, vendor, 16, shared=True, experts=experts)[
             ep.Phase.DECODE
-        ]
+        ].for_tokens(32)
 
     for family in ("nvfp4", "mxfp4", "fp8", "fp8_channel", "fp8_tensor", "mxfp8"):
         assert row(family, "marlin").name == "decode.shared.marlin", family
     assert row("fp8", "cutedsl").name == "decode.shared"
     assert row("nvfp4", "cutedsl_w4a16").name == "decode.shared.cutedsl_w4a16"
     wide = _select("nvfp4", "cutedsl_w4a16", 32, shared=True)[ep.Phase.DECODE]
-    assert wide.name == "decode.shared"
+    assert wide.for_tokens(32).name == "decode.shared"
     assert row("fp8", "marlin", experts=512).name == "decode.shared.marlin"
     for vendor in ("cutedsl", "triton"):
         large_fp8 = row("fp8", vendor, experts=512)
@@ -128,7 +181,9 @@ def test_invalid_unselected_rows_fail_at_load(override_table, defect):
     ],
 )
 def test_epilogue_selection(family, vendor, rank, scale_mode, fused):
-    prefill = _select(family, vendor, rank, act_scale=scale_mode)[ep.Phase.PREFILL]
+    prefill = _select(family, vendor, rank, act_scale=scale_mode)[
+        ep.Phase.PREFILL
+    ].for_tokens(32)
     assert prefill.name == (_EPILOGUE_ROW if fused else "prefill.per_expert")
     assert prefill.plan.down_b.family is (
         ep.BFamily.EPILOGUE if fused else ep.BFamily.GROUPED
@@ -139,12 +194,18 @@ def test_override_tables_may_set_a_rank_floor(override_table):
     data, write = override_table
     next(r for r in data["scenarios"] if r["name"] == _EPILOGUE_ROW)["min_rank"] = 16
     write()
-    assert _select("nvfp4", "cutedsl", 8)[ep.Phase.PREFILL].name == "prefill.per_expert"
-    assert _select("nvfp4", "cutedsl", 16)[ep.Phase.PREFILL].name == _EPILOGUE_ROW
+    assert (
+        _select("nvfp4", "cutedsl", 8)[ep.Phase.PREFILL].for_tokens(32).name
+        == "prefill.per_expert"
+    )
+    assert (
+        _select("nvfp4", "cutedsl", 16)[ep.Phase.PREFILL].for_tokens(32).name
+        == _EPILOGUE_ROW
+    )
 
 
 def test_epilogue_down_b_plans_need_the_bridge_and_own_the_delta():
-    plan = _select("nvfp4", "cutedsl", 16)[ep.Phase.PREFILL].plan
+    plan = _select("nvfp4", "cutedsl", 16)[ep.Phase.PREFILL].for_tokens(32).plan
     for late in (dict(down_overlap=ep.DownOverlap.DOWN_A), dict(down_b_into_base=True)):
         with pytest.raises(ValueError, match="epilogue down-B"):
             replace(plan, **late)

@@ -42,6 +42,7 @@ from sglang.srt.lora.moe.plan import (
     GateUpOverlap,
     MoeLoraLaunchConfig,
     MoePlan,
+    PlanSchedule,
     RouteBuilderFamily,
     RouteRequirement,
     SelectedPlan,
@@ -109,10 +110,12 @@ class MoeLoraBatch(msgspec.Struct, kw_only=True):
 
 def _log_selection(key: tuple, plans: Mapping, providers: Mapping) -> None:
     """Log each distinct selection (key, rows, providers, recipe) once per process."""
-    rows = tuple(
-        (phase.name.lower(), sel.name, sel.base_gemm_rows)
-        for phase, sel in plans.items()
-    )
+    rows = {
+        phase.name.lower(): [
+            (row.max_tokens, row.name, row.base_gemm_rows) for row in schedule.variants
+        ]
+        for phase, schedule in plans.items()
+    }
     provider_names = tuple(
         (base_rows, type(provider).__name__)
         for base_rows, provider in providers.items()
@@ -136,7 +139,7 @@ def _log_selection(key: tuple, plans: Mapping, providers: Mapping) -> None:
         recipe,
         "shared-outer" if is_shared_outer else "per-expert",
         physical_rank,
-        str({phase: f"{name} ({base_rows})" for phase, name, base_rows in rows}),
+        str(rows),
         str(dict(provider_names)),
     )
 
@@ -190,7 +193,7 @@ class MoeLoraRunner:
         self.is_gated = is_gated
         self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
         self.workspace = workspace if workspace is not None else LoraWorkspace()
-        self.plans: dict[Phase, SelectedPlan] = {}
+        self.plans: dict[Phase, PlanSchedule] = {}
         # The adapter pools' rank; None serves base-only forwards.
         self.physical_rank: int | None = None
         # (provider, plan, shape key, layout) of the last forward; the next repeats it.
@@ -234,6 +237,7 @@ class MoeLoraRunner:
             family, get_moe_runner_backend().value.removeprefix("lora_"), base_layer
         )
         plans = {}
+        variants = []
         base_rows = _BASE_ONLY_ROWS.values()
         if physical_rank is not None:
             architecture = architecture_for_capability(major)
@@ -261,15 +265,16 @@ class MoeLoraRunner:
                 vendor=vendor,
                 act_scale=act_scale,
             )
+            variants = [v for sel in plans.values() for v in sel.variants]
             # Shared finalizers hold the rank reduction in one tile, tested up to 256.
             if physical_rank > 256 and any(
                 sel.plan.finalize.family is not FinalizeFamily.MATERIALIZED
-                for sel in plans.values()
+                for sel in variants
             ):
                 raise ValueError(
                     f"the shared finalizes are capped at rank 256, got {physical_rank}"
                 )
-            base_rows = (sel.base_gemm_rows for sel in plans.values())
+            base_rows = (sel.base_gemm_rows for sel in variants)
         quant_infos: dict[type, object] = {}
         bound_providers: dict[type[MoeBaseProvider], MoeBaseProvider] = {}
         providers: dict[str, MoeBaseProvider] = {}
@@ -292,7 +297,7 @@ class MoeLoraRunner:
             swiglu_limit=config.swiglu_limit,
             workspace=workspace,
         )
-        for sel in plans.values():
+        for sel in variants:
             runner.validate_plan(sel.plan, base_gemm_rows=sel.base_gemm_rows)
             if _epilogue_down_b(sel.plan):
                 runner.providers[sel.base_gemm_rows].enable_epilogue_down_lora(
@@ -381,17 +386,15 @@ class MoeLoraRunner:
         from sglang.srt.layers.moe.topk import TopKOutputChecker
 
         phase = Phase.PREFILL if batch.is_prefill else Phase.DECODE
-        selected = self.plans[phase]
-        launch_config = selected.tiles.config_for(
-            dispatch_output.hidden_states.shape[0]
-        )
+        num_tokens = dispatch_output.hidden_states.shape[0]
+        selected = self.plans[phase].for_tokens(num_tokens)
+        launch_config = selected.tiles.config_for(num_tokens)
 
         provider = self.providers[selected.base_gemm_rows]
         hidden_states = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
         assert TopKOutputChecker.format_is_standard(topk_output)
 
-        num_tokens = hidden_states.shape[0]
         if (
             batch.token_lora_mapping.ndim != 1
             or batch.token_lora_mapping.shape[0] != num_tokens
@@ -564,7 +567,8 @@ class MoeLoraRunner:
     ) -> int:
         """Stage-slab bytes of one layer forward at this shape."""
         phase = Phase.PREFILL if is_prefill else Phase.DECODE
-        selected = self.plans.get(phase)
+        schedule = self.plans.get(phase)
+        selected = schedule.for_tokens(num_tokens) if schedule is not None else None
         rows = _BASE_ONLY_ROWS[phase] if selected is None else selected.base_gemm_rows
         rank = self.physical_rank or 0
         return self._stage_layout(
@@ -584,7 +588,7 @@ class MoeLoraRunner:
         selected = self.plans.get(Phase.PREFILL if is_prefill else Phase.DECODE)
         candidates = [max_tokens]
         if selected is not None:
-            candidates.extend(b for b in selected.tiles.bounds if 0 < b < max_tokens)
+            candidates.extend(b for b in selected.bounds if 0 < b < max_tokens)
         return max(
             self.required_slab_bytes(n, is_prefill=is_prefill, max_loras=max_loras)
             for n in candidates

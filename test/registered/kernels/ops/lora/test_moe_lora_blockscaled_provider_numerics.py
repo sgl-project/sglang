@@ -18,6 +18,7 @@ from sglang.srt.lora.moe.plan import (
     BFamily,
     BSpec,
     DownOverlap,
+    PlanSchedule,
     SelectedPlan,
     Site,
     resolve_plans,
@@ -198,7 +199,9 @@ def _adapters(rand, slots: int, rank: int, outer: int = _E) -> tuple:
     )
 
 
-def _runner(family: str, quant_info, phase: Phase, rank: int, shared_outer=False):
+def _runner(
+    family: str, quant_info, phase: Phase, rank: int, tokens: int, shared_outer=False
+):
     quant_family, act_scale = _family_and_mode(family)
     selected = resolve_plans(
         architecture="sm100",
@@ -210,7 +213,7 @@ def _runner(family: str, quant_info, phase: Phase, rank: int, shared_outer=False
         quant_family=quant_family,
         vendor="cutedsl",
         act_scale=act_scale,
-    )[phase]
+    )[phase].for_tokens(tokens)
     rows = selected.base_gemm_rows
     provider = select_provider_cls(rows, quant_family, "cutedsl")(quant_info)
     runner = MoeLoraRunner(
@@ -223,7 +226,7 @@ def _runner(family: str, quant_info, phase: Phase, rank: int, shared_outer=False
     down_b = selected.plan.down_b
     if down_b is not None and down_b.family is BFamily.EPILOGUE:
         provider.enable_epilogue_down_lora(rank)
-    runner.plans = {phase: selected}
+    runner.plans = {phase: PlanSchedule((selected,))}
     return selected, runner
 
 
@@ -263,7 +266,8 @@ def _forward(runner: MoeLoraRunner, dispatch, batch: MoeLoraBatch, plan=None):
     runner.workspace.routes.clear()
     if plan is not None:
         phase = Phase.PREFILL if batch.is_prefill else Phase.DECODE
-        runner.plans = {phase: replace(runner.plans[phase], plan=plan)}
+        selected = runner.plans[phase].for_tokens(dispatch.hidden_states.shape[0])
+        runner.plans = {phase: PlanSchedule((replace(selected, plan=plan),))}
     with get_context().override_server_args():
         out = runner.run(dispatch, batch).hidden_states
     torch.cuda.synchronize()
@@ -362,7 +366,9 @@ def test_blockscaled_shared_outer_decode_matches_reference(monkeypatch, family):
     g, rand = _seeded(29)
     tokens, slots, rank = 8, 2, 16
     quant_info, *quant = _quant_info(family, rand(_E, 2 * _I, _H), rand(_E, _H, _I))
-    selected, runner = _runner(family, quant_info, phase, rank, shared_outer=True)
+    selected, runner = _runner(
+        family, quant_info, phase, rank, tokens, shared_outer=True
+    )
     assert selected.name == "decode.shared"
     hidden = rand(tokens, _H, scale=0.5)
     topk_ids = _topk(g, tokens)
@@ -444,7 +450,7 @@ def test_blockscaled_per_expert_per_token_plans_match_reference(monkeypatch, pha
             e4m3_max=256, err_mode="MSE", err_use_fast_math=True
         )
     quant_info = struct_replace(quant_info, recipe=recipe)
-    selected, runner = _runner("nvfp4_pt", quant_info, phase, rank)
+    selected, runner = _runner("nvfp4_pt", quant_info, phase, rank, tokens)
     assert not runner.providers[selected.base_gemm_rows].routes_beside_base
     assert selected.name == (
         "decode.per_expert" if decode else "prefill.per_expert.cutedsl_blockscaled"
@@ -568,7 +574,7 @@ def test_mxfp4_prefill_down_b_in_the_epilogue(monkeypatch):
     tokens, rank = 40, 8
     quant_info, *quant = _quant_info("mxfp4", rand(_E, 2 * _I, _H), rand(_E, _H, _I))
     phase = Phase.PREFILL
-    selected, runner = _runner("mxfp4", quant_info, phase, rank)
+    selected, runner = _runner("mxfp4", quant_info, phase, rank, tokens)
     assert selected.plan.down_b.family is BFamily.EPILOGUE
     separate_plan = _down_b_plan(selected, BFamily.GROUPED)
     hidden, topk_ids = rand(tokens, _H, scale=0.5), _topk(g, tokens)
@@ -660,7 +666,7 @@ def test_fused_static_epilogue_plan_at_the_checkpoint_scale_extremes(monkeypatch
         source_scales.view(torch.uint8), original_scales.view(torch.uint8)
     )
 
-    selected = runner.plans[phase]
+    selected = runner.plans[phase].for_tokens(tokens)
     assert selected.name == "prefill.per_expert.cutedsl_blockscaled"
     assert selected.plan.down_b.family is BFamily.EPILOGUE
     # The packaged prefill.per_expert row's separate down-B, same tiles.
