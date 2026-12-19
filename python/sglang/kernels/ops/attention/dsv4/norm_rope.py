@@ -8,6 +8,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip, is_xpu
 
 from .kv_layout import KVLayout
@@ -28,7 +29,10 @@ def _jit_fused_rope_module():
         make_name("fused_rope"),
         *args,
         cuda_files=["deepseek_v4/rope.cuh"],
-        cuda_wrappers=[("forward", f"FusedQKRopeKernel<{args}>::forward")],
+        cuda_wrappers=[
+            ("forward", f"FusedQKRopeKernel<{args}>::forward"),
+            ("forward_vec", f"FusedQKRopeKernel<{args}>::forward_vec"),
+        ],
     )
 
 
@@ -167,7 +171,10 @@ def fused_rope_inplace(
 
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2).contiguous()
     module = _jit_fused_rope_module()
-    module.forward(q, k, freqs_real, positions, inverse)
+    if envs.SGLANG_OPT_DSV4_ROPE_VEC.get():
+        module.forward_vec(q, k, freqs_real, positions, inverse)
+    else:
+        module.forward(q, k, freqs_real, positions, inverse)
 
 
 def fused_norm_rope_inplace(

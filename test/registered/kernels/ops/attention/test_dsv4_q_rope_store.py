@@ -1,3 +1,4 @@
+import itertools
 import unittest
 
 import torch
@@ -7,11 +8,12 @@ from sglang.kernels.ops.attention.dsv4.norm_rope import (
     fused_q_norm_rope,
     fused_rope_inplace,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # gfx950: fused_q_norm_rope's HIP operation order matches the batched RoPE DeepseekV4 turns on
 register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
@@ -100,6 +102,86 @@ class TestQRopeStore(CustomTestCase):
 
     def test_large_prefill_graph_replay(self):
         self._check_graph_replay(4097)
+
+    def test_vector_rope_matches_warp_rope(self):
+        if is_hip():
+            self.skipTest("SGLANG_OPT_DSV4_ROPE_VEC only switches the CUDA kernel")
+        torch.manual_seed(911)
+        freqs = torch.polar(
+            torch.ones(8192, 32, device="cuda"), torch.randn(8192, 32, device="cuda")
+        )
+        # Exercise the small warp fallback, both uint4 schedules, and on
+        # SM100+ both wide schedules including a partial final block.
+        cases = itertools.product(
+            (6, 100, 257, 768, 769, 1008, 1009),
+            (False, True),
+            (torch.int32, torch.int64),
+            (False, True),
+        )
+        for rows, inverse, dtype, with_k in cases:
+            with self.subTest(rows=rows, inverse=inverse, dtype=dtype, with_k=with_k):
+                q_base = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
+                k_base = torch.randn(rows, 1, 512, device="cuda", dtype=torch.bfloat16)
+                expected_q, expected_k = q_base.clone(), k_base.clone()
+                positions = torch.randint(0, 8192, (rows,), device="cuda", dtype=dtype)
+                with envs.SGLANG_OPT_DSV4_ROPE_VEC.override(False):
+                    fused_rope_inplace(
+                        expected_q[..., 448:],
+                        expected_k[..., 448:] if with_k else None,
+                        freqs,
+                        positions,
+                        inverse,
+                    )
+                with envs.SGLANG_OPT_DSV4_ROPE_VEC.override(True):
+                    fused_rope_inplace(
+                        q_base[..., 448:],
+                        k_base[..., 448:] if with_k else None,
+                        freqs,
+                        positions,
+                        inverse,
+                    )
+                self.assertTrue(
+                    torch.equal(q_base.view(torch.int16), expected_q.view(torch.int16))
+                )
+                self.assertTrue(
+                    torch.equal(k_base.view(torch.int16), expected_k.view(torch.int16))
+                )
+
+    def test_vector_rope_unaligned_heads_fall_back(self):
+        if is_hip():
+            self.skipTest("SGLANG_OPT_DSV4_ROPE_VEC only switches the CUDA kernel")
+        torch.manual_seed(911)
+        freqs = torch.polar(
+            torch.ones(8192, 32, device="cuda"), torch.randn(8192, 32, device="cuda")
+        )
+        # A 132-byte stride requires the warp kernel. A 144-byte stride
+        # or 16-byte base offset allows uint4 but excludes 256-bit accesses.
+        positions = torch.randint(0, 8192, (1008,), device="cuda")
+        for on_k, (width, offset) in itertools.product(
+            (False, True), ((66, 0), (72, 0), (80, 8))
+        ):
+            with self.subTest(on_k=on_k, width=width, offset=offset):
+                q = torch.randn(
+                    1008, 64, 64 if on_k else width, device="cuda", dtype=torch.bfloat16
+                )
+                k = torch.randn(
+                    1008, 1, width if on_k else 64, device="cuda", dtype=torch.bfloat16
+                )
+                expected_q, expected_k = q.clone(), k.clone()
+                for enabled, a, b in ((False, expected_q, expected_k), (True, q, k)):
+                    with envs.SGLANG_OPT_DSV4_ROPE_VEC.override(enabled):
+                        fused_rope_inplace(
+                            a[..., :64] if on_k else a[..., offset : offset + 64],
+                            b[..., offset : offset + 64] if on_k else b[..., :64],
+                            freqs,
+                            positions,
+                        )
+                self.assertTrue(
+                    torch.equal(q.view(torch.int16), expected_q.view(torch.int16))
+                )
+                self.assertTrue(
+                    torch.equal(k.view(torch.int16), expected_k.view(torch.int16))
+                )
 
 
 if __name__ == "__main__":
