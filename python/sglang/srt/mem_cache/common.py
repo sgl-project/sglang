@@ -472,6 +472,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if trims_inflight_sampled_tail(tree_cache):
+        owned_kv_len = drop_inflight_sampled_tail(req, owned_kv_len)
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -509,6 +511,32 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     req.kv.mark_kv_released()
 
 
+def drop_inflight_sampled_tail(req: Req, kv_len: int) -> int:
+    """Under the overlap scheduler, a request that stops on its last sampled
+    token still runs one more decode row, which forwards that token; so does a
+    length finish in a loop that does not skip a finishing decode (PD decode).
+    Without overlap its KV is never computed and the next turn prefills it.
+    Leave it out of what the request keeps, so later turns read the same KV
+    under either scheduler. Spec decoding commits whole
+    verified runs and keeps its own. Callers check trims_inflight_sampled_tail."""
+    if (
+        not req.finished_len
+        or req.finished_len != len(req.output_ids)
+        or kv_len != len(req.origin_input_ids) + req.finished_len
+        or get_spec().speculative_algorithm is not None
+    ):
+        return kv_len
+    return kv_len - 1
+
+
+def trims_inflight_sampled_tail(tree_cache: BasePrefixCache) -> bool:
+    """Whether release may leave out (and free) the slot the in-flight decode row
+    still writes. Not for mamba trees, whose recurrent state cannot give back one
+    token, nor for caches whose loads into a freed slot are not ordered behind
+    the forward stream."""
+    return not tree_cache.supports_mamba() and tree_cache.fences_loads_behind_forward
+
+
 def _release_overallocated_kv_indices(
     req: Req, start_p: int, end_p: int, tree_cache: BasePrefixCache
 ) -> None:
@@ -525,10 +553,18 @@ def _release_overallocated_kv_indices(
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
     ):
         # A stop landing before the last committed token does the same, via
-        # effective_kv_committed_len().
-        assert start_p == end_p or (
-            req.finished_len is not None
-            and len(req.origin_input_ids) + req.finished_len < req.kv.kv_committed_len
+        # effective_kv_committed_len(), and so does a finish whose last token the
+        # overlap scheduler's next decode row forwarded (drop_inflight_sampled_tail
+        # then starts the free one token early).
+        finished_end = (
+            None
+            if req.finished_len is None
+            else len(req.origin_input_ids) + req.finished_len
+        )
+        assert (
+            start_p == end_p
+            or (finished_end is not None and finished_end < req.kv.kv_committed_len)
+            or (finished_end == req.kv.kv_committed_len and start_p == finished_end - 1)
         ), (
             f"Unexpected overallocated KV cache, {req.kv.kv_committed_len=}, {req.kv.kv_allocated_len=}"
         )

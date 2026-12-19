@@ -38,6 +38,7 @@ from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
     allocate_distinct_stream,
+    copy_pp_prefill_result_to_host,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
     pp_output_rows_to_host,
@@ -199,6 +200,8 @@ class SchedulerPPMixin:
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
     _pp_layout_launch_seq: int = 0
+    # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
+    _pp_prefill_result_async_d2h: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -273,11 +276,8 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
-                exchange_outputs_before_forward = _pp_exchange_outputs_before_forward(
-                    cur_batch=cur_batch,
-                    spec_relay=self._pp_spec_relay,
-                    is_last_rank=self.pp_group.is_last_rank,
-                    async_batch_depth=get_parallel().pp_async_batch_depth,
+                exchange_outputs_before_forward = (
+                    self._pp_should_exchange_outputs_before_forward(cur_batch)
                 )
                 if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -974,6 +974,12 @@ class SchedulerPPMixin:
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
         )
+        self._pp_prefill_result_async_d2h = (
+            envs.SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().pp_size > 1
+            and str(self.device).startswith("cuda")
+        )
 
         self.send_req_work = []
         self.send_proxy_work = []
@@ -1479,6 +1485,20 @@ class SchedulerPPMixin:
         )
         d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         return None, batch_result, d2h_event
+
+    def _pp_should_exchange_outputs_before_forward(
+        self: Scheduler,
+        cur_batch: Optional[ScheduleBatch],
+    ) -> bool:
+        return _pp_exchange_outputs_before_forward(
+            cur_batch=cur_batch,
+            spec_relay=self._pp_spec_relay,
+            is_last_rank=self.pp_group.is_last_rank,
+            async_batch_depth=get_parallel().pp_async_batch_depth,
+        )
+
+    def _pp_output_copy_waits_schedule_stream(self: Scheduler) -> bool:
+        return True
 
     def _pp_result_done_event(
         self: Scheduler,
@@ -2082,12 +2102,16 @@ class SchedulerPPMixin:
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
             with self.copy_stream_ctx:
-                self.copy_stream.wait_stream(self.schedule_stream)
+                if self._pp_output_copy_waits_schedule_stream():
+                    self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:
                     self.copy_stream.wait_event(output_recv_event)
                 batch_result = self._pp_prep_batch_result(
                     target, mb_metadata[next_mb_id], next_pp_outputs
                 )
+                if self._pp_prefill_result_async_d2h:
+                    # Before the result event, so its synchronize covers the copies.
+                    copy_pp_prefill_result_to_host(batch_result)
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None
