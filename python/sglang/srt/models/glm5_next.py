@@ -982,6 +982,9 @@ class Glm5NextLinearAttention(nn.Module):
         fused_onorm = (
             forward_batch.forward_mode.is_decode()
             and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
+        ) or (
+            self._kda_fused_decode_max_tokens > 0
+            and forward_batch.forward_mode.is_target_verify()
         )
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
