@@ -1,11 +1,14 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
+    LogitsProcessorOutput,
     lm_head_vp_max_rows_for_group,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -34,6 +37,62 @@ class _FakeGroup:
 
 
 class TestRowAllToAll(CustomTestCase):
+    def test_dspark_verify_fallback_exchanges_active_and_idle_rows(self):
+        from sglang.srt.speculative.dspark_components import dspark_vp_shard
+
+        world, bucket, gamma, width = 2, 3, 2, 4
+        slots, vocab = gamma + 1, world * width - 1
+        target = torch.arange(world * bucket * slots * world * width).reshape(
+            world, bucket, slots, world * width
+        )
+        draft = -target[:, :, :gamma] - 1
+        target_sends = target.flatten(0, 2).float().split(width, dim=1)
+        draft_sends = draft.flatten(0, 2).float().split(width, dim=1)
+
+        for rank, bs in enumerate((0, 2)):
+            exchanges = iter((target_sends, draft_sends))
+
+            def exchange(output, input):
+                sends = next(exchanges)
+                torch.testing.assert_close(input, sends[rank].reshape(-1))
+                _FakeGroup(rank, sends).all_to_all_single(output, input)
+
+            group = SimpleNamespace(world_size=world, all_to_all_single=exchange)
+            output = LogitsProcessorOutput(
+                next_token_logits=target_sends[rank],
+                next_token_logits_layout=LogitsLayout(
+                    kind="vocab",
+                    group="lm_head_vp",
+                    vocab=VocabSlice(
+                        start=rank * width, valid=width - rank, vocab_size=vocab
+                    ),
+                    local_rows=bucket * slots,
+                ),
+            )
+            with (
+                patch.object(LogitsLayout, "process_group", return_value=group),
+                patch.object(
+                    dspark_vp_shard, "vp_group_verify_plan", return_value=(False, True)
+                ),
+            ):
+                sharded, full = dspark_vp_shard.resolve_verify_shards(
+                    group,
+                    output,
+                    draft_sends[rank].reshape(world * bucket, gamma, width),
+                    bs=bs,
+                    slots=slots,
+                    draft_vocab_size=vocab,
+                    can_accept=False,
+                    need_full_draft=bool(bs),
+                )
+            self.assertFalse(sharded)
+            self.assertIsNone(next(exchanges, None))
+            torch.testing.assert_close(full, draft[rank, :bs, :, :vocab].float())
+            torch.testing.assert_close(
+                output.next_token_logits,
+                target[rank, :bs, :, :vocab].reshape(bs * slots, vocab).float(),
+            )
+
     def test_returns_each_rank_its_own_rows_over_the_full_vocab(self):
         world, max_rows, shard, vocab = 4, 5, 8, 30
         local_rows = [5, 2, 0, 4]
@@ -57,6 +116,42 @@ class TestRowAllToAll(CustomTestCase):
                     expected = softcap * torch.tanh(expected / softcap)
                 self.assertEqual(out.dtype, torch.float32)
                 torch.testing.assert_close(out, expected)
+
+
+class TestReplayLogits(CustomTestCase):
+    def test_trim_preserves_peer_rows_until_materialization(self):
+        sends = [torch.arange(16).reshape(8, 2).float() + offset for offset in (0, 100)]
+        for rank, rows in enumerate((0, 3)):
+            output = LogitsProcessorOutput(
+                next_token_logits=sends[rank],
+                hidden_states=torch.ones(4, 2),
+                next_token_logits_layout=LogitsLayout(
+                    kind="vocab",
+                    group="lm_head_vp",
+                    vocab=VocabSlice(start=rank * 2, valid=2, vocab_size=4),
+                    local_rows=4,
+                ),
+            )
+            replay = output.trim_to_batch(rows, is_dllm=False)
+            self.assertEqual(replay.hidden_states.shape[0], rows)
+            self.assertIs(replay.next_token_logits, sends[rank])
+            expected = torch.cat([s[rank * 4 : rank * 4 + rows] for s in sends], dim=1)
+            with patch.object(
+                LogitsLayout, "process_group", return_value=_FakeGroup(rank, sends)
+            ):
+                torch.testing.assert_close(replay.gather_vocab_shard(), expected)
+            self.assertIsNone(replay.next_token_logits_layout)
+            self.assertEqual(output.next_token_logits_layout.local_rows, 4)
+
+    def test_trim_dense_and_diffusion_logits(self):
+        values = torch.arange(16).reshape(4, 4)
+        output = LogitsProcessorOutput(next_token_logits=values, full_logits=values + 1)
+        dense = output.trim_to_batch(2, is_dllm=False)
+        torch.testing.assert_close(dense.next_token_logits, values[:2])
+        self.assertIsNone(dense.full_logits)
+        diffusion = output.trim_to_batch(2, is_dllm=True)
+        self.assertIsNone(diffusion.next_token_logits)
+        torch.testing.assert_close(diffusion.full_logits, values[:2] + 1)
 
 
 class TestLmHeadVpMaxRows(CustomTestCase):
