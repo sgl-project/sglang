@@ -5078,6 +5078,266 @@ class TestQwen25Detector(unittest.TestCase):
         streamed += self.detector.finish(self.tools).normal_text
         self.assertEqual(streamed, text)
 
+    def _stream_parser(self, parser_name, chunks):
+        parser = FunctionCallParser(tools=self.tools, tool_call_parser=parser_name)
+        normal_parts = []
+        calls_by_index = {}
+        for chunk in chunks:
+            text, calls = parser.parse_stream_chunk(chunk)
+            normal_parts.append(text)
+            for call in calls:
+                entry = calls_by_index.setdefault(
+                    call.tool_index, {"name": "", "parameters": ""}
+                )
+                if call.name:
+                    entry["name"] = call.name
+                if call.parameters:
+                    entry["parameters"] += call.parameters
+        end_text, end_calls = parser.parse_stream_end()
+        normal_parts.append(end_text)
+        for call in end_calls:
+            entry = calls_by_index.setdefault(
+                call.tool_index, {"name": "", "parameters": ""}
+            )
+            if call.name:
+                entry["name"] = call.name
+            if call.parameters:
+                entry["parameters"] += call.parameters
+        parsed_calls = [
+            (calls_by_index[i]["name"], json.loads(calls_by_index[i]["parameters"]))
+            for i in sorted(calls_by_index)
+        ]
+        return "".join(normal_parts), parsed_calls
+
+    def test_missing_newline_before_closing_tag_parity(self):
+        """Non-streaming and streaming must both parse tool calls when '\\n' before </tool_call> is omitted."""
+        call_nyc = '{"name": "get_current_weather", "arguments": {"city": "NYC", "state": "NY", "unit": "fahrenheit"}}'
+        call_la = '{"name": "get_current_weather", "arguments": {"city": "LA", "state": "CA", "unit": "celsius"}}'
+        call_tag_arg = '{"name": "get_current_weather", "arguments": {"city": "Paris </tool_call>", "state": "FR", "unit": "celsius"}}'
+
+        cases = [
+            (
+                "single_without_newline",
+                f"<tool_call>\n{call_nyc}</tool_call>",
+                "",
+                [
+                    (
+                        "get_current_weather",
+                        {"city": "NYC", "state": "NY", "unit": "fahrenheit"},
+                    )
+                ],
+            ),
+            (
+                "multiple_mixed_and_adjacent",
+                f"<tool_call>\n{call_nyc}</tool_call><tool_call>\n{call_la}\n</tool_call>",
+                "",
+                [
+                    (
+                        "get_current_weather",
+                        {"city": "NYC", "state": "NY", "unit": "fahrenheit"},
+                    ),
+                    (
+                        "get_current_weather",
+                        {"city": "LA", "state": "CA", "unit": "celsius"},
+                    ),
+                ],
+            ),
+            (
+                "prefix_text_without_newline",
+                f"Checking weather.\n<tool_call>\n{call_nyc}</tool_call>",
+                "Checking weather.",
+                [
+                    (
+                        "get_current_weather",
+                        {"city": "NYC", "state": "NY", "unit": "fahrenheit"},
+                    )
+                ],
+            ),
+            (
+                "closing_tag_inside_json_string_arg",
+                f"<tool_call>\n{call_tag_arg}</tool_call>",
+                "",
+                [
+                    (
+                        "get_current_weather",
+                        {
+                            "city": "Paris </tool_call>",
+                            "state": "FR",
+                            "unit": "celsius",
+                        },
+                    )
+                ],
+            ),
+        ]
+
+        for parser_name in ("qwen", "trinity"):
+            for label, text, expected_prefix, expected_calls in cases:
+                with self.subTest(parser=parser_name, case=label):
+                    non_stream = FunctionCallParser(
+                        tools=self.tools, tool_call_parser=parser_name
+                    )
+                    non_text, non_calls = non_stream.parse_non_stream(text)
+                    self.assertEqual(non_text, expected_prefix)
+                    self.assertEqual(
+                        [(c.name, json.loads(c.parameters)) for c in non_calls],
+                        expected_calls,
+                    )
+
+                    for mode, chunks in (
+                        ("single_chunk", [text]),
+                        ("char_by_char", list(text)),
+                    ):
+                        s_text, s_calls = self._stream_parser(parser_name, chunks)
+                        self.assertEqual(
+                            s_text.strip(),
+                            expected_prefix,
+                            f"{parser_name}/{label}/{mode}",
+                        )
+                        self.assertEqual(
+                            s_calls, expected_calls, f"{parser_name}/{label}/{mode}"
+                        )
+
+        # Trinity-specific: <think> wrapper around tool call missing newline before </tool_call>.
+        trinity_text = (
+            f"<think>Let me check.</think><tool_call>\n{call_nyc}</tool_call>"
+        )
+        trinity_non = FunctionCallParser(tools=self.tools, tool_call_parser="trinity")
+        t_text, t_calls = trinity_non.parse_non_stream(trinity_text)
+        self.assertEqual(t_text, "Let me check.")
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in t_calls],
+            [
+                (
+                    "get_current_weather",
+                    {"city": "NYC", "state": "NY", "unit": "fahrenheit"},
+                )
+            ],
+        )
+
+    def test_streaming_preserves_closing_tag_in_plain_text(self):
+        """Streaming must not strip </tool_call> or \\n</tool_call> from plain assistant text."""
+        plain_cases = [
+            (
+                "inline_closing_tag",
+                "Close a tool call with </tool_call> in your output.",
+            ),
+            (
+                "newline_closing_tag",
+                "Example:\n</tool_call>\nEnd of example.",
+            ),
+            (
+                "multiple_closing_tags",
+                "</tool_call> and then </tool_call>",
+            ),
+        ]
+
+        for parser_name in ("qwen", "trinity"):
+            for label, text in plain_cases:
+                non_stream = FunctionCallParser(
+                    tools=self.tools, tool_call_parser=parser_name
+                )
+                non_text, non_calls = non_stream.parse_non_stream(text)
+                self.assertEqual(non_text, text)
+                self.assertEqual(non_calls, [])
+
+                split_idx = text.index("</tool_call>") + 5
+                for mode, chunks in (
+                    ("single_chunk", [text]),
+                    ("split_inside_tag", [text[:split_idx], text[split_idx:]]),
+                    ("char_by_char", list(text)),
+                ):
+                    with self.subTest(parser=parser_name, case=label, mode=mode):
+                        s_text, s_calls = self._stream_parser(parser_name, chunks)
+                        self.assertEqual(s_text, text)
+                        self.assertEqual(s_calls, [])
+
+            # Plain text mentioning </tool_call> both before and after a real tool call:
+            # only the tool call's own closing tag is consumed.
+            call_json = '{"name": "get_current_weather", "arguments": {"city": "NYC", "state": "NY", "unit": "fahrenheit"}}'
+            for eot in ("\n</tool_call>", "</tool_call>"):
+                full = (
+                    "Before </tool_call> text.\n"
+                    f"<tool_call>\n{call_json}{eot}\n"
+                    "After </tool_call> text."
+                )
+                for mode, chunks in (
+                    ("single_chunk", [full]),
+                    ("char_by_char", list(full)),
+                ):
+                    with self.subTest(
+                        parser=parser_name,
+                        case="before_and_after_call",
+                        eot=eot,
+                        mode=mode,
+                    ):
+                        s_text, s_calls = self._stream_parser(parser_name, chunks)
+                        self.assertEqual(
+                            s_text,
+                            "Before </tool_call> text.\n\nAfter </tool_call> text.",
+                        )
+                        self.assertEqual(
+                            s_calls,
+                            [
+                                (
+                                    "get_current_weather",
+                                    {
+                                        "city": "NYC",
+                                        "state": "NY",
+                                        "unit": "fahrenheit",
+                                    },
+                                )
+                            ],
+                        )
+
+    def test_streaming_partial_markers_at_stream_boundaries(self):
+        """Partial opening/closing tags at chunk and EOF boundaries must neither drop text nor leak markup."""
+        call_json = '{"name": "get_current_weather", "arguments": {"city": "NYC", "state": "NY", "unit": "fahrenheit"}}'
+        expected_call = [
+            (
+                "get_current_weather",
+                {"city": "NYC", "state": "NY", "unit": "fahrenheit"},
+            )
+        ]
+
+        for parser_name in ("qwen", "trinity"):
+            # Partial opening tag at EOF is released as plain text.
+            with self.subTest(parser=parser_name, case="partial_bot_at_eof"):
+                text = "Prefix <tool"
+                s_text, s_calls = self._stream_parser(parser_name, [text])
+                self.assertEqual(s_text, text)
+                self.assertEqual(s_calls, [])
+
+            # Partial closing tag split across chunks after a tool call (with and without \n).
+            for eot_chunks in (
+                ["\n</tool", "_call>"],
+                ["</tool", "_call>"],
+            ):
+                with self.subTest(
+                    parser=parser_name, case="split_eot_after_call", eot=eot_chunks
+                ):
+                    chunks = [f"<tool_call>\n{call_json}"] + eot_chunks
+                    s_text, s_calls = self._stream_parser(parser_name, chunks)
+                    self.assertEqual(s_text, "")
+                    self.assertEqual(s_calls, expected_call)
+
+            # Truncated closing tag at EOF after a completed tool call must not leak into content.
+            with self.subTest(parser=parser_name, case="truncated_eot_at_eof"):
+                chunks = [f"<tool_call>\n{call_json}", "\n</tool"]
+                s_text, s_calls = self._stream_parser(parser_name, chunks)
+                self.assertEqual(s_text, "")
+                self.assertEqual(s_calls, expected_call)
+
+            # Post-call text starting with whitespace + partial opener prefix that diverges.
+            with self.subTest(parser=parser_name, case="post_call_diverging_tag"):
+                chunks = [
+                    f"<tool_call>\n{call_json}\n</tool_call>",
+                    "\n<t",
+                    "able>ok</table>",
+                ]
+                s_text, s_calls = self._stream_parser(parser_name, chunks)
+                self.assertEqual(s_text, "\n<table>ok</table>")
+                self.assertEqual(s_calls, expected_call)
+
 
 class TestGemma4Detector(CustomTestCase):
     def setUp(self):
