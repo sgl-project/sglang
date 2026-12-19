@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/amd-ci-job-monitor.yml'
       - 'scripts/ci/utils/query_job_status.py'
+      - 'scripts/ci/utils/test_query_job_status.py'
   workflow_dispatch:
     inputs:
       hours:
@@ -24,6 +25,26 @@ on:
 concurrency:
   group: amd-ci-job-monitor-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # Every workflow that runs jobs on AMD GPU runners, so the fleet report sees
+  # the whole load on each pool; owner/repo:file.yml is read from that repo.
+  # Left out: miles run-ci-file.yml, whose reruns mostly land on NVIDIA runners.
+  # The three workflows the per-job reports read come first, so a rate limit
+  # hit late in the fetch cannot take their runs.
+  FLEET_WORKFLOWS: >-
+    pr-test-amd.yml,
+    nightly-test-amd.yml,
+    nightly-amd-mi355x-disagg.yml,
+    pr-test-amd-extra.yml,
+    pr-test-amd-mori.yml,
+    nightly-test-amd-miles-rocm10.yml,
+    nightly-test-amd-miles-rocm10-mi30x.yml,
+    nightly-benchmark-amd.yml,
+    test-amd-mi35x-spur.yml,
+    radixark/miles:pr-test-rocm.yml,
+    sgl-project/sgl-amd-mono:pr-test-amd.yml,
+    sgl-project/sgl-amd-mono:nightly-amd.yml
 
 jobs:
   fetch-actions-data:
@@ -49,13 +70,18 @@ jobs:
       - name: Install dependencies
         run: pip install tabulate
 
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s scripts/ci/utils \
+            -p 'test_query_job_status.py' -v
+
       - name: Select workflows for snapshot
         id: select-workflows
         run: |
           if [[ -n "${{ inputs.job_filter }}" ]]; then
             echo "workflows=pr-test-amd.yml" >> "$GITHUB_OUTPUT"
           else
-            echo "workflows=pr-test-amd.yml,nightly-test-amd.yml,nightly-amd-mi355x-disagg.yml" >> "$GITHUB_OUTPUT"
+            echo "workflows=${FLEET_WORKFLOWS}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Fetch Actions data snapshot
@@ -313,7 +339,7 @@ jobs:
           python scripts/ci/utils/query_job_status.py \
             --repo ${{ github.repository }} \
             --runner-report \
-            --workflow "pr-test-amd.yml,nightly-test-amd.yml,nightly-amd-mi355x-disagg.yml" \
+            --workflow "${FLEET_WORKFLOWS}" \
             --hours ${{ inputs.hours || '24' }} \
             --input-data-file ci-data/actions-job-snapshot.json \
             --summary
