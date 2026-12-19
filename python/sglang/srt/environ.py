@@ -1915,6 +1915,11 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
+    # On disaggregated decode workers with an explicit --max-running-requests
+    # cap, shrink the default MegaMoE symmetric buffer token cap down to the
+    # decode requirement aligned to DeepGEMM's token alignment (1920). Explicit
+    # SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK always wins.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_AUTO_SIZE_DECODE_BUFFER = EnvBool(True)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
@@ -1922,8 +1927,9 @@ class Envs:
     # SM103a (GB300) fast JIT MegaGate for decode batches (M<=192, N=384, K=5120, top_k in {6,8}).
     SGLANG_OPT_SM103_FAST_MEGA_GATE = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
-    # SM103 (GB300) FP8xFP4 MegaMoE tuning: expected_m-based BLOCK_M=96 tier and
-    # SIMT dispatch pull for BLOCK_M<=128 (respects explicit DG_MEGA_MOE_* overrides).
+    # SM103 (GB300) FP8xFP4 MegaMoE tuning: expected_m-based BLOCK_M=96 tier
+    # ([24.0, 56.5]) and SIMT dispatch pull for BLOCK_M<=128 (respects explicit
+    # DG_MEGA_MOE_* overrides).
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING = EnvBool(True)
 
     # ===================================================================

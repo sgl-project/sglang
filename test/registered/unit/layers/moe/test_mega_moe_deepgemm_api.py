@@ -759,8 +759,12 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         cases = [
             # DEP4 target (E=384, k=6): M=288 (exp=18) -> default BM=64 + SIMT=1
             (4, 384, 6, 288, None, None, 64, "1"),
-            # DEP4 target boundary exp=24.0 (M=384) -> strictly >24, stays default
-            (4, 384, 6, 384, None, None, 64, "1"),
+            # DEP4 target just below lower bound exp=23.0 (M=368) -> stays default BM=64
+            (4, 384, 6, 368, None, None, 64, "1"),
+            # DEP4 target lower boundary exp=24.0 (M=384) -> inclusive [24.0, 56.5] -> BM=96 + SIMT=1
+            (4, 384, 6, 384, None, "2,96,16,16,128,2", 96, "1"),
+            # DEP32 c1200 bs=8 (E=384, k=6, M=48, exp=24.0) -> BM=96 + SIMT=1
+            (32, 384, 6, 48, None, "2,96,16,16,128,2", 96, "1"),
             # DEP4 target M=768 (exp=48.0) -> BM=96 + SIMT=1
             (4, 384, 6, 768, None, "2,96,16,16,128,2", 96, "1"),
             # DEP4 target M=960 (exp=60.0) -> default BM=128 + SIMT=1
@@ -944,6 +948,107 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         raise RuntimeError("boom")
                 self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)
                 self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
+    def test_mega_moe_auto_size_decode_buffer(self):
+        import os
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK",
+                "SGLANG_OPT_DEEPGEMM_MEGA_MOE_AUTO_SIZE_DECODE_BUFFER",
+            )
+        }
+
+        def eval_cap(
+            *,
+            sm: int = 103,
+            mode: str = "decode",
+            max_running_requests=2432,
+            dp_size: int = 32,
+            attn_tp_size: int = 1,
+            attn_cp_size: int = 1,
+            spec_alg="EAGLE",
+            draft_tokens: int = 6,
+            eagle_topk: int = 1,
+            auto_size: bool = True,
+            explicit_cap=None,
+        ) -> int:
+            env = dict(clean_env)
+            if not auto_size:
+                env["SGLANG_OPT_DEEPGEMM_MEGA_MOE_AUTO_SIZE_DECODE_BUFFER"] = "0"
+            if explicit_cap is not None:
+                env["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK"] = str(
+                    explicit_cap
+                )
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(mega_moe, "_device_sm", sm),
+                patch.object(mega_moe, "_mega_moe_token_alignment", return_value=1920),
+                patch.object(
+                    mega_moe,
+                    "get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+                patch.object(
+                    mega_moe,
+                    "get_schedule",
+                    return_value=SimpleNamespace(
+                        max_running_requests=max_running_requests
+                    ),
+                ),
+                patch.object(
+                    mega_moe,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        attn_dp_size=dp_size,
+                        attn_tp_size=attn_tp_size,
+                        attn_cp_size=attn_cp_size,
+                    ),
+                ),
+                patch.object(
+                    mega_moe,
+                    "get_spec",
+                    return_value=SimpleNamespace(
+                        speculative_algorithm=spec_alg,
+                        speculative_num_draft_tokens=draft_tokens,
+                        speculative_eagle_topk=eagle_topk,
+                    ),
+                ),
+            ):
+                return mega_moe.mega_moe_num_max_tokens_per_rank()
+
+        # DEP32 decode with 76 reqs/rank * 6 draft tokens = 456 -> aligned 1920.
+        self.assertEqual(eval_cap(), 1920)
+        # Larger DEP32 decode (384 reqs/rank * 6 = 2304) -> aligned 3840.
+        self.assertEqual(eval_cap(max_running_requests=12288), 3840)
+        # Huge decode stays capped at default 8192.
+        self.assertEqual(eval_cap(max_running_requests=65536), 8192)
+        # Explicit env var always wins over auto-sizing.
+        self.assertEqual(eval_cap(explicit_cap=2048), 2048)
+        self.assertEqual(eval_cap(explicit_cap=16384), 16384)
+        # Rollback toggle restores default 8192.
+        self.assertEqual(eval_cap(auto_size=False), 8192)
+        # Guards: non-decode, unbounded requests, CP, hybrid DP*TP, and SM90 keep 8192.
+        self.assertEqual(eval_cap(mode="prefill"), 8192)
+        self.assertEqual(eval_cap(mode="null"), 8192)
+        self.assertEqual(eval_cap(max_running_requests=None), 8192)
+        self.assertEqual(eval_cap(attn_cp_size=2), 8192)
+        self.assertEqual(eval_cap(dp_size=4, attn_tp_size=2), 8192)
+        self.assertEqual(eval_cap(sm=90), 8192)
+        # Unpublished RuntimeContext (ValueError) falls back cleanly to default 8192.
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.object(mega_moe, "_device_sm", 103),
+            patch.object(
+                mega_moe,
+                "get_disagg",
+                side_effect=ValueError("config namespace 'disagg' not published"),
+            ),
+        ):
+            self.assertEqual(mega_moe.mega_moe_num_max_tokens_per_rank(), 8192)
 
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):
