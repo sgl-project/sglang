@@ -24,8 +24,6 @@ import { readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseFrontmatter } from "./gen_cookbook_model_index.mjs";
-
 const SNIPPETS = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "snippets");
 const CONFIGS = join(SNIPPETS, "configs");
 const DIFFUSION_COOKBOOK = join(SNIPPETS, "..", "..", "cookbook", "diffusion");
@@ -557,38 +555,30 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
 
   const where = relative(join(SNIPPETS, "..", ".."), path);
   const src = readFileSync(path, "utf8");
-  // Robot action policies (`modalities: [action]`) follow their own page layout.
-  const modalities = parseFrontmatter(src)?.modalities;
-  const isActionOnly = Array.isArray(modalities) && modalities.length === 1 && modalities[0] === "action";
   const quickStart = /^## 1\. Quick start\s*$/m.exec(src);
-  const legacyIntroduction = /^## 1\. Model Introduction\s*$/m.exec(src);
-  if (isActionOnly && !quickStart && legacyIntroduction) continue;
-  const sectionOne = quickStart || legacyIntroduction;
-  if (!sectionOne) {
-    fail(where, "missing `## 1. Quick start` or legacy `## 1. Model Introduction` heading");
+  // The last legacy policy page is being migrated separately in #55666.
+  if (!quickStart && path === join(DIFFUSION_COOKBOOK, "LingBot-VLA", "LingBot-VLA-2.0.mdx")) continue;
+  if (!quickStart) {
+    fail(where, "missing `## 1. Quick start` heading");
     continue;
   }
 
-  const capabilityHeading = quickStart
-    ? /^## 2\. Model capabilities\s*$/m.exec(src)
-    : legacyIntroduction;
+  const capabilityHeading = /^## 2\. Model capabilities\s*$/m.exec(src);
   if (!capabilityHeading) {
     fail(where, "Quick start pages need an exact `## 2. Model capabilities` heading");
     continue;
   }
 
-  if (!src.slice(0, sectionOne.index).includes('className="not-prose sgc-recipe-tags"')) {
+  if (!src.slice(0, quickStart.index).includes('className="not-prose sgc-recipe-tags"')) {
     fail(where, "missing recipe tags before section 1; run node docs/scripts/gen_cookbook_model_index.mjs");
   }
 
-  if (quickStart) {
-    const quickStartBody = src.slice(quickStart.index + quickStart[0].length, capabilityHeading.index);
-    if (!quickStartBody.includes("<Deployment config={config} />")) {
-      fail(where, "Quick start must render the command builder before model capabilities");
-    }
-    if (!quickStartBody.includes("(/docs/sglang-diffusion/installation)")) {
-      fail(where, "Quick start must link to the diffusion installation guide");
-    }
+  const quickStartBody = src.slice(quickStart.index + quickStart[0].length, capabilityHeading.index);
+  if (!quickStartBody.includes("<Deployment config={config} />")) {
+    fail(where, "Quick start must render the command builder before model capabilities");
+  }
+  if (!quickStartBody.includes("(/docs/sglang-diffusion/installation)")) {
+    fail(where, "Quick start must link to the diffusion installation guide");
   }
 
   const introStart = capabilityHeading.index + capabilityHeading[0].length;
@@ -598,7 +588,7 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
     /\n[ \t]*<table\b/i,
     /\n[ \t]*<Warning\b/,
     /\n[ \t]*<Note\b/,
-    quickStart ? /\n[ \t]*## 3\b/ : /\n[ \t]*## 2\b/,
+    /\n[ \t]*## 3\b/,
   ]
     .map((pattern) => rest.search(pattern))
     .filter((i) => i >= 0);
