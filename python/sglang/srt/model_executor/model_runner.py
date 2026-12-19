@@ -2277,7 +2277,16 @@ class ModelRunner:
             ) as recorder_outputs,
             get_forward().scoped(forward_batch=forward_batch),
         ):
-            output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            interval_controller = getattr(
+                self.eplb_manager, "active_interval_controller", None
+            )
+            interval_capture = False
+            if interval_controller is None:
+                output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            else:
+                output, interval_capture = interval_controller.track_forward(
+                    self._forward_raw, forward_batch, pp_proxy_tensors
+                )
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
@@ -2313,7 +2322,11 @@ class ModelRunner:
         )
 
         # should_advance_eplb_counter is always True on non-hip platform
-        if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
+        if (
+            self.eplb_manager is not None
+            and not interval_capture
+            and should_advance_eplb_counter(forward_batch)
+        ):
             self.eplb_manager.on_forward_pass_end()
 
         if dumper.may_enable:

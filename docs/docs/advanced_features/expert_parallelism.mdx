@@ -245,7 +245,53 @@ SGLang introduces a dispatcher-hook system for Single-Batch Overlap (SBO), enabl
 
 SGLang integrates the [Expert Parallelism Load Balancer (EPLB)](https://github.com/deepseek-ai/EPLB) from DeepSeek to address routing imbalances in MoE models. By analyzing expert activation statistics, EPLB computes an optimal expert arrangement, strategically placing or replicating experts to minimize GPU utilization variance, reduce idle cycles, and enhance scalability.
 
-To enable EPLB, use the flags `--enable-eplb`. For optimal performance, increase batch sizes to stabilize activation statistics and configure periodic rebalancing (e.g., every 1000 requests) to adapt to evolving workloads. Simulations demonstrate significant improvements in load balancedness (ratio of mean to max computation time), correlating strongly with throughput gains.
+Enable EPLB with `--enable-eplb`. By default the manager checks the placement every 1000 eligible target forwards. Each prefill or decode endpoint counts its own forwards. The recorder window defaults to the configured check interval.
+
+### Choose an EPLB interval on Ascend
+
+Start with `--enable-eplb --eplb-interval-policy recommend` on a supported worker. Compare the recommendation with your request latency and throughput before you enable automatic trials.
+
+| Policy | What happens |
+| --- | --- |
+| `fixed` (default) | Check every `--eplb-rebalance-num-iterations` target forwards. No replay or trial runs. |
+| `recommend` | Score shorter and longer intervals on recent traffic. Keep the current interval. |
+| `auto` | Try a promising interval on live traffic. Restore the previous interval if the trial fails or lacks comparable samples. |
+
+**Supported configurations.** Use one non-elastic NPU node per worker, TP = EP = world size, PP = 1, static Ascend Ops, FuseEP or DeepEP dispatch, the exact `stat` recorder and the DeepSeek placement algorithm. Keep the default utilization threshold and update all layers together. Unsupported configurations, including runtime prefill/decode role switching, log a warning and use fixed checks.
+
+**Interval and window.** The interval controls when to check. The recorder window controls how much history to use. For example, adding the following flags to your launch waits for 50 eligible forwards, then checks every 25 forwards using the latest 50. Reading or exporting statistics preserves the rolling window.
+
+```bash
+--enable-eplb --eplb-interval-policy recommend \
+  --eplb-rebalance-num-iterations 25 \
+  --expert-distribution-recorder-buffer-size 50
+```
+
+A colocated worker shares one interval across prefill and decode. Separate workers tune independently. With no explicit interval, the [Ascend 910C DeepSeek-V4-Flash EP16 profile](https://github.com/sgl-project/sglang/pull/49701) starts prefill at 50 forwards with a 50-forward window and decode at 4,000 with a 1,000-forward window. This profile requires attention DP 16, 16 redundant experts and ModelSlim quantization. Explicit settings take precedence. The window stays fixed when the interval changes.
+
+#### Inspect a recommendation or trial
+
+```bash
+curl -fsS http://localhost:30000/server_info | jq '.internal_states[].eplb_interval'
+```
+
+- Compare `recommended_interval` with `effective_interval`. The controller scores the current interval, half and double on the same subsequent traffic over two observation spans. The upper bound is four times the starting or pinned interval. `replay` reports sampled rank load, checks and slot moves. A replay never installs a candidate layout.
+- Check `reason` and `shadow_plan_deadlines_missed` if the interval stays unchanged. A CPU worker plans layouts in the background. Observation boundaries still perform host copies and CPU collectives on the scheduler thread. Ranks discard a replay together if a plan is late, recording stops or the reference layout diverges.
+- In `auto`, inspect `trial_from` during a trial and `last_trial` after it. The controller measures at least four complete periods, with at least 32 forwards on separate workers or 60 on a colocated worker. It matches batch shapes and adds measured check cost per forward. Both amortized mean and median must improve by more than 1%.
+- Each side needs at least 32 matched active timings, 75% coverage and 75% routing overlap. Colocated workers also require 20 matched timings per observed phase and 75% phase overlap. The forward P95 limits are 2% overall and per phase, and 3% for common shapes and individual ranks. Monitor request TTFT and TPOT separately.
+
+#### Pin an interval or resume tuning
+
+On a worker started with `recommend` or `auto`, send an administrator command to pin the interval. Send the EPLB update separately from numeric scheduler settings.
+
+```bash
+curl -fsS -X POST http://localhost:30000/set_internal_state \
+  -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"eplb_interval":{"policy":"fixed","interval":4000}}'
+```
+
+A successful response acknowledges the request. Verify `effective_interval` and `applied_at_step` after the next shared control boundary, at most 32 eligible forwards away. To resume, use `{"eplb_interval":{"policy":"auto"}}` as the request body. Switching policies during a trial without an interval restores the last confirmed value. Repeating the active policy without an interval leaves the trial running.
 
 For more details, refer to the [EPLB Section in the Large-Scale EP Blog](https://lmsys.org/blog/2025-05-05-large-scale-ep/#expert-parallelism-load-balancer) and the [EPLB Repository](https://github.com/deepseek-ai/eplb).
 
