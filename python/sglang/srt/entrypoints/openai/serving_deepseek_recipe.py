@@ -364,7 +364,11 @@ class DeepSeekRecipeChatEncodingAdapter:
         parser = self._new_responses_parser(
             request, require_reasoning, separate_reasoning, parse_tool_calls
         )
-        delta = parser.finish(output_ids, finish_reason or {"type": "stop"})
+        delta = parser.finish(
+            output_ids,
+            finish_reason or {"type": "stop"},
+            keep_matched_stop=bool(request.no_stop_trim),
+        )
         return delta.reasoning, delta.content, _tool_call_items(whole_tool_calls(delta))
 
     def new_responses_stream(
@@ -378,7 +382,8 @@ class DeepSeekRecipeChatEncodingAdapter:
         return DeepSeekRecipeResponsesStream(
             self._new_responses_parser(
                 request, require_reasoning, separate_reasoning, parse_tool_calls
-            )
+            ),
+            keep_matched_stop=bool(request.no_stop_trim),
         )
 
     def separate_reasoning_text(self, text: str) -> tuple[str, str]:
@@ -478,9 +483,10 @@ class DeepSeekRecipeChatEncodingAdapter:
 
 
 class DeepSeekRecipeResponsesStream:
-    def __init__(self, parser: DeepSeekRecipeOutputParser):
+    def __init__(self, parser: DeepSeekRecipeOutputParser, *, keep_matched_stop: bool):
         self._parser = parser
         self._incremental = get_serving().incremental_streaming_output
+        self._keep_matched_stop = keep_matched_stop
 
     def step(
         self, chunk: dict[str, Any], finish_reason: Optional[dict[str, Any]]
@@ -495,7 +501,9 @@ class DeepSeekRecipeResponsesStream:
         if finish_reason is None:
             delta = self._parser.feed(new_output_ids)
         else:
-            delta = self._parser.finish(new_output_ids, finish_reason)
+            delta = self._parser.finish(
+                new_output_ids, finish_reason, keep_matched_stop=self._keep_matched_stop
+            )
         return delta.reasoning, delta.content, _tool_call_items(delta.tool_calls)
 
 

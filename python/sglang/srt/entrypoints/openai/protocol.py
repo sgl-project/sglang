@@ -2256,6 +2256,7 @@ class ResponsesRequest(PDRoutingFields):
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
     stop: Optional[Union[str, List[str]]] = None
+    no_stop_trim: Optional[bool] = None
     top_k: Optional[int] = None
     min_p: Optional[float] = None
     repetition_penalty: Optional[float] = None
@@ -2455,6 +2456,8 @@ class ResponsesRequest(PDRoutingFields):
             "presence_penalty": self.presence_penalty,
             "stop": self.stop if stop is None else stop,
         }
+        if self.no_stop_trim is not None:
+            params["no_stop_trim"] = self.no_stop_trim
         if self.top_k is not None:
             params["top_k"] = self.top_k
         if self.min_p is not None:

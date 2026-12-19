@@ -482,6 +482,7 @@ class _Engine:
         self.requests = []
         self.chunk_tokens = None
         self.before_output = None
+        self.matched_stop = None
 
     def __call__(self, adapted_request, raw_request):
         self.requests.append(adapted_request)
@@ -489,7 +490,11 @@ class _Engine:
         eos = self.tokenizer.convert_tokens_to_ids("<｜end▁of▁sentence｜>")
         output_ids = self.tokenizer.encode(
             self.outputs.pop(0), add_special_tokens=False
-        ) + [eos]
+        )
+        matched_stop = self.matched_stop
+        if matched_stop is None:
+            matched_stop = eos
+            output_ids.append(eos)
         step = self.chunk_tokens or len(output_ids)
         ends = [*range(step, len(output_ids), step), len(output_ids)]
 
@@ -509,7 +514,7 @@ class _Engine:
                         "cached_tokens": 0,
                         "weight_version": "default",
                         "finish_reason": (
-                            {"type": "stop", "matched": eos}
+                            {"type": "stop", "matched": matched_stop}
                             if end == len(output_ids)
                             else None
                         ),
@@ -885,6 +890,38 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_responses_keeps_tool_close_with_no_stop_trim(self):
+        stop = "</｜DSML｜ invoke>"
+        output = _dsml_call("get_weather", city="Paris").partition(stop)[0] + stop
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                respond, engine, _ = self._responses()
+                engine.chunk_tokens = 1 if stream else None
+                engine.matched_stop = stop
+                response = respond(
+                    output,
+                    input="hi",
+                    tools=[WEATHER_TOOL],
+                    stop=[stop],
+                    no_stop_trim=True,
+                    stream=stream,
+                )
+                final = response[-1]["response"] if stream else response.model_dump()
+                self.assertEqual(final["status"], "completed")
+                (call,) = final["output"]
+                self.assertEqual(call["name"], "get_weather")
+                self.assertEqual(call["arguments"], '{"city": "Paris"}')
+                self.assertTrue(engine.requests[-1].sampling_params["no_stop_trim"])
+                if stream:
+                    self.assertEqual(
+                        "".join(
+                            event["delta"]
+                            for event in response
+                            if event["type"] == "response.function_call_arguments.delta"
+                        ),
+                        call["arguments"],
+                    )
 
     def test_native_responses_applies_template_effort_before_rendering(self):
         respond, engine, _ = self._responses()
