@@ -75,6 +75,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.pad_rows import clear_pad_rows_cache
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -613,6 +614,8 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
+        if clear_pad_rows_cache():
+            current_platform.empty_cache()
         # The verdict leaves on return; every peer that received the request must have released by then.
         control_request_barrier()
 
