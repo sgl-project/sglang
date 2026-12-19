@@ -44,7 +44,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     mamba_track_aligned_len,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_flags, mamba_cache_chunk_size
 
 
 def gdp_split_conv_output(
@@ -109,6 +109,12 @@ def gdp_prefill_flashinfer(
         backend == "cake"
         and seq_lens_cpu is not None
         and ssm_states.dtype == torch.float32
+        and max(seq_lens_cpu, default=0) >= _cake_min_merged_len(n)
+        # Prefill-graph capture runs this on a dummy batch whose plan no request
+        # uses (breakable replay re-runs it eagerly with the real lengths).
+        # Splitting there only shifts the memory layout of the decode graphs
+        # captured next: TP8 decode step +1.2% at C=96 on H200.
+        and not get_flags().dp.capturing_prefill_graph
     ):
         rounds = _cake_prefill_rounds(
             seq_lens=tuple(seq_lens_cpu),
@@ -185,6 +191,22 @@ class _CakePrefillRound(msgspec.Struct, frozen=True):
     cu_seqlens_cpu: torch.Tensor
 
 
+@functools.cache
+def _cake_min_merged_len(num_householder: int) -> int:
+    """Shortest row FlashInfer can route to the merged body (ROUTE_MIN_CHUNKS_P3
+    chunks), so shorter batches skip the planner without per-row work."""
+    from flashinfer.cake_gdp_backend import cake_jit as route
+
+    lo, hi = 1, 1 << 30  # split_chunks is non-decreasing in the length
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if route.split_chunks(mid, num_householder) >= route.ROUTE_MIN_CHUNKS_P3:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
 @functools.lru_cache(maxsize=256)
 def _cake_prefill_rounds(
     *,
@@ -196,12 +218,6 @@ def _cake_prefill_rounds(
     """V6-class launches for a call FlashInfer would run merged, else None."""
     from flashinfer.cake_gdp_backend import cake_jit as route
 
-    # Only a row of ROUTE_MIN_CHUNKS_P3 chunks can be merged-class; skip the planner.
-    if all(
-        route.split_chunks(length, num_householder) < route.ROUTE_MIN_CHUNKS_P3
-        for length in seq_lens
-    ):
-        return None
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     cu = (0, *itertools.accumulate(seq_lens))
     # Workaround measured on H200 with flashinfer 0.7.7: the merged body is 2-2.5x

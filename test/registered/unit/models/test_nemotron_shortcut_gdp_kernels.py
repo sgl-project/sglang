@@ -320,7 +320,8 @@ class TestGDPCakePrefillSegments(CustomTestCase):
                 self.assertLess(_rel(out, uncut), TOL)
                 self.assertLess(_rel(pool, uncut_pool), TOL)
 
-    def test_half_state_pool_stays_one_call(self):
+    def _assert_one_uncut_call(self, init):
+        # 8192 tokens at 5 heads: FlashInfer would run the merged body (FP32 pool).
         import flashinfer
 
         from sglang.srt.layers.attention.linear import gdp_backend as gdp
@@ -332,7 +333,6 @@ class TestGDPCakePrefillSegments(CustomTestCase):
             calls.append(1)
             return real_call(*args, **kwargs)
 
-        init = (torch.randn(3, 5, V, K, device="cuda") * 0.05).half()
         slots = torch.tensor([2], device="cuda", dtype=torch.int32)
         pool = init.clone()
         flashinfer.chunk_gated_delta_product = spy
@@ -349,6 +349,21 @@ class TestGDPCakePrefillSegments(CustomTestCase):
         )
         self.assertTrue(torch.equal(out, uncut))
         self.assertTrue(torch.equal(pool, uncut_pool))
+
+    def test_half_state_pool_stays_one_call(self):
+        self._assert_one_uncut_call(
+            (torch.randn(3, 5, V, K, device="cuda") * 0.05).half()
+        )
+
+    def test_prefill_graph_capture_stays_one_call(self):
+        from sglang.srt.runtime_context import get_flags
+
+        flags = get_flags().dp
+        flags.capturing_prefill_graph = True
+        try:
+            self._assert_one_uncut_call(torch.randn(3, 5, V, K, device="cuda") * 0.05)
+        finally:
+            flags.capturing_prefill_graph = False
 
 
 if __name__ == "__main__":
