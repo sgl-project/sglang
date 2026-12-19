@@ -1910,6 +1910,9 @@ def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> N
             f"into parameter ({param.size()})"
         )
         param.data.copy_(loaded_weight)
+    post_load_hook = getattr(param, "_post_weight_load_hook", None)
+    if post_load_hook is not None:
+        post_load_hook(param)
 
 
 if TYPE_CHECKING:
