@@ -420,6 +420,153 @@ class TestPadBatch(CustomTestCase):
         self.assertEqual(px[2:].abs().sum().item(), 0)
         self.assertFalse(mask[2:].any())
 
+    def test_clears_tail_unconditionally_after_external_write(self):
+        d = self._dispatcher()
+        hs_small = torch.arange(8, dtype=torch.float32).view(2, 4) + 1.0
+        ids_small = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+        w_small = torch.tensor([[0.3, 0.7], [0.4, 0.6]], dtype=torch.float32)
+
+        px, pids, pw, mask = d._pad_batch(
+            hs_small, ids_small, w_small, num_tokens=2, padded_bs=6
+        )
+
+        # Simulate a larger captured graph bucket writing the full tail [2:]
+        # (including the final boundary slot padded_bs - 1) without updating
+        # Python-side state.
+        px[2:].fill_(9.0)
+        pids[2:].fill_(7)
+        pw[2:].fill_(0.5)
+        mask[2:].fill_(True)
+
+        hs_next = torch.arange(8, dtype=torch.float32).view(2, 4) + 10.0
+        ids_next = torch.tensor([[5, 6], [7, 8]], dtype=torch.int32)
+        w_next = torch.tensor([[0.2, 0.8], [0.1, 0.9]], dtype=torch.float32)
+        px2, pids2, pw2, mask2 = d._pad_batch(
+            hs_next, ids_next, w_next, num_tokens=2, padded_bs=6
+        )
+
+        self.assertIs(px2, px)
+        self.assertTrue(torch.equal(px2[:2], hs_next))
+        self.assertTrue(torch.equal(pids2[:2], ids_next))
+        self.assertTrue(torch.equal(pw2[:2], w_next))
+        self.assertTrue(mask2[:2].all())
+        self.assertEqual(px2[2:].abs().sum().item(), 0)
+        self.assertEqual(pids2[2:].abs().sum().item(), 0)
+        self.assertEqual(pw2[2:].abs().sum().item(), 0)
+        self.assertFalse(mask2[2:].any())
+
+    def test_clears_all_rows_when_num_tokens_is_zero(self):
+        d = self._dispatcher()
+        hs_full = torch.arange(16, dtype=torch.float32).view(4, 4) + 1.0
+        ids_full = torch.arange(8, dtype=torch.int32).view(4, 2) + 1
+        w_full = torch.full((4, 2), 0.5, dtype=torch.float32)
+        px, pids, pw, mask = d._pad_batch(
+            hs_full, ids_full, w_full, num_tokens=4, padded_bs=4
+        )
+        px0, pids0, pw0, mask0 = d._pad_batch(
+            hs_full[:0], ids_full[:0], w_full[:0], num_tokens=0, padded_bs=4
+        )
+        self.assertIs(px0, px)
+        self.assertIs(pids0, pids)
+        self.assertIs(pw0, pw)
+        self.assertIs(mask0, mask)
+        self.assertEqual(px0.abs().sum().item(), 0)
+        self.assertEqual(pids0.abs().sum().item(), 0)
+        self.assertEqual(pw0.abs().sum().item(), 0)
+        self.assertFalse(mask0.any())
+
+    def test_cache_key_isolates_each_dtype_and_device(self):
+        d = self._dispatcher()
+        hs_bf16 = torch.tensor(
+            [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=torch.bfloat16
+        )
+        ids_i32 = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+        w_f32 = torch.tensor([[0.25, 0.75], [0.4, 0.6]], dtype=torch.float32)
+        px_base, pids_base, pw_base, mask_base = d._pad_batch(
+            hs_bf16, ids_i32, w_f32, num_tokens=2, padded_bs=4
+        )
+
+        # Vary hidden_states.dtype only.
+        hs_f16 = hs_bf16.to(torch.float16) + 10.0
+        px_hs, pids_hs, pw_hs, mask_hs = d._pad_batch(
+            hs_f16, ids_i32, w_f32, num_tokens=2, padded_bs=4
+        )
+        self.assertIsNot(px_hs, px_base)
+        self.assertEqual(px_hs.dtype, torch.float16)
+        self.assertTrue(torch.equal(px_hs[:2], hs_f16))
+        self.assertEqual(px_hs[2:].abs().sum().item(), 0)
+        self.assertFalse(mask_hs[2:].any())
+
+        # Vary topk_ids.dtype only.
+        ids_i64 = ids_i32.to(torch.int64) + 5
+        px_id, pids_id, pw_id, mask_id = d._pad_batch(
+            hs_bf16, ids_i64, w_f32, num_tokens=2, padded_bs=4
+        )
+        self.assertIsNot(pids_id, pids_base)
+        self.assertEqual(pids_id.dtype, torch.int64)
+        self.assertTrue(torch.equal(pids_id[:2], ids_i64))
+        self.assertEqual(pids_id[2:].abs().sum().item(), 0)
+        self.assertFalse(mask_id[2:].any())
+
+        # Vary topk_weights.dtype only.
+        w_f16 = w_f32.to(torch.float16)
+        px_w, pids_w, pw_w, mask_w = d._pad_batch(
+            hs_bf16, ids_i32, w_f16, num_tokens=2, padded_bs=4
+        )
+        self.assertIsNot(pw_w, pw_base)
+        self.assertEqual(pw_w.dtype, torch.float16)
+        self.assertTrue(torch.equal(pw_w[:2], w_f16))
+        self.assertEqual(pw_w[2:].abs().sum().item(), 0)
+        self.assertFalse(mask_w[2:].any())
+
+        # Vary hidden_states.device only (meta device is CPU-CI safe; keeping
+        # ids_i32 and w_f32 on CPU kills topk_ids.device / topk_weights.device
+        # cache-key substitutions).
+        px_meta, pids_meta, pw_meta, mask_meta = d._pad_batch(
+            torch.empty((2, 4), dtype=torch.bfloat16, device="meta"),
+            ids_i32,
+            w_f32,
+            num_tokens=2,
+            padded_bs=4,
+        )
+        self.assertIsNot(px_meta, px_base)
+        self.assertEqual(px_meta.device, torch.device("meta"))
+        self.assertEqual(mask_meta.device, torch.device("meta"))
+        self.assertEqual(pids_meta.device, ids_i32.device)
+        self.assertEqual(pw_meta.device, w_f32.device)
+        self.assertTrue(torch.equal(pids_meta[:2], ids_i32))
+        self.assertEqual(pids_meta[2:].abs().sum().item(), 0)
+        self.assertTrue(torch.equal(pw_meta[:2], w_f32))
+        self.assertEqual(pw_meta[2:].abs().sum().item(), 0)
+
+        # Returning to the original (dtype, device) tuple reuses the original
+        # static buffers without corrupting earlier payloads.
+        px_again, pids_again, pw_again, mask_again = d._pad_batch(
+            hs_bf16, ids_i32, w_f32, num_tokens=2, padded_bs=4
+        )
+        self.assertIs(px_again, px_base)
+        self.assertIs(pids_again, pids_base)
+        self.assertIs(pw_again, pw_base)
+        self.assertIs(mask_again, mask_base)
+        self.assertEqual(px_base.dtype, torch.bfloat16)
+        self.assertEqual(pids_base.dtype, torch.int32)
+        self.assertEqual(pw_base.dtype, torch.float32)
+        self.assertTrue(torch.equal(px_base[:2], hs_bf16))
+        self.assertTrue(torch.equal(pids_base[:2], ids_i32))
+        self.assertTrue(torch.equal(pw_base[:2], w_f32))
+        self.assertEqual(len(d._pad_buffers), 5)
+
+    def test_full_batch_equal_padded_bs(self):
+        d = self._dispatcher()
+        hs = torch.arange(16, dtype=torch.float32).view(4, 4)
+        ids = torch.arange(8, dtype=torch.int32).view(4, 2)
+        w = torch.full((4, 2), 0.5, dtype=torch.float32)
+        px, pids, pw, mask = d._pad_batch(hs, ids, w, num_tokens=4, padded_bs=4)
+        self.assertTrue(torch.equal(px, hs))
+        self.assertTrue(torch.equal(pids, ids))
+        self.assertTrue(torch.equal(pw, w))
+        self.assertTrue(mask.all())
+
 
 class TestDispatchLowLatency(CustomTestCase):
     def _dispatcher(self):
