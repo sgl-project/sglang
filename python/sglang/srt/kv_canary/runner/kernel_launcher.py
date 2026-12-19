@@ -125,6 +125,7 @@ def launch_endpoints_per_forward(
     real_kv_hash_mode: RealKvHashMode,
     enable_write_input_assert: bool,
     enable_verify_token_assert: bool,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     num_tokens = int(inputs.positions.shape[0])
     if expected_inputs.tokens.shape[0] != num_tokens:
@@ -159,6 +160,7 @@ def launch_endpoints_per_forward(
             expected_inputs=expected_inputs,
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
 
 

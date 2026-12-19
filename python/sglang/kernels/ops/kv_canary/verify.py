@@ -351,6 +351,7 @@ def launch_canary_verify_kernel(
     plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     """Verify one canary buffer against a VerifyPlan.
 
@@ -376,6 +377,9 @@ def launch_canary_verify_kernel(
         plan: Pre-allocated VerifyPlan; addresses baked into cuda-graph capture.
         check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
             rows a forward's head stamps carry no fingerprint until its tail seals them.
+        skip_unknown_stored_token: Do not compare a row whose stored token is ``UNKNOWN_TOKEN`` with
+            the request's: a draft step whose rows can hold its own guesses labels them so. Off, an
+            unknown stored token against a known expected one is a token mismatch.
 
     Token-to-KV slot 0 is unconditionally skipped by the verify kernel: SGLang's TokenToKVPoolAllocator
     reserves it for padded-token dummy writes, and zero-initialized req_to_token entries therefore point to
@@ -435,6 +439,7 @@ def launch_canary_verify_kernel(
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
             check_fingerprint=check_fingerprint,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return
 
@@ -461,6 +466,7 @@ def launch_canary_verify_kernel(
         needs_page_addressing(label_rows),
         check_fingerprint,
         forward,
+        check_verify_expected_token and skip_unknown_stored_token,
     )
     module.canary_verify_step_cuda(
         label_rows,
@@ -498,8 +504,15 @@ def _jit_canary_verify_module(
     paged: bool,
     check_fingerprint: bool,
     compact: bool = False,
+    skip_unknown_stored_token: bool = False,
 ) -> Module:
-    args = make_cpp_args(check_verify_expected_token, paged, check_fingerprint, compact)
+    args = make_cpp_args(
+        check_verify_expected_token,
+        paged,
+        check_fingerprint,
+        compact,
+        skip_unknown_stored_token,
+    )
     return load_jit(
         "kv_canary_verify",
         *args,

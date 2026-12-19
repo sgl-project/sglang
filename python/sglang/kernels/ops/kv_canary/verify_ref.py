@@ -26,6 +26,7 @@ def launch_canary_verify_kernel_torch_reference(
     plan: VerifyPlan,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -215,7 +216,12 @@ def launch_canary_verify_kernel_torch_reference(
         if prev_reachable and stored_chain_hash != expected_chain_hash:
             fail_reason |= consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
         if check_verify_expected_token:
-            if expected_input_id != -1 and stored_token != expected_input_id:
+            guessed = skip_unknown_stored_token and stored_token == consts.UNKNOWN_TOKEN
+            if (
+                expected_input_id != consts.UNKNOWN_TOKEN
+                and not guessed
+                and stored_token != expected_input_id
+            ):
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH

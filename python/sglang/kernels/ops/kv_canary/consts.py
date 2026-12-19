@@ -18,6 +18,12 @@ TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 # An ID with no valid label row in this band. Never use it as a tensor index.
 UNBOUND_ROW: Final[int] = -2
 
+# A token that is not known: a plan's expected token past the request's known
+# tokens, or a label's for a row a draft wrote from its own guess. The token
+# check skips a row whose expected token is unknown, and one whose stored token
+# is only in a launch whose rows can hold guesses.
+UNKNOWN_TOKEN: Final[int] = -1
+
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1

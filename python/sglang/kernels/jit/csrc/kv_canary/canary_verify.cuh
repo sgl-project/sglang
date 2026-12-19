@@ -88,7 +88,12 @@ SGL_DEVICE int64_t read_physical_slot(const VerifyKernelParams& p, int lane, int
 
 // CHECK_FINGERPRINT: compare each row's fingerprint with its bytes. Off for the head
 // pass, which runs before this forward's tail seals the rows it stamped.
-template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool COMPACT>
+template <
+    bool CHECK_VERIFY_EXPECTED_TOKEN,
+    bool PAGED,
+    bool CHECK_FINGERPRINT,
+    bool COMPACT,
+    bool SKIP_UNKNOWN_STORED_TOKEN>
 __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t stride = gridDim.x * blockDim.x;
@@ -186,7 +191,8 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
     }
     if constexpr (CHECK_VERIFY_EXPECTED_TOKEN) {
-      if (expected_input_id != -1 && stored_token != expected_input_id) {
+      const bool guessed = SKIP_UNKNOWN_STORED_TOKEN && stored_token == kUnknownToken;
+      if (expected_input_id != kUnknownToken && !guessed && stored_token != expected_input_id) {
         fail_reason_bits |= FailReason::kVerifyTokenMismatch;
       }
     }
@@ -229,7 +235,12 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
   }
 }
 
-template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool COMPACT>
+template <
+    bool CHECK_VERIFY_EXPECTED_TOKEN,
+    bool PAGED,
+    bool CHECK_FINGERPRINT,
+    bool COMPACT,
+    bool SKIP_UNKNOWN_STORED_TOKEN>
 struct CanaryVerifyKernel {
   static void
   run(tvm::ffi::TensorView canary_buf,
@@ -363,7 +374,8 @@ struct CanaryVerifyKernel {
 
     const uint32_t grid = kPersistentBlocks;
     LaunchKernel(grid, kVerifyBlockSize, device)(
-        canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN, PAGED, CHECK_FINGERPRINT, COMPACT>, p);
+        canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN, PAGED, CHECK_FINGERPRINT, COMPACT, SKIP_UNKNOWN_STORED_TOKEN>,
+        p);
   }
 };
 
