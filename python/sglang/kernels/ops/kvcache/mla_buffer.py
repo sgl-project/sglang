@@ -104,6 +104,8 @@ def set_mla_kv_buffer_kernel_norope(
     USE_GDC: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
     PAGE_STRIDE: tl.constexpr = 0,
+    DCP_RANK: tl.constexpr = 0,
+    DCP_WORLD_SIZE: tl.constexpr = 1,
 ):
     pid_loc = tl.program_id(0)
     pid_blk = tl.program_id(1)
@@ -116,8 +118,9 @@ def set_mla_kv_buffer_kernel_norope(
         tl.extra.cuda.gdc_wait()
 
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    is_valid = loc != reserved_skip_index
+    is_valid = (loc != reserved_skip_index) & (loc % DCP_WORLD_SIZE == DCP_RANK)
     safe_loc = tl.where(is_valid, loc, 0)
+    safe_loc = safe_loc // DCP_WORLD_SIZE
     dst_ptr = (
         kv_buffer_ptr
         + paged_row_offset(safe_loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE)
@@ -267,6 +270,8 @@ def _set_mla_kv_buffer_impl(
             cache_k_nope.stride(0),
             nope_dim,
             BLOCK=BLOCK,
+            DCP_RANK=dcp_rank,
+            DCP_WORLD_SIZE=dcp_world_size,
             **page_kwargs,
             **pdl_kwargs,
         )
