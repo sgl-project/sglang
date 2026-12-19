@@ -285,6 +285,12 @@ register_op(
     spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
+register_op(
+    "attention.qsa_index_score_decode",
+    KernelBackend.JIT,
+    _SM100_OR_SM103,
+    module="qsa_index_score",
+)
 register_op("attention.fast_topk", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "attention.deep_select_topk",
