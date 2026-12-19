@@ -1,8 +1,7 @@
 """A paused scheduler keeps reaping HiCache events, so a flush can succeed."""
 
 import unittest
-from collections import deque
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 from sglang.srt.runtime_context import get_context, get_disagg
@@ -15,7 +14,10 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -33,6 +35,14 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _bind(state, *methods):
+    """Bind the Scheduler's own `methods` to `state`, which holds only the
+    fields they read."""
+    for name in methods:
+        setattr(state, name, MethodType(getattr(Scheduler, name), state))
+    return state
+
+
 class TestPausedHiCacheReap(unittest.TestCase):
     def setUp(self):
         enter_scope(self, published_topology())
@@ -40,23 +50,30 @@ class TestPausedHiCacheReap(unittest.TestCase):
         self.calls.idle.return_value = True
 
     def _stub_scheduler(self, hicache=True, decode_hicache=False):
-        s = Scheduler.__new__(Scheduler)
-        s.enable_hierarchical_cache = hicache
-        s.enable_decode_hicache = decode_hicache
-        s.enable_unified_cache_external_linker = False
-        s.enable_lmcache = False
-        s.enable_hicache_storage = True
-        s.tree_cache = SimpleNamespace(check_hicache_events=self.calls.drain)
-        s._process_storage_prefetch_retries = self.calls.retry
-        s.is_fully_idle = self.calls.idle
-        s.metrics_reporter = Mock()
-        s.kv_events_publisher = Mock()
-        s.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
+        s = SimpleNamespace(
+            disaggregation_mode=current_disaggregation_mode(),
+            enable_hierarchical_cache=hicache,
+            enable_decode_hicache=decode_hicache,
+            enable_unified_cache_external_linker=False,
+            enable_lmcache=False,
+            enable_hicache_storage=True,
+            tree_cache=SimpleNamespace(check_hicache_events=self.calls.drain),
+            _process_storage_prefetch_retries=self.calls.retry,
+            is_fully_idle=self.calls.idle,
+            metrics_reporter=Mock(),
+            kv_events_publisher=Mock(),
+            deferred_responses=DeferredResponses(
+                output_streamer=None,
+                request_retirer=None,
+                send_abort=None,
+            ),
         )
-        return s
+        return _bind(
+            s,
+            "_record_scheduler_state_for_paused_engine",
+            "process_paused_linker_io",
+            "_process_hicache_events",
+        )
 
     def test_paused_iteration_reaps_once_before_recording_state(self):
         """Each paused iteration reaps HiCache events once, before it records
@@ -107,6 +124,14 @@ class _TreeCache:
         self.ongoing_write_through.clear()
         self.ongoing_prefetch.clear()
 
+    def transfers_in_flight(self):
+        return bool(
+            self.ongoing_write_through
+            or self.ongoing_load_back
+            or self.ongoing_prefetch
+            or self.ongoing_backup
+        )
+
     def wait_fenced_writes(self):
         pass
 
@@ -117,20 +142,24 @@ class TestPausedFlushWithPendingHiCacheAcks(unittest.TestCase):
 
     def _paused_scheduler(self, storage):
         enter_scope(self, published_topology())
-        s = Scheduler.__new__(Scheduler)
-        s.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(s.request_receiver, "input_blocker", None)
+        s = SimpleNamespace(
+            disaggregation_mode=current_disaggregation_mode(),
+            uocr_runtime=None,
+            inflight_steps=[],
+        )
+        s.request_receiver = SimpleNamespace()
+        s.request_receiver.has_pending = MethodType(
+            SchedulerRequestReceiver.has_pending, s.request_receiver
+        )
         s.pause_state = PauseState()
         s.pause_state.pause()
         self.enterContext(
             get_context().override_server_args(disable_overlap_schedule=True)
         )
         s.last_batch = None
-        s.cur_batch = None
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         s.running_batch = MagicMock()
         s.running_batch.is_empty.return_value = True
-        s.result_queue = deque()
         s.waiting_queue = []
         s.dllm_manager = MagicMock()
         s._pp_microbatches_drained = MagicMock(return_value=True)
@@ -165,7 +194,16 @@ class TestPausedFlushWithPendingHiCacheAcks(unittest.TestCase):
         s.kv_events_publisher = MagicMock()
         s.invariant_checker = MagicMock()
         s.gc_controller = MagicMock()
-        return s
+        return _bind(
+            s,
+            "flush_cache",
+            "is_fully_idle",
+            "request_lists",
+            "_pending_results",
+            "_record_scheduler_state_for_paused_engine",
+            "process_paused_linker_io",
+            "_process_hicache_events",
+        )
 
     def _assert_flush_needs_one_paused_iteration(self, s):
         self.assertFalse(s.flush_cache())

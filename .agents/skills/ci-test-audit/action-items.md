@@ -166,11 +166,13 @@ nondeterministic (atomic or split-K reduction order), where seeding does not hel
 tolerance is the correct assertion. Examples: #32126, #37343, #30026, #35787, #34356,
 #34607.
 
-**C6. Shared test infrastructure has one implementation.**
-Spot: the same eval, mixin or fixture reimplemented locally in several files, each with
-its own threshold or drift. Not this pattern: a reference implementation written
-independently inside a test, which C1 requires; this is about harnesses, not oracles.
-Examples: #34477, #36979, #39906.
+**C6. Share test infrastructure while preserving independent oracles.**
+Look for duplicate server launches, request schemas, weight layouts or fixture
+setup. Compare the arguments actually passed after defaults are applied.
+Check cleanup after partial setup failures and whether mutating one case's
+inputs affects the next. Keep the reference implementation independent (C1).
+See [coverage checks](SKILL.md#preserve-coverage-during-refactoring).
+Examples include #34477, #36979, #39906, #58085, #58453 and #58757.
 
 ---
 
@@ -220,6 +222,10 @@ backend or run. Examples: #35750, #31980, #34057, #37618, #38734, #38736, #36778
 Spot: a scheduled or manually dispatched run whose later jobs are cancelled by an earlier
 unrelated failure; another platform's lane cancelled by a CUDA failure. Examples:
 #35392, #35238, #36146.
+For cleanup validation, identify the first failing test in the job log and
+reproduce it serially on base and head. Mark cancelled shards and cases after
+a fail-fast exit as untested until replayed. A shared base failure says nothing
+about the cases that never ran.
 
 **E6. Platform-specific CI triggers only on paths that affect it.**
 Spot: a platform workflow that runs on every PR regardless of what changed; a lint stage

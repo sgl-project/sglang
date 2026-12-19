@@ -237,9 +237,10 @@ class BaseGrammarBackend:
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        answer_frame: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """Cache key for this request's grammar; may depend on how the prompt ends
-        and on the request's thinking budget."""
+        """Cache key for this request's grammar; may depend on how the prompt ends,
+        on the request's thinking budget, and on its answer frame mode."""
         return key
 
     def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
@@ -281,6 +282,11 @@ class BaseGrammarBackend:
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("ebnf", key_string)
 
+    def wrap_full_assistant_grammar(
+        self, grammar: BaseGrammarObject, key_string: str
+    ) -> BaseGrammarObject:
+        return grammar
+
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("structural_tag", key_string)
 
@@ -300,6 +306,12 @@ class BaseGrammarBackend:
             grammar = self.dispatch_regex(key_string)
         elif key_type in ("ebnf", "full_assistant_ebnf"):
             grammar = self.dispatch_ebnf(key_string)
+            if (
+                key_type == "full_assistant_ebnf"
+                and grammar is not None
+                and not isinstance(grammar, InvalidGrammarObject)
+            ):
+                grammar = self.wrap_full_assistant_grammar(grammar, key_string)
         elif key_type == "structural_tag":
             grammar = self.dispatch_structural_tag(key_string)
         else:
