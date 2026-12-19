@@ -40,6 +40,7 @@ def _manager(
     manager = NixlKVManager.__new__(NixlKVManager)
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
+    manager.enable_staging = False
     manager.enable_kv_packing = False
     manager.enable_deferred_decode_kv_release = enabled
     manager._deferred_ack_targets = {}
@@ -76,6 +77,14 @@ class TestNixlAbortNotification(
     room = ROOM
     decode_ip = DECODE_IP
     decode_port = DECODE_PORT
+
+    def test_abort_after_success_stops_a_deferred_staging_chunk(self):
+        manager = _manager(status=KVPoll.Success)
+        manager.enable_staging = True
+        manager._staging_outstanding[ROOM] = 1
+        self._dispatch_abort(manager)
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+        self.assertFalse(manager._sent)
 
     def _make_abort_manager(self, status: KVPoll | None):
         return _manager(status=status)
