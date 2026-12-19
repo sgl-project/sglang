@@ -432,6 +432,7 @@ class DFlashAttention(nn.Module):
                     self.q_norm.variance_epsilon,
                     kv_out=kv_out,
                     q_out=q_out,
+                    use_pdl=True,
                 )
                 q = q_out
                 if kv_out is None:

@@ -4,6 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
+
+# Larger grids contend with the preceding GEMM tail under PDL and regress on both GB300 and SM107.
+_DFLASH_PDL_MAX_M = 48
+
 
 @triton.jit
 def _prepare_dflash_mamba_commit_kernel(
@@ -594,6 +599,7 @@ def _dflash_grouped_conv_kernel(
     TAPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -602,11 +608,14 @@ def _dflash_grouped_conv_kernel(
     position = row % block_size
     delta_row = delta_ptr + row * delta_row_stride + groups
 
+    # Hoist constant base filter tap load ahead of gdc_wait.
+    base0 = tl.load(base_ptr + cols, mask=mask).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+
     # Same fp32 expression as the compiled reference, rounded once at the store.
     x = tl.load(hidden_ptr + row * hidden_row_stride + cols, mask=mask)
-    coef = tl.load(base_ptr + cols, mask=mask).to(tl.float32) + tl.load(
-        delta_row, mask=mask
-    ).to(tl.float32)
+    coef = base0 + tl.load(delta_row, mask=mask).to(tl.float32)
     out = coef * x.to(tl.float32)
     for tap in tl.static_range(1, TAPS):
         coef = tl.load(base_ptr + tap * base_tap_stride + cols, mask=mask).to(
@@ -619,6 +628,8 @@ def _dflash_grouped_conv_kernel(
         )
         out = out + coef * shifted.to(tl.float32)
     tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def dflash_grouped_conv(
@@ -640,6 +651,8 @@ def dflash_grouped_conv(
         return out
     BLOCK = 1024
     grid = (num_tokens, triton.cdiv(hidden_size, BLOCK))
+    use_pdl = is_arch_support_pdl() and num_tokens <= _DFLASH_PDL_MAX_M
+    pdl = {"USE_PDL": True, "launch_pdl": True} if use_pdl else {}
     _dflash_grouped_conv_kernel[grid](
         hidden_states,
         delta,
@@ -658,5 +671,6 @@ def dflash_grouped_conv(
         # GB300 sweep over 6..2304 tokens: 4 warps below a few hundred
         # tokens, 2 warps above (5-10% faster from 384 tokens).
         num_warps=4 if num_tokens < 256 else 2,
+        **pdl,
     )
     return out
