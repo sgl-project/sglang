@@ -3126,8 +3126,11 @@ class TestPortArgs(unittest.TestCase):
         ):
             self.assertIn(int(ipc_name.rsplit(":", 1)[1]), checked)
 
+    @patch("sglang.srt.server_args.is_port_available", return_value=True)
     @patch("sglang.srt.server_args.wait_port_available")
-    def test_init_new_with_single_node_dp_attention(self, wait_port_available):
+    def test_init_new_with_single_node_dp_attention(
+        self, wait_port_available, is_port_available
+    ):
 
         server_args = ServerArgs(model_path="dummy")
         server_args.port = 30000
@@ -3145,6 +3148,70 @@ class TestPortArgs(unittest.TestCase):
         self.assertTrue(port_args.detokenizer_ipc_name.startswith("tcp://127.0.0.1:"))
         self.assertIsInstance(port_args.nccl_port, int)
         self._assert_endpoint_ports_checked(port_args, wait_port_available)
+
+    @patch("sglang.srt.server_args.get_free_port_below_ephemeral", return_value=29999)
+    @patch("sglang.srt.server_args.wait_port_available")
+    @patch("sglang.srt.server_args.is_port_available")
+    def test_single_node_dp_port_block_overlap_rejected(
+        self, is_port_available, wait_port_available, _
+    ):
+        server_args = ServerArgs(model_path="dummy")
+        server_args.port = 5001
+        server_args.nccl_port = None
+        server_args.attn_dp_size = 4
+        server_args.nnodes = 1
+        server_args.dist_init_addr = None
+
+        # --port 5000 reserves the derived block 5233..5239; --port 5001
+        # derives 5234..5240 and must be rejected before any bind is attempted.
+        busy_ports = set(range(5233, 5240))
+        is_port_available.side_effect = lambda port: port not in busy_ports
+
+        with self.assertRaisesRegex(
+            ValueError, "overlapping derived port block"
+        ) as context:
+            PortArgs.init_new(server_args)
+
+        self.assertIn("5001", str(context.exception))
+        self.assertIn("5234-5240", str(context.exception))
+        wait_port_available.assert_not_called()
+
+    @patch("sglang.srt.server_args.get_free_port_below_ephemeral", return_value=29999)
+    @patch("sglang.srt.server_args.wait_port_available")
+    @patch("sglang.srt.server_args.is_port_available", return_value=True)
+    def test_single_node_dp_adjacent_port_block_is_not_overlapping(
+        self, is_port_available, wait_port_available, _
+    ):
+        server_args = ServerArgs(model_path="dummy")
+        server_args.port = 5007
+        server_args.nccl_port = None
+        server_args.attn_dp_size = 4
+        server_args.nnodes = 1
+        server_args.dist_init_addr = None
+
+        port_args = PortArgs.init_new(server_args)
+
+        # The first non-overlapping block after 5000's 5233..5239 is
+        # 5240..5246 for --port 5007.
+        self.assertEqual(port_args.tokenizer_ipc_name, "tcp://127.0.0.1:5241")
+        self.assertEqual(port_args.detokenizer_ipc_name, "tcp://127.0.0.1:5242")
+        self.assertEqual(port_args.metrics_ipc_name, "tcp://127.0.0.1:5244")
+        self.assertEqual(port_args.scheduler_input_ipc_name, "tcp://127.0.0.1:5245")
+        self.assertTrue(is_port_available.called)
+
+    def test_derived_port_block_check_only_for_attention_dp(self):
+        server_args = ServerArgs(model_path="dummy")
+        server_args.port = 5000
+        server_args.nccl_port = 29999
+        server_args.attn_dp_size = 1
+        server_args.nnodes = 1
+        server_args.dist_init_addr = None
+
+        with patch("sglang.srt.server_args.is_port_available") as is_port_available:
+            port_args = PortArgs.init_new(server_args)
+
+        self.assertTrue(port_args.tokenizer_ipc_name.startswith("ipc://"))
+        is_port_available.assert_not_called()
 
     @patch("sglang.srt.server_args.wait_port_available")
     def test_init_new_with_dp_rank(self, wait_port_available):
