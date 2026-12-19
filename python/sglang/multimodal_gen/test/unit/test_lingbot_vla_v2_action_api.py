@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import numpy as np
 import pytest
@@ -71,20 +71,29 @@ def test_grouped_robotwin_requests_keep_their_own_actions_and_format():
             request_id=str(i),
             seed=i,
             num_inference_steps=10,
+            quality=quality,
             metrics=None,
         )
-        for i, fmt in enumerate(("list", "numpy"))
+        for i, (fmt, quality) in enumerate(
+            (
+                ("list", "high"),
+                ("list", "lossless"),
+                ("numpy", "high"),
+                ("numpy", "lossless"),
+            )
+        )
     ]
     result = LingBotActionStage(model, processor).run_grouped_requests(requests, None)
-    model.predict_grouped.assert_called_once_with(
-        [0, 1], [None, None], [0, 1], 10, enable_cuda_graph=True
-    )
+    assert model.predict_grouped.call_args_list == [
+        call(ids, [None, None], ids, 10, quality=quality, enable_cuda_graph=True)
+        for ids, quality in (([0, 2], "high"), ([1, 3], "lossless"))
+    ]
     for i, output in enumerate(result):
         row = output.output[0]
         assert row["request_id"] == str(i)
-        assert isinstance(row["actions"], (list, np.ndarray)[i])
+        assert isinstance(row["actions"], (list, np.ndarray)[i // 2])
         np.testing.assert_array_equal(
-            row["actions"], processor.decode(canonical[i]).numpy()
+            row["actions"], processor.decode(canonical[i // 2]).numpy()
         )
 
 
@@ -112,6 +121,7 @@ def test_robotwin_request_returns_calibrated_actions():
         },
         prompt=obs["prompt"],
         num_inference_steps=10,
+        quality="exact",
         seed=41,
         request_id="first",
         metrics=None,
@@ -121,7 +131,12 @@ def test_robotwin_request_returns_calibrated_actions():
     result = req.extra["vla"]["observation_batch"]
     output = LingBotActionStage(model, processor).forward(req, args).output[0]
     model.predict.assert_called_once_with(
-        result, noise=obs["noise"], seed=41, num_steps=10, enable_cuda_graph=False
+        result,
+        noise=obs["noise"],
+        seed=41,
+        num_steps=10,
+        quality="exact",
+        enable_cuda_graph=False,
     )
     assert output["parameters"]["num_inference_steps"] == 10
     assert "timings" not in output

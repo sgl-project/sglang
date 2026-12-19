@@ -22,7 +22,10 @@ from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMo
 from sglang.srt.disaggregation.utils import TransferBackend, prepare_abort
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator import (
+    PagedTokenToKVPoolAllocator,
+    TokenToKVPoolAllocator,
+)
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
@@ -36,7 +39,14 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _handle_pd_request(
-    mode, req, *, enable_sampling_mask=False, backend=TransferBackend.MOONCAKE
+    mode,
+    req,
+    *,
+    enable_sampling_mask=False,
+    backend=TransferBackend.MOONCAKE,
+    max_req_len=128,
+    max_total_num_tokens=128,
+    page_size=1,
 ):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
@@ -68,9 +78,10 @@ def _handle_pd_request(
     scheduler.send_abort_output = MagicMock()
     scheduler.sampling_params_pool = idle_sampling_params_pool()
     scheduler.server_args = SimpleNamespace(sampling_mask_max_tokens=64)
-    scheduler.max_req_len = scheduler.max_req_input_len = 128
-    scheduler.max_total_num_tokens = 128
-    scheduler.kv_shard_widening = scheduler.page_size = scheduler.logical_page_size = 1
+    scheduler.max_req_len = scheduler.max_req_input_len = max_req_len
+    scheduler.max_total_num_tokens = max_total_num_tokens
+    scheduler.kv_shard_widening = 1
+    scheduler.page_size = scheduler.logical_page_size = page_size
     scheduler.max_new_tokens_limit = None
     scheduler._embedding_preserve_last_token_id = None
     scheduler.invariant_checker = SimpleNamespace(expect_output=lambda req: None)
@@ -80,9 +91,23 @@ def _handle_pd_request(
     scheduler.tree_cache.cache_controller = None
     scheduler.tree_cache.supports_prefix_sharing.return_value = False
     scheduler.tree_cache.window_checkpoint_interval.return_value = 0
-    scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
-        size=128, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
-    )
+    if page_size > 1:
+        scheduler.token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
+            size=max_total_num_tokens,
+            page_size=page_size,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+    else:
+        scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            size=max_total_num_tokens,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
     scheduler.sliding_window_size = scheduler.chunked_prefill_size = None
     scheduler.truncation_align_size = 1
     scheduler.init_request_retirer()
@@ -126,9 +151,13 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         for backend, host, budget, wire_enabled, error in (
             (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 1, True, "synthesizes"),
             (TransferBackend.FAKE, None, 1, True, "synthesizes"),
+            (TransferBackend.FAKE, "127.0.0.1", 1, True, "synthesizes"),
             (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 0, True, "synthesizes"),
+            (TransferBackend.FAKE, None, 0, False, "synthesizes"),
             (TransferBackend.FAKE, "127.0.0.1", 0, False, "synthesizes"),
             (TransferBackend.MOONCAKE, None, 0, False, "bootstrap_host"),
+            (TransferBackend.MOONCAKE, None, 0, True, "bootstrap_host"),
+            (TransferBackend.MOONCAKE, None, 1, True, "bootstrap_host"),
         ):
             with self.subTest(backend=backend, host=host, budget=budget):
                 req = Req(
@@ -158,6 +187,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
     def test_sampling_mask_admission_reaches_queue_on_each_pd_role(self):
         """Every role must wire parameter admission into its actual queue path."""
         cases = (
+            ({"top_p": 0.7}, True),
             ({"min_p": 0.1}, True),
             ({"top_p": 1.0}, False),
         )
@@ -191,13 +221,15 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
 
     def test_zero_output_disables_capture_without_requiring_wire_buffers(self):
         """No output row needs capture, even for real PD with wire masks disabled."""
-        for mode, host in (
-            (DisaggregationMode.NULL, None),
-            (DisaggregationMode.PREFILL, None),
-            (DisaggregationMode.PREFILL, "127.0.0.1"),
-            (DisaggregationMode.DECODE, "127.0.0.1"),
+        for mode, host, wire_enabled in (
+            (DisaggregationMode.NULL, None, False),
+            (DisaggregationMode.PREFILL, None, False),
+            (DisaggregationMode.PREFILL, "127.0.0.1", False),
+            (DisaggregationMode.DECODE, "127.0.0.1", False),
+            (DisaggregationMode.PREFILL, "127.0.0.1", True),
+            (DisaggregationMode.DECODE, "127.0.0.1", True),
         ):
-            with self.subTest(role=mode, host=host):
+            with self.subTest(role=mode, host=host, wire_enabled=wire_enabled):
                 req = Req(
                     rid="zero-output-handoff",
                     origin_input_text="",
@@ -206,10 +238,34 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     return_sampling_mask=True,
                     bootstrap_host=host,
                 )
-                abort, queue, _ = _handle_pd_request(mode, req)
+                abort, queue, _ = _handle_pd_request(
+                    mode, req, enable_sampling_mask=wire_enabled
+                )
                 self.assertFalse(abort.called)
                 self.assertTrue(queue.called)
                 self.assertFalse(req.return_sampling_mask)
+
+    def test_budget_clipped_to_zero_disables_capture(self):
+        """A request clipped to zero decode tokens skips sampling and must not expect a mask."""
+        req = Req(
+            rid="clipped-zero-budget",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 4065),
+            sampling_params=SamplingParams(max_new_tokens=1, top_p=0.7),
+            return_sampling_mask=True,
+        )
+        abort, queue, _ = _handle_pd_request(
+            DisaggregationMode.NULL,
+            req,
+            max_req_len=8192,
+            max_total_num_tokens=4096,
+            page_size=16,
+        )
+        self.assertFalse(abort.called)
+        self.assertTrue(queue.called)
+        self.assertEqual(req.sampling_params.max_new_tokens, 0)
+        self.assertTrue(req.is_prefill_only)
+        self.assertFalse(req.return_sampling_mask)
 
     def test_dflash_family_sampling_mask_requires_finite_top_k(self):
         """Ordinary top-p-only admission must not admit finite-k verifiers."""

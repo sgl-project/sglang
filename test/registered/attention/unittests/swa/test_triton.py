@@ -7,6 +7,7 @@ from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods import dense_attention
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
@@ -46,218 +47,24 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
     CASES = make_swa_no_prefix_input_config_cases(
         "triton"
     ) + make_swa_prefix_input_config_cases("triton")
-    CUDA_GRAPH_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_swa_decode_within_window",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(1, 2, 3),
-            sliding_window_size=4,
-        ),
-        # Above-window decode exercises the `min(seq_lens, window)`
-        # clipping in the replay metadata builder.
-        DenseAttentionCase(
-            name="runner_cuda_graph_swa_decode_above_window",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(7, 8, 9),
-            sliding_window_size=4,
-        ),
-    )
-    SPLIT_OP_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_split_op_swa_extend_no_prefix_window_edges",
-                backend="triton",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(0, 0, 0),
-                extend_lens=(3, 4, 5),
-                sliding_window_size=4,
-            ),
-            16,
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_split_op_swa_extend_prefix_within_window",
-                backend="triton",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(1, 2, 3),
-                extend_lens=(1, 1, 1),
-                sliding_window_size=4,
-            ),
-            4,
-        ),
-    )
+    CUDA_GRAPH_CASES = dense_cases.swa_decode_cases("triton")
+    SPLIT_OP_CASES = dense_cases.swa_split_op_cases("triton", with_prefix=True)
     SPEC_VERIFY_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_eagle_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_eagle_verify_swa_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            2,
-            "eagle",
-        ),
-        # Non-EAGLE chain spec kinds. The verify-path math under a
-        # sliding window is identical across kinds; only the draft
-        # tag in `_make_spec_verify_input` differs.
-        (
-            DenseAttentionCase(
-                name="runner_frozen_kv_mtp_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_dflash_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_ngram_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "ngram",
-        ),
+        dense_cases.swa_verify("triton", "eagle"),
+        dense_cases.swa_verify("triton", "eagle", shape="tree"),
+        dense_cases.swa_verify("triton", "frozen_kv_mtp"),
+        dense_cases.swa_verify("triton", "dflash"),
+        dense_cases.swa_verify("triton", "ngram"),
     )
     SPEC_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_eagle_verify_swa_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            2,
-            "eagle",
+        dense_cases.swa_verify("triton", "eagle", cuda_graph=True, shape="tree"),
+        # Exercise window clipping in the verify replay metadata.
+        dense_cases.swa_verify(
+            "triton", "eagle", cuda_graph=True, shape="above_window", prefix_lens=(6, 8)
         ),
-        # Above-window verify exercises the `min(seq_lens, window)`
-        # clipping in the verify-path replay metadata builder.
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_eagle_verify_swa_above_window",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(6, 8),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_frozen_kv_mtp_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_dflash_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_ngram_verify_swa_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "ngram",
-        ),
+        dense_cases.swa_verify("triton", "frozen_kv_mtp", cuda_graph=True),
+        dense_cases.swa_verify("triton", "dflash", cuda_graph=True),
+        dense_cases.swa_verify("triton", "ngram", cuda_graph=True),
     )
 
     def test_projected_swa_attention_cases(self):
