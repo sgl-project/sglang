@@ -479,6 +479,12 @@ class TestDFlashBinding(CustomTestCase):
         }
         self.assertEqual(sorted(attrs - assigned - defined), [])
 
+    def test_a_runtime_that_plans_the_verify_beside_the_draft_keeps_its_inputs(self):
+        plans = kimi_k31_dflash_binding.runtime_plans_verify_beside_draft
+        self.assertFalse(plans(None))
+        self.assertFalse(plans(SimpleNamespace(plans_verify_beside_draft=False)))
+        self.assertTrue(plans(SimpleNamespace(plans_verify_beside_draft=True)))
+
 
 class TestDFlashRound(CustomTestCase):
     """DFlashBinding's round methods: a runtime reads a round's sampling, verify

@@ -90,6 +90,7 @@ class K31VerifyHostBinding:
     def weights_view(self, context_length, *, query_width=8):
         # optional plugin: imported only when the megakernel is installed
         from sgl_nvidia_mega.kimi_k31.verify_binding import (
+            MLA_PROJECTION_ROW_ALIGN,
             VerifyLayerWeights,
             VerifyWeights,
         )
@@ -128,7 +129,8 @@ class K31VerifyHostBinding:
                     m.indexer.weights_proj.weight,
                 )
                 check_mla_parts(parts)
-                padding = 0
+                # Zero rows after weights_proj, up to the plugin's tile multiple.
+                padding = -sum(p.shape[0] for p in parts) % MLA_PROJECTION_ROW_ALIGN
             else:
                 parts = (m.fused_qkvg_proj.weight, m.f_a_proj.weight, m.b_proj.weight)
                 # Pad rows to a multiple of 8, matching the stock layout.
