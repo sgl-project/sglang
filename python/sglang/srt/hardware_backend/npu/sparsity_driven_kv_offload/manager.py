@@ -63,6 +63,18 @@ def normalize_batch_topk_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _host_slot_indices(
+    req_to_token: torch.Tensor,
+    req_ids: torch.Tensor,
+    token_positions: torch.Tensor,
+    valid: torch.Tensor,
+) -> torch.Tensor:
+    # Padded requests and top-k sentinels must not index the request table.
+    safe_req = torch.where(valid, req_ids, 0)
+    safe_pos = torch.where(valid, token_positions, 0)
+    return req_to_token[safe_req, safe_pos].to(torch.long)
+
+
 class SparseKVCacheManager:
     copy_stream = None
     miss_shm_cpu_tensor: list = []
@@ -84,6 +96,7 @@ class SparseKVCacheManager:
         # Include the padding row because real request IDs can equal the
         # configured capacity when row 0 is reserved for graph padding.
         self.size = int(req_to_token_pool.req_to_token.shape[0])
+        self.req_to_token = req_to_token_pool.req_to_token
         self.req_to_token_row_width = req_to_token_pool.row_width
         self.sparse_context_len = int(sparse_context_len)
         if self.sparse_context_len <= 0:
@@ -166,16 +179,16 @@ class SparseKVCacheManager:
         except Exception as e:
             self._raise_buffer_allocation_error("device_slot_map", e)
 
-        # Host KV buffer
-        # [bs, req_to_token_row_width, head_num, head_dim] for each layer
-        # The padded slot 0 is used for writing dummy outputs from padded tokens.
+        # Radix cache retains physical slots after a request row is released.
+        # Store host KV by those slots so a later request can reuse the prefix.
         self.host_kv_buffer: list[torch.Tensor] = []
         self.host_ptr_list: list[int] = []
         self.dev_ptr_list: list[int] = []
 
+        page_size = paged_kv_cache.page_size
         host_kv_shape = (
-            self.size,
-            self.req_to_token_row_width,
+            paged_kv_cache.size // page_size + paged_kv_cache.kv_page_padding,
+            page_size,
             self.head_num,
             self.head_dim,
         )
@@ -280,11 +293,6 @@ class SparseKVCacheManager:
             # decode graph mode:
             # one token slot per request, padded requests are masked out
             req_ids = forward_batch.req_pool_indices.to(torch.long)
-            token_pos = (forward_batch.seq_lens - 1).to(torch.long)
-
-            dst_token_indices = (
-                req_ids * self.req_to_token_row_width + token_pos
-            ).contiguous()
 
             # Existing graph decode convention:
             # padded decode requests carry seq_len == 1.
@@ -320,7 +328,6 @@ class SparseKVCacheManager:
 
             req_ids = forward_batch.req_pool_indices.to(torch.long)
             extend_seq_lens = forward_batch.extend_seq_lens.to(torch.long)
-            extend_prefix_lens = forward_batch.extend_prefix_lens.to(torch.long)
 
             local_offsets = (
                 torch.arange(
@@ -333,13 +340,6 @@ class SparseKVCacheManager:
             )
 
             req_ids_2d = req_ids.unsqueeze(1).expand(batch_size, tokens_per_req)
-            dst_pos_2d = extend_prefix_lens.unsqueeze(1) + local_offsets
-
-            dst_token_indices = (
-                (req_ids_2d * self.req_to_token_row_width + dst_pos_2d)
-                .reshape(-1)
-                .contiguous()
-            )
 
             valid_mask = (
                 (local_offsets < extend_seq_lens.unsqueeze(1)).reshape(-1)
@@ -349,7 +349,7 @@ class SparseKVCacheManager:
 
         # Layout check:
         # kv_device rows:                 [token_slot]
-        # host_kv_buffer[layer] rows:     [req_id, seq_pos]
+        # host_kv_buffer[layer] rows:     [physical_page, page_offset]
         # block dims must match on [nhead, 2*dim]
         assert kv_device.shape[1:] == self.host_kv_buffer[layer_idx].shape[2:]
         # torch.npu.synchronize()
@@ -359,10 +359,10 @@ class SparseKVCacheManager:
                 kv_device,
                 self.host_kv_buffer[layer_idx],
                 src_token_indices,
-                dst_token_indices,
+                src_token_indices,
                 valid_mask,
                 1,  # kv_device: [token_slot, nhead, 2*dim]
-                2,  # host_kv_buffer: [num_req, req_to_token_row_width, nhead, 2*dim]
+                2,  # host_kv_buffer: [physical_page, page_offset, nhead, 2*dim]
                 block_dim=48,
                 dst_ptr=self.dev_ptr_list[layer_idx],
             )
@@ -381,8 +381,8 @@ class SparseKVCacheManager:
         v1 expects k/k_rope to be full native KV-cache views and therefore uses
         forward_batch.out_cache_loc as source rows. v2 expects k/k_rope to be
         compact rows produced by the current forward pass, so source rows are
-        simply [0, num_new_tokens). The native cache slot is kept only as
-        validity metadata.
+        simply [0, num_new_tokens). Both paths write to the same physical
+        token slots owned by the allocator.
 
         Keep src_tensor/dst_tensor/src_index/dst_index/valid_mask explicit so
         the final copy can be swapped to a custom kernel without changing the
@@ -416,7 +416,7 @@ class SparseKVCacheManager:
                     f"{num_src_rows}."
                 )
 
-            dst_index = (req_ids * self.req_to_token_row_width + token_pos).contiguous()
+            dst_index = cache_loc.contiguous()
             valid_mask = (
                 (forward_batch.seq_lens != 1)
                 & (cache_loc >= 0)
@@ -492,9 +492,6 @@ class SparseKVCacheManager:
                     + torch.arange(num_src_rows, device=device, dtype=torch.long)
                     - flat_seq_starts
                 )
-                dst_index = (
-                    flat_req_ids * self.req_to_token_row_width + token_pos
-                ).contiguous()
                 valid_mask = (
                     (flat_req_ids >= 0)
                     & (token_pos >= 0)
@@ -522,11 +519,8 @@ class SparseKVCacheManager:
                 req_ids_2d = req_ids.unsqueeze(1).expand(batch_size, tokens_per_req)
                 token_pos_2d = extend_prefix_lens.unsqueeze(1) + local_offsets
 
-                dst_index = (
-                    (req_ids_2d * self.req_to_token_row_width + token_pos_2d)
-                    .reshape(-1)
-                    .contiguous()
-                )
+                flat_req_ids = req_ids_2d.reshape(-1)
+                token_pos = token_pos_2d.reshape(-1)
                 valid_mask = (
                     (local_offsets < extend_seq_lens.unsqueeze(1))
                     & (req_ids_2d >= 0)
@@ -538,10 +532,13 @@ class SparseKVCacheManager:
                 forward_batch.out_cache_loc is not None
                 and int(forward_batch.out_cache_loc.numel()) == num_src_rows
             ):
-                valid_mask = valid_mask & (
-                    forward_batch.out_cache_loc.to(torch.long) >= 0
+                dst_index = forward_batch.out_cache_loc.to(torch.long)
+            else:
+                dst_index = _host_slot_indices(
+                    self.req_to_token, flat_req_ids, token_pos, valid_mask
                 )
-            valid_mask = valid_mask.contiguous()
+            dst_index = dst_index.contiguous()
+            valid_mask = (valid_mask & (dst_index >= 0)).contiguous()
 
         assert src_tensor.shape[1:] == dst_tensor.shape[2:]
         assert src_index.shape == dst_index.shape == valid_mask.shape
@@ -555,7 +552,7 @@ class SparseKVCacheManager:
                 dst_index,
                 valid_mask,
                 1,  # src_tensor: [num_new_tokens, nhead, head_dim]
-                2,  # dst_tensor: [num_req, req_to_token_row_width, nhead, head_dim]
+                2,  # dst_tensor: [physical_page, page_offset, nhead, head_dim]
                 block_dim=48,
                 dst_ptr=self.dev_ptr_list[layer_idx],
             )
@@ -651,7 +648,9 @@ class SparseKVCacheManager:
         token_pos = (
             torch.arange(total_tokens, device=device, dtype=torch.long) - src_seq_starts
         )
-        src_index = (src_req_ids * self.req_to_token_row_width + token_pos).contiguous()
+        src_index = (
+            self.req_to_token[src_req_ids, token_pos].to(torch.long).contiguous()
+        )
         dst_index = torch.arange(total_tokens, device=device, dtype=torch.long)
         valid_mask = torch.ones(total_tokens, device=device, dtype=torch.bool)
 
@@ -663,7 +662,7 @@ class SparseKVCacheManager:
                 src_index,
                 dst_index,
                 valid_mask,
-                2,  # host_kv_buffer: [num_req, req_to_token_row_width, nhead, head_dim]
+                2,  # host_kv_buffer: [physical_page, page_offset, nhead, head_dim]
                 1,  # kv_cat: [total_tokens, nhead, head_dim]
                 block_dim=48,
                 src_ptr=self.dev_ptr_list[layer_idx],
@@ -742,7 +741,7 @@ class SparseKVCacheManager:
                 host_miss_mask,
                 topk_indices,
                 device_cache_row_indices,
-                self.req_to_token_row_width,
+                self.req_to_token,
             )
 
             cache_slot_ids = self._device_cache_slot_ids[:topk_len]
@@ -928,7 +927,7 @@ def _build_miss_src_dst_index(
     token_from_host: torch.Tensor,
     topk_indices: torch.Tensor,
     current_req_indices: torch.Tensor,
-    req_to_token_row_width: int,
+    req_to_token: torch.Tensor,
 ):
     if token_from_host.dim() != 2 or topk_indices.dim() != 2:
         raise RuntimeError(
@@ -954,7 +953,7 @@ def _build_miss_src_dst_index(
     device = token_from_host.device
 
     valid_2d = (
-        token_from_host & (topk_indices >= 0) & (topk_indices < req_to_token_row_width)
+        token_from_host & (topk_indices >= 0) & (topk_indices < req_to_token.shape[1])
     )
     valid_mask = valid_2d.reshape(-1).contiguous()
 
@@ -964,10 +963,12 @@ def _build_miss_src_dst_index(
         dtype=torch.int64,
     )
 
-    req_offsets = (
-        current_req_indices.to(torch.int64).unsqueeze(1) * req_to_token_row_width
+    src_index_2d = _host_slot_indices(
+        req_to_token,
+        current_req_indices.to(torch.long).unsqueeze(1),
+        topk_indices.to(torch.long),
+        valid_2d,
     )
-    src_index_2d = req_offsets + topk_indices.to(torch.int64)
     flat_src_index_all = src_index_2d.reshape(-1).contiguous()
 
     return flat_src_index_all, flat_dst_index_all, valid_mask
