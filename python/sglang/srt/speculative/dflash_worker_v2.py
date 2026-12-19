@@ -2096,6 +2096,27 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return int(resolved_id)
 
+    def _sync_draft_block(self, draft_tokens: torch.Tensor) -> None:
+        site = SpecTpSyncSite.DFLASH_DRAFT
+        if not self._tp_sync.enabled(site):
+            return
+        self._tp_sync.sync(site, draft_tokens)
+        # The selector walks a conditional distribution. A different predecessor
+        # changes the probability rows used by verification and the planner.
+        if self._selector_sample is not None:
+            ids, probs = self._selector_sample
+            self._selector_sample = (
+                self._tp_sync.sync(site, ids.contiguous()),
+                self._tp_sync.sync(site, probs.contiguous()),
+            )
+        if self._draft_confidence is not None:
+            self._draft_feature = self._tp_sync.sync(
+                site, self._draft_feature.contiguous()
+            )
+            self._draft_confidence = self._tp_sync.sync(
+                site, self._draft_confidence.contiguous()
+            )
+
     def _propose_selector_block(
         self,
         *,
@@ -3934,7 +3955,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
-        self._tp_sync.sync(SpecTpSyncSite.DFLASH_DRAFT, draft_tokens)
+        self._sync_draft_block(draft_tokens)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens)

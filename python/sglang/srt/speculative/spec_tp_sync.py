@@ -33,7 +33,8 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
-    # The block every rank verifies and, under simulated acceptance, commits.
+    # Opt in with "dflash-draft" or "all" to share the entire proposal.
+    # Keep rng unchanged: sampled selectors can require more than a token broadcast.
     DFLASH_DRAFT = 20
 
     DFLY_ACCEPT_GREEDY = 18
@@ -54,7 +55,6 @@ _RNG = frozenset(
         SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
         SpecTpSyncSite.DSPARK_TARGET,
         SpecTpSyncSite.DFLASH_SELECTOR,
-        SpecTpSyncSite.DFLASH_DRAFT,
         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
         SpecTpSyncSite.DFLASH_TARGET,
         SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,

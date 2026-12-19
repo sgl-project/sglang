@@ -67,6 +67,43 @@ class _RecordingEstimator:
         return logits.amax(dim=-1), logits.amax(dim=-1).sigmoid()
 
 
+def test_draft_sync_keeps_the_walk_and_its_probabilities_together():
+    # Replay rank zero's broadcasts on a peer that walked a different path.
+    broadcasts = []
+
+    def proposal(rank):
+        def broadcast(tensor, src):
+            if rank == src:
+                broadcasts.append(tensor.clone())
+            else:
+                tensor.copy_(broadcasts.pop(0))
+
+        group = types.SimpleNamespace(
+            world_size=2, rank_in_group=rank, broadcast=broadcast
+        )
+        worker = types.SimpleNamespace(
+            _tp_sync=worker_mod.SpecTpSync(group),
+            _selector_sample=(
+                torch.tensor([[[3 + rank, 5]]]),
+                torch.tensor([[[0.8, 0.2]]]).roll(rank, -1),
+            ),
+            _draft_feature=torch.tensor([[0.5 + rank]]),
+            _draft_confidence=torch.tensor([[0.8 - 0.2 * rank]]),
+        )
+        tokens = torch.tensor([[1, 3 + rank]])
+        worker_mod.DFlashWorkerV2._sync_draft_block(worker, tokens)
+        return (
+            tokens,
+            worker._selector_sample,
+            worker._draft_feature,
+            worker._draft_confidence,
+        )
+
+    with envs.SGLANG_SPEC_TP_SYNC.override("dflash-draft"):
+        torch.testing.assert_close(proposal(0), proposal(1), rtol=0, atol=0)
+    assert not broadcasts
+
+
 def test_feature_scores_the_selector_row_each_token_was_drawn_from():
     selector = CandidateSelector(hidden_size=4, vocab_size=64, state_rank=2, top_k=4)
     torch.manual_seed(3)
