@@ -120,7 +120,11 @@ def _get_excluded_dists() -> set[str]:
     if not selected:
         return set()
     platform_eps = entry_points(group=PLATFORM_PLUGINS_GROUP)
-    return {ep.dist.name for ep in platform_eps if ep.dist and ep.name != selected}
+    platform_dists = {ep.dist.name for ep in platform_eps if ep.dist}
+    selected_dists = {
+        ep.dist.name for ep in platform_eps if ep.name == selected and ep.dist
+    }
+    return platform_dists - selected_dists
 
 
 def load_plugins():
