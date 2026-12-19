@@ -261,6 +261,7 @@ class EagerRunner(BaseRunner):
         mixed_as_extend: bool = False,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
         model_runner = self.model_runner
+        caller_batch = forward_batch
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
         forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
@@ -354,6 +355,8 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
+        # load_batch returns a private view; validation must reach the worker.
+        caller_batch.mm_embedding_errors = forward_batch.mm_embedding_errors
         return ret
 
     def _execute_extend_cp(

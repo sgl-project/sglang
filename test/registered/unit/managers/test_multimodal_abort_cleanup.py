@@ -142,7 +142,7 @@ def test_embedding_hit_cannot_recycle_another_ranks_live_proxy(vmm_pool, path):
         item.offsets = [(0, 0)]
         with _rank(rank), patch.object(mm_schedule, "embedding_cache", cache):
             if path == "full":
-                embedding, _ = mm_schedule._get_chunked_embedding_full(
+                embedding, _, error = mm_schedule._get_chunked_embedding_full(
                     encode,
                     [item],
                     [(0, 0)],
@@ -150,22 +150,28 @@ def test_embedding_hit_cannot_recycle_another_ranks_live_proxy(vmm_pool, path):
                     1,
                     torch.tensor([1]),
                     torch.device("cpu"),
+                    embedding_dim=cached.shape[-1],
                 )
+                assert error is None
             elif path == "per_image":
-                [embedding] = mm_schedule._get_chunked_embedding_by_item(
+                [embedding], error = mm_schedule._get_chunked_embedding_by_item(
                     encode,
                     [item],
                     0,
                     1,
                     torch.device("cpu"),
+                    embedding_dim=cached.shape[-1],
                 )
+                assert error is None
             else:
                 request = mm_schedule.PerImageRequestInfo(0, [item], [(0, 0)], 0, 1)
-                embeddings = mm_schedule._batch_encode_per_image_misses(
+                embeddings, errors = mm_schedule._batch_encode_per_image_misses(
                     encode,
                     [request],
                     torch.device("cpu"),
+                    embedding_dim=cached.shape[-1],
                 )
+                assert not errors
                 embedding = embeddings[(cache_key, 1)]
         assert torch.equal(embedding, cached)
         assert not item.feature._consumer_acknowledged, (

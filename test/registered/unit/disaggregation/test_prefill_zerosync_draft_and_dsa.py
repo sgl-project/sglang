@@ -101,6 +101,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         def _run(spec, on_dev, draft, host=None, chunked=False):
             req = Mock(
                 discard_output_reason=None,
+                mm_embedding_abort_pending=False,
                 finished_reason=None,
                 return_sampling_mask=False,
                 return_logprob=False,

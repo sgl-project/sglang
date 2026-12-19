@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -23,6 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.utils import complete_mm_embedding_validations
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -33,6 +36,7 @@ NUM_ROWS = 4
 class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
+    mm_embedding_validation_count = 0
 
     def __init__(
         self,
@@ -152,6 +156,81 @@ class TestHeldRowAdmission(CustomTestCase):
         s.running_reqs = KeyedReqList(ListKind.DECODING)
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
+
+    def _pending_chunk(self):
+        req = _Req(holds_row=True, rid="chunk-owner", input_len=16)
+        req.mm_embedding_validation_count = 1
+        req.extend_end = 8
+
+        def advance():
+            req.prefix_len = 8
+            req.extend_end = 16
+
+        req.init_next_round_input = Mock(side_effect=advance)
+        return req
+
+    def test_pending_validation_parks_owner_before_init_and_admission(self):
+        req = self._pending_chunk()
+        queued = [_Req(False, rid=f"queued-{i}") for i in range(2)]
+        scheduler = self._scheduler([], req, queued)
+        scheduler.enable_priority_preemption = True
+        running = ScheduleBatch(reqs=[], batch_is_full=True)
+        original_span = (req.prefix_len, req.extend_end)
+
+        with (
+            patch.object(scheduler.schedule_planner, "calc_priority") as calc_priority,
+            patch.object(scheduler, "get_num_allocatable_reqs") as allocatable,
+            patch.object(scheduler, "get_prefill_adder_class") as adder_class,
+        ):
+            for _ in range(3):
+                batch, returned = scheduler._get_new_batch_prefill_raw(None, running)
+                self.assertIsNone(batch)
+                self.assertIs(returned, running)
+
+        self.assertIs(scheduler.chunked_req, req)
+        self.assertEqual((req.prefix_len, req.extend_end), original_span)
+        self.assertIs(req.owner_list, scheduler.chunked_reqs)
+        self.assertEqual(req.mm_embedding_validation_count, 1)
+        self.assertEqual(list(scheduler.waiting_queue), queued)
+        self.assertFalse(running.batch_is_full)
+        req.init_next_round_input.assert_not_called()
+        allocatable.assert_not_called()
+        adder_class.assert_not_called()
+        calc_priority.assert_not_called()
+
+    def test_completed_validation_advances_next_chunk_once(self):
+        req = self._pending_chunk()
+        adder = _Adder()
+
+        def advance_chunk(owner, chunk_tokens, truncation_align_size):
+            adder.can_run_list.append(owner)
+            return owner
+
+        adder.add_chunked_req = Mock(side_effect=advance_chunk)
+        scheduler = self._scheduler([], req, [], adder_class=Mock(return_value=adder))
+        running = ScheduleBatch(reqs=[])
+        complete_mm_embedding_validations([req], torch.tensor([[1, 0, 0, 0]]))
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt):
+                scheduler._get_new_batch_prefill_raw(None, running)
+            req.mm_embedding_validation_count = 1
+            parked_batch, _ = scheduler._get_new_batch_prefill_raw(None, running)
+
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertIsNone(parked_batch)
+        self.assertIs(scheduler.chunked_req, req)
+        self.assertEqual((req.prefix_len, req.extend_end), (8, 16))
+        self.assertIs(req.owner_list, scheduler.chunked_reqs)
+        req.init_next_round_input.assert_called_once_with()
+        adder.add_chunked_req.assert_called_once_with(
+            req,
+            scheduler.schedule_planner.next_chunk_tokens.return_value,
+            scheduler.truncation_align_size,
+        )
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):
