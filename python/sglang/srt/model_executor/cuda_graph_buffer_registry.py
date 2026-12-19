@@ -103,6 +103,9 @@ def same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
         a.data_ptr() == b.data_ptr()
         and a.device == b.device
         and a.dtype == b.dtype
+        # On MPS, one Metal buffer handle plus a view's byte offset can
+        # equal another buffer's handle. Do not skip the copy in that case.
+        and a.storage_offset() == b.storage_offset()
         and a.shape == b.shape
         and a.stride() == b.stride()
     )
