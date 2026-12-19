@@ -395,6 +395,55 @@ def test_replay_stage_metrics_not_shadowed_and_aggregated_across_pp(tmp_path):
     assert agg["replay_stage_metrics"][1]["replay_miss_steps"] == 1
 
 
+def test_replay_knn_preserves_mode_and_table_order(tmp_path):
+    table = tmp_path / "replay.json"
+    # Equal distances at the first and third positions in the decode table.
+    table.write_text(
+        json.dumps(
+            {
+                "[[1, 12]]": 0.012,
+                "[[1, 8]]": 0.008,
+                "[[1, 9]]": 0.009,
+                "[[1, 11]]": 0.011,
+                "[[8, 0]]": 0.1,
+            }
+        )
+    )
+
+    def predictor(k):
+        return ReplayTimePredictor(
+            ModelInfo(),
+            AcceleratorInfo(
+                name="stub", vendor="stub", hbm_capacity_gb=80, hbm_bandwidth_gb=2000
+            ),
+            SchedulerConfig(),
+            database_path=str(table),
+            miss_strategy="knn",
+            miss_knn_k=k,
+        )
+
+    batch = ScheduleBatch([ScheduleRequest(1, 10)])
+    nearest = predictor(1)
+    assert nearest.predict_infer_time(batch) == pytest.approx(0.009)
+    assert nearest.predict_infer_time(
+        ScheduleBatch([ScheduleRequest(1, 8)])
+    ) == pytest.approx(0.008)
+    assert nearest.get_metrics()["replay_exact_match_steps"] == 1
+    assert nearest.get_metrics()["replay_knn_fallback_steps"] == 1
+
+    # The tie at the cutoff selects 12 before 8, following insertion order.
+    assert predictor(3).predict_infer_time(batch) == pytest.approx(0.032 / 3)
+
+    # Clip k to the matching mode even when the full table is larger.
+    many = predictor(5)
+    assert many.predict_infer_time(batch) == pytest.approx(0.010)
+    assert many.predict_infer_time(
+        ScheduleBatch([ScheduleRequest(9, 0)])
+    ) == pytest.approx(0.1)
+    with pytest.raises(ValueError, match="miss_knn_k"):
+        predictor(0)
+
+
 def test_replay_predictor_single_and_per_stage_tables(tmp_path):
     key = json.dumps([[16, 0]])
     full_path = tmp_path / "full.json"
