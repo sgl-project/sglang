@@ -40,7 +40,15 @@ def make_backend(*, dflash=False, dspark=False, ngram=False, width=1, bs=4, raw_
         _make_graph_key=lambda bs: runner_mod.ShapeKey(size=bs),
     )
     backend._decode_runner = runner
+    backend._entries = {}
+    backend._pending_updates = {}
     return backend, runner, attention
+
+
+def _register_entry(backend, key, graph, output):
+    entry = mod._GraphEntry([mod._GraphSlot(graph, output)])
+    backend._entries[key] = entry
+    return entry
 
 
 def test_cpu_lengths_are_padded_without_reading_device_lengths():
@@ -164,11 +172,11 @@ def test_v2_update_key_comes_from_capture_protocol():
 def test_dsa_replay_does_not_request_host_lengths():
     backend, _, _ = make_backend()
     graph = SimpleNamespace(replay=mock.Mock())
-    backend._graphs = {"key": graph}
-    backend._outputs = {"key": object()}
+    expected = object()
+    _register_entry(backend, "key", graph, expected)
     with mock.patch.object(mod, "is_deepseek_dsa", return_value=True):
         result = backend.replay("key", object())
-    assert result is backend._outputs["key"]
+    assert result is expected
     graph.replay.assert_called_once_with()
 
 
@@ -182,8 +190,7 @@ def test_replay_respects_attention_cpu_length_capability(
     backend, _, attention = make_backend(dflash=dflash, dspark=dspark, width=3)
     attention.needs_cpu_seq_lens = needs_cpu_seq_lens
     graph = SimpleNamespace(replay=mock.Mock())
-    backend._graphs = {"key": graph}
-    backend._outputs = {"key": "device-output"}
+    _register_entry(backend, "key", graph, "device-output")
     backend.replay_with_input_update = mock.Mock(return_value="host-output")
     verify = dflash or dspark
     lengths = [13, 14] if verify else [10, 11]
@@ -233,12 +240,14 @@ def test_device_length_graph_loads_inputs_and_slices_output_without_host_update(
     runner._process_output_after_replay = lambda output, batch: output
     runner.backend = backend
     graph = SimpleNamespace(replay=mock.Mock())
-    backend._graphs = {"key": graph}
-    backend._outputs = {
-        "key": runner_mod.LogitsProcessorOutput(
+    _register_entry(
+        backend,
+        "key",
+        graph,
+        runner_mod.LogitsProcessorOutput(
             next_token_logits=None, hidden_states=torch.ones(8, 16)
-        )
-    }
+        ),
+    )
     backend.prepare_replay = mock.Mock(return_value=False)
     backend.replay_with_input_update = mock.Mock(
         side_effect=AssertionError("unexpected host update")
@@ -295,8 +304,7 @@ def test_common_replay_builds_host_payload_but_dsa_skips_host_update():
         },
     )
     graph = SimpleNamespace(replay=mock.Mock())
-    backend._graphs = {"draft-key": graph}
-    backend._outputs = {"draft-key": "legacy-output"}
+    _register_entry(backend, "draft-key", graph, "legacy-output")
     with mock.patch.object(mod, "is_deepseek_dsa", return_value=True):
         assert backend.replay("draft-key", object()) == "legacy-output"
     assert len(received) == 1
