@@ -31,6 +31,9 @@ def _group_norm_silu_contiguous_kernel(
     batch_id = tl.program_id(1).to(tl.int64)
 
     group_base = batch_id * channels * spatial_size + group_id * group_size
+    # Center on the group's first value. E[X^2] - E[X]^2 cancels on constant
+    # or large-offset float32 inputs and can round below -eps, so rsqrt is NaN.
+    shift = tl.load(input_ptr + group_base).to(tl.float32)
     offsets = tl.arange(0, BLOCK_SIZE)
 
     sum_val = tl.zeros((), dtype=tl.float32)
@@ -39,12 +42,14 @@ def _group_norm_silu_contiguous_kernel(
         idx = off + offsets
         mask = idx < group_size
         x = tl.load(input_ptr + group_base + idx, mask=mask, other=0.0).to(tl.float32)
-        sum_val += tl.sum(x, axis=0)
-        sum_sq += tl.sum(x * x, axis=0)
+        centered = tl.where(mask, x - shift, 0.0)
+        sum_val += tl.sum(centered, axis=0)
+        sum_sq += tl.sum(centered * centered, axis=0)
 
     inv_group = 1.0 / group_size
-    mean = sum_val * inv_group
-    var = sum_sq * inv_group - mean * mean
+    mean_centered = sum_val * inv_group
+    var = sum_sq * inv_group - mean_centered * mean_centered
+    var = tl.maximum(var, 0.0)
     rstd = tl.rsqrt(var + eps)
 
     weight_group_offset = group_id * channels_per_group
@@ -57,7 +62,9 @@ def _group_norm_silu_contiguous_kernel(
             tl.float32
         )
         bias = tl.load(bias_ptr + channel_offsets, mask=mask, other=0.0).to(tl.float32)
-        y = (x - mean) * rstd
+        # Subtract shift before the residual mean. Adding the residual back
+        # onto shift rounds away the bits that the variance was computed from.
+        y = (x - shift - mean_centered) * rstd
         y = y * weight + bias
         y = y * tl.sigmoid(y)
         tl.store(output_ptr + group_base + idx, y, mask=mask)
@@ -84,6 +91,7 @@ def _group_norm_stats_kernel(
     group_id = row - batch_id * num_groups
     chunk_start = chunk_id * BLOCK_SIZE * BLOCKS_PER_PROGRAM
     group_base = batch_id * channels * spatial_size + group_id * group_size
+    shift = tl.load(input_ptr + group_base).to(tl.float32)
 
     sum_val = tl.zeros((), dtype=tl.float32)
     sum_sq = tl.zeros((), dtype=tl.float32)
@@ -93,8 +101,9 @@ def _group_norm_stats_kernel(
         idx = chunk_start + block_id * BLOCK_SIZE + offsets
         mask = idx < group_size
         x = tl.load(input_ptr + group_base + idx, mask=mask, other=0.0).to(tl.float32)
-        sum_val += tl.sum(x, axis=0)
-        sum_sq += tl.sum(x * x, axis=0)
+        centered = tl.where(mask, x - shift, 0.0)
+        sum_val += tl.sum(centered, axis=0)
+        sum_sq += tl.sum(centered * centered, axis=0)
 
     partial_index = row * chunks_per_row + chunk_id
     tl.store(partial_sum_ptr + partial_index, sum_val)
@@ -127,11 +136,13 @@ def _group_norm_finalize_stats_kernel(
             tl.load(partial_sq_ptr + base + idx, mask=mask, other=0.0), axis=0
         )
 
+    # partials are sums of (x - shift), so this mean stays in the residual scale.
     inv_group = 1.0 / group_size
-    mean = sum_val * inv_group
-    var = sum_sq * inv_group - mean * mean
+    mean_centered = sum_val * inv_group
+    var = sum_sq * inv_group - mean_centered * mean_centered
+    var = tl.maximum(var, 0.0)
     rstd = tl.rsqrt(var + eps)
-    tl.store(stats_ptr + row * 2, mean)
+    tl.store(stats_ptr + row * 2, mean_centered)
     tl.store(stats_ptr + row * 2 + 1, rstd)
 
 
@@ -159,8 +170,9 @@ def _group_norm_apply_kernel(
     chunk_start = chunk_id * BLOCK_SIZE * BLOCKS_PER_PROGRAM
     group_base = batch_id * channels * spatial_size + group_id * group_size
     weight_group_offset = group_id * channels_per_group
+    shift = tl.load(input_ptr + group_base).to(tl.float32)
 
-    mean = tl.load(stats_ptr + row * 2)
+    mean_centered = tl.load(stats_ptr + row * 2)
     rstd = tl.load(stats_ptr + row * 2 + 1)
     offsets = tl.arange(0, BLOCK_SIZE)
 
@@ -173,7 +185,7 @@ def _group_norm_apply_kernel(
             tl.float32
         )
         bias = tl.load(bias_ptr + channel_offsets, mask=mask, other=0.0).to(tl.float32)
-        y = (x - mean) * rstd
+        y = (x - shift - mean_centered) * rstd
         y = y * weight + bias
         y = y * tl.sigmoid(y)
         tl.store(output_ptr + group_base + idx, y, mask=mask)
@@ -208,7 +220,8 @@ def _group_norm_apply_scalar_affine_kernel(
     weight = tl.load(weight_ptr + affine_offset).to(tl.float32)
     bias = tl.load(bias_ptr + affine_offset).to(tl.float32)
 
-    mean = tl.load(stats_ptr + row * 2)
+    shift = tl.load(input_ptr + group_base).to(tl.float32)
+    mean_centered = tl.load(stats_ptr + row * 2)
     rstd = tl.load(stats_ptr + row * 2 + 1)
     offsets = tl.arange(0, BLOCK_SIZE)
 
@@ -216,7 +229,7 @@ def _group_norm_apply_scalar_affine_kernel(
         idx = chunk_start + block_id * BLOCK_SIZE + offsets
         mask = idx < group_size
         x = tl.load(input_ptr + group_base + idx, mask=mask, other=0.0).to(tl.float32)
-        y = (x - mean) * rstd
+        y = (x - shift - mean_centered) * rstd
         y = y * weight + bias
         y = y * tl.sigmoid(y)
         tl.store(output_ptr + group_base + idx, y, mask=mask)
