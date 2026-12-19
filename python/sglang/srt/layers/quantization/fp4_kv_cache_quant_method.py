@@ -449,13 +449,20 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
     name = "nvfp4"
     SCALE_BLOCK_SIZE = 16
 
+    def attention_accesses(self) -> tuple[KVCacheAttentionAccess, ...]:
+        if self._native_flashinfer_prefill:
+            return (_NVFP4_FLASHINFER_PREFILL, _NVFP4_DECODE)
+        return super().attention_accesses()
+
     def __init__(
         self,
         num_layers: int,
         device: str,
         page_size: int = 16,
         native_scale_layout: Optional[bool] = None,
+        native_flashinfer_prefill: bool = False,
     ):
+        self._native_flashinfer_prefill = native_flashinfer_prefill
         self.num_layers = num_layers
         self.device = device
         self.page_size = page_size
@@ -1088,6 +1095,14 @@ def _native_fp4(
     )
 
 
+_NVFP4_FLASHINFER_PREFILL = _native_fp4(
+    _PREFILL, frozenset({"flashinfer"}), _NVFP4_SCALE, torch.uint8
+)
+_NVFP4_DECODE = _native_fp4(
+    _DECODE, _NVFP4_KV_DECODE_BACKENDS, _NVFP4_SCALE, _TORCH_FP4
+)
+
+
 KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]] = {
     UnquantizedKVCacheMethod.name: (
         _plain(_PREFILL, _ANY_BACKEND),
@@ -1100,7 +1115,7 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
     NVFP4KVCacheMethod.name: (
         _dq_workspace(_PREFILL, _NVFP4_DQ_KV_PREFILL_BACKENDS, _NVFP4_SCALE, _FP8_E4M3),
         _native_fp4(_PREFILL, _NVFP4_KV_PREFILL_BACKENDS, _NVFP4_SCALE, _TORCH_FP4),
-        _native_fp4(_DECODE, _NVFP4_KV_DECODE_BACKENDS, _NVFP4_SCALE, _TORCH_FP4),
+        _NVFP4_DECODE,
     ),
     FP4MXBlock16KVCacheMethod.name: (
         _plain(_PREFILL, _FP4_MX_PREFILL_BACKENDS, _FP4_MX_SCALE, _BF16),

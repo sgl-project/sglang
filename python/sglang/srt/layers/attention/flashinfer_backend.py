@@ -410,6 +410,10 @@ class FlashInferAttnBackend(AttentionBackend):
             and self.prefill_kv_access.kind
             == KVCacheAttentionAccessKind.DEQUANT_WORKSPACE
         )
+        self.prefill_uses_native_fp4 = (
+            self.prefill_kv_access is not None
+            and self.prefill_kv_access.kind == KVCacheAttentionAccessKind.NATIVE_FP4
+        )
         self.decode_uses_dequant_workspace = (
             self.decode_kv_access is not None
             and self.decode_kv_access.kind
@@ -422,15 +426,12 @@ class FlashInferAttnBackend(AttentionBackend):
         self.dq_page_table = None
         self.dq_paged_kernel_lens = None
         self.cpu_req_pool_indices = None
-        # FP4 fake-quant prefill/decode exposes an FP8 workspace to FlashInfer.
-        self.flashinfer_kv_cache_dtype = (
-            torch.float8_e4m3fn
-            if (
-                self.prefill_uses_dequant_workspace
-                or self.decode_uses_dequant_workspace
-            )
-            else model_runner.kv_cache_dtype
-        )
+        if self.prefill_uses_native_fp4:
+            self.flashinfer_kv_cache_dtype = self.prefill_kv_access.attention_kv_dtype
+        elif self.prefill_uses_dequant_workspace or self.decode_uses_dequant_workspace:
+            self.flashinfer_kv_cache_dtype = torch.float8_e4m3fn
+        else:
+            self.flashinfer_kv_cache_dtype = model_runner.kv_cache_dtype
 
         # Parse constants
         self.decode_use_tensor_cores = should_use_tensor_core(
@@ -1633,10 +1634,9 @@ class FlashInferAttnBackend(AttentionBackend):
             "FP4 dequant KV cache is not supported for cross-attention"
         )
 
-        # We perform dequant for chunk prefill/cache reuse.
-        pool = self.token_to_kv_pool
+        kv_cache_sf = None
         if self.prefill_uses_dequant_workspace:
-            kv_cache = pool.get_flashinfer_dequant_workspace_kv_buffer(
+            kv_cache = self.token_to_kv_pool.get_flashinfer_dequant_workspace_kv_buffer(
                 layer,
                 self.req_to_token_pool.req_to_token,
                 self.cpu_req_pool_indices,
@@ -1649,7 +1649,50 @@ class FlashInferAttnBackend(AttentionBackend):
                 v_cur=v,
             )
         else:
-            kv_cache = self.kv_layers.read(layer.layer_id).kv()
+            kv_layer = self.kv_layers.read(layer.layer_id)
+            if self.prefill_uses_native_fp4 and kv_layer.view.is_quantized_kv_cache:
+                k_fp4, v_fp4, k_sf, v_sf = kv_layer.raw_kv()
+                kv_cache = (k_fp4, v_fp4)
+                kv_cache_sf = (k_sf, v_sf)
+            else:
+                kv_cache = kv_layer.kv()
+
+        def run_paged(*, causal: bool, return_lse: bool = False):
+            query = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+            if kv_cache_sf is not None:
+                # Only run() accepts block scales. Set the per-layer parameters
+                # that FlashInfer's forward() normally sets before calling it.
+                prefill_wrapper_paged._causal = causal
+                prefill_wrapper_paged._sm_scale = layer.scaling
+                prefill_wrapper_paged._logits_soft_cap = logits_soft_cap
+                k_scale, v_scale = self.kv_cache_quant_method.get_bmm_scales(
+                    layer.layer_id
+                )
+                return prefill_wrapper_paged.run(
+                    query,
+                    kv_cache,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    window_left=paged_window_left,
+                    kv_cache_sf=kv_cache_sf,
+                    return_lse=return_lse,
+                )
+            forward = (
+                prefill_wrapper_paged.forward_return_lse
+                if return_lse
+                else prefill_wrapper_paged.forward
+            )
+            return forward(
+                query,
+                kv_cache,
+                causal=causal,
+                sm_scale=layer.scaling,
+                window_left=paged_window_left,
+                logits_soft_cap=logits_soft_cap,
+                # Host scales avoid device-to-host copies during CUDA graph capture.
+                k_scale=layer.k_scale_float,
+                v_scale=layer.v_scale_float,
+            )
 
         # use paged attention
         if not self.forward_metadata.use_ragged:
@@ -1673,28 +1716,17 @@ class FlashInferAttnBackend(AttentionBackend):
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
             )
-            o = prefill_wrapper_paged.forward(
-                q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                kv_cache,
-                causal=causal,
-                sm_scale=layer.scaling,
-                window_left=paged_window_left,
-                logits_soft_cap=logits_soft_cap,
-                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                k_scale=layer.k_scale_float,
-                v_scale=layer.v_scale_float,
-            )
+            o = run_paged(causal=causal)
         else:
             # If `k`/`v` are not explicitly provided, fall back to the KV cache stored in
             # `self.token_to_kv_pool` for this layer. This enables attention over
             # previously cached context without re-materializing KV tensors (e.g., the
             # IQuestLoopCoder path uses token_to_kv_pool as the KV source).
             if k is None and v is None:
-                assert not self.prefill_uses_dequant_workspace, (
-                    "KV cache must be provided for ragged attention when using FP4 dequant KV cache"
-                )
-                k = self.kv_layers.read(layer.layer_id).kv()[0]
-                v = self.kv_layers.read(layer.layer_id).kv()[1]
+                assert (
+                    not self.prefill_uses_dequant_workspace and kv_cache_sf is None
+                ), "Ragged attention requires current K/V tensors with FP4 KV cache"
+                k, v = kv_cache
             causal = True
             if (
                 layer.is_cross_attention
@@ -1740,17 +1772,7 @@ class FlashInferAttnBackend(AttentionBackend):
                     window_left=swa_window_left,
                     logits_soft_cap=logits_soft_cap,
                 )
-                o2, s2 = prefill_wrapper_paged.forward_return_lse(
-                    q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                    kv_cache,
-                    causal=False,
-                    sm_scale=layer.scaling,
-                    window_left=paged_window_left,
-                    logits_soft_cap=logits_soft_cap,
-                    # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                    k_scale=layer.k_scale_float,
-                    v_scale=layer.v_scale_float,
-                )
+                o2, s2 = run_paged(causal=False, return_lse=True)
 
                 o, _ = _safe_merge_state(o1, s1, o2, s2)
 
@@ -2678,6 +2700,12 @@ class FlashInferIndicesUpdaterPrefill:
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
+        kv_data_type = self.data_type
+        if use_sliding_window_kv_pool and self.attn_backend.prefill_uses_native_fp4:
+            swa = self._swa_kv_pool.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
+            if not swa.is_quantized_kv_cache:
+                kv_data_type = swa.dtype
+
         wrapper_paged.begin_forward(
             qo_indptr,
             kv_indptr,
@@ -2688,7 +2716,7 @@ class FlashInferIndicesUpdaterPrefill:
             self.head_dim,
             1,
             q_data_type=self.q_data_type,
-            kv_data_type=self.data_type,
+            kv_data_type=kv_data_type,
             custom_mask=use_custom_mask,
             non_blocking=True,
             fixed_split_size=fixed_split_size,

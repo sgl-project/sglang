@@ -1176,6 +1176,44 @@ class TestDflashDraftKvBudget(CustomTestCase):
             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
         )
 
+    def test_global_nvfp4_budget_includes_bf16_window_and_draft(self):
+        from dataclasses import replace
+
+        import torch
+
+        from sglang.srt.runtime_context import override_platform
+
+        with (
+            override_platform(is_sm120=True, is_sm100=False),
+            get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
+        ):
+            target = self._ring_target_configurator(
+                page_size=64,
+                mha=True,
+                is_hybrid_swa=True,
+                num_layers=4,
+                full_attention_layer_ids=[3],
+                swa_attention_layer_ids=[0, 1, 2],
+                num_kv_heads=2,
+                head_dim=128,
+                v_head_dim=128,
+                swa_full_tokens_ratio=0.5,
+            )
+            target.model_config.hf_config.nvfp4_kv_global_only = True
+            target = replace(
+                target,
+                is_hybrid_swa=True,
+                kv_cache_dtype_str="nvfp4",
+                kv_cache_dtype=torch.float4_e2m1fn_x2,
+            )
+            full_bytes = 2 * 2 * (128 // 2 + 128 // 16)
+            swa_bytes = 3 * 2 * 2 * 128 * 2
+            draft_bytes = 5 * 2 * 8 * 128 * 2
+            budget = 8192 * (full_bytes + draft_bytes) + 4096 * swa_bytes
+            sizes = _make_configurator(target).calculate_pool_sizes(budget, 64)
+            self.assertEqual(sizes.full_max_total_num_tokens, 8192)
+            self.assertEqual(sizes.swa_max_total_num_tokens, 4096)
+
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""
         available = 10_000_000

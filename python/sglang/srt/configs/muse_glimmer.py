@@ -91,6 +91,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
 @register_customized_processor(MuseGlimmerProcessor)
 class MuseGlimmerConfig(PretrainedConfig):
     model_type = "muse_glimmer"
+    nvfp4_kv_global_only = True
     sub_configs = {"vision_config": MuseGlimmerVisionConfig}
 
     def __init__(
