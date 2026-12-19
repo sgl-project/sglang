@@ -102,6 +102,22 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
             npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
         self.assertEqual(gating.call_args.kwargs["routed_scaling_factor"], 1.0)
 
+    def test_scaling_defaults_to_one_when_factor_is_none(self):
+        weights, ids, aux = _softmax_result()
+        cfg = _cfg(
+            scoring_func="sqrtsoftplus",
+            routed_scaling_factor=None,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        with (
+            patch.object(
+                npu_topk, "moe_gating_top_k", return_value=(weights, ids, aux)
+            ) as gating,
+            patch.object(npu_topk, "_finalize_topk_npu"),
+        ):
+            npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
+        self.assertEqual(gating.call_args.kwargs["routed_scaling_factor"], 1.0)
+
 
 class TestFusedTopkFastPath(CustomTestCase):
     def setUp(self):
@@ -147,6 +163,131 @@ class TestFusedTopkFastPath(CustomTestCase):
             self.fake_npu.npu_moe_gating_top_k_softmax.call_args.kwargs["k"], 1
         )
         self.norm.l1_norm.assert_called_once_with(self.weights)
+
+    def test_applies_routed_scaling_factor_when_enabled(self):
+        orig = self.weights.clone()
+        cfg = _cfg(
+            routed_scaling_factor=2.5,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        with patch.object(
+            npu_topk, "_finalize_topk_npu", return_value="final"
+        ) as finalize:
+            npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
+        passed = finalize.call_args.kwargs["topk_weights"]
+        self.assertEqual(passed.dtype, torch.float32)
+        self.assertTrue(torch.allclose(passed, orig * 2.5))
+        # Must not mutate the op's returned tensor in place.
+        self.assertTrue(torch.equal(self.weights, orig))
+
+    def test_applies_routed_scaling_factor_after_renormalize(self):
+        # Non-dyadic BF16 values distinguish FP32 post-cast scaling
+        # ([0.751953125, 1.748046875]) from premature BF16 scaling ([0.75, 1.75]).
+        normed = torch.tensor([[0.3, 0.7]], dtype=torch.bfloat16)
+        orig_normed = normed.clone()
+        self.norm.l1_norm.return_value = normed
+        cfg = _cfg(
+            renormalize=True,
+            routed_scaling_factor=2.5,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        with patch.object(
+            npu_topk, "_finalize_topk_npu", return_value="final"
+        ) as finalize:
+            npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
+        self.norm.l1_norm.assert_called_once_with(self.weights)
+        passed = finalize.call_args.kwargs["topk_weights"]
+        self.assertEqual(passed.dtype, torch.float32)
+        self.assertTrue(torch.equal(passed, orig_normed.to(torch.float32) * 2.5))
+        self.assertTrue(torch.equal(normed, orig_normed))
+
+    def test_skips_routed_scaling_factor_when_disabled_none_or_one(self):
+        expected = self.weights.clone()
+        for cfg in (
+            _cfg(
+                routed_scaling_factor=2.5,
+                apply_routed_scaling_factor_on_output=False,
+            ),
+            _cfg(
+                routed_scaling_factor=None,
+                apply_routed_scaling_factor_on_output=True,
+            ),
+            _cfg(
+                routed_scaling_factor=1.0,
+                apply_routed_scaling_factor_on_output=True,
+            ),
+        ):
+            with patch.object(
+                npu_topk, "_finalize_topk_npu", return_value="final"
+            ) as finalize:
+                npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
+            passed = finalize.call_args.kwargs["topk_weights"]
+            self.assertEqual(passed.dtype, torch.float32)
+            self.assertTrue(torch.equal(passed, expected))
+            self.assertTrue(torch.equal(self.weights, expected))
+            self.assertIs(passed, self.weights)
+
+    def test_zero_routed_scaling_factor_zeroes_weights(self):
+        cfg = _cfg(
+            routed_scaling_factor=0.0,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        with patch.object(
+            npu_topk, "_finalize_topk_npu", return_value="final"
+        ) as finalize:
+            npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
+        self.assertTrue(
+            torch.equal(
+                finalize.call_args.kwargs["topk_weights"],
+                torch.zeros_like(self.weights),
+            )
+        )
+
+    def test_routed_scaling_leaves_shared_slot_weight_unscaled(self):
+        # Sub-unit row sums (0.70 and 0.56) also reject unintended renormalization.
+        routed_weights = torch.tensor([[0.45, 0.25], [0.36, 0.20]], dtype=torch.float32)
+        orig_routed = routed_weights.clone()
+        routed_ids = torch.tensor([[1, 3], [0, 2]], dtype=torch.int32)
+        self.fake_npu.npu_moe_gating_top_k_softmax.return_value = (
+            routed_weights,
+            routed_ids,
+            torch.zeros(2, 2, dtype=torch.int32),
+        )
+        cfg = _cfg(
+            top_k=3,
+            num_shared_topk_slots=1,
+            routed_scaling_factor=2.5,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        router_logits = torch.zeros(2, 6)
+        recorder = MagicMock()
+        with (
+            patch.object(npu_topk, "routing_simulation_enabled", return_value=False),
+            patch.object(
+                npu_topk, "has_per_rank_fused_shared_slots", return_value=False
+            ),
+            patch.object(npu_topk, "capture_routed_experts_if_allowed"),
+            patch.object(
+                npu_topk,
+                "get_global_expert_distribution_recorder",
+                return_value=recorder,
+            ),
+        ):
+            output = npu_topk.fused_topk_npu(None, router_logits, cfg, layer_id=0)
+        self.assertEqual(
+            self.fake_npu.npu_moe_gating_top_k_softmax.call_args.kwargs["k"], 2
+        )
+        self.assertEqual(output.topk_weights.shape, (2, 3))
+        self.assertEqual(output.topk_weights.dtype, torch.float32)
+        self.assertTrue(torch.allclose(output.topk_weights[:, :2], orig_routed * 2.5))
+        self.assertTrue(torch.equal(output.topk_weights[:, 2:], torch.ones(2, 1)))
+        self.assertTrue(
+            torch.equal(
+                output.topk_ids,
+                torch.tensor([[1, 3, 6], [0, 2, 6]], dtype=torch.int32),
+            )
+        )
+        self.assertTrue(torch.equal(routed_weights, orig_routed))
 
 
 class TestFusedTopkGroupedPath(CustomTestCase):
@@ -201,6 +342,13 @@ class TestFusedTopkGroupedPath(CustomTestCase):
 
         cfg = _cfg(correction_bias=torch.zeros(2), routed_scaling_factor=3.0)
         self.assertEqual(self._run(cfg)["routed_scaling_factor"], 1)
+
+        cfg = _cfg(
+            correction_bias=torch.zeros(2),
+            routed_scaling_factor=None,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        self.assertEqual(self._run(cfg)["routed_scaling_factor"], 1.0)
 
 
 class TestFusedTopkFallback(CustomTestCase):
