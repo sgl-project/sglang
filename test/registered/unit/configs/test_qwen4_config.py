@@ -81,6 +81,26 @@ class TestQwen4Config(CustomTestCase):
         (Path(directory.name) / "config.json").write_text(json.dumps(config))
         return directory.name
 
+    def test_flat_checkpoint_keeps_text_rope_parameters(self):
+        flat = copy.deepcopy(_QWEN4_MOE_CONFIG["text_config"])
+        flat["model_type"] = "qwen4_exp"
+        flat["architectures"] = ["Qwen4ExpForConditionalGeneration"]
+        # Qwen4-35B-A3B BF16 and FP8 share this text config's RoPE fields.
+        # Also check a non-default factor so falling back to 0.25 cannot pass.
+        for factor in (0.25, 0.5):
+            with self.subTest(partial_rotary_factor=factor):
+                flat["rope_parameters"]["partial_rotary_factor"] = factor
+                text = get_config(self._write(flat), trust_remote_code=False).text_config
+                self.assertEqual(text.rope_theta, 10000000)
+                self.assertEqual(text.partial_rotary_factor, factor)
+                self.assertEqual(text.rope_parameters, flat["rope_parameters"])
+
+    def test_nested_text_rope_parameters_take_precedence(self):
+        checkpoint = copy.deepcopy(_QWEN4_MOE_CONFIG)
+        checkpoint["rope_parameters"] = {"rope_type": "default", "rope_theta": 10000}
+        config = get_config(self._write(checkpoint), trust_remote_code=False)
+        self.assertEqual(config.text_config.rope_theta, 10000000)
+
     def test_moe_checkpoint_maps_onto_qwen4_exp(self):
         config = get_config(self._write(_QWEN4_MOE_CONFIG), trust_remote_code=False)
         text_config = config.text_config
