@@ -167,7 +167,7 @@ SGL_DEVICE uint32_t topk_bf16_pack_hits(const uint32_t (&m)[4]) {
   return __dp4a(static_cast<int>(hi), static_cast<int>(0x80C0E0F0u), nib);          // -16..-128
 }
 
-template <bool kUsePDL>
+template <bool kUsePDL, bool kPageTransform = true>
 __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupancy)  //
     void topk_bf16_small_kernel(const __grid_constant__ TopKBF16Params params) {
   using namespace device;
@@ -182,12 +182,16 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
   const auto topk = params.topk;
   // a selected index i maps through this row's table to slot
   // table[i >> page_bits] << page_bits | (i & mask); -1 past what the row has
-  const auto* __restrict__ table = params.page_table + bx * params.page_table_stride;
+  const auto* __restrict__ table = kPageTransform ? (params.page_table + bx * params.page_table_stride) : nullptr;
   auto* __restrict__ out = params.page_indices + bx * params.page_indices_stride;
   const auto page_bits = params.page_bits;
   const auto page_mask = (1u << page_bits) - 1;
   const auto transform = [&](uint32_t idx) -> int32_t {
-    return (table[idx >> page_bits] << page_bits) | static_cast<int32_t>(idx & page_mask);
+    if constexpr (kPageTransform) {
+      return (table[idx >> page_bits] << page_bits) | static_cast<int32_t>(idx & page_mask);
+    } else {
+      return static_cast<int32_t>(idx);
+    }
   };
 
   {
@@ -427,7 +431,54 @@ struct TopKBF16Kernel {
     };
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
-        .launch(topk_bf16_small_kernel<kPDL>, params);
+        .launch(topk_bf16_small_kernel<kPDL, true>, params);
+  }
+
+  static void transform_raw(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::TensorView out_indices) {
+    using namespace host;
+    using C = TopKBF16Config;
+    auto B = SymbolicSize{"batch_size"};
+    auto L = SymbolicSize{"max_seq_len"};
+    auto S = SymbolicSize{"score_stride"};
+    auto K = SymbolicSize{"topk"};
+    auto O = SymbolicSize{"out_indices_stride"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({B, L})
+        .with_strides({S, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .verify(scores);
+    TensorMatcher({B})
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(seq_lens);
+    TensorMatcher({B, K})
+        .with_strides({O, 1})
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(out_indices);
+    CHECK_HOST(L.unwrap() <= C::kMaxSeqLen) << "rows longer than kMaxSeqLen take the streaming top-k";
+    CHECK_HOST(S.unwrap() % C::kVecSize == 0) << "score_stride must keep every row vector-aligned";
+    uint32_t const topk = static_cast<uint32_t>(K.unwrap());
+    CHECK_HOST(topk > 0 && topk <= C::kMaxTopK) << "topk must be in (0, " << C::kMaxTopK << "]";
+    TopKBF16Params const params{
+        .scores = static_cast<bf16_t const*>(scores.data_ptr()),
+        .seq_lens = static_cast<int32_t const*>(seq_lens.data_ptr()),
+        .page_table = nullptr,
+        .page_indices = static_cast<int32_t*>(out_indices.data_ptr()),
+        .score_stride = S.unwrap(),
+        .page_table_stride = 0,
+        .page_indices_stride = O.unwrap(),
+        .topk = topk,
+        .page_bits = 0,
+    };
+    LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
+        .config({.use_pdl = kPDL})
+        .launch(topk_bf16_small_kernel<kPDL, false>, params);
   }
 };
 

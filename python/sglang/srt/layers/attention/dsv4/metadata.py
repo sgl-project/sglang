@@ -198,6 +198,8 @@ class PagedIndexerMetadata:
     # The request of each query row of a chunk (all rows if unchunked) when the
     # schedule is varlen, else None; a shorter last chunk takes its prefix.
     deep_gemm_indices: Any = field(init=False, repr=False, default=None)
+    # Use SM100 BLOCK_Q=6 JIT paged MQA logits when varlen groups 5..6 query rows/request.
+    use_bq6_mqa: bool = field(init=False, repr=False, default=False)
     topk_metadata: torch.Tensor = field(init=False, repr=False)
     nonpaged_plan: Optional[NonPagedIndexerPlan] = field(
         init=False, repr=False, default=None
@@ -277,8 +279,30 @@ class PagedIndexerMetadata:
                     )
                     // group
                 )
+                if (
+                    not self.force_deep_gemm_metadata
+                    and self.compressed_page_size == 64
+                    and group in (5, 6)
+                ):
+                    from sglang.kernels.ops.attention.dsv4.paged_mqa_logits_bq6 import (
+                        get_paged_mqa_logits_metadata_bq6,
+                        is_sm100_fp4_paged_mqa_bq6_supported,
+                    )
+
+                    if is_sm100_fp4_paged_mqa_bq6_supported():
+                        self.use_bq6_mqa = True
 
             def schedule(lens: torch.Tensor):
+                if varlen and self.use_bq6_mqa:
+                    from sglang.kernels.ops.attention.dsv4.paged_mqa_logits_bq6 import (
+                        get_paged_mqa_logits_metadata_bq6,
+                    )
+
+                    return get_paged_mqa_logits_metadata_bq6(
+                        lens.view(-1),
+                        deep_gemm.get_num_sms(),
+                        self.deep_gemm_indices[: lens.shape[0]],
+                    )
                 if varlen:
                     return get_paged_mqa_logits_metadata(
                         lens.view(-1, 1),
@@ -412,6 +436,7 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "use_bq6_mqa",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,

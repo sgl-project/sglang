@@ -98,7 +98,10 @@ def _jit_topk_bf16_small_module():
         make_name("topk_bf16_small"),
         *args,
         cuda_files=["deepseek_v4/topk_bf16_small.cuh"],
-        cuda_wrappers=[("topk_transform", f"TopKBF16Kernel<{args}>::transform")],
+        cuda_wrappers=[
+            ("topk_transform", f"TopKBF16Kernel<{args}>::transform"),
+            ("topk_transform_raw", f"TopKBF16Kernel<{args}>::transform_raw"),
+        ],
     )
 
 
@@ -123,6 +126,15 @@ def topk_transform_bf16_small(
     _jit_topk_bf16_small_module().topk_transform(
         scores, seq_lens, page_table, out_page_indices, page_size
     )
+
+
+def topk_raw_bf16_small(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_indices: torch.Tensor,
+) -> None:
+    """bf16 top-k for rows of at most 16384 scores, returning raw indices."""
+    _jit_topk_bf16_small_module().topk_transform_raw(scores, seq_lens, out_indices)
 
 
 def topk_transform_paged(
@@ -396,7 +408,11 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    module = _jit_topk_v2_module(deterministic, trigger_at_entry=trigger_at_entry)
+    module = _jit_topk_v2_module(
+        deterministic,
+        bf16_scores=(scores.dtype == torch.bfloat16),
+        trigger_at_entry=trigger_at_entry,
+    )
     module.topk_transform_paged(
         scores,
         seq_lens,

@@ -16,9 +16,14 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
-from .topk import plan_topk_v2, topk_transform_paged_v2
+from .topk import (
+    plan_topk_v2,
+    topk_raw_bf16_small,
+    topk_transform_paged_v2,
+)
 from .utils import make_name
 
 
@@ -151,6 +156,33 @@ def amax_topk_blocks(
     maximum among its first ``seq_lens[b]`` positions, the newest block always
     included: block ids in no particular order, ``-1`` past the row's count.
     ``nblocks`` is ``ceil(seq_lens / 8)`` as int32."""
+    width = logits.shape[1] if max_seq_len is None else max_seq_len
+    if (
+        logits.dtype == torch.bfloat16
+        and logits.is_cuda
+        and logits.stride(0) % CANDIDATE_BLOCK_SIZE == 0
+        and topk_blocks <= 2048
+    ):
+        nblock_cols = max(-(-width // (8 * CANDIDATE_BLOCK_SIZE)) * 8, 8)
+        if nblock_cols <= 16384 and envs.SGLANG_TOPK_V2_MODE.get() != 2:
+            keys = logits.new_empty(logits.shape[0], nblock_cols, dtype=torch.bfloat16)
+            amax8_varlen(logits, seq_lens, out=keys)
+            blocks = torch.empty(
+                logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
+            )
+            if logits.shape[0] > 0:
+                topk_raw_bf16_small(keys, nblocks, blocks)
+            return blocks
+        # BF16 keys halve HBM traffic on amax8 + topk_v2 while preserving mode-2 determinism.
+        # Keep row stride 8-aligned so 16-byte vectorized BF16 loads stay aligned.
+        plan = plan_topk_v2(nblocks)
+        keys = logits.new_empty(logits.shape[0], nblock_cols, dtype=torch.bfloat16)
+        amax8_varlen(logits, seq_lens, out=keys)
+        blocks = torch.empty(
+            logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
+        )
+        topk_transform_paged_v2(keys, nblocks, None, blocks, 1, plan)
+        return blocks
     # NOTE: plan cannot be the previous kernel of topk_transform_paged_v2
     plan = plan_topk_v2(nblocks)
     keys = amax_block_keys(logits, seq_lens, max_seq_len)

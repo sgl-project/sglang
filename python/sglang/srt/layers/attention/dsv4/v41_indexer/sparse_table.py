@@ -295,6 +295,7 @@ class SparseTableBackend:
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
             indices=indices,
+            use_bq6=metadata.use_bq6_mqa,
         )
         alt_stream = self.alt_stream
         if alt_stream is not None:
@@ -302,7 +303,6 @@ class SparseTableBackend:
             alt_stream.wait_stream(main_stream)
             # The block-selection chain reads logits after the main stream moves on.
             logits.record_stream(alt_stream)
-        # TODO(candidate): one kernel for both selections below (dense logits read once)
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
         # per row: block count for the block top-k, sparse-row length for the consumers
         with torch.cuda.stream(alt_stream) if alt_stream is not None else nullcontext():
@@ -363,6 +363,7 @@ class SparseTableBackend:
                 plan,
                 metadata.max_compressed_seq_len,
                 indices=indices,
+                use_bq6=metadata.use_bq6_mqa,
             )
             self.selector.paged_from_metadata(
                 logits,

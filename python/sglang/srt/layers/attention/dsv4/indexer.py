@@ -451,12 +451,34 @@ def topk_transform_paged_bf16(
     out_page_indices: torch.Tensor,
     page_size: int,
 ) -> None:
-    """DeepSelect paged top-k of bf16 logits: pool slots only, unordered."""
+    """Paged top-k of bf16 logits: pool slots only, unordered."""
+    k = out_page_indices.shape[1]
+    if (
+        logits.is_cuda
+        and logits.dtype == torch.bfloat16
+        and logits.shape[1] <= 16384
+        and logits.stride(0) % 8 == 0
+        and logits.stride(1) == 1
+        and 0 < k <= 2048
+        and page_size > 0
+        and (page_size & (page_size - 1)) == 0
+    ):
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_bf16_small
+
+        topk_transform_bf16_small(
+            logits,
+            seq_lens.reshape(-1).to(torch.int32).contiguous(),
+            page_table,
+            out_page_indices,
+            page_size,
+        )
+        return
+
     from sglang.kernels.ops.attention.deep_select import topk_page_transform
 
     topk_page_transform(
         logits,
-        out_page_indices.shape[1],
+        k,
         page_table=page_table,
         page_size=page_size,
         end=seq_lens.reshape(-1).to(torch.int32),
