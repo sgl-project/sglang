@@ -134,6 +134,7 @@ from sglang.srt.utils.device import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_pin_memory_available,
@@ -146,6 +147,7 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_xpu = is_xpu()
 
 
@@ -604,6 +606,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             "npu": EAGLEDraftCudaGraphRunner,
             "cuda": EAGLEDraftCudaGraphRunner,
             "musa": EAGLEDraftCudaGraphRunner,
+            "mlu": EAGLEDraftCudaGraphRunner,
         }
         # Capture draft
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
@@ -656,6 +659,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             "npu": EAGLEDraftExtendCudaGraphRunner,
             "cuda": EAGLEDraftExtendCudaGraphRunner,
             "musa": EAGLEDraftCudaGraphRunner,
+            "mlu": EAGLEDraftExtendCudaGraphRunner,
         }
         supports_hip_draft_extend_graph = False
         if _is_hip:
@@ -704,6 +708,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             FlashInferAttnBackend,
             QwenSparseAttnBackend,
         ]
+        if _is_mlu:
+            from sglang.srt.hardware_backend.mlu.attention.base_backend import (
+                MLUAttentionBackend,
+            )
+
+            graph_supported_backend_types.append(MLUAttentionBackend)
         if _is_cuda or _is_musa:
             # DSA is CUDA-only; import lazily so non-CUDA builds don't pull in
             # deep_gemm and the rest of the sparse-attention stack at import time.
@@ -735,8 +745,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_extend_attn_backend,
             tuple(graph_supported_backend_types),
         )
-        supports_cuda_draft_extend_graph = (
-            _is_cuda or _is_musa
+        supports_builtin_draft_extend_graph = (
+            _is_cuda or _is_musa or _is_mlu
         ) and graph_supported_backend
         extend_runner_cls = _select_spec_graph_runner_cls(
             builtin_runner_cls=lambda: (
@@ -744,7 +754,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if (
                     _is_npu
                     or _is_xpu
-                    or supports_cuda_draft_extend_graph
+                    or supports_builtin_draft_extend_graph
                     or supports_hip_draft_extend_graph
                 )
                 else None
@@ -874,6 +884,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
+            skip_cache_loc=_is_mlu and iteration_ids is not None,
         )
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.
