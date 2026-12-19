@@ -611,3 +611,9 @@ register_op(
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
+
+register_op(
+    "attention.qsa_fp4_prefill_sm120",
+    KernelBackend.JIT,
+    _SM120_OR_SM121,
+)
