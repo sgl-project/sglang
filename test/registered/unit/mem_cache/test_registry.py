@@ -120,6 +120,70 @@ class TestRegisterRadixCacheBackend(_RegistryIsolationMixin, CustomTestCase):
             register_radix_cache_backend("dupe", MagicMock())
 
 
+class TestPlatformHiCacheRadixCache(CustomTestCase):
+    """`default_radix_cache_factory` asks the platform for its own HiCache
+    prefix cache; None keeps the built-in UnifiedRadixCache."""
+
+    def _platform(self, factory):
+        from sglang.srt.platforms.interface import SRTPlatform
+
+        platform = SRTPlatform()
+        platform.get_hicache_radix_cache_factory = MagicMock(return_value=factory)
+        return patch("sglang.srt.platforms.current_platform", platform)
+
+    def test_the_platform_factory_builds_the_cache(self):
+        ctx = _make_ctx(self, enable_hierarchical_cache=True)
+        factory = MagicMock()
+        with self._platform(factory) as platform:
+            result = default_radix_cache_factory(ctx)
+        platform.get_hicache_radix_cache_factory.assert_called_once_with(ctx)
+        factory.assert_called_once_with(ctx)
+        self.assertIs(result, factory.return_value)
+
+    def test_none_keeps_the_unified_radix_cache(self):
+        ctx = _make_ctx(self, enable_hierarchical_cache=True)
+        fake_radix = MagicMock()
+        with (
+            self._platform(None),
+            patch.dict(
+                "sys.modules",
+                {"sglang.srt.mem_cache.unified_radix_cache": fake_radix},
+            ),
+        ):
+            result = default_radix_cache_factory(ctx)
+        self.assertIs(result, fake_radix.UnifiedRadixCache.return_value)
+        result.init_hicache.assert_called_once_with(ctx.server_args, ctx.params)
+
+    def test_not_asked_without_hierarchical_cache(self):
+        ctx = _make_ctx(self)
+        with (
+            self._platform(MagicMock()) as platform,
+            patch.dict(
+                "sys.modules",
+                {"sglang.srt.mem_cache.unified_radix_cache": MagicMock()},
+            ),
+        ):
+            default_radix_cache_factory(ctx)
+        platform.get_hicache_radix_cache_factory.assert_not_called()
+
+    def test_pure_swa_is_chosen_first(self):
+        ctx = _make_ctx(
+            self,
+            enable_hierarchical_cache=True,
+            is_hybrid_swa=True,
+            full_tokens_per_layer=0,
+        )
+        with (
+            self._platform(MagicMock()) as platform,
+            patch(
+                "sglang.srt.mem_cache.pure_swa_radix_cache.PureSWARadixCache"
+            ) as pure_swa,
+        ):
+            result = default_radix_cache_factory(ctx)
+        platform.get_hicache_radix_cache_factory.assert_not_called()
+        self.assertIs(result, pure_swa.return_value)
+
+
 class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
     def test_streaming_rejected_on_non_unified_cache(self):
         inner = MagicMock()
