@@ -15,6 +15,7 @@ from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
+    get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
     is_gfx942_supported,
@@ -316,6 +317,97 @@ class TestDeclaredBoolEnvSpellings(CustomTestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[-1], "True")
+
+
+class TestIntegratedDeviceAvailableMemory(CustomTestCase):
+    """Reported available memory must stay inside the device's own pool.
+
+    On unified-memory APUs (e.g. gfx1151 behind a GTT cap) the host can have
+    more RAM available than the device pool, so the raw psutil figure is e.g.
+    122 GiB on a 108 GiB device. That value feeds the KV cache budget, so it
+    is bounded by the device total instead. A smaller device total alone does
+    not establish a partition quota: small GTT carve-outs look the same.
+    Partitioned quotas need a reliable signal and weight-aware budgeting,
+    which this test deliberately does not claim to cover.
+    """
+
+    GIB = 1 << 30
+    TOTAL = 108 * GIB
+    HOST_AVAILABLE = 122 * GIB
+
+    def _call(self, *, available, total, is_integrated, mem_free, host_total=None):
+        props = mock.Mock(total_memory=total, is_integrated=is_integrated)
+        virtual_memory = mock.Mock(
+            total=self.TOTAL if host_total is None else host_total,
+            available=available,
+        )
+        with (
+            mock.patch.object(torch.cuda, "device_count", return_value=1),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
+            mock.patch.object(
+                torch.cuda, "mem_get_info", return_value=(mem_free, total)
+            ),
+            mock.patch(
+                "sglang.srt.utils.device.psutil.virtual_memory",
+                return_value=virtual_memory,
+            ),
+        ):
+            return get_available_gpu_memory("cuda", 0, empty_cache=False)
+
+    def test_host_availability_above_device_total_is_capped(self):
+        self.assertEqual(
+            self._call(
+                available=self.HOST_AVAILABLE,
+                total=self.TOTAL,
+                is_integrated=True,
+                mem_free=self.TOTAL,
+            ),
+            self.TOTAL / (1 << 30),
+        )
+
+    def test_host_availability_below_device_total_is_unchanged(self):
+        available = 40 * (1 << 30)
+        self.assertEqual(
+            self._call(
+                available=available,
+                total=self.TOTAL,
+                is_integrated=True,
+                mem_free=available,
+            ),
+            available / (1 << 30),
+        )
+
+    def test_small_gtt_is_not_treated_as_a_partition_quota(self):
+        available = 40 * self.GIB
+        cases = (
+            (64 * self.GIB, 128 * self.GIB),
+            (self.TOTAL, int(124.94 * self.GIB)),
+        )
+        for total, host_total in cases:
+            with self.subTest(total=total, host_total=host_total):
+                self.assertEqual(
+                    self._call(
+                        available=available,
+                        total=total,
+                        is_integrated=True,
+                        mem_free=30 * self.GIB,
+                        host_total=host_total,
+                    ),
+                    available / self.GIB,
+                )
+
+    def test_discrete_device_ignores_host_availability(self):
+        free = 50 * (1 << 30)
+        self.assertEqual(
+            self._call(
+                available=self.HOST_AVAILABLE,
+                total=self.TOTAL,
+                is_integrated=False,
+                mem_free=free,
+            ),
+            free / (1 << 30),
+        )
 
 
 if __name__ == "__main__":
