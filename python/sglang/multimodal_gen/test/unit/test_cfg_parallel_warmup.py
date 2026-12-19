@@ -432,6 +432,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         req = reqs[0]
         self.assertTrue(req.is_warmup)
         self.assertTrue(req.metrics.suppress_stage_breakdown)
+        self.assertFalse(req.metrics.auto_residency_calibration)
         self.assertEqual(req.num_inference_steps, 2)
         self.assertEqual(req.extra["cache_dit_num_inference_steps"], 20)
         self.assertEqual(req.negative_prompt, "model default negative")
@@ -496,6 +497,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         )
         self.assertTrue(reqs[1].extra["auto_residency_full_shape_probe"])
         self.assertFalse(reqs[1].metrics.suppress_stage_breakdown)
+        self.assertTrue(reqs[1].metrics.auto_residency_calibration)
         self.assertEqual(reqs[1].num_inference_steps, 4)
         self.assertIn(
             "auto residency probe (1280x720x81f, 4/35 steps)",

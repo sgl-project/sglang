@@ -34,6 +34,7 @@ from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 import triton
@@ -5465,7 +5466,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         kv_data_lens = [
             self.layer_buffer_rows(i) * row_bytes for i in range(self.layer_num)
         ]
-        kv_item_lens = [row_bytes * self.page_size for _ in range(self.layer_num)]
+        kv_item_lens = [
+            0 if self.layer_buffer_rows(i) == 0 else row_bytes * self.page_size
+            for i in range(self.layer_num)
+        ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
     def get_key_buffer(self, layer_id: int):
@@ -6180,6 +6184,40 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         return not self.skip_topk_layers[local_layer_idx]
+
+    def _mla_buffer_info(self):
+        info = super()._mla_buffer_info()
+        skip_kv_layers = self.skip_kv_layers
+        if not any(skip_kv_layers):
+            return info
+        active_positions = [
+            pos
+            for pos, layer in enumerate(info.layer_indices)
+            if not skip_kv_layers[layer]
+        ]
+        if len(active_positions) == len(info.layer_indices):
+            return info
+        # PyTorch CUDA has no uint64 indexing, so gather through an int64 view.
+        data_ptrs = (
+            None
+            if info.data_ptrs is None
+            else info.data_ptrs.view(torch.int64)[
+                torch.tensor(
+                    active_positions, dtype=torch.long, device=info.data_ptrs.device
+                )
+            ].view(info.data_ptrs.dtype)
+        )
+        return msgspec.structs.replace(
+            info,
+            buffers=tuple(info.buffers[pos] for pos in active_positions),
+            data_ptrs=data_ptrs,
+            layer_indices=tuple(info.layer_indices[pos] for pos in active_positions),
+            scales=(
+                None
+                if info.scales is None
+                else tuple(info.scales[pos] for pos in active_positions)
+            ),
+        )
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import (
