@@ -394,6 +394,13 @@ class FunctionCallParser:
             or self.tool_strict_level >= ToolStrictLevel.FUNCTION
         )
 
+    def uses_full_assistant_constraint(self) -> bool:
+        """Whether this parser generates a full-assistant EBNF constraint."""
+        return (
+            isinstance(self.detector, Glm47MoeDetector)
+            and self.detector.parses_required_natively()
+        )
+
     def get_structure_constraint(
         self,
         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
@@ -430,10 +437,7 @@ class FunctionCallParser:
             should_constrain_auto = False
 
         try:
-            if (
-                isinstance(self.detector, Glm47MoeDetector)
-                and self.detector.parses_required_natively()
-            ):
+            if self.uses_full_assistant_constraint():
                 functions = (
                     [
                         tool.function
