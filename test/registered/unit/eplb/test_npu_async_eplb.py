@@ -54,6 +54,17 @@ class TestEplbControl(unittest.TestCase):
 
 
 class TestExpertFieldPacking(unittest.TestCase):
+    def test_replica_scatter_only_reuses_free_staging_rows(self):
+        from sglang.srt.hardware_backend.npu.eplb.weights import _prepare_scatter_slots
+
+        buffer = torch.arange(4).view(4, 1)
+        rows = [(0, 4), (0, 2), (1, 5), (1, 3)]
+        self.assertIsNone(_prepare_scatter_slots([buffer[:3]], rows))
+        self.assertIsNone(_prepare_scatter_slots([buffer], rows[:3] + [(3, 3)]))
+        self.assertEqual(buffer.flatten().tolist(), [0, 1, 2, 3])
+        self.assertEqual(_prepare_scatter_slots([buffer], rows), [4, 5, 2, 3])
+        self.assertEqual(buffer.flatten().tolist(), [0, 1, 0, 1])
+
     def test_w4a8_receive_rows_retain_field_order(self):
         # Two direct matrices interspersed with six scale and bias fields.
         widths = (96, 36, 18, 18, 96, 40, 20, 20)

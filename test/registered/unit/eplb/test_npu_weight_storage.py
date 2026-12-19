@@ -145,23 +145,23 @@ class TestNpuExpertWeightStorage(CustomTestCase):
 
         destinations = list(range(1, 17, 2))
         stream = torch.npu.Stream()
-        for reused in (False, True):
+        for sources in (range(8), [0, 0, 1, 2, 2, 2, 3, 4], [0, 0, 1, 2, 4, 5, 6, 7]):
             weights = [
                 torch.zeros(18, n, dtype=torch.uint8, device="npu") for n in (256, 4096)
             ]
-            buffers = [torch.randint_like(w[:10], high=256) for w in weights]
-            rows = list(enumerate(destinations))
-            if reused:
-                rows[-1] = (0, destinations[-1])
+            buffers = [torch.randint_like(w[:8], high=256) for w in weights]
+            rows = list(zip(sources, destinations, strict=True))
+            # Capture the receive contents before staging can reuse its tail.
+            received = [b.cpu()[list(sources)] for b in buffers]
             stream.wait_stream(torch.npu.current_stream())
             with torch.npu.stream(stream):
                 commit = _make_weight_writeback(weights, buffers, rows)
             stream.synchronize()
             commit()
             del commit
-            for w, b in zip(weights, buffers, strict=True):
+            for w, values in zip(weights, received, strict=True):
                 expected = torch.zeros_like(w, device="cpu")
-                expected[destinations] = b.cpu()[[src for src, _ in rows]]
+                expected[destinations] = values
                 self.assertTrue(torch.equal(w.cpu(), expected))
 
     def test_quantized_writeback_reuses_one_receive_for_two_slots(self):

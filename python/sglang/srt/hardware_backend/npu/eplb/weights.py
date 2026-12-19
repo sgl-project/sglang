@@ -504,6 +504,30 @@ def _should_batch_writeback(buffers, rows, num_ranges: int) -> bool:
     return is_ascend_950() and all(b.is_contiguous() for b in buffers)
 
 
+def _prepare_scatter_slots(buffers, rows) -> list[int] | None:
+    """Give each destination a distinct staged row without another receive."""
+    if len(rows) > buffers[0].size(0):
+        return None
+    slots = []
+    replicas = []
+    for source, destination in rows:
+        if source == len(slots):
+            slots.append(destination)
+        elif source < len(slots):
+            replicas.append((source, destination))
+        else:
+            # A sparse receive may still need the tail. Leave it untouched.
+            return None
+
+    # All transfers precede these copies on the staging stream. Only the
+    # compact prefix is live, so the tail can hold additional local replicas.
+    for source, destination in replicas:
+        for buffer in buffers:
+            buffer[len(slots)].copy_(buffer[source])
+        slots.append(destination)
+    return slots
+
+
 def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
     # The NPU adapter exposes dense byte rows. Merge adjacent copies only
     # when they are contiguous in both the staging and live storage.
@@ -516,20 +540,18 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
                 continue
         ranges.append((source, destination, 1))
 
-    # A compact receive prefix can be scattered directly into fragmented
-    # destinations. A replica reusing another receive row needs the copy path.
-    if (
-        len(ranges) >= 8
-        and weights[0].device.type == "npu"
-        and all(source == i for i, (source, _) in enumerate(rows))
-    ):
+    if len(ranges) >= 8 and weights[0].device.type == "npu":
         import torch_npu
 
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
-        if is_ascend_950() and hasattr(torch_npu, "npu_scatter_nd_update_"):
+        if (
+            is_ascend_950()
+            and hasattr(torch_npu, "npu_scatter_nd_update_")
+            and (destinations := _prepare_scatter_slots(buffers, rows)) is not None
+        ):
             slots = torch.tensor(
-                [dst for _, dst in rows],
+                destinations,
                 dtype=torch.int32,
                 device="cpu",
                 pin_memory=True,
