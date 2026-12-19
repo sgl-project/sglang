@@ -950,9 +950,15 @@ class FlashAttentionBackend(AttentionBackend):
                         )
                     )
                 if self._sched_meta_buf is not None:
+                    # The captured kernel sees the static full-width page
+                    # table and FA3 derives max_seqlen_k from that width
+                    # (flash_attn_with_kvcache takes no max_seqlen_k), so
+                    # size scheduler_metadata for the same width. Using the
+                    # capture-time seq len (1) can omit the SplitKV semaphore
+                    # the kernel expects (e.g. head_dim=64) and crash capture.
                     sched = self._compute_scheduler_metadata(
                         bs,
-                        max(metadata.max_seq_len_k, 1),
+                        self.max_num_pages * self.page_size,
                         metadata.cache_seqlens_int32,
                         metadata.cu_seqlens_q,
                     )
@@ -3920,9 +3926,13 @@ class FlashAttentionBackend(AttentionBackend):
                     self._sched_meta_buf is not None
                     and metadata.scheduler_metadata is not None
                 ):
+                    # Match the capture-time sizing: the replayed kernel
+                    # derives max_seqlen_k from the static full-width page
+                    # table, not the live seq len, so scheduler_metadata
+                    # must keep the SplitKV layout for that width.
                     sched = self._compute_scheduler_metadata(
                         bs,
-                        metadata.max_seq_len_k,
+                        self.max_num_pages * self.page_size,
                         metadata.cache_seqlens_int32,
                         metadata.cu_seqlens_q,
                     )
