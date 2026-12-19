@@ -530,6 +530,14 @@ def check_server_args(server_args: Any):
         assert cfg.chunked_prefill_size % cfg.page_size == 0, (
             "chunked_prefill_size must be divisible by page_size"
         )
+        if cfg.enable_mixed_chunk:
+            assert cfg.chunked_prefill_size > cfg.page_size, (
+                "chunked_prefill_size must be greater than page_size when "
+                "enable_mixed_chunk is enabled, otherwise running decode tokens "
+                "leave fewer than one page of prefill chunk budget "
+                f"(got chunked_prefill_size={cfg.chunked_prefill_size}, "
+                f"page_size={cfg.page_size})"
+            )
 
     assert cfg.tokenizer_worker_num > 0, "Tokenizer worker num must >= 1"
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"

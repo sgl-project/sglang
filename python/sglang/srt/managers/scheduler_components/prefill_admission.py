@@ -691,7 +691,11 @@ class PrefillAdder:
         if self.dllm_config is not None:
             self.rem_dllm_tokens -= compute_charge
         elif self.has_chunk_budget:
-            self.rem_chunk_tokens -= compute_charge
+            # A whole prompt can fit within raw rem_chunk_tokens while its
+            # page-ceiled compute_charge exceeds the sub-page remainder; clamp
+            # conservatively at 0 so the pass closes without going negative.
+            if self.rem_chunk_tokens > 0:
+                self.rem_chunk_tokens = max(0, self.rem_chunk_tokens - compute_charge)
 
         # reprocessed_log_* is a subset of log_*; metrics_reporter subtracts it
         # when computing the first-attempt prefix cache hit rate.
@@ -1534,16 +1538,17 @@ class PrefillAdder:
         prefix_len = req.prefix_len + host_hit_length
         extend_len = len(req.full_untruncated_fill_ids) - prefix_len
         input_tokens = self.ceil_paged_tokens(extend_len)
-        # Whether the request fits whole. Against the raw length under
-        # exact-chunk-fill, so a request whose ceiled length would spill is
-        # not needlessly split into a second chunk.
-        chunk_fit_tokens = extend_len if self.exact_chunk_fill else input_tokens
+        # Whether the request fits whole in the chunk compute budget. Checked
+        # against the raw extend length so a prompt that fits within the
+        # remaining chunk tokens is not needlessly split or starved to a
+        # 0-token chunk when mixed decode leaves rem_chunk_tokens < page_size.
+        chunk_fit_tokens = extend_len
         replay_len = self._replay_len(req, prefix_len)
-        chunk_limit = self.rem_chunk_tokens
-        if chunk_limit is not None and replay_len:
+        chunk_limit = self.rem_chunk_tokens if self.has_chunk_budget else None
+        if chunk_limit is not None:
             # The replay rows share the chunk with the extend.
             chunk_limit -= replay_len
-            if chunk_limit <= 0:
+            if self.dllm_config is None and chunk_limit <= 0:
                 return AddReqResult.OTHER
         has_chunked_req = has_chunked_req or self.new_chunked_req is not None
         branch_cut = None

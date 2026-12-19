@@ -102,7 +102,7 @@ class TestDPAttentionMixedChunk(
                 "2",
                 "--enable-mixed-chunk",
                 "--chunked-prefill-size",
-                "256",
+                "512",
                 "--attention-backend",
                 "ascend",
             ],
