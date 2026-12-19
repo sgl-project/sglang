@@ -339,6 +339,8 @@ class MiniMaxH3AdalnHostTier:
         self._free_pages = list(range(num_pages))
         self._plans: dict[tuple[int, ...], _HostPlan] = {}
         self._groups: OrderedDict[tuple[tuple[int, ...], ...], tuple] = OrderedDict()
+        # Keep host-tier transfers synchronous on Ascend.
+        self._non_blocking = device.type != "npu"
         self._stream = (
             torch.cuda.Stream(device=device)
             if device.type == "cuda" and self.pinned
@@ -402,10 +404,10 @@ class MiniMaxH3AdalnHostTier:
                     row = self._slab[page]
                     block_params[slot, index].copy_(
                         row[: self.block_numel].view(self.num_layers, self.block_width),
-                        non_blocking=True,
+                        non_blocking=self._non_blocking,
                     )
                     final_params[slot, index].copy_(
-                        row[self.block_numel :], non_blocking=True
+                        row[self.block_numel :], non_blocking=self._non_blocking
                     )
 
     def store_group(
@@ -459,9 +461,9 @@ class MiniMaxH3AdalnHostTier:
                     row = self._slab[page]
                     row[: self.block_numel].view(
                         self.num_layers, self.block_width
-                    ).copy_(block_params[slot, index], non_blocking=True)
+                    ).copy_(block_params[slot, index], non_blocking=self._non_blocking)
                     row[self.block_numel :].copy_(
-                        final_params[slot, index], non_blocking=True
+                        final_params[slot, index], non_blocking=self._non_blocking
                     )
                 staged[key] = _HostPlan(pages=pages, refcount=1)
         self.synchronize()
@@ -950,12 +952,16 @@ class MiniMaxH3AdalnCache(nn.Module):
         """Read owned checkpoint shards and project local slices into the slab."""
         if not owned_layers and not owns_final:
             return
+        # Slice on the host before transferring the local shard to Ascend.
+        checkpoint_device = "cpu" if device.type == "npu" else str(device)
         with ExitStack() as stack:
             index: dict[str, tuple[object, torch.device | str | None, str]] = {}
             for f in self.weight_files:
                 handle, move_to = on_device_or_cpu(
-                    partial(safe_open, f, framework="pt"), device=str(device)
+                    partial(safe_open, f, framework="pt"), device=checkpoint_device
                 )
+                if device.type == "npu":
+                    move_to = device
                 stack.enter_context(handle)
                 for key in handle.keys():
                     if ".adaln_proj.linear." not in key:
