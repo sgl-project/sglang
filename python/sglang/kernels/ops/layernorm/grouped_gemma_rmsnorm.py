@@ -72,6 +72,14 @@ def grouped_gemma_rmsnorm(
     else:
         out = out.reshape(-1, hidden_size)
 
+    if input.device.type == "musa":
+        from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm_triton import (
+            grouped_gemma_rmsnorm_triton,
+        )
+
+        grouped_gemma_rmsnorm_triton(x, weight, group_size, eps, out)
+        return out.reshape(input.shape)
+
     module = _jit_grouped_gemma_rmsnorm_module(group_size, input.dtype)
     module.grouped_gemma_rmsnorm(x, weight, out, eps)
     return out.reshape(input.shape)
