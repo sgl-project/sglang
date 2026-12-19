@@ -342,6 +342,46 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 )
             )
 
+    def test_static_match_retains_residents_only_if_gain_is_preserved(self):
+        from sglang.srt.eplb import expert_location as el
+
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 0]])
+        spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek, "static")
+
+        def plan(load):
+            counts = torch.tensor([[[0, load, 150, 60, 100, 100, 0, 0]]])
+            sources = torch.cat((counts, torch.zeros_like(counts)))
+            # The solver swaps both 1/4 and 2/5. Expert 0 has a local replica.
+            target = torch.tensor([[0, 4, 5, 3, 1, 2, 6, 0]])
+            inverse = torch.tensor(
+                [[[0, 7], [4, -1], [5, -1], [3, -1], [1, -1], [2, -1], [6, -1]]]
+            )
+            with (
+                patch.object(el, "_prefer_same_node_experts", return_value=False),
+                patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+            ):
+                return plan_migration(
+                    RecordedWindow(counts, sources),
+                    current,
+                    spec,
+                    2,
+                    (0,),
+                    num_logical_experts=7,
+                )
+
+        # Exchanging equal loads wastes two transfers.
+        result = plan(100)
+        self.assertEqual(
+            result.physical_to_logical.tolist(), [[0, 1, 5, 3, 4, 2, 6, 0]]
+        )
+        self.assertEqual(result.static_dispatch[0, 0].tolist(), [0, 7])
+        self.assertEqual(result.static_dispatch[0, 1].tolist(), [1, 1])
+        self.assertEqual(result.logical_to_physical[0, 4].tolist(), [4, -1])
+        # Keeping 1/4 now raises the peak from 260 to 262. Keep the full plan.
+        self.assertEqual(
+            plan(102).physical_to_logical.tolist(), [[0, 4, 5, 3, 1, 2, 6, 0]]
+        )
+
     def test_static_swap_rechecks_peak_share_before_install(self):
         from sglang.srt.eplb import expert_location as el
 

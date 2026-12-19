@@ -25,6 +25,8 @@ _MAX_SCORING_STEPS = 64
 _EXCHANGE_BATCH_LAYERS = 16
 _LAYERS_PER_ALTERNATE_SEARCH = 8
 _MIN_COMPACTION_SKIP_FRACTION = 0.25
+# Only match local experts within 10% of the mean load of a migrating singleton.
+_STATIC_MATCH_LOAD_TOLERANCE = 0.1
 # Approximate the fixed per-layer vote and writeback cost in receive rows.
 _LAYER_INSTALL_OVERHEAD_ROWS = 4
 
@@ -716,6 +718,47 @@ def _try_static_swaps(rejected, current, sources, local, physical, logical):
     return retries
 
 
+def _match_resident_singletons(current, inverse, counts, local):
+    """Match migrating singletons to similarly loaded slots on their own rank.
+
+    Only permute slots that already require a transfer. Replicas, static picks
+    for replicated experts, and all local hits stay on their planned ranks.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    singleton = np.bincount(current, minlength=len(inverse)) == 1
+    singleton &= (inverse >= 0).sum(axis=1) == 1
+    owner = np.empty(len(inverse), dtype=np.intp)
+    owner[current] = np.arange(len(current)) // local
+    experts = np.flatnonzero(singleton & (owner != inverse[:, 0] // local))
+    if len(experts) < 2:
+        return None
+
+    load = counts[:, experts].sum(axis=0)
+    order = load.argsort(kind="stable")
+    experts, load = experts[order], load[order]
+    slots = inverse[experts, 0]
+    src, dst = owner[experts], slots // local
+    # Cap the assignment cost so a poor match can be left for another rank.
+    limit = load.mean() * _STATIC_MATCH_LOAD_TOLERANCE
+    free = np.ones(len(slots), dtype=bool)
+    chosen = np.full(len(experts), -1, dtype=np.intp)
+    for rank in range(len(current) // local):
+        residents = np.flatnonzero(src == rank)
+        targets = np.flatnonzero(dst == rank)
+        cost = np.abs(load[residents, None] - load[targets])
+        i, j = linear_sum_assignment(np.minimum(cost, limit))
+        keep = cost[i, j] < limit
+        matched = targets[j[keep]]
+        chosen[residents[i[keep]]] = matched
+        free[matched] = False
+    if free.all():
+        return None
+    # Both lists are load-sorted. Pair the remaining experts and slots in order.
+    chosen[chosen < 0] = np.flatnonzero(free)
+    return experts, slots[chosen]
+
+
 def _admit_dispatch_layers(
     candidate_rows,
     current,
@@ -752,7 +795,7 @@ def _admit_dispatch_layers(
     def layer_counts(tensor, row):
         return tensor.numpy()[:, row] if tensor is not None else None
 
-    def score(row, target, inverse):
+    def score(row, target, inverse, dispatch=None):
         if row not in narrowed_rows and torch.equal(target, current[row]):
             return 0.0
         return score_dispatch_migration(
@@ -763,9 +806,7 @@ def _admit_dispatch_layers(
             inverse.numpy(),
             spec.local_experts,
             ranks_per_node,
-            static_dispatch=static_dispatch[row].numpy()
-            if static_dispatch is not None
-            else None,
+            static_dispatch=dispatch.numpy() if dispatch is not None else None,
             source_totals=layer_counts(window.source_totals, row),
             score_locality=spec.score_locality,
             active_sources=layer_counts(window.active_sources, row),
@@ -773,7 +814,8 @@ def _admit_dispatch_layers(
 
     gains = {}
     for row in candidate_rows:
-        gain = score(row, physical[row], logical[row])
+        dispatch = static_dispatch[row] if static_dispatch is not None else None
+        gain = score(row, physical[row], logical[row], dispatch)
         if gain:
             gains[row] = gain
             continue
@@ -797,6 +839,31 @@ def _admit_dispatch_layers(
         and spec.nodes == 1
         and physical.size(1) > logical.size(1)
     ):
+        # Keep the solver's replica placement. A cheaper permutation still
+        # has to pass the same P95 guard and preserve the original score.
+        for row in gains:
+            match = _match_resident_singletons(
+                current_layout[row],
+                logical[row].numpy(),
+                logical_counts[:, row],
+                spec.local_experts,
+            )
+            if match is None:
+                continue
+            experts, slots = match
+            target = physical[row].clone()
+            inverse = logical[row].clone()
+            picks = static_dispatch[row].clone()
+            target.numpy()[slots] = experts
+            inverse.numpy()[experts, 0] = slots
+            picks.numpy()[experts] = slots[:, None]
+            gain = score(row, target, inverse, picks)
+            if gain >= gains[row]:
+                physical[row].copy_(target)
+                logical[row].copy_(inverse)
+                static_dispatch[row].copy_(picks)
+                gains[row] = gain
+
         retries = _try_static_swaps(
             [i for i in candidate_rows if i not in gains],
             current_layout,
@@ -813,7 +880,7 @@ def _admit_dispatch_layers(
                 ep_rank=None,
             )
             for row in retries:
-                gain = score(row, physical[row], logical[row])
+                gain = score(row, physical[row], logical[row], static_dispatch[row])
                 if gain:
                     gains[row] = gain
     return gains, static_dispatch
