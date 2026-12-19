@@ -1811,6 +1811,7 @@ STANDALONE_FILES = {
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_update_weights_from_disk.py",
+        "test_server_vidu_s3.py",
     ],
     "2-gpu": [
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py",
@@ -1892,6 +1893,8 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,
         "../single_test_file/test_ideogram4_nf4_http.py": 80.0,
         "../single_test_file/test_update_weights_from_disk.py": 200.0,
+        # H100 CI, cached weights: two servers, each with one warmup request
+        "test_server_vidu_s3.py": 240.0,
     },
     "2-gpu": {
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 540.0,
