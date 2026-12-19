@@ -138,6 +138,11 @@ from sglang.srt.distributed.parallel_state import (
     close_custom_all_reduce,
 )
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
+from sglang.srt.dllm.overlap import (
+    admit_continuing_batch,
+    needs_batch_result,
+    resolve_dllm_inputs,
+)
 from sglang.srt.environ import envs, freeze_env_reads
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
@@ -1321,6 +1326,20 @@ class Scheduler(
             )
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def release_all_cuda_graphs(self) -> None:
+        """Free the graphs init_all_cuda_graphs() captured. Graceful shutdown calls
+        this while the communicators the graphs may use still exist."""
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            release_graph_runners,
+        )
+
+        runners = self.tp_worker.cuda_graph_runners()
+        if self.draft_worker is not None:
+            runners += self.draft_worker.cuda_graph_runners()
+        released = release_graph_runners(runners=runners)
+        if released and get_parallel().tp_rank == 0:
+            logger.info(f"Released the captured graphs of {released} graph runners")
 
     def init_model_execution_configs(self):
         model_configs = {ModelRole.TARGET: self.model_config}
@@ -2570,6 +2589,12 @@ class Scheduler(
         not after launching it, so the requests it finishes are never launched."""
         if last_batch is None:
             return False
+
+        if last_batch.dllm_config is not None and needs_batch_result(last_batch):
+            if self.enable_async_d2h_copy or not admit_continuing_batch(
+                self.inflight_steps.oldest().result
+            ):
+                return True
 
         # A prefill's result goes early, for its TTFT. Under DP, is_extend_in_batch is
         # synced, so all ranks decide the same (no deadlock).
@@ -6314,9 +6339,13 @@ class Scheduler(
                     # mix_running_indices). Run OUTSIDE isolation so the
                     # snapshot captures the post-consume state — restoring
                     # post-forward must not un-consume staging.
-                    input_ids_from_graph = self.resolve_forward_inputs(
-                        batch, self.future_map
-                    )
+                    if batch.is_dllm():
+                        resolve_dllm_inputs(batch)
+                        input_ids_from_graph = False
+                    else:
+                        input_ids_from_graph = self.resolve_forward_inputs(
+                            batch, self.future_map
+                        )
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -6338,7 +6367,11 @@ class Scheduler(
                             batch, **fwd_kwargs
                         )
                         # Deferred decode graph I/O owns this step's relay.
-                        if batch.spec_algorithm.is_none() and not input_ids_from_graph:
+                        if (
+                            batch.spec_algorithm.is_none()
+                            and not input_ids_from_graph
+                            and not batch.is_dllm()
+                        ):
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
                         # (cross-stream tensor lifetime; pinned in the same
@@ -6708,7 +6741,10 @@ class Scheduler(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
         )
-        self.copy_stream.wait_stream(self.forward_stream)
+        if batch_result.dllm_output_ready is not None:
+            self.copy_stream.wait_event(batch_result.dllm_output_ready)
+        else:
+            self.copy_stream.wait_stream(self.forward_stream)
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
         with self.copy_stream_ctx:
@@ -7087,8 +7123,6 @@ class Scheduler(
                 # Their steps are counted through the batches above.
                 ListKind.DECODING,
                 ListKind.PREFILL_LAUNCHED,
-                # Only the part the last round ran is counted, via last_batch.
-                ListKind.DLLM,
                 # Held across a weight update, whose cache flush needs idle.
                 ListKind.PD_HELD,
                 # Counted by uocr blocks_flush below.
@@ -7098,10 +7132,11 @@ class Scheduler(
                 ListKind.DEFERRED,
             }
         if ignore_waiting:
-            busy_lists.discard(ListKind.WAITING)
-            # A PD-decode request waiting with its transferred KV still owns
-            # its request row; a flush would free it.
-            idle &= not any(r.kv.holds_kv for r in self.waiting_queue)
+            # Transferred PD-decode KV and retained dLLM blocks can outlive
+            # last_batch. A paused flush must preserve their request rows.
+            for kind in (ListKind.WAITING, ListKind.DLLM):
+                busy_lists.discard(kind)
+                idle &= not any(r.kv.holds_kv for r in lists.get(kind, ()))
         idle &= not any(lists.get(name) for name in busy_lists)
 
         if not for_health_check:
@@ -8301,6 +8336,15 @@ def run_scheduler_process(
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
+                # Captured graphs can hold communicator state: free them first,
+                # while every communicator still exists (a platform may tear
+                # distributed state down in release_host_resources()). Not after
+                # an exception, since freeing synchronizes the device.
+                if not hit_exception:
+                    try:
+                        scheduler.release_all_cuda_graphs()
+                    except Exception:
+                        logger.exception("Failed to release captured graphs")
                 scheduler.release_host_resources()
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
