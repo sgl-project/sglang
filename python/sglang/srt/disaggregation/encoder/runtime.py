@@ -26,6 +26,7 @@ import zmq.asyncio
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder.load import EncoderLoad, fresh_queue_wait_ms
 from sglang.srt.disaggregation.encoder.server import (
     ENCODER_MAX_BATCH_SIZE,
     ENCODER_MAX_BATCH_SIZE_EXPLICIT,
@@ -67,12 +68,13 @@ logger = logging.getLogger(__name__)
 
 
 class PendingRequest:
-    __slots__ = ("request", "future", "submit_time")
+    __slots__ = ("request", "future", "submit_time", "submit_monotonic")
 
     def __init__(self, request: dict, loop: asyncio.AbstractEventLoop):
         self.request = request
         self.future: asyncio.Future = loop.create_future()
         self.submit_time = time.time()
+        self.submit_monotonic = time.monotonic()
 
 
 # VIDEO excluded: per-video preprocess kwargs (do_sample_frames, video_metadata)
@@ -157,6 +159,7 @@ class EncoderScheduler:
         max_batch_size: int,
         coalesce_same_turn: bool = False,
         request_timeout: float = server_module.ENCODER_REQ_TIMEOUT,
+        load: Optional[EncoderLoad] = None,
     ):
         self.encoder = encoder
         self.send_sockets = send_sockets
@@ -165,6 +168,7 @@ class EncoderScheduler:
         self.request_timeout = max(1.0, float(request_timeout))
         self.pending_queue: asyncio.Queue[PendingRequest] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task] = None
+        self.load = load if load is not None else EncoderLoad()
 
     def start(self) -> None:
         if self._worker_task is None:
@@ -300,6 +304,10 @@ class EncoderScheduler:
             # lock, while allowing concurrent HTTP handlers to enqueue before
             # waiting on their individual futures.
             async with self.encoder.encode_dispatch_lock:
+                if observe_queue_wait:
+                    self.load.observe_queue_wait(
+                        max(time.monotonic() - p.submit_monotonic for p in group)
+                    )
                 for sock in self.send_sockets:
                     sock_send(
                         sock,
@@ -377,6 +385,7 @@ class EncoderScheduler:
                 if err := validate_encode_request(req):
                     raise server_module.BadRequestError(err)
                 start = time.time()
+                self.load.observe_queue_wait(time.monotonic() - p.submit_monotonic)
                 if server_module.encoder_metrics_collector is not None:
                     server_module.encoder_metrics_collector.observe_queue_wait(
                         max(0.0, start - p.submit_time), modality=modality_str
@@ -437,6 +446,8 @@ class DPDispatcher:
         worker_processes: List[mp.Process],
         enable_metrics: bool = False,
         labels: Optional[Dict[str, str]] = None,
+        queue_wait_values=None,
+        queue_wait_timestamps=None,
     ):
         self.dp_size = dp_size
         self.dispatch_sockets = dispatch_sockets
@@ -448,6 +459,16 @@ class DPDispatcher:
         self.pending_futures: List[Dict[str, asyncio.Future]] = [
             {} for _ in range(dp_size)
         ]
+        # Encode load excludes health/profile/metadata/send control requests.
+        self._encode_pending: List[Set[str]] = [set() for _ in range(dp_size)]
+        self._queue_wait_values = (
+            queue_wait_values if queue_wait_values is not None else [0.0] * dp_size
+        )
+        self._queue_wait_timestamps = (
+            queue_wait_timestamps
+            if queue_wait_timestamps is not None
+            else [-1.0] * dp_size
+        )
         self.req_id_to_rank: Dict[str, int] = {}
         self._mapping_condition = asyncio.Condition()
         self._rr_counter = 0
@@ -479,6 +500,21 @@ class DPDispatcher:
     @property
     def pending_counts(self) -> List[int]:
         return [len(d) for d in self.pending_futures]
+
+    def get_load(self) -> dict:
+        now = time.monotonic()
+        waits = []
+        for rank in self.alive_ranks:
+            observed_at = self._queue_wait_timestamps[rank]
+            wait = self._queue_wait_values[rank]
+            # A worker can update the advisory pair concurrently. Ignore a
+            # torn sample rather than attaching a new timestamp to an old wait.
+            if observed_at == self._queue_wait_timestamps[rank]:
+                waits.append(fresh_queue_wait_ms(wait, observed_at, now))
+        return {
+            "pending": sum(len(requests) for requests in self._encode_pending),
+            "queue_wait_ms": max(waits, default=0.0),
+        }
 
     def _update_pending_gauge(self) -> None:
         """Push current pending counts to the Prometheus gauge (absolute set)."""
@@ -621,6 +657,7 @@ class DPDispatcher:
         req_id = request["req_id"]
         future = asyncio.get_running_loop().create_future()
         self.pending_futures[rank][req_id] = future
+        self._encode_pending[rank].add(req_id)
         self._update_pending_gauge()
         dispatched = False
         logger.info(
@@ -665,6 +702,8 @@ class DPDispatcher:
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
             raise
+        finally:
+            self._encode_pending[rank].discard(req_id)
 
     async def dispatch_register_destinations(self, request: dict) -> dict:
         """Route a scheduler receive URL to the DP worker owning ``req_id``."""
@@ -1249,6 +1288,20 @@ async def execute_encode_pipeline(
     *,
     send_sockets: Optional[List[zmq.Socket]] = None,
 ) -> Optional[dict]:
+    """Track full encode/send load independently of optional Prometheus metrics."""
+    with sched.load.track_request() if sched is not None else contextlib.nullcontext():
+        return await _execute_encode_pipeline(
+            enc, sched, request, send_sockets=send_sockets
+        )
+
+
+async def _execute_encode_pipeline(
+    enc: MMEncoder,
+    sched: Optional[EncoderScheduler],
+    request: dict,
+    *,
+    send_sockets: Optional[List[zmq.Socket]] = None,
+) -> Optional[dict]:
     """Run the shared HTTP/DP and Mooncake/ZMQ request lifecycle.
 
     Every backend publishes preprocess metadata. Mooncake has early consumers
@@ -1257,6 +1310,7 @@ async def execute_encode_pipeline(
     """
     if err := validate_encode_request(request):
         raise server_module.BadRequestError(err)
+    queue_entered_at = time.monotonic()
     req_id = request["req_id"]
     time_stats_json = request.pop("time_stats_json", None)
     time_stats = EncoderReqTimeStats()
@@ -1284,10 +1338,14 @@ async def execute_encode_pipeline(
             # Locking direct dispatch together with the rank0 await keeps its
             # NCCL launch order matching the ZMQ dispatch order rank>0 sees.
             async with enc.encode_dispatch_lock:
+                if sched is not None:
+                    sched.load.observe_queue_wait(time.monotonic() - queue_entered_at)
                 for socket in send_sockets:
                     sock_send(socket, wrap_as_pickle(request))
                 result = await _run_dispatched_encode(enc, request, modality)
         else:
+            if sched is not None:
+                sched.load.observe_queue_wait(time.monotonic() - queue_entered_at)
             result = await enc.encode(
                 mm_items=request["mm_items"],
                 modality=modality,
@@ -1572,6 +1630,8 @@ async def run_dp_worker(
     dispatch_path: str,
     release_path: str,
     result_path: str,
+    queue_wait_values=None,
+    queue_wait_timestamps=None,
 ):
     logger.info(
         f"DP worker {dp_rank} starting on gpu_id={gpu_id} "
@@ -1607,6 +1667,7 @@ async def run_dp_worker(
         send_sockets=[],
         max_batch_size=max_batch_size,
         coalesce_same_turn=coalesce_same_turn,
+        load=EncoderLoad(queue_wait_values, dp_rank, queue_wait_timestamps),
     )
 
     ctx = zmq.asyncio.Context(2)
@@ -1719,6 +1780,8 @@ def launch_dp_worker(
     dispatch_path: str,
     release_path: str,
     result_path: str,
+    queue_wait_values=None,
+    queue_wait_timestamps=None,
 ):
     publish(server_args, role="encoder")
     try:
@@ -1731,6 +1794,8 @@ def launch_dp_worker(
                 dispatch_path,
                 release_path,
                 result_path,
+                queue_wait_values,
+                queue_wait_timestamps,
             )
         )
     except KeyboardInterrupt:
@@ -1837,6 +1902,11 @@ def launch_dp_runtime(server_args: ServerArgs) -> DPDispatcher:
         set_prometheus_multiproc_dir()
 
     ctx = mp.get_context("spawn")
+    # Each rank is the sole writer of its advisory scalar. Avoid a shared lock
+    # that could block HTTP if a worker dies while publishing its latest wait.
+    # No changes to the ZMQ request/result envelopes are needed.
+    queue_wait_values = ctx.Array("d", num_dp_ranks, lock=False)
+    queue_wait_timestamps = ctx.Array("d", [-1.0] * num_dp_ranks, lock=False)
     ipc_prefix = random_uuid()
     async_zmq_ctx = zmq.asyncio.Context(num_dp_ranks + 1)
 
@@ -1885,6 +1955,8 @@ def launch_dp_runtime(server_args: ServerArgs) -> DPDispatcher:
                     f"ipc:///tmp/{ipc_prefix}_dp_dispatch_{dp_rank}",
                     f"ipc:///tmp/{ipc_prefix}_dp_release_{dp_rank}",
                     result_path,
+                    queue_wait_values,
+                    queue_wait_timestamps,
                 ),
                 daemon=False,
             )
@@ -1902,4 +1974,6 @@ def launch_dp_runtime(server_args: ServerArgs) -> DPDispatcher:
         worker_processes,
         enable_metrics=get_observability().enable_metrics,
         labels=labels,
+        queue_wait_values=queue_wait_values,
+        queue_wait_timestamps=queue_wait_timestamps,
     )
