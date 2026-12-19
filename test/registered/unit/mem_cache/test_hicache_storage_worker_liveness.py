@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from contextlib import nullcontext
 from datetime import timedelta
 from queue import Queue
@@ -346,6 +347,7 @@ class TestHostResourceRelease(CustomTestCase):
                 cache.host_pool_group = SimpleNamespace(destroy=buffer.clear)
                 cache._pending_restore_backups = []
                 cache._backup_copy_events = []
+                cache._fenced_write_acks = deque()
 
                 def backup():
                     cc.storage_stop_event.wait()

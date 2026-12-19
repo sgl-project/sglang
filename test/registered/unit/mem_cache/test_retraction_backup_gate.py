@@ -2,6 +2,7 @@
 gate, the allocators' answers, the copy calls and their indices, and the teardown."""
 
 import unittest
+from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
@@ -275,6 +276,11 @@ class TestRetractionBackupGate(CustomTestCase):
             for i in range(2)
         ]
         cache._backup_copy_events = [_Event(calls, f"backup {i}") for i in range(2)]
+        cache._fenced_write_acks = deque(
+            SimpleNamespace(finish_event=_Event(calls, f"fenced {i}"))
+            for i in range(2)
+        )
+        cache.metrics_collector = None
         cache.release_host_resources()
         self.assertEqual(calls[-1], ("destroy",))
         self.assertCountEqual(
@@ -284,8 +290,11 @@ class TestRetractionBackupGate(CustomTestCase):
                 ("wait", "restore 1"),
                 ("wait", "backup 0"),
                 ("wait", "backup 1"),
+                ("wait", "fenced 0"),
+                ("wait", "fenced 1"),
             ],
         )
+        self.assertEqual(len(cache._fenced_write_acks), 0)
         # A second call frees nothing either.
         cache.release_host_resources()
         self.assertEqual(calls[-1], ("destroy",))

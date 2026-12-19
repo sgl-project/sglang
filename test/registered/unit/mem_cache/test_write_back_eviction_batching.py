@@ -281,6 +281,58 @@ class _WriteBackBatchingSuite:
         self.assertEqual(len(cache._fenced_write_acks), 0)
         cache.sanity_check()
 
+    def test_release_host_resources_waits_for_stream_fenced_copies(self):
+        """Releasing host pools on shutdown must wait for stream-fenced
+        write-back copies before destroying the host buffers."""
+        setup_allocator_context()
+        cache, allocator, host_pool = self._fill_host_with_one_batch()
+        for seq in batch_seqs(1):
+            insert_seq(cache, allocator, seq)
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cc._stop_storage_threads = lambda: None
+        cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(len(cache._fenced_write_acks), 1)
+        self.assertNotIn(("sync", 0), cc.log)
+
+        destroy_state = {}
+        cache.host_pool_group = SimpleNamespace(
+            destroy=lambda: destroy_state.update(
+                synced=("sync", 0) in cc.log,
+                remaining=len(cache._fenced_write_acks),
+            )
+        )
+        cache.release_host_resources()
+
+        self.assertEqual(destroy_state, {"synced": True, "remaining": 0})
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+
+    def test_reset_waits_for_stream_fenced_copies(self):
+        """A direct cache reset must wait for stream-fenced write-back copies
+        before clearing the host pool and dropping the acks."""
+        setup_allocator_context()
+        cache, allocator, host_pool = self._fill_host_with_one_batch()
+        for seq in batch_seqs(1):
+            insert_seq(cache, allocator, seq)
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cc.reset = lambda: None
+        cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(len(cache._fenced_write_acks), 1)
+        self.assertNotIn(("sync", 0), cc.log)
+
+        cache.reset()
+
+        self.assertIn(("sync", 0), cc.log)
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+        cache.sanity_check()
+
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back
         victims share one copy submission and one wait."""
