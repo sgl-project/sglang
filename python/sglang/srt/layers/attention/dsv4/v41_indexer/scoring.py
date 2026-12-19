@@ -571,6 +571,7 @@ def decode_scores(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
+    candidate_blocks: Optional[torch.Tensor] = None,
     compute_topk_plan: bool = True,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
@@ -618,6 +619,7 @@ def decode_scores(
                 and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
                 else 1
             ),
+            candidate_blocks=candidate_blocks,
         )
         return PagedDecodeScores(
             bs=bs,

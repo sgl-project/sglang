@@ -139,7 +139,7 @@ class DenseBlocksBackend:
             blocks = self.selector.amax_blocks(
                 d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
             )
-            # Paged consumers read the blocks only through decode_mask, so order is free.
+            # Paged consumers read the mask and, for the union, the ids; order is free.
             published = BlockIds(
                 blocks=blocks,
                 decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
@@ -166,6 +166,7 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
+            candidate_blocks=published.blocks if published is not None else None,
             compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:

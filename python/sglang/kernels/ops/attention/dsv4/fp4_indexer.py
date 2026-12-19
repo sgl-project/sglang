@@ -22,6 +22,7 @@ INDEX_K_SLOT_BYTES = INDEX_K_PAYLOAD_BYTES.value + INDEX_K_SCALE_BYTES.value
 # Paged decode batches up to this many rows split all rows' tiles evenly over the GPU;
 # scores are bitwise identical to the per-row grid.
 _PAGED_BALANCED_MAX_BATCH = 4096
+_CANDIDATE_BLOCK_SIZE = 8
 
 
 @triton.jit(do_not_specialize=["length"])
@@ -605,6 +606,7 @@ def fp4_index_logits_paged(
     candidate_mask: torch.Tensor | None = None,
     *,
     rows_per_request: int = 1,
+    candidate_blocks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Score visible compressed positions directly from the request table.
 
@@ -634,6 +636,85 @@ def fp4_index_logits_paged(
         alignment_bytes=get_input_stride_alignment_bytes(),
     )
     if not batch or not max_len:
+        return out
+    # A request's union is at most a few times one row's candidates; below
+    # about twice that union the dense tiles cost no more than the gather.
+    sparse_min_len = (
+        4 * _CANDIDATE_BLOCK_SIZE * candidate_blocks.shape[1]
+        if candidate_blocks is not None
+        else 0
+    )
+    if (
+        candidate_blocks is not None
+        and candidate_mask is not None
+        # Below the threshold every group takes dense tiles: the grouped kernel
+        # does that in one launch. A graph's bound covers its longest replay.
+        and max_len >= sparse_min_len
+        and 1 < rows_per_request <= 16
+        and batch % rows_per_request == 0
+        and heads == 32
+        and current_arch().is_sm(9)
+    ):
+        # The rows of a request share most candidate blocks: score their union
+        # once per request instead of every key tile of the context.
+        groups = batch // rows_per_request
+        assert candidate_blocks.shape[0] == batch and candidate_blocks.stride(1) == 1
+        entries = rows_per_request * candidate_blocks.shape[1]
+        union = torch.empty((groups, entries), dtype=torch.int32, device=q.device)
+        count = torch.zeros(groups, dtype=torch.int32, device=q.device)
+        workers = triton.cdiv(current_arch().num_sms * 4, groups)
+        _fp4_index_sparse_prep_kernel[(groups, workers)](
+            lens,
+            candidate_mask,
+            candidate_blocks,
+            union,
+            count,
+            out,
+            max_len,
+            candidate_mask.stride(0),
+            candidate_blocks.stride(0),
+            union.stride(0),
+            out.stride(0),
+            candidate_blocks.shape[1],
+            GROUP=rows_per_request,
+            LANES=triton.next_power_of_2(rows_per_request),
+            BLOCK_SIZE=_CANDIDATE_BLOCK_SIZE,
+            FILL_CHUNK=1024,
+            ENTRY_CHUNK=256,
+            SPARSE_MIN_LEN=sparse_min_len,
+            num_warps=2,
+        )
+        _fp4_index_logits_paged_sparse_kernel[(groups, workers)](
+            q,
+            weights,
+            req,
+            req_table,
+            lens,
+            table,
+            candidate_mask,
+            union,
+            count,
+            out,
+            max_len,
+            page_size,
+            table.stride(0),
+            req_table.stride(0),
+            candidate_mask.stride(0),
+            union.stride(0),
+            out.stride(0),
+            q.stride(0),
+            q.stride(1),
+            weights.stride(0),
+            RATIO=ratio,
+            GROUP=rows_per_request,
+            BLOCK_SIZE=_CANDIDATE_BLOCK_SIZE,
+            TILE_BLOCKS=16,
+            HALF_D=INDEX_HEAD_DIM // 2,
+            H=heads,
+            LANES=triton.next_power_of_2(rows_per_request),
+            SPARSE_MIN_LEN=sparse_min_len,
+            num_warps=4,
+        )
         return out
     if (
         1 < rows_per_request <= 16
@@ -907,6 +988,152 @@ def _fp4_index_logits_paged_grouped_kernel(
                 q_even, q_odd, w, kt_low, kt_high, visible
             )
             tl.store(out + row * out_stride + cols, logits, cols < width)
+
+
+@triton.jit
+def _fp4_index_sparse_prep_kernel(
+    lens,
+    mask,
+    blocks,
+    union,
+    count,
+    out,
+    width,
+    mask_stride,
+    blocks_stride,
+    union_stride,
+    out_stride,
+    NB,
+    GROUP: tl.constexpr,
+    LANES: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FILL_CHUNK: tl.constexpr,
+    ENTRY_CHUNK: tl.constexpr,
+    SPARSE_MIN_LEN: tl.constexpr,
+):
+    """Write -inf over each group's visible width and append the group's candidate
+    blocks to ``union``, each block once: a row's block is dropped when an earlier
+    row of the request also selected it."""
+    g = tl.program_id(0)
+    first = g * GROUP
+    lanes = tl.arange(0, LANES)
+    max_len = tl.minimum(
+        tl.max(tl.load(lens + first + lanes, lanes < GROUP, 0), 0), width
+    )
+    if max_len < SPARSE_MIN_LEN:
+        return  # the scoring kernel walks the dense tiles and writes every position
+    for c in range(tl.program_id(1), tl.cdiv(max_len, FILL_CHUNK), tl.num_programs(1)):
+        cols = c * FILL_CHUNK + tl.arange(0, FILL_CHUNK)
+        for offset in tl.static_range(GROUP):
+            tl.store(
+                out + (first + offset) * out_stride + cols,
+                float("-inf"),
+                cols < max_len,
+            )
+    entries = GROUP * NB
+    for c in range(tl.program_id(1), tl.cdiv(entries, ENTRY_CHUNK), tl.num_programs(1)):
+        e = c * ENTRY_CHUNK + tl.arange(0, ENTRY_CHUNK)
+        row = e // NB
+        blk = tl.load(
+            blocks + (first + row) * blocks_stride + e % NB, e < entries, -1
+        ).to(tl.int64)
+        head = blk * BLOCK_SIZE
+        keep = (blk >= 0) & (head < max_len)
+        for earlier in tl.static_range(GROUP - 1):
+            seen = tl.load(
+                mask + (first + earlier) * mask_stride + head,
+                keep & (earlier < row),
+                other=False,
+            )
+            keep = keep & ~seen
+        kept = keep.to(tl.int32)
+        base = tl.atomic_add(count + g, tl.sum(kept, 0))
+        tl.store(union + g * union_stride + base + tl.cumsum(kept, 0) - 1, blk, keep)
+
+
+@triton.jit
+def _fp4_index_logits_paged_sparse_kernel(
+    q,
+    weights,
+    req,
+    req_table,
+    lens,
+    table,
+    mask,
+    union,
+    count,
+    out,
+    width,
+    page_size,
+    cache_stride,
+    req_stride,
+    mask_stride,
+    union_stride,
+    out_stride,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    RATIO: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    TILE_BLOCKS: tl.constexpr,
+    HALF_D: tl.constexpr,
+    H: tl.constexpr,
+    LANES: tl.constexpr,
+    SPARSE_MIN_LEN: tl.constexpr,
+):
+    """Score each request's rows on shared key tiles. Short requests take the dense
+    tiles of the context, as the grouped kernel does; longer ones take the union
+    of their rows' candidate blocks, TILE_BLOCKS blocks per tile, and write only
+    the positions in each row's own candidates (the prep kernel wrote -inf)."""
+    g = tl.program_id(0)
+    first = g * GROUP
+    lanes = tl.arange(0, LANES)
+    max_len = tl.minimum(
+        tl.max(tl.load(lens + first + lanes, lanes < GROUP, 0), 0), width
+    )
+    request = tl.load(req + first).to(tl.int64)
+    sparse = max_len >= SPARSE_MIN_LEN
+    BLOCK_L: tl.constexpr = TILE_BLOCKS * BLOCK_SIZE
+    j = tl.arange(0, BLOCK_L)
+    n = tl.load(count + g, mask=sparse, other=0).to(max_len.dtype)
+    tiles = tl.where(sparse, tl.cdiv(n, TILE_BLOCKS), tl.cdiv(max_len, BLOCK_L))
+    for tile in range(tl.program_id(1), tiles, tl.num_programs(1)):
+        if sparse:
+            idx = tile * TILE_BLOCKS + j // BLOCK_SIZE
+            live = idx < n
+            blk = tl.load(union + g * union_stride + idx, live, 0).to(tl.int64)
+            cols = blk * BLOCK_SIZE + j % BLOCK_SIZE
+            valid = live & (cols < max_len)
+            written = valid
+        else:
+            cols = (tile * BLOCK_L + j).to(tl.int64)
+            valid = cols < max_len
+            written = cols < width
+        slots = (
+            tl.load(req_table + request * req_stride + cols * RATIO, valid, 0).to(
+                tl.int64
+            )
+            // RATIO
+        )
+        k_low, k_high = _fp4_index_k_tile(
+            table, slots, valid, page_size, cache_stride, BLOCK_L, HALF_D
+        )
+        for offset in tl.range(GROUP, loop_unroll_factor=1):
+            row = first + offset
+            q_even, q_odd, w = _fp4_index_row_query(
+                q, weights, row, stride_qb, stride_qh, stride_wb, H, HALF_D
+            )
+            visible = valid & (cols < tl.minimum(tl.load(lens + row), width))
+            visible = visible & tl.load(
+                mask + row * mask_stride + cols, mask=visible, other=False
+            )
+            logits = _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, visible)
+            tl.store(
+                out + row * out_stride + cols,
+                logits,
+                tl.where(sparse, visible, written),
+            )
 
 
 @triton.jit

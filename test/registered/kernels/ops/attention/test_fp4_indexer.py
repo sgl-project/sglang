@@ -558,6 +558,59 @@ def test_verify_reuses_key_tiles_under_replay(ratio, masked):
         torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
 
 
+def _overlapping_candidate_blocks(rows, group, width, per_row, device):
+    """Each row keeps ``per_row`` blocks of 8, half drawn from a pool its request
+    shares, so a request's union is about twice one row, as at real verification."""
+    nblocks = (width + 7) // 8
+    per_row = min(per_row, nblocks)
+    blocks = torch.full((rows, per_row), -1, dtype=torch.int32, device=device)
+    for first in range(0, rows, group):
+        pool = torch.randperm(nblocks, device=device)
+        shared = pool[: per_row // 2]
+        for r in range(first, first + group):
+            own = pool[per_row // 2 :][
+                torch.randperm(nblocks - per_row // 2, device=device)
+            ]
+            pick = torch.cat([shared, own[: per_row - shared.numel()]])
+            blocks[r, : pick.numel()] = pick.to(torch.int32)
+        blocks[first, -1] = -1  # padded entries, as short contexts produce
+    return blocks
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires Hopper CUDA",
+)
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("width", [261, 8192, 131072])
+def test_sparse_candidate_scoring_matches_dense_under_replay(ratio, width):
+    from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+        candidate_block_mask,
+    )
+
+    batch, group = 12, 6
+    q, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    req = torch.arange(batch, device=q.device, dtype=torch.int32) // group
+    req_table = torch.zeros((2, width * ratio), device=q.device, dtype=torch.int32)
+    req_table[:, ::ratio] = (slots[::group] * ratio).to(torch.int32)
+    blocks = _overlapping_candidate_blocks(batch, group, width, 2048, q.device)
+    mask = candidate_block_mask(blocks, width, 8)
+    args = (q, weights, req, req_table, lens, table, PAGE_SIZE, width, ratio, mask)
+    fp4_index_logits_paged(*args, rows_per_request=group, candidate_blocks=blocks)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = fp4_index_logits_paged(
+            *args, rows_per_request=group, candidate_blocks=blocks
+        )
+    for offset in (0, 65, width // 2, width):
+        lens.copy_((offset - torch.arange(batch, device=q.device) % group).clamp_min(0))
+        graph.replay()
+        expected = fp4_index_logits_paged(*args, rows_per_request=group)
+        visible = torch.arange(width, device=q.device)[None, :] < lens[:, None]
+        torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA persistent kernels")
 @pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.parametrize("ratio,masked", [(1, False), (2, True)])
