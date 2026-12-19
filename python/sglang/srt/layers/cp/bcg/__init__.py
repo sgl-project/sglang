@@ -22,6 +22,7 @@ PREFILL_CP_BCG_SUPPORTED_COMBINATIONS: set[
     tuple[ContextParallelStrategyKind, CPAttentionBackendKind]
 ] = {
     (ContextParallelStrategyKind.ZIGZAG, CPAttentionBackendKind.TRTLLM_MHA),
+    (ContextParallelStrategyKind.ZIGZAG, CPAttentionBackendKind.INTEL_XPU),
     (ContextParallelStrategyKind.INTERLEAVE, CPAttentionBackendKind.DSA),
     (ContextParallelStrategyKind.INTERLEAVE, CPAttentionBackendKind.DSV4),
 }

@@ -46,6 +46,12 @@ def qsa_fast_topk(
         # valid interval. Unsupported metadata/errors must not silently fall back.
         return fast_topk(logits, lengths, topk, starts)
 
+    if logits.is_xpu:
+        # sgl-kernel-xpu's fast_topk_v2 takes every compressed width QSA admits.
+        from sgl_kernel import top_k as top_k_module
+
+        return top_k_module.fast_topk_v2(logits, lengths, topk=topk, row_starts=starts)
+
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
             from flashinfer import TopKTieBreak, top_k_ragged_transform
@@ -361,7 +367,7 @@ def expand_qsa_block_indices(
             compress_ratio,
             token_topk,
         )
-    if block_indices.is_cuda:
+    if block_indices.is_cuda or block_indices.is_xpu:
         # The Triton kernel loads positions/lengths as scalars, so any integer
         # dtype works; skip the int64 conversion copies.
         return triton_expand_qsa_block_indices(

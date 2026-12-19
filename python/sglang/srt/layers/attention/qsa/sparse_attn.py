@@ -29,7 +29,8 @@ _L20_CONFIGS = [
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+    device_name = torch.get_device_module().get_device_name(0)
+    table = _H20_CONFIGS if "H20" in device_name else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 

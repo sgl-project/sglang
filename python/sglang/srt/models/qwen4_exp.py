@@ -2261,7 +2261,7 @@ class Qwen4ExpAttentionDecoderLayer(
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
-            current_stream = torch.cuda.current_stream()
+            current_stream = torch.get_device_module().current_stream()
             self.alt_stream.wait_stream(current_stream)
 
         q, k, v, gate = self._prepare_qkv_gate(
@@ -2274,7 +2274,7 @@ class Qwen4ExpAttentionDecoderLayer(
             v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
-            with torch.cuda.stream(self.alt_stream):
+            with torch.get_device_module().stream(self.alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
                     hidden_states, positions, forward_batch
                 )
