@@ -327,8 +327,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and self.pp_size == 1
             and not get_parallel().enable_cp_tp_group_sharing
         )
+        self._tp_up_direct_write = envs.SGLANG_ENABLE_MOONCAKE_TP_UP_DIRECT_WRITE.get()
+        if self._tp_up_direct_write and not is_cuda():
+            raise RuntimeError(
+                "SGLANG_ENABLE_MOONCAKE_TP_UP_DIRECT_WRITE needs a CUDA device"
+            )
         self._tp_up_scratch = tp_up_gather.GatherScratchPool(
-            engine=self.engine, gpu_id=self.kv_args.gpu_id
+            engine=self.engine,
+            gpu_id=self.kv_args.gpu_id,
+            min_bytes=(
+                tp_up_gather.DIRECT_KV_BATCH_BYTES if self._tp_up_direct_write else 0
+            ),
         )
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
@@ -717,6 +726,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and self.decode_kv_args_table.get(tinfo.mooncake_session_id) is not None
             and self.decode_kv_args_table[tinfo.mooncake_session_id].dst_attn_tp_size
             != self.attn_tp_size
+            and not self._writes_kv_direct_to(
+                self.decode_kv_args_table[tinfo.mooncake_session_id]
+            )
             for tinfo in room_infos.values()
         )
         if not needs_staging:
@@ -958,6 +970,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             len(src_lens) == len(dst_lens)
             and len(set(src_lens)) == 1
             and len(set(dst_lens)) == 1
+        )
+
+    def _writes_kv_direct_to(self, peer: KVArgsRegisterInfo) -> bool:
+        return (
+            self._tp_up_direct_write
+            and self._gathers_state_to(peer.dst_attn_tp_size)
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+            # The unified-memory envelope path rejects a TP change before any write.
+            and not get_memory().enable_unified_memory
+            # A decode with a staging buffer expects every TP-up room staged.
+            and not peer.staging_base_ptr
+            and not peer.staging_total_size
+            and not tp_up_gather.direct_kv_pin_cap_reached()
         )
 
     def _state_stride_mismatch(
@@ -3299,6 +3325,98 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         return self._transfer_copies(req.mooncake_session_id, copies)
 
+    def _send_kv_head_slices_direct(
+        self, mooncake_session_id, prefill_kv_indices, info, dst_kv_indices
+    ) -> Optional[int]:
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+
+        # None hands the chunk to the per-token path.
+        src_all = list(self.kv_args.kv_data_ptrs)
+        dst_all = list(info.dst_kv_ptrs)
+        if self.kv_args.kv_layer_ids or info.dst_kv_layer_ids:
+            pairs = build_transfer_entry_pairs(
+                self.kv_args.kv_layer_ids,
+                info.dst_kv_layer_ids or [],
+                len(src_all),
+                len(dst_all),
+                allow_positional_fallback=True,
+            )
+        else:
+            # Pairs main K/V even when only decode appends draft entries.
+            src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
+                list(range(len(src_all))), list(range(len(dst_all)))
+            )
+            pairs = list(zip(src_k, dst_k)) + list(zip(src_v, dst_v))
+        if not pairs:
+            return None
+        src_lens = {self.kv_args.kv_item_lens[i] for i, _ in pairs}
+        dst_lens = (
+            {info.dst_kv_item_lens[j] for _, j in pairs}
+            if info.dst_kv_item_lens
+            else {int(info.dst_kv_item_len or 0)}
+        )
+        if len(src_lens) != 1 or len(dst_lens) != 1:
+            return None
+        (src_item,), (dst_item,) = src_lens, dst_lens
+        page_size = self.kv_args.page_size
+        total_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        src_heads = max(1, total_heads // self.attn_tp_size)
+        head_bytes, remainder = divmod(src_item, page_size * src_heads)
+        src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
+            src_attn_tp_size=self.attn_tp_size,
+            dst_attn_tp_size=info.dst_attn_tp_size,
+            src_tp_rank=self.kv_args.engine_rank,
+            dst_tp_rank=info.dst_tp_rank,
+            total_kv_heads=total_heads,
+        )
+        if (
+            remainder
+            or dst_head_start != 0
+            or head_bytes % 8
+            or page_size * num_heads * head_bytes != dst_item
+        ):
+            logger.warning_once(
+                f"Direct TP-up KV write skipped for item {src_item} -> {dst_item} B, "
+                f"heads {src_heads} -> {num_heads}; using the per-token path"
+            )
+            return None
+        if len(prefill_kv_indices) != len(dst_kv_indices):
+            logger.error(
+                f"Direct TP-up KV write: {len(prefill_kv_indices)} prefill pages vs "
+                f"{len(dst_kv_indices)} decode pages"
+            )
+            return StateSendFailure.REQUEST_LOCAL
+        logger.info_once(
+            f"Direct TP-up KV write: attention TP {self.attn_tp_size} -> "
+            f"{info.dst_attn_tp_size}, KV heads {src_heads} -> {num_heads}"
+        )
+        try:
+            return tp_up_gather.send_head_slices(
+                self._tp_up_scratch,
+                self._send_raw_blocks,
+                mooncake_session_id,
+                src_ptrs=[src_all[i] for i, _ in pairs],
+                dst_ptrs=[dst_all[j] for _, j in pairs],
+                src_items=np.asarray(prefill_kv_indices, dtype=np.int64),
+                dst_items=np.asarray(dst_kv_indices, dtype=np.int64),
+                tokens_per_item=page_size,
+                src_heads=src_heads,
+                head_bytes=head_bytes,
+                src_head_start=src_head_start,
+                num_heads=num_heads,
+                dst_item=dst_item,
+                lane_bytes=8,
+                batch_bytes=tp_up_gather.DIRECT_KV_BATCH_BYTES,
+            )
+        except Exception as exc:
+            if is_cuda_fatal(exc):
+                raise
+            logger.exception("Direct TP-up KV write failed locally")
+            return StateSendFailure.REQUEST_LOCAL
+
     def _send_state_head_slices(
         self,
         *,
@@ -3746,6 +3864,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     total_pages=len(req.dst_kv_indices),
                                 ),
                             )
+                        elif self._writes_kv_direct_to(target_rank_registration_info):
+                            ret = self._send_kv_head_slices_direct(
+                                req.mooncake_session_id,
+                                kv_chunk.prefill_kv_indices,
+                                target_rank_registration_info,
+                                chunked_dst_kv_indice,
+                            )
+                            if ret is None:
+                                ret = self.send_kvcache_slice(
+                                    req.mooncake_session_id,
+                                    kv_chunk.prefill_kv_indices,
+                                    target_rank_registration_info.dst_kv_ptrs,
+                                    chunked_dst_kv_indice,
+                                    target_rank_registration_info.dst_tp_rank,
+                                    target_rank_registration_info.dst_attn_tp_size,
+                                    target_rank_registration_info.dst_kv_item_len,
+                                    executor,
+                                    target_rank_registration_info.dst_kv_layer_ids,
+                                )
                         elif (
                             self.enable_staging
                             and staging_strategy is not None
@@ -3780,14 +3917,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_kv_layer_ids,
                             )
                         if ret != 0:
-                            with self.session_lock:
-                                self.session_failures[req.mooncake_session_id] += 1
-                                # Failures should never happen if the session is not dead, if the session fails once, mark it as failed
-                                if self.session_failures[req.mooncake_session_id] >= 1:
-                                    self.failed_sessions.add(req.mooncake_session_id)
-                                    logger.error(
-                                        f"Session {req.mooncake_session_id} failed."
-                                    )
+                            # A local gather failure does not mark the session dead.
+                            if ret is not StateSendFailure.REQUEST_LOCAL:
+                                with self.session_lock:
+                                    self.session_failures[req.mooncake_session_id] += 1
+                                    # Failures should never happen if the session is not dead, if the session fails once, mark it as failed
+                                    if (
+                                        self.session_failures[req.mooncake_session_id]
+                                        >= 1
+                                    ):
+                                        self.failed_sessions.add(
+                                            req.mooncake_session_id
+                                        )
+                                        logger.error(
+                                            f"Session {req.mooncake_session_id} failed."
+                                        )
                             self._poison_unsettled_send(kv_chunk.room)
                             self.conclude_failure(
                                 bootstrap_room=kv_chunk.room,

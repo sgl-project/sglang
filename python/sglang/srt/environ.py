@@ -1082,6 +1082,9 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
+    # Prefill writes each larger-attention-TP decode rank's full-attention KV head
+    # slice straight into its pool instead of per token; skipped for staging decodes.
+    SGLANG_ENABLE_MOONCAKE_TP_UP_DIRECT_WRITE = EnvBool(False)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)

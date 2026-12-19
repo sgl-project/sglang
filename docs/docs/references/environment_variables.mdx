@@ -373,6 +373,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` | Path to the HiCache Mooncake store config file. | Not set |
 | `SGLANG_HICACHE_MOONCAKE_REUSE_TE` | Reuse the Mooncake transfer engine across HiCache operations. | `true` |
 | `SGLANG_MOONCAKE_SEND_AUX_TCP` | Send Mooncake AUX data over TCP. | `false` |
+| `SGLANG_ENABLE_MOONCAKE_TP_UP_DIRECT_WRITE` | Set on the prefill server. When the decode attention TP size is larger than the prefill one (non-MLA models), gather each decode rank's KV head slice on the prefill GPU and write it straight into the decode KV pool, instead of one transfer per token. Skipped for a decode with `SGLANG_DISAGG_STAGING_BUFFER` enabled. Needs CUDA. | `false` |
 | `SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING` | Spread one decode's rooms over all Mooncake transfer queues (#42163). Off by default: a dead decode then stalls only one transfer worker for one `MC_TRANSFER_TIMEOUT`. On: higher transfer throughput, but a single dead decode stalls every transfer worker on the prefill rank for about one timeout. | `false` |
 | `SGLANG_ENABLE_FAILED_SESSION_PROBE` | Periodically probe blacklisted Mooncake sessions and un-blacklist the ones that answer. Probes run on their own thread, off the KV transfer path. | `true` |
 | `SGLANG_FAILED_SESSION_PROBE_INTERVAL_S` | How often (seconds) the probe loop runs, and the first retry interval of a failing session. | `30.0` |
