@@ -200,11 +200,14 @@ Then re-export it from `python/sglang/kernels/aot/python/sgl_kernel/__init__.py`
 
 ## SGLang integration (required for runtime use)
 
-After exposing the AOT wheel symbol, add a lazy wrapper and a `KernelSpec` under
-`python/sglang/kernels/ops/<group>/`. Set `backend=KernelBackend.AOT`, record
-actual device/architecture support, and keep `sgl_kernel` imports inside the
-implementation path. SGLang runtime and integration tests import that wrapper.
-For this example, use `sglang.kernels.ops.elementwise.scale`.
+After exposing the AOT wheel symbol, add the wrapper in
+`sglang.kernels.ops.elementwise.scale` and keep `sgl_kernel` imports inside
+the implementation path. Runtime and integration tests import that wrapper.
+For this CUDA-only example, use
+`register_op("elementwise.scale", KernelBackend.AOT, spec.CUDA_ONLY)` in
+`ops/elementwise/__init__.py`. Follow
+[kernel-organization](../kernel-organization/SKILL.md#register-the-public-entry-point)
+for imports and capability sets matching the devices the wheel supports.
 
 The wheel-level tests below validate its standalone API/build. They do not
 replace CI-registered SGLang correctness tests in
@@ -356,7 +359,7 @@ Blackwell coverage signal for AOT `sgl-kernel` changes.
 - `python/sglang/kernels/aot/include/utils.h` — `DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16` macro and friends
 - `python/sglang/kernels/aot/csrc/elementwise/activation.cu` — reference for the FP16/BF16/FP32 dispatch pattern
 
-## Summary of Files Created/Modified
+## Summary of AOT Wheel Files Created/Modified
 
 ```
 python/sglang/kernels/aot/csrc/elementwise/scale.cu          # NEW: CUDA kernel + launcher

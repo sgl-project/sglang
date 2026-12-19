@@ -74,6 +74,7 @@ class TestModelConfigShapes(CustomTestCase):
         configurator.model_config = model_config
         configurator.use_mla_backend = model_config.attention_arch == AttentionArch.MLA
         configurator.is_draft_worker = False
+        configurator.post_capture_kv_active = False
         configurator.is_hybrid_swa = False
         configurator.mambaish_config = None
         configurator.kv_cache_dtype = torch.float32
