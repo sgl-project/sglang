@@ -624,13 +624,25 @@ class TestDecodeLockRefScenarios(CustomTestCase):
     def test_resumed_retracted_req_keeps_other_holders_lock(self):
         """A retracted request resumed through the prebuilt batch must not release
         a prefix lock it never took, and must hand its own prefix copy back."""
+        self._check_prebuilt_releases_private_prefix(decode_radix_enabled=True)
+
+    def test_switched_decode_releases_private_prefix(self):
+        # P→D retains a live tree, but preallocation with decode radix off
+        # receives the entire prompt into private KV slots.
+        self._check_prebuilt_releases_private_prefix(decode_radix_enabled=False)
+
+    def _check_prebuilt_releases_private_prefix(self, *, decode_radix_enabled):
         enter_override(
             self,
             get_context().override_server_args(
-                disaggregation_decode_enable_radix_cache=True
+                disaggregation_decode_enable_radix_cache=decode_radix_enabled
             ),
         )
         cache, req_to_token = _make_cache_with_pools()
+        freed = []
+        cache.token_to_kv_pool_allocator.free_segment.side_effect = (
+            lambda indices, start_pos: freed.extend(indices.tolist())
+        )
         prefix, prefix_vals = [1, 2, 3], [10, 20, 30]
         self._populate_prefix(cache, prefix, prefix_vals)
         shared = cache.match_prefix(
@@ -638,17 +650,18 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         ).last_device_node
         cache.inc_lock_ref(shared)  # a running request holds the shared prefix
 
-        # Resumed from retraction: a fresh own row, last_node cleared.
+        # This request received its own copy of the prompt, with no prefix lock.
         req = Req(
-            rid="resumed",
+            rid="private-prefix",
             origin_input_text="",
             origin_input_ids=array("q", prefix + [4]),
             sampling_params=SamplingParams(max_new_tokens=8),
         )
         req.output_ids = array("q", [5])
-        req.reset_for_retract()
+        if decode_radix_enabled:
+            req.reset_for_retract()
         req.kv.req_pool_idx = 0
-        req.kv.kv_committed_len = 4
+        req.kv.set_row_len(4)
         req_to_token[0, :5] = torch.tensor([50, 51, 52, 53, 54], dtype=torch.int64)
         waiting_queue = IndexedReqList(ListKind.WAITING)
         move([req], waiting_queue)
@@ -673,6 +686,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             )
         cache.checkpoint(req, up_to=req.extend_end)
 
+        self.assertEqual(freed, [50, 51, 52])
         self.assertEqual(shared.lock_ref, 2)
         self.assertEqual(req_to_token[0, :3].tolist(), prefix_vals)
 

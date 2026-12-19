@@ -164,6 +164,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.pd_disaggregation_hook import (
         handle_encoder_disaggregation,
         handle_pd_disaggregation,
+        validate_pd_role_switch_config,
     )
 
     run_hook(handle_pd_disaggregation, server_args)
@@ -442,6 +443,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+    validate_pd_role_switch_config(server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
