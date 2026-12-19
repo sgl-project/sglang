@@ -266,6 +266,17 @@ first sight (`sites/bitexact_gate.py`) and falls back for good on a
 mismatch; both run at every level. `minimax_h3_vae_denorm_clamp` also takes
 `out=value` to rewrite a contiguous input in place.
 
+### Pi0.5 on SM80
+
+The model selects these paths during CUDA graph capture. Before capture, the AdaRMSNorm path checks quantized values, scales and gates against the online W8A8 reference for each device and epsilon. Unverified signatures use the reference during capture. A mismatch disables the fused path.
+
+| Entry point | Backend | Contract | Applies to |
+|---|---|---|---|
+| `pi05_gelu_quant` | Triton | Round the GELU product to BF16 before computing per-token scales | Contiguous packed BF16 rows of width 8192 or 32768 |
+| `pi05_split_k` | Triton | Reduce four INT32 partial sums before applying FP32 scales and rounding to BF16 | Bias-free INT8 projections, 50 rows, input width 2048 or 4096, output width 1024 |
+| `pi05_append_kv` | Triton | Return fresh K and V matching two concatenations without modifying the prefix | Read-only dense BF16 cache, batch 1, one head of width 256, unit inner stride |
+| `pi05_adarms_quant` | Triton | Preserve the FP32 reduction order and BF16 rounding before quantization, returning a BF16 gate | BF16 `[1, 50, 1024]` and FP32 modulation, online INT8 QKV and gate/up projections |
+
 ### Rowwise E4M3 producers (SM89+)
 
 | Entry point | Backend | Contract |
