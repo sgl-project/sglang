@@ -109,9 +109,14 @@ class BatchStreamRecorder:
         )
 
     def missing_indices(self) -> List[int]:
+        """Rows with no observed first token."""
         return [
             i for i, curve in enumerate(self.curves) if curve.first_token_time is None
         ]
+
+    def unfinished_indices(self) -> List[int]:
+        """Rows without a terminal frame, regardless of whether they started."""
+        return [i for i, curve in enumerate(self.curves) if curve.finish_time is None]
 
     @property
     def all_started_time(self) -> Optional[float]:
