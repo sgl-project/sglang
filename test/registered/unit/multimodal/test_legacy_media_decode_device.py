@@ -18,7 +18,6 @@ import torch
 from PIL import Image
 from transformers import PreTrainedTokenizerFast
 
-from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -29,6 +28,7 @@ from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.multimodal.processors.mimo_v2 import MiMoV2Processor
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.video_decoder import select_video_decoder_backend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -190,8 +190,9 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
                 frames = torch.zeros((len(indices), 2, 2, 3), dtype=torch.uint8)
                 return SimpleNamespace(data=frames)
 
+        select_video_decoder_backend("torchcodec")
+        self.addCleanup(select_video_decoder_backend, "auto")
         with (
-            envs.SGLANG_VIDEO_DECODER_BACKEND.override("torchcodec"),
             patch("sglang.srt.platforms.current_platform.device_type", "cuda"),
             patch.dict(
                 "sys.modules",
