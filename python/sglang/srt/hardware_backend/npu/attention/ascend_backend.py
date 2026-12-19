@@ -2140,6 +2140,64 @@ class AscendAttnBackend(AttentionBackend):
         extend_lens = [int(x) for x in extend_lens]
         real_num_tokens = min(sum(extend_lens), num_tokens)
 
+        from sglang.srt.layers.cp.interleave import (
+            interleave_contiguous_runs,
+            is_interleave_extend,
+        )
+
+        cp_block_size = getattr(forward_batch.attn_cp_metadata, "block_size", 1)
+        if is_interleave_extend(forward_batch) and cp_block_size > 1:
+            runs = interleave_contiguous_runs(
+                extend_lens,
+                strategy.cp_rank,
+                strategy.cp_size,
+                block_size=cp_block_size,
+            )
+            real_local = int(local_idx.numel())
+            if runs and sum(length for _, length in runs) == real_local:
+                run_lens = torch.tensor(
+                    [length for _, length in runs], dtype=torch.int64, device=device
+                )
+                run_q_ends = run_lens.cumsum(0)
+                run_req_ids = torch.tensor(
+                    [req_idx for req_idx, _ in runs], dtype=torch.long, device=device
+                )
+                real_causal = local_positions[:real_local].to(torch.int32) + 1
+                run_end_causal = real_causal.index_select(0, run_q_ends - 1).clamp(
+                    min=1
+                )
+                pad_rows = int(local_positions.shape[0]) - real_local
+                if pad_rows > 0:
+                    sfa_req_ids = torch.cat((run_req_ids, run_req_ids.new_zeros(1)))
+                    sfa_q_ends = torch.cat(
+                        (
+                            run_q_ends.to(torch.int32),
+                            run_q_ends.new_full(
+                                (1,), local_positions.shape[0], dtype=torch.int32
+                            ),
+                        )
+                    )
+                    sfa_kv_lens = torch.cat(
+                        (
+                            run_end_causal,
+                            run_end_causal.new_full(
+                                (1,), max(1, pad_rows), dtype=torch.int32
+                            ),
+                        )
+                    )
+                else:
+                    sfa_req_ids = run_req_ids
+                    sfa_q_ends = run_q_ends.to(torch.int32)
+                    sfa_kv_lens = run_end_causal
+                if fm.block_tables is not None:
+                    fm.block_tables = fm.block_tables.index_select(0, sfa_req_ids)
+                fm.actual_seq_lengths_q = sfa_q_ends
+                fm.actual_seq_lengths_kv = sfa_kv_lens
+                forward_batch.dsa_cp_local_positions = local_positions
+                forward_batch.positions = local_positions
+                forward_batch.dsa_cp_metadata_prepared = True
+                return
+
         batch_ids_parts = []
         for batch_id, length in enumerate(extend_lens):
             if length <= 0:
