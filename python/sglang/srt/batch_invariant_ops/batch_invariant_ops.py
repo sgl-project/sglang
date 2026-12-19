@@ -49,6 +49,23 @@ __all__ = [
 ]
 
 
+def _dot_input_precision(a: torch.Tensor) -> str:
+    """Triton tl.dot input precision honoring allow_tf32 for FP32 inputs.
+
+    Triton defaults FP32 tl.dot to TF32 on Ampere+ and does not consult
+    torch.backends.cuda.matmul.allow_tf32, so without this an explicit
+    allow_tf32=False still silently runs at TF32 precision. Non-FP32 inputs
+    and platforms without TF32 keep IEEE (their current behavior).
+    """
+    if a.dtype != torch.float32 or not torch.backends.cuda.matmul.allow_tf32:
+        return "ieee"
+    if not a.is_cuda or torch.version.hip:
+        return "ieee"
+    if torch.cuda.get_device_capability(a.device)[0] < 8:
+        return "ieee"
+    return "tf32"
+
+
 def _matmul_launch_metadata(
     grid: Callable[..., Any], kernel: Any, args: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -102,6 +119,7 @@ def matmul_kernel_persistent(
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr,
 ):
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -148,7 +166,7 @@ def matmul_kernel_persistent(
             b = tl.load(
                 b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0
             )
-            accumulator = tl.dot(a, b, accumulator)
+            accumulator = tl.dot(a, b, accumulator, input_precision=INPUT_PRECISION)
 
         offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
         offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -264,6 +282,7 @@ def _matmul_persistent_triton(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
+        INPUT_PRECISION=_dot_input_precision(a),
         **configs[a.dtype],
     )
     return c
@@ -946,6 +965,7 @@ def bmm_kernel_persistent(
     A_LARGE: tl.constexpr,
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr,
 ):
     """
     Batched matrix multiplication kernel that processes batches in parallel.
@@ -1013,7 +1033,7 @@ def bmm_kernel_persistent(
             b = tl.load(
                 b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0
             )
-            accumulator = tl.dot(a, b, accumulator)
+            accumulator = tl.dot(a, b, accumulator, input_precision=INPUT_PRECISION)
 
         offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
         offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -1125,6 +1145,7 @@ def bmm_batch_invariant(a, b, *, out=None):
             A_LARGE=a.numel() > 2**31,
             B_LARGE=b.numel() > 2**31,
             C_LARGE=c.numel() > 2**31,
+            INPUT_PRECISION=_dot_input_precision(a),
             **config,
         )
 

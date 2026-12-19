@@ -361,6 +361,35 @@ class TestBatchInvariantOps(CustomTestCase):
             batch_invariant_ops._can_use_flashinfer_mm_bf16(a, b, torch.bfloat16)
         )
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and not torch.version.hip,
+        "allow_tf32 precision contract is CUDA-specific",
+    )
+    def test_fp32_honors_allow_tf32_false(self):
+        torch.manual_seed(0)
+        a = torch.randn(128, 128, dtype=torch.float32)
+        b = torch.randn(128, 128, dtype=torch.float32)
+        bias = torch.randn(128, dtype=torch.float32)
+        ba = torch.randn(4, 64, 128, dtype=torch.float32)
+        bb = torch.randn(4, 128, 64, dtype=torch.float32)
+        prev = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            with set_batch_invariant_mode(True):
+                mm = torch.mm(a, b)
+                addmm = torch.addmm(bias, a, b)
+                bmm = torch.bmm(ba, bb)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev
+        # TF32 inputs would err by ~4e-2 on these shapes; IEEE FP32 stays
+        # within reduction-order distance of the FP64 reference.
+        for out, ref in (
+            (mm, (a.double() @ b.double()).float()),
+            (addmm, (bias.double() + a.double() @ b.double()).float()),
+            (bmm, torch.bmm(ba.double(), bb.double()).float()),
+        ):
+            self.assertLess((out - ref).abs().max().item(), 1e-3)
+
     def test_small_matrices(self):
         """Test batch invariance with small matrix sizes"""
         test_cases = [
