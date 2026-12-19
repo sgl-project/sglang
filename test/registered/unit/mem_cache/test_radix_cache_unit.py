@@ -1131,9 +1131,7 @@ class TestRadixCache(CustomTestCase):
         new.last_device_node.creation_time = 2.0
 
         # Splits [1, 2, 3, 4] into [1, 2] -> [3, 4]; inserts nothing.
-        match = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", [1, 2])))
-        )
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", [1, 2]))))
         self.assertEqual(match.device_prefix_len, 2)
 
         result = cache.evict(EvictParams(num_tokens=4))
