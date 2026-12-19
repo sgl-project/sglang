@@ -55,6 +55,7 @@ def install_simulator_hooks() -> None:
             model_runner.C_PLEStatePoolHook,
             parallel.C_CPUGroupCoordinatorHook,
             hicache_storage.C_StorageBackendFactory,
+            cache_controller.C_PrefetchOperationHook,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
             unified_radix_cache.C_UnifiedRadixCacheHook,
