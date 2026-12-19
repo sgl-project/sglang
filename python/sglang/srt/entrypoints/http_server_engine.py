@@ -79,7 +79,7 @@ class HttpServerEngineAdapter(EngineBase):
             endpoint: The API endpoint to call
             payload: The JSON payload to send (default: empty dict)
         Returns:
-            The JSON response from the server
+            The plain-text receipt for flush_cache, or the decoded JSON response.
         """
         url = f"{self.server_args.url()}/{endpoint}"
         cfg = resolving_view(self.server_args)
@@ -97,7 +97,7 @@ class HttpServerEngineAdapter(EngineBase):
             verify=ssl_verify_of(self.server_args),
         )
         response.raise_for_status()
-        return response.json()
+        return response.text if endpoint == "flush_cache" else response.json()
 
     def begin_weight_update(self, selector: str = "all"):
         return self._make_request("begin_weight_update", {"selector": selector})
