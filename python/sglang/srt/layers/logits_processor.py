@@ -63,6 +63,7 @@ from sglang.srt.layers.dp_attention import (
     get_is_extend_in_batch,
     lm_head_vp_spans_replicas,
     note_dp_exchange_in_prefill_graph,
+    world_dp_gather_enabled,
 )
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
@@ -746,6 +747,16 @@ class LogitsProcessor(nn.Module):
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         self.beam_trie_output_head: Optional[BeamTrieOutputHead] = None
 
+        parallel = get_parallel()
+        self._dp_row_gatherer = triton_symm_mem_ag.MultimemDpRowGatherer(
+            max_tokens=triton_symm_mem_ag.recommended_max_tokens(
+                include_prefill=False, floor=128
+            )
+            * parallel.attn_dp_size,
+            enabled=self.do_tensor_parallel_all_gather_dp_attn
+            and parallel.attn_cp_size == 1
+            and get_exec().comm.enable_logits_dp_gather_multimem,
+        )
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
@@ -819,13 +830,23 @@ class LogitsProcessor(nn.Module):
 
     @property
     def logits_gatherer_pending(self) -> bool:
-        return self._logits_gatherer.prebuild_pending
+        return (
+            self._logits_gatherer.prebuild_pending
+            or self._dp_row_gatherer.prebuild_pending
+        )
 
-    def prebuild_logits_gatherer(self, *, shard_width: int, dtype: torch.dtype) -> bool:
-        """Build the TP logits all-gather state; True when built.
-        ``dtype`` is the lm_head output dtype unless _compute_lm_head forces one."""
-        return self._logits_gatherer.prebuild(
+    def prebuild_logits_gatherer(
+        self, *, shard_width: int, hidden_size: int, dtype: torch.dtype
+    ) -> bool:
+        """Build the TP logits all-gather and the DP hidden-row gather state; True when
+        either was built. ``dtype`` is the lm_head output dtype unless _compute_lm_head
+        forces one; the gathered hidden rows are in it too."""
+        built = self._logits_gatherer.prebuild(
             hidden_size=shard_width, dtype=self._logits_dtype(dtype)
+        )
+        return (
+            self._dp_row_gatherer.prebuild(hidden_size=hidden_size, dtype=dtype)
+            or built
         )
 
     def prebuild_lm_head_vp_gather(
@@ -1955,7 +1976,18 @@ class LogitsProcessor(nn.Module):
                 global_shape=tuple(hidden_states.shape),
                 local_shape=tuple(local_hidden_states.shape),
             )
-            dp_gather_replicate(hidden_states, local_hidden_states, logits_metadata)
+            # The multimem gather exchanges rows across DP ranks without
+            # dp_gather_replicate, which notes its own exchange.
+            note_dp_exchange_in_prefill_graph()
+            if world_dp_gather_enabled() or not self._dp_row_gatherer.gather(
+                hidden_states,
+                local_hidden_states,
+                start=logits_metadata.dp_local_start_pos,
+                num=logits_metadata.dp_local_num_tokens,
+                counts=logits_metadata.global_num_tokens_for_logprob_gpu,
+                writes=get_parallel().attn_tp_rank == 0,
+            ):
+                dp_gather_replicate(hidden_states, local_hidden_states, logits_metadata)
             _trace_e2e_logits("dp_hidden_gather_collective_returned")
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states
@@ -2456,7 +2488,10 @@ def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
     if not processors or not heads:
         return 0
     shard_width = max(head.num_embeddings_per_partition for head in heads)
+    hidden_size = max(head.embedding_dim for head in heads)
     return sum(
-        processor.prebuild_logits_gatherer(shard_width=shard_width, dtype=dtype)
+        processor.prebuild_logits_gatherer(
+            shard_width=shard_width, hidden_size=hidden_size, dtype=dtype
+        )
         for processor in processors
     )
