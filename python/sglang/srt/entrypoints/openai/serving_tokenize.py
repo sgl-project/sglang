@@ -97,6 +97,10 @@ class OpenAIServingTokenize(OpenAIServingBase):
             raise ValueError("Chat template tokenization requires a template manager.")
 
         chat_request = request.to_chat_completion_request()
+        if chat_request.requests_builtin_web_tools:
+            chat_request = self.chat_serving._merge_builtin_web_tools(
+                chat_request, prompt_only=True
+            )
         validation_error = self.chat_serving._validate_request(chat_request)
         if validation_error:
             raise ValueError(validation_error)

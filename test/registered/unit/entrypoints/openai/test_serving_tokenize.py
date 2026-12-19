@@ -28,8 +28,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 WORDS = ["[UNK]", "<bos>", "<user>", "<assistant>", "</s>", "call", "lookup", "Paris"]
-WORDS += ["hi", "hello"]
+WORDS += ["hi", "hello", "web_search", "web_fetch", "__sglang_web_search"]
 CHAT_TEMPLATE = (
+    "{% for tool in tools or [] %}{{ tool.function.name }} {% endfor %}"
     "{% for m in messages %}<{{ m.role }}> "
     "{% for c in m.tool_calls or [] %}"
     "call {{ c.function.name }} {{ c.function.arguments.city }} {% endfor %}"
@@ -112,6 +113,24 @@ class TestTokenizeFormattingOptions(CustomTestCase):
                 body["add_special_tokens"] = special
             with self.subTest(prompt=prompt, special=special):
                 self.assertEqual(_tokenize(serving, **body), (200, _ids(text)))
+
+    def test_web_search_prompt_tools(self):
+        """Tokenization omitted Chat's built-in tools and rejected forced choices."""
+        serving = self._serving()
+        search = {"type": "function", "function": {"name": "web_search"}}
+        for options, tools in (
+            ({"tools": [search]}, "web_search __sglang_web_search web_fetch "),
+            ({"tool_choice": "required"}, "web_search web_fetch "),
+            ({"tool_choice": search}, "web_search "),
+            ({"tool_choice": "none"}, ""),
+        ):
+            with self.subTest(**options):
+                result = _tokenize(
+                    serving, messages=HISTORY[:1], web_search_options={}, **options
+                )
+                self.assertEqual(
+                    result, (200, _ids(f"{tools}<user> hi </s> <assistant>"))
+                )
 
     def test_options_that_cannot_apply_are_rejected(self):
         chatml = self._serving(chat_template="chatml")

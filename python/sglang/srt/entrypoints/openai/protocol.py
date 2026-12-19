@@ -1360,6 +1360,10 @@ class ChatCompletionRequest(PDRoutingFields):
         return content if isinstance(content, str) else ""
 
     @property
+    def requests_builtin_web_tools(self) -> bool:
+        return self.web_search_options is not None and self.tool_choice != "none"
+
+    @property
     def effective_max_tokens(self) -> Optional[int]:
         """Prefer max_completion_tokens when set, including an explicit zero."""
         return (
