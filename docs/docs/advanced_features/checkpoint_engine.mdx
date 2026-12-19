@@ -73,6 +73,8 @@ torchrun --nproc-per-node 8 \
 
 ### Multi-Node Setup (2 Nodes)
 
+Replace `NODE_0_IP` and `NODE_1_IP` with the respective node IP addresses. Each node runs its own SGLang server and the updater on that node targets its local server. The two `torchrun` commands use node 0 for rendezvous.
+
 **Node 0:**
 
 Launch SGLang server:
@@ -84,7 +86,7 @@ python -m sglang.launch_server \
     --load-format dummy \
     --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
-    --host [IP]
+    --host NODE_0_IP
 ```
 
 Run checkpoint engine:
@@ -93,7 +95,7 @@ Using sglang entrypoint (recommended):
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
 python -m sglang.srt.checkpoint_engine.update \
-    --endpoint http://[IP]:19730 \
+    --endpoint http://NODE_0_IP:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -105,10 +107,10 @@ export SGLANG_ADMIN_API_KEY=<key>
 torchrun --nproc-per-node 8 \
     --nnodes 2 \
     --node-rank 0 \
-    --master-addr [IP] \
+    --master-addr NODE_0_IP \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
-    --endpoint http://[IP]:19730 \
+    --endpoint http://NODE_0_IP:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -125,7 +127,7 @@ python -m sglang.launch_server \
     --load-format dummy \
     --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
-    --host [IP]
+    --host NODE_1_IP
 ```
 
 Run checkpoint engine:
@@ -134,7 +136,7 @@ Using sglang entrypoint (recommended):
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
 python -m sglang.srt.checkpoint_engine.update \
-    --endpoint http://[IP]:19730 \
+    --endpoint http://NODE_1_IP:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -146,16 +148,18 @@ export SGLANG_ADMIN_API_KEY=<key>
 torchrun --nproc-per-node 8 \
     --nnodes 2 \
     --node-rank 1 \
-    --master-addr [IP] \
+    --master-addr NODE_0_IP \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
-    --endpoint http://[IP]:19730 \
+    --endpoint http://NODE_1_IP:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
 ```
 
 ### Multi-Node Setup with Tensor Parallelism (TP=16)
+
+Both nodes run one tensor-parallel instance. Node 0 serves HTTP, so both updater commands point to node 0. Both nodes also use node 0 for SGLang distributed initialization and `torchrun` rendezvous.
 
 **Node 0:**
 
@@ -168,8 +172,8 @@ python -m sglang.launch_server \
     --load-format dummy \
     --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
-    --host [IP] \
-    --dist-init-addr [IP]:9120 \
+    --host NODE_0_IP \
+    --dist-init-addr NODE_0_IP:9120 \
     --nnodes 2 \
     --node-rank 0
 ```
@@ -181,10 +185,10 @@ export SGLANG_ADMIN_API_KEY=<key>
 torchrun --nproc-per-node 8 \
     --nnodes 2 \
     --node-rank 0 \
-    --master-addr [IP] \
+    --master-addr NODE_0_IP \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
-    --endpoint http://[IP]:19730 \
+    --endpoint http://NODE_0_IP:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 16
@@ -201,8 +205,8 @@ python -m sglang.launch_server \
     --load-format dummy \
     --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
-    --host [IP] \
-    --dist-init-addr [IP]:9120 \
+    --host NODE_1_IP \
+    --dist-init-addr NODE_0_IP:9120 \
     --nnodes 2 \
     --node-rank 1
 ```
@@ -214,10 +218,10 @@ export SGLANG_ADMIN_API_KEY=<key>
 torchrun --nproc-per-node 8 \
     --nnodes 2 \
     --node-rank 1 \
-    --master-addr [IP] \
+    --master-addr NODE_0_IP \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
-    --endpoint http://[IP]:19730 \
+    --endpoint http://NODE_0_IP:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 16
