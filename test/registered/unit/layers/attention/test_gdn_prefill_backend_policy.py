@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
@@ -14,6 +15,7 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
 )
 from sglang.srt.layers.attention.linear.kernels import gdn_flydsl
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+    max_context_parallel_prefill_seqs,
     maybe_build_flashinfer_checkpoint_plan,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
@@ -32,6 +34,9 @@ from sglang.srt.layers.attention.linear.selection import (
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    set_external_prefill_body,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -300,18 +305,30 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         override = get_context().override_server_args(_mamba_cache_chunk_size=64)
         override.install()
         self.addCleanup(override.restore)
+        # (track_ssm_h_src, num_state_checkpoints, state_checkpoint_indices) by
+        # max_dense_seqs; a batch of more sequences stores only the tracked rows.
+        dense = ([1, 2, 3, 6], 7, None)
+        sparse = ([0, 1, 2, 3], 4, [-1, 0, 1, 2, -1, -1, 3])
+        expected = {None: dense, 6: dense, 5: sparse}
         # The scheduler's host copies and the device tensors must plan alike.
-        for use_host_metadata in (False, True):
-            with self.subTest(use_host_metadata=use_host_metadata):
+        for use_host_metadata, max_dense_seqs in itertools.product(
+            (False, True), expected
+        ):
+            with self.subTest(
+                use_host_metadata=use_host_metadata, max_dense_seqs=max_dense_seqs
+            ):
+                h_src, num_checkpoints, rows = expected[max_dense_seqs]
                 metadata = SimpleNamespace(
                     track_ssm_h_src=torch.empty(4),
                     track_ssm_h_dst=torch.empty(4),
+                    state_checkpoint_indices=None,
                 )
                 maybe_build_flashinfer_checkpoint_plan(
                     forward_batch,
                     metadata,
                     "cpu",
                     use_host_metadata=use_host_metadata,
+                    max_dense_seqs=max_dense_seqs,
                 )
 
                 torch.testing.assert_close(
@@ -319,10 +336,69 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     torch.tensor([0, 0, 1, 2, 3, 5, 7]),
                 )
                 torch.testing.assert_close(
-                    metadata.track_ssm_h_src, torch.tensor([1, 2, 3, 6])
+                    metadata.track_ssm_h_src, torch.tensor(h_src)
                 )
-                self.assertEqual(metadata.num_state_checkpoints, 7)
+                self.assertEqual(metadata.num_state_checkpoints, num_checkpoints)
                 self.assertEqual(metadata.state_checkpoint_every_n_tokens, 64)
+                indices = metadata.state_checkpoint_indices
+                self.assertEqual(None if indices is None else indices.tolist(), rows)
+
+    def test_kernel_plugin_prefill_body_keeps_dense_checkpoints(self):
+        # A plugin's prefill body might ignore state_checkpoint_indices.
+        model = torch.nn.Module()
+        backend = SimpleNamespace(
+            _flashinfer_prefill_fusion=True,
+            _max_context_parallel_prefill_seqs=5,
+            _model_runner=SimpleNamespace(model=model),
+        )
+        self.assertEqual(GDNAttnBackend._max_dense_checkpoint_seqs(backend), 5)
+        set_external_prefill_body(model, sentinel.plugin_body)
+        self.assertIsNone(GDNAttnBackend._max_dense_checkpoint_seqs(backend))
+
+    def test_context_parallel_bound_matches_flashinfer_policy(self):
+        """Sparse checkpoints turn FlashInfer's context-parallel prefill off, so
+        the bound admits exactly the sequence counts its policy sends there."""
+        try:
+            import flashinfer.utils
+            from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+                should_use_cp_host,
+            )
+        except ImportError:
+            self.skipTest("FlashInfer's automatic CP policy is not importable")
+        devices = (
+            ((10, 0), 148, "NVIDIA B200"),
+            ((9, 0), 132, "NVIDIA H100 80GB HBM3"),
+            ((12, 0), 170, "NVIDIA GeForce RTX 5090"),
+        )
+        for capability, num_sms, name in devices:
+            for num_heads in (1, 4, 12, 48):
+                with (
+                    self.subTest(name=name, num_heads=num_heads),
+                    patch.object(
+                        flashinfer.utils,
+                        "get_compute_capability",
+                        return_value=capability,
+                    ),
+                    patch.object(
+                        flashinfer.utils, "get_device_sm_count", return_value=num_sms
+                    ),
+                    patch.object(
+                        flashinfer.utils, "get_device_name", return_value=name
+                    ),
+                ):
+                    bound = max_context_parallel_prefill_seqs(
+                        num_heads, torch.device("cuda")
+                    )
+                    for num_seqs in range(1, 2 * num_sms):
+                        self.assertEqual(
+                            num_seqs <= bound,
+                            should_use_cp_host(
+                                num_seqs * num_heads,
+                                num_sms,
+                                name,
+                                device_capability=capability,
+                            ),
+                        )
 
     def test_decode_tracking_without_h_source_skips_checkpoint_plan(self):
         backend = object.__new__(GDNAttnBackend)

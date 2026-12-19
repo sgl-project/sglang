@@ -254,6 +254,8 @@ class MockGDNModelRunner(MockLinearModelRunner):
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             get_kvcache=lambda: self.token_to_kv_pool,
         )
+        # No kernel plugin plans this model's prefill.
+        self.model = nn.Module()
 
     @property
     def hybrid_gdn_config(self):
