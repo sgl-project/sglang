@@ -1,5 +1,7 @@
 """NPU device operations for the SRT platform layer."""
 
+import ctypes
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -10,6 +12,34 @@ from sglang.srt.platforms.device_mixin import (
     PlatformEnum,
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+
+
+# TODO: Remove this temporary helper with NPUDeviceMixin.get_device_uuid's
+# physical-ID workaround once AscendCL/CANN fixes aclrtDeviceGetUuid returning
+# duplicate UUIDs across cards on Ascend950DT (A5).
+@lru_cache(maxsize=1)
+def _load_ascend_runtime_phy_id_fn():
+    try:
+        lib = ctypes.CDLL("libruntime.so")
+        fn = lib.rtGetDevicePhyIdByIndex
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    fn.restype = ctypes.c_int32
+    return fn
+
+
+# TODO: Remove this temporary helper with NPUDeviceMixin.get_device_uuid's
+# physical-ID workaround once AscendCL/CANN fixes aclrtDeviceGetUuid returning
+# duplicate UUIDs across cards on Ascend950DT (A5).
+def _get_npu_phy_id(device_id: int) -> Optional[int]:
+    fn = _load_ascend_runtime_phy_id_fn()
+    if fn is None:
+        return None
+    phy_id = ctypes.c_uint32(0)
+    if fn(ctypes.c_uint32(device_id), ctypes.byref(phy_id)) == 0:
+        return int(phy_id.value)
+    return None
 
 
 class NPUDeviceMixin(DeviceMixin):
@@ -37,7 +67,14 @@ class NPUDeviceMixin(DeviceMixin):
         return str(torch.npu.get_device_name(device_id))
 
     def get_device_uuid(self, device_id: int = 0) -> str:
-        return str(torch.npu.get_device_properties(device_id).uuid)
+        uuid = str(torch.npu.get_device_properties(device_id).uuid)
+        # TODO: Remove this physical-ID suffix workaround once AscendCL/CANN
+        # fixes aclrtDeviceGetUuid returning duplicate UUIDs across cards on
+        # Ascend950DT (A5).
+        phy_id = _get_npu_phy_id(int(device_id))
+        if phy_id is not None:
+            return f"{uuid}-phy{phy_id}"
+        return uuid
 
     def get_device_capability(self, device_id: int = 0) -> DeviceCapability:
         # The return value of torch_npu.npu.get_device_capability() is configured
