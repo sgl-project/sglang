@@ -2948,6 +2948,10 @@ class Envs:
     # and the latent up_proj tail above the fused-GEMV range (k3_ar_fusion
     # gemm_ag_up_fits). Online weight updates are rejected while on.
     SGLANG_K3_SHARDED_MOE = EnvBool(True)
+    # --enable-kda-tp PD decode: full-width staging slots per rank for received KDA state.
+    SGLANG_K3_KDA_TP_PD_STAGING_SLOTS = EnvInt(4)
+    # --enable-kda-tp PD decode: allocate a request's state slot when it joins the batch.
+    SGLANG_K3_KDA_TP_LAZY_MAMBA_SLOT = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)

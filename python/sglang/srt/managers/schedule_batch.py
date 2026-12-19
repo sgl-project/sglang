@@ -652,6 +652,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # === Config / flags crossing to ForwardBatch (by-value) ===
     forward_mode: ForwardMode = None
     global_forward_mode: Optional[ForwardMode] = None
+    # KDA TP PD decode: this rank's (stage, slot) imports and every DP rank's count.
+    kda_tp_state_imports: Optional[List[Tuple[int, int]]] = None
+    dp_kda_tp_state_imports: Optional[List[int]] = None
 
     # Full-DP metadata from the existing scheduler gather.
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None
@@ -2034,6 +2037,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
             dp_prefill_cuda_graph_max_prefix_len=self.dp_prefill_cuda_graph_max_prefix_len,
             is_extend_in_batch=self.is_extend_in_batch,
+            kda_tp_state_imports=self.kda_tp_state_imports,
+            dp_kda_tp_state_imports=self.dp_kda_tp_state_imports,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
             mamba_track_indices=self.mamba_track_indices,

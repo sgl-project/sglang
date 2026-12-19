@@ -45,6 +45,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_memory,
     get_parallel,
     get_schedule,
@@ -182,6 +183,9 @@ class MLPSyncBatchInfo:
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
 
+    # K3 KDA TP PD decode: PD-received states this rank imports in this forward.
+    kda_tp_state_imports: Optional[int] = None
+
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
@@ -191,6 +195,7 @@ class MLPSyncBatchInfo:
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
+    global_kda_tp_state_imports: list[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -215,6 +220,11 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                *(
+                    ()
+                    if self.kda_tp_state_imports is None
+                    else (self.kda_tp_state_imports,)
+                ),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +250,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                *(() if self.kda_tp_state_imports is None else (0,)),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -351,6 +362,8 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        if self.kda_tp_state_imports is not None:
+            self.global_kda_tp_state_imports = tp0_info_cpu[:, 15].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -400,6 +413,7 @@ def _update_gather_batch(
         batch.is_extend_in_batch = mlp_sync_info.is_extend_in_batch
         batch.tbo_split_seq_index = mlp_sync_info.tbo_split_seq_index
         batch.global_forward_mode = mlp_sync_info.global_forward_mode
+        batch.dp_kda_tp_state_imports = mlp_sync_info.global_kda_tp_state_imports
 
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
@@ -814,6 +828,11 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        kda_tp_state_imports=(
+            len(getattr(local_batch, "kda_tp_state_imports", None) or ())
+            if get_flags().dp.kda_tp
+            else None
+        ),
     )
 
     if num_dp_ranks == 1:

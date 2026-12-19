@@ -73,7 +73,7 @@ class ReplicatedParallelGroup(msgspec.Struct, frozen=True):
 
 
 LinearParallelGroup = (
-    Literal["tp", "attn_tp", "replicated", "shared_experts_tp"]
+    Literal["tp", "attn_tp", "replicated", "shared_experts_tp", "kda_tp"]
     | ReplicatedParallelGroup
 )
 
@@ -121,7 +121,7 @@ def _resolve_linear_group(
     if parallel_group == "replicated":
         return None
     name = "tp" if parallel_group is None else parallel_group
-    if name not in ("tp", "attn_tp", "shared_experts_tp"):
+    if name not in ("tp", "attn_tp", "shared_experts_tp", "kda_tp"):
         raise ValueError(f"Unknown linear parallel_group: {parallel_group!r}")
     parallel = get_parallel()
     try:
@@ -129,7 +129,7 @@ def _resolve_linear_group(
     except RuntimeError:
         group = None
     if group is None:
-        if name == "shared_experts_tp":
+        if name in ("shared_experts_tp", "kda_tp"):
             raise ValueError(f"The {name} group must exist before construction")
         size = getattr(parallel, f"{name}_size")
         if size > 1:
