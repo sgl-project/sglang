@@ -107,7 +107,9 @@ def rms_norm_ref(
     return out.to(dtype)
 
 
-@triton.jit
+# M only bounds the row masks and the Mean/Rstd offsets; specialized, it would
+# compile a variant per row-count class (1, multiple of 16, other) while serving.
+@triton.jit(do_not_specialize=["M"])
 def _layer_norm_fwd_1pass_kernel(
     X,  # pointer to the input
     Y,  # pointer to the output
