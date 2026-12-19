@@ -39,7 +39,9 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.fp4_utils import (
+    can_use_fp4_quantize_smooth,
     fp4_quantize,
+    fp4_quantize_smooth,
     get_fp4_gemm_runner_backend,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
@@ -2312,10 +2314,19 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
                 x_m = x_fp4.shape[0]
                 output_dtype = layer.params_dtype
             else:
-                # NVFP4_AWQ: apply the per-input-channel pre_quant_scale.
-                if self.quant_config.is_awq:
-                    x = x * layer.pre_quant_scale
-                x_fp4, x_scale_interleaved = fp4_quantize(x, layer.input_scale_inv)
+                # NVFP4_AWQ: fuse per-input-channel pre_quant_scale into FP4
+                # quantization on Blackwell when supported, avoiding a BF16
+                # intermediate and extra kernel launch.
+                if self.quant_config.is_awq and can_use_fp4_quantize_smooth(
+                    x, layer.pre_quant_scale, layer.input_scale_inv
+                ):
+                    x_fp4, x_scale_interleaved = fp4_quantize_smooth(
+                        x, layer.pre_quant_scale, layer.input_scale_inv
+                    )
+                else:
+                    if self.quant_config.is_awq:
+                        x = x * layer.pre_quant_scale
+                    x_fp4, x_scale_interleaved = fp4_quantize(x, layer.input_scale_inv)
                 x_m, _ = x.shape
                 output_dtype = x.dtype
 
