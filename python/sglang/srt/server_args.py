@@ -391,6 +391,8 @@ class ServerArgs:
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
         "Step5ForConditionalGeneration",
     )
 

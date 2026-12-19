@@ -2438,10 +2438,16 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         return loaded_params
 
 
+def _is_unused_vl_weight(self, name: str) -> bool:
+    if getattr(self, "language_model_only", False) and name.startswith(
+        ("model.visual.", "visual.")
+    ):
+        return True
+    return Qwen3_5ForCausalLM.is_unused_checkpoint_weight(name)
+
+
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
-    is_unused_checkpoint_weight = staticmethod(
-        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
-    )
+    is_unused_checkpoint_weight = _is_unused_vl_weight
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2663,9 +2669,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
 
-    is_unused_checkpoint_weight = staticmethod(
-        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
-    )
+    is_unused_checkpoint_weight = _is_unused_vl_weight
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
