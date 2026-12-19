@@ -133,6 +133,7 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         self.make_backend = _BackendBuilder(self.tmpdir)
         # Neutralise env vars so user shell can't leak settings into tests.
         self._env_overrides = [
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(None),
             envs.SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE.override("0"),
             envs.SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE.override("0"),
         ]
@@ -224,6 +225,92 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
 
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
+    def test_scan_tracks_plain_key_with_underscore(self):
+        """Reopening must count plain keys with underscores toward the LRU cap."""
+        config = {"subdir": "shared", "max_size": 32, "enable_metadata_cache": True}
+        writer = self.make_backend(**config)
+        self.assertTrue(writer.set("custom_key", _t(32)))
+
+        reader = self.make_backend(**config)
+        self.assertEqual(reader._evictor._total_bytes, 32)
+        stem = reader._get_suffixed_key("custom_key")
+        self.assertTrue(reader.metadata_cache.contains(stem))
+        self.assertTrue(reader.set("next", _t(32)))
+        self.assertFalse(reader.exists("custom_key"))
+
+    def test_scan_preserves_peer_with_overlapping_suffix(self):
+        """Starting or writing to foo must not charge or evict bar_foo's page."""
+        key = "a" * 64
+        for cap in (32, 64):
+            with self.subTest(cap=cap):
+                shared = {"subdir": str(cap), "enable_metadata_cache": False}
+                peer = self.make_backend(
+                    model="bar_foo-dtype_bfloat16", max_size=128, **shared
+                )
+                self.assertTrue(peer.set(key, _t(64, 7)))
+
+                local = self.make_backend(
+                    model="foo-dtype_bfloat16", max_size=cap, **shared
+                )
+                self.assertTrue(peer.exists(key))
+                self.assertEqual(local._evictor._total_bytes, 0)
+                self.assertTrue(local.set("b" * 64, _t(32, 3)))
+                torch.testing.assert_close(peer.get(key, _t(64)), _t(64, 7))
+
+    def test_scan_distinguishes_pool_and_model_underscores(self):
+        """Recover sidecars with a unique pool boundary only for their own model."""
+        peer = self.make_backend(model="bar_foo", subdir="shared")
+        writer = self.make_backend(model="foo", subdir="shared")
+        digest = "a" * 64
+        keys = [
+            f"{digest}.{pool}"
+            for pool in (PoolName.DEEPSEEK_V4_C4, PoolName.INDEXER, "window")
+        ]
+        for key in keys:
+            self.assertTrue(peer.set(key, _t(64)))
+            self.assertTrue(writer.set(key, _t(32)))
+
+        local = self.make_backend(
+            model="foo", subdir="shared", max_size=256, enable_metadata_cache=True
+        )
+        self.assertEqual(local._evictor._total_bytes, 32 * len(keys))
+        for key in keys:
+            self.assertTrue(
+                local.metadata_cache.contains(writer._get_suffixed_key(key))
+            )
+            self.assertFalse(local.metadata_cache.contains(peer._get_suffixed_key(key)))
+
+        # An underscore in the model alone must not prevent startup eviction.
+        reopened = self.make_backend(model="bar_foo", subdir="shared", max_size=32)
+        for key in keys:
+            self.assertFalse(reopened.exists(key))
+            torch.testing.assert_close(writer.get(key, _t(32)), _t(32))
+
+    def test_scan_skips_ambiguous_sidecars(self):
+        """Neither possible owner may evict a sidecar with two valid pool names."""
+        for pool, model in ((PoolName.INDEXER, "scale_foo"), ("window", "128_foo")):
+            with self.subTest(pool=pool):
+                key = f"{'a' * 64}.{pool}"
+                writer = self.make_backend(
+                    model=f"{model}-dtype_bfloat16",
+                    subdir=model,
+                    max_size=128,
+                    enable_metadata_cache=False,
+                )
+                self.assertTrue(writer.set(key, _t(64, 7)))
+                stem = writer._get_suffixed_key(key)
+
+                for name in (model, "foo"):
+                    reader = self.make_backend(
+                        model=f"{name}-dtype_bfloat16",
+                        subdir=model,
+                        max_size=32,
+                        enable_metadata_cache=True,
+                    )
+                    torch.testing.assert_close(writer.get(key, _t(64)), _t(64, 7))
+                    self.assertEqual(reader._evictor._total_bytes, 0)
+                    self.assertFalse(reader.metadata_cache.contains(stem))
+
     def test_scan_seeds_lru_in_mtime_order(self):
         # Pre-create files, then check older mtimes land at the LRU front.
         d = tempfile.mkdtemp(prefix="hicache_seed_", dir=self.tmpdir)

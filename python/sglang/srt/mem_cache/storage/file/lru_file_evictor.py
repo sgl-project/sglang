@@ -31,6 +31,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.hicache_storage import _matches_file_page_suffix
 from sglang.srt.utils.common import human_readable_int
 
 logger = logging.getLogger(__name__)
@@ -74,8 +75,7 @@ class LRUFileEvictor:
         on_evict: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.file_path = file_path
-        # Files ending in one of these suffixes are created and evicted by this
-        # rank; other files in the shared directory are only read.
+        # Other ranks' files in the shared directory are read-only here.
         self._owned_suffixes = owned_suffixes
         self._tp_rank = tp_rank
         self._on_evict = on_evict
@@ -149,6 +149,8 @@ class LRUFileEvictor:
         return self._eviction_enabled
 
     def _owns(self, suffixed_key: str) -> bool:
+        # Only for keys suffixed by this backend. Scanned files may have a
+        # longer model name ending in the same suffix.
         return suffixed_key.endswith(self._owned_suffixes)
 
     def reserve(self, suffixed_key: str, value_bytes: int, key: str = "") -> bool:
@@ -295,8 +297,7 @@ class LRUFileEvictor:
             if not fn.endswith(".bin"):
                 continue
             stem = fn[:-4]
-            # Only files belonging to this rank/model.
-            if not self._owns(stem):
+            if not _matches_file_page_suffix(stem, self._owned_suffixes):
                 continue
             fp = os.path.join(self.file_path, fn)
             try:
