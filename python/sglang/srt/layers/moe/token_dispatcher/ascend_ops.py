@@ -151,6 +151,8 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    valid_topk_ids: bool = False
+    ep_size: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -215,15 +217,25 @@ class AscendOpsDispatcher(BaseDispatcher):
             raise ValueError("ascend_ops fused_op requires a gated expert FFN")
 
         is_arch35 = is_npu_arch35()
+        capacity_override = self.moe_ascend_ops_config.fused_op_max_tokens_per_rank
+        if capacity_override is not None and not is_arch35 and capacity_override > 4096:
+            raise ValueError(
+                "ascend_ops fused_op max tokens per rank must be at most 4096 on arch22"
+            )
         if self.moe_ascend_ops_config.prefill == "fused_op":
             prefill_capacity = (
-                max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+                capacity_override
+                or max_prefill_buffer_tokens()
+                or get_schedule().max_prefill_tokens
             )
             self._fused_prefill_capacity = (
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
         if self.moe_ascend_ops_config.decode == "fused_op":
-            decode_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            decode_capacity = (
+                capacity_override
+                or envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            )
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
                 raise ValueError(
                     "ascend_ops fused_op decode requires a positive "
@@ -306,6 +318,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                 f"per rank, exceeding the MegaMoE capacity of {capacity}"
             )
+        forward = get_forward()
+        valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
+        if valid_topk_ids:
+            forward.set("npu_moe_valid_topk_ids", False)
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,
@@ -319,6 +335,8 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
+                valid_topk_ids=valid_topk_ids,
+                ep_size=self.ep_size,
             ),
         )
 

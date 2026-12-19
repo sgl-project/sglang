@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -10,6 +11,9 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
+)
+from sglang.srt.hardware_backend.npu.attention.mla_cache import (
+    build_mla_prefix_token_indices,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.kpool_plan import (
@@ -25,7 +29,6 @@ from sglang.srt.layers.cp.interleave_kpool import materialize_compression_inputs
 from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -114,8 +117,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
-        # Physical page-table sizing still uses the existing host length mirror.
-        self.needs_cpu_seq_lens = True
+        if self.dsa_dcp_target or self.is_hybrid_swa or self.use_sliding_window_kv_pool:
+            raise NotImplementedError(
+                "Ascend DSA KPool requires full KV without DCP or SWA"
+            )
+        if self.use_flash_mla or self.use_paged_mtp or self.use_fias_v2_bsnd:
+            raise NotImplementedError(
+                "Ascend DSA KPool does not support DSpark attention"
+            )
+        if self.use_quant_flash_attn:
+            raise NotImplementedError("Ascend DSA KPool does not support GQA MXFP8 QFA")
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
 
@@ -132,148 +143,279 @@ class AscendDSAAttnBackend(AscendAttnBackend):
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
 
-    def _init_cuda_graph_metadata(
-        self,
-        bs: int,
-        forward_mode: ForwardMode,
-        seq_lens: torch.Tensor,
-        out_cache_loc: Optional[torch.Tensor] = None,
-    ) -> AscendDSAForwardMetadata:
-        metadata = super()._init_cuda_graph_metadata(
-            bs, forward_mode, seq_lens, out_cache_loc
-        )
-        # DSA derives effective lengths from the raw graph inputs after the base
-        # update. Keep a separate buffer for each backend and capture bucket.
-        metadata.seq_lens = seq_lens.clone()
-        return metadata
+    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        """Build live metadata for eager prefill/decode/speculative.
 
-    def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
-        """Return per-request query lengths without a device-host round trip."""
-        mode = forward_batch.forward_mode
-        batch_size = forward_batch.batch_size
-        # Target verify and draft extend v2 both use a fixed batch_size * N query layout.
-        if mode.is_target_verify() or mode.is_draft_extend_v2():
-            query_len = self.speculative_num_draft_tokens
-        elif mode.is_extend():
-            return forward_batch.extend_seq_lens[:batch_size].to(torch.int32)
-        else:
-            query_len = 1
-        query_lens = torch.full(
-            (batch_size,),
-            query_len,
-            dtype=torch.int32,
-            device=forward_batch.seq_lens.device,
-        )
-        # Replay mode: only part of the batch is non-empty
-        real_batch = batch_size - getattr(forward_batch, "num_padding", 0)
-        if getattr(forward_batch, "actual_forward_mode", mode).is_idle():
-            real_batch = 0
-        query_lens[real_batch:] = 0
-        return query_lens
-
-    def _cache_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
-        cache_seqlens = forward_batch.seq_lens[: forward_batch.batch_size].to(
-            torch.int32
-        )
-        if forward_batch.forward_mode.is_target_verify():
-            return cache_seqlens + self.speculative_num_draft_tokens
-        if (
-            forward_batch.forward_mode.is_decode_or_idle()
-            and forward_batch.spec_info is not None
-        ):
-            return cache_seqlens + self.speculative_step_id + 1
-        return cache_seqlens
-
-    def _batch_max_kv_len(self, forward_batch: ForwardBatch) -> int:
-        """Return the effective maximum KV length from the existing CPU mirror."""
-        max_seq_len = int(
-            forward_batch.seq_lens_cpu[: forward_batch.batch_size].max().item()
-        )
-        if forward_batch.forward_mode.is_target_verify():
-            return max_seq_len + self.speculative_num_draft_tokens
-        if (
-            forward_batch.forward_mode.is_decode_or_idle()
-            and forward_batch.spec_info is not None
-        ):
-            return max_seq_len + self.speculative_step_id + 1
-        return max_seq_len
-
-    def _initialize_dsa_metadata(self, forward_batch: ForwardBatch, *, capture=False):
-        """Construct complete metadata for eager execution or graph capture."""
-        metadata = self.forward_metadata
-        assert isinstance(metadata, AscendDSAForwardMetadata)
-        cache_lens = self._cache_lens_device(forward_batch)  #
-        query_lens = self._query_lens_device(forward_batch)
-        batch_max_kv_len = self._batch_max_kv_len(forward_batch)
-        batch = forward_batch.batch_size
-        device = cache_lens.device
-
-        # prepare page table
-        token_table = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
-        ]
-        page_table = (token_table[:, :: self.page_size] // self.page_size).to(
-            torch.int32
-        )
-
-        # --- prepare real_page_table metadata ---
-        metadata.cache_lens_int32 = cache_lens
-        if capture:
-            max_num_pages = max(
-                page_table.shape[1],
-                self.max_kv_len // self.page_size,
-            )
-            metadata.real_page_table = torch.zeros(
-                (batch, max_num_pages), dtype=torch.int32, device=device
-            )
-            metadata.real_page_table[:, : page_table.shape[1]].copy_(page_table)
-        else:
-            metadata.real_page_table = page_table
-
-        # --- prepare kpool metadata ---
-        if self.dsa_index_kpool > 1:
-            ratio = self.dsa_index_kpool
-
-            # --- prepare pooled_key_indexer metadata ---
-            metadata.pool_query_ends = query_lens.cumsum(0, dtype=torch.int64)
-            metadata.pool_key_lens = (cache_lens // ratio).to(torch.int64)
-            metadata.pool_tail_lens = (cache_lens % ratio).to(torch.int64)
-            metadata.pool_page_table = metadata.real_page_table[:, ::ratio] // ratio
-
-            # --- prepare compress_write_npu metadata ---
-            mode = forward_batch.forward_mode
-            if mode.is_extend_without_speculative():  # extend
-                plan = init_kpool_extend_metadata(
-                    metadata,
-                    forward_batch,
-                    kpool=ratio,
-                    physical_page_size=self.page_size,
-                    index_page_size=self.token_to_kv_pool.index_page_size,
-                    topk_transform_method=None,
-                    full_real_page_table=metadata.real_page_table,
-                    build_ragged_metadata=False,
-                )
-                metadata.kpool_extend_plan = plan.kpool_extend_plan
-            elif (
-                mode.is_target_verify() or mode.is_draft_extend_v2()
-            ):  # target_verify, draft_extend_v2
-                plan = init_kpool_write_plan_capture(
-                    metadata,
-                    max_bs=batch,
-                    kpool=ratio,
-                    physical_page_size=self.page_size,
-                    num_draft_tokens=self.speculative_num_draft_tokens,
-                    device=device,
-                    is_verify=False,
-                    index_page_size=self.token_to_kv_pool.index_page_size,
-                    is_v2=mode.is_draft_extend_v2(),
-                    build_schedule_metadata=False,
-                )
-                metadata.kpool_write_plan = plan.kpool_write_plan
-                self._mtp_update_metadata(forward_batch)
+        Graph runners also use this entry point when metadata is prepared eagerly.
+        """
+        metadata = self._create_forward_metadata()
+        self.forward_metadata = metadata
+        self.graph_mode = False
+        self._update_dsa_metadata(forward_batch, metadata, in_capture=False)
 
         if is_interleave_extend(forward_batch):
             self.prepare_dsa_cp_metadata(forward_batch)
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ) -> None:
+        """Prepare metadata outside the captured attention graph.
+
+        Bind buffers at capture time and refresh their contents in place before replay.
+        """
+        if forward_batch.forward_mode.is_extend_without_speculative():
+            raise NotImplementedError(
+                "Ascend DSA KPool requires eager prefill; "
+                "set --disable-prefill-cuda-graph."
+            )
+        bs = forward_batch.batch_size
+        # --- Graph capture and replay buffers ---
+        if in_capture:
+            metadata = super()._init_cuda_graph_metadata(
+                bs,
+                forward_batch.forward_mode,
+                forward_batch.seq_lens,
+                forward_batch.out_cache_loc,
+                capture_cpu_seq_lens=False,
+            )
+            # SFA and the KPool writer consume the same global lengths and pages.
+            metadata.cache_lens_int32 = torch.empty_like(
+                forward_batch.seq_lens[:bs], dtype=torch.int32
+            )
+            metadata.real_page_table = metadata.block_tables
+        else:
+            metadata = self.graph_metadata[bs]
+        self.forward_metadata = metadata
+        self.graph_mode = True
+        self._update_dsa_metadata(forward_batch, metadata, in_capture=in_capture)
+
+    def _update_dsa_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: AscendDSAForwardMetadata,
+        *,
+        in_capture: bool,
+    ) -> None:
+        bs = forward_batch.batch_size
+        mode = forward_batch.forward_mode
+        is_verify = mode.is_target_verify()
+        is_draft_extend = mode.is_draft_extend_v2()
+        is_prefill = mode.is_extend_without_speculative()
+        is_decode_or_idle = mode.is_decode_or_idle()
+        seq_lens = forward_batch.seq_lens[:bs].int()
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if seq_lens_cpu is not None and seq_lens_cpu.device.type != "cpu":
+            seq_lens_cpu = None
+        if seq_lens_cpu is not None and seq_lens_cpu.shape[0] != bs:
+            seq_lens_cpu = seq_lens_cpu[:bs]
+        draft_width = self.speculative_num_draft_tokens
+        width = draft_width if is_verify or is_draft_extend else 1
+        # --- KV visibility by forward mode ---
+        if is_verify:
+            offset = width
+        elif is_decode_or_idle and forward_batch.spec_info is not None:
+            offset = self.speculative_step_id + 1
+        else:
+            offset = 0
+        cache_lens = seq_lens + offset if offset else seq_lens
+
+        # --- Physical page table and shared KV lengths ---
+        # Only a host scalar can bound a Python slice. The device lengths still
+        # determine which entries the attention and indexer may read.
+        row_width = self.req_to_token.shape[1]
+        if (
+            seq_lens_cpu is not None and bs
+        ):  # seq_len already in cpu and non-empty batch
+            bound = int(seq_lens_cpu.max().item()) + offset
+        elif (
+            host_bound := getattr(forward_batch, "max_seq_len_host", None)
+        ) is not None:
+            bound = host_bound + (draft_width if is_draft_extend else offset)
+        else:
+            bound = row_width
+        bound = min(row_width, max(1, bound))
+        page_locs = self.req_to_token[
+            forward_batch.req_pool_indices[:bs], : bound : self.page_size
+        ]
+        page_table = page_locs // self.page_size
+
+        if self.graph_mode:
+            self._copy_page_table(metadata.block_tables, page_table)
+            metadata.cache_lens_int32.copy_(cache_lens)
+        else:
+            metadata.block_tables = metadata.real_page_table = page_table
+            metadata.cache_lens_int32 = cache_lens
+
+        # --- Query boundaries for prefill and uniform decode ---
+        # Capture initializes uniform query ends once. The pooled reader uses
+        # the same endpoints with padded/idle requests masked to zero queries.
+        if is_prefill:
+            query_ends = forward_batch.extend_seq_lens[:bs].cumsum(0, dtype=torch.int32)
+            metadata.actual_seq_lengths_q = query_ends
+        elif self.graph_mode:
+            query_ends = metadata.actual_seq_lengths_q
+        else:
+            query_ends = torch.arange(
+                width,
+                (bs + 1) * width,
+                width,
+                dtype=torch.int32,
+                device=seq_lens.device,
+            )
+            metadata.actual_seq_lengths_q = query_ends
+
+        ratio = self.dsa_index_kpool
+        if ratio > 1:
+            self._update_kpool_metadata(
+                forward_batch,
+                metadata,
+                query_ends,
+                seq_lens,
+                seq_lens_cpu,
+                is_prefill=is_prefill,
+                is_verify=is_verify,
+                is_draft_extend=is_draft_extend,
+                in_capture=in_capture,
+            )
+
+        # --- Eager and graph host metadata ---
+        if not self.graph_mode:
+            self._init_eager_dsa_fields(forward_batch, metadata)
+            if seq_lens_cpu is not None and self.use_fia:
+                metadata.seq_lens_cpu_int = seq_lens_cpu.int() + offset
+        elif seq_lens_cpu is not None and in_capture and self.use_fia:
+            metadata.seq_lens_cpu_list = seq_lens_cpu.int().tolist()
+
+        metadata.seq_lens = metadata.cache_lens_int32
+
+    @staticmethod
+    def _copy_page_table(dst: torch.Tensor, src: torch.Tensor) -> None:
+        if dst.shape == src.shape:
+            dst.copy_(src)
+            return
+        pages = src.shape[1]
+        rows = src.shape[0]
+        dst[:rows, :pages].copy_(src)
+        if pages < dst.shape[1]:
+            dst[:rows, pages:].zero_()
+        if rows < dst.shape[0]:
+            dst[rows:].zero_()
+
+    def _update_kpool_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: AscendDSAForwardMetadata,
+        query_ends: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: Optional[torch.Tensor],
+        *,
+        is_prefill: bool,
+        is_verify: bool,
+        is_draft_extend: bool,
+        in_capture: bool,
+    ) -> None:
+        bs = forward_batch.batch_size
+        mode = forward_batch.forward_mode
+        ratio = self.dsa_index_kpool
+        real_bs = bs - getattr(forward_batch, "num_padding", 0)
+        if getattr(forward_batch, "actual_forward_mode", mode).is_idle():
+            query_ends = torch.zeros_like(query_ends)
+        elif not is_prefill and real_bs < bs:
+            width = (
+                self.speculative_num_draft_tokens if is_verify or is_draft_extend else 1
+            )
+            query_ends = query_ends.clamp_max(real_bs * width)
+        lens = metadata.cache_lens_int32
+        pooled_pages = metadata.real_page_table[:, ::ratio] // ratio
+        if self.graph_mode and not in_capture:
+            metadata.pool_query_ends.copy_(query_ends)
+            metadata.pool_key_lens.copy_(lens // ratio)
+            metadata.pool_tail_lens.copy_(lens % ratio)
+            metadata.pool_page_table.copy_(pooled_pages)
+        else:
+            metadata.pool_query_ends = query_ends.to(torch.int64)
+            metadata.pool_key_lens = (lens // ratio).to(torch.int64)
+            metadata.pool_tail_lens = (lens % ratio).to(torch.int64)
+            metadata.pool_page_table = pooled_pages
+
+        # --- Prefill / mixed KPool write plan ---
+        if is_prefill:
+            plan = init_kpool_extend_metadata(
+                metadata,
+                forward_batch,
+                kpool=ratio,
+                physical_page_size=self.page_size,
+                index_page_size=self.token_to_kv_pool.index_page_size,
+                topk_transform_method=None,
+                full_real_page_table=metadata.real_page_table,
+                build_ragged_metadata=False,
+                npu_seq_lens_cpu=seq_lens_cpu,
+            )
+            metadata.kpool_extend_plan = plan.kpool_extend_plan
+        # --- Verify / draft extend KPool write plan ---
+        elif is_verify or is_draft_extend:
+            draft_width = self.speculative_num_draft_tokens
+            index_page_size = self.token_to_kv_pool.index_page_size
+            if not self.graph_mode or in_capture:
+                plan = init_kpool_write_plan_capture(
+                    metadata,
+                    max_bs=bs,
+                    kpool=ratio,
+                    physical_page_size=self.page_size,
+                    num_draft_tokens=draft_width,
+                    device=seq_lens.device,
+                    is_verify=False,
+                    index_page_size=index_page_size,
+                    is_v2=is_draft_extend,
+                    build_schedule_metadata=False,
+                )
+                metadata.kpool_write_plan = plan.kpool_write_plan
+            update_kpool_write_plan(
+                metadata,
+                write_start=seq_lens - draft_width if is_draft_extend else seq_lens,
+                req_pool_indices=forward_batch.req_pool_indices,
+                real_page_table=metadata.real_page_table,
+                kpool=ratio,
+                physical_page_size=self.page_size,
+                num_draft_tokens=draft_width,
+                forward_mode=mode,
+                index_page_size=index_page_size,
+                effective_n_per_batch=(
+                    forward_batch.spec_info.num_accept_tokens
+                    if is_draft_extend
+                    else None
+                ),
+            )
+
+    def _init_eager_dsa_fields(
+        self, forward_batch: ForwardBatch, metadata: AscendDSAForwardMetadata
+    ) -> None:
+        if forward_batch.extend_seq_lens is not None:
+            metadata.extend_seq_lens = forward_batch.extend_seq_lens
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        if extend_lens is not None:
+            metadata.extend_seq_lens_cpu_int = torch.as_tensor(
+                extend_lens, dtype=torch.int32, device="cpu"
+            )
+            metadata.seq_lens_list_cumsum = list(accumulate(extend_lens))
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if not prefix_lens or not any(prefix_lens):
+            return
+        metadata.prefix_lens = torch.as_tensor(
+            prefix_lens, dtype=torch.int32, device="cpu"
+        )
+        metadata.flatten_prefix_block_tables = torch.cat(
+            [
+                row[: (length + self.page_size - 1) // self.page_size]
+                for row, length in zip(metadata.block_tables, prefix_lens)
+            ]
+        )
+        if any(length % self.page_size for length in prefix_lens):
+            metadata.prefix_token_indices = build_mla_prefix_token_indices(
+                prefix_lens, self.page_size, device=metadata.block_tables.device
+            )
 
     def prepare_dsa_cp_metadata(self, forward_batch: ForwardBatch) -> None:
         if self.dsa_index_kpool <= 1 or not is_interleave_extend(forward_batch):
@@ -322,88 +464,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         ).clamp(min=1)
         forward_batch.dsa_cp_local_positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
-
-    def _replay_dsa_metadata(self, forward_batch: ForwardBatch):
-        """Refresh captured metadata in place without replacing its buffers."""
-        metadata = self.forward_metadata
-        cache_lens = self._cache_lens_device(forward_batch)
-        query_lens = self._query_lens_device(forward_batch)
-        batch_max_kv_len = self._batch_max_kv_len(forward_batch)
-        batch = forward_batch.batch_size
-
-        # prepare page table
-        token_table = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
-        ]
-        page_table = (token_table[:, :: self.page_size] // self.page_size).to(
-            torch.int32
-        )
-
-        # --- update real_page_table metadata ---
-        metadata.cache_lens_int32.copy_(cache_lens)
-        metadata.real_page_table[:, : page_table.shape[1]].copy_(page_table)
-
-        # --- update kpool metadata ---
-        if self.dsa_index_kpool > 1:
-            ratio = self.dsa_index_kpool
-
-            # --- update pooled_key_indexer metadata ---
-            metadata.pool_query_ends.copy_(query_lens.cumsum(0, dtype=torch.int64))
-            metadata.pool_key_lens.copy_(cache_lens // ratio)
-            metadata.pool_tail_lens.copy_(cache_lens % ratio)
-            metadata.pool_page_table.copy_(
-                metadata.real_page_table[:, ::ratio] // ratio
-            )
-
-            # --- update compress_write_npu metadata ---
-            mode = forward_batch.forward_mode
-            if mode.is_target_verify() or mode.is_draft_extend_v2():
-                self._mtp_update_metadata(forward_batch)
-
-    def _mtp_update_metadata(self, forward_batch: ForwardBatch):
-        """Refresh the shared MTP plan."""
-        batch = forward_batch.batch_size
-        mode = forward_batch.forward_mode
-        num_draft_tokens = self.speculative_num_draft_tokens
-
-        write_start = forward_batch.seq_lens[:batch].to(torch.int32)
-        if mode.is_draft_extend_v2():  # seq_len already includes draft_len
-            write_start = write_start - num_draft_tokens
-        effective_n = None  # commit length
-        if mode.is_draft_extend_v2():
-            effective_n = forward_batch.spec_info.num_accept_tokens
-
-        # --- update compress_write_npu metadata ---
-        update_kpool_write_plan(
-            self.forward_metadata,
-            write_start=write_start,
-            req_pool_indices=forward_batch.req_pool_indices,
-            real_page_table=self.forward_metadata.real_page_table,
-            kpool=self.dsa_index_kpool,
-            physical_page_size=self.page_size,
-            num_draft_tokens=num_draft_tokens,
-            forward_mode=mode,
-            index_page_size=self.token_to_kv_pool.index_page_size,
-            effective_n_per_batch=effective_n,
-        )
-
-    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
-        super().init_forward_metadata(forward_batch)
-        self._initialize_dsa_metadata(forward_batch)
-
-    def init_forward_metadata_out_graph(
-        self, forward_batch: ForwardBatch, in_capture: bool = False
-    ) -> None:
-        if is_interleave_extend(forward_batch):
-            raise NotImplementedError(
-                "Ascend KPool prefill CP currently requires eager prefill; "
-                "set --disable-prefill-cuda-graph."
-            )
-        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
-        if in_capture:
-            self._initialize_dsa_metadata(forward_batch, capture=True)
-        else:
-            self._replay_dsa_metadata(forward_batch)
 
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
