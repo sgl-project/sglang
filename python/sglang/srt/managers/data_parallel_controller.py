@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 import traceback
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -940,8 +941,18 @@ class DataParallelController:
         sock_send(self.workers[slot], req)
 
     def maybe_external_dp_rank_routing(self, req: Req):
-        if req.routed_dp_rank is not None:
-            rank = req.routed_dp_rank
+        rank = req.routed_dp_rank
+        if (
+            rank is None
+            and self.load_balance_method != LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+        ):
+            session = getattr(req, "session_params", None)
+            if session is not None and isinstance(session.id, str):
+                # Open/close are broadcast, but turn history is local to one worker.
+                # Keep the mapping stable when slots drain, even if that means
+                # rejecting a turn instead of silently starting with empty history.
+                rank = zlib.crc32(session.id.encode()) % self.launch_dp_size
+        if rank is not None:
             if (
                 rank < 0
                 or rank >= len(self.workers)
