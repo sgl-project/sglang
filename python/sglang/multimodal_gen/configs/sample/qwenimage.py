@@ -29,6 +29,25 @@ class QwenImageEditPlusSamplingParams(QwenImageSamplingParams):
 
 
 @dataclass
+class QwenImageTatamiSamplingParams(QwenImageSamplingParams):
+    prompt: str = " "
+    negative_prompt: str | None = None
+    # One conditional forward: the conditioning is fixed and there is no CFG.
+    guidance_scale: float = 1.0
+    num_inference_steps: int = 1
+
+    @classmethod
+    def default_image_output_format(cls) -> str:
+        # material maps feed renderers; JPEG artifacts are not acceptable
+        return "png"
+
+    def _adjust(self, server_args):
+        super()._adjust(server_args)
+        # reject a request that names no map before it is queued
+        server_args.pipeline_config.preset_for(self.lora)
+
+
+@dataclass
 class QwenImageLayeredSamplingParams(QwenImageSamplingParams):
     # num_frames: int = 4
     height: int = 640
