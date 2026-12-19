@@ -128,12 +128,28 @@ def parse_random_image_resolution(
 
 
 def create_mm_data_row(
-    text_prompt, images: list, images_base64, output_len, processor, backend
+    text_prompt,
+    images: list,
+    images_base64,
+    output_len,
+    processor,
+    backend,
+    *,
+    image_numbers=None,
 ):
     try:
         if type(processor).__name__ == "Phi4MMProcessor":
-            # <|endoftext10|> is the image token used in the phi-4-multimodal model.
-            content_items = text_prompt.replace("image 1", "|endoftext10|")
+            # Phi-4 consumes images in placeholder order. Keep these placeholders
+            # separate from references in the question, which may repeat or be reordered.
+            numbers = (
+                image_numbers
+                if image_numbers is not None
+                else range(1, len(images) + 1)
+            )
+            image_prefix = "".join(
+                f"Image {number}: <|endoftext10|>\n" for number in numbers
+            )
+            content_items = image_prefix + text_prompt
         else:
             content_items = [
                 {"type": "image", "image": {"url": image_base64}}
