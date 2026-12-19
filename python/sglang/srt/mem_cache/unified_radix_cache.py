@@ -4092,14 +4092,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, remaining - credited_tokens, reason="device_covered"
             )
 
-    def record_linker_prefetch_publication(
+    def track_linker_prefetch_admission(
         self, request: CacheRequestHandle, start: int, num_tokens: int
     ) -> None:
         """Record a direct linker's published span until the scheduler picks it up."""
         self.prefetch_loaded_tokens_by_reqid[request] = num_tokens
         self.prefetch_loaded_storage_start_by_reqid[request] = start
         if self.metrics_collector is not None:
-            self.metrics_collector.increment_linker_load_tokens(num_tokens, "prefetch")
             # The scheduler can pop the span several passes before admission.
             self._storage_prefetch_hit_remaining_by_reqid[request] = num_tokens
 

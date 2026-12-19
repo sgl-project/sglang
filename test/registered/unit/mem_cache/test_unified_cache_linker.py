@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
@@ -628,14 +629,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.lookup_futures[-1].set_result(list(backend.restorable))
             cache.linker.check_prefetch_events()
 
-    def _try_admission(self, cache, req, *, max_requests=1):
-        handle = req.cache_request_handle
-        assert cache.check_prefetch_progress(handle)
-        loaded, start = cache.pop_prefetch_loaded_span(handle)
-        if loaded:
-            req.storage_hit_length, req.storage_hit_start = loaded, start
-        req.init_next_round_input(cache)
-        adder = PrefillAdder(
+    def _prefill_adder(self, cache, *, max_requests=1, dllm_config=None):
+        return PrefillAdder(
             page_size=cache.page_size,
             tree_cache=cache,
             token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
@@ -644,7 +639,17 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             rem_input_tokens=32,
             rem_chunk_tokens=None,
             prefill_max_requests=max_requests,
+            dllm_config=dllm_config,
         )
+
+    def _try_admission(self, cache, req, *, max_requests=1):
+        handle = req.cache_request_handle
+        assert cache.check_prefetch_progress(handle)
+        loaded, start = cache.pop_prefetch_loaded_span(handle)
+        if loaded:
+            req.storage_hit_length, req.storage_hit_start = loaded, start
+        req.init_next_round_input(cache)
+        adder = self._prefill_adder(cache, max_requests=max_requests)
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
         if adder.can_run_list:
             cache.unlock(req.lock)
@@ -723,6 +728,36 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 admission = metrics.linker_prefetch_admission_tokens
                 assert metrics.value(admission, outcome="covered") == 0
                 assert metrics.value(admission, outcome="uncovered") == 0
+
+    def test_dllm_prefetch_publishes_without_pending_admission(self):
+        """dLLM staging never consumes a queued prefetch span or settles coverage."""
+        metrics = _RecordingRadixCacheMetrics()
+        cache, backend, req, allocator = self._fixture(metrics=metrics)
+        req.init_diffusion_llm(
+            DllmConfig(
+                algorithm="LowConfidence",
+                algorithm_config={},
+                block_size=2,
+                mask_id=99,
+                max_running_requests=1,
+            )
+        )
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        adder = self._prefill_adder(cache, dllm_config=req.dllm_config)
+        adder.add_dllm_staging_req(req)
+
+        assert adder.can_run_list == [req]
+        assert self._match(cache, req).device_prefix_len == 6
+        assert metrics.value(metrics.linker_load_tokens, mode="prefetch") == 6
+        assert metrics.value(metrics.linker_prefetch_requests, outcome="published") == 1
+        assert not cache._storage_prefetch_hit_remaining_by_reqid
+        assert cache.pop_prefetch_loaded_span(req.cache_request_handle) == (0, None)
+        admission = metrics.linker_prefetch_admission_tokens
+        assert metrics.value(admission, outcome="covered") == 0
+        assert metrics.value(admission, outcome="uncovered") == 0
+        self._assert_balanced(cache, allocator)
 
     def test_prefetch_lookup_is_non_blocking_and_allocates_only_after_hit(self):
         cache, backend, req, allocator = self._fixture()

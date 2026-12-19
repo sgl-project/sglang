@@ -1192,7 +1192,11 @@ class UnifiedCacheLinkerWrapper:
             self.cache.session_refs.register_session_ref(
                 state.req, inserted.last_device_node
             )
-            self.cache.record_linker_prefetch_publication(request, start, len(full))
+            if self.metrics is not None:
+                self.metrics.increment_linker_load_tokens(len(full), "prefetch")
+            # dLLM staging neither pops the span nor settles prefill admission.
+            if not state.req.is_dllm():
+                self.cache.track_linker_prefetch_admission(request, start, len(full))
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
 

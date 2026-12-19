@@ -2903,7 +2903,8 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             name="sglang:linker_prefetch_admission_tokens_total",
             documentation="Published linker prefetch tokens inside (covered) or "
             "outside (uncovered) the cached prefix at first prefill admission. "
-            "Excludes requests cancelled before admission and retracted attempts.",
+            "Excludes dLLM requests, cancellations before admission and "
+            "retracted attempts.",
             labelnames=list(labels.keys()) + ["outcome"],
         )
         for outcome in ("covered", "uncovered"):
