@@ -112,8 +112,11 @@ class InternlmDetector(BaseFormatDetector):
                         parameters = {}
 
                     logger.info(
-                        f"[InternLM Tool Call] Parsed tool call #{idx + 1}: name={name}, "
-                        f"parameters={json.dumps(parameters, ensure_ascii=False)}"
+                        "[InternLM Tool Call] Parsed tool call #%d: "
+                        "name=%s, num_args=%d",
+                        idx + 1,
+                        name,
+                        len(parameters) if isinstance(parameters, dict) else 0,
                     )
 
                     # Validate tool name
