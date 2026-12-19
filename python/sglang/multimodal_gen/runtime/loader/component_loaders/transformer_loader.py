@@ -39,6 +39,7 @@ from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
 )
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     TransformerQuantLoadSpec,
+    is_streamable_online_quant_config,
     resolve_transformer_checkpoint_files,
     resolve_transformer_gguf_to_load,
     resolve_transformer_quant_load_spec,
@@ -552,9 +553,17 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             )
 
         local_torch_device = get_local_torch_device()
+        stream_online_quant_device = (
+            local_torch_device
+            if (
+                not use_fsdp and is_streamable_online_quant_config(runtime_quant_config)
+            )
+            else None
+        )
         layerwise_postprocess_device = None
         if (
-            component_starts_on_cpu
+            stream_online_quant_device is None
+            and component_starts_on_cpu
             and not use_fsdp
             and local_torch_device.type == "cuda"
             and runtime_quant_config is not None
@@ -580,6 +589,7 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                     or quant_spec.is_convrot_int8
                     or quant_spec.is_serialized_kitchen_w4a8
                     or layerwise_postprocess_device is not None
+                    or stream_online_quant_device is not None
                 ),
             )
         )
@@ -595,6 +605,7 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             needs_device_weight_postprocess=quant_spec.needs_device_weight_postprocess,
             component_starts_on_cpu=component_starts_on_cpu,
             layerwise_postprocess_device=layerwise_postprocess_device,
+            stream_online_quant_device=stream_online_quant_device,
             load_full_state_dict_on_device=direct_gpu_weight_loading,
             mps_layerwise_cpu_staging=bool(
                 cpu_offload_flag and current_platform.is_mps()
