@@ -12,6 +12,7 @@ import contextlib
 import copy
 import enum
 import functools
+import logging
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
@@ -27,6 +28,15 @@ from sglang.srt.layers.attention.linear.selection import (
     select_linear_attn_backends,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnBackends
+from sglang.srt.layers.moe.planner.facts import (
+    MoeLaunch,
+    MoeModelFacts,
+    MoePlatformFacts,
+)
+from sglang.srt.layers.moe.planner.selection import (
+    MoeExecutionPlan,
+    select_moe_execution_plan,
+)
 from sglang.srt.layers.moe.utils import (
     MoeBackends,
     draft_build_moe_backends,
@@ -37,6 +47,8 @@ from sglang.srt.layers.moe.utils import (
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
 
 
 class ModelRole(enum.Enum):
@@ -59,6 +71,9 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     linear_attn_facts: Optional[LinearAttnModelFacts] = None
     # The MoE choices the model's layers are built with.
     moe_backends: Optional[MoeBackends] = None
+    # Declarative MoE execution, layout, and capacity plan resolved in shadow
+    # mode (None for dense models or when MoE model facts are unavailable).
+    moe_plan: Optional[MoeExecutionPlan] = None
     # The model's shared-expert layout, decided under those MoE choices.
     shared_experts: Optional[SharedExpertsConfig] = None
     # This model's resolved quantization method, bound as
@@ -137,12 +152,45 @@ def _with_moe_and_layout(
     role: ModelRole, model_config: ModelConfig, entry: ModelExecutionConfig
 ) -> ModelExecutionConfig:
     moe_backends = build_moe_backends(role)
+    moe_plan = _resolve_shadow_moe_plan(role, model_config, moe_backends)
     return msgspec.structs.replace(
         entry,
         moe_backends=moe_backends,
+        moe_plan=moe_plan,
         shared_experts=resolve_role_shared_experts(role, model_config, moe_backends),
         quantization=model_config.quantization,
     )
+
+
+def _resolve_shadow_moe_plan(
+    role: ModelRole, model_config: ModelConfig, moe_backends: MoeBackends
+) -> Optional[MoeExecutionPlan]:
+    """Resolve a declarative MoE execution plan in read-only shadow mode.
+
+    Returns None for dense models or test stand-ins without MoE geometry, and
+    never alters ``moe_backends`` or ``shared_experts``.
+    """
+    try:
+        model_facts = MoeModelFacts.from_model_config(
+            model_config, is_draft=(role is ModelRole.DRAFT)
+        )
+        if model_facts is None:
+            return None
+        launch = MoeLaunch.from_published(moe_backends=moe_backends)
+        platform = MoePlatformFacts.probe()
+        return select_moe_execution_plan(
+            launch=launch,
+            model_facts=model_facts,
+            platform_facts=platform,
+            resolved_backends=moe_backends,
+        )
+    except Exception:
+        logger.debug(
+            "Skipping shadow MoE execution plan for role=%s",
+            role.value,
+            exc_info=True,
+        )
+        return None
 
 
 def resolve_role_shared_experts(
