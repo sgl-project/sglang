@@ -3296,9 +3296,10 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
         and not (is_dp_attention_enabled() and not _uses_ep_a2a())
-        # A prefill-CP extend gathers the MoE input over attention CP, so
-        # its output rows are not this rank's residual rows.
-        and get_parallel().attn_cp_size == 1
+        # A prefill-CP extend gathers the MoE input over attention CP only when
+        # MoE does not run on rank-local rows via an EP all-to-all backend
+        # (e.g. MegaMoE EP over CP consumes this rank's CP-local rows directly).
+        and (get_parallel().attn_cp_size == 1 or _uses_ep_a2a())
     )
 
 
