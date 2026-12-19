@@ -39,11 +39,12 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
 from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultiModalProcessorOutput,
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -1062,6 +1063,76 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions = mrope_positions.squeeze(1)
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
+    def _load_separate_image_embeddings(self, input_ids, images):
+        """Check each image against its span in the already expanded prompt."""
+        token_id = self.mm_tokens.image_token_id
+        merge = self._spatial_merge_size
+        previous_end = -1
+        total_rows = 0
+        per_image = []
+        for image in images:
+            embeddings = image["precomputed_embeddings"]
+            offsets = image.get("offsets")
+            if (
+                image.get("modality", "image") not in ("image", "IMAGE", Modality.IMAGE)
+                or not isinstance(embeddings, torch.Tensor)
+                or embeddings.ndim != 2
+                or not isinstance(offsets, (list, tuple))
+                or len(offsets) != 1
+                or not isinstance(offsets[0], (list, tuple))
+                or len(offsets[0]) != 2
+            ):
+                raise ValueError(
+                    "Expected one image embedding matrix and one token span per item"
+                )
+            start, end = offsets[0]
+            rows = embeddings.shape[0]
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or not previous_end < start <= end < len(input_ids)
+                or end - start + 1 != rows
+                or input_ids[start : end + 1].count(token_id) != rows
+            ):
+                raise ValueError(
+                    "Image embedding rows must cover ordered, disjoint image token spans"
+                )
+            grid = image.get("image_grid_thw")
+            if grid is None:
+                raise ValueError("Expected one image_grid_thw per image")
+            grid = torch.as_tensor(grid)
+            if grid.shape not in ((3,), (1, 3)) or grid.dtype not in (
+                torch.int32,
+                torch.int64,
+            ):
+                raise ValueError("Expected one integer image_grid_thw per image")
+            t, h, w = grid.reshape(3).tolist()
+            if (
+                min(t, h, w) < 1
+                or h % merge
+                or w % merge
+                or t * (h // merge) * (w // merge) != rows
+            ):
+                raise ValueError("Image grid does not match embedding rows")
+            # Request-wide fields such as padded IDs cannot be attributed to one image.
+            per_image.append(
+                dict(
+                    format="processor_output",
+                    modality="image",
+                    precomputed_embeddings=embeddings,
+                    offsets=offsets,
+                    image_grid_thw=grid.reshape(1, 3),
+                    hash=image.get("hash"),
+                )
+            )
+            previous_end = end
+            total_rows += rows
+        if total_rows != input_ids.count(token_id):
+            raise ValueError("Every image token needs an embedding row")
+        return BaseMultiModalProcessorOutput(
+            input_text="", input_ids=input_ids, images=per_image
+        )
+
     async def _process_mm_data_uncached(
         self,
         image_data: List[Union[str, bytes]],
@@ -1071,13 +1142,29 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
-        base_output = await self.load_mm_data(
-            prompt=input_text,
-            image_data=image_data,
-            video_data=request_obj.video_data,
-            audio_data=request_obj.audio_data,
-            multimodal_tokens=self.mm_tokens,
+        separate_images = (
+            isinstance(input_text, list)
+            and isinstance(image_data, list)
+            and len(image_data) > 1
+            and not request_obj.video_data
+            and not request_obj.audio_data
+            and all(
+                self._get_preprocessed_input_format(item)
+                == MultimodalInputFormat.PROCESSOR_OUTPUT
+                and "precomputed_embeddings" in item
+                for item in image_data
+            )
         )
+        if separate_images:
+            base_output = self._load_separate_image_embeddings(input_text, image_data)
+        else:
+            base_output = await self.load_mm_data(
+                prompt=input_text,
+                image_data=image_data,
+                video_data=request_obj.video_data,
+                audio_data=request_obj.audio_data,
+                multimodal_tokens=self.mm_tokens,
+            )
         load_time = time.perf_counter()
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
@@ -1136,6 +1223,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             base_output, self.mm_tokens, **processor_kwargs
         )
 
+        if separate_images:
+            # Collect grids from all images instead of using the first dictionary.
+            ret = None
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
 
         audio_feature_lengths = None

@@ -160,6 +160,23 @@ print("Response using processor output:")
 print(out["text"])
 ```
 
+For an image-only request with the default Qwen-VL processor, an external encoder can supply each image's projected rows separately. Pass expanded prompt IDs and one dictionary per image in prompt order. Each inclusive span must cover exactly the image's rows and all image placeholders must be covered. SGLang uses each grid to compute positions.
+
+```python
+out = llm.generate(
+    input_ids=expanded_ids,
+    image_data=[
+        dict(
+            format="processor_output",
+            precomputed_embeddings=embedding,
+            offsets=[(start, end)],
+            image_grid_thw=grid,
+        )
+        for embedding, start, end, grid in encoded_images
+    ],
+)
+```
+
 ### Call with Precomputed Embeddings
 
 You can pre-calculate image features to avoid repeated visual encoding processes.
