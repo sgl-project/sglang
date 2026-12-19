@@ -172,6 +172,8 @@ class TileSchedulerArguments(ParamsBase):
     is_split_kv: cutlass.Constexpr[bool] = False
     head_swizzle: cutlass.Constexpr[bool] = False
     use_cluster_idx: cutlass.Constexpr[bool] = False
+    split_outer: cutlass.Constexpr[bool] = False
+    mWorklist: Optional[cute.Tensor] = None
 
 
 class SingleTileScheduler:
@@ -182,9 +184,11 @@ class SingleTileScheduler:
         num_batch: Int32
         num_splits: Int32
         num_splits_divmod: FastDivmodDivisor
+        num_head_divmod: FastDivmodDivisor
         is_split_kv: cutlass.Constexpr[bool] = False
         cluster_shape_mn: cutlass.Constexpr[Tuple[int, int]] = (1, 1)
         use_cluster_idx: cutlass.Constexpr[bool] = False
+        split_outer: cutlass.Constexpr[bool] = False
 
         @staticmethod
         def create(
@@ -196,9 +200,11 @@ class SingleTileScheduler:
                 args.num_batch,
                 args.num_splits,
                 FastDivmodDivisor(args.num_splits),
+                FastDivmodDivisor(args.num_head),
                 args.is_split_kv,
                 args.cluster_shape_mn,
                 args.use_cluster_idx,
+                args.split_outer,
             )
 
     def __init__(self, params: Params, blk_coord: cute.Coord, *, loc=None, ip=None):
@@ -250,6 +256,12 @@ class SingleTileScheduler:
             grid_x = params.num_block * params.cluster_shape_mn[0]
         else:
             grid_x = cute.round_up(params.num_block, params.cluster_shape_mn[0])
+        if const_expr(params.is_split_kv and params.split_outer):
+            return (
+                grid_x,
+                params.num_batch * params.num_head,
+                params.num_splits,
+            )
         return (
             grid_x,
             params.num_head * params.num_splits,
@@ -257,10 +269,17 @@ class SingleTileScheduler:
         )
 
     def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
-        block_idx, head_idx, batch_idx = self._blk_coord
+        block_idx, bidy, bidz = self._blk_coord
         if const_expr(self.params.is_split_kv):
-            head_idx, split_idx = divmod(head_idx, self.params.num_splits_divmod)
+            if const_expr(self.params.split_outer):
+                batch_idx, head_idx = divmod(bidy, self.params.num_head_divmod)
+                split_idx = bidz
+            else:
+                head_idx, split_idx = divmod(bidy, self.params.num_splits_divmod)
+                batch_idx = bidz
         else:
+            head_idx = bidy
+            batch_idx = bidz
             split_idx = Int32(0)
         return WorkTileInfo(
             (block_idx, head_idx, batch_idx, split_idx),
@@ -404,6 +423,151 @@ class StaticPersistentTileScheduler:
             obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
             values = values[n_items:]
         return StaticPersistentTileScheduler(*(tuple(obj_list)), loc=self._loc)
+
+
+class CompactSplitPersistentTileScheduler:
+    """Persistent SM-resident scheduler over a GPU-built compact split worklist."""
+
+    class Params(ParamsBase):
+        def __init__(self, mWorklist: cute.Tensor, max_work: Int32):
+            self.mWorklist = mWorklist
+            self.max_work = max_work
+
+        @staticmethod
+        def create(
+            args: TileSchedulerArguments, *, loc=None, ip=None
+        ) -> "CompactSplitPersistentTileScheduler.Params":
+            assert args.mWorklist is not None
+            max_work = args.num_batch * args.num_head * args.num_splits
+            return CompactSplitPersistentTileScheduler.Params(
+                args.mWorklist,
+                max_work,
+            )
+
+        def __extract_mlir_values__(self):
+            return cutlass.extract_mlir_values(
+                self.mWorklist
+            ) + cutlass.extract_mlir_values(self.max_work)
+
+        def __extract_mlir_attributes__(self):
+            return [ir.DictAttr.get({})] * len(self.__extract_mlir_values__())
+
+        def __new_from_mlir_values__(self, values):
+            n0 = len(cutlass.extract_mlir_values(self.mWorklist))
+            return CompactSplitPersistentTileScheduler.Params(
+                cutlass.new_from_mlir_values(self.mWorklist, values[:n0]),
+                cutlass.new_from_mlir_values(self.max_work, values[n0:]),
+            )
+
+    def __init__(
+        self,
+        params: Params,
+        wave: Int32,
+        bid: Int32,
+        grid_x: Int32,
+        total_work: Int32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        self.params = params
+        self._wave = wave
+        self._bid = bid
+        self._grid_x = grid_x
+        self._total_work = total_work
+        self._loc = loc
+        self._ip = ip
+
+    @staticmethod
+    def to_underlying_arguments(
+        args: TileSchedulerArguments,
+        *,
+        scheduling_mode: SchedulingMode = SchedulingMode.STATIC,
+        loc=None,
+        ip=None,
+    ) -> Params:
+        assert (
+            scheduling_mode == SchedulingMode.STATIC
+        ), f"CompactSplitPersistentTileScheduler only supports STATIC, got {scheduling_mode!r}"
+        return CompactSplitPersistentTileScheduler.Params.create(args, loc=loc, ip=ip)
+
+    @staticmethod
+    def create(
+        params: Params, clc: ClcState | None = None, *, loc=None, ip=None
+    ) -> "CompactSplitPersistentTileScheduler":
+        bid = cute.arch.block_idx()[0]
+        grid_x = cute.arch.grid_dim()[0]
+        total_work = params.mWorklist[Int32(0)]
+        return CompactSplitPersistentTileScheduler(
+            params, Int32(0), bid, grid_x, total_work, loc=loc, ip=ip
+        )
+
+    @staticmethod
+    def get_grid_shape(
+        params: Params,
+        *,
+        loc=None,
+        ip=None,
+    ) -> Tuple[Int32, Int32, Int32]:
+        hardware_info = cutlass.utils.HardwareInfo()
+        sm_count = hardware_info.get_device_multiprocessor_count()
+        grid_x = cutlass.min(sm_count, params.max_work)
+        return (grid_x, Int32(1), Int32(1))
+
+    def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
+        odd = self._wave & Int32(1)
+        offset = self._bid + odd * (
+            self._grid_x - Int32(1) - Int32(2) * self._bid
+        )
+        idx = self._wave * self._grid_x + offset
+        is_valid = idx < self._total_work
+        last_valid = cutlass.max(self._total_work - Int32(1), Int32(0))
+        safe_idx = dsl_min(idx, last_valid)
+        packed = self.params.mWorklist[Int32(1) + safe_idx]
+        batch_idx = packed >> Int32(16)
+        head_idx = (packed >> Int32(8)) & Int32(255)
+        split_idx = packed & Int32(255)
+        return WorkTileInfo(
+            (Int32(0), head_idx, batch_idx, split_idx),
+            is_valid,
+        )
+
+    def initial_work_tile_info(self, *, loc=None, ip=None):
+        return self.get_current_work(loc=loc, ip=ip)
+
+    def prefetch_next_work(self, *, loc=None, ip=None):
+        pass
+
+    def advance_to_next_work(self, *, loc=None, ip=None):
+        self._wave += Int32(1)
+        return self.get_current_work()
+
+    def producer_tail(self, *, loc=None, ip=None):
+        pass
+
+    def __extract_mlir_values__(self):
+        values, self._values_pos = [], []
+        for obj in [
+            self.params,
+            self._wave,
+            self._bid,
+            self._grid_x,
+            self._total_work,
+        ]:
+            obj_values = cutlass.extract_mlir_values(obj)
+            values += obj_values
+            self._values_pos.append(len(obj_values))
+        return values
+
+    def __new_from_mlir_values__(self, values):
+        obj_list = []
+        for obj, n_items in zip(
+            [self.params, self._wave, self._bid, self._grid_x, self._total_work],
+            self._values_pos,
+        ):
+            obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
+            values = values[n_items:]
+        return CompactSplitPersistentTileScheduler(*(tuple(obj_list)), loc=self._loc)
 
 
 class SingleTileLPTScheduler:

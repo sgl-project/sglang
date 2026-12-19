@@ -66,6 +66,7 @@ class FlashAttentionForwardBase:
         has_aux_tensors: bool = False,
         q_subtile_factor: int | None = None,
         is_split_kv: bool = False,
+        seqlen_k_per_split: Optional[int] = None,
     ):
         """Initializes the configuration for a flash attention kernel.
 
@@ -112,6 +113,13 @@ class FlashAttentionForwardBase:
         self.num_stages = num_stages
         self.q_subtile_factor = q_subtile_factor
         self.is_split_kv = is_split_kv
+        if seqlen_k_per_split is not None:
+            assert (
+                seqlen_k_per_split > 0 and seqlen_k_per_split % tile_n == 0
+            ), f"seqlen_k_per_split ({seqlen_k_per_split}) must be a positive multiple of tile_n ({tile_n})"
+            self.num_n_blocks_per_split: Optional[int] = seqlen_k_per_split // tile_n
+        else:
+            self.num_n_blocks_per_split = None
         self.Q_in_regs = Q_in_regs
         self.score_mod = score_mod
         self.mask_mod = mask_mod

@@ -80,23 +80,29 @@ def flash_attn_gqa_512(
         v.shape[-1],
         use_cpasync,
         tuple(
-            (t.ndim, t.dtype, tuple(s if s in (0, 1) else 2 for s in t.stride()))
-            if isinstance(t, torch.Tensor)
-            else t
+            (
+                (t.ndim, t.dtype, tuple(s if s in (0, 1) else 2 for s in t.stride()))
+                if isinstance(t, torch.Tensor)
+                else t
+            )
             for t in args
         ),
     )
     cache = _get_gqa_512_jit_cache()
     if key not in cache:
         compile_args = [
-            to_cute_tensor(
-                t,
-                assumed_align=4
-                if t.dtype in (torch.int32, torch.int64, torch.float32)
-                else 16,
+            (
+                to_cute_tensor(
+                    t,
+                    assumed_align=(
+                        4
+                        if t.dtype in (torch.int32, torch.int64, torch.float32)
+                        else 16
+                    ),
+                )
+                if isinstance(t, torch.Tensor)
+                else t
             )
-            if isinstance(t, torch.Tensor)
-            else t
             for t in args
         ]
         kernel = FlashAttentionMLAForwardSm100(
@@ -230,6 +236,11 @@ def flash_attn_varlen_func(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    seqlen_k_per_split: Optional[int] = None,
+    num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
+    split_workspace: Optional[torch.Tensor] = None,
+    split_worklist: Optional[torch.Tensor] = None,
+    split_partials_out: Optional[list] = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -267,6 +278,12 @@ def flash_attn_varlen_func(
 
     if window_size == (-1, -1):
         window_size = (None, None)
+    else:
+        wl, wr = window_size
+        window_size = (
+            None if wl is not None and wl < 0 else wl,
+            None if wr is not None and wr < 0 else wr,
+        )
 
     # sf* = MXFP8 UE8M0 block scale factors (per-32-element), for the
     # block-scaled QK^T / V-dequant path. *_descale = the legacy per-tensor
@@ -299,6 +316,12 @@ def flash_attn_varlen_func(
     # The kernel writes into out, except where it pads MLA heads: its output
     # then has more heads than out, and the result is a new tensor.
     out_kwargs = {"out": out} if out is not None and mla_head_padding is None else {}
+    if split_workspace is not None:
+        out_kwargs["split_workspace"] = split_workspace
+    if split_worklist is not None:
+        out_kwargs["split_worklist"] = split_worklist
+    if split_partials_out is not None:
+        out_kwargs["split_partials_out"] = split_partials_out
     result = _flash_attn_varlen_func(
         q=q,
         k=k,
@@ -317,6 +340,8 @@ def flash_attn_varlen_func(
         window_size=window_size,
         learnable_sink=learnable_sink,
         num_splits=num_splits,
+        seqlen_k_per_split=seqlen_k_per_split,
+        num_splits_dynamic_ptr=num_splits_dynamic_ptr,
         pack_gqa=pack_gqa,
         mask_mod=mask_mod,
         score_mod=score_mod,
@@ -379,6 +404,12 @@ def flash_attn_with_kvcache(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    seqlen_k_per_split: Optional[int] = None,
+    num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
+    split_workspace: Optional[torch.Tensor] = None,
+    split_worklist: Optional[torch.Tensor] = None,
+    split_partials_out: Optional[list] = None,
+    max_seqlen_k: Optional[int] = None,
     **_: object,
 ):
     if k is not None or v is not None:
@@ -402,12 +433,15 @@ def flash_attn_with_kvcache(
         cu_seqlens_q=cu_seqlens_q,
         seqused_k=cache_seqlens,
         max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
         page_table=page_table,
         softmax_scale=softmax_scale,
         causal=causal,
         softcap=softcap if softcap != 0.0 else None,
         window_size=window_size,
         num_splits=num_splits,
+        seqlen_k_per_split=seqlen_k_per_split,
+        num_splits_dynamic_ptr=num_splits_dynamic_ptr,
         pack_gqa=pack_gqa,
         learnable_sink=sinks,
         mask_mod=mask_mod,
@@ -424,6 +458,9 @@ def flash_attn_with_kvcache(
         rel_bias_prep_cache=rel_bias_prep_cache,
         return_softmax_lse=True,
         out=out,
+        split_workspace=split_workspace,
+        split_worklist=split_worklist,
+        split_partials_out=split_partials_out,
     )
 
     if return_softmax_lse:
@@ -469,3 +506,35 @@ def make_image_mask_mod(window_left: int = -1):
 
     image_mask.__vec_size__ = 1
     return image_mask
+
+
+@cache
+def make_tidar_swa_prefix_mask_mod(window_left: int):
+    """Left-bounded sliding-window prefix mask using per-query position offsets.
+
+    aux_tensors contains a single 1-D int32 tensor ``pos_offsets`` of shape
+    ``(W_REQ,)`` giving each query token's logical offset past ``seqlen_k``.
+    """
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32
+
+    from sglang.kernels.ops.attention.flash_attn.cute.utils import (
+        scalar_to_ssa,
+        ssa_to_scalar,
+    )
+
+    @cute.jit
+    def tidar_swa_prefix_mask(
+        batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+    ):
+        (pos_offsets,) = aux_tensors
+        local_q = cutlass.max(
+            cutlass.min(ssa_to_scalar(q_idx), seqlen_info.seqlen_q - 1),
+            Int32(0),
+        )
+        q_pos = seqlen_info.seqlen_k + pos_offsets[local_q]
+        return kv_idx >= scalar_to_ssa(q_pos - window_left, Int32)
+
+    tidar_swa_prefix_mask.__vec_size__ = 1
+    return tidar_swa_prefix_mask
