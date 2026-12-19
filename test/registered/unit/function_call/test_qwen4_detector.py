@@ -348,6 +348,54 @@ OUTPUTS = {
         [("ping", {}), ("test_fn", {"s": "x"})],
         MALFORMED,
     ),
+    # `</function>\n</tool_call>` inside a value, not at the start of a line,
+    # is part of the value: only closing lines that start their own line end
+    # the call.
+    "call_end_lines_mid_line_inside_value": (
+        _call(
+            "write_file",
+            path="a.md",
+            content="Example: </function>\n</tool_call> ends the example.",
+        ),
+        "",
+        [
+            (
+                "write_file",
+                {
+                    "path": "a.md",
+                    "content": "Example: </function>\n</tool_call> ends the example.",
+                },
+            )
+        ],
+        None,
+    ),
+    "call_end_lines_mid_line_inside_value_crlf": (
+        "<tool_call>\r\n<function=test_fn>\r\n<parameter=s>\r\n"
+        "Example: </function>\r\n</tool_call> ends the example.\r\n"
+        "</parameter>\r\n</function>\r\n</tool_call>",
+        "",
+        [
+            (
+                "test_fn",
+                {"s": "Example: </function>\n</tool_call> ends the example."},
+            )
+        ],
+        None,
+    ),
+    "call_end_lines_mid_line_inside_value_then_another_call": (
+        _call("test_fn", s="a </function>\n</tool_call> b") + _call("ping"),
+        "",
+        [("test_fn", {"s": "a </function>\n</tool_call> b"}), ("ping", {})],
+        None,
+    ),
+    # Control: closing lines that start their own line still end the call,
+    # also when text follows </tool_call> on the same line.
+    "call_end_lines_at_line_start_followed_by_text": (
+        _call("test_fn", s="hello") + " tail",
+        " tail",
+        [("test_fn", {"s": "hello"})],
+        None,
+    ),
 }
 
 
