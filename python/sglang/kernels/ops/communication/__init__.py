@@ -12,6 +12,13 @@ from sglang.kernels.spec import KernelBackend
 
 __all__ = []
 
+register_op(
+    "communication.dspark_sharded_accept",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    target="sglang.kernels.ops.communication.dspark_sharded_accept:accept_sampling_sharded",
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (

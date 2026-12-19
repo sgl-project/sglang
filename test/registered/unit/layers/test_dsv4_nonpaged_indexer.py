@@ -435,6 +435,7 @@ class TestChunkedPagedDecode(CustomTestCase):
             rows_per_request=1,
             row_chunks=lambda: list(zip(self.chunks, self.plans)),
             deep_gemm_indices=None,
+            use_bq6_mqa=False,
         )
         inputs = DecodeInputs(
             indexer=None,

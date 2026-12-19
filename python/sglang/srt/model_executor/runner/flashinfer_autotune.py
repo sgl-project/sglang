@@ -790,11 +790,26 @@ def maybe_flashinfer_autotune_speculative_draft(
         return
 
     def run_and_reset():
+        if envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.get():
+            from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+            if isinstance(mr.model, DeepseekV4ForCausalLMDSpark):
+                decode_bs = get_exec().graph.cuda_graph_config.decode.bs
+                decode_tokens = (max(decode_bs) if decode_bs else 1) * max(
+                    1, max_speculative_num_draft_tokens()
+                )
+                prefill_tokens = (
+                    max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+                )
+                mr.model.autotune_draft_mxfp8_kernels(
+                    max(prefill_tokens, decode_tokens), dtype=mr.dtype
+                )
         forward_fn()
         if post_warmup_hook is not None:
             post_warmup_hook()
 
     run_flashinfer_autotune_forward(mr, run_and_reset, run_lm_head=run_lm_head)
+    torch.cuda.empty_cache()
     tuned_phases.add(phase_key)
 
 

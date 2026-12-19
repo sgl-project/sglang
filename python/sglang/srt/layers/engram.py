@@ -1979,18 +1979,15 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
 
-    def forward(
+    def lookup_kv(
         self,
         x: torch.Tensor,
         hash_ids: torch.Tensor,
         forward_batch: Optional[ForwardBatch] = None,
         *,
-        input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
-        gate_basis: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+    ) -> Optional[torch.Tensor]:
+        """Run embedding lookup and wkv projection; returns None for empty batches."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -2007,10 +2004,32 @@ class Engram(nn.Module):
         if x.shape[0] == 0:
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
+            return None
+        return self.project(emb)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        hash_ids: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+        *,
+        input_ids: torch.Tensor,
+        cp_all_tokens: bool = False,
+        gate_basis: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
+        layer."""
+        kv = self.lookup_kv(
+            x,
+            hash_ids,
+            forward_batch,
+            cp_all_tokens=cp_all_tokens,
+        )
+        if kv is None:
             return x
         return self.gate(
             x,
-            self.project(emb),
+            kv,
             input_ids=input_ids,
             gate_basis=gate_basis,
         )

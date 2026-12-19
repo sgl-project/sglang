@@ -245,15 +245,20 @@ class NonCudaDecoderMixin:
         )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:
+            accepts_mxfp8 = self._next_layer.self_attn.accepts_mxfp8_swizzled_input()
             self.next_boundary = mhc.make_boundary(
                 self._next_layer.input_layernorm,
-                accepts_mxfp8=self._next_layer.self_attn.accepts_mxfp8_swizzled_input(),
+                accepts_mxfp8=accepts_mxfp8,
                 hc=self._next_layer.attn_hc,
                 accepts_mxfp8_deepgemm=self._next_layer.self_attn.accepts_deepgemm_mxfp8_input(),
+                skip_bf16_output=(
+                    accepts_mxfp8
+                    and not self._next_layer.self_attn.needs_bf16_input_with_mxfp8()
+                ),
             )
         # Built once, but Mega-mHC reads `extend` per step.
         self._extend_boundaries = tuple(
-            None if b is None else b._replace(extend=True)
+            None if b is None else b._replace(extend=True, skip_bf16_output=False)
             for b in (self.local_boundary, self.next_boundary)
         )
 

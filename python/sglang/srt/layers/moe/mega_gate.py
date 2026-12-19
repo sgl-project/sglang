@@ -81,13 +81,19 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
-def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
+def should_use_mega_gate(
+    moe,
+    hidden_states: torch.Tensor,
+    forward_batch,
+    max_rows: Optional[int] = None,
+) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
         return False
     # Prefill, decode and verify; draft extend keeps the regular router.
     mode = forward_batch.forward_mode
     # The routing and the Mega-mHC input go to MegaMoE's buffer, sized to its token cap.
-    max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if max_rows is None:
+        max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     return (
         (mode.is_decode() or mode.is_extend())
         and moe.mega_gate_supported

@@ -181,6 +181,7 @@ def deep_gemm_fp4_paged_mqa_logits(
     deep_gemm_metadata,
     max_seq_len: int,
     indices: Optional[torch.Tensor] = None,
+    use_bq6: bool = False,
 ) -> torch.Tensor:
     """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one.
 
@@ -188,6 +189,19 @@ def deep_gemm_fp4_paged_mqa_logits(
     :func:`deep_gemm_paged_varlen`) the rows are varlen tokens with per-row
     ``seq_lens`` / ``page_table`` and ``deep_gemm_metadata`` was built with the
     same ``indices``; without, the 0.2.3-style call."""
+    if use_bq6 and indices is not None:
+        from .paged_mqa_logits_bq6 import sm100_fp4_paged_mqa_logits_bq6
+
+        return sm100_fp4_paged_mqa_logits_bq6(
+            q_fp4,
+            k_cache,
+            weights.to(index_weights_dtype()),
+            seq_lens,
+            page_table,
+            deep_gemm_metadata,
+            max_seq_len,
+            indices,
+        )
     from deep_gemm import fp8_fp4_paged_mqa_logits
 
     sl = seq_lens.to(torch.int32)

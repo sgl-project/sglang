@@ -320,10 +320,11 @@ def test_deepgemm_prenorm_dual_matches_two_calls(num_tokens):
         assert torch.equal(a, b)
 
 
-@pytest.mark.parametrize("num_tokens", [32, 33, 256, 257, 4095, 4096])
+@pytest.mark.parametrize("num_tokens", [32, 33, 256, 257, 2048, 2049, 4095, 4096])
 def test_blackwell_compensated_mhc(num_tokens):
-    """Blackwell takes the BF16x3 projection up to 256 rows (not on SM107) and
-    for 4096-65536 rows, and the DeepGEMM projection in between."""
+    """Blackwell takes the BF16x3 projection up to 256 rows (2048 on SM103 with
+    SM103 mHC mix enabled; not on SM107) and for 4096-65536 rows, and the
+    DeepGEMM projection in between."""
     from unittest.mock import patch
 
     from sglang.srt.environ import envs
@@ -333,7 +334,14 @@ def test_blackwell_compensated_mhc(num_tokens):
 
     if not is_sm100_supported():
         pytest.skip("Blackwell compensated mHC dispatch")
-    bf16x3 = num_tokens >= 4096 or (num_tokens <= 256 and get_device_sm() != 107)
+    decode_max_m = (
+        2048
+        if get_device_sm() == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        else 256
+    )
+    bf16x3 = num_tokens >= 4096 or (
+        num_tokens <= decode_max_m and get_device_sm() != 107
+    )
     unused = (
         "hc_mix_stats_sinkhorn_deepgemm" if bf16x3 else "hc_mix_stats_sinkhorn_bf16x3"
     )
