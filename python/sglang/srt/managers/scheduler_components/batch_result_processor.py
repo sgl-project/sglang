@@ -573,6 +573,8 @@ class SchedulerBatchResultProcessor:
                         req.kv.commit_decode(1)
                     if req.finished():
                         if discard_finish_reason is None:
+                            if not self._mamba_can_cache_finished_req(req, result, i):
+                                req.skip_radix_cache_insert = True
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
                         if batch.decoding_reqs and req in batch.decoding_reqs:
@@ -1906,8 +1908,7 @@ class SchedulerBatchResultProcessor:
         self, req: Req, result: GenerationBatchResult, i: int
     ) -> bool:
         if (
-            result.num_correct_drafts_per_req_cpu is None
-            or req.kv.mamba_ping_pong_track_buffer is not None
+            req.kv.mamba_ping_pong_track_buffer is not None
             or not self.tree_cache.supports_mamba()
             or self.tree_cache.request_mamba_only
         ):
@@ -1917,7 +1918,7 @@ class SchedulerBatchResultProcessor:
         if req.owned_kv_len() != req.kv.kv_committed_len:
             return False
 
-        if req.grammar is None:
+        if result.num_correct_drafts_per_req_cpu is None or req.grammar is None:
             return True
 
         num_verified = (

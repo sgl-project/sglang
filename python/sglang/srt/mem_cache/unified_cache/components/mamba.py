@@ -1071,6 +1071,16 @@ class MambaComponent(TreeComponent):
                     sub_pool=sub_pool, slot=req.kv.mamba_pool_idx
                 )
                 cache_len -= replay_lag
+            # no_buffer donates the live recurrent state advanced to
+            # kv_committed_len, which cannot be paired with a shorter key
+            # (e.g. --strip-thinking-cache or prompt-only PD decode caching).
+            if (
+                is_finished
+                and req.bidir_prefix_len < 0
+                and req.kv.kv_committed_len > 0
+                and token_ids_len != req.kv.kv_committed_len
+            ):
+                return 0
             # ReplaySSM advances conv on decode; lag leaves conv ahead of temporal.
             if req.bidir_prefix_len >= 0 and (
                 replay_lag > 0 or cache_len > token_ids_len
