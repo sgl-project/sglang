@@ -5299,23 +5299,28 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode != "decode"
         )
 
+    def _write_back_wait_streams(self) -> tuple:
+        """The streams that wait on a stream-fenced copy: the forward stream (and
+        through it the load stream), and the current stream when needed."""
+        cc = self.cache_controller
+        # Without overlap the forward and state copies run on the current stream.
+        # Frees that act at once take effect on the current stream too.
+        if (
+            cc.forward_on_fence_stream
+            and not self.token_to_kv_pool_allocator.frees_act_at_once
+        ):
+            return (cc.write_fence_stream,)
+        return (device_module.current_stream(), cc.write_fence_stream)
+
     def _fence_write_back_on_streams(self) -> None:
         """Submit queued write-backs and order the forward stream (and through it
         the load stream) behind them instead of blocking the host on the copies."""
         cc = self.cache_controller
         cc.start_writing()
-        # Without overlap the forward and state copies run on the current stream.
-        # Frees that act at once take effect on the current stream too.
-        current_stream = (
-            None
-            if cc.forward_on_fence_stream
-            and not self.token_to_kv_pool_allocator.frees_act_at_once
-            else device_module.current_stream()
-        )
+        streams = self._write_back_wait_streams()
         for ack in cc.ack_write_queue:
-            if current_stream is not None:
-                current_stream.wait_event(ack.finish_event)
-            cc.write_fence_stream.wait_event(ack.finish_event)
+            for stream in streams:
+                stream.wait_event(ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(ack_id)

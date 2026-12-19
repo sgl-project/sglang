@@ -341,14 +341,9 @@ class MambaComponent(TreeComponent):
         self._parked = keep
 
     def _host_waits_for_copy(self) -> bool:
-        controller = self.cache.cache_controller
-        # L3 storage and the linker read and write host slots from CPU threads, outside
-        # the streams that wait on the copy; without a forward stream nothing orders it.
-        return (
-            controller.write_fence_stream is None
-            or controller.enable_storage
-            or self.cache.linker is not None
-        )
+        # The write-back fence's rule: without it some reader or writer of the slots
+        # (a CPU thread, another stream) does not follow the streams that wait.
+        return not self.cache._can_fence_write_back_on_streams()
 
     def _backup_mamba_slot(
         self,
@@ -367,7 +362,6 @@ class MambaComponent(TreeComponent):
                 "transfer engine"
             )
         engine = controller.l2_transfer_engine
-        forward_stream = controller.write_fence_stream
         transfer = PoolTransfer(
             name=PoolName.MAMBA,
             host_indices=host_indices,
@@ -389,9 +383,11 @@ class MambaComponent(TreeComponent):
             done.synchronize()
             return done
         # Loads of the host slot, and the next forward of a request that keeps the
-        # slot, wait on the copy on the GPU; a parked slot is not handed out before.
+        # slot, wait on the copy on the GPU; a parked slot is freed only after its
+        # reap waits on the host, so no stream writes it earlier.
         if not parked:
-            forward_stream.wait_event(done)
+            for stream in self.cache._write_back_wait_streams():
+                stream.wait_event(done)
         engine.host_to_device_stream.wait_event(done)
         return done
 

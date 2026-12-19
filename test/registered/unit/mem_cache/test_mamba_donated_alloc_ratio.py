@@ -12,8 +12,9 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 
 import unittest
 from array import array
+from contextlib import ExitStack
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, call, patch
 
 import torch
 
@@ -933,15 +934,20 @@ def _host_only_component(*, enable_storage=False, linker=None, kv_storage=True):
         host_to_device_stream=SimpleNamespace(wait_event=Mock()),
         submit_device_to_host=Mock(return_value=SimpleNamespace(finish_event=done)),
     )
+    forward_stream = SimpleNamespace(wait_event=Mock())
     controller = SimpleNamespace(
         l2_transfer_engine=engine,
-        write_fence_stream=SimpleNamespace(wait_event=Mock()),
+        load_fence_stream=forward_stream,
+        write_fence_stream=forward_stream,
+        forward_on_fence_stream=True,
         _move_write_operation=lambda op: (None, None, op.pool_transfers),
         _l2_transfers=lambda host, device, pools: pools,
         enable_storage=enable_storage,
         kv_storage=SimpleNamespace(record_host_transfer=Mock()) if kv_storage else None,
     )
-    comp.cache = SimpleNamespace(cache_controller=controller, linker=linker)
+    cache.cache_controller = controller
+    cache.linker = linker
+    cache.enable_storage = enable_storage
     comp._mamba_pool_host = SimpleNamespace(alloc=lambda n: torch.tensor([7]))
     storage = SimpleNamespace(free_state_slots=Mock())
     comp._state = lambda: (storage, "state")
@@ -1008,6 +1014,67 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
                     done.synchronize.assert_called_once()
                     self.assertFalse(params.mamba_host_parked)
                     self.assertEqual(comp.parked_slot_count(), 0)
+
+    def test_the_host_waits_where_write_backs_cannot_fence_on_streams(self):
+        """The write-back fence's gate: under PD decode, a buffer pipeline, unified
+        memory or a load fence off the forward stream, stream waits miss a reader."""
+        from sglang.srt import runtime_context as rc
+
+        for case in ("pd_decode", "buffer_pipeline", "unified_memory", "load_fence"):
+            for finished, keep_idx in ((False, None), (True, 1)):
+                comp, controller, _, done, _ = _host_only_component()
+                with self.subTest(case=case, finished=finished), ExitStack() as stack:
+                    if case == "pd_decode":
+                        stack.enter_context(
+                            rc.get_disagg().override(disaggregation_mode="decode")
+                        )
+                    elif case == "unified_memory":
+                        stack.enter_context(
+                            rc.get_memory().override(enable_unified_memory=True)
+                        )
+                    elif case == "buffer_pipeline":
+                        comp.cache.buffer_pipeline = object()
+                    else:
+                        controller.load_fence_stream = SimpleNamespace()
+                    params = self._copy(comp, finished=finished, keep_idx=keep_idx)
+                    done.synchronize.assert_called_once()
+                    self.assertFalse(params.mamba_host_parked)
+                    self.assertEqual(comp.parked_slot_count(), 0)
+
+    def test_without_overlap_a_running_request_orders_the_current_stream(self):
+        """Without overlap the next forward writes a kept slot on the current stream,
+        so it waits on the copy too; a parked slot waits on the host at its reap."""
+        from sglang.srt.mem_cache import unified_radix_cache
+
+        for overlap in (True, False):
+            for finished, keep_idx, slot_waits in (
+                (False, None, True),  # the next forward writes the kept slot
+                (True, 1, False),  # parked: no stream writes it before its reap
+            ):
+                comp, controller, engine, done, _ = _host_only_component()
+                controller.forward_on_fence_stream = overlap
+                current = SimpleNamespace(wait_event=Mock())
+                with (
+                    self.subTest(overlap=overlap, finished=finished),
+                    patch.object(
+                        unified_radix_cache.device_module,
+                        "current_stream",
+                        return_value=current,
+                    ),
+                ):
+                    self._copy(comp, finished=finished, keep_idx=keep_idx)
+                    done.synchronize.assert_not_called()
+                    engine.host_to_device_stream.wait_event.assert_called_once_with(
+                        done
+                    )
+                    self.assertEqual(
+                        controller.write_fence_stream.wait_event.call_args_list,
+                        [call(done)] if slot_waits else [],
+                    )
+                    self.assertEqual(
+                        current.wait_event.call_args_list,
+                        [call(done)] if slot_waits and not overlap else [],
+                    )
 
     def test_an_unused_host_value_waits_for_its_copy_before_it_is_freed(self):
         comp, _, _, done, _ = _host_only_component()
