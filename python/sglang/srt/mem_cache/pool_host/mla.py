@@ -65,10 +65,12 @@ elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
         transfer_kv_all_layer_mla,
+        transfer_kv_all_layer_mla_lf_page_unified,
         transfer_kv_all_layer_mla_lf_pf,
         transfer_kv_direct,
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
+        transfer_kv_per_layer_mla_page_unified_lf,
         transfer_kv_per_layer_mla_pf_lf,
     )
 if _is_npu:
@@ -784,6 +786,21 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                             "transfer_kv_per_layer_mla_pf_lf", device_is_src=False
                         ),
                     )
+            elif self.layout == "page_unified" and _is_xpu:
+                transfer_kv_per_layer_mla_page_unified_lf(
+                    src=self.kv_buffer,
+                    dst=device_buffer,
+                    src_indices=host_indices,
+                    dst_indices=device_indices,
+                    layer_id=host_layer_id,
+                    num_layers=self.page_unified_layout.layer_num,
+                    page_size=self.page_size,
+                    row_bytes=self.page_unified_layout.group_bytes,
+                    **self._device_row_stride_kwargs(
+                        "transfer_kv_per_layer_mla_page_unified_lf",
+                        device_is_src=False,
+                    ),
+                )
             elif self.layout == "page_unified":
                 jit_transfer_hicache_one_layer_mla_page_unified_lf(
                     device_buffer,
@@ -1237,6 +1254,20 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                             "transfer_kv_all_layer_mla_lf_pf", device_is_src=True
                         ),
                     )
+            elif self.layout == "page_unified" and _is_xpu:
+                transfer_kv_all_layer_mla_lf_page_unified(
+                    src_layers=device_data_ptrs,
+                    dst=self.kv_buffer,
+                    src_pages=self._page_ids(device_indices),
+                    dst_pages=self._page_ids(host_indices),
+                    num_layers=self.page_unified_layout.layer_num,
+                    page_size=self.page_size,
+                    row_bytes=self.page_unified_layout.group_bytes,
+                    **self._device_row_stride_kwargs(
+                        "transfer_kv_all_layer_mla_lf_page_unified",
+                        device_is_src=True,
+                    ),
+                )
             elif self.layout == "page_unified":
                 jit_transfer_hicache_all_layer_mla_staged_lf_page_unified(
                     device_data_ptrs,

@@ -423,6 +423,24 @@ Unsupported features are refused at startup. If startup fails with
 With P/D disaggregation, DCP on XPU skips the DCP pack fast path: the pack
 kernel runs only on CUDA, so KV is transferred per token instead.
 
+## HiCache `page_unified` Host Layout on Intel XPU [Experimental]
+
+The `page_unified` HiCache host layout, which the unified L3 key scheme
+(`--hicache-storage-key-scheme unified`) requires, runs on Intel XPU for MHA and
+MLA models:
+
+```bash
+python -m sglang.launch_server --model-path <model> --device xpu \
+    --enable-hierarchical-cache --hicache-io-backend kernel \
+    --hicache-mem-layout page_unified
+```
+
+- The host-device copies run on the sgl-kernel-xpu `page_unified` transfer
+  kernels, which match the `page_first` kernels' bandwidth. A sglang-kernel-xpu
+  wheel without them refuses `page_unified` at startup.
+- Pages use the same byte order as on CUDA, so L3 objects written by XPU and CUDA
+  servers are interchangeable.
+
 ## Memory Saver (release/resume memory occupation) on Intel XPU [Experimental]
 
 SGLang can temporarily release most of the GPU memory it holds — model weights
