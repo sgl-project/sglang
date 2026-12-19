@@ -44,6 +44,7 @@ class Sm100ChunkHKernel:
         h_dtype: cutlass.Numeric = Float32,
         BT: int = 64,
         num_stages: int = 2,
+        store_final_state: bool = True,
     ) -> None:
         assert Hv % H == 0
         assert K_dim == V_dim == 128
@@ -55,6 +56,7 @@ class Sm100ChunkHKernel:
         self.h_dtype = h_dtype
         self.BT = BT
         self.num_stages = num_stages
+        self.store_final_state = store_final_state
         self.num_warps = 10
 
     @cute.jit
@@ -181,7 +183,8 @@ class Sm100ChunkHKernel:
             cpasync.prefetch_descriptor(W_tma_atom)
             cpasync.prefetch_descriptor(V_tma_atom)
             cpasync.prefetch_descriptor(K_tma_atom)
-            cpasync.prefetch_descriptor(HT_tma_atom)
+            if cutlass.const_expr(self.store_final_state):
+                cpasync.prefetch_descriptor(HT_tma_atom)
             cpasync.prefetch_descriptor(H_tma_atom)
             cpasync.prefetch_descriptor(V_new_tma_atom)
         cute.arch.sync_threads()
@@ -485,28 +488,31 @@ class Sm100ChunkHKernel:
             if warp_id_ == 0:
                 cute.arch.mbarrier_wait(vk_done_mbar + vk_stage_id, vk_parity)
             cute.arch.barrier(barrier_id=1, number_of_threads=128)
-            _tcgen05.fence_after_thread_sync()
+            if cutlass.const_expr(self.store_final_state):
+                _tcgen05.fence_after_thread_sync()
 
-            for i in cutlass.range_constexpr(K_dim // 32):
-                h_f32 = cute.make_rmem_tensor(32, Float32)
-                h_f32.store(_tcgen05.ld(warp_id_ * 32, vk_tmem + i * 32, "32x32b", 32))
+                for i in cutlass.range_constexpr(K_dim // 32):
+                    h_f32 = cute.make_rmem_tensor(32, Float32)
+                    h_f32.store(
+                        _tcgen05.ld(warp_id_ * 32, vk_tmem + i * 32, "32x32b", 32)
+                    )
 
-                if cutlass.const_expr(is_f32):
-                    cute.copy(cp_16B, h_f32, sH0[tid_, (None, i)])
+                    if cutlass.const_expr(is_f32):
+                        cute.copy(cp_16B, h_f32, sH0[tid_, (None, i)])
 
-                else:
-                    h_bf16 = cute.make_rmem_tensor(32, BFloat16)
-                    h_bf16.store(h_f32.load().to(BFloat16))
-                    sH0_dst = cute.local_tile(sH0[tid_, None], (32,), (i,))
-                    cute.copy(cp_16B, h_bf16, sH0_dst)
+                    else:
+                        h_bf16 = cute.make_rmem_tensor(32, BFloat16)
+                        h_bf16.store(h_f32.load().to(BFloat16))
+                        sH0_dst = cute.local_tile(sH0[tid_, None], (32,), (i,))
+                        cute.copy(cp_16B, h_bf16, sH0_dst)
 
-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
+                cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
-            if warp_id_ == 0:
-                ht_dst = tmaHT[state_slot, head_id, None, None]
-                simple_tma_copy(HT_tma_atom, sH0, ht_dst)
-                with cute.arch.elect_one():
-                    cute.arch.cp_async_bulk_commit_group()
+                if warp_id_ == 0:
+                    ht_dst = tmaHT[state_slot, head_id, None, None]
+                    simple_tma_copy(HT_tma_atom, sH0, ht_dst)
+                    with cute.arch.elect_one():
+                        cute.arch.cp_async_bulk_commit_group()
             if warp_id_ == 1:
                 _tcgen05.dealloc()
 
@@ -644,6 +650,7 @@ class Sm100ChunkHKernel:
         h_dtype: cutlass.Numeric = Float32,
         BT: int = 64,
         num_stages: int = 2,
+        store_final_state: bool = True,
     ):
         total_t = cute.sym_int()
         pad_t = cute.sym_int()
@@ -670,7 +677,16 @@ class Sm100ChunkHKernel:
         chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
         state_indices = make_fake_tensor(Int32, (num_sequences,), divisibility=1)
 
-        kernel = Sm100ChunkHKernel(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)
+        kernel = Sm100ChunkHKernel(
+            H,
+            Hv,
+            K_dim,
+            V_dim,
+            h_dtype,
+            BT,
+            num_stages,
+            store_final_state=store_final_state,
+        )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
             kernel,
@@ -704,12 +720,14 @@ def h_cutedsl(
     state_indices: torch.Tensor,
     BT: int = 64,
     num_stages: int = 2,
+    store_final_state: bool = True,
 ) -> None:
     """Compute H/V_new with the same argument order as the CUDA wrapper.
 
     ``h0``/``ht`` may be the full state pool; ``state_indices`` [N] int32 maps
     each sequence to its row, so state gather/scatter fuses into the kernel's
-    TMA load/store (no per-call state intermediates).
+    TMA load/store (no per-call state intermediates). When
+    ``store_final_state=False``, ``ht`` is never written.
     """
 
     _, H, K_dim = K.shape
@@ -718,7 +736,9 @@ def h_cutedsl(
         torch.bfloat16: BFloat16,
         torch.float32: Float32,
     }[h0.dtype]
-    Sm100ChunkHKernel.compile(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)(
+    Sm100ChunkHKernel.compile(
+        H, Hv, K_dim, V_dim, h_dtype, BT, num_stages, store_final_state
+    )(
         K,
         V,
         W,

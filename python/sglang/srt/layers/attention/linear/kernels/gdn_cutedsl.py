@@ -120,6 +120,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        inplace_update: bool = True,
         **kwargs,
     ) -> tuple:
         head_k_dim = k.shape[-1]
@@ -138,8 +139,8 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         cu_seqlens = query_start_loc.to(torch.int32)
 
         # Pool state I/O is fused into the h kernel's TMA load/store: pass the
-        # pool + per-seq slots and the kernel reads h0/writes ht in place at
-        # those rows (no gather/scatter kernels, no [N, Hv, V, K] intermediates).
+        # pool + per-seq slots and the kernel reads h0 (and writes ht in place
+        # unless inplace_update=False for read-only SSM borrowing).
         ssm_cache_indices = state_pool_indices(cache_indices, dtype=torch.int32)
 
         chunk_indices, chunk_offsets = self._prepare_meta_fn(
@@ -157,6 +158,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             initial_state_indices=ssm_cache_indices,
+            inplace_update=inplace_update,
         )
 
         # Match Triton extend interface: (output, last_recurrent_state, h).
