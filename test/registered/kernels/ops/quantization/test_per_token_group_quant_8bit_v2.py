@@ -176,6 +176,36 @@ def test_v2_jit_masked_matches_aot(num_experts, hidden, tokens_pad):
     assert torch.equal(x_s, s_ref), "masked scales differ"
 
 
+@pytest.mark.parametrize("hidden", [7168])
+def test_v2_flat_offsets_past_int32(hidden):
+    """Row-major fp32 UE8M0 scales (the flat v2 path). For rows whose group start
+    element is >= 2**31, the fp8 codes and scales must match the same rows
+    quantized on their own."""
+    # First row with a group starting at element >= 2**31, plus one more row.
+    num_tokens = 2**31 // hidden + 2
+    need = num_tokens * hidden * 3 + (1 << 30)  # bf16 input + fp8 output + headroom
+    if torch.cuda.mem_get_info()[0] < need:
+        pytest.skip(f"needs {need / 2**30:.1f} GiB free GPU memory")
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+
+    def quant(a):
+        q = torch.empty(a.shape, device="cuda", dtype=fp8_dtype)
+        s = torch.empty(a.shape[0], a.shape[1] // G, device="cuda", dtype=torch.float32)
+        per_token_group_quant_8bit_v2(a, q, s, G, scale_ue8m0=True)
+        return q, s
+
+    x_q, x_s = quant(x)
+    tail = 3
+    q_ref, s_ref = quant(x[-tail:].clone())
+    torch.cuda.synchronize()
+
+    assert torch.equal(x_q[-tail:].view(torch.int8), q_ref.view(torch.int8)), (
+        "fp8 codes differ past 2**31 elements"
+    )
+    assert torch.equal(x_s[-tail:], s_ref), "scales differ past 2**31 elements"
+
+
 if __name__ == "__main__":
     import sys
 
