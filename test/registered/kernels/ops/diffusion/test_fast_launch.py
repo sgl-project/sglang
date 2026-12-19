@@ -46,6 +46,9 @@ from sglang.kernels.ops.diffusion.norm.zimage_qk_rmsnorm_triton import (
 from sglang.kernels.ops.diffusion.rope.flux2_qknorm_rope_triton import (
     flux2_strided_qknorm_rope,
 )
+from sglang.kernels.ops.diffusion.rope.ltx2_rotary_triton import (
+    apply_ltx2_split_rotary_emb,
+)
 from sglang.kernels.ops.diffusion.rope.matrix_rope import apply_matrix_rope
 from sglang.kernels.ops.diffusion.rope.rope_rotate_half_bitexact import (
     fused_rope_rotate_half_bitexact,
@@ -85,6 +88,10 @@ def _qkv_slices(tokens, heads):
 
 
 WRAPPERS = {
+    "ltx2_split_rope": lambda: (
+        apply_ltx2_split_rotary_emb,
+        (_bf16(1, 1530, 4096), _bf16(1, 32, 1530, 64), _bf16(1, 32, 1530, 64)),
+    ),
     "head_gate_audio": lambda: (
         head_gate_mul,
         (_bf16(1, 126, 32, 64), _bf16(1, 126, 32)),

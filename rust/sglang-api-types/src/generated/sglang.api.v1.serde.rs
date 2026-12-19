@@ -24593,6 +24593,11 @@ impl ::serde::Serialize for GetServerInfoResponse {
             &self.num_reserved_tokens,
         )?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "proto_version",
+            &self.proto_version,
+        )?;
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24625,6 +24630,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                 let mut f_skip_tokenizer_init = None;
                 let mut f_num_reserved_tokens = None;
                 let mut f_instance_id = None;
+                let mut f_proto_version = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "model_path" => {
@@ -24750,6 +24756,13 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                             f_instance_id =
                                 Some(map.next_value::<::prost::alloc::string::String>()?);
                         }
+                        "proto_version" => {
+                            if f_proto_version.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("proto_version"));
+                            }
+                            f_proto_version =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24773,6 +24786,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                     skip_tokenizer_init: f_skip_tokenizer_init.unwrap_or_default(),
                     num_reserved_tokens: f_num_reserved_tokens.unwrap_or_default(),
                     instance_id: f_instance_id.unwrap_or_default(),
+                    proto_version: f_proto_version.unwrap_or_default(),
                 })
             }
         }
@@ -24849,6 +24863,9 @@ impl ::serde::Serialize for DeploymentInfo {
                 &self.node_listeners,
             )?;
         }
+        if let Some(v) = &self.grpc_kv_events_block_size {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "grpc_kv_events_block_size", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24885,6 +24902,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_hicache_host_total_tokens = None;
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
+                let mut f_grpc_kv_events_block_size = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25035,6 +25053,14 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                                     .unwrap_or_default(),
                             );
                         }
+                        "grpc_kv_events_block_size" => {
+                            if f_grpc_kv_events_block_size.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "grpc_kv_events_block_size",
+                                ));
+                            }
+                            f_grpc_kv_events_block_size = Some(map.next_value::<Option<u32>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25061,6 +25087,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     hicache_host_total_tokens: f_hicache_host_total_tokens.flatten(),
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
+                    grpc_kv_events_block_size: f_grpc_kv_events_block_size.flatten(),
                 })
             }
         }
