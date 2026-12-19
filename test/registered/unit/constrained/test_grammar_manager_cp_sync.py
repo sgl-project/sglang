@@ -13,7 +13,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.constrained.base_grammar_backend import (
+    BaseGrammarBackend,
     BaseGrammarObject,
+    GrammarCompilationQueueFullError,
     InvalidGrammarObject,
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
@@ -339,42 +341,106 @@ class TestGrammarCpSync(unittest.TestCase):
         self.assertNotIn(req.grammar_key, mgr.grammar_backend.cache)
 
     def test_pp0_single_rank_exception_propagates_as_failed_so_both_stages_retry(self):
-        """With PP>1 and TP=1/CP=1, a PP0 exception goes via failed so neither stage caches."""
-        tp = SimpleNamespace(
-            cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
-        )
-        sent = []
-        pp0_group = SimpleNamespace(
-            send_object=lambda data, dst, async_send, tag: (
-                sent.append(data) or [SimpleNamespace(wait=lambda: None)]
-            )
-        )
-        pp0 = _manager(
-            tp, None, 1, dp_enabled=False, pp_rank=0, pp_size=2, pp_group=pp0_group
-        )
-        req0 = _Request("r_pp0_exc")
-        req0.grammar.set_exception(RuntimeError("pp0 compiler boom"))
-        pp0.grammar_queue = [req0]
+        """With PP>1 and TP=1/CP=1, a PP0 exception (including queue-full
+        rejection) goes via failed so neither stage caches."""
+        for rid, exc in (
+            ("r_pp0_exc", RuntimeError("pp0 compiler boom")),
+            (
+                "r_pp0_qfull",
+                GrammarCompilationQueueFullError("Grammar compilation queue is full"),
+            ),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                tp = SimpleNamespace(
+                    cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
+                )
+                sent = []
+                pp0_group = SimpleNamespace(
+                    send_object=lambda data, dst, async_send, tag: (
+                        sent.append(data) or [SimpleNamespace(wait=lambda: None)]
+                    )
+                )
+                pp0 = _manager(
+                    tp,
+                    None,
+                    1,
+                    dp_enabled=False,
+                    pp_rank=0,
+                    pp_size=2,
+                    pp_group=pp0_group,
+                )
+                req0 = _Request(rid)
+                req0.grammar.set_exception(exc)
+                pp0.grammar_queue = [req0]
 
-        self.assertEqual(pp0.get_ready_grammar_requests(), [req0])
-        self.assertTrue(req0.finished())
-        self.assertNotIn(req0.grammar_key, pp0.grammar_backend.cache)
-        self.assertEqual(sent, [(set(), {0})])
+                self.assertEqual(pp0.get_ready_grammar_requests(), [req0])
+                self.assertTrue(req0.finished())
+                self.assertNotIn(req0.grammar_key, pp0.grammar_backend.cache)
+                self.assertEqual(sent, [(set(), {0})])
 
-        pp1_group = SimpleNamespace(recv_object=lambda src, tag: sent[0])
-        pp1 = _manager(
-            tp, None, 1, dp_enabled=False, pp_rank=1, pp_size=2, pp_group=pp1_group
-        )
-        req1 = _Request("r_pp0_exc")
-        req1.grammar.set_result(BaseGrammarObject())
-        pp1.grammar_queue = [req1]
+                pp1_group = SimpleNamespace(recv_object=lambda src, tag: sent[0])
+                pp1 = _manager(
+                    tp,
+                    None,
+                    1,
+                    dp_enabled=False,
+                    pp_rank=1,
+                    pp_size=2,
+                    pp_group=pp1_group,
+                )
+                req1 = _Request(rid)
+                req1.grammar.set_result(BaseGrammarObject())
+                pp1.grammar_queue = [req1]
 
-        self.assertEqual(pp1.get_ready_grammar_requests(), [req1])
-        self.assertTrue(req1.finished())
-        self.assertNotIn(req1.grammar_key, pp1.grammar_backend.cache)
+                self.assertEqual(pp1.get_ready_grammar_requests(), [req1])
+                self.assertTrue(req1.finished())
+                self.assertNotIn(req1.grammar_key, pp1.grammar_backend.cache)
 
     def test_pp1_single_rank_exception_caches_to_match_pp0_admission_path(self):
-        """If PP0 already cached a schema and PP1 raises, PP1 also caches so retries align."""
+        """If PP0 already cached a schema and PP1 fails without recovery
+        (compiler error or stub backend without sync-compile recovery), PP1
+        caches InvalidGrammarObject so retries stay aligned with PP0."""
+        for rid, exc in (
+            ("r_pp1_exc", RuntimeError("pp1 compiler boom")),
+            (
+                "r_pp1_qfull_symmetry",
+                GrammarCompilationQueueFullError("Grammar compilation queue is full"),
+            ),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                tp = SimpleNamespace(
+                    cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
+                )
+                pp1_group = SimpleNamespace(recv_object=lambda src, tag: ({0}, set()))
+                pp1 = _manager(
+                    tp,
+                    None,
+                    1,
+                    dp_enabled=False,
+                    pp_rank=1,
+                    pp_size=2,
+                    pp_group=pp1_group,
+                )
+                req = _Request(rid)
+                req.grammar.set_exception(exc)
+                pp1.grammar_queue = [req]
+
+                self.assertEqual(pp1.get_ready_grammar_requests(), [req])
+                self.assertTrue(req.finished())
+                self.assertIsInstance(req.grammar, InvalidGrammarObject)
+                self.assertIsInstance(
+                    pp1.grammar_backend.cache.get(req.grammar_key),
+                    InvalidGrammarObject,
+                )
+
+    def test_pp1_queue_full_recovers_via_sync_compile_without_poisoning_cache(self):
+        """When PP0 admits a key and PP1 transiently hit queue saturation, PP1
+        compiles synchronously to match PP0 instead of caching an error."""
+
+        class _SyncBackend(BaseGrammarBackend):
+            def dispatch_json(self, key_string: str) -> BaseGrammarObject:
+                return BaseGrammarObject()
+
         tp = SimpleNamespace(
             cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
         )
@@ -382,15 +448,23 @@ class TestGrammarCpSync(unittest.TestCase):
         pp1 = _manager(
             tp, None, 1, dp_enabled=False, pp_rank=1, pp_size=2, pp_group=pp1_group
         )
-        req = _Request("r_pp1_exc")
-        req.grammar.set_exception(RuntimeError("pp1 compiler boom"))
+        backend = _SyncBackend()
+        self.addCleanup(backend.executor.shutdown, wait=True)
+        pp1.grammar_backend = backend
+
+        req = _Request("r_pp1_qfull_recover")
+        req.grammar.set_exception(
+            GrammarCompilationQueueFullError("Grammar compilation queue is full")
+        )
         pp1.grammar_queue = [req]
 
         self.assertEqual(pp1.get_ready_grammar_requests(), [req])
-        self.assertTrue(req.finished())
-        self.assertIsInstance(
-            pp1.grammar_backend.cache.get(req.grammar_key), InvalidGrammarObject
-        )
+        self.assertFalse(req.finished())
+        self.assertIsInstance(req.grammar, BaseGrammarObject)
+        self.assertNotIsInstance(req.grammar, InvalidGrammarObject)
+        cached = backend.cache.get(req.grammar_key)
+        self.assertIsInstance(cached, BaseGrammarObject)
+        self.assertNotIsInstance(cached, InvalidGrammarObject)
 
     def test_real_gloo_admission_timeout_and_dpa_isolation(self):
         with tempfile.TemporaryDirectory(prefix="grammar-cp-sync-") as folder:

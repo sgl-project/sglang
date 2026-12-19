@@ -20,6 +20,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
 
+from sglang.srt.constrained.utils import (
+    DEFAULT_MAX_GRAMMAR_INPUT_BYTES,
+    check_grammar_input_size,
+)
 from sglang.srt.environ import envs
 from sglang.srt.sampling.stop_regex import validate_stop_regex
 from sglang.srt.sampling.watermarking.config import (
@@ -431,16 +435,26 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             strict=True,
         )
 
-        grammars = [
-            self.json_schema,
-            self.regex,
-            self.ebnf,
-            self.structural_tag,
-        ]  # since mutually exclusive, only one can be set
-        if sum(x is not None for x in grammars) > 1:
+        grammars = (
+            ("json_schema", self.json_schema),
+            ("regex", self.regex),
+            ("ebnf", self.ebnf),
+            ("structural_tag", self.structural_tag),
+        )  # since mutually exclusive, only one can be set
+        set_grammars = [(name, val) for name, val in grammars if val is not None]
+        if len(set_grammars) > 1:
             raise ValueError(
                 "Only one of json_schema, regex, ebnf, or structural_tag can be set."
             )
+        if set_grammars:
+            name, grammar_str = set_grammars[0]
+            if isinstance(grammar_str, str):
+                size_bytes = check_grammar_input_size(grammar_str)
+                if size_bytes is not None:
+                    raise ValueError(
+                        f"{name} size ({size_bytes} bytes) exceeds maximum "
+                        f"allowed size ({DEFAULT_MAX_GRAMMAR_INPUT_BYTES} bytes)."
+                    )
 
     def normalize(self, tokenizer):
         # Process stop strings

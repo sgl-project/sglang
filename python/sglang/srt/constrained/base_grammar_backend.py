@@ -15,14 +15,19 @@
 
 import json
 import logging
+import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.constrained.utils import (
+    DEFAULT_MAX_GRAMMAR_INPUT_BYTES,
+    check_grammar_input_size,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
@@ -202,37 +207,99 @@ class InvalidGrammarObject(BaseGrammarObject):
         return len(self.error_message.encode("utf-8", "replace"))
 
 
+class GrammarCompilationQueueFullError(RuntimeError):
+    """Raised when the grammar compilation admission queue is saturated."""
+
+
+class _InFlightCompilation:
+    """Tracks one deduplicated grammar compilation and its per-caller waiters."""
+
+    __slots__ = (
+        "key",
+        "epoch",
+        "initial_require_reasoning",
+        "executor_future",
+        "waiters",
+        "done",
+        "slot_released",
+    )
+
+    def __init__(self, key: Tuple[str, str], epoch: int, require_reasoning: bool):
+        self.key = key
+        self.epoch = epoch
+        self.initial_require_reasoning = require_reasoning
+        self.executor_future: Optional[Future] = None
+        self.waiters: List[Tuple[Future[BaseGrammarObject], bool]] = []
+        self.done = False
+        self.slot_released = False
+
+
 class BaseGrammarBackend:
     _enable_strict_thinking: bool = False
 
-    # Compiled grammars are kept in an LRU cache bounded by host memory. Each
-    # compiled grammar holds per-vocabulary token tables, so an unbounded cache
-    # leaks host memory whenever clients send a different json_schema / regex /
-    # EBNF per request. The byte budget is the only bound: it is known before
-    # startup, whereas what an entry count costs depends on the schemas clients
-    # happen to send, and a count would bind before the budget for small
-    # grammars without covering xgrammar's own compiler cache. The budget is a
-    # fixed constant rather than a server flag: how the cache is bounded is an
-    # implementation detail, and 1 GiB holds on the order of a thousand typical
-    # compiled schemas. Backends and tests can still pass ``cache_limit_bytes``
-    # to the constructor. Entries are charged what the backend reports, and
-    # xgrammar's ``memory_size_bytes`` undercounts the RSS a compiled grammar
-    # adds, so the real footprint can exceed the budget by a few times.
+    # Compiled grammars are kept in an LRU cache bounded by host memory and
+    # entry count. Each compiled grammar holds per-vocabulary token tables, so
+    # an unbounded cache leaks host memory whenever clients send a different
+    # json_schema / regex / EBNF per request. Entries are charged what the
+    # backend reports (xgrammar's ``memory_size_bytes`` undercounts RSS by a
+    # small factor); backends without a size API charge NOMINAL_GRAMMAR_BYTES.
     # In-flight requests keep their own ``copy()`` of a grammar, so evicting an
     # entry is safe.
     DEFAULT_CACHE_LIMIT_BYTES = 1 << 30
+    DEFAULT_CACHE_MAX_SIZE = 4096
+    DEFAULT_MAX_CACHE_ENTRY_BYTES = 64 << 20
+    DEFAULT_MAX_WORKERS = 4
+    DEFAULT_MAX_PENDING_COMPILATIONS = 32
+    DEFAULT_MAX_INPUT_BYTES = DEFAULT_MAX_GRAMMAR_INPUT_BYTES
     # Charged per entry when the backend has no size API (outlines, llguidance).
     NOMINAL_GRAMMAR_BYTES = 1 << 20
 
-    def __init__(self, cache_limit_bytes: Optional[int] = None):
-        self.executor = ThreadPoolExecutor()
+    def __init__(
+        self,
+        cache_limit_bytes: Optional[int] = None,
+        cache_max_size: Optional[int] = None,
+        max_cache_entry_bytes: Optional[int] = None,
+        max_workers: Optional[int] = None,
+        max_pending_compilations: Optional[int] = None,
+        max_input_bytes: Optional[int] = None,
+    ):
+        if max_workers is None:
+            max_workers = self.DEFAULT_MAX_WORKERS
+        self.max_workers = int(max_workers)
+        if self.max_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {self.max_workers!r}")
+        self.executor = ThreadPoolExecutor(max_workers=self.max_workers)
         if cache_limit_bytes is None:
             cache_limit_bytes = self.DEFAULT_CACHE_LIMIT_BYTES
-        # <= 0 disables the bound.
+        if cache_max_size is None:
+            cache_max_size = self.DEFAULT_CACHE_MAX_SIZE
+        if max_cache_entry_bytes is None:
+            max_cache_entry_bytes = self.DEFAULT_MAX_CACHE_ENTRY_BYTES
+        if max_pending_compilations is None:
+            max_pending_compilations = self.DEFAULT_MAX_PENDING_COMPILATIONS
+        if max_input_bytes is None:
+            max_input_bytes = self.DEFAULT_MAX_INPUT_BYTES
+        # <= 0 disables each bound.
         self.cache_limit_bytes = int(cache_limit_bytes)
+        self.cache_max_size = int(cache_max_size)
+        self.max_cache_entry_bytes = int(max_cache_entry_bytes)
+        self.max_pending_compilations = int(max_pending_compilations)
+        self.max_input_bytes = int(max_input_bytes)
+        self._lock = threading.RLock()
+        self._epoch = 0
         self.cache: OrderedDict[Tuple[str, str], BaseGrammarObject] = OrderedDict()
         self._cache_entry_bytes: Dict[Tuple[str, str], int] = {}
         self.cache_size_bytes = 0
+        # Staging LRU for finished valid compilations prior to set_cache().
+        # Keeps TP/CP/PP cache-hit lockstep intact while avoiding recompilation
+        # after caller timeouts or concurrent arrivals before set_cache().
+        self._completed_cache: OrderedDict[Tuple[str, str], BaseGrammarObject] = (
+            OrderedDict()
+        )
+        self._completed_entry_bytes: Dict[Tuple[str, str], int] = {}
+        self._completed_size_bytes = 0
+        self._in_flight: Dict[Tuple[str, str], _InFlightCompilation] = {}
+        self._pending_compilations = 0
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
         logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
@@ -301,11 +368,31 @@ class BaseGrammarBackend:
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("structural_tag", key_string)
 
+    def _check_input_size(
+        self, key_type: str, key_string: str
+    ) -> Optional[InvalidGrammarObject]:
+        size_bytes = check_grammar_input_size(key_string, self.max_input_bytes)
+        if size_bytes is not None:
+            logger.warning(
+                "Rejecting oversized %s grammar input (%d bytes > %d byte limit)",
+                key_type,
+                size_bytes,
+                self.max_input_bytes,
+            )
+            return InvalidGrammarObject(
+                f"Grammar input size ({size_bytes} bytes) exceeds maximum "
+                f"allowed size ({self.max_input_bytes} bytes)"
+            )
+        return None
+
     def _init_value_dispatch(
         self, key: Tuple[str, str], require_reasoning: bool
     ) -> BaseGrammarObject:
         s = time.perf_counter()
         key_type, key_string = key
+        oversized = self._check_input_size(key_type, key_string)
+        if oversized is not None:
+            return oversized
         if _grammar_key_contains_nul(key_type, key_string):
             logger.error(f"Rejecting {key_type} grammar containing a NUL byte")
             return InvalidGrammarObject(
@@ -332,17 +419,211 @@ class BaseGrammarBackend:
             grammar.grammar_stats.compilation_time = time.perf_counter() - s
         return grammar
 
+    def _release_slot_locked(self, entry: _InFlightCompilation) -> None:
+        if not entry.slot_released:
+            entry.slot_released = True
+            self._pending_compilations = max(0, self._pending_compilations - 1)
+
+    def _attach_waiter_locked(
+        self, entry: _InFlightCompilation, require_reasoning: bool
+    ) -> Future[BaseGrammarObject]:
+        waiter: Future[BaseGrammarObject] = Future()
+        entry.waiters.append((waiter, require_reasoning))
+
+        def _on_waiter_done(f: Future[BaseGrammarObject]) -> None:
+            if f.cancelled():
+                self._handle_waiter_cancelled(entry, f)
+
+        waiter.add_done_callback(_on_waiter_done)
+        return waiter
+
+    def _handle_waiter_cancelled(
+        self,
+        entry: _InFlightCompilation,
+        waiter_future: Future[BaseGrammarObject],
+    ) -> None:
+        with self._lock:
+            if entry.done:
+                return
+            entry.waiters = [
+                (wf, rr) for wf, rr in entry.waiters if wf is not waiter_future
+            ]
+            if entry.waiters:
+                return
+            exec_future = entry.executor_future
+            # shortcut: active C++ compiler threads cannot be force-killed on timeout (bounded by executor workers and max_pending_compilations); upgrade if backends expose native cancel hooks or compile out-of-process.
+            if exec_future is not None and exec_future.cancel():
+                entry.done = True
+                if self._in_flight.get(entry.key) is entry:
+                    del self._in_flight[entry.key]
+                self._release_slot_locked(entry)
+
+    def _run_compilation(self, entry: _InFlightCompilation) -> None:
+        result: Optional[BaseGrammarObject] = None
+        template: Optional[BaseGrammarObject] = None
+        exc: Optional[BaseException] = None
+        try:
+            result = self._init_value_dispatch(
+                entry.key, entry.initial_require_reasoning
+            )
+            if result is not None and not isinstance(result, InvalidGrammarObject):
+                template = result.copy()
+        except BaseException as e:
+            exc = e
+
+        with self._lock:
+            entry.done = True
+            if self._in_flight.get(entry.key) is entry:
+                del self._in_flight[entry.key]
+            self._release_slot_locked(entry)
+            if (
+                exc is None
+                and template is not None
+                and entry.epoch == self._epoch
+                and entry.key not in self.cache
+            ):
+                self._store_completed_locked(entry.key, template)
+            waiters = list(entry.waiters)
+            entry.waiters.clear()
+
+        # Resolve waiter Futures outside _lock to avoid callback re-entrancy.
+        if exc is not None:
+            for wf, _ in waiters:
+                if not wf.done():
+                    try:
+                        wf.set_exception(exc)
+                    except InvalidStateError:
+                        pass
+            return
+
+        used_original = False
+        for wf, req_reasoning in waiters:
+            if wf.done():
+                continue
+            try:
+                if result is None or isinstance(result, InvalidGrammarObject):
+                    item = result
+                elif not used_original:
+                    used_original = True
+                    item = result
+                    item.maybe_init_reasoning(req_reasoning)
+                else:
+                    item = template.copy() if template is not None else result.copy()
+                    item.maybe_init_reasoning(req_reasoning)
+                wf.set_result(item)
+            except InvalidStateError:
+                pass
+            except Exception as copy_exc:
+                try:
+                    wf.set_exception(copy_exc)
+                except InvalidStateError:
+                    pass
+
     def get_cached_or_future_value(
         self, key: Tuple[str, str], require_reasoning: bool
     ) -> Tuple[BaseGrammarObject | Future[BaseGrammarObject], bool]:
-        value = self.cache.get(key)
-        if value:
-            self.cache.move_to_end(key)  # mark as most recently used
-            copied_value = value.copy()
-            copied_value.maybe_init_reasoning(require_reasoning)
-            return copied_value, True
-        value = self.executor.submit(self._init_value_dispatch, key, require_reasoning)
-        return value, False
+        key_type, key_string = key
+        oversized = self._check_input_size(key_type, key_string)
+        if oversized is not None:
+            return oversized, True
+
+        with self._lock:
+            value = self.cache.get(key)
+            if value is not None:
+                self.cache.move_to_end(key)  # mark as most recently used
+                copied_value = value.copy()
+                copied_value.maybe_init_reasoning(require_reasoning)
+                return copied_value, True
+
+            completed = self._completed_cache.get(key)
+            if completed is not None:
+                self._completed_cache.move_to_end(key)
+                copied_value = completed.copy()
+                copied_value.maybe_init_reasoning(require_reasoning)
+                ready_future: Future[BaseGrammarObject] = Future()
+                ready_future.set_result(copied_value)
+                return ready_future, False
+
+            entry = self._in_flight.get(key)
+            if entry is not None:
+                waiter = self._attach_waiter_locked(entry, require_reasoning)
+                return waiter, False
+
+            if (
+                self.max_pending_compilations > 0
+                and self._pending_compilations >= self.max_pending_compilations
+            ):
+                logger.warning(
+                    "Rejecting %s grammar compilation: pending queue full (%d/%d)",
+                    key_type,
+                    self._pending_compilations,
+                    self.max_pending_compilations,
+                )
+                rejected: Future[BaseGrammarObject] = Future()
+                rejected.set_exception(
+                    GrammarCompilationQueueFullError(
+                        f"Grammar compilation queue is full "
+                        f"({self._pending_compilations}/{self.max_pending_compilations} pending)"
+                    )
+                )
+                return rejected, False
+
+            entry = _InFlightCompilation(key, self._epoch, require_reasoning)
+            waiter = self._attach_waiter_locked(entry, require_reasoning)
+            self._in_flight[key] = entry
+            self._pending_compilations += 1
+            try:
+                entry.executor_future = self.executor.submit(
+                    self._run_compilation, entry
+                )
+            except BaseException:
+                entry.done = True
+                if self._in_flight.get(key) is entry:
+                    del self._in_flight[key]
+                self._release_slot_locked(entry)
+                raise
+            return waiter, False
+
+    def get_or_compile_sync(
+        self, key: Tuple[str, str], require_reasoning: bool
+    ) -> BaseGrammarObject:
+        """Resolve ``key`` synchronously, bypassing pending-queue admission.
+
+        Used by downstream PP stages when PP0 has already admitted and cached
+        ``key`` while the local stage transiently rejected admission.
+        """
+        key_type, key_string = key
+        oversized = self._check_input_size(key_type, key_string)
+        if oversized is not None:
+            return oversized
+
+        waiter: Optional[Future[BaseGrammarObject]] = None
+        with self._lock:
+            value = self.cache.get(key)
+            if value is not None:
+                self.cache.move_to_end(key)
+                copied_value = value.copy()
+                copied_value.maybe_init_reasoning(require_reasoning)
+                return copied_value
+
+            completed = self._completed_cache.get(key)
+            if completed is not None:
+                self._completed_cache.move_to_end(key)
+                copied_value = completed.copy()
+                copied_value.maybe_init_reasoning(require_reasoning)
+                return copied_value
+
+            entry = self._in_flight.get(key)
+            if entry is not None:
+                waiter = self._attach_waiter_locked(entry, require_reasoning)
+
+        if waiter is not None:
+            return waiter.result()
+
+        result = self._init_value_dispatch(key, require_reasoning)
+        if result is not None and not isinstance(result, InvalidGrammarObject):
+            result.maybe_init_reasoning(require_reasoning)
+        return result
 
     @staticmethod
     def key_bytes(key: Tuple[str, str]) -> int:
@@ -357,37 +638,105 @@ class BaseGrammarBackend:
         return size + self.key_bytes(key)
 
     def _over_budget(self) -> bool:
-        return 0 < self.cache_limit_bytes < self.cache_size_bytes
+        # Committed cache eviction depends exclusively on self.cache so all
+        # TP/CP ranks evict deterministically in lockstep regardless of
+        # background worker completion order.
+        if 0 < self.cache_limit_bytes < self.cache_size_bytes:
+            return True
+        if 0 < self.cache_max_size < len(self.cache):
+            return True
+        return False
+
+    def _completed_max_entries(self) -> int:
+        if self.cache_max_size > 0 and self.max_pending_compilations > 0:
+            return min(self.cache_max_size, self.max_pending_compilations)
+        return max(self.cache_max_size, self.max_pending_compilations, 0)
+
+    def _completed_over_budget(self) -> bool:
+        if 0 < self.cache_limit_bytes < self._completed_size_bytes:
+            return True
+        max_entries = self._completed_max_entries()
+        if 0 < max_entries < len(self._completed_cache):
+            return True
+        return False
+
+    def _discard_completed_locked(self, key: Tuple[str, str]) -> None:
+        if key in self._completed_cache:
+            del self._completed_cache[key]
+            self._completed_size_bytes -= self._completed_entry_bytes.pop(key, 0)
+
+    def _store_completed_locked(
+        self, key: Tuple[str, str], value: BaseGrammarObject
+    ) -> None:
+        # Never mutate or evict self.cache from a background worker thread;
+        # self.cache must stay identical across TP/CP ranks.
+        self._discard_completed_locked(key)
+        size = self._charge_bytes(key, value)
+        if 0 < self.max_cache_entry_bytes < size:
+            return
+        if 0 < self.cache_limit_bytes < size:
+            return
+        self._completed_cache[key] = value
+        self._completed_cache.move_to_end(key)
+        self._completed_entry_bytes[key] = size
+        self._completed_size_bytes += size
+        while self._completed_cache and self._completed_over_budget():
+            evicted_key, _ = self._completed_cache.popitem(last=False)
+            self._completed_size_bytes -= self._completed_entry_bytes.pop(
+                evicted_key, 0
+            )
 
     def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
-        if key in self._cache_entry_bytes:
-            self.cache_size_bytes -= self._cache_entry_bytes[key]
-        self.cache[key] = value
-        self.cache.move_to_end(key)
-        size = self._charge_bytes(key, value)
-        self._cache_entry_bytes[key] = size
-        self.cache_size_bytes += size
-        # The entry just inserted always stays, so an immediately repeated
-        # grammar still hits even when it alone exceeds the budget.
-        while len(self.cache) > 1 and self._over_budget():
-            evicted_key, _ = self.cache.popitem(last=False)
-            self.cache_size_bytes -= self._cache_entry_bytes.pop(evicted_key, 0)
-            logger.debug(
-                "Grammar cache over budget (%d bytes); evicted %s grammar",
-                self.cache_limit_bytes,
-                evicted_key[0],
-            )
+        with self._lock:
+            self._discard_completed_locked(key)
+            size = self._charge_bytes(key, value)
+            if 0 < self.max_cache_entry_bytes < size:
+                if key in self.cache:
+                    self.cache.pop(key, None)
+                    self.cache_size_bytes -= self._cache_entry_bytes.pop(key, 0)
+                logger.debug(
+                    "Skipping cache admission for oversized %s grammar (%d bytes > %d byte entry cap)",
+                    key[0],
+                    size,
+                    self.max_cache_entry_bytes,
+                )
+                return
+            if key in self._cache_entry_bytes:
+                self.cache_size_bytes -= self._cache_entry_bytes[key]
+            self.cache[key] = value
+            self.cache.move_to_end(key)
+            self._cache_entry_bytes[key] = size
+            self.cache_size_bytes += size
+            # The entry just inserted always stays, so an immediately repeated
+            # grammar still hits even when it alone exceeds the budget.
+            while len(self.cache) > 1 and self._over_budget():
+                evicted_key, _ = self.cache.popitem(last=False)
+                self.cache_size_bytes -= self._cache_entry_bytes.pop(evicted_key, 0)
+                logger.debug(
+                    "Grammar cache over budget (%d bytes, max %d entries); evicted %s grammar",
+                    self.cache_limit_bytes,
+                    self.cache_max_size,
+                    evicted_key[0],
+                )
 
     def discard_cache(self, key: Tuple[str, str]) -> None:
         """Drop one entry (if present) and release its share of the budget."""
-        if key in self.cache:
-            del self.cache[key]
-            self.cache_size_bytes -= self._cache_entry_bytes.pop(key, 0)
+        with self._lock:
+            self._discard_completed_locked(key)
+            if key in self.cache:
+                del self.cache[key]
+                self.cache_size_bytes -= self._cache_entry_bytes.pop(key, 0)
 
     def reset(self):
-        self.cache.clear()
-        self._cache_entry_bytes.clear()
-        self.cache_size_bytes = 0
+        with self._lock:
+            self._epoch += 1
+            self.cache.clear()
+            self._cache_entry_bytes.clear()
+            self.cache_size_bytes = 0
+            self._completed_cache.clear()
+            self._completed_entry_bytes.clear()
+            self._completed_size_bytes = 0
+            self._in_flight.clear()
 
 
 def register_grammar_backend(name, init_func):

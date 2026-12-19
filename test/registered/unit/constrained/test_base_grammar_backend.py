@@ -135,13 +135,9 @@ class TestBaseGrammarBackend(unittest.TestCase):
         result = self.backend._init_value_dispatch(("json", "schema"), False)
         self.assertIsNone(result)
 
-    def test_cache_miss_duplicate_key_submits_separate_futures(self):
-        """Two cache misses for the same key each get their own Future.
-
-        The backend does not deduplicate in-flight compilations — that is
-        handled at the GrammarManager level via grammar_queue. Each call
-        to get_cached_or_future_value with an uncached key submits a new
-        task to the executor."""
+    def test_cache_miss_duplicate_key_returns_independent_futures(self):
+        """Concurrent cache misses for the same key get independent waiter
+        Futures backed by deduplicated compilation."""
         key = ("json", "schema")
         result1, hit1 = self.backend.get_cached_or_future_value(key, False)
         result2, hit2 = self.backend.get_cached_or_future_value(key, False)
@@ -150,7 +146,7 @@ class TestBaseGrammarBackend(unittest.TestCase):
         self.assertFalse(hit2)
         self.assertIsInstance(result1, Future)
         self.assertIsInstance(result2, Future)
-        # They are independent futures, not shared
+        # Each caller receives its own waiter Future so cancelling one cannot break another.
         self.assertIsNot(result1, result2)
 
         # Both should complete successfully

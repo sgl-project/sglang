@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import msgspec
 
+from sglang.srt.constrained.utils import DEFAULT_MAX_GRAMMAR_INPUT_BYTES
 from sglang.srt.entrypoints.openai.protocol import OPENAI_MAX_N
 from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_params import (
@@ -483,6 +484,19 @@ class TestSamplingParamsVerify(CustomTestCase):
         for grammar, value in self.GRAMMAR_VALUES.items():
             with self.subTest(grammar=grammar):
                 self._make(**{grammar: value}).verify(self.VOCAB_SIZE)
+
+    def test_oversized_grammar_raises(self):
+        """Reject grammar strings exceeding DEFAULT_MAX_GRAMMAR_INPUT_BYTES."""
+        at_limit = "a" * DEFAULT_MAX_GRAMMAR_INPUT_BYTES
+        over_limit = "a" * (DEFAULT_MAX_GRAMMAR_INPUT_BYTES + 1)
+        utf8_over_limit = "é" * (DEFAULT_MAX_GRAMMAR_INPUT_BYTES // 2 + 1)
+        for grammar in self.GRAMMAR_VALUES:
+            with self.subTest(grammar=grammar):
+                self._make(**{grammar: at_limit}).verify(self.VOCAB_SIZE)
+                with self.assertRaisesRegex(ValueError, "exceeds maximum allowed size"):
+                    self._make(**{grammar: over_limit}).verify(self.VOCAB_SIZE)
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed size"):
+            self._make(json_schema=utf8_over_limit).verify(self.VOCAB_SIZE)
 
 
 class TestSamplingParamsNormalize(CustomTestCase):

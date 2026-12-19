@@ -1,4 +1,23 @@
-from typing import Dict
+from typing import Dict, Optional
+
+DEFAULT_MAX_GRAMMAR_INPUT_BYTES = 1 << 20
+
+
+def check_grammar_input_size(
+    grammar_str: str,
+    max_bytes: int = DEFAULT_MAX_GRAMMAR_INPUT_BYTES,
+) -> Optional[int]:
+    """Return UTF-8 byte length if ``grammar_str`` exceeds ``max_bytes``, else None.
+
+    A non-positive ``max_bytes`` disables the check.
+    """
+    if max_bytes <= 0:
+        return None
+    # Fast path: each UTF-8 code point encodes to at most 4 bytes.
+    if len(grammar_str) * 4 <= max_bytes:
+        return None
+    size_bytes = len(grammar_str.encode("utf-8", "replace"))
+    return size_bytes if size_bytes > max_bytes else None
 
 
 def is_legacy_structural_tag(obj: Dict) -> bool:
