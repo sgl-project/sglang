@@ -457,7 +457,9 @@ def build_rust_frame_metadata_fixture() -> dict:
             )
             meta = {"num_retractions": recv_obj.request_stats[0].retraction_count}
             meta.update(recv_obj.request_stats[0].time_stats.to_meta_info())
-            TokenizerManager._calculate_spec_decoding_metrics(None, meta, recv_obj, 0)
+            TokenizerManager._calculate_spec_decoding_metrics(
+                None, meta, recv_obj, 0, recv_obj.request_stats[0]
+            )
         return {
             "header": header.hex(),
             "data": b"".join(data).hex(),
