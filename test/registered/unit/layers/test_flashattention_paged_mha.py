@@ -26,6 +26,7 @@ def _backend():
     backend.kv_cache_dtype = torch.float16
     backend.kv_cache_dtype_str = "float8_e4m3fn"
     backend.kv_cache_is_mxfp8 = False
+    backend.fa_skip_kv_cache = False
     backend.fa4_casts_fp8_kv = False
     backend.fa_impl_ver = 3
     backend.num_splits = 4
@@ -138,6 +139,40 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         self.assertIs(q_out, q)
         self.assertIsNone(k_descale)
         self.assertIsNone(v_descale)
+
+    def test_cache_free_fa3_prefill_keeps_query_dtype_and_omits_descales(self):
+        backend = _backend()
+        backend.kv_cache_dtype = torch.float8_e4m3fn
+        layer = _layer()
+        layer.k_scale = torch.tensor(2.0)
+        layer.v_scale = torch.tensor(3.0)
+        q = torch.ones(2, layer.head_dim, dtype=torch.bfloat16)
+        q_rope = q[:, :8].clone()
+        k_rope = torch.zeros_like(q_rope)
+        inputs = (q, q_rope, k_rope)
+
+        for skip_cache in (True, False):
+            with self.subTest(skip_cache=skip_cache):
+                backend.fa_skip_kv_cache = skip_cache
+                *prepared, k_descale, v_descale = backend.prepare_paged_mha_query(
+                    *inputs,
+                    layer,
+                    logical_batch_size=2,
+                    kv_head_num=layer.tp_k_head_num,
+                    is_prefill=True,
+                    ver=3,
+                )
+                if skip_cache:
+                    self.assertEqual(prepared[0].dtype, torch.bfloat16)
+                    for result, original in zip(prepared, inputs):
+                        self.assertIs(result, original)
+                    self.assertIsNone(k_descale)
+                    self.assertIsNone(v_descale)
+                else:
+                    for result in prepared:
+                        self.assertEqual(result.dtype, torch.float8_e4m3fn)
+                    torch.testing.assert_close(k_descale, torch.full((2, 2), 2.0))
+                    torch.testing.assert_close(v_descale, torch.full((2, 2), 3.0))
 
 
 def _load_fa4_kernels(*, deterministic):
