@@ -29,6 +29,7 @@ class LongBenchV2Dataset(BaseDataset):
     num_requests: int
     fixed_output_len: Optional[int]
     context_len: Optional[int]
+    fixed_input_len: Optional[int] = None
 
     @classmethod
     def from_args(cls, args: Namespace) -> "LongBenchV2Dataset":
@@ -48,6 +49,7 @@ class LongBenchV2Dataset(BaseDataset):
             tokenizer=tokenizer,
             fixed_output_len=self.fixed_output_len,
             context_len=self.context_len,
+            fixed_input_len=self.fixed_input_len,
         )
 
 
@@ -57,6 +59,7 @@ def sample_longbench_v2_requests(
     tokenizer: PreTrainedTokenizerBase,
     fixed_output_len: Optional[int] = None,
     context_len: Optional[int] = None,
+    fixed_input_len: Optional[int] = None,
 ) -> List[DatasetRow]:
     output_len = (
         fixed_output_len
@@ -91,8 +94,15 @@ def sample_longbench_v2_requests(
             break
 
         prompt = _format_prompt(example)
-        prompt_ids = tokenizer(prompt).input_ids
-        prompt_len = len(prompt_ids)
+        if fixed_input_len is None:
+            prompt_len = len(tokenizer(prompt).input_ids)
+        else:
+            # server_batch needs exact-length token IDs without repeating short documents.
+            prompt_ids = tokenizer.encode(prompt)
+            if len(prompt_ids) < fixed_input_len:
+                continue
+            prompt = prompt_ids[:fixed_input_len]
+            prompt_len = fixed_input_len
 
         if context_len is not None and prompt_len + output_len > context_len:
             continue

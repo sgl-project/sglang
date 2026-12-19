@@ -32,7 +32,7 @@ import numpy as np
 import requests
 from pydantic import BaseModel
 from tabulate import tabulate
-from transformers import AutoProcessor, PreTrainedTokenizer
+from transformers import AutoProcessor, PreTrainedTokenizer, ProcessorMixin
 
 from sglang.benchmark.datasets import DATASET_MAPPING, DatasetRow
 from sglang.benchmark.datasets.generated_shared_prefix import (
@@ -657,11 +657,14 @@ def _load_dataset_rows(
             ordered=False,
         )
     elif dataset_name == "longbench_v2":
+        if isinstance(tokenizer, ProcessorMixin):
+            tokenizer = tokenizer.tokenizer
         dataset = LongBenchV2Dataset(
             dataset_path=bench_args.dataset_path,
             num_requests=batch_size,
             fixed_output_len=None,
             context_len=None,
+            fixed_input_len=input_len,
         )
     elif dataset_name in REPLAY_TEXT_DATASETS:
         dataset = DATASET_MAPPING[dataset_name](
@@ -743,19 +746,12 @@ def run_one_case(
             input_ids = [tok_inner.encode(req.prompt) for req in input_requests]
             image_data = [req.image_data for req in input_requests]
         elif bench_args.dataset_name == "longbench_v2":
-            # Real long documents, so the requested ISL is a TRUNCATION rather
-            # than one short message tiled up to length. Truncate to exactly
-            # input_len (instead of averaging, as the replay datasets do) so the
-            # shape under test matches the tiled `random` arm token for token
-            # and the only variable left is how the prompts route.
-            input_ids = [tok_inner.encode(req.prompt) for req in input_requests]
-            input_ids = [ids[:input_len] for ids in input_ids if len(ids) >= input_len]
-            if len(input_ids) < batch_size:
+            if len(input_requests) < batch_size:
                 raise ValueError(
-                    f"longbench_v2 yielded only {len(input_ids)} prompts of >= "
+                    f"longbench_v2 yielded only {len(input_requests)} prompts of >= "
                     f"{input_len} tokens for batch size {batch_size}"
                 )
-            input_ids = input_ids[:batch_size]
+            input_ids = [req.prompt for req in input_requests]
             image_data = None
         elif bench_args.dataset_name in REPLAY_TEXT_DATASETS:
             if len(input_requests) < batch_size:
