@@ -410,7 +410,9 @@ async def handle_send_request(request: dict):
     except Exception as error:
         logger.error("Mooncake send failed for req_id=%s: %s", req_id, error)
         return ORJSONResponse(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            status_code=int(error.code)
+            if isinstance(error, MMError)
+            else HTTPStatus.INTERNAL_SERVER_ERROR,
             content={
                 "status": "error",
                 "message": str(error),

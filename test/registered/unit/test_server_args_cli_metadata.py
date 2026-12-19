@@ -31,6 +31,17 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
                     ServerArgs.from_cli_args(args).trust_request_chat_template, expected
                 )
 
+    def test_encoder_peer_hosts_are_opt_in(self):
+        for flags, expected in (
+            ([], []),
+            (["--encoder-peer-hosts", "worker", "::1"], ["worker", "::1"]),
+        ):
+            with self.subTest(flags=flags):
+                args = self.parser.parse_args(["--model", "dummy", *flags])
+                self.assertEqual(
+                    ServerArgs.from_cli_args(args).encoder_peer_hosts, expected
+                )
+
     def test_http_worker_reuseport_requires_explicit_opt_in(self):
         for flags, expected in (
             ([], False),

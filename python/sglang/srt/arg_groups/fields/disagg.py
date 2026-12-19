@@ -182,6 +182,11 @@ class Disagg(msgspec.Struct):
     encoder_urls: A[List[str], "List of encoder server urls."] = msgspec.field(
         default_factory=list
     )
+    encoder_peer_hosts: A[
+        List[str],
+        "Allowed destination hosts for encoder transfers. Use exact hostnames or "
+        "IP addresses without ports or IPv6 brackets. The default allows all hosts.",
+    ] = msgspec.field(default_factory=list)
     encoder_bootstrap_port: A[
         int,
         "Port for the EncoderBootstrapServer that runs in the language-only tokenizer manager process. Encoders register here, and language-only receivers fetch the current URL list from here.",

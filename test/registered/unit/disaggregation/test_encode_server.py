@@ -167,7 +167,88 @@ class TestEncodeRequestInputEdges(CustomTestCase):
         self.assertIsNotNone(validate_encode_request(request))
 
 
+class TestEncoderPeerHosts(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.encoder = SimpleNamespace(
+            req_states={"r": encoder_server.ReqState("r")},
+            send_to_destination=AsyncMock(),
+        )
+        self.config = SimpleNamespace(encoder_peer_hosts=["worker", "::1"])
+        self.enterContext(
+            patch.object(encoder_server, "get_disagg", return_value=self.config)
+        )
+        for registry in (
+            encoder_server.rid_to_receive_endpoint,
+            encoder_server.rid_to_receive_count,
+            encoder_server.rid_to_cond,
+        ):
+            self.enterContext(patch.dict(registry, clear=True))
+
+    def test_registration_checks_all_hosts_before_updating_state(self):
+        async def run():
+            for invalid in ("other:2", "missing-port"):
+                with self.assertRaises(encoder_server.BadRequestError):
+                    await MMEncoder.register_embedding_destinations(
+                        self.encoder, "r", 2, iter(["worker:1", invalid])
+                    )
+            self.assertNotIn("r", encoder_server.rid_to_receive_endpoint)
+            self.assertNotIn("r", encoder_server.rid_to_receive_count)
+            await MMEncoder.register_embedding_destinations(
+                self.encoder, "r", 1, iter(["[::1]:3"])
+            )
+            self.assertEqual(encoder_server.rid_to_receive_endpoint["r"], {"[::1]:3"})
+
+        asyncio.run(run())
+
+    def test_send_checks_both_destination_and_mooncake_session(self):
+        async def run():
+            for host, session in (("other", None), ("worker", "other:2")):
+                with self.assertRaises(encoder_server.BadRequestError):
+                    await MMEncoder.send(self.encoder, "r", host, 1, session)
+            self.encoder.send_to_destination.assert_not_awaited()
+            self.assertTrue(
+                await MMEncoder.send(self.encoder, "r", "::1", 1, "worker:2")
+            )
+            self.encoder.send_to_destination.assert_awaited_once()
+
+        asyncio.run(run())
+
+    def test_empty_list_keeps_unrestricted_destinations(self):
+        self.config.encoder_peer_hosts = []
+        asyncio.run(
+            MMEncoder.register_embedding_destinations(self.encoder, "r", 1, ["other:1"])
+        )
+        self.assertEqual(encoder_server.rid_to_receive_endpoint["r"], {"other:1"})
+        self.assertTrue(asyncio.run(MMEncoder.send(self.encoder, "r", "other", 1)))
+        self.encoder.send_to_destination.assert_awaited_once()
+
+    def test_http_send_rejected_peer_is_a_client_error(self):
+        from sglang.srt.disaggregation.encoder import http_server
+
+        error = encoder_server.BadRequestError("rejected peer")
+        with (
+            patch.object(http_server, "dp_dispatcher", None),
+            patch.object(http_server, "send_staged_embedding", side_effect=error),
+        ):
+            response = asyncio.run(http_server.handle_send_request({"req_id": "r"}))
+        self.assertEqual(response.status_code, 400)
+
+
 class TestGrpcSend(CustomTestCase):
+    def test_rejected_peer_is_a_client_error(self):
+        encoder = SimpleNamespace(
+            send=AsyncMock(side_effect=encoder_server.BadRequestError("rejected peer")),
+            release_request=AsyncMock(),
+        )
+        context = Mock()
+        request = encoder_pb2.SendRequest(
+            req_id="r", prefill_host="other", embedding_port=1
+        )
+        asyncio.run(SGLangEncoderServer(encoder, []).Send(request, context))
+        context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        encoder.release_request.assert_awaited_once_with("r")
+
     def test_send_without_a_staged_embedding_reports_an_error(self):
         servicer = SGLangEncoderServer.__new__(SGLangEncoderServer)
         servicer.encoder = SimpleNamespace(
