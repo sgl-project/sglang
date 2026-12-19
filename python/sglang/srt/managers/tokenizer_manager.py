@@ -555,6 +555,24 @@ def _build_flat_top_logprobs_fields_from_arrays(
     return fields
 
 
+def _build_flat_output_token_logprobs_fields(
+    values: List[float], token_ids: List[int], return_b64: bool
+) -> Dict[str, Any]:
+    fields: Dict[str, Any] = {"output_token_logprobs_length": len(values)}
+    if return_b64:
+        for name, data, dtype in (
+            ("output_token_logprobs_val_flat_b64", values, "<f4"),
+            ("output_token_logprobs_idx_flat_b64", token_ids, "<i4"),
+        ):
+            fields[name] = pybase64.b64encode(np.asarray(data, dtype=dtype).tobytes()).decode(
+                "ascii"
+            )
+    else:
+        fields["output_token_logprobs_val_flat"] = values
+        fields["output_token_logprobs_idx_flat"] = token_ids
+    return fields
+
+
 def _build_flat_sampling_mask_fields(
     chunks: List[SamplingMaskChunk], return_b64: bool
 ) -> Dict[str, Any]:
@@ -4385,18 +4403,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
             )
 
-        if len(state.output_token_logprobs_val) > len(state.output_token_logprobs):
-            state.output_token_logprobs.extend(
-                self.detokenize_logprob_tokens(
-                    state.output_token_logprobs_val[len(state.output_token_logprobs) :],
-                    state.output_token_logprobs_idx[len(state.output_token_logprobs) :],
-                    return_text_in_logprobs,
-                )
-            )
-
         meta_info["input_token_logprobs"] = state.input_token_logprobs
-        meta_info["output_token_logprobs"] = state.output_token_logprobs
-        meta_info["output_token_logprobs_length"] = len(state.output_token_logprobs)
+        if state.obj.return_flat_raw_output_token_logprobs:
+            if finished:
+                meta_info.update(
+                    _build_flat_output_token_logprobs_fields(
+                        state.output_token_logprobs_val,
+                        state.output_token_logprobs_idx,
+                        state.obj.return_flat_raw_output_token_logprobs_b64,
+                    )
+                )
+        else:
+            if len(state.output_token_logprobs_val) > len(state.output_token_logprobs):
+                state.output_token_logprobs.extend(
+                    self.detokenize_logprob_tokens(
+                        state.output_token_logprobs_val[len(state.output_token_logprobs) :],
+                        state.output_token_logprobs_idx[len(state.output_token_logprobs) :],
+                        return_text_in_logprobs,
+                    )
+                )
+
+            meta_info["output_token_logprobs"] = state.output_token_logprobs
+            meta_info["output_token_logprobs_length"] = len(state.output_token_logprobs)
 
         # 2. Handle top logprobs
         if top_logprobs_num > 0:
@@ -5121,6 +5149,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     meta_info[key] = []
             if "output_token_logprobs_length" in meta_info:
                 meta_info["output_token_logprobs_length"] = 0
+            if state.obj.return_flat_raw_output_token_logprobs:
+                meta_info.update(
+                    _build_flat_output_token_logprobs_fields(
+                        [], [], state.obj.return_flat_raw_output_token_logprobs_b64
+                    )
+                )
             if "output_top_logprobs_shape" in meta_info:
                 meta_info.update(
                     _build_flat_top_logprobs_fields(
