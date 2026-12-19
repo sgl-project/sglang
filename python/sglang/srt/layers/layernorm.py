@@ -1316,6 +1316,12 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if x.numel() == 0:
+            if residual is not None:
+                if post_residual_addition is not None:
+                    residual = residual + post_residual_addition
+                return x, residual
+            return x
         needs_reshape = x.dim() != 2 and residual is None
         if needs_reshape:
             original_shape = x.shape
@@ -1588,6 +1594,8 @@ class Gemma3RMSNorm(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cuda(self, x, residual: Optional[torch.Tensor] = None):
+        if x.numel() == 0:
+            return x if residual is None else (x, residual)
         if residual is not None:
             # The decoder residual is token-major and contiguous. The fused
             # kernel updates both tensors in place: x becomes the normalized
@@ -1596,8 +1604,6 @@ class Gemma3RMSNorm(BaseFusedOp):
             return x, residual
         if x.dim() == 2:
             return gemma_rmsnorm(x, self.weight.data, self.eps)
-        if x.numel() == 0:
-            return x
         # q_norm and k_norm get [tokens, heads, head_dim]. The norm reduces over
         # the last dim only, so flatten the leading dims for the fused kernel.
         flat = x.contiguous().view(-1, x.shape[-1])
