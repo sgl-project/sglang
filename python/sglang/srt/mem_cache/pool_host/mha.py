@@ -62,6 +62,7 @@ from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils.device import async_h2d_tensor
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -201,6 +202,8 @@ class MHATokenToKVPoolHost(HostKVCache):
     # CTA quota of the per-layer JIT load (None: the stock quota); set with the
     # transfer views.
     load_block_quota: int | None = None
+    token_origins: torch.Tensor | None = None
+    device_token_origins: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -224,13 +227,39 @@ class MHATokenToKVPoolHost(HostKVCache):
         head_group_num: int = 1,
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
+        token_origins: torch.Tensor | None = None,
         io_backend: str = "kernel",
     ):
         self.io_backend = io_backend
+        if token_origins is not None:
+            if (
+                type(self) is not MHATokenToKVPoolHost
+                or buffer_info.buffers.layout != KVBufferLayout.NHD
+            ):
+                raise ValueError(
+                    "Computation origins require the NHD MHA host transfer path"
+                )
+            if (
+                token_origins.ndim != 2
+                or token_origins.shape[1] != 2
+                or token_origins.dtype != torch.int64
+                or token_origins.stride(1) != 1
+            ):
+                raise ValueError("Computation origins must be an [N, 2] int64 tensor")
+            if layout == "page_unified":
+                raise ValueError(
+                    "KV origins do not support the page_unified HiCache layout"
+                )
         if _is_xpu:
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
             )
+            if token_origins is not None:
+                require_kvcacheio_ops(
+                    pool=type(self).__name__,
+                    layout="token_origins",
+                    ops=self._kvcacheio_ops,
+                )
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
             if info.scales is not None and info.scales.layout not in (
@@ -292,6 +321,11 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.head_group_num = head_group_num
         self.page_size = page_size
         self.page_unified_layout = page_unified_layout
+        self.device_token_origins = token_origins
+        self.token_origins = None
+        self._origin_host_ptr = None
+        if token_origins is not None:
+            self.storage_format_tag = f"kv-origins-{layout}-v1"
         super().__init__(
             dtype=self.dtype,
             device_capacity_tokens=device_capacity_tokens,
@@ -308,6 +342,20 @@ class MHATokenToKVPoolHost(HostKVCache):
             pool_label=pool_label,
             host_token_capacity=host_token_capacity,
         )
+        if token_origins is not None:
+            self.token_origins = ALLOC_MEMORY_FUNCS[self._transfer_device.type](
+                (self.size, 2),
+                dtype=torch.int64,
+                device=self.device,
+                pin_memory=self.pin_memory,
+                allocator=self.allocator,
+            )
+            if not token_origins.is_contiguous() and self.pin_memory:
+                self._origin_host_ptr = make_kernel_ptr_table(
+                    [self.token_origins],
+                    self._transfer_device,
+                    host_memory_registered=True,
+                )
         # HND host pages hold device page bytes: key them apart from NHD in L3.
         if buffer_info.buffers.layout == KVBufferLayout.HND:
             self.storage_format_tag = "hnd"
@@ -391,16 +439,110 @@ class MHATokenToKVPoolHost(HostKVCache):
             * self.head_num
             * self.layer_num
             * self.dtype.itemsize
-        )
+        ) + (16 if self.device_token_origins is not None else 0)
+
+    def get_mapping_lengths(self) -> list[int]:
+        if self.device_token_origins is None:
+            return super().get_mapping_lengths()
+        origin_bytes = self.size * 16
+        return [self.size * self.size_per_token - origin_bytes, origin_bytes]
 
     def get_hybrid_pool_buffer(self):
         # Expose the host tensors required for zero-copy I/O registration.
         if self.layout == "page_unified":
             return [self.kv_buffer]
-        return [self.k_buffer, self.v_buffer]
+        if self.token_origins is None:
+            return [self.k_buffer, self.v_buffer]
+        return [self.k_buffer, self.v_buffer, self.token_origins]
+
+    def supports_storage_backend(self, backend: str) -> bool:
+        return self.token_origins is None or backend == "mooncake"
+
+    def destroy(self):
+        if not self._destroyed:
+            if (
+                self.token_origins is not None
+                and self.pin_memory
+                and (_is_cuda or _is_hip)
+            ):
+                _cuda_host_unregister(self.token_origins)
+            self.token_origins = None
+            self._origin_host_ptr = None
+        super().destroy()
+
+    def _transfer_token_origins(
+        self, host_indices, device_indices, io_backend, *, load
+    ):
+        if self.token_origins is None:
+            return
+        if not host_indices.numel():
+            return
+        if io_backend not in ("kernel", "direct"):
+            raise ValueError(
+                f"KV origins do not support HiCache IO backend {io_backend!r}"
+            )
+        src, dst = self.device_token_origins, self.token_origins
+        src_indices, dst_indices = device_indices, host_indices
+        if load:
+            src, dst = dst, src
+            src_indices, dst_indices = dst_indices, src_indices
+        if io_backend == "direct" and (
+            self.device_token_origins.is_contiguous() or not self.pin_memory
+        ):
+            transfer_kv_direct(
+                src_layers=[src],
+                dst_layers=[dst],
+                src_indices=src_indices,
+                dst_indices=dst_indices,
+                page_size=self.page_size,
+            )
+            return
+        if not self.pin_memory:
+            raise ValueError("KV origins kernel IO requires pinned host memory")
+        device = self.device_token_origins.device
+        if src_indices.dtype != torch.int64:
+            src_indices = src_indices.to(dtype=torch.int64)
+        if dst_indices.dtype != torch.int64:
+            dst_indices = dst_indices.to(dtype=torch.int64)
+        src_idx = async_h2d_tensor(src_indices, device)
+        dst_idx = async_h2d_tensor(dst_indices, device)
+        if self.device_token_origins.is_contiguous():
+            transfer_kv_per_layer_mla(
+                src=src,
+                dst=dst,
+                src_indices=src_idx,
+                dst_indices=dst_idx,
+                item_size=16,
+            )
+            return
+        stride_bytes = (
+            self.device_token_origins.stride(0)
+            * self.device_token_origins.element_size()
+        )
+        if load:
+            transfer_kv_all_layer_mla_lf_pf(
+                src_layers=self._origin_host_ptr,
+                dst=self.device_token_origins,
+                src_indices=src_idx,
+                dst_indices=dst_idx,
+                item_size=16,
+                dst_layout_dim=stride_bytes,
+                num_layers=1,
+            )
+        else:
+            transfer_kv_per_layer_mla_pf_lf(
+                src=self.device_token_origins,
+                dst=self.token_origins,
+                src_indices=src_idx,
+                dst_indices=dst_idx,
+                layer_id=0,
+                item_size=16,
+                src_layout_dim=stride_bytes,
+            )
 
     def get_ksize_per_token(self):
-        return self.get_size_per_token() // 2
+        origin_bytes = 16 if self.device_token_origins is not None else 0
+        return (self.get_size_per_token() - origin_bytes) // 2
 
     def init_kv_buffer(self):
         if self.layout == "layer_first":
@@ -516,12 +658,22 @@ class MHATokenToKVPoolHost(HostKVCache):
                     "transfer_kv_per_layer_ph_lf",
                     "transfer_kv_all_layer_lf_ph",
                 ),
+                "token_origins": (
+                    "transfer_kv_per_layer_mla",
+                    "transfer_kv_per_layer_mla_pf_lf",
+                    "transfer_kv_all_layer_mla_lf_pf",
+                ),
             },
             "direct": {
                 "layer_first": ("transfer_kv_direct",),
                 "page_first_direct": (
                     "transfer_kv_per_layer_direct_pf_lf",
                     "transfer_kv_all_layer_direct_lf_pf",
+                ),
+                "token_origins": (
+                    "transfer_kv_direct",
+                    "transfer_kv_per_layer_mla_pf_lf",
+                    "transfer_kv_all_layer_mla_lf_pf",
                 ),
             },
         }
@@ -568,6 +720,10 @@ class MHATokenToKVPoolHost(HostKVCache):
     ):
         if not is_draft and not 0 <= layer_id < self.target_layer_num:
             return
+        if not is_draft and layer_id == 0 and self.token_origins is not None:
+            self._transfer_token_origins(
+                host_indices, device_indices, io_backend, load=True
+            )
         host_layer_id = layer_id
 
         if io_backend != "kernel_ascend":
@@ -732,6 +888,10 @@ class MHATokenToKVPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
+        if self.token_origins is not None:
+            self._transfer_token_origins(
+                host_indices, device_indices, io_backend, load=False
+            )
         if io_backend == "kernel_ascend":
             # NPU pools use contiguous multi-layer tensors and intentionally do
             # not build the CUDA-style k_data_ptrs/v_data_ptrs arrays.
@@ -1050,6 +1210,17 @@ class MHATokenToKVPoolHost(HostKVCache):
             element_size_list = [element_size] * len(ptr_list)
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
+        if self.token_origins is not None:
+            buffers_per_page = 2 * self.layer_num if self.layout == "layer_first" else 2
+            origin_ptr = self.token_origins.data_ptr()
+            ptrs, sizes = [], []
+            for page, index in enumerate(indices[:: self.page_size]):
+                start = page * buffers_per_page
+                ptrs.extend(ptr_list[start : start + buffers_per_page])
+                sizes.extend(element_size_list[start : start + buffers_per_page])
+                ptrs.append(origin_ptr + index * 16)
+                sizes.append(self.page_size * 16)
+            return ptrs, sizes
         return ptr_list, element_size_list
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:

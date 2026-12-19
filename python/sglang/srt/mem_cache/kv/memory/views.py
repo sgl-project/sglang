@@ -6,11 +6,19 @@ never a pool class. A view's per-layer methods take the layer id the router's
 `KVLayer.view_layer_id` names.
 """
 
+from __future__ import annotations
+
 import abc
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    import torch
 
 
 class KVLayoutView(abc.ABC):
     """Per-layer token KV storage."""
+
+    token_origins: Optional[torch.Tensor] = None
 
 
 class MHAKVView(KVLayoutView):

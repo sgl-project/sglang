@@ -506,6 +506,8 @@ class TestMambaHostPricing(CustomTestCase):
 
     def test_a_mamba_part_prices_this_runners_state_layers(self):
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        cfg.is_draft_worker = False
+        cfg.token_metadata_bytes = 0
         self.enterContext(published_topology(role="tokenizer", device="cpu"))
         cfg.sliding_window_size = None
         cfg.hybrid_gdn_config = None
@@ -555,6 +557,8 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
 
     def _configurator(self):
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        cfg.is_draft_worker = False
+        cfg.token_metadata_bytes = 0
         # The window the runner resolved for its layers.
         cfg.sliding_window_size = 128
         cfg.draft_parallel_layout = None
@@ -698,6 +702,7 @@ class TestFusedDraftDecision(CustomTestCase):
         cfg.mambaish_config = None
         cfg.use_mla_backend = False
         cfg.is_draft_worker = False
+        cfg.token_metadata_bytes = 0
         cfg.spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)
         # A hybrid sliding-window host: one full and one window layer, whose
         # declarations name the sub-pools the draft may fuse into.

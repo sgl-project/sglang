@@ -223,6 +223,8 @@ class TestControllerUnifiedKeys(CustomTestCase):
             start_layer=4,
             end_layer=8,
             layer_num=4,
+            supports_storage_backend=lambda backend: True,
+            token_origins=None,
             page_unified_layout=PageUnifiedLayout(
                 page_size=16,
                 layer_num=4,
