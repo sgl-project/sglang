@@ -3832,14 +3832,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def _on_transfer(self, info: TransferInfo) -> None:
         room, agent_name = info.room, info.agent_name
-        if room not in self.transfer_infos:
-            self.transfer_infos[room] = {}
-        self.transfer_infos[room][agent_name] = info
         required_dst_info_num = info.required_dst_info_num
         logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
-        if len(self.transfer_infos[room]) == required_dst_info_num:
+        if (
+            self._record_transfer_info(room, agent_name, info, required_dst_info_num)
+            is not None
+        ):
             logger.debug(f"{room=} is bootstrapped")
-            self._on_transfer_info_ready(room)
 
     def _parse_decode_inbound(
         self, msg: List[bytes]
