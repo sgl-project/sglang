@@ -1,6 +1,7 @@
 //! Parser names SGLang ports from Python, where Dynamo's parsers split output
 //! differently. Every other name goes to Dynamo.
 
+mod beam;
 mod kimi_k3;
 mod qwen3_coder;
 
@@ -11,6 +12,7 @@ use super::ToolDetector;
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
     Some(match tool_parser {
+        "beam" => Box::new(beam::BeamToolDetector::new(tools)),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.
