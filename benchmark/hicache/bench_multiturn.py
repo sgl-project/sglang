@@ -600,7 +600,13 @@ class WorkloadGenerator:
     def _send_heartbeat(self, input_len=100, output_len=20):
         """Send a small heartbeat request to the server."""
         heartbeat_input = [1] * input_len
-        payload = gen_payload(heartbeat_input, output_len, self.lora_path)
+        if self.api_format == "openai":
+            content = self.tokenizer.decode(heartbeat_input).strip() or "ping"
+            payload = gen_payload_openai(
+                [{"role": "user", "content": content}], output_len, self.model
+            )
+        else:
+            payload = gen_payload(heartbeat_input, output_len, self.lora_path)
         try:
             requests.post(self.url, json=payload, timeout=30)
         except Exception as e:
