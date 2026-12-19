@@ -329,6 +329,12 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
     if initial_state is not None and not has_packed_slots(initial_state):
+        if inplace_update:
+            # A packed copy would take the final states, and the pool would never see them.
+            raise ValueError(
+                "inplace_update needs each initial_state slot contiguous; got "
+                f"shape {tuple(initial_state.shape)} strides {initial_state.stride()}"
+            )
         initial_state = initial_state.contiguous()
     o, h = ChunkGatedDeltaRuleFunction.apply(
         q,

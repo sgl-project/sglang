@@ -338,6 +338,37 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             torch.equal(updating_pool[:batch_size], pool_init[:batch_size])
         )
 
+    def test_inplace_update_refuses_slots_it_would_copy(self):
+        """A pool whose slots are not each contiguous is read through a packed
+        copy, so an in-place update would land in the copy: it is refused."""
+        device = get_device()
+        num_heads, dim, tokens = 2, 32, 64
+        pool = torch.randn(
+            3, num_heads, dim, dim, dtype=torch.float32, device=device
+        ).transpose(-1, -2)
+        q = torch.randn(1, tokens, num_heads, dim, dtype=torch.bfloat16, device=device)
+        inputs = dict(
+            q=q,
+            k=torch.randn_like(q),
+            v=torch.randn_like(q),
+            g=torch.nn.functional.logsigmoid(
+                torch.randn(1, tokens, num_heads, dtype=q.dtype, device=device)
+            ),
+            beta=torch.sigmoid(
+                torch.randn(1, tokens, num_heads, dtype=q.dtype, device=device)
+            ),
+            initial_state=pool,
+            initial_state_indices=torch.tensor([1], dtype=torch.int32, device=device),
+            cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32, device=device),
+            head_first=False,
+            use_qk_l2norm_in_kernel=True,
+        )
+        with self.assertRaisesRegex(ValueError, "inplace_update"):
+            chunk_gated_delta_rule(**inputs)
+        before = pool.clone()
+        chunk_gated_delta_rule(**inputs, inplace_update=False)
+        self.assertTrue(torch.equal(pool, before))
+
     # ------------------------------------------------------------------
     # Head count sweep
     # ------------------------------------------------------------------
