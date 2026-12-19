@@ -17,8 +17,18 @@ class LinearTimePredictor(InferTimePredictor):
         *,
         base_ms: float = 10.0,
         per_token_ms: float = 0.0,
+        pp_comm_ms: float | None = None,
+        decode_pp_comm_ms: float | None = None,
+        stage_weights: list[float] | None = None,
     ):
-        super().__init__(model, hw, config)
+        super().__init__(
+            model,
+            hw,
+            config,
+            pp_comm_ms=pp_comm_ms,
+            decode_pp_comm_ms=decode_pp_comm_ms,
+            stage_weights=stage_weights,
+        )
         for name, value in (("base_ms", base_ms), ("per_token_ms", per_token_ms)):
             try:
                 valid = (
