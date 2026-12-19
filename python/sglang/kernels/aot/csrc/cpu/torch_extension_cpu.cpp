@@ -1,4 +1,5 @@
 /* Copyright 2025 SGLang Team. All Rights Reserved.
+SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -435,6 +436,10 @@ at::Tensor fused_experts_cpu(
     const std::optional<double>& limit,
     bool is_vnni,
     const std::optional<std::string>& activation);
+
+#if defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+void prepack_moe_weight(const at::Tensor& weight, at::Tensor& packed_weight, const std::string& isa);
+#endif
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
 at::Tensor shared_expert_cpu(
@@ -1012,6 +1017,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "float? alpha, float? "
       "limit, bool is_vnni, str? activation=None) -> Tensor");
   m.impl("fused_experts_cpu", torch::kCPU, &fused_experts_cpu);
+
+#if defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+  m.def("prepack_moe_weight(Tensor weight, Tensor(a!) packed_weight, str isa) -> ()");
+  m.impl("prepack_moe_weight", torch::kCPU, &prepack_moe_weight);
+#endif
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
   // weight absorption

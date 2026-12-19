@@ -1,5 +1,10 @@
-#include "../common.h"
-#include "op.h"
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+
+#include "../../common.h"
+#include "../op.h"
+#include "moe.h"
 
 namespace {
 
@@ -225,24 +230,15 @@ void fused_experts_int8_kernel_impl<at::BFloat16>(
 // topk_ids: [M, topk] (int32_t)
 // w13_scale: [E, 2N]
 // w2_scale: [E, K]
-at::Tensor fused_experts_cpu(
-    at::Tensor& hidden_states,
-    at::Tensor& w13,
-    at::Tensor& w2,
-    at::Tensor& topk_weights,
-    at::Tensor& topk_ids,
+at::Tensor fused_experts_cpu_int8_dynamic(
+    const at::Tensor& hidden_states,
+    const at::Tensor& w13,
+    const at::Tensor& w2,
+    const at::Tensor& topk_weights,
+    const at::Tensor& topk_ids,
     bool inplace,
-    int64_t moe_comp_method,
     const std::optional<at::Tensor>& w13_scale,
     const std::optional<at::Tensor>& w2_scale,
-    const std::optional<at::Tensor>& /*w13_zero*/,
-    const std::optional<at::Tensor>& /*w2_zero*/,
-    const std::optional<std::vector<int64_t>> block_size,
-    const std::optional<at::Tensor>& /*w1_bias*/,
-    const std::optional<at::Tensor>& /*w2_bias*/,
-    const std::optional<double>& /*alpha*/,
-    const std::optional<double>& /*limit*/,
-    bool /*is_vnni*/,
     const std::optional<std::string>& activation) {
   const auto st = hidden_states.scalar_type();
   CHECK_INPUT(hidden_states);
@@ -258,7 +254,7 @@ at::Tensor fused_experts_cpu(
   CHECK_EQ(topk_ids.scalar_type(), at::kInt);
 
   if (activation.has_value() && activation.value() != "silu") {
-    TORCH_CHECK(false, "fused_experts_cpu on ARM64 only supports activation='silu', got: ", activation.value());
+    TORCH_CHECK(false, "fused_experts_cpu_int8_dynamic only supports activation='silu', got: ", activation.value());
   }
 
   // TODO: support topk_weights to be bf16 or fp16 in the kernel
