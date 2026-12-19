@@ -37,6 +37,22 @@ def use_aiter_bpreshuffle_gfx95() -> bool:
     return use_aiter_gfx95() and get_hip_version() >= (7, 2, 0)
 
 
+def aiter_block_fp8_moe_applies_swiglu_limit() -> bool:
+    """Whether AITER's fused_moe clamps SiLU at ``swiglu_limit`` for 128x128
+    block-FP8 (per_1x128) experts.
+
+    ROCm/aiter#7019 added the clamp and #7361 lists the quant types that apply
+    it. Builds before #7019 accept ``swiglu_limit`` but run these experts
+    unclamped.
+    """
+    try:
+        from aiter import QuantType
+        from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES
+    except ImportError:
+        return False
+    return QuantType.per_1x128 in RUNTIME_SILU_LIMIT_QUANT_TYPES
+
+
 _aiter_chip_info_cached = False
 
 
