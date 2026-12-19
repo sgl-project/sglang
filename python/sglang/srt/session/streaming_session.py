@@ -129,18 +129,41 @@ class StreamingSession:
 
         req = params.req
 
-        # [NPU] Below one aligned page, drop the slot's KV and fully prefill.
+        # [NPU] Only reuse a whole page if we can replay its suffix.
+        restore_len = None
         if is_npu() and self.cache.page_size > 1:
             expected_prefix_len = min(slot.kv.kv_committed_len, len(params.key))
             aligned_prefix_len = (
                 expected_prefix_len // self.cache.page_size
             ) * self.cache.page_size
+            rewind = aligned_prefix_len < slot.kv.kv_committed_len
+            # Replaying position 129 needs S128, not the live state at 129.
+            # A prefix probe can trim the row before admission stages the copy.
+            if (
+                slot.kv.holds_mamba
+                and (rewind or req.kv is slot.kv)
+                and self._has_mamba_checkpoint(slot.kv, aligned_prefix_len)
+            ):
+                restore_len = aligned_prefix_len
+            # The first replayed query still needs its full left window.
+            missing_window = (
+                rewind
+                and slot.kv.max_evicted_seqlen
+                and any(
+                    slot.kv.get_evicted_seqlen(pool)
+                    > max(0, aligned_prefix_len - window)
+                    for pool, window in self.cache.window_sub_pools()
+                )
+            )
             if (
                 aligned_prefix_len < slot.kv.cache_protected_len
                 or aligned_prefix_len == 0
+                or missing_window
+                or (rewind and slot.kv.holds_mamba and restore_len is None)
             ):
                 # Release KV to avoid leak and fallback to full prefill.
-                # req remains unassigned, so alloc_for_extend treats it as new.
+                if req.kv is slot.kv:
+                    req.detach_kv()
                 self.release_session(req.session.session_id)
                 return None
 
@@ -150,6 +173,9 @@ class StreamingSession:
         prefix_len = min(slot.kv.kv_committed_len, len(params.key))
 
         resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
+        if restore_len is not None:
+            prefix_len = restore_len
+            resumes_from_checkpoint = True
         if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
             # No checkpoint where the record ends: match the tree like a
             # first turn.
@@ -196,6 +222,17 @@ class StreamingSession:
             last_host_node=slot.virtual_node,
             best_match_node=slot.virtual_node,
             cache_protected_len=slot.kv.cache_protected_len,
+        )
+
+    def _has_mamba_checkpoint(self, kv: ReqKvInfo, prefix_len: int) -> bool:
+        """The staged copy needs a live tracking slot at the selected depth."""
+        position = kv.mamba_last_track_idx
+        return (
+            kv.mamba_last_track_seqlen == prefix_len
+            and position is not None
+            and kv.mamba_ping_pong_track_buffer is not None
+            and not kv.mamba_ping_pong_empty[position]
+            and self.cache.token_to_kv_pool_allocator.state.ckpt_pool is None
         )
 
     def try_cache_finished_req(self, req: Req) -> bool:
