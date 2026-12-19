@@ -19,7 +19,14 @@ import torch
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import Glm5NextProcessor, PretrainedConfig, PreTrainedTokenizerFast
+from transformers import (
+    Gemma3Config,
+    Glm5NextProcessor,
+    PretrainedConfig,
+    PreTrainedTokenizerFast,
+    Qwen2_5OmniConfig,
+    Qwen3VLMoeConfig,
+)
 from transformers.image_processing_backends import PilBackend
 from transformers.image_processing_utils import BaseImageProcessor
 
@@ -609,6 +616,32 @@ class TestPatchTextConfig(CustomTestCase):
         self.assertEqual(parent.pad_token_id, 0)
         self.assertEqual(text.pad_token_id, 99)
 
+    def test_propagates_parent_tie_word_embeddings_false_when_both_present(self):
+        """Regression test for #59309: parent tie_word_embeddings=False must
+        override a sub-config default of True under transformers v5.
+        """
+        parent = PretrainedConfig()
+        parent.tie_word_embeddings = False
+        text = PretrainedConfig()
+        text.tie_word_embeddings = True
+
+        result = _patch_text_config(parent, text)
+        self.assertIs(result.tie_word_embeddings, False)
+        self.assertIs(parent.tie_word_embeddings, False)
+
+    def test_preserves_text_tie_word_embeddings_false_when_parent_true(self):
+        """Negative branch: an explicit text_config.tie_word_embeddings=False
+        must not be clobbered by a parent default of True.
+        """
+        parent = PretrainedConfig()
+        parent.tie_word_embeddings = True
+        text = PretrainedConfig()
+        text.tie_word_embeddings = False
+
+        result = _patch_text_config(parent, text)
+        self.assertIs(result.tie_word_embeddings, False)
+        self.assertIs(parent.tie_word_embeddings, True)
+
 
 # ---------------------------------------------------------------------------
 # get_context_length
@@ -757,6 +790,36 @@ class TestGetHfTextConfig(CustomTestCase):
         get_hf_text_config(cfg)
         self.assertIn("type", cfg.rope_scaling)
         self.assertEqual(cfg.rope_scaling["type"], "llama3")
+
+    def test_propagates_parent_tie_word_embeddings_false_for_multimodal_configs(self):
+        """Regression test for #59309: composite multimodal configs default
+        text_config.tie_word_embeddings=True under transformers v5 even when
+        the parent config sets tie_word_embeddings=False.
+        """
+        for config_cls in (Qwen3VLMoeConfig, Gemma3Config):
+            with self.subTest(config_cls=config_cls.__name__):
+                cfg = config_cls(tie_word_embeddings=False)
+                result = get_hf_text_config(cfg)
+                self.assertIs(cfg.tie_word_embeddings, False)
+                self.assertIs(result.tie_word_embeddings, False)
+
+    def test_preserves_text_tie_word_embeddings_false_for_gemma3(self):
+        """Negative branch: an explicit text_config.tie_word_embeddings=False
+        must stay False when Gemma3Config keeps its default parent value True.
+        """
+        cfg = Gemma3Config(text_config={"tie_word_embeddings": False})
+        result = get_hf_text_config(cfg)
+        self.assertIs(cfg.tie_word_embeddings, True)
+        self.assertIs(result.tie_word_embeddings, False)
+
+    def test_thinker_config_propagates_tie_word_embeddings_false(self):
+        """Regression test for #59309: nested thinker_config.tie_word_embeddings=False
+        must propagate into thinker_config.text_config under transformers v5.
+        """
+        cfg = Qwen2_5OmniConfig(thinker_config={"tie_word_embeddings": False})
+        result = get_hf_text_config(cfg)
+        self.assertIs(cfg.thinker_config.tie_word_embeddings, False)
+        self.assertIs(result.tie_word_embeddings, False)
 
 
 # ---------------------------------------------------------------------------
