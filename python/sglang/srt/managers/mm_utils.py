@@ -25,7 +25,7 @@ from sglang.srt.managers.io_struct import (
     BaseBatchReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
-    unwrap_object_fields_from_pickle,
+    decode_object_fields,
 )
 
 # Preserve the existing initialization import for downstream callers.
@@ -1860,7 +1860,7 @@ def discard_shm_features(obj) -> None:
     if not isinstance(obj.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
         return
     if isinstance(obj.mm_inputs, MultimodalProcessorOutput):
-        obj.mm_inputs = unwrap_object_fields_from_pickle(obj.mm_inputs)
+        obj.mm_inputs = decode_object_fields(obj.mm_inputs)
     for item in obj.mm_inputs.mm_items:
         _discard_tensor_or_list(item.feature)
         _discard_tensor_or_list(item.precomputed_embeddings)
