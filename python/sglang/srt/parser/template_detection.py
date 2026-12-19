@@ -1089,6 +1089,15 @@ def _architecture_parser_defaults(server_args) -> Dict[str, str]:
     if not missing:
         return {}
 
+    # Hydra shares its architecture with GLM, but always prefills <think>.
+    path = str(getattr(cfg, "model_path", "")).lower().rstrip("/")
+    if not getattr(cfg, "chat_template", None) and (
+        path.split("/")[-1] == "hydra-1-flash"
+        or "models--perplexity-ai--hydra-1-flash" in path.split("/")
+    ):
+        defaults = {"reasoning_parser": "glm45", "tool_call_parser": "hydra"}
+        return {attr: defaults[attr] for attr in missing}
+
     model_config = getattr(server_args, "_model_config", None)
     if model_config is None:
         return {}

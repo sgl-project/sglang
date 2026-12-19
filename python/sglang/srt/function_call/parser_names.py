@@ -21,6 +21,7 @@ TOOL_CALL_PARSER_NAMES = [
     "ernie55",
     "glm",
     "glm47",
+    "hydra",
     "flint",
     "gpt-oss",
     "granite_toolcall_parser",

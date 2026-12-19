@@ -2230,6 +2230,48 @@ class ServingChatTestCase(CustomTestCase):
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertEqual(kwargs["tools"], expected_tools)
 
+    def test_hydra_reasoning_boundary_and_single_call(self):
+        self.chat.tool_call_parser = "hydra"
+        call = "<tool_call>weather</tool_call>"
+        for handled in (False, True):
+            self.chat.reasoning_parser = "glm45" if handled else None
+            self.chat._reasoning_detector = (
+                ReasoningParser(model_type="glm45", stream_reasoning=True).detector
+                if handled
+                else None
+            )
+            for choice in ("auto", "required"):
+                with self.subTest(handled=handled, choice=choice):
+                    request = ChatCompletionRequest(
+                        model="x",
+                        messages=[{"role": "user", "content": "hi"}],
+                        input_ids=[1, 2, 3],
+                        tools=[
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "weather",
+                                    "strict": False,
+                                    "parameters": {"type": "object", "properties": {}},
+                                },
+                            }
+                        ],
+                        tool_choice=choice,
+                        parallel_tool_calls=False,
+                    )
+                    processed = self.chat._process_messages(
+                        request, is_multimodal=False
+                    )
+                    kind, tag = processed.tool_call_constraint
+                    self.assertEqual(kind, "structural_tag")
+                    grammar = Grammar.from_structural_tag(tag)
+                    answer = ("" if handled else "Plan</think>") + "Checking" + call
+                    self.assertTrue(_is_grammar_accept_string(grammar, answer))
+                    self.assertFalse(
+                        _is_grammar_accept_string(grammar, "</think>" + answer)
+                    )
+                    self.assertFalse(_is_grammar_accept_string(grammar, answer + call))
+
     def test_glm47_without_tools_has_no_tool_call_constraint(self):
         """A plain GLM47 chat must not get the full-assistant EBNF: its
         terminal state finishes the request even under ignore_eos."""

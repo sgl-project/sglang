@@ -305,6 +305,7 @@ class Glm47MoeDetector(BaseFormatDetector):
       <tool_call>get_weather<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>上海</arg_value><arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call>
     """
 
+    _preserve_raw_strings = False
     _STREAMING_PARTIAL_PATTERN = re.compile(
         r"<tool_call>(.*?)(?:(<arg_key.*?))?(?:(</tool_call>)|$)", re.DOTALL
     )
@@ -890,6 +891,9 @@ class Glm47MoeDetector(BaseFormatDetector):
         for arg_key, arg_value in pairs:
             arg_key = arg_key.strip()
             arg_type = get_argument_type(func_name, arg_key, tools, known_arguments)
+            if self._preserve_raw_strings and arg_type == "string":
+                arguments[arg_key] = arg_value
+                continue
             parsed_value, is_good_json = parse_arguments(
                 arg_value, arg_type or "string"
             )
@@ -949,3 +953,92 @@ class Glm47MoeDetector(BaseFormatDetector):
 
     def get_structural_tag_name(self) -> str:
         return "glm_4_7"
+
+
+class HydraDetector(Glm47MoeDetector):
+    """Hydra always prefills <think>, including for an empty reasoning block."""
+
+    # Hydra's template serializes only non-string arguments as JSON.
+    _preserve_raw_strings = True
+    reasoning_handled = False
+
+    def get_structural_tag_name(self) -> str:
+        from xgrammar import builtin_structural_tag
+
+        if not self.reasoning_handled and hasattr(
+            builtin_structural_tag, "get_hydra_1_flash_structural_tag"
+        ):
+            return "hydra_1_flash"
+        return super().get_structural_tag_name()
+
+    def get_structural_tag(
+        self,
+        tools: Optional[List[Tool]] = None,
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]] = "auto",
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ) -> Optional[StructuralTag]:
+        tag = super().get_structural_tag(
+            tools, tool_choice, not self.reasoning_handled, parallel_tool_calls
+        )
+        if tag is None:
+            return tag
+
+        from xgrammar.structural_tag import (
+            AnyTextFormat,
+            OrFormat,
+            SequenceFormat,
+            TagFormat,
+            TagsWithSeparatorFormat,
+            TriggeredTagsFormat,
+        )
+
+        body = tag.format if self.reasoning_handled else tag.format.elements[-1]
+        if tool_choice == "auto":
+            if not isinstance(body, TriggeredTagsFormat):
+                return tag
+            # Hydra renders text only before the first call.
+            body.stop_after_first = True
+            if parallel_tool_calls:
+                rest = TagsWithSeparatorFormat(
+                    tags=body.tags, separator="", at_least_one=False
+                )
+                if self.reasoning_handled:
+                    tag.format = SequenceFormat(elements=[body, rest])
+                else:
+                    tag.format.elements.append(rest)
+            return tag
+
+        # The template emits assistant content before the first required call.
+        # Consume the opening marker once, then dispatch on the tool name.
+        tags = [body] if isinstance(body, TagFormat) else body.tags
+        marker = "<tool_call>"
+        preamble = TagFormat(
+            begin="",
+            content=AnyTextFormat(
+                excludes=[
+                    "<think>",
+                    "</think>",
+                    "</tool_call>",
+                    "<arg_key>",
+                    "</arg_key>",
+                    "<arg_value>",
+                    "</arg_value>",
+                ]
+            ),
+            end=marker,
+        )
+        first = OrFormat(
+            elements=[
+                t.model_copy(update={"begin": t.begin.removeprefix(marker)})
+                for t in tags
+            ]
+        )
+        elements = [preamble, first]
+        if parallel_tool_calls and tool_choice == "required":
+            elements.append(
+                TagsWithSeparatorFormat(tags=tags, separator="", at_least_one=False)
+            )
+        if not self.reasoning_handled:
+            elements.insert(0, tag.format.elements[0])
+        return StructuralTag(format=SequenceFormat(elements=elements))

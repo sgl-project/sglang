@@ -34,7 +34,7 @@ from sglang.srt.function_call.glm4_moe_detector import (
     GlmSpecialTokenConfig,
     generate_glm_grammar,
 )
-from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
+from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector, HydraDetector
 from sglang.srt.function_call.gpt_oss_detector import GptOssDetector
 from sglang.srt.function_call.granite_toolcall_detector import GraniteToolCallDetector
 from sglang.srt.function_call.hermes_detector import HermesDetector
@@ -96,6 +96,7 @@ class FunctionCallParser:
         "ernie55": Ernie5_5Detector,
         "glm": Glm4MoeDetector,
         "glm47": Glm47MoeDetector,
+        "hydra": HydraDetector,
         "flint": Glm47MoeDetector,
         "ergo": ErgoDetector,
         "gpt-oss": GptOssDetector,
@@ -146,6 +147,7 @@ class FunctionCallParser:
         tool_choice=None,
         prefix: str = "",
         constrained: bool = False,
+        reasoning_handled: bool = False,
     ):
         self.tools = tools
         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
@@ -169,7 +171,9 @@ class FunctionCallParser:
                 message or f"Unsupported tool_call_parser: {tool_call_parser}"
             )
 
-        if isinstance(detector, Glm47MoeDetector):
+        if isinstance(detector, HydraDetector):
+            detector.reasoning_handled = reasoning_handled
+        elif isinstance(detector, Glm47MoeDetector):
             detector.use_full_assistant_constraint = (
                 envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
                 and not any(tool.function.strict for tool in tools)
@@ -387,10 +391,11 @@ class FunctionCallParser:
             for tool in self.tools
         ]
 
-    def constrains_auto_tool_choice(self) -> bool:
+    def constrains_auto_tool_choice(self, parallel_tool_calls: bool = True) -> bool:
         """Whether automatic tool choice takes the tools' structural tag."""
         return (
-            any(tool.function.strict for tool in self.tools)
+            (isinstance(self.detector, HydraDetector) and not parallel_tool_calls)
+            or any(tool.function.strict for tool in self.tools)
             or self.tool_strict_level >= ToolStrictLevel.FUNCTION
         )
 
@@ -421,7 +426,8 @@ class FunctionCallParser:
         """
         is_required = tool_choice == "required" or isinstance(tool_choice, ToolChoice)
         should_constrain_auto = (
-            tool_choice == "auto" and self.constrains_auto_tool_choice()
+            tool_choice == "auto"
+            and self.constrains_auto_tool_choice(parallel_tool_calls)
         )
         structural_tag_tools = self.structural_tag_tools()
         if isinstance(self.detector, ResponseTemplateToolDetector):

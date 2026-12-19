@@ -3079,6 +3079,159 @@ class TestGlm4MoeDetector(CustomTestCase):
                 )
 
 
+class TestHydra(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained("perplexity-ai/hydra-1-flash")
+        info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+        compiler = xgr.GrammarCompiler(info, max_threads=2)
+        cls.tokenizer = tokenizer
+        cls.compiler = compiler
+        cls.vocab_size = info.vocab_size
+
+    def test_hydra_round_trip(self):
+        for handled in (False, True):
+            for case in (
+                ("auto", 0, "Sunny", "", "low", True),
+                ("auto", 1, "Checking", "Plan", "high", False),
+                ("auto", 2, "Checking", "Plan", "high", True),
+                ("required", 2, "Checking", "Plan", "max", True),
+                ("required", 1, "", "", "high", False),
+                ("named", 1, "Checking", "Plan", "low", False),
+                ("named", 1, "", "", "max", True),
+            ):
+                with self.subTest(handled=handled, case=case):
+                    self._replay(handled, *case)
+
+    def _replay(self, handled, choice, count, content, reasoning, effort, strict):
+        from xgrammar.testing import _is_grammar_accept_string
+
+        tokenizer, compiler, vocab_size = self.tokenizer, self.compiler, self.vocab_size
+        messages = [{"role": "user", "content": "Weather?"}]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather",
+                    "strict": strict,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ]
+        tools.append(
+            {
+                "type": "function",
+                "function": {**tools[0]["function"], "name": "forecast"},
+            }
+        )
+        args = {"city": '"北京"' if count == 1 else "北京"}
+        call = {"type": "function", "function": {"name": "weather", "arguments": args}}
+        reply = {
+            "role": "assistant",
+            "reasoning_content": reasoning,
+            "content": content,
+            "tool_calls": [call] * count,
+        }
+
+        def render(history, generate):
+            return tokenizer.apply_chat_template(
+                history,
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=generate,
+                reasoning_effort=effort,
+                enable_thinking=False,
+            )
+
+        def encode(text):
+            return tokenizer.encode(text, add_special_tokens=False)
+
+        prompt = render(messages, True)
+        full = render(messages + [reply], False)
+        assert prompt.endswith("<think>") and full.startswith(prompt)
+        output = full[len(prompt) :]
+        assert encode(full) == encode(prompt) + encode(output)
+        assert tokenizer.decode(encode(output)) == output
+        suffix = output.split("</think>", 1)[1] if handled else output
+        named = {"type": "function", "function": {"name": "weather"}}
+        parser = FunctionCallParser(
+            [Tool(**tool) for tool in tools], "hydra", reasoning_handled=handled
+        )
+        kind, tag = parser.get_structure_constraint(
+            ToolChoice(**named) if choice == "named" else choice,
+            parallel_tool_calls=count != 1,
+        )
+        assert kind == "structural_tag"
+        if handled:
+            thought, answer = ReasoningParser(
+                "glm45", force_reasoning=True
+            ).parse_non_stream(output)
+            assert (thought or "") == reasoning and answer == suffix
+        text, calls = parser.parse_non_stream(suffix)
+        assert [(c.name, json.loads(c.parameters)) for c in calls] == [
+            ("weather", args)
+        ] * count
+        assert (text or "") == ("" if handled else reasoning + "</think>") + content
+        matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(tag))
+        bits = xgr.allocate_token_bitmask(1, vocab_size)
+        for token in encode(suffix) + [tokenizer.eos_token_id]:
+            matcher.fill_next_token_bitmask(bits)
+            assert (int(bits[0, token // 32]) >> (token % 32)) & 1
+            assert matcher.accept_token(token)
+        assert matcher.is_terminated()
+
+        grammar = xgr.Grammar.from_structural_tag(tag)
+        assert not _is_grammar_accept_string(grammar, "</think>" + suffix)
+        if not handled:
+            assert not _is_grammar_accept_string(
+                grammar, suffix.split("</think>", 1)[1]
+            )
+        if count:
+            assert not _is_grammar_accept_string(
+                grammar, suffix.replace(">weather<", ">wrong<")
+            )
+            assert _is_grammar_accept_string(
+                grammar, suffix.replace(">weather<", ">forecast<")
+            ) == (choice != "named")
+            if strict:
+                assert not _is_grammar_accept_string(
+                    grammar, suffix.replace(">city<", ">wrong<")
+                )
+            if choice == "auto":
+                assert not _is_grammar_accept_string(grammar, suffix + "after")
+                if count > 1:
+                    between = suffix.replace("</tool_call>", "</tool_call>between", 1)
+                    assert not _is_grammar_accept_string(grammar, between)
+            if count == 1:
+                assert not _is_grammar_accept_string(
+                    grammar, suffix + suffix[suffix.index("<tool_call>") :]
+                )
+            if choice != "auto":
+                assert not _is_grammar_accept_string(
+                    grammar, suffix.split("<tool_call>")[0]
+                )
+        if count == 1:
+            stream = FunctionCallParser(
+                [Tool(**tool) for tool in tools], "hydra", reasoning_handled=handled
+            )
+            chunks = [
+                stream.parse_stream_chunk(suffix[i : i + 3])
+                for i in range(0, len(suffix), 3)
+            ]
+            chunks.append(stream.parse_stream_end())
+            assert "".join(delta for delta, _ in chunks) == text
+            items = [item for _, batch in chunks for item in batch]
+            assert [item.name for item in items if item.name] == ["weather"]
+            assert json.loads("".join(item.parameters for item in items)) == args
+
+
 class TestGlm47MoeDetector(unittest.TestCase):
     def setUp(self):
         self.tools = [_glm_weather_tool()]
