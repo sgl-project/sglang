@@ -19,7 +19,62 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _remap_dcp_fp32_kernel(
+        in_ptr,
+        out_ptr,
+        n_elements,
+        dcp_size: tl.constexpr,
+        dcp_rank: tl.constexpr,
+        interleave_size: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        val = tl.load(in_ptr + offs, mask=mask, other=-1)
+        blk = val // interleave_size
+        rem_off = val - blk * interleave_size
+        owner = blk - (blk // dcp_size) * dcp_size
+        valid = (val >= 0) & (owner == dcp_rank)
+        local_idx = (blk // dcp_size) * interleave_size + rem_off
+        out_i32 = tl.where(valid, local_idx, -1)
+        tl.store(out_ptr + offs, out_i32.to(tl.float32), mask=mask)
+
+except Exception:
+    _remap_dcp_fp32_kernel = None
+
+
+def _fast_triton_remap_dcp_sparse_indices(
+    topk_indices: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+    interleave_size: int,
+) -> torch.Tensor:
+    flat = topk_indices.contiguous()
+    n = flat.numel()
+    if n == 0:
+        return flat.clone()
+    out_fp32 = torch.empty(flat.shape, dtype=torch.float32, device=flat.device)
+    block = 2048
+    grid = ((n + block - 1) // block,)
+    _remap_dcp_fp32_kernel[grid](
+        flat,
+        out_fp32,
+        n,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        interleave_size=interleave_size,
+        BLOCK=block,
+    )
+    return torch.sort(out_fp32, dim=-1, descending=True).values.to(topk_indices.dtype)
 
 # NOTE(yhyang201): under DCP, Kimi-K3.1 shards the DSA index-K cache by token like
 # the MLA KV instead of replicating it; the indexer merges per-rank top-k exactly.
@@ -216,6 +271,16 @@ def remap_dcp_sparse_indices(
         return topk_indices
     if interleave_size < 1:
         raise ValueError(f"interleave_size must be positive, got {interleave_size}")
+
+    if (
+        envs.SGLANG_NPU_FAST_DCP_REMAP.get()
+        and _remap_dcp_fp32_kernel is not None
+        and topk_indices.device.type == "npu"
+        and topk_indices.dtype == torch.int32
+    ):
+        return _fast_triton_remap_dcp_sparse_indices(
+            topk_indices, dcp_size, dcp_rank, interleave_size
+        )
 
     # Float32 is faster than integer division/remainder on Ascend for this hot
     # path.  Keep the math equivalent to localize_dcp_indices above.

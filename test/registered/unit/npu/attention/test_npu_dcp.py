@@ -281,6 +281,68 @@ class TestNpuDcpSparseIndexRemap(CustomTestCase):
             [-1] * 4 + [0, 1, 2, 3] + [-1] * 8 + [4, 5, 6, 7] + [-1] * 4,
         )
 
+    def test_fast_dcp_remap_falls_back_cleanly_on_cpu(self):
+        from sglang.srt.environ import envs
+
+        topk = torch.tensor([[7, 4, 2, -1, 8, 0]], dtype=torch.int32)
+        with envs.SGLANG_NPU_FAST_DCP_REMAP.override(True):
+            got = remap_dcp_sparse_indices(
+                topk, dcp_size=2, dcp_rank=0, interleave_size=self.PAGE_SIZE
+            )
+        expected = torch.tensor([[2, 4, 0, -1, -1, -1]], dtype=torch.int32)
+        self.assertTrue(torch.equal(got, expected))
+
+    def test_fast_dcp_remap_matches_reference_multiset_and_tail_padding(self):
+        from sglang.srt.layers.dcp import layout as dcp_layout
+
+        def fake_triton_kernel(_grid):
+            def _run(flat, out_fp32, _n, dcp_size, dcp_rank, interleave_size, BLOCK):
+                blk = torch.div(flat, interleave_size, rounding_mode="trunc")
+                rem = flat - blk * interleave_size
+                owner = blk - torch.div(blk, dcp_size, rounding_mode="trunc") * dcp_size
+                valid = (flat >= 0) & (owner == dcp_rank)
+                local_idx = (
+                    torch.div(blk, dcp_size, rounding_mode="trunc") * interleave_size
+                    + rem
+                )
+                out_fp32.copy_(
+                    torch.where(valid, local_idx, torch.full_like(flat, -1)).to(
+                        torch.float32
+                    )
+                )
+
+            return _run
+
+        torch.manual_seed(0)
+        for interleave_size in (1, 4, 128):
+            for dcp_size in (2, 4):
+                topk = torch.randint(-1, 2048, (4, 64), dtype=torch.int32)
+                for rank in range(dcp_size):
+                    ref = remap_dcp_sparse_indices(
+                        topk, dcp_size, rank, interleave_size=interleave_size
+                    )
+                    with patch.object(
+                        dcp_layout,
+                        "_remap_dcp_fp32_kernel",
+                        MagicMock(__getitem__=lambda _self, g: fake_triton_kernel(g)),
+                    ):
+                        fast = dcp_layout._fast_triton_remap_dcp_sparse_indices(
+                            topk, dcp_size, rank, interleave_size
+                        )
+                    self.assertEqual(fast.shape, ref.shape)
+                    self.assertEqual(fast.dtype, ref.dtype)
+                    self.assertTrue(
+                        torch.equal(
+                            torch.sort(ref, dim=-1, descending=True).values, fast
+                        )
+                    )
+        # Empty tensor edge case
+        empty = torch.empty((0, 16), dtype=torch.int32)
+        self.assertEqual(
+            dcp_layout._fast_triton_remap_dcp_sparse_indices(empty, 2, 0, 1).shape,
+            empty.shape,
+        )
+
 
 class TestNpuDcpSparseAttentionContract(CustomTestCase):
     def setUp(self):
