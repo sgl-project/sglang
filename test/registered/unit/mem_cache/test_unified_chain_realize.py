@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import allocator_operation
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
@@ -972,6 +973,9 @@ def _empty_tree():
         mamba_evictable_size=lambda: 0,
         supports_mamba=lambda: True,
         window_retain_size=lambda component: 32,
+        supports_prefix_sharing=lambda: False,
+        window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda: 0,
     )
 
 
@@ -1010,16 +1014,13 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
                         queue = self._queue(allocator)
                         slots = queue._pending_state_slots(req)
                         self.assertEqual(slots, 1)
-                        budgets = dict(
-                            full_allocatable_tokens=10**9,
-                            window_allocatable_tokens=None,
-                        )
+                        budget = create_prefill_budget(allocator, queue.tree_cache)
                         alone = queue._prealloc_reservation_fits(
-                            token_demand(allocator, tokens, tokens), **budgets
+                            token_demand(allocator, tokens, tokens), budget=budget
                         )
                         if not queue._prealloc_reservation_fits(
                             token_demand(allocator, tokens, tokens, state_slots=slots),
-                            **budgets,
+                            budget=budget,
                         ):
                             split_admits += alone
                             continue
