@@ -2414,9 +2414,12 @@ class CommonKVManager(BaseKVManager):
         self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
     ):
         # Cached sockets are shared across sender threads and zmq sockets are
-        # not thread-safe; serialize sends per endpoint.
-        sock = self._connect(endpoint, is_ipv6=is_ipv6)
-        with self._socket_send_locks[endpoint]:
+        # not thread-safe; hold the per-endpoint lock across _connect() and
+        # send_multipart() so a reconnect cannot close a socket mid-send.
+        with self._socket_lock:
+            lock = self._socket_send_locks.setdefault(endpoint, threading.Lock())
+        with lock:
+            sock = self._connect(endpoint, is_ipv6=is_ipv6)
             sock.send_multipart(parts)
 
     def get_mha_kv_ptrs_with_pp(
