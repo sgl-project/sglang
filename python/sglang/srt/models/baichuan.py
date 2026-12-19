@@ -189,11 +189,19 @@ class BaiChuanAttention(nn.Module):
             head_end = (tp_rank + 1) * self.num_heads
             alibi_slopes = _get_alibi_slopes(self.total_num_heads)
             alibi_slopes = alibi_slopes[head_start:head_end]
-            self.alibi_slopes = torch.tensor(
-                alibi_slopes,
-                dtype=dtype,
-                device="npu" if _is_npu else "xpu" if _is_xpu else "cuda",
+            alibi_device = (
+                "npu"
+                if _is_npu
+                else "xpu"
+                if _is_xpu
+                else "cuda"
+                if torch.cuda.is_available()
+                else "cpu"
             )
+            self.alibi_slopes = alibi_slopes.to(
+                dtype=dtype if _is_npu else torch.float32,
+                device=alibi_device,
+            ).contiguous()
         else:
             self.rotary_emb = get_rope(
                 self.head_dim,
@@ -203,7 +211,7 @@ class BaiChuanAttention(nn.Module):
             )
 
         self.attn_kwargs = {}
-        if self.position_embedding == "ALIBI" and _is_npu:
+        if self.position_embedding == "ALIBI":
             self.attn_kwargs["slopes"] = self.alibi_slopes
 
     def forward(

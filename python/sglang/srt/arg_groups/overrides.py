@@ -1305,6 +1305,19 @@ def _deterministic_sampling_backend(view: Any) -> dict:
     return {}
 
 
+def _deterministic_uses_alibi(view: Any) -> bool:
+    """Whether the model uses ALiBi positional bias (requires Triton on CUDA/HIP)."""
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        return bool(getattr(model_config_of(view), "use_alibi", False))
+    except Exception:
+        return False
+
+
 def _deterministic_is_deepseek_model(view: Any) -> bool:
     """Check the model architecture for deterministic DeepSeek backend selection."""
     from sglang.srt.connector import ConnectorType
@@ -1465,7 +1478,7 @@ def _deterministic_attention_backend(view: Any) -> dict:
         if get_platform().is_xpu:
             # fa3 and flashinfer have no XPU kernels.
             backend = "intel_xpu"
-        elif get_platform().is_hip:
+        elif get_platform().is_hip or _deterministic_uses_alibi(view):
             backend = "triton"
         elif get_platform().is_sm100 or get_platform().is_sm120:
             # Blackwell and newer architectures
