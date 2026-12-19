@@ -955,6 +955,11 @@ impl Responses<'_> {
             .clone()
             .filter(|id| !id.is_empty())
             .unwrap_or_else(response_id);
+        crate::message::monitor_ids::reject_reserved_caller_rid(
+            self.server_args.activation_monitor_score_owner.as_deref(),
+            &id,
+        )
+        .map_err(ResponsesFailure::invalid)?;
         let mut chat_body = json!({
             "model": request.model.clone().unwrap_or_else(|| self.server_args.served_model_name.clone()),
             "messages": messages,
@@ -2116,5 +2121,55 @@ mod tests {
         assert!(encoded.starts_with(ENCRYPTED_REASONING_PREFIX));
         assert_eq!(decode_reasoning_state(&encoded).as_deref(), Some("why not"));
         assert_eq!(decode_reasoning_state("nope"), None);
+    }
+
+    #[test]
+    fn plan_rejects_reserved_caller_request_id_when_score_owner_is_set() {
+        let core = crate::api_server::http::openai::test_utils::core_handle();
+        let make_req = |request_id: Option<&str>| api::OpenAiResponsesRequest {
+            input: Some(r#""hi""#.into()),
+            request_id: request_id.map(str::to_owned),
+            ..Default::default()
+        };
+        let owned_args = ServerArgs {
+            served_model_name: "model".into(),
+            activation_monitor_score_owner: Some("acbd1234acbd1234acbd1234acbd1234".into()),
+            ..Default::default()
+        };
+        let owned = Responses {
+            core: &core,
+            chat_formatter: None,
+            server_args: &owned_args,
+        };
+        let plain_args = ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        };
+        let plain = Responses {
+            core: &core,
+            chat_formatter: None,
+            server_args: &plain_args,
+        };
+        for reserved in ["a", "am1_", "am1_x", "chatcmpl-am1_x", "cmpl-am1_x"] {
+            let Err(err) = owned.plan(&make_req(Some(reserved)), false) else {
+                panic!("expected {reserved:?} to be rejected");
+            };
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{reserved:?}");
+            assert_eq!(
+                err.grpc_status().code(),
+                Code::InvalidArgument,
+                "{reserved:?}"
+            );
+            assert!(
+                plain.plan(&make_req(Some(reserved)), false).is_ok(),
+                "{reserved:?} should be allowed without an owner"
+            );
+        }
+        for allowed in [None, Some(""), Some("caller-id")] {
+            assert!(
+                owned.plan(&make_req(allowed), false).is_ok(),
+                "{allowed:?} should be allowed"
+            );
+        }
     }
 }

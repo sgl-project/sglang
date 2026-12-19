@@ -47,7 +47,6 @@ use crate::api_server::core::{CoreEvent, CoreOutput, OpenAiRequest};
 use crate::api_server::handlers::CoreCall;
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::finish_reason::{FinishKind, FinishReason, Matched};
-use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, max_batch_reqs_per_http_req};
 use crate::message::response::ChunkExtras;
@@ -290,7 +289,7 @@ async fn chat_completions(
     let stream_tool_choice = request.tool_choice.clone();
     let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
     let service_tier = request.service_tier;
-    let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+    let response_id = state.generation_policy.new_generation_id("chatcmpl-");
     let created = unix_seconds_u32();
     let model = request.model;
     let include_usage = request
@@ -311,7 +310,10 @@ async fn chat_completions(
     };
     let mut prompt = Some(Box::new(rendered));
     for index in 0..choices_per_prompt {
-        let rid = Rid::from_client(&format!("{response_id}-{index}"));
+        let rid =
+            state
+                .generation_policy
+                .openai_choice_rid(&response_id, index, choices_per_prompt);
         let choice_prompt = if index + 1 == choices_per_prompt {
             prompt.take().expect("last chat choice owns the prompt")
         } else {
