@@ -107,6 +107,10 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # Set when this rank scores only its share of the dense rows; backends
     # without a sharded path ignore it and score every row.
     row_shard: Optional[RowShard] = None
+    # Set when req_rows lists each request's rows contiguously, in
+    # req_pool_indices order with its newest row last, as an extend does: the
+    # host lengths then give each request's rows without a device read.
+    rows_grouped: bool = False
 
     def reset_outputs(self) -> None:
         self.out_raw_indices.fill_(-1)
