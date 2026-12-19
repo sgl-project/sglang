@@ -3,7 +3,8 @@
 Without a workspace (the default), or with one too small for the rows, padding the attention output for the
 Ulysses all-to-all and staging the reduce-scatter input must allocate only what the fallback path itself needs:
 nothing for rows that are already padded and contiguous, one tensor when padding is needed, and only the output
-shard for the reduce-scatter. A fitting workspace takes the padded rows with no allocation.
+shard for the reduce-scatter. A fitting workspace takes the padded rows with no allocation. The same holds for the
+attention output the backend writes straight into the workspace (``_attn_into_symmetric``).
 """
 
 import types
@@ -35,6 +36,24 @@ class _Workspace:
         start = x.data_ptr() - self._input.data_ptr()
         end = start + x.numel() * x.element_size()
         return start if 0 <= start and end <= 2 * self.max_numel else None
+
+
+class _Attention:
+    """An attention module whose backend returns ``out``, or writes it into ``forward_batch._attn_output`` when the
+    caller hands one over, as the breakable prefill graph's backends do."""
+
+    def __init__(self, out):
+        self.out = out
+        self.attn = self
+        self.tp_q_head_num = 8
+        self.v_head_dim = out.shape[1] // 8
+
+    def __call__(self, q, k, v, forward_batch):
+        dest = forward_batch._attn_output
+        if dest is None:
+            return self.out
+        dest.copy_(self.out)
+        return dest
 
 
 def _allocations(fn):
@@ -92,6 +111,32 @@ class TestWorkspaceStagingAllocations(unittest.TestCase):
             self.assertIsNotNone(workspace.offset(out))
             self.assertTrue(torch.equal(out[:n], x))
             self.assertFalse(out[n:].any())
+
+    def _attn_into_symmetric(self, attention):
+        v = attention.out[:0]
+        forward_batch = types.SimpleNamespace(_attn_output=None)
+        return _allocations(
+            lambda: sequence_parallel._attn_into_symmetric(
+                attention, attention.out, None, v, forward_batch, ROWS
+            )
+        )
+
+    def test_attention_output_without_fitting_workspace(self):
+        for workspace in (None, _Workspace(ROWS * COLS // 2)):
+            self._with_workspace(workspace)
+            attention = _Attention(_rows(ROWS))
+            out, count = self._attn_into_symmetric(attention)
+            self.assertEqual(count, 0)
+            self.assertEqual(out.data_ptr(), attention.out.data_ptr())
+
+    def test_attention_output_into_workspace(self):
+        workspace = _Workspace(ROWS * COLS)
+        self._with_workspace(workspace)
+        attention = _Attention(_rows(ROWS))
+        out, count = self._attn_into_symmetric(attention)
+        self.assertEqual(count, 0)
+        self.assertIsNotNone(workspace.offset(out))
+        self.assertTrue(torch.equal(out, attention.out))
 
     def test_reduce_scatter_with_undersized_workspace(self):
         world = 8

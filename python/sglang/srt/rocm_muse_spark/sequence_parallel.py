@@ -798,8 +798,8 @@ def _attn_into_symmetric(attention, q, k, v, forward_batch, rows: int) -> torch.
     copied in. The padded rows are zeroed."""
     tokens = q.shape[0]
     width = attention.attn.tp_q_head_num * attention.attn.v_head_dim
-    buf = _symmetric_empty((rows, width), v)
-    if _tlx_ws is None or _tlx_ws.offset(buf) is None:
+    buf = _workspace_view((rows, width), v)
+    if buf is None:
         return _pad_rows_symmetric(attention.attn(q, k, v, forward_batch), rows)
     previous = forward_batch._attn_output
     forward_batch._attn_output = buf[:tokens]
