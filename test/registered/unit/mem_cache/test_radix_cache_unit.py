@@ -1313,6 +1313,60 @@ class TestRadixCache(CustomTestCase):
         # The cache size should be within reasonable bounds of the actual allocated memory.
         self.assertLess(torch_allocated, cache_size_bytes * 2)
 
+    def test_split_node_preserves_creation_time_for_fifo_eviction(self):
+        class _MockAllocator:
+            page_size = 1
+            device = "cpu"
+
+            def free_segment(self, indices, *, start_pos=0):
+                pass
+
+        now = [100.0]
+
+        def fake_monotonic():
+            now[0] += 1.0
+            return now[0]
+
+        with unittest.mock.patch(
+            "sglang.srt.mem_cache.radix_cache.time.monotonic",
+            side_effect=fake_monotonic,
+        ):
+            cache = RadixCache(
+                CacheInitParams(
+                    disable=False,
+                    req_to_token_pool=None,
+                    token_to_kv_pool_allocator=_MockAllocator(),
+                    page_size=1,
+                    eviction_policy="fifo",
+                )
+            )
+            cache.insert(InsertParams(key=RadixKey(array("q", [1, 2, 3, 4]))))
+            cache.insert(InsertParams(key=RadixKey(array("q", [5, 6, 7, 8]))))
+
+            # Prefix match splits [1, 2, 3, 4] into [1, 2] -> [3, 4].
+            res = cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", [1, 2])))
+            )
+            n12 = res.last_device_node
+            n34 = next(iter(n12.children.values()))
+            self.assertEqual(n12.creation_time, n34.creation_time)
+
+            # FIFO evicting 4 tokens must evict the older [3, 4] and [1, 2]
+            # before the newer [5, 6, 7, 8].
+            cache.evict(EvictParams(num_tokens=4))
+            self.assertEqual(
+                cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(array("q", [5, 6, 7, 8])))
+                ).device_prefix_len,
+                4,
+            )
+            self.assertEqual(
+                cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(array("q", [1, 2])))
+                ).device_prefix_len,
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
