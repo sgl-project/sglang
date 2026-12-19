@@ -36,9 +36,6 @@ from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     HEAD_DIM as SWAPAB_HEAD_DIM,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
-    MAX_BATCH as SWAPAB_MAX_BATCH,
-)
-from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     NUM_HEADS as SWAPAB_NUM_HEADS,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
@@ -57,7 +54,10 @@ from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import (
     opus_sparse_prefill,
 )
 from sglang.kernels.ops.attention.dsv4.q_rope_quant_hip import rope_q_inplace
-from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import swapab_attention
+from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import (
+    can_route_swapab,
+    swapab_attention,
+)
 from sglang.kernels.plugin_kernels.amd.spec import StepMetadata
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import is_metadata_unread
@@ -3697,11 +3697,13 @@ class DeepseekV4HipRadixBackend(
                     f"{extra_indices.shape=}'s last dimension is not aligned to 64"
                 )
 
-            backend = resolve_hip_flashmla_backend()
+            configured_backend = envs.SGLANG_HACK_FLASHMLA_BACKEND.get()
+            backend = resolve_hip_flashmla_backend(configured_backend)
             if (
-                backend == "aiter_sparse"
+                can_route_swapab(
+                    configured_backend, backend, q.shape[0], forward_batch.forward_mode
+                )
                 and q_rope_freqs is None
-                and 0 < q.shape[0] <= SWAPAB_MAX_BATCH
                 and q.shape[1:] == (1, SWAPAB_NUM_HEADS, SWAPAB_HEAD_DIM)
                 and q.dtype == torch.bfloat16
                 and self.head_dim_v == SWAPAB_HEAD_DIM
@@ -3712,11 +3714,6 @@ class DeepseekV4HipRadixBackend(
                     or extra_k_cache.shape[-1] == KVLayout.V4.bytes_per_token
                 )
                 and hip_attn_kv_splits() == 0
-                and (
-                    forward_batch.forward_mode.is_decode()
-                    or forward_batch.forward_mode.is_target_verify()
-                    or forward_batch.forward_mode.is_draft_extend_v2()
-                )
             ):
                 return swapab_attention(
                     q,
