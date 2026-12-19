@@ -31,6 +31,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+from sglang.kernels.ops.attention import kda_decode_mtp
 from sglang.kernels.ops.attention.kda_decode_mtp import (
     _cute_tensor,
     _fits_32bit_stride,
@@ -930,7 +931,7 @@ def _run_kda_decode_mtp_wy(
 
 _WY_COMPILED = get_jit_cache(
     "kimi_k3_kda_mtp_verify_wy",
-    source_paths=(__file__,),
+    source_paths=(__file__, kda_decode_mtp.__file__),
     enable_tvm_ffi=False,
 )
 
