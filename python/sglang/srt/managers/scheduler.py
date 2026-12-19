@@ -263,6 +263,12 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.prefill_lookahead import (
+    AdmissionLookaheadPass,
+    HeadPrefixLock,
+    PrefillLookaheadState,
+    normalize_headlock_reserve_tokens,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
@@ -390,7 +396,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.capacity import shares_memory
+from sglang.srt.mem_cache.capacity import create_prefill_budget, shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -447,6 +453,7 @@ from sglang.srt.rust_server.server import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
@@ -796,6 +803,7 @@ class Scheduler(
         self.init_prefill_delayer()
         self.init_priority_preemption()
         self.init_new_token_ratio_tracker()
+        self.init_prefill_lookahead()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1775,6 +1783,40 @@ class Scheduler(
 
     def init_new_token_ratio_tracker(self):
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+
+    def init_prefill_lookahead(self) -> None:
+        """Init the opt-in NO_TOKEN admission lookahead and its head prefix lock."""
+        self.prefill_lookahead = PrefillLookaheadState(
+            max_candidates=envs.SGLANG_PREFILL_NO_TOKEN_LOOKAHEAD.get(),
+            aging_passes=envs.SGLANG_PREFILL_LOOKAHEAD_AGING_PASSES.get(),
+        )
+        # None keeps admission breaking at the first NO_TOKEN.
+        self.head_prefix_lock: Optional[HeadPrefixLock] = None
+        if not self.prefill_lookahead.enabled:
+            return
+        if self.enable_priority_scheduling:
+            # Priority scheduling owns the queue order.
+            logger.warning(
+                "Ignoring SGLANG_PREFILL_NO_TOKEN_LOOKAHEAD under priority scheduling."
+            )
+            return
+        reserve_tokens = normalize_headlock_reserve_tokens(
+            envs.SGLANG_PREFILL_HEADLOCK_RESERVE_TOKENS.get(),
+            self.max_prefill_tokens,
+        )
+        self.head_prefix_lock = HeadPrefixLock(
+            self.tree_cache,
+            logger=logger,
+            headroom_fn=self._kv_pool_headroom,
+            reserve_tokens=reserve_tokens,
+        )
+        logger.info(
+            "Prefill NO_TOKEN lookahead: candidates=%d aging_passes=%d "
+            "headlock_reserve_tokens=%d",
+            self.prefill_lookahead.max_candidates,
+            self.prefill_lookahead.aging_passes,
+            reserve_tokens,
+        )
 
     def feed_watchdog(self) -> None:
         """Tell the watchdogs the scheduler is alive while it waits on the host
@@ -5352,6 +5394,19 @@ class Scheduler(
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
 
+    def _kv_pool_headroom(self) -> Tuple[int, int]:
+        """(allocator-free, cache-evictable) tokens as prefill admission counts them."""
+        return create_prefill_budget(
+            self.token_to_kv_pool_allocator, self.tree_cache
+        ).headroom()
+
+    def _head_pin_node(self, req: Req) -> Any:
+        """The match the head prefix lock may pin, or None when it must not.
+        A session's virtual node stands for a lock its slot already holds."""
+        if req.last_node is None or is_virtual_node(req.last_node):
+            return None
+        return req.last_node
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5364,6 +5419,9 @@ class Scheduler(
             # The next chunk runs ahead of the verdict; a failed load aborts both.
             chunked_req.prefix_len = chunked_req.kv.kv_committed_len
         self.prefill_admission_no_token = False
+        if self.head_prefix_lock is not None and self.head_prefix_lock.held:
+            # The lock outlives a pass; its request may have left the queue.
+            self.head_prefix_lock.reconcile({req.rid for req in self.waiting_queue})
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -5558,6 +5616,11 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        # NO_TOKEN lookahead: latched by the pass's first memory rejection, it
+        # lets a bounded number of later requests try the ordinary budget.
+        lookahead = AdmissionLookaheadPass(
+            self.prefill_lookahead, self.head_prefix_lock, adder
+        )
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -5613,6 +5676,9 @@ class Scheduler(
                     req, self.request_retirer
                 ):
                     break
+
+            if lookahead.scan_spent:
+                break
 
             if (
                 self.enable_hicache_storage
@@ -5682,21 +5748,40 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
             prev_can_run_len = len(adder.can_run_list)
+            is_lookahead_candidate = lookahead.begin_candidate()
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
-            if len(adder.can_run_list) > prev_can_run_len:
+            added = len(adder.can_run_list) > prev_can_run_len
+            if added:
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
                     batch_has_embeds = True
                 if self.enable_lora:
                     running_loras.add(req.lora_id)
+                lookahead.count_admitted(is_lookahead_candidate)
+
+            if lookahead.needs_head:
+                lookahead.observe_head(
+                    rid=req.rid,
+                    node=self._head_pin_node(req),
+                    tokens=req.prefix_len,
+                    is_no_token=(res == AddReqResult.NO_TOKEN),
+                    added=added,
+                )
 
             if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
+                keep_scanning = lookahead.keep_scanning(
+                    req=req,
+                    is_no_token=(res == AddReqResult.NO_TOKEN),
+                    is_unschedulable=(res == AddReqResult.UNSCHEDULABLE),
+                    added=added,
+                    is_candidate=is_lookahead_candidate,
+                )
+                if res == AddReqResult.NO_TOKEN and not lookahead.active:
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
                     )
@@ -5704,7 +5789,6 @@ class Scheduler(
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own
                 # lifecycle and freeing them here causes double-free.
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     if has_mamba_state:
                         self._drop_unadmitted_match(
@@ -5712,12 +5796,30 @@ class Scheduler(
                         )
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
-                if res == AddReqResult.UNSCHEDULABLE and not added:
+                if (
+                    res == AddReqResult.UNSCHEDULABLE
+                    and not added
+                    and not is_lookahead_candidate
+                ):
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
+                if keep_scanning:
+                    continue
                 break
+
+        if lookahead.needs_head:
+            # The scan broke before offering anyone (a waiting chunked request
+            # refuses everyone), so no verdict reached the head.
+            lookahead.head_not_offered()
+        if lookahead.active:
+            # Lookahead deferred the blocked request's verdict to the scan's end.
+            running_batch.batch_is_full = adder.batch_is_full_after_rejection(
+                lookahead.blocked_req
+            )
+        if self.head_prefix_lock is not None and self.metrics_reporter.enable_metrics:
+            self.metrics_collector.increment_admission_lookahead(**lookahead.metrics())
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -7265,6 +7367,8 @@ class Scheduler(
                         "window waited for the previous one.",
                     },
                 )
+            if self.head_prefix_lock is not None:
+                self.head_prefix_lock.release(reason="flush_cache")
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
