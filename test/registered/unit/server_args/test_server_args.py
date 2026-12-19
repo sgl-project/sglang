@@ -6825,5 +6825,100 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestFlashInferHeadDim32Fallback(CustomTestCase):
+    """FlashInfer FA2 prefill does not support head_dim=32 (e.g. BAAI/bge-small-en-v1.5).
+    ServerArgs must select triton instead of flashinfer when head_dim < 64 while
+    continuing to select flashinfer for head_dim=64 and head_dim=128."""
+
+    def _resolve_bert_args(
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        **server_arg_kwargs,
+    ) -> ServerArgs:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = {
+                "architectures": ["BertModel"],
+                "model_type": "bert",
+                "hidden_size": hidden_size,
+                "num_attention_heads": num_attention_heads,
+                "num_hidden_layers": 1,
+                "intermediate_size": hidden_size * 4,
+                "vocab_size": 30522,
+                "max_position_embeddings": 512,
+            }
+            Path(tmpdir, "config.json").write_text(json.dumps(config))
+            with (
+                override_platform(
+                    is_cuda=True,
+                    is_sail=False,
+                    is_hopper_with_cuda_12_3=False,
+                    is_sm100=False,
+                    is_hip=False,
+                    has_flashinfer=True,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.model_override_base.is_mps",
+                    return_value=False,
+                ),
+            ):
+                args = ServerArgs(model_path=tmpdir, **server_arg_kwargs)
+                args.resolve_once()
+                return args
+
+    def test_auto_selection_by_head_dim(self):
+        cases = [
+            # BAAI/bge-small-en-v1.5: hidden_size=384, num_attention_heads=12 -> head_dim=32
+            (384, 12, "triton"),
+            # head_dim=64 -> flashinfer supported
+            (768, 12, "flashinfer"),
+            # head_dim=128 -> flashinfer supported
+            (1536, 12, "flashinfer"),
+        ]
+        for hidden_size, num_heads, expected_backend in cases:
+            for is_embedding in (False, True):
+                with self.subTest(
+                    hidden_size=hidden_size,
+                    num_heads=num_heads,
+                    head_dim=hidden_size // num_heads,
+                    is_embedding=is_embedding,
+                ):
+                    args = self._resolve_bert_args(
+                        hidden_size=hidden_size,
+                        num_attention_heads=num_heads,
+                        is_embedding=is_embedding,
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "attention_backend"),
+                        expected_backend,
+                    )
+
+    def test_explicit_flashinfer_fallback_for_head_dim_32(self):
+        args = self._resolve_bert_args(
+            hidden_size=384,
+            num_attention_heads=12,
+            is_embedding=True,
+            attention_backend="flashinfer",
+        )
+        self.assertEqual(resolution_result(args, "attention_backend"), "triton")
+
+        split_args = self._resolve_bert_args(
+            hidden_size=384,
+            num_attention_heads=12,
+            is_embedding=True,
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="triton",
+        )
+        self.assertEqual(
+            resolution_result(split_args, "prefill_attention_backend"),
+            "triton",
+        )
+        self.assertEqual(
+            resolution_result(split_args, "decode_attention_backend"),
+            "triton",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
