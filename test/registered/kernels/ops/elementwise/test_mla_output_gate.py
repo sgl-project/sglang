@@ -33,6 +33,26 @@ class TestMlaOutputGate(CustomTestCase):
         expected = x * torch.sigmoid(gate).to(torch.bfloat16)
         self.assertTrue(torch.equal(kimi_k3_mla_output_gate(x, gate), expected))
 
+    def test_strided_gate_rows(self):
+        # the merged DSA front hands the gate as a column slice of its GEMM output
+        # (TP8: 1536 wide at row stride 3808); one kernel, same bits as the fallback
+        generator = torch.Generator(device="cuda").manual_seed(2)
+        for rows in (1, 8, 48):
+            with self.subTest(rows=rows):
+                front = torch.randn(
+                    rows, 3808, generator=generator, device="cuda", dtype=torch.bfloat16
+                )
+                gate = front[:, 2272:]
+                x = torch.randn(
+                    rows, 1536, generator=generator, device="cuda", dtype=torch.bfloat16
+                )
+                self.assertTrue(covered(x, gate))
+                expected = x * torch.sigmoid(gate)
+                self.assertTrue(torch.equal(kimi_k3_mla_output_gate(x, gate), expected))
+        # an inner stride other than 1 stays on the fallback
+        x = torch.randn(rows, 768, device="cuda", dtype=torch.bfloat16)
+        self.assertFalse(covered(x, front[:, ::2][:, :768]))
+
 
 if __name__ == "__main__":
     unittest.main()
