@@ -27,11 +27,6 @@ from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import (
-    get_processor,
-    get_tokenizer,
-    get_tokenizer_from_processor,
-)
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.managers.io_struct import (
@@ -67,7 +62,6 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_schedule,
-    get_serving,
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
@@ -313,9 +307,13 @@ class TpModelWorker(BaseTpWorker):
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
         sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
+        tokenizer=None,
     ):
         # Parse args
         self.server_args = server_args
+        # The scheduler's, which has loaded it already (a draft worker has none: its
+        # tokenizer would only duplicate the target's).
+        self.tokenizer = tokenizer
         self.load_group = load_group
         self.gpu_id = gpu_id
         self.nccl_port = nccl_port
@@ -350,29 +348,6 @@ class TpModelWorker(BaseTpWorker):
 
         self._init_dllm_algorithm()
 
-        if get_serving().skip_tokenizer_init or self.is_draft_worker:
-            # A draft worker's tokenizer would only duplicate the target's:
-            # tokenizer_path always points at the target model.
-            self.tokenizer = self.processor = None
-        else:
-            if self.model_config.is_multimodal:
-                self.processor = get_processor(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                    model_name=get_model().model_path,
-                )
-                self.tokenizer = get_tokenizer_from_processor(self.processor)
-            else:
-                self.tokenizer = get_tokenizer(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                )
         self.device = self.model_runner.device
 
         # Init nccl groups

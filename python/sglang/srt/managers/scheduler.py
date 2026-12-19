@@ -1198,6 +1198,7 @@ class Scheduler(
                 )
                 else None
             ),
+            tokenizer=self.tokenizer,
         )
 
         # FIXME: move tp worker's init logic outside of the scheduler.
