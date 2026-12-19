@@ -198,6 +198,8 @@ def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
 
 
 class MHATokenToKVPoolHost(HostKVCache):
+    # Set by the FP4 host pool, which moves per-token scales itself.
+    _accepts_token_scales = False
     # CTA quota of the per-layer JIT load (None: the stock quota); set with the
     # transfer views.
     load_block_quota: int | None = None
@@ -233,14 +235,19 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
-            if info.scales is not None and info.scales.layout not in (
-                KVScaleLayout.MXFP8_INTERLEAVED,
-                KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
-            ):
-                raise ValueError(
-                    f"{pool_label}: MHA host transfers do not support "
-                    f"KV scale layout {info.scales.layout.value!r}."
-                )
+            _check_native_fp4_scales(info)
+            if info.scales is not None:
+                scale_layout = info.scales.layout
+                if scale_layout not in (
+                    KVScaleLayout.MXFP8_INTERLEAVED,
+                    KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+                ) and not (
+                    scale_layout == KVScaleLayout.TOKEN and self._accepts_token_scales
+                ):
+                    raise ValueError(
+                        f"{pool_label}: MHA host transfers do not support "
+                        f"KV scale layout {scale_layout.value!r}."
+                    )
             info.validate()
             # HND moves whole pages (see _transfer_rows); page_head and
             # page_unified split host pages by head, HiSparse moves single tokens.
@@ -1905,7 +1912,13 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         )
 
 
+def _check_native_fp4_scales(info: MHABufferInfo) -> None:
+    if info.has_native_fp4_scales:
+        raise NotImplementedError("HiCache cannot restore native NVFP4 scale buffers.")
+
+
 def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
+    _check_native_fp4_scales(buffer_info)
     scale_layout = buffer_info.scales.layout if buffer_info.scales is not None else None
     if scale_layout in (
         KVScaleLayout.MXFP8_INTERLEAVED,
@@ -1923,6 +1936,14 @@ def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
         if scale_layout == KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL:
             return NPUModelSlimMXFP8KDynamicVPerChannelHost
         return MHATokenToKVPoolMXFP8Host
+    if scale_layout == KVScaleLayout.TOKEN:
+        if buffer_info.head_dim != buffer_info.v_head_dim:
+            raise NotImplementedError(
+                "Token-scaled FP4 HiCache does not support asymmetric K/V head dimensions."
+            )
+        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+        return MHATokenToKVPoolFP4Host
     if buffer_info.head_dim != buffer_info.v_head_dim:
         return AsymmetricMHATokenToKVPoolHost
     return MHATokenToKVPoolHost

@@ -75,8 +75,15 @@ def _fake_host_pool_modules():
         pass
 
     pool_host_mla.MLATokenToKVPoolHost = MLATokenToKVPoolHost
+
+    class MHATokenToKVPoolFP4Host:
+        pass
+
+    pool_host_fp4 = types.ModuleType("sglang.srt.mem_cache.pool_host.mha_fp4")
+    pool_host_fp4.MHATokenToKVPoolFP4Host = MHATokenToKVPoolFP4Host
     return {
         "sglang.srt.mem_cache.pool_host": pool_host,
+        "sglang.srt.mem_cache.pool_host.mha_fp4": pool_host_fp4,
         "sglang.srt.mem_cache.pool_host.mla": pool_host_mla,
     }
 
