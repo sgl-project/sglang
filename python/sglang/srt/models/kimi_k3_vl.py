@@ -52,6 +52,64 @@ GridTHW = Tuple[int, int, int]
 SegmentBounds = Tuple[Tuple[int, int], ...]
 
 
+def get_kimi_vit_token_block() -> int:
+    """Return max patch tokens per MoonViT3d micro-batch / MLP block.
+
+    Controlled by ``SGLANG_KIMI_VIT_TOKEN_BLOCK`` (default ``32768``).
+    Values ``<= 0`` disable chunking and run all tokens at once.
+    """
+    return envs.SGLANG_KIMI_VIT_TOKEN_BLOCK.get()
+
+
+def _run_in_token_blocks(fn, x: torch.Tensor, block: int) -> torch.Tensor:
+    """Apply a strictly token-wise ``fn`` over blocks of dim ``-2`` and concat.
+
+    Caps peak widened activations in the ViT MLP and multimodal projector when
+    a single high-resolution image or large merged embedding batch exceeds
+    ``block`` tokens.
+    """
+    n = x.shape[-2]
+    if block <= 0 or n <= block:
+        return fn(x)
+    return torch.cat([fn(x[..., i : i + block, :]) for i in range(0, n, block)], dim=-2)
+
+
+def partition_grid_thw_chunks(
+    shapes: Sequence[GridTHW], max_patches: int
+) -> List[Tuple[int, int, int, int]]:
+    """Partition ``shapes`` into contiguous chunks along exact grid boundaries.
+
+    Returns ``(grid_start, grid_end, patch_start, patch_end)`` tuples.
+    Attention in ``MoonViT3dEncoder`` is strictly block-diagonal per ``(t, h, w)``
+    grid, so splitting only at grid boundaries preserves exact mathematical
+    equivalence while capping peak activation memory under large
+    ``--max-prefill-tokens`` budgets. A single grid larger than ``max_patches``
+    is kept intact in its own 1-grid chunk (never split mid-image/mid-window).
+    """
+    num_grids = len(shapes)
+    if num_grids == 0:
+        return []
+    patch_counts = [t * h * w for t, h, w in shapes]
+    total_patches = sum(patch_counts)
+    if max_patches <= 0 or total_patches <= max_patches or num_grids == 1:
+        return [(0, num_grids, 0, total_patches)]
+
+    chunks: List[Tuple[int, int, int, int]] = []
+    grid_start = 0
+    patch_start = 0
+    chunk_patches = 0
+    for idx, count in enumerate(patch_counts):
+        if chunk_patches > 0 and chunk_patches + count > max_patches:
+            chunks.append((grid_start, idx, patch_start, patch_start + chunk_patches))
+            grid_start = idx
+            patch_start += chunk_patches
+            chunk_patches = count
+        else:
+            chunk_patches += count
+    chunks.append((grid_start, num_grids, patch_start, patch_start + chunk_patches))
+    return chunks
+
+
 def _resolve_grid_thw_list(
     grid_thws: torch.Tensor, grid_thw_list: Optional[Sequence[Sequence[int]]] = None
 ) -> Tuple[GridTHW, ...]:
@@ -505,7 +563,9 @@ class MoonViTEncoderLayer(nn.Module):
 
         residual = hidden_states
         hidden_states = self.norm1(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = _run_in_token_blocks(
+            self.mlp, hidden_states, get_kimi_vit_token_block()
+        )
         return residual + hidden_states
 
 
@@ -791,31 +851,23 @@ class KimiK3VisionTower(nn.Module):
             ),
         )
 
-    def forward(
+    def _forward_single_chunk(
         self,
         pixel_values: torch.Tensor,
-        grid_thws: Optional[torch.Tensor] = None,
-        max_seqlen: Optional[int] = None,
+        grid_thws: torch.Tensor,
         *,
-        grid_hw: Optional[torch.Tensor] = None,
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
         forward_metadata: Optional[KimiK3VisionForwardMetadata] = None,
+        allow_cuda_graph: bool = True,
+        clone_graph_outputs: bool = False,
     ) -> List[torch.Tensor]:
-        # run_dp_sharded_mrope_vision_model calls rope_2d towers with
-        # grid_hw=/max_seqlen= keywords (#30878); K3 grids are (t, h, w) and the
-        # encoder derives its own varlen metadata, so max_seqlen is unused.
-        if grid_thws is None:
-            grid_thws = grid_hw
-        assert grid_thws.ndim == 2 and grid_thws.size(1) == 3, grid_thws.shape
         if (
-            forward_metadata is None
+            allow_cuda_graph
+            and forward_metadata is None
             and pixel_values.is_cuda
             and envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
         ):
-            if grid_thw_list is None:
-                grid_thw_list = _resolve_grid_thw_list(grid_thws)
-            else:
-                grid_thw_list = _resolve_grid_thw_list(grid_thws, grid_thw_list)
+            shapes = _resolve_grid_thw_list(grid_thws, grid_thw_list)
             if self.cuda_graph_runner is None:
                 from sglang.srt.multimodal.kimi_k3_vit_cuda_graph_runner import (
                     KimiK3ViTCudaGraphRunner,
@@ -827,12 +879,59 @@ class KimiK3VisionTower(nn.Module):
                     min_hits=envs.SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS.get(),
                     max_seqlen=(envs.SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN.get()),
                 )
-            return self.cuda_graph_runner.run(pixel_values, grid_thws, grid_thw_list)
+            outputs = self.cuda_graph_runner.run(pixel_values, grid_thws, shapes)
+            if clone_graph_outputs:
+                # Replaying the same captured shape key for another chunk in the
+                # same batch would overwrite static graph output buffers.
+                return [out.clone() for out in outputs]
+            return outputs
         return self._forward_eager(
             pixel_values,
             grid_thws,
             grid_thw_list=grid_thw_list,
             forward_metadata=forward_metadata,
+        )
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thws: Optional[torch.Tensor] = None,
+        max_seqlen: Optional[int] = None,
+        *,
+        grid_hw: Optional[torch.Tensor] = None,
+        grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
+        forward_metadata: Optional[KimiK3VisionForwardMetadata] = None,
+        allow_cuda_graph: bool = True,
+    ) -> List[torch.Tensor]:
+        # run_dp_sharded_mrope_vision_model calls rope_2d towers with
+        # grid_hw=/max_seqlen= keywords (#30878); K3 grids are (t, h, w) and the
+        # encoder derives its own varlen metadata, so max_seqlen is unused.
+        if grid_thws is None:
+            grid_thws = grid_hw
+        assert grid_thws.ndim == 2 and grid_thws.size(1) == 3, grid_thws.shape
+        if forward_metadata is None:
+            token_block = get_kimi_vit_token_block()
+            if token_block > 0 and pixel_values.shape[0] > token_block:
+                shapes = _resolve_grid_thw_list(grid_thws, grid_thw_list)
+                chunks = partition_grid_thw_chunks(shapes, token_block)
+                if len(chunks) > 1:
+                    outputs: List[torch.Tensor] = []
+                    for g_start, g_end, p_start, p_end in chunks:
+                        chunk_outputs = self._forward_single_chunk(
+                            pixel_values[p_start:p_end],
+                            grid_thws[g_start:g_end],
+                            grid_thw_list=shapes[g_start:g_end],
+                            allow_cuda_graph=allow_cuda_graph,
+                            clone_graph_outputs=True,
+                        )
+                        outputs.extend(chunk_outputs)
+                    return outputs
+        return self._forward_single_chunk(
+            pixel_values,
+            grid_thws,
+            grid_thw_list=grid_thw_list,
+            forward_metadata=forward_metadata,
+            allow_cuda_graph=allow_cuda_graph,
         )
 
     def _forward_eager(
@@ -902,4 +1001,8 @@ class KimiK3MultiModalProjector(nn.Module):
             )
         else:
             x = image_features.reshape(image_features.shape[0], -1)
-        return self.post_norm(self.proj(x))
+        return _run_in_token_blocks(
+            lambda chunk: self.post_norm(self.proj(chunk)),
+            x,
+            get_kimi_vit_token_block(),
+        )

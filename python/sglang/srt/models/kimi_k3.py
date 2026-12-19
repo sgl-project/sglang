@@ -5035,7 +5035,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
             return self.mm_projector(image_embeds)
 
         pixel_values = materialize_item_features(list(range(len(items))))
-        image_embeds = self.vision_tower(pixel_values, grid_thws_host.to(device))
+        image_embeds = self.vision_tower(
+            pixel_values, grid_thws_host.to(device), grid_thw_list=grid_thw_list
+        )
         return self.mm_projector(image_embeds)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:

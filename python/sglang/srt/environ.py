@@ -2953,6 +2953,9 @@ class Envs:
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
+    # Max patch tokens per grid-aligned MoonViT3d micro-batch and ViT MLP /
+    # projector token block; set <= 0 to disable chunking.
+    SGLANG_KIMI_VIT_TOKEN_BLOCK = EnvInt(32768)
 
     # ===================================================================
     # ERNIE 5.5
