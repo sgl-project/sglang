@@ -1891,9 +1891,15 @@ class FlashAttentionBackend(AttentionBackend):
         if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
-        quantize_q = (
-            not fa4_casts_kv and layer.head_dim <= 256 and (not is_prefill or ver != 4)
-        )
+        quantize_q = not fa4_casts_kv and layer.head_dim <= 256
+        if quantize_q and is_prefill and ver == 4:
+            # FA4 takes Q in the K/V dtype and reads the FP8 cache on SM100 only; the
+            # skip-KV-cache and MLA MHA prefills attend the batch's BF16 k/v instead.
+            quantize_q = (
+                self.device_capability[0] == 10
+                and not self.fa_skip_kv_cache
+                and not self.use_mla
+            )
         if (fa4_casts_kv or quantize_q) and layer.k_scale is not None:
             descale_shape = (logical_batch_size, kv_head_num)
             k_descale = layer.k_scale.expand(descale_shape)

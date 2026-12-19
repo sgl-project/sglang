@@ -24,12 +24,14 @@ from quack import layout_utils
 from sglang.kernels.ops.attention.fa4_sm120.flash_fwd import (
     FlashAttentionForwardSm120,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import utils
-from sglang.kernels.ops.attention.flash_attn.cute.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import NamedBarrierFwd
-from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import PackGQA
-from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import utils
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.named_barrier import (
+    NamedBarrierFwd,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.pack_gqa import PackGQA
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import AuxData
 
 
 class FlashAttentionForwardSm120DecodeTranspose(FlashAttentionForwardSm120):
