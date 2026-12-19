@@ -118,7 +118,7 @@ class Mamba2DecoderLayer(nn.Module):
             output,
             layer_id=self.layer_id,
             forward_batch=forward_batch,
-            use_triton_causal_conv=True,
+            use_triton_causal_conv=Mamba2ForCausalLM.mamba2_prefill_triton_conv,
         )
         hidden_states = output
 
@@ -182,6 +182,9 @@ class Mamba2ForCausalLM(nn.Module):
 
     This is the main model class for Mamba2-based models like Mamba-Codestral-7B.
     """
+
+    # Read by the Mamba2 layers' prefill and by the shared Mamba2 precompile.
+    mamba2_prefill_triton_conv = True
 
     def __init__(
         self,

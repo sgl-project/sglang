@@ -8,24 +8,27 @@ and anything else. In the packed prefill layout the token count reaches the
 kernels through the sequence lengths, the chunk counts and the strides of the
 conv1d output, so batches of new shapes keep hitting new specializations.
 
-Models that capture prefill CUDA graphs pay for those compiles at capture
-time. Models that cannot (NemotronH) pay for them on live traffic, where one
-compile stalls the rank for seconds and, under TP, every rank waiting on its
-collectives. ``precompile_mamba2_prefill_kernels`` replays the mixer's prefill
-steps (causal conv1d, then the SSD chunk scan) on dummy data over a sweep of
-batch layouts that covers those classes, so the compiles happen before the
-engine starts serving.
+Models that capture prefill CUDA graphs pay for those compiles at capture time.
+Models that run prefill eagerly pay for them on live traffic, where one compile
+stalls the rank for seconds and, under TP, every rank waiting on its collectives.
+``precompile_mamba2_prefill_kernels`` replays the mixer's prefill steps (causal
+conv1d, then the SSD chunk scan) on dummy data over a sweep of batch layouts that
+covers those classes, so the compiles happen before the engine starts serving.
 
-The Triton causal conv1d also takes the conv cache's strides as constexpr
-arguments. The sweep runs before the state pool exists, on a dense dummy cache,
-which matches the default pool. Pools that store the conv state strided (unified
-memory, the page-major KV layout) need their own binaries, so once the pool
-exists ``precompile_mamba2_prefill_conv_for_cache`` reruns the conv on those
-caches.
+The Triton causal conv1d also takes the conv cache's strides as constexpr arguments.
+The sweep runs on a dense dummy cache, which matches the default pool.
+Pools that store the conv state strided (unified memory, the page-major KV
+layout) need their own binaries, so ``precompile_mamba2_prefill_conv_for_cache``
+reruns the conv on those caches.
+
+``precompile_mamba2_prefill_for_serving`` runs both from the kernel warmup, once
+the state pool exists and before CUDA graph capture.
 """
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Iterable, Optional
 
 import msgspec
@@ -35,6 +38,8 @@ from torch import nn
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.layers.attention.mamba import mamba as mamba_layer
 from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
+
+logger = logging.getLogger(__name__)
 
 
 class Mamba2PrefillDims(msgspec.Struct, frozen=True, kw_only=True):
@@ -150,6 +155,133 @@ def precompile_mamba2_prefill_conv_for_cache(
             dims=dims, params=params, conv_states=conv_states, max_tokens=max_tokens
         )
     return cases
+
+
+def mamba2_chunk_size(model_config) -> int:
+    """The SSD chunk size the Mamba2 backend serves with."""
+    return getattr(model_config.hf_text_config, "mamba_chunk_size", 64)
+
+
+def _mamba2_precompile_plan(model_runner):
+    """The model's Mamba2 prefill conv choice and the sweep's token limit, or None
+    when this runner serves no Mamba2 prefill to precompile for."""
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.runtime_context import get_disagg, max_prefill_buffer_tokens
+
+    if (
+        model_runner.device != "cuda"
+        or mamba2_config(model_runner.model_config) is None
+    ):
+        return None
+    # PD decode workers never run a prefill.
+    if get_disagg().disaggregation_mode == "decode":
+        return None
+    # Models opt in by stating which causal conv function their prefill calls.
+    use_triton_causal_conv = getattr(
+        model_runner.model, "mamba2_prefill_triton_conv", None
+    )
+    if use_triton_causal_conv is None:
+        return None
+    return use_triton_causal_conv, max_prefill_buffer_tokens() or None
+
+
+def precompile_mamba2_prefill_for_serving(model_runner) -> int:
+    """Sweep the Mamba2 prefill kernels once the state pool exists.
+
+    Startup calls this from the kernel warmup, before any CUDA graph capture.
+    It runs whether or not a prefill graph will be captured.
+    Breakable prefill graphs break at every Mamba2 layer, and capture runs with no
+    cached prefix, so capture never compiles the initial-state variants.
+    It sweeps the kernels on dense dummy caches, then reruns the conv on any
+    strided state pool conv cache.
+    Returns the number of prefill and conv runs.
+    """
+    from sglang.srt.runtime_context import get_memory
+
+    # Elastic EP recapture reruns the warmup; the binaries from the first sweep stay.
+    if getattr(model_runner, "_mamba2_prefill_precompiled", False):
+        return 0
+    plan = _mamba2_precompile_plan(model_runner)
+    if plan is None:
+        return 0
+    use_triton_causal_conv, max_tokens = plan
+    chunk_size = mamba2_chunk_size(model_runner.model_config)
+    cache_params = _mamba2_cache_params(model_runner)
+    logger.info("Precompiling Mamba2 prefill kernels before serving")
+    start = time.perf_counter()
+    prefill_runs = precompile_mamba2_prefill_kernels(
+        model_runner.model,
+        chunk_size=chunk_size,
+        cache_params=cache_params,
+        # The backend forces the Triton conv for the page-major layout.
+        use_triton_causal_conv=use_triton_causal_conv
+        or get_memory().enable_page_major_kv_layout,
+        max_tokens=max_tokens,
+    )
+    # Either conv choice runs the Triton kernel on the mixer's strided prefill input.
+    # So a strided pool conv cache needs its own binaries whatever the model states.
+    conv_runs = precompile_mamba2_prefill_conv_for_cache(
+        _mamba2_serving_conv_caches(model_runner),
+        chunk_size=chunk_size,
+        cache_params=cache_params,
+        max_tokens=max_tokens,
+    )
+    if prefill_runs or conv_runs:
+        # Release the dummy batches before the CUDA graphs are captured.
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    # Marked only once both sweeps and the cleanup succeed.
+    model_runner._mamba2_prefill_precompiled = True
+    logger.info(
+        "Precompiled Mamba2 prefill kernels in %.1f s "
+        "(%d prefill runs, %d conv runs on the state pool's conv cache)",
+        time.perf_counter() - start,
+        prefill_runs,
+        conv_runs,
+    )
+    return prefill_runs + conv_runs
+
+
+def _mamba2_cache_params(model_runner) -> Mamba2CacheParams:
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+
+    return mamba2_config(model_runner.model_config).mamba2_cache_params
+
+
+def _mamba2_serving_conv_caches(model_runner):
+    """Each Mamba2 mixer with the conv cache its layer reads while serving."""
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+        Mamba2AttnBackend,
+    )
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    attn_backend = model_runner.attn_backend
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    # Hybrid models wrap the Mamba2 backend; pure SSM models serve from it directly.
+    mamba_backend = (
+        attn_backend.linear_attn_backend
+        if isinstance(attn_backend, HybridLinearAttnBackend)
+        else attn_backend
+    )
+    if not isinstance(mamba_backend, Mamba2AttnBackend):
+        return []
+    return [
+        (mixer, mamba_backend.state_layer_cache(layer_id).conv[0])
+        for mixer, layer_id in _mamba2_mixer_layer_ids(model_runner.model)
+    ]
+
+
+def _mamba2_mixer_layer_ids(model: nn.Module):
+    """Each Mamba2 mixer with the layer id its decoder layer passes to the backend."""
+    for layer in model.modules():
+        layer_id = getattr(layer, "layer_id", getattr(layer, "layer_idx", None))
+        if layer_id is None:
+            continue
+        for child in layer.children():
+            if isinstance(child, mamba_layer.MambaMixer2):
+                yield child, layer_id
 
 
 def conv_cache_specialization(conv_states: torch.Tensor) -> tuple:

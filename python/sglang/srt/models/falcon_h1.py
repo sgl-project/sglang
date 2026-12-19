@@ -347,7 +347,8 @@ class FalconH1HybridAttentionDecoderLayer(nn.Module):
                 layer_id=self.layer_id,
                 forward_batch=forward_batch,
                 mup_vector=self.mup_vector,
-                use_triton_causal_conv=forward_batch.forward_mode.is_target_verify(),
+                use_triton_causal_conv=FalconH1ForCausalLM.mamba2_prefill_triton_conv
+                or forward_batch.forward_mode.is_target_verify(),
             )
             mamba_hidden_states = mamba_hidden_states * self.ssm_out_multiplier
 
@@ -436,6 +437,10 @@ class FalconH1Model(nn.Module):
 
 
 class FalconH1ForCausalLM(nn.Module):
+    # Read by the Mamba2 layers' prefill and by the shared Mamba2 precompile.
+    # Prefill calls the causal_conv1d_fn wrapper; target verify calls Triton directly.
+    # The wrapper runs Triton too, as the mixer passes a strided input with seq_lens_cpu.
+    mamba2_prefill_triton_conv = False
     fall_back_to_pt_during_load = False
 
     def __init__(

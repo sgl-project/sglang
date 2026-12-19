@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardStateSlots,
     Mamba2Metadata,
 )
+from sglang.srt.layers.attention.mamba.mamba2_precompile import mamba2_chunk_size
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
     build_prefill_track_plan,
 )
@@ -282,9 +283,7 @@ class MambaAttnBackendBase(AttentionBackend):
     @property
     def mamba_chunk_size(self) -> int:
         if self._mamba_chunk_size is None:
-            self._mamba_chunk_size = getattr(
-                self._model_runner.model_config.hf_text_config, "mamba_chunk_size", 64
-            )
+            self._mamba_chunk_size = mamba2_chunk_size(self._model_runner.model_config)
         return self._mamba_chunk_size
 
     def _translate_mamba_indices(self, mamba_indices: torch.Tensor) -> torch.Tensor:
