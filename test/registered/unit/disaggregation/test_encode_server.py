@@ -639,5 +639,682 @@ class TestMooncakeRegistration(CustomTestCase):
         self.assertIs(ctx.exception.__cause__, backend_error)
 
 
+class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
+    @staticmethod
+    def _run_rank_preprocess(
+        tp_rank: int,
+        tp_size: int,
+        num_sampled_frames: int,
+        temporal_patch_size: int = 2,
+        return_tensor: bool = False,
+    ):
+        decoded_indices_log: list[list[int]] = []
+        decoded_budget_counts: list[int | None] = []
+        processor_frame_batches: list = []
+        processor_kwargs_log: list[dict] = []
+
+        class _FakeVideoReader:
+            avg_fps = 24.0
+            frame_shape = (8, 8)
+
+            def __len__(self):
+                return num_sampled_frames * 12
+
+            def close(self):
+                pass
+
+        class _FakeVideoProcessor:
+            max_image_tokens = 16384
+
+            def __init__(self, t_patch: int):
+                self.temporal_patch_size = t_patch
+
+            def __call__(self, videos, **kwargs):
+                assert "_dp_meta" not in kwargs
+                frames = videos[0]
+                processor_frame_batches.append(frames)
+                processor_kwargs_log.append(dict(kwargs))
+                assert int(frames.shape[0]) % self.temporal_patch_size == 0
+                local_t = int(frames.shape[0]) // self.temporal_patch_size
+                return {
+                    "pixel_values_videos": torch.arange(
+                        local_t * 16 * 3, dtype=torch.float32
+                    ).reshape(local_t * 16, 3),
+                    "video_grid_thw": torch.tensor([[local_t, 4, 4]], dtype=torch.long),
+                }
+
+        class _ImmediateExecutor:
+            def submit(self, fn, *args, **kwargs):
+                fut = concurrent.futures.Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        def _fake_decode(vr, indices, cfg, **kw):
+            decoded_indices_log.append(list(indices))
+            decoded_budget_counts.append(kw.get("budget_frame_count"))
+            # Encode each frame index in pixel[0, 0, 0] so tail padding is observable.
+            arr = np.zeros((len(indices), 8, 8, 3), dtype=np.uint8)
+            for pos, frame_idx in enumerate(indices):
+                arr[pos, 0, 0, 0] = frame_idx % 256
+            return torch.from_numpy(arr) if return_tensor else arr
+
+        async def _run():
+            preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+            preprocessor.model_type = "glm5_next"
+            preprocessor.server_args = SimpleNamespace(mm_enable_dp_encoder=True)
+            preprocessor.vision_config = {"video": {}}
+            preprocessor.video_processor = _FakeVideoProcessor(temporal_patch_size)
+            preprocessor.image_processor = SimpleNamespace(merge_size=2)
+            preprocessor._model_preprocessor = None
+            preprocessor.io_executor = _ImmediateExecutor()
+            preprocessor.preproc_executor = None
+
+            sampled = [idx * 12 for idx in range(num_sampled_frames)]
+            cpu_group = object()
+            fake_parallel = SimpleNamespace(
+                attn_tp_rank=tp_rank,
+                attn_tp_size=tp_size,
+                attn_tp_group=SimpleNamespace(cpu_group=cpu_group),
+            )
+
+            with (
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
+                    return_value=fake_parallel,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.glm_sample_frame_indices",
+                    return_value=sampled,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.glm_decode_frames_at",
+                    side_effect=_fake_decode,
+                ),
+                patch("torch.distributed.all_reduce"),
+            ):
+                preprocessor._load_single_item = lambda data, modality, **kw: (
+                    _FakeVideoReader()
+                )
+                res = await preprocessor.process_mm_items(["clip.mp4"], Modality.VIDEO)
+                res._test_decoded_indices = decoded_indices_log
+                res._test_decoded_budget_counts = decoded_budget_counts
+                res._test_processor_frames = processor_frame_batches
+                res._test_processor_kwargs = processor_kwargs_log
+                return res
+
+        return asyncio.run(_run())
+
+    def test_dp_sharded_video_carries_shard_offset_and_publishes_gathered_timestamps(
+        self,
+    ):
+        rank0 = self._run_rank_preprocess(tp_rank=0, tp_size=2, num_sampled_frames=32)
+        rank1 = self._run_rank_preprocess(tp_rank=1, tp_size=2, num_sampled_frames=32)
+
+        # Rank 0 decoded patches 0..7; rank 1 decoded patches 8..15.
+        self.assertEqual(rank0.mm_inputs["dp_meta"]["shard_offset"], 0)
+        self.assertEqual(rank1.mm_inputs["dp_meta"]["shard_offset"], 8)
+        self.assertEqual(
+            rank0.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(8)],
+        )
+        self.assertEqual(
+            rank1.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(8, 16)],
+        )
+
+        # Published grid, token counts, and timestamps reflect the 16-unit gathered order.
+        expected_timestamps = [[float(i) for i in range(16)]]
+        self.assertEqual(rank0.mm_inputs["video_timestamps"], expected_timestamps)
+        self.assertEqual(rank1.mm_inputs["video_timestamps"], expected_timestamps)
+        self.assertTrue(
+            torch.equal(rank0.grid_thw, torch.tensor([[16, 4, 4]], dtype=torch.long))
+        )
+        self.assertTrue(
+            torch.equal(rank1.grid_thw, torch.tensor([[16, 4, 4]], dtype=torch.long))
+        )
+        self.assertEqual(rank0.token_counts, [64])
+        self.assertEqual(rank1.token_counts, [64])
+
+        # Model-facing MultimodalDataItem keeps each rank's local shard grid & features.
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_type = "glm5_next"
+        encoder.cache_namespace = "sha256:" + "ab" * 32
+        encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        encoder.preprocessor.model_type = "glm5_next"
+        for rank_res in (rank0, rank1):
+            items = encoder._build_model_mm_items(
+                rank_res.mm_inputs["pixel_values_videos"],
+                rank_res,
+                [0],
+                Modality.VIDEO,
+            )
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0].dp_decode_sharded)
+            self.assertTrue(
+                torch.equal(
+                    items[0].video_grid_thw,
+                    torch.tensor([[8, 4, 4]], dtype=torch.long),
+                )
+            )
+            self.assertEqual(tuple(items[0].feature.shape), (8 * 16, 3))
+
+    def test_dp_sharded_video_uneven_ranks_agree_on_global_layout(self):
+        rank0 = self._run_rank_preprocess(tp_rank=0, tp_size=2, num_sampled_frames=34)
+        rank1 = self._run_rank_preprocess(tp_rank=1, tp_size=2, num_sampled_frames=34)
+
+        self.assertEqual(
+            rank0.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(9)],
+        )
+        self.assertEqual(
+            rank1.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(9, 17)],
+        )
+        self.assertEqual(
+            rank0.mm_inputs["video_timestamps"], [[float(i) for i in range(17)]]
+        )
+        ctx0 = EncodeContext(
+            req_id="r",
+            modality=Modality.VIDEO,
+            preprocess_result=rank0,
+            get_feature_fn=None,
+            mm_feature=rank0.mm_inputs["pixel_values_videos"],
+            num_items=1,
+            items_per_req=[1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+        ctx1 = EncodeContext(
+            req_id="r",
+            modality=Modality.VIDEO,
+            preprocess_result=rank1,
+            get_feature_fn=None,
+            mm_feature=rank1.mm_inputs["pixel_values_videos"],
+            num_items=1,
+            items_per_req=[1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+        self.assertEqual(
+            encoder_server._preprocess_layout_digest(ctx0),
+            encoder_server._preprocess_layout_digest(ctx1),
+        )
+
+    def test_dp_sharded_video_pads_tail_patch_when_not_divisible_by_temporal_patch_size(
+        self,
+    ):
+        # 34 sampled frames with temporal_patch_size=4 -> ceil(34 / 4) = 9 patches
+        # (rank 0: 5 patches / frames 0..19, rank 1: 4 patches / frames 20..33 + 2 repeats of frame 33).
+        for return_tensor in (False, True):
+            rank0 = self._run_rank_preprocess(
+                tp_rank=0,
+                tp_size=2,
+                num_sampled_frames=34,
+                temporal_patch_size=4,
+                return_tensor=return_tensor,
+            )
+            rank1 = self._run_rank_preprocess(
+                tp_rank=1,
+                tp_size=2,
+                num_sampled_frames=34,
+                temporal_patch_size=4,
+                return_tensor=return_tensor,
+            )
+
+            # Rank 0 decodes frames 0..19; rank 1 decodes frames 20..33 (including 32 and 33).
+            self.assertEqual(rank0._test_decoded_indices, [[i * 12 for i in range(20)]])
+            self.assertEqual(
+                rank1._test_decoded_indices, [[i * 12 for i in range(20, 34)]]
+            )
+
+            # Rank 1's video tensor/array is padded to 16 frames by repeating frame 33 twice.
+            r1_frames = rank1._test_processor_frames[0]
+            self.assertEqual(r1_frames.shape[0], 16)
+            last_marker = (33 * 12) % 256
+            self.assertEqual(int(r1_frames[12, 0, 0, 0]), (32 * 12) % 256)
+            self.assertEqual(int(r1_frames[13, 0, 0, 0]), last_marker)
+            self.assertEqual(int(r1_frames[14, 0, 0, 0]), last_marker)
+            self.assertEqual(int(r1_frames[15, 0, 0, 0]), last_marker)
+
+            # Both ranks decode with the padded 36-frame clip budget and disable
+            # per-shard processor resize so spatial grids stay identical.
+            self.assertEqual(rank0._test_decoded_budget_counts, [36])
+            self.assertEqual(rank1._test_decoded_budget_counts, [36])
+            self.assertIs(rank0._test_processor_kwargs[0]["do_resize"], False)
+            self.assertIs(rank1._test_processor_kwargs[0]["do_resize"], False)
+            self.assertNotIn("max_image_tokens", rank0._test_processor_kwargs[0])
+            self.assertNotIn("max_image_tokens", rank1._test_processor_kwargs[0])
+
+            # Shard offsets, local timestamps, gathered timestamps, and global grid all cover all 9 patches.
+            self.assertEqual(rank0.mm_inputs["dp_meta"]["shard_offset"], 0)
+            self.assertEqual(rank1.mm_inputs["dp_meta"]["shard_offset"], 5)
+            self.assertEqual(
+                rank0.mm_inputs["dp_meta"]["local_timestamps"],
+                [float(i * 2) for i in range(5)],
+            )
+            self.assertEqual(
+                rank1.mm_inputs["dp_meta"]["local_timestamps"],
+                [float(i * 2) for i in range(5, 9)],
+            )
+            expected_ts = [[float(i * 2) for i in range(9)]]
+            self.assertEqual(rank0.mm_inputs["video_timestamps"], expected_ts)
+            self.assertEqual(rank1.mm_inputs["video_timestamps"], expected_ts)
+            self.assertTrue(
+                torch.equal(rank0.grid_thw, torch.tensor([[9, 4, 4]], dtype=torch.long))
+            )
+            self.assertTrue(
+                torch.equal(rank1.grid_thw, torch.tensor([[9, 4, 4]], dtype=torch.long))
+            )
+            self.assertTrue(
+                torch.equal(
+                    rank0.mm_inputs["local_video_grid_thw"],
+                    torch.tensor([[5, 4, 4]], dtype=torch.long),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    rank1.mm_inputs["local_video_grid_thw"],
+                    torch.tensor([[4, 4, 4]], dtype=torch.long),
+                )
+            )
+
+    def test_dp_sharded_video_uses_single_padded_clip_canvas_across_uneven_ranks(self):
+        """Regression: 34 frames at 448x672 (tp=4, budget=1536) and 1080x1920 (budget=8192)
+        with a 20/14 split must choose one resize canvas from the padded 36-frame clip
+        so both ranks emit identical spatial grids and layout digests."""
+        from sglang.srt.multimodal.processors.glm4v import (
+            glm_decode_frames_at,
+            glm_processor_video_config,
+        )
+
+        class _ImmediateExecutor:
+            def submit(self, fn, *args, **kwargs):
+                fut = concurrent.futures.Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        class _SyntheticVideoReader:
+            avg_fps = 24.0
+
+            def __init__(self, num_frames: int, height: int, width: int):
+                self._num_frames = num_frames
+                self.frame_shape = (height, width)
+
+            def __len__(self):
+                return self._num_frames * 12
+
+            def get_frames_as_tensor(self, indices):
+                h, w = self.frame_shape
+                out = torch.zeros((len(indices), h, w, 3), dtype=torch.uint8)
+                for pos, idx in enumerate(indices):
+                    out[pos, :, :, 0] = (idx * 7) % 256
+                    out[pos, :, :, 1] = (idx * 13 + 31) % 256
+                    out[pos, :, :, 2] = (idx * 19 + 73) % 256
+                return out
+
+            def close(self):
+                pass
+
+        class _PatchifyVideoProcessor:
+            def __init__(
+                self,
+                *,
+                temporal_patch_size: int = 4,
+                patch_size: int = 14,
+                merge_size: int = 2,
+                max_image_tokens: int | None = None,
+                min_image_tokens: int = 16,
+                size: dict | None = None,
+            ):
+                self.temporal_patch_size = temporal_patch_size
+                self.patch_size = patch_size
+                self.merge_size = merge_size
+                self.patch_expand_factor = 1
+                self.max_image_tokens = max_image_tokens
+                self.min_image_tokens = min_image_tokens
+                self.size = size
+                self.do_resize = True
+
+            def __call__(self, videos, **kwargs):
+                assert kwargs.get("do_resize") is False
+                frames = videos[0]
+                t_len, h, w, _ = frames.shape
+                assert t_len % self.temporal_patch_size == 0
+                assert h % (self.patch_size * self.merge_size) == 0
+                assert w % (self.patch_size * self.merge_size) == 0
+                grid_t = t_len // self.temporal_patch_size
+                grid_h = h // self.patch_size
+                grid_w = w // self.patch_size
+                return {
+                    "pixel_values_videos": frames.to(torch.float32),
+                    "video_grid_thw": torch.tensor(
+                        [[grid_t, grid_h, grid_w]], dtype=torch.long
+                    ),
+                }
+
+        cases = [
+            # Token-budgeted Glm5Next path: exact review reproducer (34f, 448x672, tp=4, budget=1536)
+            (
+                "glm5_next_448x672_1536",
+                448,
+                672,
+                _PatchifyVideoProcessor(max_image_tokens=1536),
+                (280, 420),
+            ),
+            # Token-budgeted Glm5Next path: 1080x1920, budget=8192 (previously diverged 616x1120 vs 644x1092)
+            (
+                "glm5_next_1080x1920_8192",
+                1080,
+                1920,
+                _PatchifyVideoProcessor(max_image_tokens=8192),
+                (616, 1120),
+            ),
+            # Size-budgeted Glm4v path (no max_image_tokens, uses size.shortest_edge/longest_edge)
+            (
+                "glm4v_size_448x672_1536",
+                448,
+                672,
+                _PatchifyVideoProcessor(
+                    max_image_tokens=None,
+                    size={
+                        "shortest_edge": 112 * 112,
+                        "longest_edge": 1536 * 4 * 28 * 28,
+                    },
+                ),
+                (280, 448),
+            ),
+        ]
+
+        sampled = [idx * 12 for idx in range(34)]
+        for label, height, width, vp, (exp_h, exp_w) in cases:
+            with self.subTest(case=label):
+                results = []
+                for tp_rank in (0, 1):
+                    preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+                    preprocessor.model_type = "glm5_next"
+                    preprocessor.server_args = SimpleNamespace(
+                        mm_enable_dp_encoder=True
+                    )
+                    preprocessor.vision_config = {"video": {}}
+                    preprocessor.video_processor = vp
+                    preprocessor.image_processor = SimpleNamespace(merge_size=2)
+                    preprocessor._model_preprocessor = None
+                    preprocessor.io_executor = _ImmediateExecutor()
+                    preprocessor.preproc_executor = None
+
+                    fake_parallel = SimpleNamespace(
+                        attn_tp_rank=tp_rank,
+                        attn_tp_size=2,
+                        attn_tp_group=SimpleNamespace(cpu_group=object()),
+                    )
+
+                    async def _run(
+                        prep=preprocessor, par=fake_parallel, h=height, w=width
+                    ):
+                        with (
+                            patch(
+                                "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
+                                return_value=par,
+                            ),
+                            patch(
+                                "sglang.srt.disaggregation.encoder.preprocessor.glm_sample_frame_indices",
+                                return_value=sampled,
+                            ),
+                            patch("torch.distributed.all_reduce"),
+                        ):
+                            prep._load_single_item = (
+                                lambda data, modality, h=h, w=w, **kw: (
+                                    _SyntheticVideoReader(34, h, w)
+                                )
+                            )
+                            return await prep.process_mm_items(
+                                ["clip.mp4"], Modality.VIDEO
+                            )
+
+                    results.append(asyncio.run(_run()))
+
+                rank0, rank1 = results
+                exp_grid_h, exp_grid_w = exp_h // 14, exp_w // 14
+                self.assertTrue(
+                    torch.equal(
+                        rank0.grid_thw,
+                        torch.tensor([[9, exp_grid_h, exp_grid_w]], dtype=torch.long),
+                    )
+                )
+                self.assertTrue(torch.equal(rank0.grid_thw, rank1.grid_thw))
+                self.assertTrue(
+                    torch.equal(
+                        rank0.mm_inputs["local_video_grid_thw"],
+                        torch.tensor([[5, exp_grid_h, exp_grid_w]], dtype=torch.long),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        rank1.mm_inputs["local_video_grid_thw"],
+                        torch.tensor([[4, exp_grid_h, exp_grid_w]], dtype=torch.long),
+                    )
+                )
+
+                # Encoder layout digest must match across ranks so request is never rejected.
+                def _ctx(res):
+                    return EncodeContext(
+                        req_id="r",
+                        modality=Modality.VIDEO,
+                        preprocess_result=res,
+                        get_feature_fn=None,
+                        mm_feature=res.mm_inputs["pixel_values_videos"],
+                        num_items=1,
+                        items_per_req=[1],
+                        aux_data={},
+                        str_mm_hashes=None,
+                        use_global_cache=False,
+                        is_health_check=False,
+                    )
+
+                self.assertEqual(
+                    encoder_server._preprocess_layout_digest(_ctx(rank0)),
+                    encoder_server._preprocess_layout_digest(_ctx(rank1)),
+                )
+
+                # For token-budgeted Glm5Next, concatenated sharded frames match unsharded padded clip bit-for-bit.
+                if vp.max_image_tokens is not None:
+                    full_cfg = glm_processor_video_config(vp)
+                    full_vr = _SyntheticVideoReader(34, height, width)
+                    full_frames = glm_decode_frames_at(
+                        full_vr,
+                        sampled + [sampled[-1], sampled[-1]],
+                        full_cfg,
+                        budget_frame_count=36,
+                    ).to(torch.float32)
+                    sharded_frames = torch.cat(
+                        [
+                            rank0.mm_inputs["pixel_values_videos"],
+                            rank1.mm_inputs["pixel_values_videos"],
+                        ],
+                        dim=0,
+                    )
+                    self.assertTrue(torch.equal(sharded_frames, full_frames))
+
+    def test_dp_sharded_video_applies_clip_budget_after_server_per_frame_cap(self):
+        """Regression: a server max_tokens_per_frame cap (e.g. 512) must not bypass
+        the clip max_image_tokens / size budget when DP sharding sets do_resize=False."""
+
+        class _ImmediateExecutor:
+            def submit(self, fn, *args, **kwargs):
+                fut = concurrent.futures.Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        class _SyntheticVideoReader:
+            avg_fps = 24.0
+            frame_shape = (448, 672)
+
+            def __len__(self):
+                return 32 * 12
+
+            def get_frames_as_tensor(self, indices):
+                out = torch.zeros((len(indices), 448, 672, 3), dtype=torch.uint8)
+                for pos, idx in enumerate(indices):
+                    out[pos, :, :, 0] = (idx * 7) % 256
+                return out
+
+            def close(self):
+                pass
+
+        class _PatchifyVideoProcessor:
+            def __init__(self, *, max_image_tokens=None, size=None):
+                self.temporal_patch_size = 2
+                self.patch_size = 14
+                self.merge_size = 2
+                self.patch_expand_factor = 1
+                self.max_image_tokens = max_image_tokens
+                self.min_image_tokens = 16
+                self.size = size
+                self.do_resize = True
+
+            def __call__(self, videos, **kwargs):
+                assert kwargs.get("do_resize") is False
+                frames = videos[0]
+                t_len, h, w, _ = frames.shape
+                grid_t = t_len // self.temporal_patch_size
+                grid_h = h // self.patch_size
+                grid_w = w // self.patch_size
+                return {
+                    "pixel_values_videos": frames.to(torch.float32),
+                    "video_grid_thw": torch.tensor(
+                        [[grid_t, grid_h, grid_w]], dtype=torch.long
+                    ),
+                }
+
+        sampled = [idx * 12 for idx in range(32)]
+        cases = [
+            # Exact review reproducer: server cap 512 + clip budget 1536 on 32f 448x672 -> 224x336 (1536 tok, not 6144)
+            (
+                "glm5_server_512_clamped_to_1536",
+                512,
+                _PatchifyVideoProcessor(max_image_tokens=1536),
+                (16, 24),
+                1536,
+            ),
+            # Size-budgeted Glm4v: server cap 512 + longest_edge=1536*2*28^2 -> 224x336 (1536 tok, not 6144)
+            (
+                "glm4v_server_512_clamped_to_1536",
+                512,
+                _PatchifyVideoProcessor(
+                    max_image_tokens=None,
+                    size={
+                        "shortest_edge": 112 * 112,
+                        "longest_edge": 1536 * 2 * 28 * 28,
+                    },
+                ),
+                (16, 24),
+                1536,
+            ),
+            # Tighter server cap (64 tok/frame -> 112x224 -> 512 tok <= 1536) is preserved
+            (
+                "glm5_server_64_preserved",
+                64,
+                _PatchifyVideoProcessor(max_image_tokens=1536),
+                (8, 16),
+                512,
+            ),
+        ]
+
+        for label, server_cap, vp, (exp_gh, exp_gw), exp_tokens in cases:
+            with self.subTest(case=label):
+                results = []
+                for tp_rank in (0, 1):
+                    preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+                    preprocessor.model_type = "glm5_next"
+                    preprocessor.server_args = SimpleNamespace(
+                        mm_enable_dp_encoder=True
+                    )
+                    preprocessor.vision_config = {
+                        "video": {"max_tokens_per_frame": server_cap}
+                    }
+                    preprocessor.video_processor = vp
+                    preprocessor.image_processor = SimpleNamespace(merge_size=2)
+                    preprocessor._model_preprocessor = None
+                    preprocessor.io_executor = _ImmediateExecutor()
+                    preprocessor.preproc_executor = None
+
+                    fake_parallel = SimpleNamespace(
+                        attn_tp_rank=tp_rank,
+                        attn_tp_size=2,
+                        attn_tp_group=SimpleNamespace(cpu_group=object()),
+                    )
+
+                    async def _run(prep=preprocessor, par=fake_parallel):
+                        with (
+                            patch(
+                                "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
+                                return_value=par,
+                            ),
+                            patch(
+                                "sglang.srt.disaggregation.encoder.preprocessor.glm_sample_frame_indices",
+                                return_value=sampled,
+                            ),
+                            patch("torch.distributed.all_reduce"),
+                        ):
+                            prep._load_single_item = lambda data, modality, **kw: (
+                                _SyntheticVideoReader()
+                            )
+                            return await prep.process_mm_items(
+                                ["clip.mp4"], Modality.VIDEO
+                            )
+
+                    results.append(asyncio.run(_run()))
+
+                rank0, rank1 = results
+                self.assertTrue(
+                    torch.equal(
+                        rank0.grid_thw,
+                        torch.tensor([[16, exp_gh, exp_gw]], dtype=torch.long),
+                    )
+                )
+                self.assertTrue(torch.equal(rank0.grid_thw, rank1.grid_thw))
+                self.assertEqual(rank0.token_counts, [exp_tokens])
+                self.assertEqual(rank1.token_counts, [exp_tokens])
+
+    def test_single_image_dp_encoder_broadcasts_on_vision_device_not_cpu_input_device(
+        self,
+    ):
+        from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+
+        broadcast_tensors = []
+        fake_group = SimpleNamespace(
+            broadcast=lambda tensor, src: broadcast_tensors.append((tensor, src))
+        )
+        fake_parallel = SimpleNamespace(
+            attn_tp_size=2,
+            attn_tp_rank=1,
+            attn_tp_group=fake_group,
+        )
+        # Simulate encoder-only mode where pixel_values stay on CPU (meta stands in
+        # for a distinct non-CPU model device without requiring multiple GPUs).
+        vision_model = SimpleNamespace(
+            device=torch.device("meta"),
+            spatial_merge_size=2,
+            out_hidden_size=8,
+            config=SimpleNamespace(hidden_size=8),
+        )
+        cpu_pixels = torch.zeros((4, 12), dtype=torch.bfloat16, device="cpu")
+        with patch(
+            "sglang.srt.multimodal.mm_utils.get_parallel", return_value=fake_parallel
+        ):
+            out = run_dp_sharded_mrope_vision_model(
+                vision_model, cpu_pixels, [[1, 2, 2]], rope_type="rope_3d"
+            )
+
+        self.assertEqual(len(broadcast_tensors), 1)
+        self.assertEqual(out.device.type, "meta")
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(tuple(out.shape), (1, 8))
+
+
 if __name__ == "__main__":
     unittest.main()

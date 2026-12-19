@@ -36,6 +36,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
+    _glm4v_pre_resize_frames_for_size,
     _glm_effective_presize_budget,
     _merge_glm_video_configs,
     glm_budget_kwargs,
@@ -463,15 +464,24 @@ class EncoderPreprocessor:
             target_fps=video_config.get("fps"),
             max_frame_count=video_config.get("max_frames"),
         )
-        n_units = len(global_indices) // 2
+        temporal_patch_size = (
+            getattr(self.video_processor, "temporal_patch_size", 2) or 2
+        )
+        pad = -len(global_indices) % temporal_patch_size if global_indices else 0
+        padded_frame_count = len(global_indices) + pad
+        n_units = padded_frame_count // temporal_patch_size
         base, remainder = divmod(n_units, tp_size)
         gpu_sample_counts = [
             base + (1 if rank < remainder else 0) for rank in range(tp_size)
         ]
         start = sum(gpu_sample_counts[:tp_rank])
         count = gpu_sample_counts[tp_rank]
-        local_indices = global_indices[2 * start : 2 * (start + count)]
+        frame_start = temporal_patch_size * start
+        frame_end = temporal_patch_size * (start + count)
+        local_indices = global_indices[frame_start:frame_end]
+        tail_pad = (frame_end - frame_start) - len(local_indices)
 
+        vp_do_resize = bool(getattr(self.video_processor, "do_resize", True))
         local_error = None
         frames = None
         try:
@@ -479,8 +489,11 @@ class EncoderPreprocessor:
                 self.io_executor,
                 functools.partial(
                     glm_decode_frames_at,
-                    # Full-clip count. local_indices is this rank's shard.
-                    budget_frame_count=len(global_indices),
+                    # Padded full-clip count so all ranks pick one resize canvas.
+                    budget_frame_count=padded_frame_count,
+                    # Apply the clip budget even after a server max_tokens_per_frame
+                    # cap because per-shard resizing is disabled below.
+                    enforce_clip_budget=vp_do_resize,
                 ),
                 vr,
                 local_indices,
@@ -507,26 +520,72 @@ class EncoderPreprocessor:
                 "peer encoder rank failed during sharded video decode",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
+        clip_budget_resized = bool(vp_do_resize and video_config.get("_presize_budget"))
         if frames is None:
             height, width = vr.frame_shape
             frames = np.zeros((0, height, width, 3), dtype=np.uint8)
+        else:
+            if not clip_budget_resized and len(frames) > 0 and vp_do_resize:
+                vp_size = getattr(self.video_processor, "size", None)
+                shortest_edge = (
+                    vp_size.get("shortest_edge")
+                    if isinstance(vp_size, dict)
+                    else getattr(vp_size, "shortest_edge", None)
+                )
+                longest_edge = (
+                    vp_size.get("longest_edge")
+                    if isinstance(vp_size, dict)
+                    else getattr(vp_size, "longest_edge", None)
+                )
+                if (
+                    shortest_edge
+                    and longest_edge
+                    and int(longest_edge) > 1
+                    and padded_frame_count
+                ):
+                    patch_size = getattr(self.video_processor, "patch_size", None) or 14
+                    merge_size = getattr(self.video_processor, "merge_size", None) or 2
+                    expand_factor = (
+                        getattr(self.video_processor, "patch_expand_factor", None) or 1
+                    )
+                    frames = await asyncio.get_running_loop().run_in_executor(
+                        self.io_executor,
+                        functools.partial(
+                            _glm4v_pre_resize_frames_for_size,
+                            num_frames=padded_frame_count,
+                            factor=int(patch_size * merge_size * expand_factor),
+                            temporal_factor=int(temporal_patch_size),
+                            min_pixels=int(shortest_edge),
+                            max_pixels=int(longest_edge),
+                        ),
+                        frames,
+                    )
+                    clip_budget_resized = True
+            if tail_pad > 0 and len(frames) > 0:
+                # Mirror HF Glm4v/Glm5Next video_processor.patchify() by repeating
+                # the last frame so tail frames reach the encoder as a full patch.
+                if isinstance(frames, torch.Tensor):
+                    pad_frames = frames[-1:].expand(tail_pad, *frames.shape[1:])
+                    frames = torch.cat((frames, pad_frames), dim=0)
+                else:
+                    pad_frames = np.repeat(frames[-1:], tail_pad, axis=0)
+                    frames = np.concatenate((frames, pad_frames), axis=0)
 
         video_processor_kwargs["do_sample_frames"] = False
         video_processor_kwargs["return_metadata"] = True
-        # Preserve the same per-frame spatial budget as the unsharded request.
-        if global_indices and local_indices:
-            budget = video_config.get("max_image_tokens")
-            if budget is None:
-                budget = getattr(self.video_processor, "max_image_tokens", None)
-            if budget is not None:
-                video_processor_kwargs["max_image_tokens"] = max(
-                    1, int(int(budget) * len(local_indices) / len(global_indices))
-                )
+        if clip_budget_resized:
+            # Frames were already resized to one clip-wide canvas computed from
+            # padded_frame_count; skip per-shard resize so ranks keep identical
+            # spatial grids even on uneven temporal splits.
+            video_processor_kwargs["do_resize"] = False
+            video_processor_kwargs.pop("max_image_tokens", None)
         video_processor_kwargs["_dp_meta"] = {
             "global_indices": list(global_indices),
             "fps": video_fps,
             "n_units": n_units,
             "gpu_sample_counts": gpu_sample_counts,
+            "shard_offset": start,
+            "shard_count": count,
         }
         return [frames], video_processor_kwargs
 
@@ -603,11 +662,14 @@ class EncoderPreprocessor:
                             target_fps=config.get("fps"),
                             max_frame_count=config.get("max_frames"),
                         )
+                    temporal_patch_size = (
+                        getattr(self.video_processor, "temporal_patch_size", 2) or 2
+                    )
                     if (
                         self.server_args.mm_enable_dp_encoder
                         and tp_size > 1
                         and sampled is not None
-                        and len(sampled) >= max(32, tp_size * 2)
+                        and len(sampled) >= max(32, tp_size * temporal_patch_size)
                     ):
                         result = await self._dp_sharded_decode_single_video(
                             video_items[0],
@@ -771,11 +833,11 @@ class EncoderPreprocessor:
             raise ValueError("No video processor available")
 
         videos, video_processor_kwargs = await self._flatten_and_load_videos(mm_items)
+        call_kwargs = dict(video_processor_kwargs)
+        dp_meta = call_kwargs.pop("_dp_meta", None)
         processor_input = await asyncio.get_running_loop().run_in_executor(
             self.preproc_executor,
-            functools.partial(
-                self.video_processor, videos=videos, **video_processor_kwargs
-            ),
+            functools.partial(self.video_processor, videos=videos, **call_kwargs),
         )
 
         if (
@@ -823,6 +885,82 @@ class EncoderPreprocessor:
                 second_per_grid_ts, dtype=torch.float32
             )
             processor_input["second_per_grid_ts"] = second_per_grid_ts_tensor
+        elif (
+            "glm" in self.model_type
+            and processor_input.get("video_grid_thw", None) is not None
+        ):
+            video_grid_thw = processor_input["video_grid_thw"]
+            temporal_patch_size = (
+                getattr(self.video_processor, "temporal_patch_size", 2) or 2
+            )
+            video_metadata = video_processor_kwargs.get("video_metadata")
+            if dp_meta is not None:
+                local_video_grid_thw = torch.as_tensor(video_grid_thw)
+                local_num_frames = int(local_video_grid_thw[0][0])
+                video_fps = dp_meta.get("fps") or 24
+                frames_indices = dp_meta.get("global_indices") or []
+                all_timestamps = [
+                    frame_idx / video_fps for frame_idx in frames_indices
+                ][::temporal_patch_size]
+                shard_offset = int(dp_meta.get("shard_offset", 0))
+                local_timestamps = self._select_glm_patch_timestamps(
+                    all_timestamps, local_num_frames, offset=shard_offset
+                )
+                gpu_sample_counts = [
+                    int(count) for count in (dp_meta.get("gpu_sample_counts") or ())
+                ]
+                n_units = int(
+                    dp_meta.get("n_units") or sum(gpu_sample_counts) or local_num_frames
+                )
+                if gpu_sample_counts:
+                    gathered_timestamps: List[float] = []
+                    rank_offset = 0
+                    for rank_count in gpu_sample_counts:
+                        gathered_timestamps.extend(
+                            self._select_glm_patch_timestamps(
+                                all_timestamps, rank_count, offset=rank_offset
+                            )
+                        )
+                        rank_offset += rank_count
+                else:
+                    gathered_timestamps = self._select_glm_patch_timestamps(
+                        all_timestamps, n_units, offset=0
+                    )
+                global_video_grid_thw = local_video_grid_thw.clone()
+                global_video_grid_thw[0, 0] = n_units
+                processor_input["local_video_grid_thw"] = local_video_grid_thw
+                processor_input["video_grid_thw"] = global_video_grid_thw
+                processor_input["dp_decode_sharded"] = True
+                processor_input["dp_meta"] = {
+                    **dp_meta,
+                    "shard_offset": shard_offset,
+                    "local_timestamps": local_timestamps,
+                }
+                processor_input["video_timestamps"] = [gathered_timestamps]
+            elif video_metadata is not None:
+                video_timestamps = []
+                for idx, metadata in enumerate(video_metadata):
+                    if idx >= len(video_grid_thw):
+                        break
+                    num_frames = int(video_grid_thw[idx][0])
+                    video_fps = (
+                        metadata.get("fps")
+                        if isinstance(metadata, dict)
+                        else getattr(metadata, "fps", None)
+                    ) or 24
+                    frames_indices = (
+                        metadata.get("frames_indices")
+                        if isinstance(metadata, dict)
+                        else getattr(metadata, "frames_indices", None)
+                    ) or []
+                    timestamps = [
+                        frame_idx / video_fps for frame_idx in frames_indices
+                    ][::temporal_patch_size]
+                    selected = self._select_glm_patch_timestamps(
+                        timestamps, num_frames, offset=0
+                    )
+                    video_timestamps.append(selected)
+                processor_input["video_timestamps"] = video_timestamps
 
         return processor_input
 
@@ -973,6 +1111,24 @@ class EncoderPreprocessor:
     # ------------------------------------------------------------------
     # Video Timestamp Computation
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _select_glm_patch_timestamps(
+        all_timestamps: List[float],
+        num_frames: int,
+        offset: int = 0,
+    ) -> List[float]:
+        if num_frames <= 0:
+            return []
+        selected = list(all_timestamps[offset : offset + num_frames])
+        pad_val = (
+            selected[-1]
+            if selected
+            else (all_timestamps[-1] if all_timestamps else 0.0)
+        )
+        if len(selected) < num_frames:
+            selected.extend([pad_val] * (num_frames - len(selected)))
+        return selected
 
     def _calculate_timestamps(self, indices, video_fps: float, merge_size: int = 2):
         if not isinstance(indices, list):
