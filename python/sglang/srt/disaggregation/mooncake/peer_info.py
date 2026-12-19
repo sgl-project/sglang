@@ -11,7 +11,7 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 
-from sglang.srt.disaggregation.common.dcp_topology import PeerRoles
+from sglang.srt.disaggregation.common.dcp.plan import PeerRoles
 from sglang.srt.disaggregation.common.staging_handler import (
     StagingRegisterInfo,
     StagingTransferInfo,

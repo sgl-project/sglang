@@ -2477,7 +2477,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if rank in packed_source_by_dcp_rank:
             return packed_source_by_dcp_rank[rank]
 
-        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+        from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         token_item_lens = dst_info.dcp_token_item_lens
         assert token_item_lens is not None
@@ -2612,7 +2612,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         Every posted handle belongs to the caller's failure barrier. Scratch
         remains quarantined after an uncertain post or completion failure.
         """
-        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+        from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         info = self.decode_kv_args_table[peer_name]
         groups = self._slice_src.num_groups

@@ -22,6 +22,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.plan import build_dcp_token_transfer_plan
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
@@ -38,7 +39,6 @@ from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
     TransferKVChunk,
-    build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
     run_on_device,
 )

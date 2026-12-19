@@ -1540,7 +1540,7 @@ def compute_mamba_state_slice_byte_blocks(
     replicated across attention TP and copies the whole item from an elected
     source rank.
     """
-    from sglang.srt.disaggregation.common.dcp_topology import tp_head_owners
+    from sglang.srt.disaggregation.common.dcp.plan import tp_head_owners
 
     # A DCP peer sending target KV may own no head slice for this rank.
     if local_tp_rank_in_group not in tp_head_owners(

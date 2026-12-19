@@ -24,7 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.dcp_topology import PeerRoles, tp_head_owners
+from sglang.srt.disaggregation.common.dcp.plan import PeerRoles, tp_head_owners
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
 )
@@ -1770,7 +1770,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             sources = [(key, 0) for key in keys]
             if pack_buffer is not None:
-                from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+                from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
                 packed = try_pack_dcp_src(
                     pack_buffer=pack_buffer,
@@ -2191,7 +2191,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> Optional[List[_DcpEntryCopy]]:
         """Gather the draft head slices behind the packed target tokens, or None
         when they do not fit."""
-        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+        from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         packed = try_pack_dcp_src(
             pack_buffer=pack_buffer,
