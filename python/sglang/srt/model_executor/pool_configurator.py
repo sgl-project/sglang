@@ -1377,7 +1377,7 @@ def compute_swa_request_cap(
         # A draft step per interval row. A request between its last prefill chunk
         # and its second decode step still holds up to two chunks; the in-flight
         # term below covers one batch of them, the others borrow these rows.
-        draft_tokens = max_speculative_num_draft_tokens() or 1
+        draft_tokens = get_spec().speculative_num_draft_tokens or 1
         retention = window_retire_interval() * draft_tokens
         headroom = 0
 

@@ -37,13 +37,12 @@ Result fillResult(int last_token, int draft_token_num, std::vector<Node>& tree, 
     prevs.emplace_back(0);
   }
 
-  const size_t n = info.token.size();
+  int n = info.token.size();
   info.mask.resize(n * n, 0);
   info.mask[0] = 1;
-  for (size_t i = 0; i < n; ++i) {
+  for (int i = 0; i < n; ++i) {
     if (prevs[i] != -1) {
-      const size_t prev = static_cast<size_t>(prevs[i]);
-      memcpy(&info.mask[i * n], &info.mask[prev * n], prev + 1);
+      memcpy(&info.mask[i * n], &info.mask[prevs[i] * n], prevs[i] + 1);
     }
     info.mask[i * n + i] = 1;
   }
@@ -61,7 +60,7 @@ std::vector<std::vector<int32_t>> extractLeafPaths_(const Result& result) {
   std::vector<bool> has_child(n, false);
   for (int i = 1; i < n; ++i) {
     for (int j = i - 1; j >= 0; --j) {
-      if (result.mask[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)]) {
+      if (result.mask[i * n + j]) {
         parent[i] = j;
         has_child[j] = true;
         break;

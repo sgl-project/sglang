@@ -41,7 +41,6 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_spec,
-    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
@@ -81,14 +80,8 @@ def reserve_rope_cache_for_long_sequences(model, model_config):
     )
 
     # 2) Speculative decoding expansion
-    spec = get_spec()
-    max_draft = int(
-        max_speculative_num_draft_tokens() or spec.speculative_num_draft_tokens or 0
-    )
-    steps = int(spec.speculative_num_steps or 0)
-    if spec.speculative_adaptive and max_draft > 0:
-        steps = max(steps, max_draft - 1)
-    draft = max(int(spec.speculative_num_draft_tokens or 0), max_draft)
+    steps = int(get_spec().speculative_num_steps or 0)
+    draft = int(get_spec().speculative_num_draft_tokens or 0)
     reserve = base_ctx + steps * draft * SAFETY_FACTOR + MARGIN
 
     # 3) Align to reduce reallocation frequency

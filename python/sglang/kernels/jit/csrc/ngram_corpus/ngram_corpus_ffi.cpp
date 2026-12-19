@@ -9,15 +9,10 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <vector>
 
 namespace sglang {
-
-// Upper bound ensuring draft_token_num * draft_token_num fits within int32/size_t
-// without overflow (floor(sqrt(INT32_MAX)) == 46340).
-constexpr int64_t kMaxDraftTokenNum = 46340;
 
 struct NgramCorpusObj : public tvm::ffi::Object {
  public:
@@ -33,11 +28,6 @@ struct NgramCorpusObj : public tvm::ffi::Object {
       int64_t match_type,
       int64_t external_sam_budget,
       int64_t external_corpus_max_tokens) {
-    if (draft_token_num <= 0 || draft_token_num > kMaxDraftTokenNum) {
-      throw std::runtime_error(
-          "draft_token_num must be in [1, " + std::to_string(kMaxDraftTokenNum) +
-          "], current value: " + std::to_string(draft_token_num));
-    }
     ngram::Param param;
     param.max_trie_depth = static_cast<size_t>(max_trie_depth);
     param.min_bfs_breadth = static_cast<size_t>(min_bfs_breadth);
@@ -62,10 +52,9 @@ struct NgramCorpusObj : public tvm::ffi::Object {
   }
 
   void update_draft_token_num(int64_t draft_token_num) {
-    if (draft_token_num <= 0 || draft_token_num > kMaxDraftTokenNum) {
+    if (draft_token_num <= 0) {
       throw std::runtime_error(
-          "draft_token_num must be in [1, " + std::to_string(kMaxDraftTokenNum) +
-          "], current value: " + std::to_string(draft_token_num));
+          "draft_token_num must be greater than 0, current value: " + std::to_string(draft_token_num));
     }
     ngram_->setDraftTokenNum(static_cast<size_t>(draft_token_num));
   }
@@ -77,24 +66,22 @@ struct NgramCorpusObj : public tvm::ffi::Object {
       const tvm::ffi::TensorView total_lens_tv,
       const tvm::ffi::TensorView out_tokens,
       const tvm::ffi::TensorView out_mask) {
-    batch_match_stateful_impl_(state_ids_tv, tokens_flat, offsets, total_lens_tv, out_tokens, out_mask, std::nullopt);
-  }
+    auto* sid = static_cast<const int64_t*>(state_ids_tv.data_ptr());
+    auto* data = static_cast<const int32_t*>(tokens_flat.data_ptr());
+    auto* offs = static_cast<const int64_t*>(offsets.data_ptr());
+    auto* tlens = static_cast<const int64_t*>(total_lens_tv.data_ptr());
+    int64_t batch_size = offsets.size(0) - 1;
 
-  void batch_match_stateful_with_draft_num(
-      const tvm::ffi::TensorView state_ids_tv,
-      const tvm::ffi::TensorView tokens_flat,
-      const tvm::ffi::TensorView offsets,
-      const tvm::ffi::TensorView total_lens_tv,
-      const tvm::ffi::TensorView out_tokens,
-      const tvm::ffi::TensorView out_mask,
-      int64_t draft_token_num) {
-    if (draft_token_num <= 0 || draft_token_num > kMaxDraftTokenNum) {
-      throw std::runtime_error(
-          "draft_token_num must be in [1, " + std::to_string(kMaxDraftTokenNum) +
-          "], current value: " + std::to_string(draft_token_num));
+    std::vector<int64_t> state_ids(sid, sid + batch_size);
+    std::vector<std::vector<int32_t>> tokens(batch_size);
+    std::vector<size_t> total_lens(batch_size);
+    for (int64_t i = 0; i < batch_size; ++i) {
+      tokens[i].assign(data + offs[i], data + offs[i + 1]);
+      total_lens[i] = static_cast<size_t>(tlens[i]);
     }
-    batch_match_stateful_impl_(
-        state_ids_tv, tokens_flat, offsets, total_lens_tv, out_tokens, out_mask, static_cast<size_t>(draft_token_num));
+
+    auto result = ngram_->batchMatch(state_ids, tokens, total_lens);
+    write_result_(result, out_tokens, out_mask);
   }
 
   void erase_match_state(const tvm::ffi::TensorView state_ids_tv) {
@@ -150,38 +137,6 @@ struct NgramCorpusObj : public tvm::ffi::Object {
   }
 
  private:
-  void batch_match_stateful_impl_(
-      const tvm::ffi::TensorView& state_ids_tv,
-      const tvm::ffi::TensorView& tokens_flat,
-      const tvm::ffi::TensorView& offsets,
-      const tvm::ffi::TensorView& total_lens_tv,
-      const tvm::ffi::TensorView& out_tokens,
-      const tvm::ffi::TensorView& out_mask,
-      std::optional<size_t> draft_token_num) {
-    if (offsets.size(0) < 1) {
-      throw std::runtime_error("offsets must contain at least one element");
-    }
-    auto* sid = static_cast<const int64_t*>(state_ids_tv.data_ptr());
-    auto* data = static_cast<const int32_t*>(tokens_flat.data_ptr());
-    auto* offs = static_cast<const int64_t*>(offsets.data_ptr());
-    auto* tlens = static_cast<const int64_t*>(total_lens_tv.data_ptr());
-    int64_t batch_size = offsets.size(0) - 1;
-    if (state_ids_tv.size(0) != batch_size || total_lens_tv.size(0) != batch_size) {
-      throw std::runtime_error("batch_match_stateful expects state_ids, tokens, and total_lens to match in size");
-    }
-
-    std::vector<int64_t> state_ids(sid, sid + batch_size);
-    std::vector<std::vector<int32_t>> tokens(batch_size);
-    std::vector<size_t> total_lens(batch_size);
-    for (int64_t i = 0; i < batch_size; ++i) {
-      tokens[i].assign(data + offs[i], data + offs[i + 1]);
-      total_lens[i] = static_cast<size_t>(tlens[i]);
-    }
-
-    auto result = ngram_->batchMatch(state_ids, tokens, total_lens, draft_token_num);
-    write_result_(result, out_tokens, out_mask);
-  }
-
   void write_result_(
       const ngram::Result& result, const tvm::ffi::TensorView& out_tokens, const tvm::ffi::TensorView& out_mask) {
     auto* out_tok = static_cast<int32_t*>(out_tokens.data_ptr());
@@ -196,12 +151,8 @@ struct NgramCorpusObj : public tvm::ffi::Object {
           "out_mask buffer too small: " + std::to_string(out_mask.size(0)) + " < " +
           std::to_string(result.mask.size()));
     }
-    if (!result.token.empty()) {
-      std::memcpy(out_tok, result.token.data(), result.token.size() * sizeof(int32_t));
-    }
-    if (!result.mask.empty()) {
-      std::memcpy(out_msk, result.mask.data(), result.mask.size() * sizeof(uint8_t));
-    }
+    std::memcpy(out_tok, result.token.data(), result.token.size() * sizeof(int32_t));
+    std::memcpy(out_msk, result.mask.data(), result.mask.size() * sizeof(uint8_t));
   }
 
   std::unique_ptr<ngram::Ngram> ngram_;
@@ -214,7 +165,6 @@ void register_ngram_corpus() {
       .def("async_insert", &NgramCorpusObj::async_insert)
       .def("update_draft_token_num", &NgramCorpusObj::update_draft_token_num)
       .def("batch_match_stateful", &NgramCorpusObj::batch_match_stateful)
-      .def("batch_match_stateful_with_draft_num", &NgramCorpusObj::batch_match_stateful_with_draft_num)
       .def("erase_match_state", &NgramCorpusObj::erase_match_state)
       .def("start_external_corpus_load", &NgramCorpusObj::start_external_corpus_load)
       .def("append_external_corpus_tokens", &NgramCorpusObj::append_external_corpus_tokens)

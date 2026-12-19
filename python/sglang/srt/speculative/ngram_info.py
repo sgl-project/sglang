@@ -169,16 +169,14 @@ class NgramVerifyInput(SpecInput):
             self.accept_tokens_stride = self_stride
         else:
             target_stride = max(self_stride, other_stride)
-            self_rows = self.accept_tokens.reshape(-1, self_stride)
-            other_rows = spec_info.accept_tokens.reshape(-1, other_stride)
-            if self_stride < target_stride:
-                padded = self_rows.new_zeros((self_rows.shape[0], target_stride))
-                padded[:, :self_stride] = self_rows
-                self_rows = padded
-            if other_stride < target_stride:
-                padded = other_rows.new_zeros((other_rows.shape[0], target_stride))
-                padded[:, :other_stride] = other_rows
-                other_rows = padded
+            self_rows = torch.nn.functional.pad(
+                self.accept_tokens.reshape(-1, self_stride),
+                (0, target_stride - self_stride),
+            )
+            other_rows = torch.nn.functional.pad(
+                spec_info.accept_tokens.reshape(-1, other_stride),
+                (0, target_stride - other_stride),
+            )
             self.accept_tokens = torch.cat((self_rows, other_rows), dim=0).flatten()
             self.accept_tokens_stride = target_stride
         self.accept_lens = torch.cat((self.accept_lens, spec_info.accept_lens), dim=0)

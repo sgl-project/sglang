@@ -328,14 +328,11 @@ def check_lora_speculative_compatibility(server_args: Any):
     Matches resolved algorithm names (NEXTN has collapsed to EAGLE).
     """
     cfg = resolving_view(server_args)
-    if cfg.speculative_algorithm is None:
-        return
-    if cfg.speculative_algorithm == "NGRAM":
-        if cfg.speculative_adaptive:
+    if cfg.speculative_algorithm in ["NGRAM", None]:
+        if cfg.speculative_algorithm == "NGRAM" and cfg.speculative_adaptive:
             raise ValueError(
-                "LoRA + NGRAM speculative decoding does not support "
-                "--speculative-adaptive: the runtime-state swap does not "
-                "rebuild LoRA cuda-graph metadata."
+                "LoRA + NGRAM does not support --speculative-adaptive: "
+                "runtime-state swap does not rebuild LoRA cuda-graph metadata."
             )
         return
 

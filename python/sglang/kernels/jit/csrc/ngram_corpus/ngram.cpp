@@ -143,18 +143,12 @@ void Ngram::setDraftTokenNum(size_t draft_token_num) {
 Result Ngram::batchMatch(
     const std::vector<int64_t>& state_ids,
     const std::vector<std::vector<int32_t>>& tokens,
-    const std::vector<size_t>& total_lens,
-    std::optional<size_t> draft_token_num) {
+    const std::vector<size_t>& total_lens) {
   if (state_ids.size() != tokens.size() || state_ids.size() != total_lens.size()) {
     throw std::runtime_error("batchMatch expects state_ids, tokens, and total_lens to match in size");
   }
 
   std::unique_lock<std::mutex> lock(mutex_);
-  const size_t effective_draft_token_num = draft_token_num.value_or(param_.draft_token_num);
-  if (!(effective_draft_token_num > 0)) {
-    throw std::runtime_error(
-        "draft_token_num must be greater than 0, current value: " + std::to_string(effective_draft_token_num));
-  }
 
   using TrieResultBuildFn =
       Result (Trie::*)(const int32_t*, size_t, int32_t, size_t, const Param&, MatchState&, size_t) const;
@@ -173,7 +167,7 @@ Result Ngram::batchMatch(
 
   // All budget values are loop-invariant (mutex_ held, sams_ won't change).
   const size_t num_sams = sams_.size();
-  const size_t total_draft_token_num = effective_draft_token_num - 1;
+  const size_t total_draft_token_num = param_.draft_token_num - 1;
   const size_t total_sam_budget =
       num_sams > 0 ? std::min(param_.external_sam_budget, total_draft_token_num) : size_t{0};
   const size_t per_sam_budget = num_sams > 0 ? total_sam_budget / num_sams : size_t{0};

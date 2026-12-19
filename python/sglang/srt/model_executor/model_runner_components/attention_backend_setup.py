@@ -154,15 +154,6 @@ def get_attention_backend(
     *, model_runner: ModelRunner, init_new_workspace: bool = False
 ) -> AttentionBackend:
     """Init attention kernel backend."""
-    from sglang.srt.configs.model_config import AttentionArch
-
-    if model_runner.model_config.attention_arch == AttentionArch.SSM:
-        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-            Mamba2AttnBackend,
-        )
-
-        return Mamba2AttnBackend(model_runner)
-
     resolved = resolve_attention_backend_strs(model_runner=model_runner)
     return _build_resolved_backend(
         model_runner=model_runner,

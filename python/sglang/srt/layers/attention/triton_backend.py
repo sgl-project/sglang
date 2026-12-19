@@ -853,14 +853,7 @@ class TritonAttnBackend(AttentionBackend):
     def _is_single_token_verify(
         self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
     ) -> bool:
-        """True when TARGET_VERIFY has 1 query token per request (steps == 0).
-
-        A 1-node verify tree has no draft tokens or branching mask: each query
-        attends to its prefix plus itself (``seq_lens + 1``), identical to plain
-        decode, so it can run the split-KV ``forward_decode`` path instead of
-        the serial ``extend_attention_fwd`` kernel in both eager and CUDA-graph
-        modes.
-        """
+        """True when TARGET_VERIFY has 1 query token per request (steps == 0)."""
         if (
             not forward_mode.is_target_verify()
             or type(self) is not TritonAttnBackend
@@ -2020,27 +2013,13 @@ class TritonAttnBackend(AttentionBackend):
             )
             and self.forward_metadata.num_kv_splits is not None
         ):
-            assert (
-                not layer.is_cross_attention
-                and layer.attn_type != AttentionType.ENCODER_ONLY
-            ), (
-                "Single-token TARGET_VERIFY decode fast path requires decoder "
-                f"self-attention; got is_cross_attention={layer.is_cross_attention}, "
-                f"attn_type={layer.attn_type}"
-            )
-            if k is None and v is None:
-                effective_save_kv = False
-            elif k is None or v is None:
-                raise ValueError("Both k and v should be None or not None")
-            else:
-                effective_save_kv = save_kv_cache
-            res = self.forward_decode(
+            return self.forward_decode(
                 q,
                 k,
                 v,
                 layer,
                 forward_batch,
-                save_kv_cache=effective_save_kv,
+                save_kv_cache=save_kv_cache and k is not None,
                 sinks=sinks,
                 score_mod=score_mod,
                 aux_tensors=aux_tensors,
@@ -2050,15 +2029,6 @@ class TritonAttnBackend(AttentionBackend):
                 pack_gqa=pack_gqa,
                 gate_sink=gate_sink,
             )
-            attn_out = getattr(forward_batch, "_attn_output", None)
-            if attn_out is not None:
-                if return_lse:
-                    out_tensor, lse_out = res
-                    attn_out.copy_(out_tensor)
-                    return (attn_out, lse_out)
-                attn_out.copy_(res)
-                return attn_out
-            return res
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)

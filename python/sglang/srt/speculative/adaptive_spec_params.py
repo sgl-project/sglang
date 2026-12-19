@@ -13,7 +13,6 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
-from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import log_info_on_rank0
@@ -97,23 +96,6 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             "enable_two_batch_overlap=True is not supported "
             "(adaptive state swap would discard the TboAttnBackend wrapper)"
         )
-    view = resolved_view(server_args)
-    cg_cfg = getattr(view, "cuda_graph_config", None)
-    if (
-        cg_cfg is not None
-        and getattr(getattr(cg_cfg, "prefill", None), "backend", None) == Backend.FULL
-    ):
-        return (
-            "cuda_graph_config.prefill.backend='full' is not supported "
-            "(per-tier adaptive attention backends do not capture full "
-            "prefill CUDA graph metadata)"
-        )
-    if (getattr(view, "dcp_size", 1) or 1) > 1:
-        return (
-            "decode context parallel (dcp_size > 1) is not supported "
-            "(per-tier adaptive attention backends do not initialize DCP "
-            "prefill crossover)"
-        )
     return None
 
 
@@ -130,40 +112,22 @@ def _load_adaptive_config(
     else:
         cfg = DEFAULT_ADAPTIVE_CONFIG
 
-    if not isinstance(cfg, dict):
-        raise ValueError(
-            "speculative_adaptive_config must be a JSON object, "
-            f"got {type(cfg).__name__}"
-        )
-
     bs_entries: dict[int, dict] = {}
     for key, entry in cfg.items():
         if not key.isdigit():
             continue
 
-        bs_key = int(key)
-        if bs_key < 1:
-            raise ValueError(
-                f"BS key must be a positive integer string (>= '1'), got {key!r}"
-            )
-        if not isinstance(entry, dict):
-            raise ValueError(
-                f"BS {key}: slot config must be a JSON object, "
-                f"got {type(entry).__name__}"
-            )
         steps = entry.get("candidate_steps")
         if (
             not isinstance(steps, list)
             or not steps
-            or not all(
-                isinstance(s, int) and not isinstance(s, bool) and s >= 0 for s in steps
-            )
+            or not all(isinstance(s, int) and s >= 0 for s in steps)
         ):
             raise ValueError(
                 f"BS {key}: candidate_steps must be a list of non-negative ints, "
                 f"got {steps!r}"
             )
-        bs_entries[bs_key] = entry
+        bs_entries[int(key)] = entry
 
     if not bs_entries:
         raise ValueError(

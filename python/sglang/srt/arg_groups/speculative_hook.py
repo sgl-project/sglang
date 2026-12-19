@@ -1779,6 +1779,7 @@ def _handle_ngram(server_args: ServerArgs) -> None:
                 "--speculative-ngram-external-corpus-max-tokens must be positive when "
                 "--speculative-ngram-external-corpus-path is set."
             )
+        max_draft_tokens = cfg.speculative_num_draft_tokens
         if cfg.speculative_adaptive:
             from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -1786,10 +1787,8 @@ def _handle_ngram(server_args: ServerArgs) -> None:
                 SpeculativeAlgorithm.NGRAM.resolve_max_speculative_num_draft_tokens(
                     server_args
                 )
-                or cfg.speculative_num_draft_tokens
+                or max_draft_tokens
             )
-        else:
-            max_draft_tokens = cfg.speculative_num_draft_tokens
         if cfg.speculative_ngram_external_sam_budget > max_draft_tokens - 1:
             raise ValueError(
                 "speculative_ngram_external_sam_budget must be less than or equal to "
@@ -1801,12 +1800,6 @@ def _handle_ngram(server_args: ServerArgs) -> None:
     )
 
     view = resolved_view(server_args)
-    if "trtllm_mha" in attention_backends_of(view):
-        raise ValueError(
-            "trtllm_mha backend does not support NGRAM speculative decoding: "
-            "NGRAM verify trees require custom_mask even at max_bfs_breadth=1 "
-            "due to root-padded draft slots."
-        )
     if (
         cfg.speculative_eagle_topk > 1
         and view.page_size > 1

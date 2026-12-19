@@ -715,15 +715,9 @@ class TestNgramCorpusMultiSam(CustomTestCase):
 
 
 class TestNgramCorpusDynamicDraftTokenNum(CustomTestCase):
-    """Verify dynamic draft_token_num preserves Trie, SAM, and MatchState."""
+    """Verify set_draft_token_num preserves Trie, SAM, and MatchState."""
 
-    def _assert_per_call_matches_reference(self, match_type: str):
-        corpus = _make_corpus(match_type, max_trie_depth=6, draft_token_num=8)
-        corpus.batch_put(SEED_SEQUENCES)
-        corpus.synchronize()
-
-        req_id = f"dyn-{match_type.lower()}"
-        # Exercise upshift, downshift, 1-token trivial root, and growth past init width.
+    def test_set_draft_token_num_parity_and_state_preservation(self):
         step_plan = [
             ([1, 2, 3], 3, 8),
             ([1, 2, 3, 4], 4, 4),
@@ -732,74 +726,25 @@ class TestNgramCorpusDynamicDraftTokenNum(CustomTestCase):
             ([1, 2, 3, 4, 5, 6, 7], 7, 12),
             ([1, 2, 3, 4, 5, 6, 7, 8], 8, 8),
         ]
-        for full_seq, total_len, width in step_plan:
-            tail = full_seq[-6:]
-            actual_ids, actual_masks = corpus.batch_get(
-                [req_id], [tail], [total_len], draft_token_num=width
-            )
-            self.assertEqual(actual_ids.shape, (width,))
-            self.assertEqual(actual_masks.shape, (width * width,))
+        for match_type in ("BFS", "PROB"):
+            corpus = _make_corpus(match_type, max_trie_depth=6, draft_token_num=8)
+            corpus.batch_put(SEED_SEQUENCES)
+            corpus.synchronize()
+            for full_seq, total_len, width in step_plan:
+                corpus.set_draft_token_num(width)
+                self.assertEqual(corpus.draft_token_num, width)
+                tail = full_seq[-6:]
+                actual_ids, actual_masks = corpus.batch_get(
+                    [f"dyn-{match_type}"], [tail], [total_len]
+                )
+                ref = _make_corpus(match_type, max_trie_depth=6, draft_token_num=width)
+                ref.batch_put(SEED_SEQUENCES)
+                ref.synchronize()
+                expected_ids, expected_masks = _batch_get(ref, [tail])
+                np.testing.assert_array_equal(actual_ids, expected_ids)
+                np.testing.assert_array_equal(actual_masks, expected_masks)
 
-            ref = _make_corpus(match_type, max_trie_depth=6, draft_token_num=width)
-            ref.batch_put(SEED_SEQUENCES)
-            ref.synchronize()
-            expected_ids, expected_masks = _batch_get(ref, [tail])
-
-            np.testing.assert_array_equal(actual_ids, expected_ids)
-            np.testing.assert_array_equal(actual_masks, expected_masks)
-
-        # Default draft_token_num on corpus must remain unchanged after per-call overrides.
-        self.assertEqual(corpus.draft_token_num, 8)
-        default_ids, default_masks = _batch_get(corpus, [[1, 2, 3]])
-        self.assertEqual(default_ids.shape, (8,))
-        self.assertEqual(default_masks.shape, (64,))
-
-    def test_per_call_dynamic_draft_token_num_bfs(self):
-        self._assert_per_call_matches_reference("BFS")
-
-    def test_per_call_dynamic_draft_token_num_prob(self):
-        self._assert_per_call_matches_reference("PROB")
-
-    def test_draft_token_num_one_returns_root_only(self):
-        corpus = _make_corpus("BFS", draft_token_num=8)
-        corpus.batch_put([[1, 2, 3, 4, 5]])
-        corpus.synchronize()
-
-        ids, masks = corpus.batch_get(
-            ["r1", "r2"], [[1, 2, 3], [9, 8]], [3, 2], draft_token_num=1
-        )
-        self.assertEqual(ids.tolist(), [3, 8])
-        self.assertEqual(masks.tolist(), [1, 1])
-
-    def test_set_draft_token_num_preserves_trie_and_match_state(self):
-        corpus = _make_corpus("BFS", max_trie_depth=6, draft_token_num=8)
-        corpus.batch_put([[1, 2, 3, 4, 5, 6, 7, 8, 9]])
-        corpus.synchronize()
-
-        req_id = "stateful-switch"
-        ids8, _ = corpus.batch_get([req_id], [[1, 2, 3]], [3])
-        self.assertEqual(ids8.shape, (8,))
-        self.assertEqual(ids8.tolist()[:4], [3, 4, 5, 6])
-
-        corpus.set_draft_token_num(4)
-        self.assertEqual(corpus.draft_token_num, 4)
-        ids4, masks4 = corpus.batch_get([req_id], [[1, 2, 3, 4]], [4])
-        self.assertEqual(ids4.shape, (4,))
-        self.assertEqual(masks4.shape, (16,))
-        self.assertEqual(ids4.tolist(), [4, 5, 6, 7])
-
-        corpus.set_draft_token_num(1)
-        ids1, masks1 = corpus.batch_get([req_id], [[1, 2, 3, 4, 5]], [5])
-        self.assertEqual(ids1.tolist(), [5])
-        self.assertEqual(masks1.tolist(), [1])
-
-        corpus.set_draft_token_num(6)
-        ids6, masks6 = corpus.batch_get([req_id], [[1, 2, 3, 4, 5, 6]], [6])
-        self.assertEqual(ids6.shape, (6,))
-        self.assertEqual(masks6.shape, (36,))
-        self.assertEqual(ids6.tolist()[:4], [6, 7, 8, 9])
-
-    def test_dynamic_draft_token_num_with_external_sam(self):
+    def test_set_draft_token_num_with_external_sam(self):
         corpus = _make_corpus(
             "BFS",
             draft_token_num=6,
@@ -808,56 +753,40 @@ class TestNgramCorpusDynamicDraftTokenNum(CustomTestCase):
         )
         corpus.batch_put([[1, 2, 3, 10, 11, 12]])
         corpus.synchronize()
-
-        # Width 6: trie + SAM both contribute.
-        ids6, masks6 = corpus.batch_get(["s"], [[1, 2, 3]], [3], draft_token_num=6)
+        ids6, masks6 = corpus.batch_get(["s"], [[1, 2, 3]], [3])
         paths6 = corpus.leaf_paths_from_mask(
             ids6.tolist(), masks6.reshape(6, 6).tolist()
         )
-        self.assertTrue(any(10 in p for p in paths6), paths6)
-        self.assertTrue(any(20 in p for p in paths6), paths6)
+        self.assertTrue(any(10 in p for p in paths6) and any(20 in p for p in paths6))
 
-        # Width 3 (draft budget=2 <= external_sam_budget=4): SAM clamped cleanly.
-        ids3, masks3 = corpus.batch_get(["s"], [[1, 2, 3]], [3], draft_token_num=3)
-        self.assertEqual(ids3.shape, (3,))
-        self.assertEqual(masks3.shape, (9,))
-        self.assertEqual(ids3.tolist()[0], 3)
+        for width in (3, 1):
+            corpus.set_draft_token_num(width)
+            ids, masks = corpus.batch_get(["s"], [[1, 2, 3]], [3])
+            self.assertEqual(
+                (ids.shape, masks.shape, ids[0]), ((width,), (width * width,), 3)
+            )
 
-        # Width 1: total_sam_budget=0, returns trivial root only.
-        ids1, masks1 = corpus.batch_get(["s"], [[1, 2, 3]], [3], draft_token_num=1)
-        self.assertEqual(ids1.tolist(), [3])
-        self.assertEqual(masks1.tolist(), [1])
-
-        # Multi-SAM with width 2 (total_sam_budget=1, num_sams=2 -> per_sam_budget=0).
         loaded = corpus.load_external_corpus_named("b", [[1, 2, 3, 30, 31]])
         corpus.commit_external_corpus_load("b", loaded)
-        ids2, masks2 = corpus.batch_get(["s"], [[1, 2, 3]], [3], draft_token_num=2)
-        self.assertEqual(ids2.shape, (2,))
-        self.assertEqual(masks2.shape, (4,))
-        self.assertEqual(ids2.tolist()[0], 3)
+        corpus.set_draft_token_num(2)
+        ids2, masks2 = corpus.batch_get(["s"], [[1, 2, 3]], [3])
+        self.assertEqual((ids2.shape, masks2.shape), ((2,), (4,)))
 
-    def test_interleaved_async_insert_and_dynamic_resize(self):
+    def test_interleaved_async_insert_and_invalid_values(self):
         corpus = _make_corpus("BFS", draft_token_num=4)
         for i in range(10):
             base = 100 + i * 10
             corpus.batch_put([[base, base + 1, base + 2, base + 3, base + 4]])
             corpus.set_draft_token_num((i % 5) + 1)
         corpus.synchronize()
-        ids, masks = corpus.batch_get(
-            ["async-check"], [[190, 191, 192]], [3], draft_token_num=4
+        corpus.set_draft_token_num(4)
+        ids, masks = corpus.batch_get(["async-check"], [[190, 191, 192]], [3])
+        self.assertEqual(
+            (ids.shape, masks.shape, ids.tolist()[:3]), ((4,), (16,), [192, 193, 194])
         )
-        self.assertEqual(ids.shape, (4,))
-        self.assertEqual(masks.shape, (16,))
-        self.assertEqual(ids.tolist()[:3], [192, 193, 194])
-
-    def test_invalid_draft_token_num_raises(self):
-        corpus = _make_corpus("BFS", draft_token_num=4)
-        for bad in (0, -1, 46341, True, False, "4"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    corpus.set_draft_token_num(bad)
-                with self.assertRaises(ValueError):
-                    corpus.batch_get(["r"], [[1, 2]], [2], draft_token_num=bad)
+        for bad in (0, -1, True, False, "4"):
+            with self.assertRaises(ValueError):
+                corpus.set_draft_token_num(bad)
         self.assertEqual(corpus.draft_token_num, 4)
 
 

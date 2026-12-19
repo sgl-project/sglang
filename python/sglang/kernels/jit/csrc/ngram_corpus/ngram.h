@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -69,8 +68,7 @@ class Ngram {
   Result batchMatch(
       const std::vector<int64_t>& state_ids,
       const std::vector<std::vector<int32_t>>& tokens,
-      const std::vector<size_t>& total_lens,
-      std::optional<size_t> draft_token_num = std::nullopt);
+      const std::vector<size_t>& total_lens);
 
   void eraseMatchState(const std::vector<int64_t>& state_ids);
 

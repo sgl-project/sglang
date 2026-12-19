@@ -516,22 +516,11 @@ class FutureMap:
         )
 
     def _maybe_init_ngram_bufs(self, payload: RelayPayload) -> None:
-        payload_width = payload.accept_tokens.shape[1]
         if self.accept_tokens_buf is not None:
-            if payload_width > self.accept_tokens_buf.shape[1]:
-                grown = torch.zeros(
-                    (self.req_pool_size, payload_width),
-                    dtype=self.accept_tokens_buf.dtype,
-                    device=self.device,
-                )
-                grown[:, : self.accept_tokens_buf.shape[1]] = self.accept_tokens_buf
-                self.accept_tokens_buf = grown
             return
-        try:
-            max_width = max_speculative_num_draft_tokens() or 0
-        except ValueError:
-            max_width = 0
-        buf_width = max(payload_width, max_width)
+        buf_width = max(
+            payload.accept_tokens.shape[1], max_speculative_num_draft_tokens() or 0
+        )
         # zeros, not empty: an unstashed row resolves to accept_len 0 (empty
         # splice at draft prep) instead of a garbage length.
         self.accept_tokens_buf = torch.zeros(
@@ -817,10 +806,7 @@ class FutureMap:
         if self.spec_algo.is_ngram():
             self._maybe_init_ngram_bufs(payload)
             width = payload.accept_tokens.shape[1]
-            if width == self.accept_tokens_buf.shape[1]:
-                self.accept_tokens_buf[indices] = payload.accept_tokens
-            else:
-                self.accept_tokens_buf[indices, :width] = payload.accept_tokens
+            self.accept_tokens_buf[indices, :width] = payload.accept_tokens
             self.accept_lens_buf[indices] = payload.accept_lens
             return
         self._maybe_init_forward_bufs(payload)
