@@ -1,3 +1,4 @@
+import dataclasses
 import math
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -50,6 +51,9 @@ from sglang.multimodal_gen.runtime.server_args import (
 
 LTX23_RES2S_STEP_NOISE_SEED = -1
 LTX23_RES2S_SUBSTEP_NOISE_SEED = 9999
+# Req.extra key for IC-LoRA references: packed clean "latents", per-reference
+# latent "grids" (frames, height, width) and "downscale_factors".
+LTX2_REFERENCE_KEY = "ltx2_reference"
 
 
 @dataclass(slots=True)
@@ -1288,7 +1292,7 @@ class LTX2DenoisingStage(DenoisingStage):
             a2v_cross_attention_mask = audio_self_attention_mask
             v2a_cross_attention_mask = video_self_attention_mask
 
-        return LTX2ModelInputs(
+        model_inputs = LTX2ModelInputs(
             latent_model_input=latent_model_input,
             audio_latent_model_input=audio_latent_model_input,
             audio_num_frames_latent=audio_num_frames_latent,
@@ -1303,6 +1307,101 @@ class LTX2DenoisingStage(DenoisingStage):
             a2v_cross_attention_mask=a2v_cross_attention_mask,
             v2a_cross_attention_mask=v2a_cross_attention_mask,
         )
+        return self._append_ltx2_reference_tokens(ctx, step, batch, model_inputs)
+
+    def _get_ltx2_reference_coords(
+        self,
+        ctx: LTX2DenoisingContext,
+        step: DenoisingStepState,
+        batch: Req,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """RoPE coords of [target | references]; reference spatial axes scaled onto the target grid."""
+        reference = ctx.extra[LTX2_REFERENCE_KEY]
+        key = (id(step.current_model), batch_size, device)
+        cached = reference.get("coords")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rope = step.current_model.rope
+        coords = [
+            rope.prepare_video_coords(
+                batch_size,
+                ctx.latent_num_frames_for_model,
+                ctx.latent_height,
+                ctx.latent_width,
+                device,
+                fps=batch.fps,
+            )
+        ]
+        for (num_frames, height, width), factor in zip(
+            reference["grids"], reference["downscale_factors"], strict=True
+        ):
+            ref_coords = rope.prepare_video_coords(
+                batch_size, num_frames, height, width, device, fps=batch.fps
+            )
+            if factor != 1:
+                ref_coords[:, 1:3] = ref_coords[:, 1:3] * factor
+            coords.append(ref_coords)
+        coords = torch.cat(coords, dim=2)
+        reference["coords"] = (key, coords)
+        return coords
+
+    @staticmethod
+    def _check_ltx2_reference_supported(reference) -> None:
+        """IC-LoRA: reject setups the appended reference tokens do not handle yet."""
+        if reference is None:
+            return
+        # SP shards the target tokens by frame and pads them to equal length per rank.
+        # The reference tokens, their coords and the SP padding masks are not sharded
+        # or extended to match, so reject SP rather than attend over mismatched tokens.
+        if get_sp_world_size() > 1:
+            raise ValueError(
+                "IC-LoRA reference conditioning does not support sequence parallelism yet."
+            )
+
+    def _append_ltx2_reference_tokens(
+        self,
+        ctx: LTX2DenoisingContext,
+        step: DenoisingStepState,
+        batch: Req,
+        model_inputs: LTX2ModelInputs,
+    ) -> LTX2ModelInputs:
+        """IC-LoRA: append the clean reference tokens after the target tokens, at timestep 0."""
+        reference = ctx.extra.get(LTX2_REFERENCE_KEY)
+        if reference is None:
+            return model_inputs
+        target = model_inputs.latent_model_input
+        batch_size, num_target = int(target.shape[0]), int(target.shape[1])
+        ref_latents = self._repeat_batch_dim(
+            reference["latents"].to(device=target.device, dtype=target.dtype),
+            batch_size,
+        )
+        timestep = model_inputs.timestep_video
+        if timestep.ndim == 1:
+            timestep = timestep.view(batch_size, 1)
+        if timestep.shape[1] == 1:
+            timestep = timestep.expand(batch_size, num_target, *timestep.shape[2:])
+        ref_timestep = timestep.new_zeros(
+            (batch_size, int(ref_latents.shape[1]), *timestep.shape[2:])
+        )
+        return dataclasses.replace(
+            model_inputs,
+            latent_model_input=torch.cat([target, ref_latents], dim=1),
+            video_coords=self._get_ltx2_reference_coords(
+                ctx, step, batch, batch_size, target.device
+            ),
+            timestep_video=torch.cat([timestep, ref_timestep], dim=1),
+        )
+
+    @staticmethod
+    def _drop_ltx2_reference_tokens(ctx: LTX2DenoisingContext, outputs):
+        """Keep the target tokens of the DiT video output."""
+        reference = ctx.extra.get(LTX2_REFERENCE_KEY)
+        if reference is None:
+            return outputs
+        video, audio = outputs
+        return video[:, : reference["num_target_tokens"]], audio
 
     def _build_ltx2_base_model_kwargs(
         self,
@@ -1614,17 +1713,19 @@ class LTX2DenoisingStage(DenoisingStage):
         """
         # Dense LTX attention can be captured, so a request that switches its
         # backend must not replay graphs recorded with the server default.
+        runner = None
         if (
-            self._attention_backend_active_override is not None
-            or self._skip_softmax_forced_fa
+            self._attention_backend_active_override is None
+            and not self._skip_softmax_forced_fa
         ):
-            return step.current_model(**model_kwargs)
-        runner = self._maybe_get_bcg_runner(step.current_model)
+            runner = self._maybe_get_bcg_runner(step.current_model)
         if runner is None:
-            return step.current_model(**model_kwargs)
-        if ctx.is_warmup:
-            runner.capture(**model_kwargs)
-        return runner(**model_kwargs)
+            outputs = step.current_model(**model_kwargs)
+        else:
+            if ctx.is_warmup:
+                runner.capture(**model_kwargs)
+            outputs = runner(**model_kwargs)
+        return self._drop_ltx2_reference_tokens(ctx, outputs)
 
     def _prepare_denoising_loop(
         self,
@@ -1632,7 +1733,11 @@ class LTX2DenoisingStage(DenoisingStage):
         server_args: ServerArgs,
     ) -> LTX2DenoisingContext:
         """Extend the base context with LTX-2 audio, SP, and TI2V state."""
-        self._disable_cache_dit_for_request = batch.image_path is not None
+        reference = batch.extra.get(LTX2_REFERENCE_KEY)
+        self._check_ltx2_reference_supported(reference)
+        self._disable_cache_dit_for_request = (
+            batch.image_path is not None or reference is not None
+        )
         base_ctx = super()._prepare_denoising_loop(batch, server_args)
         ctx = LTX2DenoisingContext(**base_ctx.to_kwargs())
         ctx.is_ltx23_variant = is_ltx23_native_variant(
@@ -1726,6 +1831,13 @@ class LTX2DenoisingStage(DenoisingStage):
                     clean_latent_background=clean_latent_background,
                 )
             )
+
+        if reference is not None:
+            # loop-scoped copy: the coords cache must not outlive the request
+            ctx.extra[LTX2_REFERENCE_KEY] = {
+                **reference,
+                "num_target_tokens": int(ctx.latents.shape[1]),
+            }
 
         # Batch tensors are broadcast from CFG rank 0 and remain on its device.
         # Move every context tensor that will be used in model forward passes or
@@ -2811,6 +2923,7 @@ class LTX2DenoisingStage(DenoisingStage):
     ) -> None:
         """Expose audio latents before delegating to AV-aware postprocessing."""
         batch.audio_latents = ctx.audio_latents
+        batch.extra.pop(LTX2_REFERENCE_KEY, None)
         self._post_denoising_loop(
             batch=batch,
             latents=ctx.latents,
