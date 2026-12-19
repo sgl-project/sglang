@@ -2184,8 +2184,8 @@ class DeepseekV4AttnBackend(
             metadata.low_ratio_index_plans = {}
         return metadata
 
-    @staticmethod
     def _late_layer_tail_cp_layout(
+        self,
         forward_batch: ForwardBatch,
         token_indices: torch.Tensor,
         tail_lens: torch.Tensor,
