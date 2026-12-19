@@ -430,11 +430,12 @@ if HAS_TILELANG:
         min_scored_len: int = 0,
         threads: int = 128,
         dtype: str = "bfloat16",
+        page_table_grid: bool = False,
     ):
         GROUP = 64
         group_rows = 4
         score_heads = 4
-        assert heads == 8
+        assert heads >= score_heads and heads % 8 == 0
         assert GROUP % page_size == 0
         sub_pages = GROUP // page_size
         batch = T.dynamic("batch")
@@ -451,9 +452,14 @@ if HAS_TILELANG:
             Logits: T.Tensor([batch, max_model_len], T.float32),
             Scale: T.float32,
         ):
-            with T.Kernel(
-                T.ceildiv(batch, group_rows), ctas_per_row, threads=threads
-            ) as (request, cta):
+            # On gfx950 each CTA handles one group; excess CTAs exit early.
+            grid_y = (
+                T.ceildiv(max_pages, sub_pages) if page_table_grid else ctas_per_row
+            )
+            with T.Kernel(T.ceildiv(batch, group_rows), grid_y, threads=threads) as (
+                request,
+                cta,
+            ):
                 row_base = request * group_rows
                 q_shared = T.alloc_shared([group_rows, score_heads, head_dim], dtype)
                 q_gemm = T.reshape(q_shared, (group_rows * score_heads, head_dim))
@@ -477,8 +483,12 @@ if HAS_TILELANG:
                         ],
                         q_shared,
                     )
-                    for step in T.serial(T.ceildiv(num_groups - cta, ctas_per_row)):
-                        group = step * ctas_per_row + cta
+                    for step in T.serial(
+                        1
+                        if page_table_grid
+                        else T.ceildiv(num_groups - cta, ctas_per_row)
+                    ):
+                        group = cta if page_table_grid else step * ctas_per_row + cta
                         for sp in range(sub_pages):
                             if (group * sub_pages + sp) * page_size < context_len:
                                 T.copy(
@@ -735,9 +745,10 @@ def tilelang_qsa_mqa_decode(
     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
     # groups per CTA up to 48 rows, four above: measured fastest at each row count
     # (q.shape[0] is fixed per CUDA graph; the per-row context is not known here).
+    is_gfx95 = is_gfx95_supported()
     gfx95_launch = (
         {"threads": 256, "groups_per_cta": 2 if q.shape[0] <= 48 else 4}
-        if is_gfx95_supported()
+        if is_gfx95
         else {}
     )
     # An empty page table would give the page-table-wide grid zero CTAs.
@@ -747,10 +758,29 @@ def tilelang_qsa_mqa_decode(
         or (gfx95_launch and not page_table.shape[1])
     ):
         return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
+    use_grouped = (
+        rows_per_request == 4
+        and q.shape[0] <= 380
+        and q.shape[0] % 4 == 0
+        and (query_heads if num_query_heads is None else num_query_heads) == 4
+        and head_dim == 128
+        and page_size == 16
+        and q.is_cuda
+        and (
+            (is_gfx95 and query_heads <= 16)
+            or (
+                not is_hip()
+                and query_heads <= 8
+                and q.shape[0] >= 64
+                and torch.cuda.get_device_capability(q.device) == (10, 7)
+            )
+        )
+    )
+    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
+    # sixteen; the grouped kernel's N is four rows of four heads on both.
+    # Zero-padding preserves the weight-free head sum on every path.
+    head_alignment = 16 if is_hip() and not use_grouped else 8
     kernel_heads = max(
         head_alignment,
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
@@ -765,39 +795,34 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
-    use_grouped = (
-        rows_per_request == 4
-        and 64 <= q.shape[0] <= 380
-        and q.shape[0] % 4 == 0
-        and (query_heads if num_query_heads is None else num_query_heads) == 4
-        and kernel_heads == 8
-        and head_dim == 128
-        and page_size == 16
-        and not is_hip()
-        and q.is_cuda
-        and torch.cuda.get_device_capability(q.device) == (10, 7)
-    )
-    kernel = (
-        _tilelang_qsa_mqa_decode_grouped_kernel
-        if use_grouped
-        else _tilelang_qsa_mqa_decode_kernel
-    )
-    # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
-    # does not multiply the kernel specializations.
-    ctas = (
-        32
-        if use_grouped
-        else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
-    )
+    if use_grouped:
+        # MI355X: four wavefronts and one key group per CTA. SM107 keeps
+        # its fixed grid of 32 CTAs per request.
+        kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            ctas_per_row=32,
+            min_scored_len=min_scored_len,
+            threads=256 if is_gfx95 else 128,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            page_table_grid=is_gfx95,
+        )
+    else:
+        kernel = _tilelang_qsa_mqa_decode_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid);
+            # fixed so it does not multiply the kernel specializations.
+            ctas_per_row=(
+                1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
+            ),
+            min_scored_len=min_scored_len,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            **gfx95_launch,
+        )
     kernel(
-        heads=kernel_heads,
-        head_dim=head_dim,
-        page_size=page_size,
-        ctas_per_row=ctas,
-        min_scored_len=min_scored_len,
-        dtype=_TILELANG_DTYPES[scoring_dtype],
-        **gfx95_launch,
-    )(
         q_kernel.unsqueeze(1).contiguous(),
         k_cache.to(scoring_dtype).contiguous(),
         page_table.to(device=q.device, dtype=torch.int32).contiguous(),
