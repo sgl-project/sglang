@@ -341,6 +341,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_SCHEDULER_SKIP_ALL_GATHER` | Skip the scheduler all-gather step. | `false` |
 | `SGLANG_ENABLE_WAR_BARRIER` | Force-enable the write-after-read barrier for the overlap and pipeline-parallel schedulers even when CUDA is not detected (e.g. AMD/ROCm). On CUDA, and with `--enable-unified-memory` on any device, the barrier is always enabled. | `false` |
 | `SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM` | In pipeline parallel, skip output send/recv when a batch is entirely non-final chunked-prefill requests. | `false` |
+| `SGLANG_PP_COMM_OVERLAP` | In pipeline parallel, run PP tensor sends and receives on a dedicated stream so an asynchronous send does not hold back the next forward. Takes effect on CUDA, ROCm and Intel XPU; other devices ignore it with a warning. | `false` |
 | `SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION` | Kill the whole process group when the scheduler raises an exception. | `false` |
 | `SGLANG_REQUEST_STATE_WAIT_TIMEOUT` | Tokenizer-manager request-state wait timeout (seconds). | `4` |
 
