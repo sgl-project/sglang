@@ -150,12 +150,15 @@ class _TableRing:
             if pool is None:
                 with torch.cuda.device(device):
                     pool = _pools[device.index] = torch.cuda.MemPool()
-        with (
-            torch.inference_mode(False),
-            torch.cuda.use_mem_pool(pool, device=device),
-        ):
-            self.buffer = torch.empty(self.size // 4, dtype=torch.int32, device=device)
-            self.floats = self.buffer.view(torch.float32)
+            # PyTorch forbids overlapping use_mem_pool scopes on the same pool.
+            with (
+                torch.inference_mode(False),
+                torch.cuda.use_mem_pool(pool, device=device),
+            ):
+                self.buffer = torch.empty(
+                    self.size // 4, dtype=torch.int32, device=device
+                )
+                self.floats = self.buffer.view(torch.float32)
         self.head = 0
         self.tables: dict[tuple, list[int]] = {}
         # (key, start) in write order: slots of the previous lap, at or after

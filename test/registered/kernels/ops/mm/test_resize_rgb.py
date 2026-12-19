@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bit-exactness and storage-lifetime checks for GPU RGB resampling."""
 
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from sglang.kernels.ops.mm.process.resize import (
+    _pools,
     _resample_pass,
     _rings,
     _TableRing,
@@ -395,6 +397,49 @@ class TestResizeRGB(CustomTestCase):
                 )
             torch.cuda.synchronize()
             self.assertEqual(_active_bytes(pool), 0)
+
+    def test_concurrent_threads_initializing_table_rings_share_pool_safely(self):
+        """Concurrent threads initializing rings must not overlap use_mem_pool."""
+        array = np.random.default_rng(11).integers(0, 256, (48, 80, 3), dtype=np.uint8)
+        image = torch.from_numpy(array).cuda()
+        options = dict(filter="bicubic", reference="pillow")
+        expected = pillow_reference(array, 37, 53, filter="bicubic")
+        # Warm up kernel compilation and CPU table caches before threads race.
+        resize_rgb(image, 37, 53, **options)
+        torch.cuda.synchronize()
+
+        num_threads = 8
+        for _ in range(4):
+            barrier = threading.Barrier(num_threads)
+            outputs = [None] * num_threads
+            errors = []
+
+            def worker(idx: int) -> None:
+                stream = torch.cuda.Stream(device=image.device)
+                try:
+                    barrier.wait(timeout=10)
+                    with torch.cuda.stream(stream):
+                        output = resize_rgb(image, 37, 53, **options)
+                    stream.synchronize()
+                    outputs[idx] = output.cpu()
+                except Exception as exc:
+                    errors.append(exc)
+
+            with patch.dict(_pools, clear=True):
+                threads = [
+                    threading.Thread(target=worker, args=(i,))
+                    for i in range(num_threads)
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                torch.cuda.synchronize()
+
+            self.assertEqual(errors, [])
+            for output in outputs:
+                self.assertIsNotNone(output)
+                self.assertTrue(torch.equal(output, expected))
 
     def test_a_table_uploaded_on_another_stream_is_not_read_early(self):
         """A second stream must not read a table still being copied on the first.
