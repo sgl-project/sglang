@@ -1257,6 +1257,48 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
     def __init__(self):
         super().__init__(quant_config=None)
         self.matmul = GroupedMatmul()
+        self._nz_weight_before_reload: Optional[torch.Tensor] = None
+
+    def restore_expert_weight_before_loading(
+        self, layer: torch.nn.Module, weight_prefix: str
+    ) -> None:
+        weight = getattr(layer, f"{weight_prefix}_weight")
+        if (
+            weight.device.type != "npu"
+            or weight.numel() == 0
+            or torch.ops.npu.get_npu_format(weight)
+            != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+        ):
+            return
+
+        import torch_npu
+
+        # The expert loader writes slices in ND order. Give it a separate ND
+        # descriptor over the same allocation so captured graphs keep their
+        # weight addresses and refit does not need a second copy of the model.
+        nz_weight = weight.data
+        if nz_weight.storage_offset() or not nz_weight.is_contiguous():
+            raise RuntimeError("Expected a contiguous Ascend NZ expert weight")
+        storage = torch_npu._C._construct_storage_from_data_pointer(
+            nz_weight.data_ptr(),
+            nz_weight.device,
+            nz_weight.numel() * nz_weight.element_size(),
+        )
+        nd_view = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+            {
+                "dtype": nz_weight.dtype,
+                "size": tuple(nz_weight.shape),
+                "stride": tuple(nz_weight.stride()),
+                "storage_offset": 0,
+                "npu_format": int(NPUACLFormat.ACL_FORMAT_ND),
+            },
+            storage,
+        )
+        # Keep existing values for partial updates. Keep the owning tensor
+        # alive until postprocessing restores the original NZ descriptor.
+        nd_view.copy_(torch_npu.npu_format_cast(nz_weight, NPUACLFormat.ACL_FORMAT_ND))
+        self._nz_weight_before_reload = nz_weight
+        weight.data = nd_view
 
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
@@ -1264,7 +1306,19 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         self._validate_weight_prefix(layer, weight_prefix)
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        if prepare_mega_moe_arch22_weights(
+        if (nz_weight := self._nz_weight_before_reload) is not None:
+            import torch_npu
+
+            # Repack through a temporary before writing into the original
+            # allocation: the ND view and the NZ tensor alias each other.
+            nz_weight.copy_(
+                torch_npu.npu_format_cast(
+                    weight.data, NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+                )
+            )
+            weight.data = nz_weight
+            self._nz_weight_before_reload = None
+        elif prepare_mega_moe_arch22_weights(
             layer, weight_prefix, weight.data.transpose(1, 2)
         ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.

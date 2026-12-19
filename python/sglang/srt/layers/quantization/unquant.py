@@ -1830,7 +1830,13 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         return None
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
-        """Restore canonical destinations for loader-free P2P/RDMA refits."""
+        """Restore the expert weight layout expected by checkpoint loaders."""
+        if _is_npu:
+            for prefix in ("w13", "w2"):
+                kernel = getattr(layer, f"{prefix}_kernel", None)
+                if isinstance(kernel, NPUUnquantMoEMethod):
+                    kernel.restore_expert_weight_before_loading(layer, prefix)
+
         if not self.use_flashinfer_trtllm_moe:
             return
 
