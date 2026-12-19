@@ -954,6 +954,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
             self.local_rank = storage_config.tp_rank
             self.hbm_segment = self._mount_hbm_segment()
+            # A master older than the client fails batch_probe_key with RPC_FAIL,
+            # which lookups would read as misses.
+            self.use_probe_key = hasattr(self.store, "batch_probe_key")
             # Warmup stages bytes through the local buffer; a zero-copy-only
             # client (e.g. NVLink without fabric, which rejects host memory) has none.
             if self.config.local_buffer_size > 0:
@@ -1162,9 +1165,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         assert self.store.is_exist(warmup_key) == 1
         assert self.store.get(warmup_key) == warmup_value
 
-        # A master older than the client fails batch_probe_key with RPC_FAIL,
-        # which lookups would read as misses.
-        self.use_probe_key = hasattr(self.store, "batch_probe_key")
         if self.use_probe_key and self.store.batch_probe_key([warmup_key]) != [1]:
             logger.warning(
                 "The Mooncake master does not serve batch_probe_key; upgrade it "
