@@ -104,3 +104,39 @@ class HunyuanSamplingParams(SamplingParams):
 @dataclass
 class FastHunyuanSamplingParam(HunyuanSamplingParams):
     num_inference_steps: int = 6
+
+
+@dataclass
+class HunyuanVideo15SamplingParams(SamplingParams):
+    """HunyuanVideo-1.5 480p with classifier-free guidance."""
+
+    num_inference_steps: int = 50
+    num_frames: int = 121
+    height: int = 480
+    width: int = 848
+    fps: int = 24
+    guidance_scale: float = 6.0
+    negative_prompt: str = ""
+
+
+@dataclass
+class HunyuanVideo15DistilledSamplingParams(HunyuanVideo15SamplingParams):
+    """CFG-distilled 480p checkpoints run a single branch."""
+
+    guidance_scale: float = 1.0
+
+
+@dataclass
+class HunyuanVideo15StepDistilledSamplingParams(HunyuanVideo15DistilledSamplingParams):
+    num_inference_steps: int = 12
+
+
+@dataclass
+class HunyuanVideo15720pSamplingParams(HunyuanVideo15SamplingParams):
+    height: int = 720
+    width: int = 1280
+
+
+@dataclass
+class HunyuanVideo15720pDistilledSamplingParams(HunyuanVideo15720pSamplingParams):
+    guidance_scale: float = 1.0
