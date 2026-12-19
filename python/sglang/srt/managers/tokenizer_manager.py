@@ -240,6 +240,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    should_use_elastic_mooncake_ep,
 )
 from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
@@ -801,12 +802,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         parallel = get_parallel()
         self.elastic_worker_count = parallel.num_dp_ranks
         self.attn_replica_size = attn_replica_size()
+        # Process-lifetime identity so orchestrators can distinguish a restart from a resize.
+        self.elastic_instance_id = uuid.uuid4().hex
         self.elastic_pending_ep_size = None
         self.elastic_scale_phase = "idle"
         self.elastic_last_error = None
         # Orchestrator view: id of the in-flight scale and the slots it freed.
         self.elastic_operation_id = None
         self.elastic_retired_ranks: List[int] = []
+        self.elastic_active_mask: Optional[List[int]] = None
         # Staged grow: targets still owed, caller's start width (stage 2 can shrink).
         self.elastic_pending_stages: List[int] = []
         self.elastic_staged_from: Optional[int] = None
@@ -5158,6 +5162,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.event.set()
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
+        parallel = get_parallel()
+        max_world_size = parallel.max_world_size
+        if ranks.physical_status is not None:
+            if len(ranks.physical_status) == max_world_size:
+                self.elastic_active_mask = [int(bool(v)) for v in ranks.physical_status]
+        else:
+            replica_size = getattr(self, "attn_replica_size", None)
+            if replica_size is None:
+                replica_size = parallel.attn_tp_size * parallel.attn_cp_size
+            if replica_size > 0 and len(ranks.status) * replica_size == max_world_size:
+                self.elastic_active_mask = [
+                    int(bool(v)) for v in ranks.status for _ in range(replica_size)
+                ]
         self._dispatch_to_scheduler(ranks)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
@@ -5202,6 +5219,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
         )
+        active_mask = getattr(self, "elastic_active_mask", None)
+        if active_mask is not None:
+            updated_mask = list(active_mask)
+            if msg.direction == "grow":
+                slot_start = max(0, msg.slot_offset * self.attn_replica_size)
+                slot_end = min(
+                    len(updated_mask),
+                    (msg.slot_offset + msg.slot_count) * self.attn_replica_size,
+                )
+                for rank in range(slot_start, slot_end):
+                    updated_mask[rank] = 1
+            elif msg.direction == "shrink":
+                for rank in range(max(0, msg.effective_ep_size), len(updated_mask)):
+                    updated_mask[rank] = 0
+            self.elastic_active_mask = updated_mask
         if self.elastic_pending_stages:
             # Intermediate stage: keep pending_ep_size and the shrink gate as they are.
             self.update_control_communicator_fan_out(self.elastic_worker_count)
@@ -5243,6 +5275,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and self.elastic_scale_phase != "warming_up"
         )
         return {
+            "instance_id": getattr(self, "elastic_instance_id", None),
             "is_scaling_elastic_ep": not settled,
             "effective_ep_size": self._elastic_ep_size,
             "pending_ep_size": self.elastic_pending_ep_size,
@@ -5257,6 +5290,68 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else []
             ),
         }
+
+    def get_elastic_ep_capabilities(self) -> Dict[str, Any]:
+        """Return machine-readable Elastic EP scale mapping, capabilities, and slot classes."""
+        from sglang.srt.elastic_ep.capabilities import (
+            build_elastic_ep_capabilities,
+            mooncake_deactivate_ranks_available,
+        )
+
+        parallel = get_parallel()
+        moe_cfg = get_exec().moe
+        disagg = get_disagg()
+        serving = get_serving()
+
+        initial_ep = self._elastic_launch_ep()
+        max_ep = parallel.max_world_size
+        # Without DP attention, elastic_worker_count counts independent DP replicas rather
+        # than shards of one EP group, so report this cohort's physical launch EP width.
+        effective_ep = self._elastic_ep_size if parallel.attn_dp_enabled else initial_ep
+        scalable = parallel.elastic_ep_initial_size is not None and max_ep > initial_ep
+        mooncake_ep_elastic_enabled = (
+            moe_cfg.moe_a2a_backend == "mooncake"
+            and should_use_elastic_mooncake_ep(
+                max_ep_size=parallel.max_ep_size,
+                elastic_ep_initial_size=parallel.elastic_ep_initial_size,
+                tp_size=parallel.tp_size,
+            )
+        )
+        raw_active_mask = getattr(self, "elastic_active_mask", None)
+        active_mask = (
+            raw_active_mask
+            if (
+                parallel.attn_dp_enabled
+                and raw_active_mask is not None
+                and len(raw_active_mask) >= max_ep
+            )
+            else None
+        )
+        return build_elastic_ep_capabilities(
+            elastic_ep_backend=moe_cfg.elastic_ep_backend,
+            moe_a2a_backend=moe_cfg.moe_a2a_backend,
+            effective_ep_size=effective_ep,
+            initial_ep_size=initial_ep,
+            max_ep_size=max_ep,
+            attn_tp_size=parallel.attn_tp_size,
+            attn_cp_size=parallel.attn_cp_size,
+            pp_size=parallel.pp_size,
+            disaggregation_mode=disagg.disaggregation_mode,
+            tokenizer_worker_num=serving.tokenizer_worker_num,
+            load_balance_method=parallel.load_balance_method,
+            attn_dp_enabled=parallel.attn_dp_enabled,
+            scalable=scalable,
+            retiree_lifecycle=moe_cfg.elastic_ep_retiree_lifecycle,
+            reuse_cuda_graph=moe_cfg.elastic_ep_reuse_cuda_graph,
+            active_mask=active_mask,
+            mooncake_ep_elastic_enabled=mooncake_ep_elastic_enabled,
+            mooncake_deactivate_ranks_available=(
+                mooncake_deactivate_ranks_available()
+                if moe_cfg.elastic_ep_backend == "mooncake"
+                else True
+            ),
+            instance_id=getattr(self, "elastic_instance_id", None),
+        ).to_dict()
 
     def _elastic_launch_ep(self) -> int:
         return get_parallel().elastic_ep_initial_size or get_parallel().tp_size

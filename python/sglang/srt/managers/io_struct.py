@@ -2753,6 +2753,7 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
 
 class ActiveRanksOutput(BaseReq, kw_only=True):
     status: List[bool]
+    physical_status: Optional[List[bool]] = None
 
 
 class ElasticScaleUpdateReq(BaseReq, kw_only=True):

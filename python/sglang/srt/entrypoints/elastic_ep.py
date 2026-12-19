@@ -91,3 +91,17 @@ async def is_scaling_elastic_ep(raw_request: Request):
         )
 
     return ORJSONResponse(_global_state.tokenizer_manager.get_elastic_ep_state())
+
+
+@router.get("/elastic_ep_capabilities")
+async def elastic_ep_capabilities(raw_request: Request):
+    """Return machine-readable Elastic EP scale mapping, capabilities, and slot classes."""
+    from sglang.srt.entrypoints.http_server import _global_state
+
+    if get_exec().moe.elastic_ep_backend is None:
+        return ORJSONResponse(
+            {"error": "elastic EP is not enabled (set --elastic-ep-backend)"},
+            status_code=HTTPStatus.NOT_FOUND,
+        )
+
+    return ORJSONResponse(_global_state.tokenizer_manager.get_elastic_ep_capabilities())
