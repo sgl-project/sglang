@@ -131,6 +131,15 @@ void Ngram::insertWorker() {
   }
 }
 
+void Ngram::setDraftTokenNum(size_t draft_token_num) {
+  if (!(draft_token_num > 0)) {
+    throw std::runtime_error(
+        "draft_token_num must be greater than 0, current value: " + std::to_string(draft_token_num));
+  }
+  std::unique_lock<std::mutex> lock(mutex_);
+  param_.draft_token_num = draft_token_num;
+}
+
 Result Ngram::batchMatch(
     const std::vector<int64_t>& state_ids,
     const std::vector<std::vector<int32_t>>& tokens,

@@ -24,6 +24,7 @@ class NgramVerifyInput(SpecInput):
         new_seq_lens: Optional[torch.Tensor] = None,
         accept_tokens: Optional[torch.Tensor] = None,
         accept_lens: Optional[torch.Tensor] = None,
+        accept_tokens_stride: Optional[int] = None,
     ):
         super().__init__(SpecInputType.NGRAM_VERIFY)
         self.draft_token = draft_token
@@ -41,6 +42,11 @@ class NgramVerifyInput(SpecInput):
         self.new_seq_lens = new_seq_lens
         self.accept_tokens = accept_tokens
         self.accept_lens = accept_lens
+        self.accept_tokens_stride = (
+            accept_tokens_stride
+            if accept_tokens_stride is not None
+            else draft_token_num
+        )
 
         self.device = (
             custom_mask.device if custom_mask is not None else new_seq_lens.device
@@ -136,9 +142,8 @@ class NgramVerifyInput(SpecInput):
 
         if self.new_seq_lens is not None:
             self.new_seq_lens = self.new_seq_lens[new_indices]
-        self.accept_tokens = self.accept_tokens.reshape(-1, self.draft_token_num)[
-            new_indices, :
-        ]
+        stride = self.accept_tokens_stride or self.draft_token_num
+        self.accept_tokens = self.accept_tokens.reshape(-1, stride)[new_indices, :]
         self.accept_tokens = self.accept_tokens.flatten()
         self.accept_lens = self.accept_lens[new_indices]
 
@@ -155,7 +160,23 @@ class NgramVerifyInput(SpecInput):
             self.new_seq_lens = torch.cat(
                 (self.new_seq_lens, spec_info.new_seq_lens), dim=0
             )
-        self.accept_tokens = torch.cat(
-            (self.accept_tokens, spec_info.accept_tokens), dim=0
-        )
+        self_stride = self.accept_tokens_stride or self.draft_token_num
+        other_stride = spec_info.accept_tokens_stride or spec_info.draft_token_num
+        if self_stride == other_stride:
+            self.accept_tokens = torch.cat(
+                (self.accept_tokens, spec_info.accept_tokens), dim=0
+            )
+            self.accept_tokens_stride = self_stride
+        else:
+            target_stride = max(self_stride, other_stride)
+            self_rows = torch.nn.functional.pad(
+                self.accept_tokens.reshape(-1, self_stride),
+                (0, target_stride - self_stride),
+            )
+            other_rows = torch.nn.functional.pad(
+                spec_info.accept_tokens.reshape(-1, other_stride),
+                (0, target_stride - other_stride),
+            )
+            self.accept_tokens = torch.cat((self_rows, other_rows), dim=0).flatten()
+            self.accept_tokens_stride = target_stride
         self.accept_lens = torch.cat((self.accept_lens, spec_info.accept_lens), dim=0)

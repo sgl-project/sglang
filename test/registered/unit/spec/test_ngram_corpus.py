@@ -747,5 +747,81 @@ class TestNgramCorpusMultiSam(CustomTestCase):
         )
 
 
+class TestNgramCorpusDynamicDraftTokenNum(CustomTestCase):
+    """Verify set_draft_token_num preserves Trie, SAM, and MatchState."""
+
+    def test_set_draft_token_num_parity_and_state_preservation(self):
+        step_plan = [
+            ([1, 2, 3], 3, 8),
+            ([1, 2, 3, 4], 4, 4),
+            ([1, 2, 3, 4, 5], 5, 2),
+            ([1, 2, 3, 4, 5, 6], 6, 1),
+            ([1, 2, 3, 4, 5, 6, 7], 7, 12),
+            ([1, 2, 3, 4, 5, 6, 7, 8], 8, 8),
+        ]
+        for match_type in ("BFS", "PROB"):
+            corpus = _make_corpus(match_type, max_trie_depth=6, draft_token_num=8)
+            corpus.batch_put(SEED_SEQUENCES)
+            corpus.synchronize()
+            for full_seq, total_len, width in step_plan:
+                corpus.set_draft_token_num(width)
+                self.assertEqual(corpus.draft_token_num, width)
+                tail = full_seq[-6:]
+                actual_ids, actual_masks = corpus.batch_get(
+                    [f"dyn-{match_type}"], [tail], [total_len]
+                )
+                ref = _make_corpus(match_type, max_trie_depth=6, draft_token_num=width)
+                ref.batch_put(SEED_SEQUENCES)
+                ref.synchronize()
+                expected_ids, expected_masks = _batch_get(ref, [tail])
+                np.testing.assert_array_equal(actual_ids, expected_ids)
+                np.testing.assert_array_equal(actual_masks, expected_masks)
+
+    def test_set_draft_token_num_with_external_sam(self):
+        corpus = _make_corpus(
+            "BFS",
+            draft_token_num=6,
+            external_sam_budget=4,
+            external_corpus_documents=[[1, 2, 3, 20, 21, 22]],
+        )
+        corpus.batch_put([[1, 2, 3, 10, 11, 12]])
+        corpus.synchronize()
+        ids6, masks6 = corpus.batch_get(["s"], [[1, 2, 3]], [3])
+        paths6 = corpus.leaf_paths_from_mask(
+            ids6.tolist(), masks6.reshape(6, 6).tolist()
+        )
+        self.assertTrue(any(10 in p for p in paths6) and any(20 in p for p in paths6))
+
+        for width in (3, 1):
+            corpus.set_draft_token_num(width)
+            ids, masks = corpus.batch_get(["s"], [[1, 2, 3]], [3])
+            self.assertEqual(
+                (ids.shape, masks.shape, ids[0]), ((width,), (width * width,), 3)
+            )
+
+        loaded = corpus.load_external_corpus_named("b", [[1, 2, 3, 30, 31]])
+        corpus.commit_external_corpus_load("b", loaded)
+        corpus.set_draft_token_num(2)
+        ids2, masks2 = corpus.batch_get(["s"], [[1, 2, 3]], [3])
+        self.assertEqual((ids2.shape, masks2.shape), ((2,), (4,)))
+
+    def test_interleaved_async_insert_and_invalid_values(self):
+        corpus = _make_corpus("BFS", draft_token_num=4)
+        for i in range(10):
+            base = 100 + i * 10
+            corpus.batch_put([[base, base + 1, base + 2, base + 3, base + 4]])
+            corpus.set_draft_token_num((i % 5) + 1)
+        corpus.synchronize()
+        corpus.set_draft_token_num(4)
+        ids, masks = corpus.batch_get(["async-check"], [[190, 191, 192]], [3])
+        self.assertEqual(
+            (ids.shape, masks.shape, ids.tolist()[:3]), ((4,), (16,), [192, 193, 194])
+        )
+        for bad in (0, -1, True, False, "4"):
+            with self.assertRaises(ValueError):
+                corpus.set_draft_token_num(bad)
+        self.assertEqual(corpus.draft_token_num, 4)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=3)

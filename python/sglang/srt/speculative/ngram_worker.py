@@ -1,4 +1,6 @@
+import contextlib
 import logging
+import time
 from typing import List, Optional
 
 import numpy as np
@@ -14,16 +16,33 @@ from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+    with_phase,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.observability.req_time_stats import set_time_batch
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
     get_device,
+    get_exec,
     get_schedule,
     get_spec,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.adaptive_runtime_state import (
+    AdaptiveController,
+    SpecRuntimeState,
+)
+from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.eagle_worker_common import (
@@ -37,7 +56,12 @@ from sglang.srt.speculative.spec_utils import (
     prepare_mamba_track_for_verify,
     record_stream_for_v2_verify,
 )
-from sglang.srt.utils import is_cpu, is_npu
+from sglang.srt.utils import (
+    get_available_gpu_memory,
+    is_cpu,
+    is_npu,
+    log_info_on_rank0,
+)
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
@@ -98,10 +122,14 @@ class NGRAMWorker(BaseSpecWorker):
         super().__init__()
 
         self.server_args = server_args
+        self.gpu_id = gpu_id
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
         self.page_size = get_schedule().page_size
         self.draft_token_num: int = get_spec().speculative_num_draft_tokens
+        self.max_draft_token_num: int = (
+            max_speculative_num_draft_tokens() or self.draft_token_num
+        )
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.topk = get_spec().speculative_eagle_topk
@@ -114,6 +142,20 @@ class NGRAMWorker(BaseSpecWorker):
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
         self.staged_tree_parts: Optional[tuple] = None
+        self.prev_token_ids: list[int] = []
+        self.prev_accept_lens: list[int] = []
+        self.prev_token_stride: int = 0
+        self._has_target_decode_graph: bool = False
+
+        self.adaptive_controller: Optional[AdaptiveController] = None
+        if get_spec().speculative_adaptive:
+            self.adaptive_controller = AdaptiveController(
+                self,
+                AdaptiveSpeculativeParams(
+                    initial_steps=self.speculative_num_steps,
+                    cfg_path=get_spec().speculative_adaptive_config,
+                ),
+            )
 
         self.ngram_corpus = NgramCorpus(
             min_bfs_breadth=get_spec().speculative_ngram_min_bfs_breadth,
@@ -163,6 +205,223 @@ class NGRAMWorker(BaseSpecWorker):
             self.target_worker, supports_sharded_verify=False
         )
 
+    def init_cuda_graphs(self):
+        super().init_cuda_graphs()
+        if self.adaptive_controller is not None:
+            target_runner = self._target_worker.model_runner
+            self._has_target_decode_graph = (
+                target_runner.decode_cuda_graph_runner is not None
+                and not isinstance(
+                    target_runner.decode_cuda_graph_runner, CPUGraphRunner
+                )
+                and getattr(target_runner, "device", None) != "xpu"
+            )
+            self.adaptive_controller.register(
+                SpecRuntimeState(
+                    speculative_num_steps=self.speculative_num_steps,
+                    speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+                    draft_attn_backend=None,
+                    cuda_graph_runner=None,
+                    target_attn_backend=target_runner.attn_backend,
+                    target_graph_runner=target_runner.decode_cuda_graph_runner,
+                    draft_extend_attn_backend=None,
+                    cuda_graph_runner_for_draft_extend=None,
+                )
+            )
+            cg_cfg = get_exec().graph.cuda_graph_config
+            cuda_graph_bs = (
+                None
+                if not self._has_target_decode_graph
+                or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+                else (cg_cfg.decode.bs if cg_cfg is not None else None)
+                or get_exec().graph.cuda_graph_bs_decode
+            )
+            self.adaptive_controller.init_states(cuda_graph_bs=cuda_graph_bs)
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        if self.adaptive_controller is not None:
+            self.adaptive_controller.on_verify_complete(
+                num_correct_drafts_per_req, batch_size=batch_size
+            )
+
+    def activate_step_by_batch(self, batch_size: int) -> None:
+        if self.adaptive_controller is not None:
+            self.adaptive_controller.activate_step_by_batch(batch_size)
+
+    # -- Adaptive speculative decoding protocol --
+
+    def build_adaptive_runtime_state(
+        self,
+        speculative_num_steps: int,
+        speculative_num_draft_tokens: int,
+        cuda_graph_bs: list[int] | None = None,
+    ) -> SpecRuntimeState:
+        """Build a SpecRuntimeState for the given NGRAM tier configuration."""
+        tic = time.perf_counter()
+        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        target_model_runner = self._target_worker.model_runner
+
+        with self._override_worker_state(
+            speculative_num_steps,
+            speculative_num_draft_tokens,
+            cuda_graph_bs=cuda_graph_bs,
+        ):
+            backup_init = target_model_runner.init_new_workspace
+            try:
+                target_attn_backend = target_model_runner._get_attention_backend(
+                    init_new_workspace=True
+                )
+            finally:
+                target_model_runner.init_new_workspace = backup_init
+
+            runner_ids = getattr(target_model_runner, "runner_ids", None)
+            if runner_ids is not None:
+                runner_ids.bind_and_verify_backends([target_attn_backend])
+
+            target_graph_runner = None
+            if (
+                self._has_target_decode_graph
+                and not get_exec().graph.disable_cuda_graph
+                and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            ):
+                runner_cls = (
+                    (
+                        current_platform.get_graph_runner_cls()
+                        if current_platform.capabilities.graph_capture
+                        else None
+                    )
+                    if current_platform.is_out_of_tree()
+                    else DecodeCudaGraphRunner
+                )
+                if runner_cls is not None:
+                    target_graph_runner = runner_cls(
+                        target_model_runner,
+                        attn_backend=target_attn_backend,
+                        speculative_num_steps=speculative_num_steps,
+                        speculative_num_draft_tokens=speculative_num_draft_tokens,
+                    )
+
+            state = SpecRuntimeState(
+                speculative_num_steps=speculative_num_steps,
+                speculative_num_draft_tokens=speculative_num_draft_tokens,
+                draft_attn_backend=None,
+                cuda_graph_runner=None,
+                target_attn_backend=target_attn_backend,
+                target_graph_runner=target_graph_runner,
+                draft_extend_attn_backend=None,
+                cuda_graph_runner_for_draft_extend=None,
+            )
+
+        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        log_info_on_rank0(
+            logger,
+            f"Built adaptive runtime state steps={speculative_num_steps}: "
+            f"elapsed={time.perf_counter() - tic:.2f}s, "
+            f"mem={(before_mem - after_mem):.2f}GB",
+        )
+        return state
+
+    def apply_runtime_state(self, state: SpecRuntimeState) -> None:
+        """Apply a pre-built runtime state to this worker."""
+        if (
+            self.speculative_num_steps == state.speculative_num_steps
+            and self.draft_token_num == state.speculative_num_draft_tokens
+        ):
+            return
+
+        log_info_on_rank0(
+            logger,
+            "Switch adaptive runtime state: "
+            f"steps {self.speculative_num_steps} -> {state.speculative_num_steps}, "
+            f"draft_tokens {self.speculative_num_draft_tokens} -> "
+            f"{state.speculative_num_draft_tokens}",
+        )
+
+        self.speculative_num_steps = state.speculative_num_steps
+        self.speculative_num_draft_tokens = state.speculative_num_draft_tokens
+        self.draft_token_num = state.speculative_num_draft_tokens
+        self.ngram_corpus.set_draft_token_num(state.speculative_num_draft_tokens)
+
+        self._target_worker.model_runner.attn_backend = state.target_attn_backend
+        self._target_worker.model_runner.decode_cuda_graph_runner = (
+            state.target_graph_runner
+        )
+
+        get_context().override(
+            "adaptive_spec.restore",
+            speculative_num_steps=state.speculative_num_steps,
+            speculative_num_draft_tokens=state.speculative_num_draft_tokens,
+        )
+
+    @contextlib.contextmanager
+    def _override_worker_state(
+        self,
+        speculative_num_steps: int,
+        speculative_num_draft_tokens: int,
+        cuda_graph_bs: list[int] | None = None,
+    ):
+        """Temporarily override server_args and worker attributes for graph capture."""
+        exec_graph = get_exec().graph
+        orig_cg_cfg = exec_graph.cuda_graph_config
+        backup = (
+            self.speculative_num_steps,
+            self.speculative_num_draft_tokens,
+            self.draft_token_num,
+            get_spec().speculative_num_steps,
+            get_spec().speculative_num_draft_tokens,
+            orig_cg_cfg,
+            exec_graph.cuda_graph_bs_decode,
+            exec_graph.disable_cuda_graph,
+        )
+
+        self.speculative_num_steps = speculative_num_steps
+        self.speculative_num_draft_tokens = speculative_num_draft_tokens
+        self.draft_token_num = speculative_num_draft_tokens
+        get_context().override(
+            "adaptive_spec.capture_override",
+            speculative_num_steps=speculative_num_steps,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
+        )
+        if cuda_graph_bs is not None:
+            cg_overrides = {
+                "cuda_graph_bs_decode": cuda_graph_bs,
+                **({"disable_cuda_graph": True} if not cuda_graph_bs else {}),
+            }
+            if orig_cg_cfg is not None:
+                cg_overrides["cuda_graph_config"] = with_phase(
+                    orig_cg_cfg,
+                    Phase.DECODE,
+                    bs=cuda_graph_bs,
+                    **({"backend": Backend.DISABLED} if not cuda_graph_bs else {}),
+                )
+            get_context().override(
+                "adaptive_spec.capture_override",
+                **cg_overrides,
+            )
+
+        try:
+            yield
+        finally:
+            (
+                self.speculative_num_steps,
+                self.speculative_num_draft_tokens,
+                self.draft_token_num,
+            ) = backup[:3]
+            restore_fields = {
+                "speculative_num_steps": backup[3],
+                "speculative_num_draft_tokens": backup[4],
+                "cuda_graph_bs_decode": backup[6],
+                "disable_cuda_graph": backup[7],
+            }
+            if orig_cg_cfg is not None:
+                restore_fields["cuda_graph_config"] = backup[5]
+            get_context().override(
+                "adaptive_spec.capture_restore",
+                **restore_fields,
+            )
+
     def add_external_corpus(self, corpus_id: str, token_chunks: list[list[int]]) -> int:
         return self.ngram_corpus.load_external_corpus_named(corpus_id, token_chunks)
 
@@ -184,28 +443,26 @@ class NGRAMWorker(BaseSpecWorker):
         return seq1[-need_from_seq1:] + seq2
 
     def _init_preallocated_tensors(self):
-        max_total_drafts = self.max_batch_size * self.draft_token_num
-        max_total_mask_size = (
-            self.max_batch_size * self.draft_token_num * self.draft_token_num
-        )
+        max_d = max(self.max_draft_token_num, self.draft_token_num)
+        if self.adaptive_controller is not None:
+            max_d = max(max_d, max(self.adaptive_controller.candidate_steps) + 1)
+        self.max_draft_token_num = max_d
 
+        max_total_drafts = self.max_batch_size * max_d
+        max_total_mask_size = self.max_batch_size * max_d * max_d
+
+        # Flat 1D backing buffers so every per-tier .view(bs, d) slice is contiguous.
         self.draft_tokens = torch.empty(
             (max_total_drafts,), dtype=torch.int64, device=self.device
         )
         self.retrieve_indexes = torch.empty(
-            (self.max_batch_size, self.draft_token_num),
-            dtype=torch.int64,
-            device=self.device,
+            (max_total_drafts,), dtype=torch.int64, device=self.device
         )
         self.retrieve_next_token = torch.empty(
-            (self.max_batch_size, self.draft_token_num),
-            dtype=torch.int64,
-            device=self.device,
+            (max_total_drafts,), dtype=torch.int64, device=self.device
         )
         self.retrieve_next_sibling = torch.empty(
-            (self.max_batch_size, self.draft_token_num),
-            dtype=torch.int64,
-            device=self.device,
+            (max_total_drafts,), dtype=torch.int64, device=self.device
         )
         self.positions = torch.empty(
             (max_total_drafts,), dtype=torch.int64, device=self.device
@@ -213,35 +470,51 @@ class NGRAMWorker(BaseSpecWorker):
         self.tree_mask = torch.empty(
             (max_total_mask_size,), dtype=torch.bool, device=self.device
         )
+        # Preallocated 1-node verify tree metadata for steps == 0 plain-decode bypass.
+        self._zero_step_retrieve_index = torch.arange(
+            self.max_batch_size, dtype=torch.int64, device=self.device
+        ).unsqueeze(1)
+        self._zero_step_neg_ones = torch.full(
+            (self.max_batch_size, 1), -1, dtype=torch.int64, device=self.device
+        )
 
-        self.draft_tokens_batch = []
-        self.tree_mask_batch = []
-        self.retrieve_indexes_batch = []
-        self.retrieve_next_token_batch = []
-        self.retrieve_next_sibling_batch = []
-        self.positions_batch = []
+    def _stage_prev_tokens(self, batch: ScheduleBatch) -> None:
+        bs = len(batch.reqs)
+        # Splice the last round's accepted tokens until its result is processed;
+        # this launch is counted, so a count above one means it is not yet.
+        pending = [req.inflight_steps > 1 for req in batch.reqs]
 
-        for bs in range(0, self.max_batch_size + 1):
-            self.retrieve_indexes_batch.append(self.retrieve_indexes[:bs, :])
-            self.retrieve_next_token_batch.append(self.retrieve_next_token[:bs, :])
-            self.retrieve_next_sibling_batch.append(self.retrieve_next_sibling[:bs, :])
-            self.positions_batch.append(self.positions[: bs * self.draft_token_num])
-            self.draft_tokens_batch.append(
-                self.draft_tokens[: bs * self.draft_token_num]
+        if any(pending):
+            prev_token_ids, prev_accept_lens = (
+                batch.spec_info.accept_tokens,
+                batch.spec_info.accept_lens,
             )
-            self.tree_mask_batch.append(
-                self.tree_mask[: bs * self.draft_token_num * self.draft_token_num]
+            if not prev_token_ids.is_cpu:
+                prev_token_ids = prev_token_ids.cpu()
+                prev_accept_lens = prev_accept_lens.cpu()
+            prev_stride = (
+                getattr(batch.spec_info, "accept_tokens_stride", None)
+                or getattr(batch.spec_info, "draft_token_num", None)
+                or self.draft_token_num
             )
+            # Worker-level staging: written here at draft prep, consumed by
+            # _update_ngram_corpus after verify within the same forward call.
+            self.prev_token_ids = prev_token_ids.tolist()
+            self.prev_accept_lens = [
+                n if p else 0 for n, p in zip(prev_accept_lens.tolist(), pending)
+            ]
+            self.prev_token_stride = prev_stride
+            assert bs == len(self.prev_accept_lens)
+        else:
+            # _update_ngram_corpus still reads the staging; fill it empty.
+            self.prev_token_ids = []
+            self.prev_accept_lens = [0] * bs
+            self.prev_token_stride = 0
 
     def _prepare_draft_tokens(
         self, batch: ScheduleBatch
     ) -> tuple[np.ndarray, np.ndarray]:
         bs = len(batch.reqs)
-        stride = self.draft_token_num
-
-        # Splice the last round's accepted tokens until its result is processed;
-        # this launch is counted, so a count above one means it is not yet.
-        pending = [req.inflight_steps > 1 for req in batch.reqs]
 
         # Accept-independent prep, hoisted above the blocking .cpu() below.
         req_ids = [req.rid for req in batch.reqs]
@@ -260,25 +533,8 @@ class NGRAMWorker(BaseSpecWorker):
             for req in batch.reqs
         ]
 
-        if any(pending):
-            prev_token_ids, prev_accept_lens = (
-                batch.spec_info.accept_tokens,
-                batch.spec_info.accept_lens,
-            )
-            if not prev_token_ids.is_cpu:
-                prev_token_ids = prev_token_ids.cpu()
-                prev_accept_lens = prev_accept_lens.cpu()
-            # Worker-level staging: written here at draft prep, consumed by
-            # _update_ngram_corpus after verify within the same forward call.
-            self.prev_token_ids = prev_token_ids.tolist()
-            self.prev_accept_lens = [
-                n if p else 0 for n, p in zip(prev_accept_lens.tolist(), pending)
-            ]
-            assert bs == len(self.prev_accept_lens)
-        else:
-            # _update_ngram_corpus still reads the staging; fill it empty.
-            self.prev_token_ids = []
-            self.prev_accept_lens = [0] * bs
+        self._stage_prev_tokens(batch)
+        stride = self.prev_token_stride
 
         self.ngram_corpus.synchronize()
         batch_tokens = []
@@ -305,6 +561,82 @@ class NGRAMWorker(BaseSpecWorker):
         )
         return req_drafts, mask
 
+    def _prepare_zero_step_decode(self, batch: ScheduleBatch) -> None:
+        """Prepare a 1-token TARGET_VERIFY batch when adaptive steps == 0.
+
+        Skips NGRAM corpus search while still staging previous accepted tokens so
+        _update_ngram_corpus keeps the trie warm for a later 0 -> nonzero switch.
+        """
+        bs = len(batch.reqs)
+        self._stage_prev_tokens(batch)
+
+        last_tokens = []
+        stride = self.prev_token_stride
+        for i, req in enumerate(batch.reqs):
+            prev_len = self.prev_accept_lens[i]
+            if prev_len > 0:
+                last_tokens.append(self.prev_token_ids[i * stride + prev_len - 1])
+            elif req.output_ids:
+                last_tokens.append(req.output_ids[-1])
+            else:
+                last_tokens.append(req.origin_input_ids_unpadded[-1])
+
+        req_drafts = np.asarray(last_tokens, dtype=np.int64)
+        mask = np.ones((bs,), dtype=np.bool_)
+        self.staged_tree_parts = (mask, req_drafts)
+
+        draft_tokens = self.draft_tokens[:bs]
+        draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
+
+        retrieve_index = self._zero_step_retrieve_index[:bs]
+        retrieve_next_token = self._zero_step_neg_ones[:bs]
+        retrieve_next_sibling = self._zero_step_neg_ones[:bs]
+        positions = self.positions[:bs]
+        positions.copy_(batch.seq_lens)
+
+        if not (_is_cpu or _is_npu):
+            seq_lens_sum = (
+                batch.seq_lens_sum
+                if batch.seq_lens_sum is not None
+                else int(
+                    (
+                        batch.seq_lens_cpu
+                        if batch.seq_lens_cpu is not None
+                        else batch.seq_lens
+                    ).sum()
+                )
+            )
+            tree_mask = torch.ones(
+                seq_lens_sum + bs, dtype=torch.bool, device=self.device
+            )
+        else:
+            tree_mask = self.tree_mask[:bs]
+            tree_mask.fill_(True)
+
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        batch.input_ids = draft_tokens
+        batch.out_cache_loc = assign_extend_cache_locs_func(
+            req_pool_indices=batch.req_pool_indices,
+            req_to_token=batch.req_to_token_pool.req_to_token,
+            start_offset=batch.seq_lens,
+            end_offset=batch.seq_lens + 1,
+            batch_size=bs,
+            draft_token_num=1,
+            device=self.device,
+        )
+
+        prepare_mamba_track_for_verify(batch)
+
+        batch.spec_info = NgramVerifyInput(
+            draft_token=draft_tokens,
+            custom_mask=tree_mask,
+            positions=positions,
+            retrieve_index=retrieve_index,
+            retrieve_next_token=retrieve_next_token,
+            retrieve_next_sibling=retrieve_next_sibling,
+            draft_token_num=1,
+        )
+
     def _prepare_for_speculative_decoding(self, batch: ScheduleBatch):
         # Decode-only: extend goes through the plain target forward, and an
         # IDLE batch must keep its forward_mode instead of being rewritten to
@@ -312,14 +644,24 @@ class NGRAMWorker(BaseSpecWorker):
         if not batch.forward_mode.is_decode():
             return
 
-        bs = len(batch.reqs)
+        # Adaptive steps == 0 maps to draft_token_num == 1. Check draft_token_num
+        # rather than speculative_num_steps because static NGRAM sets
+        # speculative_num_steps = draft_tokens // max_bfs_breadth, which is 0
+        # whenever draft_tokens < max_bfs_breadth.
+        if self.draft_token_num == 1:
+            self._prepare_zero_step_decode(batch)
+            return
 
-        retrieve_index = self.retrieve_indexes_batch[bs]
-        retrieve_next_token = self.retrieve_next_token_batch[bs]
-        retrieve_next_sibling = self.retrieve_next_sibling_batch[bs]
-        positions = self.positions_batch[bs]
-        tree_mask = self.tree_mask_batch[bs]
-        draft_tokens = self.draft_tokens_batch[bs]
+        bs = len(batch.reqs)
+        d = self.draft_token_num
+        n = bs * d
+
+        retrieve_index = self.retrieve_indexes[:n].view(bs, d)
+        retrieve_next_token = self.retrieve_next_token[:n].view(bs, d)
+        retrieve_next_sibling = self.retrieve_next_sibling[:n].view(bs, d)
+        positions = self.positions[:n]
+        tree_mask = self.tree_mask[: n * d]
+        draft_tokens = self.draft_tokens[:n]
 
         # Pre-sync: only needs seq_lens_cpu, so build before the blocking
         # accept sync inside _prepare_draft_tokens.
@@ -418,8 +760,8 @@ class NGRAMWorker(BaseSpecWorker):
     def _update_ngram_corpus(self, batch: ScheduleBatch):
         # Prompt context is inserted by insert_prompt_tails.
         batch_tokens = []
-        i, stride = 0, self.draft_token_num
-        for req in batch.reqs:
+        stride = self.prev_token_stride
+        for i, req in enumerate(batch.reqs):
             prev_tokens = self.prev_token_ids[
                 i * stride : i * stride + self.prev_accept_lens[i]
             ]
@@ -429,7 +771,6 @@ class NGRAMWorker(BaseSpecWorker):
                 self.max_trie_depth,
             )
             batch_tokens.append(put_ids)
-            i += 1
         self.ngram_corpus.batch_put(batch_tokens)
 
     def forward_batch_generation(
@@ -438,6 +779,10 @@ class NGRAMWorker(BaseSpecWorker):
         fwd_stream = torch.get_device_module(self.device).current_stream()
         record_stream_for_v2_verify(batch, None, fwd_stream)
         bs = len(batch.reqs)
+
+        if batch.forward_mode.is_decode() and bs > 0:
+            self.activate_step_by_batch(bs)
+        draft_token_num = self.draft_token_num
 
         set_time_batch(batch.reqs, "set_spec_draft_start_time", trace_only=True)
         self._prepare_for_speculative_decoding(batch)
@@ -466,7 +811,7 @@ class NGRAMWorker(BaseSpecWorker):
                 # wait on, and deriving here keeps it under the verify forward.
                 mask, req_drafts = self.staged_tree_parts
                 retrieve_next_token_cpu, retrieve_next_sibling_cpu = _derive_tree_links(
-                    mask, bs, self.draft_token_num
+                    mask, bs, draft_token_num
                 )
                 host_tree = HostVerifyTree.from_host(
                     retrieve_next_token_cpu,
@@ -500,20 +845,23 @@ class NGRAMWorker(BaseSpecWorker):
                 batch,
                 accept_lens,
                 accept_index,
-                self.draft_token_num,
+                draft_token_num,
             )
             accept_tokens = predict[accept_index].flatten()
             next_token_ids = accept_tokens
 
             # The KV mover expects drafts-only counts. NGRAM's
             # accept_lens includes the bonus token, matching scheduler output.
-            num_correct_drafts_per_req = accept_lens - 1
-            move_accept_tokens_to_target_kvcache(
-                batch,
-                accept_index,
-                num_correct_drafts_per_req,
-                self.token_to_kv_pool_allocator,
-            )
+            # At draft_token_num == 1 (steps == 0), the single root token is
+            # already in place at offset 0.
+            if draft_token_num > 1:
+                num_correct_drafts_per_req = accept_lens - 1
+                move_accept_tokens_to_target_kvcache(
+                    batch,
+                    accept_index,
+                    num_correct_drafts_per_req,
+                    self.token_to_kv_pool_allocator,
+                )
             if on_publish is not None:
                 on_publish(new_seq_lens)
 
@@ -543,7 +891,7 @@ class NGRAMWorker(BaseSpecWorker):
             new_seq_lens = batch.seq_lens.clone()
 
             accept_tokens = torch.zeros(
-                bs, self.draft_token_num, dtype=torch.int32, device=self.device
+                bs, draft_token_num, dtype=torch.int32, device=self.device
             )
             accept_tokens[:, 0] = predict
             accept_tokens = accept_tokens.flatten()
@@ -554,7 +902,8 @@ class NGRAMWorker(BaseSpecWorker):
 
         # Construct the next draft input
         next_draft_input = NgramVerifyInput(
-            draft_token_num=self.draft_token_num,
+            draft_token_num=draft_token_num,
+            accept_tokens_stride=draft_token_num,
             new_seq_lens=new_seq_lens,
             accept_tokens=accept_tokens,
             accept_lens=accept_lens,
@@ -569,5 +918,5 @@ class NGRAMWorker(BaseSpecWorker):
             # it via on_publish instead.
             new_seq_lens=new_seq_lens,
             next_draft_input=next_draft_input,
-            speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            speculative_num_draft_tokens=draft_token_num,
         )
