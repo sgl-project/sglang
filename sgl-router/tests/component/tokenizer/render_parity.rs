@@ -311,9 +311,16 @@ fn processor_fixture_parity() {
         };
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
-        for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override, or a render with images, is the processor's to check.
-            if case.get("chat_template").is_some() || case["with_images"] == true {
+        let cases = fixture["cases"].as_array().unwrap();
+        let has_image_cases = cases.iter().any(|case| {
+            case["with_images"] == true
+                && case["error"].is_null()
+                && case.get("chat_template").is_none()
+                && case.get("known_gap").is_none()
+        });
+        for case in cases {
+            // A server-side template override is the processor's to check.
+            if case.get("chat_template").is_some() {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -328,7 +335,13 @@ fn processor_fixture_parity() {
             let ids = reg.encode_chat(model, &case["request"]);
             if !case["error"].is_null() {
                 if refuses_images_as_text_only(case) && !reg.media_token_ids().is_empty() {
-                    check_image_chat(reg, model, &name, &case["request"], ids);
+                    if has_image_cases {
+                        // Compare against the actual multimodal engine fixtures below.
+                        // Some tokenizers recognize the placeholder even in plain text.
+                        assert!(ids.is_some(), "{name}: image chat not rendered");
+                    } else {
+                        check_image_chat(reg, model, &name, &case["request"], ids);
+                    }
                 } else {
                     assert!(ids.is_none(), "{name}: SGLang rejects this request");
                 }

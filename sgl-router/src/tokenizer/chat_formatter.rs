@@ -67,6 +67,14 @@ fn media_placeholders(tokenizer: &Tokenizer) -> Vec<u32> {
         .collect()
 }
 
+/// Rendered chat token ids together with the untagged prompt length and
+/// image-placeholder count for exact multimodal token accounting.
+pub(crate) struct EncodedChat {
+    pub ids: Vec<u32>,
+    pub prompt_token_count: usize,
+    pub image_placeholders: usize,
+}
+
 impl ChatFormatter {
     /// Load model files and select a template or native formatter from dynamo-render.
     pub fn load(model_id: &str, tokenizer_path: &str) -> Result<Option<Self>> {
@@ -585,15 +593,44 @@ impl ChatFormatter {
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
+        Ok(self
+            .encode_for_worker_with_media(tokenizer, request, routing, mistral_common)?
+            .ids)
+    }
+
+    pub(super) fn encode_for_worker_with_media(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Result<EncodedChat> {
         let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        let prompt_token_count = ids.len();
+        let image_placeholders = images.len();
         if !routing || images.is_empty() {
-            return Ok(ids);
+            return Ok(EncodedChat {
+                ids,
+                prompt_token_count,
+                image_placeholders,
+            });
         }
-        Ok(super::tag_images(
+        let mut placeholders = media_placeholders(tokenizer);
+        if let Some(processor) = self.processor.as_ref() {
+            if let Some(token) = processor.media_placeholders().image {
+                if let Some(id) = super::resolve_media_token_id(tokenizer, token) {
+                    if !placeholders.contains(&id) {
+                        placeholders.push(id);
+                    }
+                }
+            }
+        }
+        let ids = super::tag_images(ids, &placeholders, &images);
+        Ok(EncodedChat {
             ids,
-            &media_placeholders(tokenizer),
-            &images,
-        ))
+            prompt_token_count,
+            image_placeholders,
+        })
     }
 
     /// The chat's ids, with the sources of the images its placeholders stand for.
@@ -627,7 +664,26 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = if let Some(formatter) = self.processor.as_ref() {
+            if formatter.media_placeholders().image.is_some() && has_image_part(request) {
+                let rendered = formatter
+                    .render_request_with_media(request.clone(), &self.worker_defaults)
+                    .context("render chat with media")?;
+                let images = rendered
+                    .media
+                    .into_iter()
+                    .filter(|item| item.kind == sglang_processor::MediaKind::Image)
+                    .map(|item| item.identity_key())
+                    .collect();
+                (rendered.prompt, rendered.prefix, images)
+            } else {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        } else {
+            let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+            (prompt, prefix, Vec::new())
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
@@ -653,7 +709,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.
@@ -672,6 +728,19 @@ fn text_only_chat(request: &JsonValue) -> bool {
     request["messages"]
         .as_array()
         .is_none_or(|messages| messages.iter().all(text_only))
+}
+
+/// Whether any message content array contains an image part (`image_url` / `image`).
+fn has_image_part(request: &JsonValue) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part["type"].as_str(), Some("image_url" | "image")))
+            })
+        })
+    })
 }
 
 /// Text where two encoders of one `tokenizer.json` can split differently:

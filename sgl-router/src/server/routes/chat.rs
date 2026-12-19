@@ -195,7 +195,7 @@ pub(super) async fn serve_http(
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
     let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
-    request.prefetch_media(&ctx).await?;
+    request.prepare_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
 
@@ -291,6 +291,7 @@ fn prepare_now<'a>(
             ctx.preprocessor.openai(
                 model_openai_settings(&workers, &model).as_deref(),
                 Worker::all_support_mistral_common_thinking(&workers),
+                crate::server::mm_prefetch::shared_mm_process_config(&workers),
                 path,
                 model,
                 fields,
@@ -639,6 +640,7 @@ fn pick_prefill_worker(
         session_id: routing.session_id,
         request_input_tokens: request.input_token_count as u64,
         request_sequence_tokens: request.sequence_token_count as u64,
+        prefix_query_tokens: request.prefix_query_tokens(),
         request_tokens: request.tokens.as_ref().map(|tokens| tokens.ids.as_slice()),
         cache_namespace: &request.cache_namespace,
         external_prefix: routing.prefix_matches.as_ref(),

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod image_meta;
+
+use self::image_meta::ImageMetadata;
 use crate::config::MmPrefetchConfig;
 use crate::server::error::ApiError;
 use crate::server::metrics::{
@@ -75,21 +78,43 @@ pub fn shared_media_url_policy(workers: &[Arc<Worker>]) -> Option<MediaUrlPolicy
         .then(|| policy.clone())
 }
 
+/// Shared effective `--mm-process-config` across all workers serving a model.
+/// Returns `Some(cfg)` only when every worker reported the exact same config;
+/// returns `None` when any worker has not reported it or workers disagree.
+pub fn shared_mm_process_config(workers: &[Arc<Worker>]) -> Option<&Value> {
+    let (first, rest) = workers.split_first()?;
+    let cfg = first.mm_process_config()?;
+    rest.iter()
+        .all(|worker| worker.mm_process_config() == Some(cfg))
+        .then_some(cfg)
+}
+
+#[derive(Debug)]
+struct PrefetchedImage {
+    data_url: Arc<str>,
+    metadata: Option<ImageMetadata>,
+}
+
 #[derive(Debug, Default)]
 pub struct PrefetchedMedia {
-    by_url: HashMap<String, Arc<str>>,
+    by_url: HashMap<String, PrefetchedImage>,
 }
 
 impl PrefetchedMedia {
     pub fn apply(&self, value: &mut Value) -> usize {
         let mut rewritten = 0;
         for_each_image_url_mut(value, |url| {
-            if let Some(data_url) = self.by_url.get(url.as_str()) {
-                *url = data_url.to_string();
+            if let Some(image) = self.by_url.get(url.as_str()) {
+                *url = image.data_url.to_string();
                 rewritten += 1;
             }
         });
         rewritten
+    }
+
+    /// Look up cached `(width, height, sha256)` by the original HTTP URL.
+    pub fn metadata_for(&self, url: &str) -> Option<ImageMetadata> {
+        self.by_url.get(url).and_then(|image| image.metadata)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,7 +274,7 @@ impl MmPrefetcher {
         urls: &[&str],
     ) -> Result<Option<PrefetchedMedia>, ApiError> {
         let (wanted, by_raw) = crate::off_worker::run(|| self.plan(clients, urls))?;
-        let mut resolved: Vec<Option<Arc<str>>> = vec![None; wanted.len()];
+        let mut resolved: Vec<Option<(Arc<str>, Option<ImageMetadata>)>> = vec![None; wanted.len()];
         let mut total_bytes: u64 = 0;
         let mut to_fetch: Vec<usize> = Vec::new();
         {
@@ -257,10 +282,10 @@ impl MmPrefetcher {
             let mut cache = self.cache.lock();
             for (i, image) in wanted.iter().enumerate() {
                 match cache.get(&image.key, now) {
-                    Some((data_url, raw_len)) => {
+                    Some((data_url, raw_len, metadata)) => {
                         self.metrics.record_mm_prefetch(MmPrefetchOutcome::CacheHit);
                         total_bytes += raw_len * image.references;
-                        resolved[i] = Some(data_url);
+                        resolved[i] = Some((data_url, metadata));
                     }
                     None => to_fetch.push(i),
                 }
@@ -295,13 +320,17 @@ impl MmPrefetcher {
             self.metrics.add_mm_prefetch_bytes(raw_len);
             total_bytes += raw_len * image.references;
             self.check_request_bytes(total_bytes)?;
-            let data_url: Arc<str> =
-                crate::off_worker::run(|| media_data_url(image.shown, &fetched)).into();
+            let (data_url, metadata): (Arc<str>, Option<ImageMetadata>) =
+                crate::off_worker::run(|| {
+                    let meta = image_meta::parse_image_metadata(&fetched.bytes);
+                    let data_url: Arc<str> = media_data_url(image.shown, &fetched).into();
+                    (data_url, meta)
+                });
             {
                 let mut cache = self.cache.lock();
                 if let Some(cache_until) = fetched.cache_until {
                     let now = Instant::now();
-                    let entry = (Arc::clone(&data_url), raw_len);
+                    let entry = (Arc::clone(&data_url), raw_len, metadata);
                     cache.insert(
                         &image.key,
                         entry,
@@ -312,14 +341,20 @@ impl MmPrefetcher {
                 self.publish_cache(&cache);
             }
             self.metrics.record_mm_prefetch(MmPrefetchOutcome::Ok);
-            resolved[i] = Some(data_url);
+            resolved[i] = Some((data_url, metadata));
         }
         drop(downloads);
 
         let mut media = PrefetchedMedia::default();
         for (raw, i) in by_raw {
-            if let Some(data_url) = &resolved[i] {
-                media.by_url.insert(raw.to_owned(), Arc::clone(data_url));
+            if let Some((data_url, metadata)) = &resolved[i] {
+                media.by_url.insert(
+                    raw.to_owned(),
+                    PrefetchedImage {
+                        data_url: Arc::clone(data_url),
+                        metadata: *metadata,
+                    },
+                );
             }
         }
         Ok((!media.is_empty()).then_some(media))
@@ -1164,6 +1199,7 @@ struct MediaCache {
 struct CacheEntry {
     data_url: Arc<str>,
     raw_len: u64,
+    metadata: Option<ImageMetadata>,
     expires: Instant,
     tick: u64,
 }
@@ -1205,7 +1241,7 @@ impl MediaCache {
         self.capacity > 0 && !self.ttl.is_zero()
     }
 
-    fn get(&mut self, key: &str, now: Instant) -> Option<(Arc<str>, u64)> {
+    fn get(&mut self, key: &str, now: Instant) -> Option<(Arc<str>, u64, Option<ImageMetadata>)> {
         let entry = self.entries.get(key)?;
         if self.expired(entry, now) {
             self.remove(key);
@@ -1218,13 +1254,13 @@ impl MediaCache {
         self.lru.remove(&entry.tick);
         entry.tick = tick;
         self.lru.insert(tick, key.to_owned());
-        Some((Arc::clone(&entry.data_url), entry.raw_len))
+        Some((Arc::clone(&entry.data_url), entry.raw_len, entry.metadata))
     }
 
     fn insert(
         &mut self,
         key: &str,
-        (data_url, raw_len): (Arc<str>, u64),
+        (data_url, raw_len, metadata): (Arc<str>, u64, Option<ImageMetadata>),
         now: Instant,
         lifetime: Duration,
     ) {
@@ -1237,6 +1273,7 @@ impl MediaCache {
         let entry = CacheEntry {
             data_url,
             raw_len,
+            metadata,
             expires: now + lifetime,
             tick: self.tick,
         };

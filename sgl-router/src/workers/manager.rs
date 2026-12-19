@@ -950,6 +950,7 @@ async fn register_one(
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
         media_url_policy: info.media_url_policy,
+        mm_process_config: info.mm_process_config,
         server_info_missing: info.server_info_missing,
     };
     let subscribe_kv = spec.mode != WorkerMode::Decode;

@@ -215,7 +215,8 @@ impl Policy for LoadBasedPolicy {
                     let signal = source
                         .lookup(request.token_ids, request.cache_namespace)
                         .await?;
-                    prefix_hits_by_url(signal.as_deref(), request.input_tokens)
+                    let prefix_tokens = request.prefix_query_tokens.unwrap_or(request.input_tokens);
+                    prefix_hits_by_url(signal.as_deref(), prefix_tokens)
                 }
                 None => (HashMap::new(), 0),
             };
@@ -227,10 +228,16 @@ impl Policy for LoadBasedPolicy {
             });
             let shadow_l3_hit = if has_l3 {
                 request.token_ids.map_or(0, |ids| {
-                    self.l3_shadow
+                    let matched = self
+                        .l3_shadow
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .lookup(ids, request.cache_namespace, now)
+                        .lookup(ids, request.cache_namespace, now);
+                    crate::tokenizer::matched_prompt_tokens(
+                        ids,
+                        request.prefix_query_tokens,
+                        matched,
+                    )
                 })
             } else {
                 0

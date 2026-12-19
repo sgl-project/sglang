@@ -35,6 +35,9 @@ pub struct PickRequest<'a> {
     /// Every prompt in a batch, for load comparisons.
     pub total_input_tokens: u64,
     pub expected_peak_tokens: Option<u64>,
+    /// Token span actually hashed by prefix lookup when `input_tokens` also
+    /// includes unhashed heuristic visual tokens.
+    pub prefix_query_tokens: Option<u64>,
     pub prefix: Option<&'a cache_aware::PrefixMemo>,
     pub token_ids: Option<&'a [u32]>,
     pub cache_namespace: &'a CacheNamespace,
@@ -51,6 +54,7 @@ impl<'a> PickRequest<'a> {
             input_tokens,
             total_input_tokens: input_tokens,
             expected_peak_tokens: None,
+            prefix_query_tokens: None,
             prefix: None,
             token_ids: None,
             cache_namespace: CacheNamespace::NONE,

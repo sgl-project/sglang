@@ -12,11 +12,16 @@ pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
-use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
+use crate::server::mm_prefetch::image_meta::{
+    compute_request_image_tokens, RequestImageTokenEstimate,
+};
+use crate::server::mm_prefetch::{
+    may_carry_http_image, shared_media_url_policy, shared_mm_process_config, PrefetchedMedia,
+};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
-    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens, TokenSource,
 };
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use crate::workers::{MediaUrlPolicy, Worker};
@@ -24,11 +29,13 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
+use sglang_processor::VisionProfile;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -283,6 +290,10 @@ pub(super) struct PreparedRequest {
     pub(super) cache_namespace: CacheNamespace,
     /// Token count for routing/load accounting; estimated from body size when unavailable.
     pub(super) input_token_count: usize,
+    /// Raw JSON byte length occupied by `image_url` string literals in `body`
+    /// (including JSON escapes such as `\/` or `\u002b`), subtracted before
+    /// estimating text tokens from `body.len()` when untokenized.
+    raw_image_url_bytes: usize,
     /// The longest prompt, for bucket and context checks.
     pub(super) sequence_token_count: usize,
     /// The longest prompt plus its own output budget.
@@ -299,6 +310,9 @@ pub(super) struct PreparedRequest {
     forwarding_booked: bool,
     parsed_body: Option<Value>,
     engine_body: Option<EngineBody>,
+    prefetched_media: Option<PrefetchedMedia>,
+    /// Per-model vision token computation profile resolved from `TokenizerRegistry`.
+    vision_profile: Option<Arc<VisionProfile>>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
@@ -318,9 +332,10 @@ impl Preprocessor {
         &self,
         openai_settings: Option<&OpenAiSettings>,
         mistral_common: bool,
+        mm_process_config: Option<&Value>,
         path: &'static str,
         model: ModelId,
-        fields: RoutingFields,
+        mut fields: RoutingFields,
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
@@ -332,6 +347,11 @@ impl Preprocessor {
             if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
                 if enforce_minimax_m31_thinking(&mut value)? {
                     body = Bytes::from(serde_json::to_vec(&value).map_err(|_| invalid_request())?);
+                    if fields.image_url_bytes > 0 {
+                        if let Ok(rewritten) = parse_routing_fields(&body) {
+                            fields.image_url_bytes = rewritten.image_url_bytes;
+                        }
+                    }
                 }
             }
         }
@@ -376,14 +396,44 @@ impl Preprocessor {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
-        // Parse the full body only when rendering or routing needs tokens.
-        let parsed_body = needs_tokens
+        let vision_profile = Arc::new(
+            self.tokenizers
+                .vision_profile(&model.0)
+                .with_mm_process_config(mm_process_config),
+        );
+        // Parse the full body when rendering/routing needs text tokens, when the
+        // caller supplied `input_ids` (so we read their exact length without
+        // tokenizing or adding visual tokens), or when the request carries
+        // images and the model supports exact visual token computation.
+        let needs_body_parse = needs_tokens
+            || fields.has_caller_input_ids
+            || (path == CHAT_PATH
+                && fields.media.images > 0
+                && vision_profile.supports_exact_computation());
+        let parsed_body = needs_body_parse
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body.as_ref().and_then(|parsed_body| {
-            request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
-        });
+        let tokens = if needs_tokens {
+            parsed_body.as_ref().and_then(|parsed_body| {
+                request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
+            })
+        } else {
+            parsed_body.as_ref().and_then(|parsed_body| {
+                has_caller_input_ids(parsed_body)
+                    .then(|| Deserialize::deserialize(&parsed_body["input_ids"]).ok())
+                    .flatten()
+                    .map(|ids: Vec<u32>| {
+                        let prompt_token_count = ids.len();
+                        RequestTokens {
+                            ids,
+                            prompt_token_count,
+                            rendered_from_chat: false,
+                            source: TokenSource::CallerInputIds,
+                        }
+                    })
+            })
+        };
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
@@ -403,6 +453,7 @@ impl Preprocessor {
             streaming,
             output_tokens,
             input_token_count: input_tokens,
+            raw_image_url_bytes: fields.image_url_bytes,
             sequence_token_count: input_tokens,
             expected_peak_sequence_tokens: output_tokens
                 .map(|output| (input_tokens as u64).saturating_add(output)),
@@ -418,6 +469,8 @@ impl Preprocessor {
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
+            vision_profile: Some(vision_profile),
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -520,6 +573,7 @@ impl Preprocessor {
                 .sum::<usize>()
                 .max(1)
                 .saturating_mul(samples as usize),
+            raw_image_url_bytes: 0,
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: outputs.map(|outputs| {
                 let peaks = lengths.iter().zip(outputs);
@@ -535,6 +589,8 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
+            vision_profile: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -574,9 +630,14 @@ impl Preprocessor {
         let tokens = prompts
             .filter(|_| !batch)
             .and_then(|prompts| prompts.into_iter().next())
-            .map(|ids| RequestTokens {
-                ids,
-                rendered_from_chat: false,
+            .map(|ids| {
+                let prompt_token_count = ids.len();
+                RequestTokens {
+                    ids,
+                    prompt_token_count,
+                    rendered_from_chat: false,
+                    source: TokenSource::ExtractedTextFallback,
+                }
             });
         Ok(PreparedRequest {
             tokens,
@@ -634,9 +695,14 @@ impl Preprocessor {
         };
         let estimate = || estimate_prefill_tokens(view.text.map_or(0, str::len));
         let input = tokens.as_ref().map_or_else(estimate, Vec::len).max(1);
-        let tokens = tokens.map(|ids| RequestTokens {
-            ids,
-            rendered_from_chat: false,
+        let tokens = tokens.map(|ids| {
+            let prompt_token_count = ids.len();
+            RequestTokens {
+                ids,
+                prompt_token_count,
+                rendered_from_chat: false,
+                source: TokenSource::ExtractedTextFallback,
+            }
         });
         let caller_set_rid = view.rid.is_some();
         let fields = RoutingFields::typed(view);
@@ -656,6 +722,7 @@ impl Preprocessor {
             body: Bytes::new(),
             tokens,
             input_token_count: input.saturating_mul(samples as usize),
+            raw_image_url_bytes: 0,
             sequence_token_count: input,
             expected_peak_sequence_tokens: output
                 .map(|output| (input as u64).saturating_add(output)),
@@ -665,6 +732,8 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
+            vision_profile: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -710,6 +779,7 @@ impl PreparedRequest {
             streaming: false,
             output_tokens: Some(0),
             input_token_count: lengths.iter().sum::<usize>().max(1),
+            raw_image_url_bytes: 0,
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: Some(sequence_tokens as u64),
             body,
@@ -721,6 +791,8 @@ impl PreparedRequest {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
+            vision_profile: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -743,46 +815,158 @@ impl PreparedRequest {
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
-    pub(super) async fn prefetch_media(
+    /// Token span actually hashed by prefix lookup (`prompt_token_count`),
+    /// independent of visual token expansion or `n` sampling fan-out.
+    pub(super) fn prefix_query_tokens(&self) -> Option<u64> {
+        self.tokens
+            .as_ref()
+            .map(|tokens| tokens.prompt_token_count as u64)
+    }
+
+    /// Update routing and bucket token counts once from the visual-token
+    /// computation produced by [`Self::prepare_media`].
+    ///
+    /// - When both the chat template and every image's visual tokens are
+    ///   computed **exactly**, updates `input_token_count`,
+    ///   `sequence_token_count`, and `expected_peak_sequence_tokens` with the
+    ///   exact expanded total so standard Bucket Selection sees the true
+    ///   request length.
+    /// - When visual tokens are **heuristic**, updates `input_token_count` for
+    ///   load accounting, while keeping `sequence_token_count` and
+    ///   `expected_peak_sequence_tokens` on the Base64-stripped text length so
+    ///   unconfirmed visual estimates never trigger hard bucket rejections.
+    pub(super) fn apply_image_token_estimate(&mut self, est: RequestImageTokenEstimate) {
+        if est.image_count == 0 {
+            return;
+        }
+        let per_seq_output = self
+            .expected_peak_sequence_tokens
+            .map(|peak| peak.saturating_sub(self.sequence_token_count as u64));
+        let (base_text_tokens, placeholders_to_subtract, text_is_exact) = match &self.tokens {
+            // Caller supplied `input_ids` directly: the engine skips chat
+            // rendering and does not extract images from `messages`.
+            Some(tokens) if tokens.source == TokenSource::CallerInputIds => return,
+            Some(tokens) => match tokens.source {
+                TokenSource::RenderedChat { image_placeholders } => (
+                    tokens.prompt_token_count,
+                    image_placeholders.min(est.image_count),
+                    image_placeholders == est.image_count,
+                ),
+                TokenSource::ExtractedTextFallback => (tokens.prompt_token_count, 0, false),
+                TokenSource::CallerInputIds => unreachable!(),
+            },
+            // Untokenized request: strip raw JSON `image_url` string bytes
+            // (including JSON escapes like `\/` or `\u002b`) before estimating
+            // text tokens from `body.len()`.
+            None => {
+                let text_bytes = self.body.len().saturating_sub(self.raw_image_url_bytes);
+                let est_text = (text_bytes / BYTES_PER_TOKEN_ESTIMATE).max(1);
+                (est_text, 0, false)
+            }
+        };
+        let load_total = base_text_tokens
+            .saturating_sub(placeholders_to_subtract)
+            .saturating_add(est.estimated_tokens)
+            .max(1);
+        let bucket_tokens = if text_is_exact && est.all_exact {
+            load_total
+        } else {
+            base_text_tokens.max(1)
+        };
+        self.input_token_count = load_total;
+        self.sequence_token_count = bucket_tokens;
+        self.expected_peak_sequence_tokens =
+            per_seq_output.map(|output| (bucket_tokens as u64).saturating_add(output));
+    }
+
+    /// Prepare multimodal media for a chat request in a single pass:
+    /// 1. Optionally prefetch HTTP(S) images when `mm_prefetch` is enabled and
+    ///    all candidate workers share a `MediaUrlPolicy`.
+    /// 2. Compute visual tokens once across all images (reusing prefetched
+    ///    `ImageMetadata` for HTTP URLs and decoding inline Base64 headers
+    ///    once) and update request token counts.
+    /// 3. Rewrite HTTP URLs to prefetched `data:` URLs and serialize the
+    ///    engine body when prefetch succeeded.
+    pub(super) async fn prepare_media(
         &mut self,
         ctx: &crate::server::app_context::AppContext,
     ) -> Result<(), ApiError> {
-        let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
-            return Ok(());
-        };
-        if self.path != CHAT_PATH || self.body.is_empty() {
+        if self.path != CHAT_PATH || self.body.is_empty() || self.media.images == 0 {
             return Ok(());
         }
         let workers = ctx.registry.workers_for(&self.model);
-        let Some(policy) = shared_media_url_policy(&workers) else {
-            return Ok(());
-        };
-        let value = match self.parsed_body.take() {
-            Some(value) => value,
-            None if !may_carry_http_image(&self.body) => return Ok(()),
-            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
-                Ok(value) => value,
-                // `parse_routing_fields` already accepted this body (for example
-                // an out-of-range float literal such as `1e400` that serde_json
-                // rejects). Skip prefetch and let the engine apply its own
-                // media URL policy.
-                Err(_) => return Ok(()),
-            },
-        };
-        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
-            self.parsed_body = Some(value);
-            return Ok(());
-        };
-        let (bytes, value) = crate::off_worker::run(|| {
-            let mut value = value;
-            media.apply(&mut value);
-            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
-        })
-        .map_err(|e| {
-            ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
-        })?;
-        self.engine_body = Some(EngineBody { bytes, policy });
-        self.parsed_body = Some(value);
+        let mut prefetched: Option<(PrefetchedMedia, MediaUrlPolicy)> = None;
+        if let Some(prefetcher) = ctx.mm_prefetch.as_deref() {
+            if let Some(policy) = shared_media_url_policy(&workers) {
+                let value = match self.parsed_body.take() {
+                    Some(value) => Some(value),
+                    None if !may_carry_http_image(&self.body) => None,
+                    None => {
+                        // `parse_routing_fields` already accepted this body (for
+                        // example an out-of-range float literal such as `1e400`
+                        // that serde_json rejects). Skip prefetch and let the
+                        // engine apply its own media URL policy.
+                        crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)).ok()
+                    }
+                };
+                if let Some(value) = value {
+                    if let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await?
+                    {
+                        prefetched = Some((media, policy));
+                    }
+                    self.parsed_body = Some(value);
+                }
+            }
+        }
+        let profile = self.vision_profile.clone().unwrap_or_else(|| {
+            Arc::new(
+                ctx.preprocessor
+                    .tokenizers
+                    .vision_profile(&self.model.0)
+                    .with_mm_process_config(shared_mm_process_config(&workers)),
+            )
+        });
+        match prefetched {
+            Some((media, policy)) => {
+                let value = self.parsed_body.take().expect("parsed_body set above");
+                let (bytes, value, image_est) = crate::off_worker::run(|| {
+                    let mut value = value;
+                    let image_est = compute_request_image_tokens(&value, Some(&media), &profile);
+                    media.apply(&mut value);
+                    serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value, image_est))
+                })
+                .map_err(|e| {
+                    ApiError::Internal(
+                        anyhow::Error::new(e).context("serialize the prefetched body"),
+                    )
+                })?;
+                self.apply_image_token_estimate(image_est);
+                self.engine_body = Some(EngineBody { bytes, policy });
+                self.prefetched_media = Some(media);
+                self.parsed_body = Some(value);
+            }
+            None => {
+                let image_est = if let Some(value) = self.parsed_body.as_ref() {
+                    crate::off_worker::run_for_body(self.body.len(), || {
+                        compute_request_image_tokens(value, None, &profile)
+                    })
+                } else {
+                    let mut estimated_tokens = 0usize;
+                    let mut all_exact = true;
+                    for _ in 0..self.media.images {
+                        let computed = profile.compute_image_tokens(None, None);
+                        estimated_tokens = estimated_tokens.saturating_add(computed.estimated());
+                        all_exact &= computed.is_exact();
+                    }
+                    RequestImageTokenEstimate {
+                        image_count: self.media.images as usize,
+                        estimated_tokens,
+                        all_exact,
+                    }
+                };
+                self.apply_image_token_estimate(image_est);
+            }
+        }
         Ok(())
     }
 
@@ -932,10 +1116,16 @@ pub(super) struct RoutingFields {
     sampling: [SamplingValue; SamplingField::ALL.len()],
     // Preserve both string and list IDs without retaining their contents.
     caller_set_rid: bool,
+    /// Caller supplied a non-null `input_ids` field.
+    has_caller_input_ids: bool,
     /// A completions `prompt` listing several prompts, as strings or id lists.
     prompt_batch: bool,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
+    /// Total byte length of `image_url` strings seen in chat `messages`, used
+    /// to strip inline Base64 data from body-length estimates when the full
+    /// request body is not parsed.
+    image_url_bytes: usize,
     return_routed_experts: bool,
     routed_experts_start_len: Option<i64>,
     /// The engine may still coerce a value serde cannot read as an integer.
@@ -1093,6 +1283,7 @@ enum RequestKey {
     Routing(RoutingKey),
     Sampling(SamplingField),
     Rid,
+    InputIds,
     Prompt,
     Messages,
     ReturnRoutedExperts,
@@ -1118,6 +1309,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "max_tokens" => RequestKey::Routing(RoutingKey::MaxTokens),
                     "max_completion_tokens" => RequestKey::Routing(RoutingKey::MaxCompletionTokens),
                     "rid" => RequestKey::Rid,
+                    "input_ids" => RequestKey::InputIds,
                     "prompt" => RequestKey::Prompt,
                     "messages" => RequestKey::Messages,
                     "return_routed_experts" => RequestKey::ReturnRoutedExperts,
@@ -1183,13 +1375,18 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 RequestKey::Rid => {
                     fields.caller_set_rid = map.next_value::<Option<IgnoredAny>>()?.is_some();
                 }
+                RequestKey::InputIds => {
+                    fields.has_caller_input_ids = map.next_value::<Option<IgnoredAny>>()?.is_some();
+                }
                 RequestKey::Prompt => {
                     let prompt = map.next_value::<Value>()?;
                     fields.prompt_batch =
                         prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
                 }
                 RequestKey::Messages => {
-                    fields.media = map.next_value::<MessagesMedia>()?.0;
+                    let MessagesMedia(media, image_url_bytes) = map.next_value()?;
+                    fields.media = media;
+                    fields.image_url_bytes = image_url_bytes;
                 }
                 RequestKey::ReturnRoutedExperts => {
                     fields.return_routed_experts = map.next_value::<Value>()? == true;
@@ -1289,7 +1486,7 @@ fn sample_count(fields: &RoutingFields, sampling_defaults: &[(SamplingField, Num
 /// Keep load accounting available even when tokenization is unavailable.
 fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
     tokens
-        .map(|tokens| tokens.ids.len().max(1))
+        .map(|tokens| tokens.prompt_token_count.max(1))
         .unwrap_or_else(|| estimate_prefill_tokens(body.len()))
 }
 
@@ -1654,19 +1851,24 @@ fn rerank_media(value: &Value) -> MediaCounts {
 /// router never holds them. Shapes the engine rejects count nothing rather than
 /// failing the parse, so the engine's own error still reaches the client.
 #[derive(Default)]
-struct MessagesMedia(MediaCounts);
+struct MessagesMedia(MediaCounts, usize);
 
 /// A chat message's media parts.
 #[derive(Default)]
-struct MessageMedia(MediaCounts);
+struct MessageMedia(MediaCounts, usize);
 
 /// A message `content` value's media parts; string content has none.
 #[derive(Default)]
-struct ContentMedia(MediaCounts);
+struct ContentMedia(MediaCounts, usize);
 
-/// One content part, counted by its `type`.
+/// One content part, counted by its `type` plus its `image_url` byte length.
 #[derive(Default)]
-struct PartMedia(MediaCounts);
+struct PartMedia(MediaCounts, usize);
+
+/// Byte length of an `image_url` value (`"..."` or `{"url": "..."}`) without
+/// retaining the string.
+#[derive(Default)]
+struct ImageUrlLen(usize);
 
 /// JSON of another type than the visitor expects counts nothing.
 macro_rules! lenient_json_scalars {
@@ -1709,10 +1911,12 @@ impl<'de> Deserialize<'de> for MessagesMedia {
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
-                while let Some(MessageMedia(message)) = seq.next_element()? {
+                let mut url_bytes = 0usize;
+                while let Some(MessageMedia(message, bytes)) = seq.next_element()? {
                     counts.add(message);
+                    url_bytes = url_bytes.saturating_add(bytes);
                 }
-                Ok(MessagesMedia(counts))
+                Ok(MessagesMedia(counts, url_bytes))
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1750,14 +1954,17 @@ impl<'de> Deserialize<'de> for MessageMedia {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
+                let mut url_bytes = 0usize;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "content" {
-                        counts = map.next_value::<ContentMedia>()?.0;
+                        let ContentMedia(c, b) = map.next_value()?;
+                        counts = c;
+                        url_bytes = b;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(MessageMedia(counts))
+                Ok(MessageMedia(counts, url_bytes))
             }
         }
         d.deserialize_any(V)
@@ -1781,10 +1988,12 @@ impl<'de> Deserialize<'de> for ContentMedia {
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
-                while let Some(PartMedia(part)) = seq.next_element()? {
+                let mut url_bytes = 0usize;
+                while let Some(PartMedia(part, bytes)) = seq.next_element()? {
                     counts.add(part);
+                    url_bytes = url_bytes.saturating_add(bytes);
                 }
-                Ok(ContentMedia(counts))
+                Ok(ContentMedia(counts, url_bytes))
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1822,6 +2031,7 @@ impl<'de> Deserialize<'de> for PartMedia {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
+                let mut url_bytes = 0usize;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "type" {
                         // Last `type` wins, as it does for the engine's parser.
@@ -1829,14 +2039,62 @@ impl<'de> Deserialize<'de> for PartMedia {
                         if let Some(part_type) = map.next_value::<Value>()?.as_str() {
                             counts.add_part(part_type);
                         }
+                    } else if key == "image_url" {
+                        url_bytes = map.next_value::<ImageUrlLen>()?.0;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(PartMedia(counts))
+                Ok(PartMedia(
+                    counts,
+                    if counts.images > 0 { url_bytes } else { 0 },
+                ))
             }
         }
         d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageUrlLen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <&RawValue>::deserialize(d)?;
+        let slice = raw.get();
+        if slice.starts_with('"') {
+            return Ok(ImageUrlLen(slice.len()));
+        }
+        if !slice.starts_with('{') {
+            return Ok(ImageUrlLen(0));
+        }
+        struct UrlObjVisitor;
+        impl<'de> serde::de::Visitor<'de> for UrlObjVisitor {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an image_url object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut len = 0usize;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "url" {
+                        let url_raw = map.next_value::<&RawValue>()?;
+                        if url_raw.get().starts_with('"') {
+                            len = url_raw.get().len();
+                        }
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(len)
+            }
+        }
+        let mut de = serde_json::Deserializer::from_str(slice);
+        let len = serde::Deserializer::deserialize_map(&mut de, UrlObjVisitor)
+            .map_err(serde::de::Error::custom)?;
+        Ok(ImageUrlLen(len))
     }
 }
 
@@ -2562,7 +2820,15 @@ mod tests {
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
+                prompt_token_count: 3,
                 rendered_from_chat,
+                source: if rendered_from_chat {
+                    TokenSource::RenderedChat {
+                        image_placeholders: 0,
+                    }
+                } else {
+                    TokenSource::ExtractedTextFallback
+                },
             });
             assert_eq!(
                 input_ids_forwarding(scope, value, tokens.as_ref()),
@@ -3258,5 +3524,128 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    #[test]
+    fn image_token_estimate_updates_exact_bucket_counts_and_keeps_heuristic_out_of_buckets() {
+        let mut req =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[20]);
+        req.output_tokens = Some(100);
+        req.expected_peak_sequence_tokens = Some(120);
+        req.tokens = Some(RequestTokens {
+            ids: vec![1; 20],
+            prompt_token_count: 20,
+            rendered_from_chat: false,
+            source: TokenSource::RenderedChat {
+                image_placeholders: 2,
+            },
+        });
+
+        // Initial heuristic estimate before prefetch (2 images, unknown dimensions):
+        // load accounting includes heuristic visual tokens, while bucket lengths stay on
+        // base text tokens so heuristic estimates never trigger hard bucket rejections.
+        let unknown = sglang_processor::UNKNOWN_IMAGE_TOKENS;
+        req.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 2 * unknown,
+            all_exact: false,
+        });
+        assert_eq!(req.input_token_count, 18 + 2 * unknown);
+        assert_eq!(req.sequence_token_count, 20);
+        assert_eq!(req.expected_peak_sequence_tokens, Some(120));
+        assert_eq!(req.prefix_query_tokens(), Some(20));
+
+        // Refined exact computation after prefetch resolves dimensions (200 + 800 = 1000):
+        // idempotently promotes both load accounting AND bucket lengths to the exact total.
+        req.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 1000,
+            all_exact: true,
+        });
+        assert_eq!(req.input_token_count, 1018);
+        assert_eq!(req.sequence_token_count, 1018);
+        assert_eq!(req.expected_peak_sequence_tokens, Some(1118));
+        assert_eq!(req.prefix_query_tokens(), Some(20));
+    }
+
+    #[test]
+    fn image_token_estimate_distinguishes_text_only_caller_ids_and_untokenized_base64() {
+        // Case 1: text-only fallback tokenization (`ExtractedTextFallback`)
+        // must not subtract `image_count` and must not inflate bucket lengths.
+        let mut text_only =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[5]);
+        text_only.tokens = Some(RequestTokens {
+            ids: vec![1; 5],
+            prompt_token_count: 5,
+            rendered_from_chat: false,
+            source: TokenSource::ExtractedTextFallback,
+        });
+        text_only.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 3,
+            estimated_tokens: 48,
+            all_exact: true,
+        });
+        assert_eq!(text_only.input_token_count, 5 + 48);
+        assert_eq!(text_only.sequence_token_count, 5);
+
+        // Case 1b: caller-supplied `input_ids` skips visual token addition
+        // (engine skips template & image extraction when `input_ids` is present).
+        let mut caller =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[3]);
+        caller.tokens = Some(RequestTokens {
+            ids: vec![1, 2, 3],
+            prompt_token_count: 3,
+            rendered_from_chat: false,
+            source: TokenSource::CallerInputIds,
+        });
+        caller.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 1,
+            estimated_tokens: 202,
+            all_exact: true,
+        });
+        assert_eq!(caller.input_token_count, 3);
+        assert_eq!(caller.sequence_token_count, 3);
+
+        // Case 2: untokenized (`tokens == None`) strips raw JSON `image_url`
+        // bytes (including JSON escapes like `\/` and `\u002b`) for both load
+        // and bucket length, and never injects heuristic visual tokens into
+        // `sequence_token_count`.
+        let small_body = Bytes::from(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,abc+/def"}}]}]}"#,
+        );
+        let escaped_body = Bytes::from(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image\/png;base64,abc\u002b\/def"}}]}]}"#,
+        );
+        let large_body = Bytes::from(format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{}"}}}}]}}]}}"#,
+            "A".repeat(50_000)
+        ));
+        let mut results = Vec::new();
+        for body in [&small_body, &escaped_body, &large_body] {
+            let fields = parse_routing_fields(body).unwrap();
+            let mut req = PreparedRequest::no_output(
+                CHAT_PATH,
+                ModelId("m".into()),
+                body.clone(),
+                &[estimate_prefill_tokens(body.len())],
+            );
+            req.raw_image_url_bytes = fields.image_url_bytes;
+            req.apply_image_token_estimate(RequestImageTokenEstimate {
+                image_count: 1,
+                estimated_tokens: 16,
+                all_exact: false,
+            });
+            results.push(req);
+        }
+        // Compact, JSON-escaped (`\/` + `\u002b`), and 50KB Base64 bodies all
+        // yield the exact same input and bucket token counts.
+        assert_eq!(results[0].input_token_count, results[1].input_token_count);
+        assert_eq!(results[0].input_token_count, results[2].input_token_count);
+        assert_eq!(
+            results[0].sequence_token_count,
+            results[2].sequence_token_count
+        );
+        assert!(results[2].input_token_count < 100);
+        assert!(results[2].sequence_token_count < results[2].input_token_count);
     }
 }

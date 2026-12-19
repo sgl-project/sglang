@@ -90,6 +90,10 @@ pub struct ServerInfo {
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
+    /// Effective runtime `--mm-process-config` reported by `/server_info`
+    /// (`Some({})` when confirmed unset, `None` when `/server_info` predates
+    /// the field or did not answer).
+    pub mm_process_config: Option<serde_json::Value>,
     pub server_info_missing: bool,
 }
 
@@ -235,6 +239,7 @@ impl WorkerIntrospector {
                         .map(|mb| mb.saturating_mul(1 << 20)),
                 }
             }),
+            mm_process_config: parsed.mm_process_config,
             server_info_missing,
         }
     }
@@ -593,6 +598,8 @@ struct ServerInfoBody {
     allow_private_media_hosts: Option<bool>,
     #[serde(default)]
     media_url_max_file_size_mb: Option<u64>,
+    #[serde(default)]
+    mm_process_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]

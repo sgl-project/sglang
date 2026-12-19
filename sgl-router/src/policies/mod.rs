@@ -37,6 +37,7 @@ pub struct SelectionContext<'a> {
     session_id: Option<&'a str>,
     candidate_range_id: &'a str,
     input_tokens: Option<u64>,
+    prefix_query_tokens: Option<u64>,
     request_tokens: Option<&'a [u32]>,
     cache_namespace: &'a CacheNamespace,
     external_prefix: Option<&'a PrefixLookupResult>,
@@ -55,6 +56,7 @@ impl<'a> SelectionContext<'a> {
             session_id: None,
             candidate_range_id: "global",
             input_tokens: None,
+            prefix_query_tokens: None,
             request_tokens: None,
             cache_namespace: CacheNamespace::NONE,
             external_prefix: None,
@@ -77,6 +79,7 @@ impl<'a> SelectionContext<'a> {
             session_id: None,
             candidate_range_id: "global",
             input_tokens: None,
+            prefix_query_tokens: None,
             request_tokens: None,
             cache_namespace: CacheNamespace::NONE,
             external_prefix: None,
@@ -114,6 +117,13 @@ impl<'a> SelectionContext<'a> {
     /// Attaches the request input token count.
     pub fn with_input_tokens(mut self, input_tokens: u64) -> Self {
         self.input_tokens = Some(input_tokens);
+        self
+    }
+
+    /// Attaches the token span actually hashed by prefix lookup when
+    /// `input_tokens` also includes unhashed media estimates.
+    pub fn with_prefix_query_tokens(mut self, prefix_query_tokens: Option<u64>) -> Self {
+        self.prefix_query_tokens = prefix_query_tokens;
         self
     }
 
@@ -173,6 +183,11 @@ impl<'a> SelectionContext<'a> {
     }
     pub fn input_tokens(&self) -> Option<u64> {
         self.input_tokens
+    }
+
+    /// Token span actually hashed by prefix lookup, if narrower than `input_tokens`.
+    pub fn prefix_query_tokens(&self) -> Option<u64> {
+        self.prefix_query_tokens
     }
 
     /// Returns ingress-computed routing tokens.

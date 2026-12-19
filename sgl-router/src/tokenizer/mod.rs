@@ -73,6 +73,9 @@ pub struct TokenizerRegistry {
     /// Per-model chat formatter, present only when the model's prompt format is
     /// known; models without one fall back to raw prompt-text tokenization.
     formatters: DashMap<String, Arc<ChatFormatterEntry>>,
+    /// Per-model vision token computation profile resolved once from checkpoint
+    /// configs via `sglang_processor::VisionProfile::from_configs`.
+    vision_profiles: DashMap<String, Arc<sglang_processor::VisionProfile>>,
     /// Resolved encode backend and L1 cache counters of the served model's tokenizer.
     stats: Arc<stats::TokenizerStats>,
     /// Special tokens the engine adds around a raw prompt; `None` if unknown.
@@ -125,6 +128,36 @@ pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String])
     tagged
 }
 
+/// Convert a prefix match length over `ids` (which may contain synthetic
+/// `[MEDIA_TAG_MARK, hash0, hash1]` routing tags injected by [`tag_images`])
+/// into the number of real prompt tokens matched.
+pub(crate) fn matched_prompt_tokens(ids: &[u32], prompt_len: Option<u64>, matched: u64) -> u64 {
+    if matched == 0 {
+        return 0;
+    }
+    let Some(prompt_len) = prompt_len else {
+        return matched;
+    };
+    if ids.len() as u64 <= prompt_len {
+        return matched.min(prompt_len);
+    }
+    if matched >= ids.len() as u64 {
+        return prompt_len;
+    }
+    let limit = (matched as usize).min(ids.len());
+    let mut real = 0u64;
+    let mut i = 0usize;
+    while i < limit {
+        if ids[i] == MEDIA_TAG_MARK {
+            i = i.saturating_add(MEDIA_TAG_LEN);
+        } else {
+            real += 1;
+            i += 1;
+        }
+    }
+    real.min(prompt_len)
+}
+
 /// An image's identity tag: [`MEDIA_TAG_MARK`], then the leading bytes of its
 /// source's SHA-256, as a URL or data URL is the identity the engine's own
 /// image hash follows.
@@ -136,6 +169,29 @@ fn media_tag(source: &str) -> [u32; MEDIA_TAG_LEN] {
         *word = u32::from_be_bytes(digest[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
     }
     tag
+}
+
+/// Resolve a single-token media placeholder string to its token ID across all
+/// tokenizer backends (including backends such as tiktoken-rs that do not
+/// implement `token_to_id`).
+pub(crate) fn resolve_media_token_id(tokenizer: &Tokenizer, placeholder: &str) -> Option<u32> {
+    if let Ok(Some(id)) = tokenizer.token_to_id(placeholder) {
+        return Some(id);
+    }
+    let encoding = tokenizer
+        .encode_segments(&[EncodeSegment::control(placeholder)])
+        .ok()?;
+    let [id] = encoding.token_ids() else {
+        return None;
+    };
+    let is_special = match tokenizer.special_token_ids() {
+        Ok(specials) => specials.contains(id),
+        Err(_) => tokenizer
+            .encode_segments(&[EncodeSegment::ordinary(placeholder)])
+            .ok()
+            .is_some_and(|plain| plain.token_ids() != [*id]),
+    };
+    is_special.then_some(*id)
 }
 
 /// Ids of [`MEDIA_TOKENS`] declared by a `tokenizer.json`.
@@ -222,12 +278,17 @@ impl TokenizerRegistry {
                 pieces: TokenPieces::from_tokenizer_json(&json),
             }));
         }
+        let config_json = files.json("config.json").ok().flatten();
+        let preprocessor_json = files.json("preprocessor_config.json").ok().flatten();
+        let vision_profile = sglang_processor::VisionProfile::from_configs(
+            config_json.as_ref(),
+            preprocessor_json.as_ref(),
+            None,
+        );
+        me.vision_profiles
+            .insert(m.id.clone(), Arc::new(vision_profile));
         me.chat_model = ChatModel {
-            context_length: files
-                .json("config.json")
-                .ok()
-                .flatten()
-                .map(|config| context_length(&config)),
+            context_length: config_json.as_ref().map(context_length),
             generation_config: files
                 .json("generation_config.json")
                 .ok()
@@ -273,6 +334,15 @@ impl TokenizerRegistry {
                     let model = ChatModel::for_formatter(processor);
                     me.chat_model.chat_encoding_spec = model.chat_encoding_spec;
                     me.chat_model.deepseek = model.deepseek;
+                    if let Some(token) = processor.media_placeholders().image {
+                        if let Some(tokenizer) = me.get(&m.id) {
+                            if let Some(id) = resolve_media_token_id(&tokenizer, token) {
+                                if !me.media_token_ids.contains(&id) {
+                                    me.media_token_ids.push(id);
+                                }
+                            }
+                        }
+                    }
                 }
                 me.formatters
                     .insert(m.id.clone(), Arc::new(ChatFormatterEntry::new(formatter)));
@@ -362,6 +432,16 @@ impl TokenizerRegistry {
         self.formatters.contains_key(model_id)
     }
 
+    /// Per-model vision token computation profile resolved at load time,
+    /// falling back to [`sglang_processor::VisionProfile::Generic`] when
+    /// checkpoint configs are unavailable.
+    pub fn vision_profile(&self, model_id: &str) -> Arc<sglang_processor::VisionProfile> {
+        self.vision_profiles
+            .get(model_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .unwrap_or_else(|| Arc::new(sglang_processor::VisionProfile::Generic))
+    }
+
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).
     pub fn is_minimax_m31(&self, model_id: &str) -> bool {
         self.formatters
@@ -397,17 +477,30 @@ impl TokenizerRegistry {
         routing: bool,
         mistral_common: bool,
     ) -> Option<Vec<u32>> {
+        self.encode_chat_for_worker_with_media(model_id, request, routing, mistral_common)
+            .map(|encoded| encoded.ids)
+    }
+
+    pub(crate) fn encode_chat_for_worker_with_media(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Option<chat_formatter::EncodedChat> {
         crate::off_worker::run(|| {
             // Clone the Arc and drop the DashMap guard before the CPU-bound
             // render+encode (mirrors `get`), so no shard read-lock is held across it.
             let entry = Arc::clone(&*self.formatters.get(model_id)?);
             let tokenizer = self.get(model_id)?;
-            let ids =
-                entry
-                    .formatter
-                    .encode_for_worker(&tokenizer, request, routing, mistral_common);
-            match ids {
-                Ok(ids) if !ids.is_empty() => Some(ids),
+            let encoded = entry.formatter.encode_for_worker_with_media(
+                &tokenizer,
+                request,
+                routing,
+                mistral_common,
+            );
+            match encoded {
+                Ok(encoded) if !encoded.ids.is_empty() => Some(encoded),
                 Ok(_) => {
                     entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
                     None
@@ -451,11 +544,65 @@ impl TokenizerRegistry {
 }
 
 #[cfg(test)]
+#[path = "../../tests/fixtures/kimi_k3.rs"]
+mod kimi_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
     use crate::config::PolicyKind;
+
+    #[test]
+    fn media_placeholder_resolution_on_both_tiktoken_backends() {
+        use crate::config::{TokenizerBackend, TokenizerConfig};
+        let dir = kimi_fixture::tokenizer();
+        let path = dir.path().join("tiktoken.model");
+        for backend in [TokenizerBackend::Hf, TokenizerBackend::Fast] {
+            let cfg = TokenizerConfig {
+                backend,
+                l1_cache_mb: 0,
+            };
+            let (tokenizer, _) = adapter::load_with(path.to_str().unwrap(), cfg).unwrap();
+            // The fixture declares one special token with this spelling.
+            assert_eq!(
+                resolve_media_token_id(&tokenizer, "<|media_pad|>"),
+                Some(329),
+                "{backend:?}"
+            );
+            assert_eq!(
+                resolve_media_token_id(&tokenizer, "<|not_a_placeholder|>"),
+                None,
+                "{backend:?}"
+            );
+            if matches!(backend, TokenizerBackend::Hf) {
+                // The fallback must reject ordinary text even if it encodes to one ID.
+                assert_eq!(resolve_media_token_id(&tokenizer, "a"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn matched_prompt_tokens_strips_synthetic_media_tags() {
+        let prompt = vec![10, 99, 20, 99, 30];
+        let tagged = tag_images(prompt.clone(), &[99], &["a".into(), "b".into()]);
+        assert_eq!(tagged.len(), prompt.len() + 2 * MEDIA_TAG_LEN);
+        // Full match returns exact prompt length (5).
+        assert_eq!(
+            matched_prompt_tokens(&tagged, Some(5), tagged.len() as u64),
+            5
+        );
+        // Prefix ending right after first image's tag: [10, 99, MARK, h0, h1] -> 2 real tokens.
+        assert_eq!(
+            matched_prompt_tokens(&tagged, Some(5), (2 + MEDIA_TAG_LEN) as u64),
+            2
+        );
+        // Prefix ending mid-tag still counts only the 2 real tokens before MARK.
+        assert_eq!(matched_prompt_tokens(&tagged, Some(5), 4), 2);
+        // Pure text (no tags) passes through directly.
+        assert_eq!(matched_prompt_tokens(&prompt, Some(5), 3), 3);
+    }
 
     fn cfg() -> crate::config::Config {
         crate::config::Config {
