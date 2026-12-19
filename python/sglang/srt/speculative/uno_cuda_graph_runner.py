@@ -125,6 +125,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         forward,
         variant_label=None,
         attention_variant=None,
+        backend_attention_variant=None,
     ):
         if self._tree_draft_mode:
             self._lora_state.capture_draft(size)
@@ -134,6 +135,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
                     forward,
                     None,
                     attention_variant,
+                    backend_attention_variant,
                 )
             finally:
                 self._lora_state.reset()
@@ -146,6 +148,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
                     forward,
                     None,
                     attention_variant,
+                    backend_attention_variant,
                 )
             finally:
                 self.model_runner.lora_manager.reset_lora_batch()
@@ -162,6 +165,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
             forward,
             variant_label,
             attention_variant,
+            backend_attention_variant,
         )
         self._lora_state.reset()
 
