@@ -53,7 +53,7 @@ impl fmt::Debug for CacheSource {
 }
 
 impl CacheSource {
-    async fn lookup(
+    pub(crate) async fn lookup(
         &self,
         tokens: Option<&[u32]>,
         namespace: &CacheNamespace,
@@ -228,20 +228,13 @@ impl CacheAwarePolicy {
             .iter()
             .filter_map(|engine| {
                 let uncached_tokens = *uncached.get(engine.url.as_str())?;
-                let matched = input - uncached_tokens;
-                let ratio = matched as f64 / input.max(1) as f64;
-                let hit = matched > 0
-                    && (media_winners.contains(&engine.url)
-                        || config
-                            .cache_affinity_min_matched_tokens
-                            .is_none_or(|min| matched >= min))
-                    && config
-                        .cache_affinity_min_match_ratio
-                        .is_none_or(|min| ratio >= min);
-                hit.then_some(Candidate {
-                    engine,
-                    uncached_tokens,
-                })
+                let matched = input.saturating_sub(uncached_tokens);
+                config
+                    .is_cache_hit(input, matched, media_winners.contains(&engine.url))
+                    .then_some(Candidate {
+                        engine,
+                        uncached_tokens,
+                    })
             })
             .collect();
         let proportional = (config.cache_candidate_ratio * engines.len() as f64).ceil() as usize;
