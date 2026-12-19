@@ -50,8 +50,8 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     build_dcp_token_transfer_plan,
+    contiguous_units,
     dcp_pack_windows,
-    group_concurrent_contiguous,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -61,7 +61,6 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
     copy_ranges,
-    group_units,
 )
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
@@ -168,9 +167,7 @@ def _dcp_entry_copies(
     dst_token_indices: npt.NDArray[np.int64],
 ) -> List[Copy]:
     """Each (key, offset) source copied token by token over shared token groups."""
-    units = group_units(
-        *group_concurrent_contiguous(src_token_indices, dst_token_indices)
-    )
+    units = contiguous_units(src_token_indices, dst_token_indices)
     return [
         Copy(
             src=src,
@@ -2312,9 +2309,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if not layers_params:
             return []
 
-        units = group_units(
-            *group_concurrent_contiguous(prefill_data_indices, dst_data_indices)
-        )
+        units = contiguous_units(prefill_data_indices, dst_data_indices)
         copies = [
             Copy(
                 src=src_keys[src_entry],
