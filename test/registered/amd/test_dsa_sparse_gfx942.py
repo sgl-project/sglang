@@ -73,7 +73,7 @@ class TestDsaSparseGfx942(CustomTestCase):
 
     def test_bit_identical_to_tilelang(self):
         for h in D.TABLES:
-            for b in (1, 2, 9, 10, 16, 33, 64):
+            for b in (1, 2, 9, 10, 16, 27, 28, 33, 64):
                 for short in (False, True):
                     q, pages = _q(b, h), _pages(b, 100 * b + h + short, short)
                     ref = tilelang_sparse_fwd(q, self.kv, _padded(pages), SM, DV)

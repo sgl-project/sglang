@@ -11,12 +11,16 @@ from sglang.srt.environ import envs
 
 _CO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsa_sparse_gfx942.co")
 _DV, _W, _NI, _SM, _MAX_B, _COMB_LDS = 512, 2112, 33, 0.0625, 64, 528
-# Heads per GPU -> ((largest token count, kernel, dynamic LDS bytes), ...), combine kernel.
+# Heads per GPU -> ((max tokens, kernel, LDS bytes, combine kernel, blocks/head), ...)
 TABLES = {
-    8: (((9, "ds_part_v1q", 41216), (64, "ds_part_v4q", 16640)), "ds_comb_v"),
+    8: (
+        (9, "ds_part_v1q", 41216, "ds_comb_v", 1),
+        (64, "ds_part_v4q", 16640, "ds_comb_v", 1),
+    ),
     16: (
-        ((9, "ds_part_v1q_h16", 41216), (64, "ds_part_v4q_h16", 16640)),
-        "ds_comb_v_h16",
+        (9, "ds_part_v1q_h16_pbd", 41216, "ds_comb_v_h16_c2f", 4),
+        (27, "ds_part_v4q_h16_pbd_pfq", 9216, "ds_comb_v_h16_c2f", 4),
+        (64, "ds_part_v4q_h16_pbd_pfq", 9216, "ds_comb_v_h16", 1),
     ),
 }
 _fns = {}
@@ -36,8 +40,8 @@ def _kernels(device):
                 lib.hipModuleLoad(ctypes.byref(mod), _CO.encode()), "hipModuleLoad"
             )
             fns = {}
-            for parts, comb in TABLES.values():
-                for name in [p[1] for p in parts] + [comb]:
+            for rows in TABLES.values():
+                for name in {n for r in rows for n in (r[1], r[3])}:
                     fn = ctypes.c_void_p()
                     check_hip(
                         lib.hipModuleGetFunction(ctypes.byref(fn), mod, name.encode()),
@@ -104,8 +108,7 @@ def try_sparse_decode(q, kv, indices, sm_scale, d_v=512):
     if not fns:
         return None
     B, H = q.shape[0], q.shape[1]
-    parts, comb = TABLES[H]
-    name, lds = next((n, s) for bound, n, s in parts if B <= bound)
+    name, lds, comb, cmul = next(r[1:] for r in TABLES[H] if B <= r[0])
     po = q.new_empty(1, B, _NI, H, _DV)
     pl = torch.empty(1, B, _NI, H, dtype=torch.float32, device=q.device)
     out = q.new_empty(1, B, H, _DV)
@@ -129,7 +132,7 @@ def try_sparse_decode(q, kv, indices, sm_scale, d_v=512):
     )
     _launch(
         fns[comb],
-        (B * H, 1),
+        (B * H * cmul, 1),
         64,
         _COMB_LDS,
         [P(out.data_ptr()), P(pl.data_ptr()), P(po.data_ptr()), Int(B)],
