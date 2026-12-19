@@ -563,6 +563,8 @@ for _fn in ("hc_fused_mix", "hc_apply_inject"):
     register_op(
         f"gemm.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module="hc_fused_flydsl"
     )
+for _fn in ("hc_seam", "hc_gated_combine"):
+    register_op(f"gemm.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module="hc_seam")
 del _fn
 register_op(
     "gemm.w8a8_block_fp8_matmul_triton",

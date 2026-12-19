@@ -369,6 +369,12 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # ROCm gfx950: run each Qwen4 hyper-connection boundary of a batch of
+    # MIN..MAX rows as one fused Triton seam (combine + norm + low-rank mix).
+    # Validated up to 193 rows; the kernel accepts up to 256.
+    SGLANG_ENABLE_QWEN4_HC_SEAM = EnvBool(False)
+    SGLANG_QWEN4_HC_SEAM_MIN_ROWS = EnvInt(1)
+    SGLANG_QWEN4_HC_SEAM_MAX_ROWS = EnvInt(193)
     # Qwen4 on SM120: fold each gated hyper-connection combine into the next
     # stage's mix for 1..16 rows (decode and speculative verify).
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
