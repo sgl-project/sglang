@@ -13,11 +13,12 @@
 # ==============================================================================
 """Constrained decoding with xgrammar backend."""
 
+import copy
 import dataclasses
 import json
 import logging
 from threading import Lock
-from typing import Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import msgspec
 import torch
@@ -492,8 +493,151 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             )
 
     @staticmethod
+    def _sanitize_xml_unquoted_string_schema(
+        schema: Any,
+        *,
+        defs: Optional[Dict[str, Any]] = None,
+        recursive_xml: bool = False,
+        at_xml_value: bool = False,
+        visited: Optional[set[int]] = None,
+        active_refs: frozenset[str] = frozenset(),
+    ) -> None:
+        """Strip minLength/maxLength on unquoted XML parameter string schemas.
+
+        In XML structural-tag styles (e.g. ``deepseek_v4_1_xml``, ``deepseek_xml``,
+        ``qwen_xml``), top-level plain string properties are emitted unquoted and
+        delimited by ``</...parameter>``. XGrammar compiles unconstrained XML strings
+        via ``TagDispatch(excludes=("</..."))``, which splits cleanly across bridged
+        BPE tokens such as ``"。</"``, whereas ``minLength``/``maxLength`` forces a
+        ``[\\0-\\U0010ffff]{min,max}`` rule without tag exclusion that swallows closing
+        tags and dead-ends into an all-zero bitmask when ``127 <= len <= maxLength-20``.
+        """
+        if not isinstance(schema, dict):
+            return
+        if visited is None:
+            visited = set()
+        schema_id = id(schema)
+        if schema_id in visited:
+            return
+        visited.add(schema_id)
+
+        if defs is None:
+            defs = {}
+            for defs_key in ("$defs", "definitions"):
+                raw_defs = schema.get(defs_key)
+                if isinstance(raw_defs, dict):
+                    defs.update(raw_defs)
+
+        def _resolve_local_ref(
+            node: Dict[str, Any], cur_active_refs: frozenset[str]
+        ) -> Optional[tuple[str, Dict[str, Any]]]:
+            ref = node.get("$ref")
+            if not isinstance(ref, str) or ref in cur_active_refs:
+                return None
+            for prefix in ("#/$defs/", "#/definitions/"):
+                if ref.startswith(prefix):
+                    target = defs.get(ref[len(prefix) :])
+                    if isinstance(target, dict):
+                        inlined = copy.deepcopy(target)
+                        for key, val in node.items():
+                            if key != "$ref":
+                                inlined[key] = copy.deepcopy(val)
+                        return ref, inlined
+            return None
+
+        while True:
+            resolved = _resolve_local_ref(schema, active_refs)
+            if resolved is None:
+                break
+            ref, inlined = resolved
+            schema.clear()
+            schema.update(inlined)
+            active_refs = active_refs | {ref}
+
+        if not at_xml_value:
+            props = schema.get("properties")
+            if isinstance(props, dict):
+                for prop_name, prop_schema in list(props.items()):
+                    prop_active_refs = active_refs
+                    if isinstance(prop_schema, dict):
+                        resolved = _resolve_local_ref(prop_schema, prop_active_refs)
+                        if resolved is not None:
+                            ref, inlined = resolved
+                            props[prop_name] = inlined
+                            prop_schema = inlined
+                            prop_active_refs = prop_active_refs | {ref}
+                    XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
+                        prop_schema,
+                        defs=defs,
+                        recursive_xml=recursive_xml,
+                        at_xml_value=True,
+                        visited=visited,
+                        active_refs=prop_active_refs,
+                    )
+            for comb in ("anyOf", "oneOf", "allOf"):
+                branches = schema.get(comb)
+                if isinstance(branches, list):
+                    for idx, branch in enumerate(branches):
+                        branch_active_refs = active_refs
+                        if isinstance(branch, dict):
+                            resolved = _resolve_local_ref(branch, branch_active_refs)
+                            if resolved is not None:
+                                ref, inlined = resolved
+                                branches[idx] = inlined
+                                branch = inlined
+                                branch_active_refs = branch_active_refs | {ref}
+                        XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
+                            branch,
+                            defs=defs,
+                            recursive_xml=recursive_xml,
+                            at_xml_value=False,
+                            visited=visited,
+                            active_refs=branch_active_refs,
+                        )
+            return
+
+        typ = schema.get("type")
+        allows_string = typ == "string" or (isinstance(typ, list) and "string" in typ)
+        if allows_string and not any(
+            key in schema for key in ("pattern", "format", "enum", "const")
+        ):
+            schema.pop("minLength", None)
+            schema.pop("maxLength", None)
+
+        for comb in ("anyOf", "oneOf", "allOf"):
+            branches = schema.get(comb)
+            if isinstance(branches, list):
+                for idx, branch in enumerate(branches):
+                    branch_active_refs = active_refs
+                    if isinstance(branch, dict):
+                        resolved = _resolve_local_ref(branch, branch_active_refs)
+                        if resolved is not None:
+                            ref, inlined = resolved
+                            branches[idx] = inlined
+                            branch = inlined
+                            branch_active_refs = branch_active_refs | {ref}
+                    XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
+                        branch,
+                        defs=defs,
+                        recursive_xml=recursive_xml,
+                        at_xml_value=True,
+                        visited=visited,
+                        active_refs=branch_active_refs,
+                    )
+
+        if recursive_xml and isinstance(schema.get("properties"), dict):
+            XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
+                schema,
+                defs=defs,
+                recursive_xml=recursive_xml,
+                at_xml_value=False,
+                visited=visited - {schema_id},
+                active_refs=active_refs,
+            )
+
+    @staticmethod
     def _sanitize_structural_format(structural_format):
-        """Recursively replace missing json_schema fields with an empty schema."""
+        """Recursively replace missing json_schema fields and sanitize XML string bounds."""
         if not isinstance(structural_format, dict):
             return
 
@@ -501,6 +645,18 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         if fmt_type in {"json_schema", "qwen_xml_parameter"}:
             if structural_format.get("json_schema") is None:
                 structural_format["json_schema"] = {}
+            elif fmt_type == "qwen_xml_parameter":
+                XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
+                    structural_format["json_schema"],
+                    at_xml_value=True,
+                )
+            else:
+                style = structural_format.get("style", "json")
+                if isinstance(style, str) and style != "json":
+                    XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
+                        structural_format["json_schema"],
+                        recursive_xml=(style == "minimax_m3_xml"),
+                    )
 
         if fmt_type == "tag":
             XGrammarGrammarBackend._sanitize_structural_format(
