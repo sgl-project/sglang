@@ -66,6 +66,8 @@ class _FakeListener:
         metrics_delay=0.0,
         serves_metrics=False,
         stream_barrier=None,
+        unfinished_index=None,
+        send_done=True,
     ):
         self.first_chunk_delay = first_chunk_delay
         self.chunk_delay = chunk_delay
@@ -126,7 +128,7 @@ class _FakeListener:
                 try:
                     for step in range(1, max(lengths) + 1):
                         for index, n in enumerate(lengths):
-                            if step > n:
+                            if step > n or (index == unfinished_index and step == n):
                                 continue
                             finish = {"type": "length"} if step == n else None
                             chunk = {
@@ -144,7 +146,8 @@ class _FakeListener:
                         self.wfile.write(b": " + b"x" * 508 + b"\n\n")
                         self.wfile.flush()
                         time.sleep(listener.chunk_delay)
-                    self.wfile.write(b"data: [DONE]\n\n")
+                    if send_done:
+                        self.wfile.write(b"data: [DONE]\n\n")
                     listener.completed_streams += 1
                     count(body)
                 except (BrokenPipeError, ConnectionResetError):
@@ -314,6 +317,23 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual(self.recorders[0].tokens_by_index, [1, 2, 3, 4, 5])
         self.assertEqual(result.total_output_tokens, 15)
         self.assertEqual(result.cache_hit_rate, 0.5)
+
+    def test_stream_ending_after_all_rows_start_needs_each_finish(self):
+        """Do not report benchmark metrics if any started row missed its finish."""
+        for send_done in (False, True):
+            with self.subTest(send_done=send_done):
+                base = self._listener(unfinished_index=1, send_done=send_done)
+                base.server_info = _server_info([])
+                with self.assertRaisesRegex(
+                    RuntimeError, r"Stream ended before request indices \[1\] finished"
+                ):
+                    self._run(base)
+
+    def test_terminal_rows_are_enough_if_done_sentinel_is_absent(self):
+        base = self._listener(send_done=False)
+        base.server_info = _server_info([])
+        (result,) = self._run(base)
+        self.assertEqual(result.total_output_tokens, 15)
 
     def test_dataset_uses_the_parsed_seed(self):
         made = []
