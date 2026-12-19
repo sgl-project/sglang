@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.spec import KernelBackend
 
 # Configs
 from sglang.srt.configs.model_config import (
@@ -85,6 +86,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
     resolve_linear_parallel_group,
 )
+from sglang.srt.layers.mis_score_positions import mis_score_positions
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
@@ -108,7 +110,10 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
-from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.radix_linear_attention import (
+    MISGatedOutput,
+    RadixLinearAttention,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
@@ -120,7 +125,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -138,6 +147,7 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -1089,12 +1099,32 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        mis_gated_output = None
+        if (
+            self.config.model_type == "qwen3_5_text"
+            and self.config.hidden_size == 1024
+            and use_strided_prefill_z
+            and z is not None
+            and z.dtype == torch.float16
+            and z.shape[1:] == (16, 128)
+            and self.norm.norm_before_gate
+            and self.norm.group_size is None
+            and self.norm.bias is None
+            and self.norm.activation in ("swish", "silu")
+            and forward_batch.global_num_token_non_padded_cpu in (None, z.shape[0])
+            and _uses_flashinfer_mis(forward_batch)
+        ):
+            mis_gated_output = MISGatedOutput(z, self.norm.weight, self.norm.eps)
+
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            mis_gated_output=mis_gated_output,
         )
+        if mis_gated_output is not None:
+            return self.out_proj(attn_result.squeeze(0).flatten(1))[0]
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
                 raise RuntimeError(
@@ -1145,6 +1175,51 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return output
 
 
+def _use_hopper_mis_mlp(config: Qwen3_5TextConfig, is_nextn: bool) -> bool:
+    exec_config = get_exec()
+    return (
+        exec_config.features.enable_mis
+        and not exec_config.deterministic.enable_deterministic_inference
+        and not is_nextn
+        and config.model_type == "qwen3_5_text"
+        and config.hidden_size == 1024
+        and config.intermediate_size == 3584
+        and get_parallel().tp_size == 1
+        and _is_cuda
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
+
+
+def _uses_flashinfer_mis(forward_batch: ForwardBatch) -> bool:
+    if (
+        not forward_batch.is_prefill_only
+        or forward_batch.multi_item_delimiter_indices is None
+        or is_in_prefill_graph_scope()
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return False
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    backend = get_attn_backend()
+    return (
+        isinstance(backend, HybridLinearAttnBackend)
+        and isinstance(backend.linear_attn_backend, GDNAttnBackend)
+        and backend.linear_attn_backend.mis_uses_flashinfer
+        and backend.linear_attn_backend.mis_metadata is not None
+        and backend.linear_attn_backend.prefill_graph_metadata is None
+    )
+
+
+def _mis_gemm_backend(forward_batch: ForwardBatch) -> KernelBackend:
+    if _uses_flashinfer_mis(forward_batch):
+        return KernelBackend.CUTE_DSL
+    return KernelBackend.TRITON
+
+
 class Qwen3_5LinearDecoderLayer(nn.Module):
     """Qwen3.5 Decoder Layer with Linear Attention (GatedDeltaNet)."""
 
@@ -1163,6 +1238,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         self.layer_id = layer_id
+        self._use_hopper_mis_mlp = _use_hopper_mis_mlp(config, is_nextn)
 
         self.linear_attn = Qwen3_5GatedDeltaNet(
             config, layer_id, quant_config, alt_stream, prefix
@@ -1255,6 +1331,17 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                     forward_batch,
                     defer_finalize=ffn_exit.defer_moe_finalize,
                 )
+            elif (
+                self._use_hopper_mis_mlp
+                and type(self.mlp) is Qwen2MoeMLP
+                and forward_batch.is_prefill_only
+                and forward_batch.multi_item_delimiter_indices is not None
+            ):
+                hidden_states = self.mlp(
+                    hidden_states,
+                    mis_gemm_backend=_mis_gemm_backend(forward_batch),
+                    mis_score_rows=kwargs.get("mis_score_rows"),
+                )
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states)
@@ -1303,6 +1390,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
+        self._use_hopper_mis_mlp = _use_hopper_mis_mlp(config, is_nextn)
         self.attn_tp_rank = get_parallel().attn_tp_rank
         self.attn_tp_size = get_parallel().attn_tp_size
         self.refreshes_rope_cos_sin = _refreshes_rope_cos_sin(
@@ -1733,6 +1821,17 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                     forward_batch,
                     defer_finalize=ffn_exit.defer_moe_finalize,
                 )
+            elif (
+                self._use_hopper_mis_mlp
+                and type(self.mlp) is Qwen2MoeMLP
+                and forward_batch.is_prefill_only
+                and forward_batch.multi_item_delimiter_indices is not None
+            ):
+                hidden_states = self.mlp(
+                    hidden_states,
+                    mis_gemm_backend=_mis_gemm_backend(forward_batch),
+                    mis_score_rows=kwargs.get("mis_score_rows"),
+                )
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states)
@@ -1987,6 +2086,8 @@ class Qwen3_5ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
+        *,
+        mis_logits_only: bool = False,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         if (
             self.flashinfer_mnnvl_cutedsl_fusion is not None
@@ -2011,6 +2112,34 @@ class Qwen3_5ForCausalLM(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
+        mis_score_rows = None
+        delimiters = forward_batch.multi_item_delimiter_indices
+        if (
+            mis_logits_only
+            and delimiters is not None
+            and forward_batch.token_indices_to_pool is None
+            and forward_batch.capture_hidden_mode in (None, CaptureHiddenMode.NULL)
+            and not self.layers_to_capture
+            and self.pp_group.world_size == 1
+            and self.config.model_type == "qwen3_5_text"
+            and self.hidden_size == 1024
+            and self.config.intermediate_size == 3584
+            and get_parallel().tp_size == 1
+            and get_parallel().dp_size == 1
+            and not get_lora().enable_lora
+            and hidden_states.dtype == torch.float16
+            and input_ids.numel() > 0
+            and forward_batch.global_num_token_non_padded_cpu
+            in (None, input_ids.numel())
+            and _uses_flashinfer_mis(forward_batch)
+        ):
+            mis_score_rows = (
+                mis_score_positions(delimiters, forward_batch.extend_seq_lens_cpu)
+                .remainder(input_ids.numel())
+                .unique()
+                .to(input_ids.device, non_blocking=True)
+            )
+
         aux_hidden_states = AuxHiddenStateList()
         # Pass through decoder layers
         for layer_idx in range(self.start_layer, self.end_layer):
@@ -2025,6 +2154,12 @@ class Qwen3_5ForCausalLM(nn.Module):
                     captured_last_layer_outputs=aux_hidden_states
                     if getattr(layer, "_is_layer_to_capture", False)
                     else None,
+                    **(
+                        {"mis_score_rows": mis_score_rows}
+                        if mis_score_rows is not None
+                        and layer_idx == self.end_layer - 1
+                        else {}
+                    ),
                 )
 
             # Process deepstack embeddings if provided

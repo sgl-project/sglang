@@ -298,8 +298,14 @@ _FP8_SCALED_MM = register_fused_op(Fp8ScaledMMOp(), __name__, "_FP8_SCALED_MM")
 register_op(
     "gemm.dual_gemm_swiglu",
     KernelBackend.CUTE_DSL,
-    spec.CUDA_SM10X,
+    spec.CUDA_SM10X | spec.CUDA_SM90_ONLY,
     module="cutedsl_dual_gemm",
+)
+register_op(
+    "gemm.dual_gemm_swiglu",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="triton_dual_gemm_swiglu",
 )
 # Same contract as gemm.dual_gemm_swiglu; a separate op because the registry holds one spec per (op, backend).
 register_op("gemm.quack_swiglu_gemm", KernelBackend.CUTE_DSL, _SM120)
@@ -383,11 +389,11 @@ def dual_gemm_swiglu_fp8(
 def dual_gemm_swiglu(
     x: torch.Tensor,
     gate_up_weight: torch.Tensor,
+    *,
+    backend: KernelBackend = KernelBackend.CUTE_DSL,
 ) -> torch.Tensor:
     """Fuse BF16/FP16 gate/up projections followed by SwiGLU."""
-    return get_kernel("gemm.dual_gemm_swiglu", KernelBackend.CUTE_DSL)(
-        x, gate_up_weight
-    )
+    return get_kernel("gemm.dual_gemm_swiglu", backend)(x, gate_up_weight)
 
 
 def dual_gemm_swiglu_quack(

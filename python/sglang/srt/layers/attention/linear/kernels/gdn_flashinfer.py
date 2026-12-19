@@ -32,6 +32,7 @@ from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+    from sglang.srt.layers.radix_linear_attention import MISGatedOutput
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
@@ -544,8 +545,38 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
+        out: Optional[torch.Tensor] = None,
+        output_indices: Optional[torch.Tensor] = None,
+        mis_final_state_indices: Optional[torch.Tensor] = None,
+        mis_max_seq_len: Optional[int] = None,
+        mis_gated_output: Optional[MISGatedOutput] = None,
+        use_qk_l2norm_in_kernel: bool = False,
         **kwargs,
     ) -> tuple:
+        if mis_final_state_indices is not None:
+            if out is None or output_indices is None or mis_max_seq_len is None:
+                raise ValueError(
+                    "FlashInfer GDN MIS requires mapped output and lengths"
+                )
+            return self._extend_mis(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                ssm_states=ssm_states,
+                state_indices=cache_indices,
+                cu_seqlens=query_start_loc,
+                final_state_indices=mis_final_state_indices,
+                max_seq_len=mis_max_seq_len,
+                out=out,
+                output_indices=output_indices,
+                normalize_qk=use_qk_l2norm_in_kernel,
+                gated_output=mis_gated_output,
+            )
+        if out is not None or output_indices is not None or mis_max_seq_len is not None:
+            raise ValueError("FlashInfer mapped GDN output requires MIS state routing")
+
         from sglang.kernels.ops.attention.fla.l2norm import (
             gdn_prefill_qkv_prepare_fwd,
         )
@@ -623,6 +654,61 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
         h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
         return core_attn_out, None, h
+
+    def _extend_mis(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        ssm_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        final_state_indices: torch.Tensor,
+        max_seq_len: int,
+        out: torch.Tensor,
+        output_indices: torch.Tensor,
+        normalize_qk: bool,
+        gated_output: Optional[MISGatedOutput],
+    ) -> tuple:
+        # Items read their query's shared slot. A negative final index suppresses
+        # the store, even when several items read the same slot concurrently.
+        result, _ = self._prefill_fn(
+            q=q[0],
+            k=k[0],
+            v=v[0],
+            g=g[0],
+            beta=beta[0],
+            gate_domain="log",
+            initial_state=ssm_states,
+            output_state=ssm_states,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=normalize_qk,
+            state_indices=state_indices,
+            output_state_indices=final_state_indices,
+            max_seqlen=max_seq_len,
+            use_cp=False,
+            backend="flashinfer",
+        )
+        if gated_output is None:
+            out[0].index_copy_(0, output_indices, result)
+        else:
+            from sglang.kernels.ops.layernorm.mapped_gated_rmsnorm import (
+                mapped_gated_rmsnorm,
+            )
+
+            mapped_gated_rmsnorm(
+                result,
+                output_indices,
+                gated_output.gates,
+                gated_output.weight,
+                gated_output.eps,
+                out[0],
+            )
+        return out, None, None
 
     def _prefill_state_dtype(self, pool_state_dtype: torch.dtype) -> torch.dtype:
         if self._prefill_needs_fp32_state:

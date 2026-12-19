@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.layers.mis_score_positions import mis_score_positions
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -49,6 +50,11 @@ def _run(fb, enable_mis=True):
 
 
 class TestMISMetadataBuild(CustomTestCase):
+    def test_score_rows_for_ragged_batch_with_empty_query(self):
+        delimiters = [torch.tensor([0, 1, 5]), torch.tensor([2, 5])]
+        rows = mis_score_positions(delimiters, [6, 8])
+        self.assertEqual(rows.tolist(), [-1, 0, 4, 7, 10])
+
     def test_single_sequence(self):
         # Docstring Case 1: query of 7 tokens then 3 single-token items, each
         # preceded by a delimiter at indices 7, 9, 11, 13 (seq len 14).
@@ -136,6 +142,24 @@ class TestMISMetadataBuild(CustomTestCase):
             fb.positions.tolist(),
             [0, 0, 0, 0, 0, 0, 0, 11, 12, 11, 12, 11, 12, 11],
         )
+
+    def test_consecutive_delimiters_with_padding_and_cached_prefix(self):
+        fb = _build(
+            [torch.tensor([0, 1, 4]), torch.tensor([2, 4])],
+            10,
+            seq_lens=[5, 5],
+            prefix_lens=[0, 7],
+        )
+        fb.positions.fill_(99)
+        p = _run(fb)
+
+        self.assertEqual(p.prefix_len_ptr.tolist(), [0, 9])
+        self.assertEqual(p.token_pos_in_items_len, 5)
+        self.assertEqual(
+            p.token_pos_in_items_ptr.tolist(), [0, 0, 1, 2, 0, 0, 1, 0, 0, 0]
+        )
+        self.assertEqual(p.max_item_len_ptr.tolist(), [2, 1])
+        self.assertEqual(fb.positions.tolist(), [-1, -1, 0, 1, -1, 99, 99, 8, 9, 8])
 
     def test_disabled_returns_empty(self):
         fb = _build([torch.tensor([7, 9, 11, 13])], 14)

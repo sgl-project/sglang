@@ -1693,6 +1693,31 @@ def dual_gemm_swiglu(
     gate_up_weight: torch.Tensor,
 ) -> torch.Tensor:
     """Run BF16/FP16 gate/up projections followed by SwiGLU."""
+    if x.is_cuda and torch.cuda.get_device_capability(x.device) == (9, 0):
+        if (
+            x.ndim != 2
+            or x.shape[1] != 1024
+            or gate_up_weight.shape != (7168, 1024)
+            or x.dtype != torch.float16
+            or gate_up_weight.dtype != x.dtype
+            or gate_up_weight.device != x.device
+            or not x.is_contiguous()
+            or not gate_up_weight.is_contiguous()
+        ):
+            raise ValueError(
+                "Hopper CuTe dual GEMM needs dense FP16 Qwen3.5-0.8B tensors"
+            )
+        from quack.gemm_interface import gemm_act
+
+        _, out = gemm_act(
+            x,
+            gate_up_weight.T,
+            activation="swiglu",
+            store_preact=False,
+            concat_layout=("B",),
+            tuned=False,
+        )
+        return out
     return _dual_gemm_swiglu_with_tactic(x, gate_up_weight, -1)
 
 

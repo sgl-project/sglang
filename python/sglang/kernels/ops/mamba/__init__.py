@@ -49,6 +49,12 @@ register_op(
     target="sglang.kernels.ops.mamba.causal_conv1d_triton:"
     "_CAUSAL_CONV1D_OP.forward_flydsl",
 )
+register_op(
+    "mamba.mis_branch_causal_conv1d",
+    KernelBackend.TRITON,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}),
+    module="mis_branch_conv",
+)
 
 
 def causal_conv1d_fwd(

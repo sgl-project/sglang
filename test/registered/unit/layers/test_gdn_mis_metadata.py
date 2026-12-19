@@ -84,7 +84,7 @@ class TestGDNMISMetadata(CustomTestCase):
                 )
 
                 metadata = build_gdn_mis_metadata(forward_batch)
-                boundaries = metadata.item_cu_seqlens.tolist()
+                boundaries = metadata.item_chunks.cu_seqlens.tolist()
                 actual_segments = [
                     metadata.item_token_indices[start:end].tolist()
                     for start, end in zip(boundaries, boundaries[1:])
@@ -130,7 +130,7 @@ class TestGDNMISMetadata(CustomTestCase):
             torch.tensor([9, 10, 11, 12], dtype=torch.int64),
         )
         torch.testing.assert_close(
-            metadata.query_cu_seqlens,
+            metadata.query_chunks.cu_seqlens,
             torch.tensor([0, 4], dtype=torch.int32),
         )
         torch.testing.assert_close(
@@ -142,7 +142,7 @@ class TestGDNMISMetadata(CustomTestCase):
             torch.tensor([1, 2, 4, 5, 6, 7, 14], dtype=torch.int64),
         )
         torch.testing.assert_close(
-            metadata.item_cu_seqlens,
+            metadata.item_chunks.cu_seqlens,
             torch.tensor([0, 2, 6, 7], dtype=torch.int32),
         )
         torch.testing.assert_close(
@@ -158,6 +158,47 @@ class TestGDNMISMetadata(CustomTestCase):
         )
         torch.testing.assert_close(pooled[0][1:], torch.tensor([[3.0], [8.0]]))
         torch.testing.assert_close(pooled[1][1:], torch.tensor([[15.0]]))
+
+    def test_chunk_rows_match_state_offsets_across_item_boundaries(self):
+        batch = self._batch()
+        batch.input_ids = torch.empty(196, dtype=torch.int64)
+        batch.extend_seq_lens_cpu = [196]
+        batch.extend_prefix_lens_cpu = [0]
+        batch.multi_item_delimiter_indices = [torch.tensor([64, 129, 195])]
+
+        metadata = build_gdn_mis_metadata(batch)
+
+        self.assertEqual(metadata.query_chunks.indices.tolist(), [[0, 0]])
+        self.assertEqual(metadata.query_chunks.offsets.tolist(), [0, 1])
+        self.assertEqual(
+            metadata.item_chunks.indices.tolist(), [[0, 0], [1, 0], [1, 1]]
+        )
+        self.assertEqual(metadata.item_chunks.offsets.tolist(), [0, 1, 3])
+
+    def test_item_conv_plan_keeps_history_at_the_shared_query_boundary(self):
+        metadata = build_gdn_mis_metadata(self._batch(), branch_conv_tile_rows=4)
+        self.assertEqual(
+            metadata.item_conv_blocks.tolist(),
+            [
+                [4, 0, 1, 0, 3, 1],
+                [6, 1, 4, 0, 3, 1],
+                [10, 5, 1, 0, 10, 0],
+                [12, 6, 1, 12, 12, 1],
+                [14, 7, 4, 12, 12, 1],
+                [18, 11, 1, 12, 18, 0],
+            ],
+        )
+
+    def test_rejects_sequence_lengths_beyond_input(self):
+        forward_batch = SimpleNamespace(
+            input_ids=torch.empty(4, dtype=torch.int64),
+            extend_seq_lens_cpu=[5],
+            extend_prefix_lens_cpu=[0],
+            multi_item_delimiter_indices=[torch.tensor([1, 4], dtype=torch.int64)],
+            is_prefill_only=True,
+        )
+        with self.assertRaisesRegex(ValueError, "sequence lengths exceed"):
+            build_gdn_mis_metadata(forward_batch)
 
 
 if __name__ == "__main__":

@@ -206,6 +206,12 @@ class Qwen3_5ForCausalLM(nn.Module):
             forward_batch,
             input_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
+            mis_logits_only=(
+                not get_embedding
+                and self.pooler is None
+                and self.quant_config is None
+                and not self.capture_aux_hidden_states
+            ),
         )
 
         if not self.pp_group.is_last_rank:
