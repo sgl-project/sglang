@@ -121,6 +121,19 @@ class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
     topk_index: torch.Tensor
     dsa_topk_indices: Optional[torch.Tensor]
 
+    @classmethod
+    def from_draft_input(cls, draft_input) -> PrefillDraftHostRows:
+        return cls(
+            hidden_states=_async_d2h(draft_input.hidden_states),
+            topk_p=_async_d2h(draft_input.topk_p),
+            topk_index=_async_d2h(draft_input.topk_index),
+            dsa_topk_indices=(
+                None
+                if draft_input.dsa_topk_indices is None
+                else _async_d2h(draft_input.dsa_topk_indices)
+            ),
+        )
+
 
 @dataclasses.dataclass
 class GenerationBatchResult:
@@ -139,9 +152,9 @@ class GenerationBatchResult:
     can_run_cuda_graph: bool = False
     mm_embedding_errors: Optional[torch.Tensor] = None
 
-    # PP skip output comm: True when output send/recv was skipped and
-    # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
-    # to validate that skipped output is never consumed.
+    # PP: no output came over the ring and next_token_ids are placeholder zeros.
+    # A regular prefill result must never consume them; a PD prefill stage off
+    # the ring does, and leaves decode's aux to the last stage.
     skipped_output_comm: bool = False
     # Requests whose external-linker load failed on this or an earlier PP stage.
     pp_failed_load_rids: tuple[str, ...] = ()
@@ -238,8 +251,9 @@ class GenerationBatchResult:
     # ForwardObserver output, copied together with the sampling observer's.
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
-    # PD prefill under PP: host copies of the draft rows, taken with the result's
-    # host copies (`copy_pp_prefill_result_to_host`).
+    # PD prefill: host copies of the EAGLE draft rows, taken in
+    # `EAGLEWorkerV2._forward_prefill_batch` (`pp_size == 1`) or
+    # `copy_pp_prefill_result_to_host` (`pp_size > 1`).
     prefill_draft_host: Optional[PrefillDraftHostRows] = None
 
     @property
@@ -619,25 +633,21 @@ def pp_output_rows_to_host(tensor_dict: dict) -> bool:
     return copied
 
 
-def copy_pp_prefill_result_to_host(result: GenerationBatchResult) -> None:
-    """Start host copies of a PD prefill result's sampled ids and EAGLE draft rows
-    on the current stream; an event recorded after them on that stream retires them."""
+def copy_pp_prefill_result_to_host(
+    result: GenerationBatchResult, *, copy_draft: bool
+) -> None:
+    """Start host copies of a PD prefill result's sampled ids and (when
+    ``copy_draft`` is True) EAGLE draft rows on the current stream; an event
+    recorded after them on that stream retires them."""
+    result.next_token_ids = _async_d2h(result.next_token_ids)
+    if not copy_draft:
+        return
     from sglang.srt.speculative.eagle_info import EagleDraftInput
 
-    result.next_token_ids = _async_d2h(result.next_token_ids)
     draft_input = result.next_draft_input
     if not isinstance(draft_input, EagleDraftInput):
         return
-    result.prefill_draft_host = PrefillDraftHostRows(
-        hidden_states=_async_d2h(draft_input.hidden_states),
-        topk_p=_async_d2h(draft_input.topk_p),
-        topk_index=_async_d2h(draft_input.topk_index),
-        dsa_topk_indices=(
-            None
-            if draft_input.dsa_topk_indices is None
-            else _async_d2h(draft_input.dsa_topk_indices)
-        ),
-    )
+    result.prefill_draft_host = PrefillDraftHostRows.from_draft_input(draft_input)
 
 
 def pp_output_rows_to_lists(tensor_dict: dict, rows_ready: torch.Event) -> None:

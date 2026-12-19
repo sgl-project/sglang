@@ -76,6 +76,7 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_prefill_pp_sections,
     poll_and_all_reduce_transfer_release,
     poll_and_all_reduce_transfer_release_pp,
+    pp_local_result_key,
     prepare_abort,
     record_network_transfer,
     setup_page_row_kv_args,
@@ -114,7 +115,6 @@ from sglang.srt.mem_cache.common import (
     kv_to_page_indices,
     kv_to_page_num,
     release_kv_cache,
-    suffix_page_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -347,12 +347,13 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         state_ids = scheduler.token_to_kv_pool_allocator.state_ids(
             scheduler.req_to_token_pool.state_sub_pool
         )
-        slot = state_ids.ids(
+        req_pool_idx = req.kv.req_pool_idx
+        mamba_ids = state_ids.ids(
             scheduler.req_to_token_pool.req_index_to_mamba_index_mapping[
-                req.kv.req_pool_idx
+                req_pool_idx : req_pool_idx + 1
             ]
         )
-        return [_DeviceRows(slot) if host_indices else slot.cpu().numpy()]
+        return _DeviceRows(mamba_ids) if host_indices else mamba_ids.cpu().numpy()
 
     def _swa_payload(sub_pool=None):
         storage = kv_storage_of(
@@ -401,12 +402,10 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         # (decode_prefix_len, page-aligned), and its rows for a prefix
         # still being restored point at no page yet: send only the
         # suffix, positionally matching decode's _dsa_pages_payload.
-        return suffix_page_indices(
-            scheduler.req_to_token_pool.req_to_token,
-            req.kv.req_pool_idx,
-            req.disagg_decode_prefix_len,
-            seq_len,
-            page_size,
+        return state_page_indices(
+            scheduler.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+            ]
         )
 
     def _dsa_tail_payload():
@@ -925,6 +924,7 @@ class PrefillBootstrapQueue:
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )
         req.pending_bootstrap = True
+        req.disagg_pp_local_result = False
 
     def ensure_metadata_buffer(self, req: Req) -> bool:
         if req.metadata_buffer_index >= 0:
@@ -1164,6 +1164,7 @@ class SchedulerDisaggregationPrefillMixin:
     # the transfer queue; they share one timeout, so transfers that never drain
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
+    disagg_metadata_buffers: Optional[MetadataBuffers] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1494,6 +1495,10 @@ class SchedulerDisaggregationPrefillMixin:
         ev = self.model_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
+    def _should_retry_disagg_prefill_batch(self: Scheduler) -> bool:
+        """Return True to clear skip_batch_creation when a time-deferred batch becomes eligible."""
+        return False
+
     def _yield_gil_if_needed(self: Scheduler) -> None:
         if self.dp_tp_group.world_size == 1:
             # No collective parks this thread at shard size 1. A bounded sleep lets
@@ -1547,8 +1552,14 @@ class SchedulerDisaggregationPrefillMixin:
                 if should_ingest_requests
                 else []
             )
-            # Resume batch creation on completion, new/ready requests, or an idle step.
-            if not waiting_for_batch_result or received_inputs or bootstrapped_reqs:
+            # Resume batch creation on completion, new/ready requests, a
+            # deferred batch becoming eligible, or an idle step.
+            if (
+                not waiting_for_batch_result
+                or received_inputs
+                or bootstrapped_reqs
+                or self._should_retry_disagg_prefill_batch()
+            ):
                 skip_batch_creation = False
 
             # Keep at most two batches in flight. On shutdown, launch nothing new
@@ -1729,22 +1740,52 @@ class SchedulerDisaggregationPrefillMixin:
         assert batch.spec_info is result.next_draft_input or (
             result.next_draft_input is None and decoded_mm_embedding_errors
         )
-        draft_input = result.next_draft_input
-        draft_host = result.prefill_draft_host
-        draft_hidden_states_cpu = None
-        draft_dsa_topk_indices_cpu = None
-        if self.spec_algorithm.is_eagle() and draft_input is not None:
+        draft_topk_p = None
+        draft_topk_index = None
+        draft_hidden_states = None
+        draft_dsa_topk_indices = None
+        if self.spec_algorithm.is_eagle() and result.next_draft_input is not None:
+            buffers = self.disagg_metadata_buffers
+            metadata_on_device = (
+                isinstance(buffers, MetadataBuffers) and buffers.on_device
+            )
+            draft_host = None if metadata_on_device else result.prefill_draft_host
             if draft_host is not None:
-                draft_hidden_states_cpu = draft_host.hidden_states
-                draft_dsa_topk_indices_cpu = draft_host.dsa_topk_indices
-            else:
-                draft_hidden_states_cpu = draft_input.hidden_states.to(
-                    "cpu", non_blocking=False
-                )
-                if batch.spec_info.dsa_topk_indices is not None:
-                    draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+                draft_topk_p = draft_host.topk_p
+                draft_topk_index = draft_host.topk_index
+                draft_hidden_states = draft_host.hidden_states
+                draft_dsa_topk_indices = draft_host.dsa_topk_indices
+            elif any(req is not batch.chunked_req for req in batch.reqs):
+                draft_input = result.next_draft_input
+                if metadata_on_device:
+                    draft_topk_p = draft_input.topk_p
+                    draft_topk_index = draft_input.topk_index
+                    draft_hidden_states = draft_input.hidden_states
+                    draft_dsa_topk_indices = draft_input.dsa_topk_indices
+                    if draft_hidden_states.device.type not in ("cpu", "meta"):
+                        stream = torch.get_device_module(
+                            draft_hidden_states.device
+                        ).current_stream()
+                        for tensor in (
+                            draft_topk_p,
+                            draft_topk_index,
+                            draft_hidden_states,
+                            draft_dsa_topk_indices,
+                        ):
+                            if tensor is not None:
+                                tensor.record_stream(stream)
+                else:
+                    draft_topk_p = draft_input.topk_p.to("cpu", non_blocking=False)
+                    draft_topk_index = draft_input.topk_index.to(
                         "cpu", non_blocking=False
                     )
+                    draft_hidden_states = draft_input.hidden_states.to(
+                        "cpu", non_blocking=False
+                    )
+                    if draft_input.dsa_topk_indices is not None:
+                        draft_dsa_topk_indices = draft_input.dsa_topk_indices.to(
+                            "cpu", non_blocking=False
+                        )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1857,18 +1898,12 @@ class SchedulerDisaggregationPrefillMixin:
                     [req],
                     self.disagg_prefill_transfer_queue,
                 )
-                if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    if draft_host is not None:
-                        req.output_topk_p = draft_host.topk_p[i].clone()
-                        req.output_topk_index = draft_host.topk_index[i].clone()
-                    else:
-                        req.output_topk_p = draft_input.topk_p[i]
-                        req.output_topk_index = draft_input.topk_index[i]
-                    req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
-                    if draft_dsa_topk_indices_cpu is not None:
-                        req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
-                            i
-                        ].clone()
+                if draft_hidden_states is not None:
+                    req.output_topk_p = draft_topk_p[i].clone()
+                    req.output_topk_index = draft_topk_index[i].clone()
+                    req.hidden_states_tensor = draft_hidden_states[i].clone()
+                    if draft_dsa_topk_indices is not None:
+                        req.output_dsa_topk_indices = draft_dsa_topk_indices[i].clone()
                     else:
                         req.output_dsa_topk_indices = None
                 else:
@@ -1915,7 +1950,11 @@ class SchedulerDisaggregationPrefillMixin:
                         disaggregation_mode=self.disaggregation_mode,
                         transfer_backend=self.transfer_backend,
                     ):
-                        self.send_kv(req)
+                        if not result.skipped_output_comm:
+                            self.send_kv(req)
+                        else:
+                            # Off the PP output ring the token is a placeholder.
+                            self.send_kv(req, send_aux=False)
                     else:
                         held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2368,11 +2407,24 @@ class SchedulerDisaggregationPrefillMixin:
         ]
         if not (bootstrap_queue.queue or waiting or parked):
             return []
+        queued = list(bootstrap_queue.queue)
+        local_result = None
+        if self._pp_pd_local_result_on:
+            local_result = []
+            if bootstrap_queue.pp_rank == 0:
+                local_result = [
+                    all(
+                        bootstrap_queue.kv_manager.request_status.collect(
+                            pp_local_result_key(req.bootstrap_room)
+                        )
+                    )
+                    for req in queued
+                ]
         queued_polls, waiting_polls, parked_polls = (
             poll_and_all_reduce_prefill_pp_sections(
                 [
                     [req.disagg_kv_sender for req in reqs]
-                    for reqs in (bootstrap_queue.queue, waiting, parked)
+                    for reqs in (queued, waiting, parked)
                 ],
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
@@ -2381,10 +2433,14 @@ class SchedulerDisaggregationPrefillMixin:
                 bootstrap_queue.pp_size,
                 bootstrap_queue.pp_poll_send_window,
                 P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+                local_result=local_result,
             )
         )
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
         bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
+        if local_result is not None:
+            for req, eligible in zip(queued, local_result, strict=True):
+                req.disagg_pp_local_result = eligible and not req.pending_bootstrap
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
         return bootstrapped
 
@@ -2551,7 +2607,9 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_early_sent_rids.discard(req.rid)
         return True
 
-    def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
+    def send_kv(
+        self, req: Req, end_idx: Optional[int] = None, send_aux: bool = True
+    ) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
         reaches the end of the input is the request's last."""
         if end_idx is None:
@@ -2560,7 +2618,7 @@ class SchedulerDisaggregationPrefillMixin:
             req
         ):
             return  # Sent when this stage's forward of it ended.
-        self._send_kv(req, end_idx)
+        self._send_kv(req, end_idx, send_aux=send_aux)
 
     def _send_kv(
         self: Scheduler,
