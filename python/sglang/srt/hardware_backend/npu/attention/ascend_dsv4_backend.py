@@ -1365,6 +1365,7 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch,
         run_compressor: bool = True,
         run_indexer: bool = True,
+        q_lora_ready=None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
@@ -1388,7 +1389,9 @@ class LowRatioCompressAscendBackendMixin:
         if run_indexer and layer.indexer is not None:
             # latent may be None here: the index step checks it (a tail layer
             # whose compressor was skipped only scores against the stored K).
-            self._low_ratio_index_topk(layer, latent, x, q_lora, pos, forward_batch)
+            self._low_ratio_index_topk(
+                layer, latent, x, q_lora, pos, forward_batch, q_lora_ready=q_lora_ready
+            )
 
     def _low_ratio_compress(self, layer, x, pos, forward_batch):
         """Project, normalize and RoPE one ratio-1/2 compressed latent, then
@@ -1473,6 +1476,7 @@ class LowRatioCompressAscendBackendMixin:
         pos,
         forward_batch,
         *,
+        q_lora_ready=None,
         rows_per_request=None,  # NOTE: only used under CP (unsupported here)
     ) -> None:
         """Store the indexer K from ``latent`` and score it with QLI.
@@ -1485,6 +1489,10 @@ class LowRatioCompressAscendBackendMixin:
         fm = self.forward_metadata
         if indexer.owns_k:
             self._dsv41_index_k_store(layer, latent)
+        # Only the query projection needs q_lora. Keep compression and the
+        # pre-RoPE latent -> index K store ahead of this wait.
+        if q_lora_ready is not None:
+            torch.npu.current_stream().wait_event(q_lora_ready)
         if indexer.is_candidate_source:
             # Level one: the plain top-k this layer attends with, plus the
             # block candidates later indexer layers rescore inside.
