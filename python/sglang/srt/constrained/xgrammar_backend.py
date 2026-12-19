@@ -84,17 +84,34 @@ def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
     )
 
 
-def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
+def _apply_token_bitmask(
+    logits: torch.Tensor,
+    vocab_mask: torch.Tensor,
+    *,
+    indices: Optional[torch.Tensor] = None,
+    compact_bitmask: bool = False,
+) -> None:
     if logits.device.type in {"cuda", "xpu", "musa"}:
         if _is_hip:
+            assert indices is None and not compact_bitmask, (
+                "Compact indexed bitmask is not supported on HIP"
+            )
             apply_token_bitmask_inplace_cuda(logits, vocab_mask)
         else:
-            apply_token_bitmask_inplace_triton(logits, vocab_mask)
+            apply_token_bitmask_inplace_triton(
+                logits, vocab_mask, indices=indices, compact_bitmask=compact_bitmask
+            )
     elif logits.device.type == "npu":
+        assert indices is None and not compact_bitmask, (
+            "Compact indexed bitmask is not supported on NPU"
+        )
         from sgl_kernel_npu.operators.sampler import apply_token_bitmask
 
         apply_token_bitmask(logits, vocab_mask)
     elif logits.device.type == "cpu":
+        assert indices is None and not compact_bitmask, (
+            "Compact indexed bitmask is not supported on CPU"
+        )
         # Used by the MLX backend, which builds its additive mask rows
         # on the CPU before inserting them into the lazy graph.
         from xgrammar import apply_token_bitmask_inplace
@@ -202,12 +219,56 @@ class XGrammarGrammar(BaseGrammarObject):
             for matcher, row in zip(matchers, indices):
                 matcher.fill_next_token_bitmask(vocab_mask, row)
 
+    def supports_reusable_vocab_mask(self, device_type: str) -> bool:
+        return (
+            device_type == "cuda"
+            and type(self).allocate_vocab_mask is XGrammarGrammar.allocate_vocab_mask
+            and type(self).move_vocab_mask is XGrammarGrammar.move_vocab_mask
+            and "allocate_vocab_mask" not in self.__dict__
+            and "move_vocab_mask" not in self.__dict__
+        )
+
+    def supports_compact_vocab_mask(self, device_type: str) -> bool:
+        return (
+            (not _is_hip)
+            and device_type in {"cuda", "xpu", "musa"}
+            and type(self).apply_vocab_mask is XGrammarGrammar.apply_vocab_mask
+            and "apply_vocab_mask" not in self.__dict__
+        )
+
+    def overwrites_full_vocab_mask_row(self) -> bool:
+        return (
+            type(self) in (XGrammarGrammar, XGrammarThinkingGrammar)
+            and "fill_vocab_mask" not in self.__dict__
+        )
+
+    def vocab_mask_width(self, vocab_size: int) -> int:
+        return (vocab_size + 31) // 32
+
+    @staticmethod
+    def reset_vocab_mask(vocab_mask: torch.Tensor) -> None:
+        if vocab_mask.dtype != bitmask_dtype:
+            raise TypeError(
+                f"xgrammar requires a packed int32 mask, got {vocab_mask.dtype}"
+            )
+        vocab_mask.fill_(-1)
+
     @staticmethod
     def move_vocab_mask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
         return vocab_mask.to(device, non_blocking=True)
 
     def apply_vocab_mask(self, logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
         _apply_token_bitmask(logits, vocab_mask)
+
+    @staticmethod
+    def apply_vocab_mask_compact(
+        logits: torch.Tensor,
+        vocab_mask: torch.Tensor,
+        row_indices: torch.Tensor,
+    ) -> None:
+        _apply_token_bitmask(
+            logits, vocab_mask, indices=row_indices, compact_bitmask=True
+        )
 
     def copy(self):
         matcher = GrammarMatcher(

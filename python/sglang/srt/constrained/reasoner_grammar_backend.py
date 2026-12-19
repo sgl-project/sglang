@@ -459,6 +459,42 @@ class ReasonerGrammarObject(BaseGrammarObject):
         snapshot.grammar = self.grammar.restore_after_rollback(snapshot.grammar)
         return snapshot
 
+    def supports_reusable_vocab_mask(self, device_type: str) -> bool:
+        return (
+            self.grammar is not None
+            and type(self).allocate_vocab_mask
+            is ReasonerGrammarObject.allocate_vocab_mask
+            and type(self).move_vocab_mask is ReasonerGrammarObject.move_vocab_mask
+            and "allocate_vocab_mask" not in self.__dict__
+            and "move_vocab_mask" not in self.__dict__
+            and self.grammar.supports_reusable_vocab_mask(device_type)
+        )
+
+    def supports_compact_vocab_mask(self, device_type: str) -> bool:
+        return (
+            self.grammar is not None
+            and type(self).apply_vocab_mask is ReasonerGrammarObject.apply_vocab_mask
+            and "apply_vocab_mask" not in self.__dict__
+            and self.grammar.supports_compact_vocab_mask(device_type)
+        )
+
+    def vocab_mask_width(self, vocab_size: int):
+        if self.grammar is not None:
+            return self.grammar.vocab_mask_width(vocab_size)
+        return None
+
+    def reset_vocab_mask(self, vocab_mask) -> None:
+        if self.grammar is not None:
+            self.grammar.reset_vocab_mask(vocab_mask)
+            return
+        raise NotImplementedError()
+
+    def apply_vocab_mask_compact(self, logits, vocab_mask, row_indices) -> None:
+        if self.grammar is not None:
+            self.grammar.apply_vocab_mask_compact(logits, vocab_mask, row_indices)
+            return
+        raise NotImplementedError()
+
     def copy(self):
         new_obj = type(self)(
             grammar=self.grammar.copy() if self.grammar is not None else None,

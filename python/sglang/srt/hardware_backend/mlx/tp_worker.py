@@ -257,10 +257,11 @@ class MlxTpModelWorker(TpModelWorker):
             grammar_mask = build_grammar_mask(
                 sinfo.grammars, vocab_size=sinfo.vocab_size, device=sinfo.device
             )
-            grammar_mask.grammar.apply_vocab_mask(
-                logits=combined,
-                vocab_mask=grammar_mask.vocab_mask.to("cpu"),
-            )
+            if grammar_mask is not None:
+                grammar_mask.grammar.apply_vocab_mask(
+                    logits=combined,
+                    vocab_mask=grammar_mask.vocab_mask.to("cpu"),
+                )
         apply_logit_bias(combined, sinfo)
         rows = mx.array(combined.numpy())
         return {req.rid: rows[i] for i, req in enumerate(batch.reqs)}
