@@ -953,7 +953,7 @@ class LoRAManager:
 
             if not isinstance(config.target_modules, list):
                 raise ValueError(
-                    f"SGLang currently only supports inferring LoRA target modules when a list of "
+                    "SGLang currently only supports inferring LoRA target modules when a list of "
                     "suffixes is provided in `target_modules` field of PEFT config. Please explicitly "
                     "specify `--lora-target-modules` during server startup. You can specify `all` to "
                     "enable all support modules types. "
