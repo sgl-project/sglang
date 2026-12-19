@@ -117,6 +117,45 @@ def test_parameter_schema_types(schema, raw, expected):
         assert [json.loads(c.parameters) for c in result.calls] == [{"value": expected}]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("properties", "additional", "expected"),
+    [
+        ({"code": {"type": "string"}}, {"type": "integer"}, {"code": "17", "count": 3}),
+        ({"code": {"type": "string"}}, True, {"code": "17", "count": "3"}),
+        ({"code": {"type": "string"}}, {}, {"code": "17", "count": "3"}),
+        ({"code": {"type": "string"}}, False, {"code": "17"}),
+        ({}, {"type": "integer"}, {"code": 17, "count": 3}),
+        ({}, False, {}),
+    ],
+)
+def test_explicit_additional_properties(properties, additional, expected, stream):
+    tool = _tool("lookup", properties)
+    tool.function.parameters["additionalProperties"] = additional
+    chunks = [
+        '<function name="lookup"><param name="code">17</param>',
+        '<param name="count">3</param></function>',
+    ]
+    detector = MiniCPM5Detector()
+    if stream:
+        calls = detector.parse_streaming_increment(chunks[0], [tool]).calls
+        calls += detector.parse_streaming_increment(chunks[1], [tool]).calls
+        calls += detector.finish([tool]).calls
+    else:
+        calls = detector.detect_and_parse("".join(chunks), [tool]).calls
+    assert [json.loads(call.parameters) for call in calls] == [expected]
+
+
+def test_pattern_keys_are_not_treated_as_additional():
+    tool = _tool("lookup", {})
+    tool.function.parameters.update(
+        patternProperties={"^id_": {"type": "string"}}, additionalProperties=False
+    )
+    text = '<function name="lookup"><param name="id_a">17</param></function>'
+    calls = MiniCPM5Detector().detect_and_parse(text, [tool]).calls
+    assert [json.loads(call.parameters) for call in calls] == [{"id_a": "17"}]
+
+
 def test_missing_param_close_and_raw_chars():
     recovered = MiniCPM5Detector().detect_and_parse(
         '<function name="get_weather"><param name="city">北京'
