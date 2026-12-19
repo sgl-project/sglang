@@ -1256,5 +1256,173 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             sender.close()
 
 
+class TestNonBlockingMetadataPublishStream(CustomTestCase):
+    def test_non_blocking_fences_forward_on_publish_stream_not_caller_stream(self):
+        """REGRESSION: non-blocking metadata readback must fence forward_stream
+        on _publish_stream so the caller (schedule) stream never stalls behind
+        the in-flight forward."""
+        import contextlib
+
+        events_created = []
+
+        class _FakeEvent:
+            def __init__(self):
+                self.recorded_stream = None
+                events_created.append(self)
+
+            def record(self, stream=None):
+                self.recorded_stream = stream
+
+        class _FakeStream:
+            def __init__(self, name):
+                self.name = name
+                self.waited_events = []
+
+            def wait_event(self, event):
+                self.waited_events.append(event)
+
+        caller_stream = _FakeStream("caller")
+        publish_stream = _FakeStream("publish")
+        forward_stream = _FakeStream("forward")
+        active_streams = []
+
+        @contextlib.contextmanager
+        def _fake_stream_ctx(stream):
+            active_streams.append(stream)
+            yield
+
+        def _fake_empty(shape, *, dtype, pin_memory=False):
+            return torch.zeros(shape, dtype=dtype)
+
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._defer_publish = False
+        queue._publish_stream = publish_stream
+        queue._num_published_destinations = 0
+        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(alloc=lambda: 7)
+        queue.transfer_queue = SimpleNamespace(enable_staging=False)
+        queue.scheduler = SimpleNamespace(
+            forward_stream=forward_stream,
+            device_module=SimpleNamespace(Event=_FakeEvent),
+        )
+        queue._storage = lambda: SimpleNamespace(
+            hold_receive_rows=MagicMock(),
+            move_epoch=lambda: 0,
+        )
+        queue._record_receive = MagicMock()
+
+        decode_req = DecodeRequest(
+            req=FakeReq(rid="r-stream", time_stats=MagicMock()),
+            kv_receiver=MagicMock(),
+        )
+        kv_indices = torch.tensor([0, 1, 2, 3, 8, 9, 10, 11], dtype=torch.int64)
+        state_indices = [[torch.tensor([5, 6], dtype=torch.int32)]]
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.get_schedule",
+                return_value=SimpleNamespace(launches_before_result=True),
+            ),
+            patch("torch.cuda.current_stream", return_value=caller_stream),
+            patch("torch.cuda.stream", side_effect=_fake_stream_ctx),
+            patch("torch.cuda.Event", side_effect=_FakeEvent),
+            patch("torch.empty", side_effect=_fake_empty),
+        ):
+            queue._send_kv_metadata(
+                decode_req,
+                kv_indices,
+                page_size=4,
+                state_indices=state_indices,
+                non_blocking=True,
+                receive_rows=(0, 8),
+                refresh=lambda: ([], []),
+            )
+
+        self.assertEqual(caller_stream.waited_events, [])
+        self.assertEqual(active_streams, [publish_stream])
+        self.assertEqual(len(publish_stream.waited_events), 2)
+        alloc_done, forward_done = publish_stream.waited_events
+        self.assertIs(alloc_done.recorded_stream, caller_stream)
+        self.assertIs(forward_done.recorded_stream, forward_stream)
+        self.assertIsNotNone(decode_req.pending_metadata)
+        readback_ready, args, _ = decode_req.pending_metadata
+        self.assertIs(readback_ready.recorded_stream, publish_stream)
+        self.assertEqual(args[0].tolist(), [0, 2])
+        self.assertEqual(args[1], 7)
+        self.assertEqual(args[2][0][0].tolist(), [5, 6])
+
+    def test_deferred_publish_skips_redundant_forward_wait(self):
+        """Under _defer_publish, publish_pending_destinations already runs on
+        _publish_stream behind entry.allocated and must not wait on the next
+        iteration's forward_stream."""
+        events_created = []
+
+        class _FakeEvent:
+            def __init__(self):
+                self.recorded_stream = None
+                events_created.append(self)
+
+            def record(self, stream=None):
+                self.recorded_stream = stream
+
+        class _FakeStream:
+            def __init__(self, name):
+                self.name = name
+                self.waited_events = []
+
+            def wait_event(self, event):
+                self.waited_events.append(event)
+
+        publish_stream = _FakeStream("publish")
+        forward_stream = _FakeStream("forward")
+
+        def _fake_empty(shape, *, dtype, pin_memory=False):
+            return torch.zeros(shape, dtype=dtype)
+
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._defer_publish = True
+        queue._publish_stream = publish_stream
+        queue._num_published_destinations = 0
+        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(alloc=lambda: 3)
+        queue.transfer_queue = SimpleNamespace(enable_staging=False)
+        queue.scheduler = SimpleNamespace(
+            forward_stream=forward_stream,
+            device_module=SimpleNamespace(Event=_FakeEvent),
+        )
+        queue._storage = lambda: SimpleNamespace(
+            hold_receive_rows=MagicMock(),
+            move_epoch=lambda: 0,
+        )
+        queue._record_receive = MagicMock()
+
+        decode_req = DecodeRequest(
+            req=FakeReq(rid="r-defer", time_stats=MagicMock()),
+            kv_receiver=MagicMock(),
+        )
+        kv_indices = torch.tensor([4, 5, 6, 7], dtype=torch.int64)
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.get_schedule",
+                return_value=SimpleNamespace(launches_before_result=True),
+            ),
+            patch("torch.cuda.current_stream", return_value=publish_stream),
+            patch("torch.cuda.Event", side_effect=_FakeEvent),
+            patch("torch.empty", side_effect=_fake_empty),
+        ):
+            queue._send_kv_metadata(
+                decode_req,
+                kv_indices,
+                page_size=4,
+                state_indices=[],
+                non_blocking=True,
+                receive_rows=(0, 4),
+                refresh=lambda: ([], []),
+            )
+
+        self.assertEqual(publish_stream.waited_events, [])
+        self.assertEqual(len(events_created), 1)
+        self.assertIs(events_created[0].recorded_stream, publish_stream)
+
+
 if __name__ == "__main__":
     unittest.main()
