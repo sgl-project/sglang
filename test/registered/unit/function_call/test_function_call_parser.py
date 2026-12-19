@@ -43,6 +43,7 @@ from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
 from sglang.srt.function_call.utils import get_schema_properties
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -56,16 +57,162 @@ def _shared_tokenizer(path: str):
     return get_tokenizer(path)
 
 
+def _append_tool_delta(tool, delta):
+    if delta.name:
+        tool["name"] = delta.name
+    if delta.parameters:
+        tool["parameters"] += delta.parameters
+
+
+def _collect_indexed_stream(detector, tools, chunks):
+    """Keep sparse indices and count all deltas, including unindexed ones."""
+    text = ""
+    calls = {}
+    num_deltas = 0
+    for chunk in chunks:
+        result = detector.parse_streaming_increment(chunk, tools)
+        text += result.normal_text
+        for delta in result.calls:
+            num_deltas += 1
+            if delta.tool_index is not None:
+                tool = calls.setdefault(
+                    delta.tool_index, {"name": "", "parameters": ""}
+                )
+                _append_tool_delta(tool, delta)
+    return text, calls, num_deltas
+
+
+def _collect_tool_list(detector, tools, chunks, *, skip_unindexed=False):
+    """Preserve empty entries for gaps in the sequence of tool indices."""
+    calls = []
+    for chunk in chunks:
+        result = detector.parse_streaming_increment(chunk, tools)
+        for delta in result.calls:
+            if skip_unindexed and getattr(delta, "tool_index", None) is None:
+                continue
+            while len(calls) <= delta.tool_index:
+                calls.append({"name": "", "parameters": ""})
+            _append_tool_delta(calls[delta.tool_index], delta)
+    return calls
+
+
+def _city_tools():
+    return [
+        function_tool(
+            name=name,
+            description=description,
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string", "description": "City name"}},
+                "required": ["city"],
+            },
+        )
+        for name, description in (
+            ("get_weather", "Get weather information"),
+            ("get_tourist_attractions", "Get tourist attractions"),
+        )
+    ]
+
+
+def _search_and_tourist_spot_tools():
+    return [
+        function_tool(
+            name="search",
+            description="Searches for information related to query and displays topn results.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query string",
+                    },
+                    "topn": {
+                        "type": "integer",
+                        "description": "Number of top results to display",
+                        "default": 10,
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Source to search within",
+                        "enum": ["web", "news"],
+                        "default": "web",
+                    },
+                },
+                "required": ["query"],
+            },
+        ),
+        function_tool(
+            name="get_favorite_tourist_spot",
+            description="Return the favorite tourist spot for a given city.",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        ),
+    ]
+
+
+def _location_and_search_tools():
+    return [
+        function_tool(
+            name="get_weather",
+            description="Get weather information",
+            parameters={
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "Location to get weather for",
+                    },
+                    "unit": {
+                        "type": "string",
+                        "description": "Temperature unit",
+                        "enum": ["celsius", "fahrenheit"],
+                    },
+                },
+                "required": ["location"],
+            },
+        ),
+        function_tool(
+            name="search",
+            description="Search for information",
+            parameters={
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query",
+                    },
+                },
+                "required": ["query"],
+            },
+        ),
+    ]
+
+
+def _apply_diff_tools():
+    return [
+        function_tool(
+            name="apply_diff",
+            description="Apply a diff",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                },
+                "required": ["old_string", "new_string"],
+            },
+        )
+    ]
+
+
 class TestInklingDetector(unittest.TestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="weather",
-                    description="Lookup weather",
-                    parameters={"type": "object"},
-                ),
+            function_tool(
+                name="weather",
+                description="Lookup weather",
+                parameters={"type": "object"},
             )
         ]
 
@@ -452,45 +599,7 @@ class TestInklingDetector(unittest.TestCase):
 class TestPythonicDetector(unittest.TestCase):
     def setUp(self):
         # Create sample tools for testing
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "properties": {
-                            "location": {
-                                "type": "string",
-                                "description": "Location to get weather for",
-                            },
-                            "unit": {
-                                "type": "string",
-                                "description": "Temperature unit",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
-                        },
-                        "required": ["location"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search for information",
-                    parameters={
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query",
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _location_and_search_tools()
         self.detector = PythonicDetector()
 
     def test_has_tool_call_detects_marker(self):
@@ -814,26 +923,23 @@ class TestMistralDetector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for Mistral format testing."""
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="make_next_step_decision",
-                    description="Test function for decision making",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "decision": {
-                                "type": "string",
-                                "description": "The next step to take",
-                            },
-                            "content": {
-                                "type": "string",
-                                "description": "The content of the next step",
-                            },
+            function_tool(
+                name="make_next_step_decision",
+                description="Test function for decision making",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "decision": {
+                            "type": "string",
+                            "description": "The next step to take",
                         },
-                        "required": ["decision", "content"],
+                        "content": {
+                            "type": "string",
+                            "description": "The content of the next step",
+                        },
                     },
-                ),
+                    "required": ["decision", "content"],
+                },
             ),
         ]
         self.detector = MistralDetector()
@@ -967,42 +1073,7 @@ class TestBaseFormatDetector(unittest.TestCase):
                 pass
 
         self.detector = TestFormatDetector()
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_tourist_attractions",
-                    description="Get tourist attractions",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _city_tools()
 
     def test_sequential_tool_index_assignment(self):
         """Test that multiple tool calls get sequential tool_index values (0, 1, 2, ...)."""
@@ -1233,42 +1304,7 @@ class TestBaseFormatDetector(unittest.TestCase):
 class TestLlama32Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for Mistral format testing."""
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_tourist_attractions",
-                    description="Get tourist attractions",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _city_tools()
         self.detector = Llama32Detector()
 
     def test_single_json(self):
@@ -1329,43 +1365,25 @@ class TestLlama32Detector(unittest.TestCase):
 class TestKimiK2Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector."""
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_tourist_attractions",
-                    description="Get tourist attractions",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _city_tools()
         self.detector = KimiK2Detector()
+
+    def _collect_streaming_calls(self, chunks):
+        """Concatenate name fragments as well as parameter fragments."""
+        calls = []
+        for chunk in chunks:
+            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            for delta in result.calls:
+                if delta.tool_index is None:
+                    continue
+                while len(calls) <= delta.tool_index:
+                    calls.append({"name": "", "parameters": ""})
+                call = calls[delta.tool_index]
+                if delta.name:
+                    call["name"] += delta.name
+                if delta.parameters:
+                    call["parameters"] += delta.parameters
+        return calls
 
     def test_multiple_tool_calls(self):
         """Test parsing multiple tool calls in a complete text."""
@@ -1390,20 +1408,7 @@ class TestKimiK2Detector(unittest.TestCase):
             "<|tool_calls_section_end|>",
         ]
 
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if tool_call_chunk.tool_index is not None:
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-
-                    tc = tool_calls[tool_call_chunk.tool_index]
-
-                    if tool_call_chunk.name:
-                        tc["name"] += tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = self._collect_streaming_calls(chunks)
 
         self.assertEqual(len(tool_calls), 2)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -1422,7 +1427,7 @@ class TestKimiK2Detector(unittest.TestCase):
         ]
 
         for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.detector.parse_streaming_increment(chunk, self.tools)
 
         # After processing all chunks, the buffer should be empty and current_tool_id should be reset
         self.assertEqual(self.detector._buffer, "")
@@ -1438,20 +1443,7 @@ class TestKimiK2Detector(unittest.TestCase):
             "<|tool_call_begin|>functions.get_tourist_attractions:1<|tool_call_argument_begin|>{",
         ]
 
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if tool_call_chunk.tool_index is not None:
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-
-                    tc = tool_calls[tool_call_chunk.tool_index]
-
-                    if tool_call_chunk.name:
-                        tc["name"] += tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = self._collect_streaming_calls(chunks)
 
         self.assertEqual(len(tool_calls), 2)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -1472,20 +1464,7 @@ class TestKimiK2Detector(unittest.TestCase):
             '"city": "Paris"',
         ]
 
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if tool_call_chunk.tool_index is not None:
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-
-                    tc = tool_calls[tool_call_chunk.tool_index]
-
-                    if tool_call_chunk.name:
-                        tc["name"] += tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = self._collect_streaming_calls(chunks)
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -1495,42 +1474,7 @@ class TestKimiK2Detector(unittest.TestCase):
 class TestDeepSeekV3Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for DeepSeekV3 format testing."""
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_tourist_attractions",
-                    description="Get tourist attractions",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            }
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _city_tools()
         self.detector = DeepSeekV3Detector()
 
     def test_parse_streaming_multiple_tool_calls_with_multi_token_chunk(self):
@@ -1621,51 +1565,33 @@ class TestDeepSeekV3Detector(unittest.TestCase):
         )
 
 
+def _check_structural_tags(case, named_tool, *, check_dsml=False):
+    def check(thinking_mode, **kwargs):
+        tag = case.detector.get_structural_tag(
+            case.tools, thinking_mode=thinking_mode, **kwargs
+        )
+        case.assertIsInstance(tag, xgr.StructuralTag)
+        grammar = xgr.Grammar.from_structural_tag(tag)
+        case.assertIsInstance(grammar, xgr.Grammar)
+        return tag
+
+    tag = check(True)
+    if check_dsml:
+        serialized = tag.model_dump_json()
+        case.assertIn("</｜DSML｜invoke>\\n", serialized)
+        case.assertNotIn("</｜DSML｜invoke>\\n\\n", serialized)
+    check(False)
+    check(True, tool_choice="required")
+    check(False, tool_choice="required")
+    choice = ToolChoice(function=ToolChoiceFuncName(name=named_tool))
+    check(True, tool_choice=choice)
+    check(False, tool_choice=choice)
+
+
 class TestDeepSeekV32Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for DeepSeekV32 format testing."""
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Searches for information related to query and displays topn results.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "The search query string",
-                            },
-                            "topn": {
-                                "type": "integer",
-                                "description": "Number of top results to display",
-                                "default": 10,
-                            },
-                            "source": {
-                                "type": "string",
-                                "description": "Source to search within",
-                                "enum": ["web", "news"],
-                                "default": "web",
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_favorite_tourist_spot",
-                    description="Return the favorite tourist spot for a given city.",
-                    parameters={
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                        "required": ["city"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _search_and_tourist_spot_tools()
         self.detector = DeepSeekV32Detector()
         self.tokenizer = _shared_tokenizer("deepseek-ai/DeepSeek-V3.2")
         self.interval = 1
@@ -1741,6 +1667,14 @@ class TestDeepSeekV32Detector(unittest.TestCase):
         self.assertEqual(params2["topn"], 10)
         self.assertEqual(params2["source"], "web")
 
+    def _token_chunks(self, text):
+        input_ids = self.tokenizer.encode(text, add_special_tokens=False)
+        chunk_ids = [
+            input_ids[i : i + self.interval]
+            for i in range(0, len(input_ids), self.interval)
+        ]
+        return [self.tokenizer.decode(chunk_id) for chunk_id in chunk_ids]
+
     def test_streaming_xml_format(self):
         """Test streaming parsing of XML format"""
         text = """<｜DSML｜function_calls>
@@ -1752,33 +1686,11 @@ class TestDeepSeekV32Detector(unittest.TestCase):
             </｜DSML｜invoke>
         </｜DSML｜function_calls>"""
 
-        input_ids = self.tokenizer.encode(text, add_special_tokens=False)
-        chunk_ids = [
-            input_ids[i : i + self.interval]
-            for i in range(0, len(input_ids), self.interval)
-        ]
-        chunks = [self.tokenizer.decode(chunk_id) for chunk_id in chunk_ids]
+        chunks = self._token_chunks(text)
 
-        tool_calls_by_index = {}
-
-        num_tool_call_chunks = 0
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for call in result.calls:
-                num_tool_call_chunks += 1
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, num_tool_call_chunks = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(num_tool_call_chunks, 1)
 
@@ -1807,33 +1719,11 @@ class TestDeepSeekV32Detector(unittest.TestCase):
             </｜DSML｜invoke>
         </｜DSML｜function_calls>"""
 
-        input_ids = self.tokenizer.encode(text, add_special_tokens=False)
-        chunk_ids = [
-            input_ids[i : i + self.interval]
-            for i in range(0, len(input_ids), self.interval)
-        ]
-        chunks = [self.tokenizer.decode(chunk_id) for chunk_id in chunk_ids]
+        chunks = self._token_chunks(text)
 
-        tool_calls_by_index = {}
-
-        num_tool_call_chunks = 0
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for call in result.calls:
-                num_tool_call_chunks += 1
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, num_tool_call_chunks = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(num_tool_call_chunks, 1)
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -1844,19 +1734,19 @@ class TestDeepSeekV32Detector(unittest.TestCase):
         params = json.loads(params_str)
         self.assertEqual(params["city"], "San Francisco")
 
+    def _tools_with_date(self):
+        return self.tools + [
+            function_tool(
+                name="get_date",
+                description="Get the current date.",
+                parameters={"type": "object", "properties": {}},
+            ),
+        ]
+
     def test_detect_and_parse_no_parameters(self):
         """Test parsing function calls with no parameters (non-streaming)"""
         # Add a no-parameter tool
-        tools_with_no_param = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_date",
-                    description="Get the current date.",
-                    parameters={"type": "object", "properties": {}},
-                ),
-            ),
-        ]
+        tools_with_no_param = self._tools_with_date()
 
         text = """Let me get the current date for you.
 
@@ -1882,16 +1772,7 @@ class TestDeepSeekV32Detector(unittest.TestCase):
         were being silently skipped in streaming mode.
         """
         # Add a no-parameter tool
-        tools_with_no_param = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_date",
-                    description="Get the current date.",
-                    parameters={"type": "object", "properties": {}},
-                ),
-            ),
-        ]
+        tools_with_no_param = self._tools_with_date()
 
         text = """<｜DSML｜function_calls>
 <｜DSML｜invoke name="get_date">
@@ -1902,31 +1783,11 @@ class TestDeepSeekV32Detector(unittest.TestCase):
         self.detector = DeepSeekV32Detector()
 
         # Simulate streaming by splitting into small chunks
-        input_ids = self.tokenizer.encode(text, add_special_tokens=False)
-        chunk_ids = [
-            input_ids[i : i + self.interval]
-            for i in range(0, len(input_ids), self.interval)
-        ]
-        chunks = [self.tokenizer.decode(chunk_id) for chunk_id in chunk_ids]
+        chunks = self._token_chunks(text)
 
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, tools_with_no_param)
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, tools_with_no_param, chunks
+        )
 
         # Verify that the no-parameter function was correctly parsed
         self.assertEqual(
@@ -1941,16 +1802,7 @@ class TestDeepSeekV32Detector(unittest.TestCase):
 
     def test_streaming_no_parameters_with_whitespace(self):
         """Test streaming parsing when invoke content has only whitespace (newlines)."""
-        tools_with_no_param = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_date",
-                    description="Get the current date.",
-                    parameters={"type": "object", "properties": {}},
-                ),
-            ),
-        ]
+        tools_with_no_param = self._tools_with_date()
 
         # This format has newlines inside the invoke tag (common model output)
         text = """<｜DSML｜function_calls>
@@ -1962,31 +1814,11 @@ class TestDeepSeekV32Detector(unittest.TestCase):
         # Reset detector state
         self.detector = DeepSeekV32Detector()
 
-        input_ids = self.tokenizer.encode(text, add_special_tokens=False)
-        chunk_ids = [
-            input_ids[i : i + self.interval]
-            for i in range(0, len(input_ids), self.interval)
-        ]
-        chunks = [self.tokenizer.decode(chunk_id) for chunk_id in chunk_ids]
+        chunks = self._token_chunks(text)
 
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, tools_with_no_param)
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, tools_with_no_param, chunks
+        )
 
         # Should still parse correctly even with whitespace-only content
         self.assertEqual(
@@ -1997,67 +1829,16 @@ class TestDeepSeekV32Detector(unittest.TestCase):
         self.assertEqual(params, {})
 
     def test_get_model_structural_tag(self):
-        import xgrammar as xgr
-
         self.assertEqual(self.detector.get_structural_tag_name(), "deepseek_v3_2")
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-        serialized = structural_tag.model_dump_json()
-        self.assertIn("</｜DSML｜invoke>\\n", serialized)
-        self.assertNotIn("</｜DSML｜invoke>\\n\\n", serialized)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        tool_choice_name = ToolChoiceFuncName(name="search")
-        tool_choice = ToolChoice(function=tool_choice_name)
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+        _check_structural_tags(self, "search", check_dsml=True)
 
     def test_self_closing_zero_arg_invoke(self):
         """V32 inherits the same regex; verify self-closing parses to empty
         params here too (V32 model rarely emits this shape, but the parser
         must agree with V4 since V4 inherits from V32)."""
-        submit_tool = Tool(
-            type="function",
-            function=Function(
-                name="submit",
-                parameters={"type": "object", "properties": {}},
-            ),
+        submit_tool = function_tool(
+            name="submit",
+            parameters={"type": "object", "properties": {}},
         )
         text = (
             '<｜DSML｜function_calls>\n<｜DSML｜invoke name="submit"/>\n'
@@ -2072,101 +1853,12 @@ class TestDeepSeekV32Detector(unittest.TestCase):
 class TestDeepSeekV4Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for DeepSeekV4 format testing."""
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Searches for information related to query and displays topn results.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "The search query string",
-                            },
-                            "topn": {
-                                "type": "integer",
-                                "description": "Number of top results to display",
-                                "default": 10,
-                            },
-                            "source": {
-                                "type": "string",
-                                "description": "Source to search within",
-                                "enum": ["web", "news"],
-                                "default": "web",
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_favorite_tourist_spot",
-                    description="Return the favorite tourist spot for a given city.",
-                    parameters={
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                        "required": ["city"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _search_and_tourist_spot_tools()
         self.detector = DeepSeekV4Detector()
 
     def test_get_model_structural_tag(self):
-        import xgrammar as xgr
-
         self.assertEqual(self.detector.get_structural_tag_name(), "deepseek_v4")
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-        serialized = structural_tag.model_dump_json()
-        self.assertIn("</｜DSML｜invoke>\\n", serialized)
-        self.assertNotIn("</｜DSML｜invoke>\\n\\n", serialized)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        tool_choice_name = ToolChoiceFuncName(name="search")
-        tool_choice = ToolChoice(function=tool_choice_name)
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+        _check_structural_tags(self, "search", check_dsml=True)
 
 
 class TestQwen3CoderDetector(unittest.TestCase):
@@ -2175,79 +1867,67 @@ class TestQwen3CoderDetector(unittest.TestCase):
     def setUp(self):
         """Initialize test fixtures before each test method."""
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_current_weather",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string"},
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
-                            "days": {"type": "integer"},
+            function_tool(
+                name="get_current_weather",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
                         },
-                        "required": ["location"],
+                        "days": {"type": "integer"},
                     },
-                ),
+                    "required": ["location"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="sql_interpreter",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                            "dry_run": {"type": "boolean"},
-                        },
+            function_tool(
+                name="sql_interpreter",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "dry_run": {"type": "boolean"},
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="TodoWrite",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todos": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "content": {"type": "string"},
-                                        "status": {"type": "string"},
-                                    },
-                                    "required": ["content", "status"],
+            function_tool(
+                name="TodoWrite",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "todos": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "content": {"type": "string"},
+                                    "status": {"type": "string"},
                                 },
+                                "required": ["content", "status"],
                             },
                         },
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_current_time",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "cities": {
-                                "anyOf": [
-                                    {
-                                        "type": "array",
-                                        "items": {"type": "string"},
-                                    },
-                                    {"type": "null"},
-                                ],
-                                "default": None,
-                            }
-                        },
+            function_tool(
+                name="get_current_time",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "cities": {
+                            "anyOf": [
+                                {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                {"type": "null"},
+                            ],
+                            "default": None,
+                        }
                     },
-                ),
+                },
             ),
         ]
         self.detector = Qwen3CoderDetector()
@@ -2394,16 +2074,13 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self, schema, raw_value, expected, definitions=None
     ):
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="record",
-                    parameters={
-                        "type": "object",
-                        "properties": {"value": schema},
-                        "$defs": definitions or {},
-                    },
-                ),
+            function_tool(
+                name="record",
+                parameters={
+                    "type": "object",
+                    "properties": {"value": schema},
+                    "$defs": definitions or {},
+                },
             )
         ]
         text = (
@@ -2764,37 +2441,34 @@ null
         3) Test that list of multiple types (including dict) is parsed correctly.
         """
 
-        tool = Tool(
-            type="function",
-            function=Function(
-                name="process_optional_list",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "optional_items_to_process": {
-                            "anyOf": [
-                                {
-                                    "anyOf": [
-                                        # Note: here "null" is listed before the non-null type.
-                                        {"type": "null"},
-                                        {
-                                            "anyOf": [
-                                                {
-                                                    "type": "array",
-                                                    "items": {},
-                                                },
-                                                {"type": "null"},
-                                            ],
-                                        },
-                                    ],
-                                },
-                                {"type": "null"},
-                            ],
-                            "default": None,
-                        }
-                    },
+        tool = function_tool(
+            name="process_optional_list",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "optional_items_to_process": {
+                        "anyOf": [
+                            {
+                                "anyOf": [
+                                    # Note: here "null" is listed before the non-null type.
+                                    {"type": "null"},
+                                    {
+                                        "anyOf": [
+                                            {
+                                                "type": "array",
+                                                "items": {},
+                                            },
+                                            {"type": "null"},
+                                        ],
+                                    },
+                                ],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                    }
                 },
-            ),
+            },
         )
 
         text = """<tool_call>
@@ -2822,69 +2496,22 @@ null
         self.assertTrue(self.detector.supports_structural_tag())
 
     def test_get_model_structural_tag(self):
-        import xgrammar as xgr
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        tool_choice_name = ToolChoiceFuncName(name="get_current_weather")
-        tool_choice = ToolChoice(function=tool_choice_name)
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
-
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+        _check_structural_tags(self, "get_current_weather")
 
 
 class TestQwen4ToolCallParser(unittest.TestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string"},
-                            "days": {"type": "integer"},
-                        },
-                        "required": ["city"],
+            function_tool(
+                name="get_weather",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
                     },
-                ),
+                    "required": ["city"],
+                },
             )
         ]
         self.text = (
@@ -2917,38 +2544,32 @@ class TestQwen4ToolCallParser(unittest.TestCase):
 class TestGptOssDetector(unittest.TestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Searches for information.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                            "topn": {"type": "integer"},
-                        },
-                        "required": ["query"],
+            function_tool(
+                name="search",
+                description="Searches for information.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "topn": {"type": "integer"},
                     },
-                ),
+                    "required": ["query"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information for a city.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string"},
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
+            function_tool(
+                name="get_weather",
+                description="Get weather information for a city.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
                         },
-                        "required": ["city"],
                     },
-                ),
+                    "required": ["city"],
+                },
             ),
         ]
         self.detector = GptOssDetector()
@@ -2964,101 +2585,84 @@ class TestGptOssDetector(unittest.TestCase):
         self.assertFalse(self.detector.has_tool_call("no tool call here"))
 
     def test_get_model_structural_tag(self):
-        import xgrammar as xgr
+        _check_structural_tags(self, "search")
 
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
 
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+def _glm_weather_tool():
+    return function_tool(
+        name="get_weather",
+        description="Get weather information",
+        parameters={
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City name"},
+                "date": {"type": "string", "description": "Date"},
+            },
+            "required": ["city", "date"],
+        },
+    )
 
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
 
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice="required"
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+def _check_glm_todo_arguments(case, separator):
+    """Exercise plain and escaped JSON, including literal backslashes."""
+    tools_with_array = [
+        function_tool(
+            name="todo_write",
+            description="Write todos",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "The updated todo list",
+                    }
+                },
+                "required": ["todos"],
+            },
+        ),
+    ]
 
-        tool_choice_name = ToolChoiceFuncName(name="search")
-        tool_choice = ToolChoice(function=tool_choice_name)
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=True, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+    def check(payload, trailing=""):
+        expected = json.loads(payload)
+        prefix = f"<tool_call>todo_write{separator}<arg_key>todos</arg_key>{separator}<arg_value>"
+        for value in (prefix + payload, json.dumps(prefix + payload)[1:-1]):
+            text = f"{value}</arg_value>{trailing}</tool_call>"
+            result = case.detector.detect_and_parse(text, tools_with_array)
+            case.assertEqual(1, len(result.calls))
+            case.assertEqual("todo_write", result.calls[0].name)
+            params = json.loads(result.calls[0].parameters)
+            case.assertEqual(expected, params["todos"])
 
-        structural_tag = self.detector.get_structural_tag(
-            self.tools, thinking_mode=False, tool_choice=tool_choice
-        )
-        self.assertIsInstance(structural_tag, xgr.StructuralTag)
-        grammar = xgr.Grammar.from_structural_tag(structural_tag)
-        self.assertIsInstance(grammar, xgr.Grammar)
+    check(
+        '[{"id": "1", "task": "Check for hard-coded issues in the backend code", "status": "in_progress"}, '
+        '{"id": "2", "task": "Check for hard-coded issues in the frontend code", "status": "pending"}, '
+        '{"id": "3", "task": "Check for code violating the Single Responsibility Principle", "status": "pending"}, '
+        '{"id": "4", "task": "Generate a rectification proposal report", "status": "pending"}]',
+        trailing="\n",
+    )
+    check(
+        r'[{"id": "1", "task": "Check file at C:\\Users\\test.txt", "status": "pending"}]'
+    )
+    check(r'[{"id": "1", "task": "Print \\n to see newline","status": "pending"}]')
 
 
 class TestGlm4MoeDetector(CustomTestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string", "description": "City name"},
-                            "date": {"type": "string", "description": "Date"},
-                        },
-                        "required": ["city", "date"],
+            _glm_weather_tool(),
+            function_tool(
+                name="api_fetch",
+                description="Fetch an API resource",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "body": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "params": {"type": ["null", "string"]},
                     },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="api_fetch",
-                    description="Fetch an API resource",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "body": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                            "params": {"type": ["null", "string"]},
-                        },
-                    },
-                ),
+                },
             ),
         ]
         self.detector = Glm4MoeDetector()
-
-    def _collect_streaming_tool_calls(self, chunks):
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                while len(tool_calls) <= tool_call_chunk.tool_index:
-                    tool_calls.append({"name": "", "parameters": ""})
-                tc = tool_calls[tool_call_chunk.tool_index]
-                if tool_call_chunk.name:
-                    tc["name"] = tool_call_chunk.name
-                if tool_call_chunk.parameters:
-                    tc["parameters"] += tool_call_chunk.parameters
-        return tool_calls
 
     def test_nonstreaming_function_name_whitespace(self):
         """Whitespace around a defined name must not silently drop the call."""
@@ -3118,21 +2722,9 @@ class TestGlm4MoeDetector(CustomTestCase):
             "<arg_key>date</arg_key>\n<arg_value>2024-06-27</arg_value>\n",
             "</tool_call>",
         ]
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
         self.assertEqual(
@@ -3144,21 +2736,9 @@ class TestGlm4MoeDetector(CustomTestCase):
             "<tool_call>get_weather\n",
             "</tool_call>",
         ]
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -3168,21 +2748,9 @@ class TestGlm4MoeDetector(CustomTestCase):
     def test_streaming_tool_call_without_arguments_single_chunk(self):
         """Test no-argument tool call when name and end token arrive together."""
         chunks = ["<tool_call>get_weather\n</tool_call>"]
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -3200,21 +2768,9 @@ class TestGlm4MoeDetector(CustomTestCase):
             "<arg_key>date</arg_key>\n<arg_value>2024-06-28</arg_value>\n",
             "</tool_call>",
         ]
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
         self.assertEqual(len(tool_calls), 2)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
         self.assertEqual(
@@ -3252,7 +2808,7 @@ class TestGlm4MoeDetector(CustomTestCase):
             "</tool_call>",
         ]
         for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.detector.parse_streaming_increment(chunk, self.tools)
         self.assertEqual(self.detector.current_tool_id, 1)
 
     def test_invalid_tool_call(self):
@@ -3269,21 +2825,9 @@ class TestGlm4MoeDetector(CustomTestCase):
             "<arg_key>date</arg_key>\n<arg_value>2024-06-27</arg_value>\n</tool_call>",
         ]
 
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -3292,107 +2836,7 @@ class TestGlm4MoeDetector(CustomTestCase):
         )
 
     def test_array_argument_with_escaped_json(self):
-        """Test that array arguments with escaped JSON are properly handled without double-escaping."""
-        # Add a tool with array parameter
-        tools_with_array = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="todo_write",
-                    description="Write todos",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todos": {
-                                "type": "array",
-                                "description": "The updated todo list",
-                            }
-                        },
-                        "required": ["todos"],
-                    },
-                ),
-            ),
-        ]
-
-        def check_params(result):
-            self.assertEqual(1, len(result.calls))
-            self.assertEqual("todo_write", result.calls[0].name)
-            params = json.loads(result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(4, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the backend code",
-                params["todos"][0]["task"],
-            )
-            self.assertEqual("in_progress", params["todos"][0]["status"])
-            self.assertEqual("2", params["todos"][1]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the frontend code",
-                params["todos"][1]["task"],
-            )
-            self.assertEqual("pending", params["todos"][1]["status"])
-            self.assertEqual("3", params["todos"][2]["id"])
-            self.assertEqual(
-                "Check for code violating the Single Responsibility Principle",
-                params["todos"][2]["task"],
-            )
-            self.assertEqual("pending", params["todos"][2]["status"])
-            self.assertEqual("4", params["todos"][3]["id"])
-            self.assertEqual(
-                "Generate a rectification proposal report", params["todos"][3]["task"]
-            )
-            self.assertEqual("pending", params["todos"][3]["status"])
-
-        # Simulate the raw response from GLM-4.6 model with normal and escaped JSON in XML
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-
-        def check_single_todos(tool_result, expected):
-            self.assertEqual(1, len(tool_result.calls))
-            self.assertEqual("todo_write", tool_result.calls[0].name)
-            params = json.loads(tool_result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(1, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(expected, params["todos"][0]["task"])
-            self.assertEqual("pending", params["todos"][0]["status"])
-
-        # Test with escaped JSON containing backslashes in content (e.g., Windows paths)
-        expected_path = r"Check file at C:\Users\test.txt"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-
-        # Should contain literal \n, not actual newline
-        expected_output = r"Print \n to see newline"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write\n<arg_key>todos</arg_key>\n<arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
+        _check_glm_todo_arguments(self, separator="\n")
 
     def test_empty_function_name_handling(self):
         """Test that empty function name is handled gracefully without assertion error."""
@@ -3411,23 +2855,7 @@ class TestGlm4MoeDetector(CustomTestCase):
 
     def test_whitespace_preserved_in_arg_values(self):
         """Test that leading/trailing whitespace in arg values is not stripped."""
-        tools_with_string = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="apply_diff",
-                    description="Apply a diff",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "old_string": {"type": "string"},
-                            "new_string": {"type": "string"},
-                        },
-                        "required": ["old_string", "new_string"],
-                    },
-                ),
-            )
-        ]
+        tools_with_string = _apply_diff_tools()
         text = (
             "<tool_call>apply_diff\n"
             "<arg_key>old_string</arg_key>\n"
@@ -3536,7 +2964,7 @@ class TestGlm4MoeDetector(CustomTestCase):
             "</tool_call>"
         )
 
-        tool_calls = self._collect_streaming_tool_calls(list(text))
+        tool_calls = _collect_tool_list(self.detector, self.tools, list(text))
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "api_fetch")
@@ -3558,7 +2986,7 @@ class TestGlm4MoeDetector(CustomTestCase):
                     "</tool_call>"
                 )
 
-                tool_calls = self._collect_streaming_tool_calls(list(text))
+                tool_calls = _collect_tool_list(self.detector, self.tools, list(text))
 
                 params = json.loads(tool_calls[0]["parameters"])
                 self.assertEqual(params, {"body": value})
@@ -3572,9 +3000,7 @@ class TestGlm4MoeDetector(CustomTestCase):
             "<arg_key>x</arg_key>\n<arg_value>null</arg_value>\n"
             "</tool_call>"
         )
-        self.tools = [
-            Tool(type="function", function=Function(name="f", parameters=parameters))
-        ]
+        self.tools = [function_tool(name="f", parameters=parameters)]
         result = Glm4MoeDetector().detect_and_parse(text, self.tools)
         non_streaming = json.loads(result.calls[0].parameters)["x"]
         plans = [[text], list(text)]
@@ -3582,7 +3008,7 @@ class TestGlm4MoeDetector(CustomTestCase):
         streamed = set()
         for chunks in plans:
             self.detector = Glm4MoeDetector()
-            tool_calls = self._collect_streaming_tool_calls(chunks)
+            tool_calls = _collect_tool_list(self.detector, self.tools, chunks)
             streamed.add(json.loads(tool_calls[0]["parameters"])["x"])
         return non_streaming, streamed
 
@@ -3655,23 +3081,7 @@ class TestGlm4MoeDetector(CustomTestCase):
 
 class TestGlm47MoeDetector(unittest.TestCase):
     def setUp(self):
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string", "description": "City name"},
-                            "date": {"type": "string", "description": "Date"},
-                        },
-                        "required": ["city", "date"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = [_glm_weather_tool()]
         self.detector = Glm47MoeDetector()
 
     def test_multiple_tool_calls(self):
@@ -3722,21 +3132,9 @@ class TestGlm47MoeDetector(unittest.TestCase):
             "<arg_key>date</arg_key><arg_value>2024-06-28</arg_value>",
             "</tool_call>",
         ]
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
         self.assertEqual(len(tool_calls), 2)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
         self.assertEqual(
@@ -3774,7 +3172,7 @@ class TestGlm47MoeDetector(unittest.TestCase):
             "</tool_call>",
         ]
         for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.detector.parse_streaming_increment(chunk, self.tools)
         self.assertEqual(self.detector.current_tool_id, 1)
 
     def test_invalid_tool_call(self):
@@ -3791,21 +3189,9 @@ class TestGlm47MoeDetector(unittest.TestCase):
             "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call>",
         ]
 
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                if (
-                    hasattr(tool_call_chunk, "tool_index")
-                    and tool_call_chunk.tool_index is not None
-                ):
-                    while len(tool_calls) <= tool_call_chunk.tool_index:
-                        tool_calls.append({"name": "", "parameters": ""})
-                    tc = tool_calls[tool_call_chunk.tool_index]
-                    if tool_call_chunk.name:
-                        tc["name"] = tool_call_chunk.name
-                    if tool_call_chunk.parameters:
-                        tc["parameters"] += tool_call_chunk.parameters
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, chunks, skip_unindexed=True
+        )
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -3814,127 +3200,11 @@ class TestGlm47MoeDetector(unittest.TestCase):
         )
 
     def test_array_argument_with_escaped_json(self):
-        """Test that array arguments with escaped JSON are properly handled without double-escaping."""
-        # Add a tool with array parameter
-        tools_with_array = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="todo_write",
-                    description="Write todos",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todos": {
-                                "type": "array",
-                                "description": "The updated todo list",
-                            }
-                        },
-                        "required": ["todos"],
-                    },
-                ),
-            ),
-        ]
-
-        def check_params(result):
-            self.assertEqual(1, len(result.calls))
-            self.assertEqual("todo_write", result.calls[0].name)
-            params = json.loads(result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(4, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the backend code",
-                params["todos"][0]["task"],
-            )
-            self.assertEqual("in_progress", params["todos"][0]["status"])
-            self.assertEqual("2", params["todos"][1]["id"])
-            self.assertEqual(
-                "Check for hard-coded issues in the frontend code",
-                params["todos"][1]["task"],
-            )
-            self.assertEqual("pending", params["todos"][1]["status"])
-            self.assertEqual("3", params["todos"][2]["id"])
-            self.assertEqual(
-                "Check for code violating the Single Responsibility Principle",
-                params["todos"][2]["task"],
-            )
-            self.assertEqual("pending", params["todos"][2]["status"])
-            self.assertEqual("4", params["todos"][3]["id"])
-            self.assertEqual(
-                "Generate a rectification proposal report", params["todos"][3]["task"]
-            )
-            self.assertEqual("pending", params["todos"][3]["status"])
-
-        # Simulate the raw response from GLM-4.6 model with normal and escaped JSON in XML
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check for hard-coded issues in the backend code\", \"status\": \"in_progress\"}, {\"id\": \"2\", \"task\": \"Check for hard-coded issues in the frontend code\", \"status\": \"pending\"}, {\"id\": \"3\", \"task\": \"Check for code violating the Single Responsibility Principle\", \"status\": \"pending\"}, {\"id\": \"4\", \"task\": \"Generate a rectification proposal report\", \"status\": \"pending\"}]</arg_value>
-</tool_call>""",
-            tools_with_array,
-        )
-        check_params(result)
-
-        def check_single_todos(tool_result, expected):
-            self.assertEqual(1, len(tool_result.calls))
-            self.assertEqual("todo_write", tool_result.calls[0].name)
-            params = json.loads(tool_result.calls[0].parameters)
-            self.assertIsInstance(params["todos"], list)
-            self.assertEqual(1, len(params["todos"]))
-            self.assertEqual("1", params["todos"][0]["id"])
-            self.assertEqual(expected, params["todos"][0]["task"])
-            self.assertEqual("pending", params["todos"][0]["status"])
-
-        # Test with escaped JSON containing backslashes in content (e.g., Windows paths)
-        expected_path = r"Check file at C:\Users\test.txt"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Check file at C:\\\\Users\\\\test.txt\", \"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_path)
-
-        # Should contain literal \n, not actual newline
-        expected_output = r"Print \n to see newline"
-        result = self.detector.detect_and_parse(
-            """<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
-        result = self.detector.detect_and_parse(
-            r"""<tool_call>todo_write<arg_key>todos</arg_key><arg_value>[{\"id\": \"1\", \"task\": \"Print \\\\n to see newline\",\"status\": \"pending\"}]</arg_value></tool_call>""",
-            tools_with_array,
-        )
-        check_single_todos(result, expected_output)
+        _check_glm_todo_arguments(self, separator="")
 
     def test_whitespace_preserved_in_arg_values(self):
         """Test that leading/trailing whitespace in arg values is not stripped."""
-        tools_with_string = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="apply_diff",
-                    description="Apply a diff",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "old_string": {"type": "string"},
-                            "new_string": {"type": "string"},
-                        },
-                        "required": ["old_string", "new_string"],
-                    },
-                ),
-            )
-        ]
+        tools_with_string = _apply_diff_tools()
         text = (
             "<tool_call>apply_diff"
             "<arg_key>old_string</arg_key>"
@@ -4083,7 +3353,7 @@ class TestGlm47FullAssistantGrammar(unittest.TestCase):
 
     def _compile(self, parameters=None, choice="auto", parallel=True, thinking=False):
         tools = [
-            Tool(type="function", function=Function(name=name, parameters=parameters))
+            function_tool(name=name, parameters=parameters)
             for name in ("alpha", "beta")
         ]
         parser = FunctionCallParser(tools, "glm47")
@@ -4249,44 +3519,24 @@ class TestGlm47FullAssistantGrammar(unittest.TestCase):
 class TestLing3Detector(unittest.TestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string"},
-                            "date": {"type": "string"},
-                        },
+            function_tool(
+                name="get_weather",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "date": {"type": "string"},
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_date",
-                    description="Get current date",
-                    parameters={"type": "object", "properties": {}},
-                ),
+            function_tool(
+                name="get_date",
+                description="Get current date",
+                parameters={"type": "object", "properties": {}},
             ),
         ]
         self.detector = Ling3Detector()
-
-    def _collect_streaming_tool_calls(self, chunks):
-        tool_calls = []
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for tool_call_chunk in result.calls:
-                while len(tool_calls) <= tool_call_chunk.tool_index:
-                    tool_calls.append({"name": "", "parameters": ""})
-                tc = tool_calls[tool_call_chunk.tool_index]
-                if tool_call_chunk.name:
-                    tc["name"] = tool_call_chunk.name
-                if tool_call_chunk.parameters:
-                    tc["parameters"] += tool_call_chunk.parameters
-        return tool_calls
 
     def test_stream_end_preserves_text_with_tools(self):
         call = "<tool_call>get_date</tool_call>"
@@ -4399,8 +3649,8 @@ class TestLing3Detector(unittest.TestCase):
         self.assertEqual(json.loads(result.calls[0].parameters), {})
 
     def test_streaming_empty_args_emits_single_empty_object(self):
-        tool_calls = self._collect_streaming_tool_calls(
-            ["<tool_call>get_date", "</tool_call>"]
+        tool_calls = _collect_tool_list(
+            self.detector, self.tools, ["<tool_call>get_date", "</tool_call>"]
         )
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_date")
@@ -4431,7 +3681,7 @@ class TestLing3Detector(unittest.TestCase):
         for layout, (chunks, expected) in cases.items():
             with self.subTest(layout=layout):
                 self.setUp()
-                tool_calls = self._collect_streaming_tool_calls(chunks)
+                tool_calls = _collect_tool_list(self.detector, self.tools, chunks)
                 self.assertEqual(len(tool_calls), 1)
                 self.assertEqual(tool_calls[0]["name"], "get_weather")
                 self.assertEqual(tool_calls[0]["parameters"], expected)
@@ -4440,45 +3690,7 @@ class TestLing3Detector(unittest.TestCase):
 class TestJsonArrayParser(unittest.TestCase):
     def setUp(self):
         # Create sample tools for testing
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "properties": {
-                            "location": {
-                                "type": "string",
-                                "description": "Location to get weather for",
-                            },
-                            "unit": {
-                                "type": "string",
-                                "description": "Temperature unit",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
-                        },
-                        "required": ["location"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search for information",
-                    parameters={
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query",
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = _location_and_search_tools()
         self.detector = JsonArrayParser()
 
     def test_parse_streaming_increment_malformed_json(self):
@@ -4590,31 +3802,24 @@ class TestJsonArrayParser(unittest.TestCase):
 
     def test_three_tool_calls_separate_chunks_with_commas(self):
         """Test parsing 3 tool calls in separate chunks with commas at the end"""
-        # First tool call: 2 chunks
-        chunk1_1 = '[{"name": "get_weather", "parameters": '
-        result1_1 = self.detector.parse_streaming_increment(chunk1_1, self.tools)
-        chunk1_2 = '{"location": "Tokyo"}},'
-        result1_2 = self.detector.parse_streaming_increment(chunk1_2, self.tools)
-        self.assertIsInstance(result1_2, StreamingParseResult)
-        self.assertGreater(len(result1_2.calls), 0, "Should parse first tool call")
+        weather = '{"name": "get_weather", "parameters": '
+        search = '{"name": "search", "parameters": '
+        chunks = (
+            ("first", "[" + weather, '{"location": "Tokyo"}},'),
+            ("second", search, '{"query": "restaurants"}},'),
+            ("third", weather, '{"location": "Paris"}}]'),
+        )
+        results = []
+        for position, prefix, suffix in chunks:
+            self.detector.parse_streaming_increment(prefix, self.tools)
+            result = self.detector.parse_streaming_increment(suffix, self.tools)
+            self.assertIsInstance(result, StreamingParseResult)
+            self.assertGreater(
+                len(result.calls), 0, f"Should parse {position} tool call"
+            )
+            results.append(result)
 
-        # Second tool call: 2 chunks
-        chunk2_1 = '{"name": "search", "parameters": '
-        result2_1 = self.detector.parse_streaming_increment(chunk2_1, self.tools)
-        chunk2_2 = '{"query": "restaurants"}},'
-        result2_2 = self.detector.parse_streaming_increment(chunk2_2, self.tools)
-        self.assertIsInstance(result2_2, StreamingParseResult)
-        self.assertGreater(len(result2_2.calls), 0, "Should parse second tool call")
-
-        # Third tool call: 2 chunks
-        chunk3_1 = '{"name": "get_weather", "parameters": '
-        result3_1 = self.detector.parse_streaming_increment(chunk3_1, self.tools)
-        chunk3_2 = '{"location": "Paris"}}]'
-        result3_2 = self.detector.parse_streaming_increment(chunk3_2, self.tools)
-        self.assertIsInstance(result3_2, StreamingParseResult)
-        self.assertGreater(len(result3_2.calls), 0, "Should parse third tool call")
-        # Verify all tool calls were parsed correctly
-        total_calls = len(result1_2.calls) + len(result2_2.calls) + len(result3_2.calls)
+        total_calls = sum(len(result.calls) for result in results)
         self.assertEqual(total_calls, 3, "Should have parsed exactly 3 tool calls")
 
 
@@ -4624,61 +3829,52 @@ class TestLfm2Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector."""
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "City name",
-                            },
-                            "unit": {
-                                "type": "string",
-                                "description": "Temperature unit",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
+            function_tool(
+                name="get_weather",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "City name",
                         },
-                        "required": ["city"],
+                        "unit": {
+                            "type": "string",
+                            "description": "Temperature unit",
+                            "enum": ["celsius", "fahrenheit"],
+                        },
                     },
-                ),
+                    "required": ["city"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search for information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query",
-                            },
+            function_tool(
+                name="search",
+                description="Search for information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query",
                         },
-                        "required": ["query"],
                     },
-                ),
+                    "required": ["query"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="calculator",
-                    description="Perform calculations",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "expression": {
-                                "type": "string",
-                                "description": "Math expression",
-                            },
+            function_tool(
+                name="calculator",
+                description="Perform calculations",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "expression": {
+                            "type": "string",
+                            "description": "Math expression",
                         },
-                        "required": ["expression"],
                     },
-                ),
+                    "required": ["expression"],
+                },
             ),
         ]
         self.detector = Lfm2Detector()
@@ -4741,13 +3937,10 @@ class TestLfm2Detector(unittest.TestCase):
         """Test parsing function with no arguments."""
         # Add a no-arg tool for this test
         tools_with_noarg = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_time",
-                    description="Get current time",
-                    parameters={"type": "object", "properties": {}},
-                ),
+            function_tool(
+                name="get_time",
+                description="Get current time",
+                parameters={"type": "object", "properties": {}},
             ),
         ]
         text = "<|tool_call_start|>[get_time()]<|tool_call_end|>"
@@ -5224,12 +4417,7 @@ class TestCohereCommand4Detector(unittest.TestCase):
         tool must not share an index (a client would merge them), and the
         numbering continues across action blocks."""
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name=name, parameters={"type": "object", "properties": {}}
-                ),
-            )
+            function_tool(name=name, parameters={"type": "object", "properties": {}})
             for name in ("get_weather", "search", "calculator")
         ]
         detector = CohereCommand4Detector()
@@ -5257,51 +4445,45 @@ class TestCohereCommand4Detector(unittest.TestCase):
 class TestGigaChat3Detector(unittest.TestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="manage_user_memory",
-                    description="Create, update, or delete a user memory entry.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "content": {
-                                "anyOf": [{"type": "string"}, {"type": "null"}],
-                                "default": None,
-                            },
-                            "action": {
-                                "type": "string",
-                                "enum": ["create", "update", "delete"],
-                                "default": "create",
-                            },
-                            "id": {
-                                "anyOf": [
-                                    {"type": "string", "format": "uuid"},
-                                    {"type": "null"},
-                                ],
-                                "default": None,
-                            },
+            function_tool(
+                name="manage_user_memory",
+                description="Create, update, or delete a user memory entry.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "anyOf": [{"type": "string"}, {"type": "null"}],
+                            "default": None,
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "update", "delete"],
+                            "default": "create",
+                        },
+                        "id": {
+                            "anyOf": [
+                                {"type": "string", "format": "uuid"},
+                                {"type": "null"},
+                            ],
+                            "default": None,
                         },
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string", "description": "City name"},
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
+            function_tool(
+                name="get_weather",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "description": "City name"},
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
                         },
-                        "required": ["city"],
                     },
-                ),
+                    "required": ["city"],
+                },
             ),
         ]
         self.detector = GigaChat3Detector()
@@ -5432,24 +4614,9 @@ function call<|role_sep|>
             ', "id": "preferences"}}',
         ]
 
-        tool_calls_by_index = {}
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "manage_user_memory")
@@ -5471,27 +4638,9 @@ function call<|role_sep|>
             '"arguments": {"city": "Tokyo"}}',
         ]
 
-        accumulated_text = ""
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            accumulated_text += result.normal_text
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        accumulated_text, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(accumulated_text, "I'll help you.")
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5513,25 +4662,9 @@ function call<|role_sep|>
             "}}",
         ]
 
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "manage_user_memory")
@@ -5552,25 +4685,9 @@ function call<|role_sep|>
             "</s>",
         ]
 
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
@@ -5589,25 +4706,9 @@ function call<|role_sep|>
             # Missing closing braces
         ]
 
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         # Should have name but incomplete parameters
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5625,27 +4726,9 @@ function call<|role_sep|>
             "}}",
         ]
 
-        accumulated_text = ""
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            accumulated_text += result.normal_text
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        accumulated_text, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(accumulated_text, "I'll remember that.")
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5672,25 +4755,9 @@ function call<|role_sep|>
             "<|role_sep|>\n",
             *chunked_text,
         ]
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        _, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
@@ -5720,27 +4787,9 @@ function call<|role_sep|>
             '{"action": "create", "id": "prefs"}}',
         ]
 
-        accumulated_text = ""
-        tool_calls_by_index = {}
-
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            accumulated_text += result.normal_text
-
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        accumulated_text, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(accumulated_text, "I'll help you.")
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5760,18 +4809,15 @@ class TestGetStructureConstraint(unittest.TestCase):
 
     def _make_tools(self, strict=False):
         return [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather",
-                    parameters={
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                        "required": ["city"],
-                    },
-                    strict=strict,
-                ),
+            function_tool(
+                name="get_weather",
+                description="Get weather",
+                parameters={
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+                strict=strict,
             ),
         ]
 
@@ -5925,30 +4971,27 @@ class TestQwen25Detector(unittest.TestCase):
 
         self.detector = Qwen25Detector()
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_current_weather",
-                    description="Get the current weather in a given location",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {
-                                "type": "string",
-                                "description": "The city name",
-                            },
-                            "state": {
-                                "type": "string",
-                                "description": "Two-letter state abbreviation",
-                            },
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
+            function_tool(
+                name="get_current_weather",
+                description="Get the current weather in a given location",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {
+                            "type": "string",
+                            "description": "The city name",
                         },
-                        "required": ["city", "state", "unit"],
+                        "state": {
+                            "type": "string",
+                            "description": "Two-letter state abbreviation",
+                        },
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
+                        },
                     },
-                ),
+                    "required": ["city", "state", "unit"],
+                },
             ),
         ]
 
@@ -5977,26 +5020,6 @@ class TestQwen25Detector(unittest.TestCase):
 
     # -- Streaming tests --
 
-    def _collect_streaming_tool_calls(self, chunks):
-        """Helper: feed chunks through streaming parser and collect tool calls by index."""
-        tool_calls_by_index = {}
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
-        return tool_calls_by_index
-
     def test_streaming_multiple_tool_calls(self):
         """Core regression test: multiple tool calls must all be parsed in streaming mode."""
         chunks = [
@@ -6013,7 +5036,7 @@ class TestQwen25Detector(unittest.TestCase):
             ' "arguments": {"city": "LA", "state": "CA", "unit": "fahrenheit"}}',
             "\n</tool_call>",
         ]
-        result = self._collect_streaming_tool_calls(chunks)
+        _, result, _ = _collect_indexed_stream(self.detector, self.tools, chunks)
         self.assertEqual(len(result), 3, f"Expected 3 tool calls, got {len(result)}")
         cities = [json.loads(result[i]["parameters"])["city"] for i in sorted(result)]
         self.assertEqual(cities, ["NYC", "Baltimore", "LA"])
@@ -6026,7 +5049,7 @@ class TestQwen25Detector(unittest.TestCase):
             ' "arguments": {"city": "LA", "state": "CA", "unit": "fahrenheit"}}',
             "\n</tool_call>",
         ]
-        result = self._collect_streaming_tool_calls(chunks)
+        _, result, _ = _collect_indexed_stream(self.detector, self.tools, chunks)
         self.assertEqual(len(result), 2, f"Expected 2 tool calls, got {len(result)}")
         cities = [json.loads(result[i]["parameters"])["city"] for i in sorted(result)]
         self.assertEqual(cities, ["NYC", "LA"])
@@ -6043,7 +5066,7 @@ class TestQwen25Detector(unittest.TestCase):
         chunks.append(call2)
         chunks.append("\n</tool_call>")
 
-        result = self._collect_streaming_tool_calls(chunks)
+        _, result, _ = _collect_indexed_stream(self.detector, self.tools, chunks)
         self.assertEqual(len(result), 2, f"Expected 2 tool calls, got {len(result)}")
         cities = [json.loads(result[i]["parameters"])["city"] for i in sorted(result)]
         self.assertEqual(cities, ["NYC", "LA"])
@@ -6059,23 +5082,20 @@ class TestQwen25Detector(unittest.TestCase):
 class TestGemma4Detector(CustomTestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string"},
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
+            function_tool(
+                name="get_weather",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
                         },
-                        "required": ["location"],
                     },
-                ),
+                    "required": ["location"],
+                },
             )
         ]
         self.detector = Gemma4Detector()
@@ -6090,6 +5110,87 @@ class TestGemma4Detector(CustomTestCase):
 
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params["location"], "Tokyo")
+
+    def test_tool_arguments_with_missing_opening_string_delimiter(self):
+        # Bare values with a closing delimiter remain strings, including "42".
+        for args, expected in (
+            ('location:Tokyo<|"|>', {"location": "Tokyo"}),
+            (
+                'location:Paris, France<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "Paris, France", "unit": "celsius"},
+            ),
+            ('refs:[see [1]<|"|>]', {"refs": ["see [1]"]}),
+            (
+                'code:print(x[0], y)<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0], y)", "lang": "py"},
+            ),
+            ('url:https://a.com/?q=1,2<|"|>', {"url": "https://a.com/?q=1,2"}),
+            ('refs:see [1]<|"|>', {"refs": "see [1]"}),
+            (
+                'code:print(x[0])<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0])", "lang": "py"},
+            ),
+            (
+                'code:function f() { return 1; }<|"|>',
+                {"code": "function f() { return 1; }"},
+            ),
+            (
+                'code:f(a, b) { return a; }<|"|>,lang:<|"|>js<|"|>',
+                {"code": "f(a, b) { return a; }", "lang": "js"},
+            ),
+            (
+                'location:42<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "42", "unit": "celsius"},
+            ),
+            (
+                'filters:[{location:Tokyo<|"|>}],unit:<|"|>celsius<|"|>',
+                {"filters": [{"location": "Tokyo"}], "unit": "celsius"},
+            ),
+        ):
+            with self.subTest(args=args):
+                self.detector = Gemma4Detector()
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|> after"
+                split = text.index('<|"|>') + 2
+                normal_text, calls, _ = _collect_indexed_stream(
+                    self.detector, self.tools, [text[:split], text[split:]]
+                )
+                self.assertTrue(calls[0]["parameters"])
+                self.assertEqual(json.loads(calls[0]["parameters"]), expected)
+                self.assertEqual(normal_text, " after")
+                parsed = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_unbalanced_call_drops_its_closing_brace(self):
+        for args, expected in (
+            ("location:foo{bar,unit:5", {"location": "foo{bar", "unit": 5}),
+            ('location:Enter name:<|"|>', {"location": "Enter name:"}),
+            ("location:{b:12", {"location": {"b": 12}}),
+            ("location:[12", {"location": [12]}),
+            ("location:[{b:12", {"location": [{"b": 12}]}),
+            ("location:[[12", {"location": [[12]]}),
+        ):
+            with self.subTest(args=args):
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|>"
+                parsed = Gemma4Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_streaming_recovers_unbalanced_call_before_adjacent_call(self):
+        first = '<|tool_call>call:get_weather{location:Enter name:<|"|>}<tool_call|>'
+        second = (
+            '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|> after'
+        )
+        for chunks in ([first, second], [first + second]):
+            with self.subTest(chunks=len(chunks)):
+                self.detector = Gemma4Detector()
+                text, calls, _ = _collect_indexed_stream(
+                    self.detector, self.tools, chunks
+                )
+                self.assertEqual(text, " after")
+                self.assertEqual(sorted(calls), [0, 1])
+                self.assertEqual(
+                    [json.loads(calls[i]["parameters"]) for i in (0, 1)],
+                    [{"location": "Enter name:"}, {"location": "Tokyo"}],
+                )
 
     def test_parse_streaming_increment(self):
         chunks = [
@@ -6173,20 +5274,20 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(params["details"]["temp"], 25)
         self.assertEqual(params["details"]["unit"], "celsius")
 
-    def test_detect_and_parse_multiple_calls(self):
-        extra_tools = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_time",
-                    description="Get current time",
-                    parameters={
-                        "type": "object",
-                        "properties": {"timezone": {"type": "string"}},
-                    },
-                ),
+    def _tools_with_time(self):
+        return self.tools + [
+            function_tool(
+                name="get_time",
+                description="Get current time",
+                parameters={
+                    "type": "object",
+                    "properties": {"timezone": {"type": "string"}},
+                },
             )
         ]
+
+    def test_detect_and_parse_multiple_calls(self):
+        extra_tools = self._tools_with_time()
         text = (
             'Some text <|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
             'More text <|tool_call>call:get_time{timezone:<|"|>UTC<|"|>}<tool_call|>Done.'
@@ -6196,6 +5297,35 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get_weather")
         self.assertEqual(result.calls[1].name, "get_time")
         self.assertEqual(result.normal_text, "Some text More text Done.")
+
+    def test_detect_and_parse_drops_call_cut_off_by_max_tokens(self):
+        complete = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        cut_off = '<|tool_call>call:get_weather{location:<|"|>Par'
+        for text, expected_calls in [
+            ("Sure. " + cut_off, 0),
+            ("Sure. <|tool_call>call:get_we", 0),
+            ("Sure. " + complete + cut_off, 1),
+        ]:
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, "Sure. ")
+                self.assertEqual(len(result.calls), expected_calls)
+
+    def test_detect_and_parse_keeps_unclosed_call_with_complete_arguments(self):
+        for text, expected_name, expected_args in [
+            (
+                '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}',
+                "get_weather",
+                {"location": "Tokyo"},
+            ),
+            ("<|tool_call>\ncall:get_time{}", "get_time", {}),
+        ]:
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, "")
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(result.calls[0].name, expected_name)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected_args)
 
     def test_parse_gemma4_args_empty(self):
         self.assertEqual(_parse_gemma4_args(""), {})
@@ -6232,28 +5362,6 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(_parse_gemma4_value("hello"), "hello")
         self.assertEqual(_parse_gemma4_value(""), "")
 
-    def _collect_streaming(self, chunks):
-        """Helper: feed chunks and collect normal text + tool calls by index."""
-        normal_text = ""
-        tool_calls_by_index = {}
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, self.tools)
-            normal_text += result.normal_text
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
-        return normal_text, tool_calls_by_index
-
     def test_null_and_exponent_values_round_trip(self):
         """The Gemma 4 chat template renders None as null and small or large
         floats in exponent form; both used to come back as JSON strings."""
@@ -6262,11 +5370,8 @@ class TestGemma4Detector(CustomTestCase):
             "values:[0,-0.5,1E+21,null],x:-3,y:2.5}<tool_call|>"
         )
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="calculate", parameters={"type": "object", "properties": {}}
-                ),
+            function_tool(
+                name="calculate", parameters={"type": "object", "properties": {}}
             )
         ]
         expected = {
@@ -6286,6 +5391,25 @@ class TestGemma4Detector(CustomTestCase):
             json.loads("".join(call.parameters for call in streamed.calls)), expected
         )
 
+    def test_stream_end_flushes_partial_opening_marker(self):
+        """A literal suffix held as a possible marker must reach the client."""
+        parser = FunctionCallParser(self.tools, "gemma4")
+        self.assertEqual(parser.parse_stream_chunk("Hello <|tool_"), ("Hello ", []))
+
+        segments = parser.parse_stream_segments("", finished=True)
+        self.assertEqual("".join(text for text, _ in segments), "<|tool_")
+        self.assertFalse(any(calls for _, calls in segments))
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_stream_end_does_not_emit_truncated_tool_markup_as_text(self):
+        parser = FunctionCallParser(self.tools, "gemma4")
+        text, calls = parser.parse_stream_chunk(
+            "Hello <|tool_call>call:get_weather{location:"
+        )
+        self.assertEqual(text, "Hello ")
+        self.assertEqual([call.name for call in calls], ["get_weather"])
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_non_numeric_bare_values_stay_strings(self):
         """Words containing "e" and spellings float() accepts must not become
         numbers, and overflow must not serialize as the invalid token Infinity."""
@@ -6298,43 +5422,16 @@ class TestGemma4Detector(CustomTestCase):
 
     def test_streaming_multiple_tool_calls(self):
         """Test streaming with two consecutive tool calls."""
-        extra_tools = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_time",
-                    description="Get current time",
-                    parameters={
-                        "type": "object",
-                        "properties": {"timezone": {"type": "string"}},
-                    },
-                ),
-            )
-        ]
+        extra_tools = self._tools_with_time()
         chunks = [
             '<|tool_call>call:get_weather{location:<|"|>',
             'Tokyo<|"|>}<tool_call|>',
             ' <|tool_call>call:get_time{timezone:<|"|>',
             'UTC<|"|>}<tool_call|>',
         ]
-        normal_text = ""
-        tool_calls_by_index = {}
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, extra_tools)
-            normal_text += result.normal_text
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        normal_text, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, extra_tools, chunks
+        )
 
         self.assertEqual(len(tool_calls_by_index), 2)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
@@ -6353,7 +5450,9 @@ class TestGemma4Detector(CustomTestCase):
             'location:<|"|>Paris<|"|>}<tool_call|>',
         ]
 
-        normal_text, tool_calls = self._collect_streaming(chunks)
+        normal_text, tool_calls, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(normal_text, "")
         self.assertEqual(list(tool_calls), [0, 1])
@@ -6368,7 +5467,9 @@ class TestGemma4Detector(CustomTestCase):
         full_text = '<|tool_call>call:get_weather{location:<|"|>Rome<|"|>}<tool_call|>'
         chunks = list(full_text)
 
-        normal_text, tool_calls = self._collect_streaming(chunks)
+        normal_text, tool_calls, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
 
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
@@ -6378,49 +5479,24 @@ class TestGemma4Detector(CustomTestCase):
     def test_streaming_empty_args(self):
         """Test streaming a tool call with no arguments."""
         chunks = ["<|tool_call>call:get_weather{}", "<tool_call|>"]
-        normal_text, tool_calls = self._collect_streaming(chunks)
+        normal_text, tool_calls, _ = _collect_indexed_stream(
+            self.detector, self.tools, chunks
+        )
         self.assertEqual(len(tool_calls), 1)
         self.assertEqual(tool_calls[0]["name"], "get_weather")
 
     def test_streaming_text_between_tool_calls(self):
         """Test streaming with normal text interleaved between two different tool calls."""
-        extra_tools = self.tools + [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_time",
-                    description="Get current time",
-                    parameters={
-                        "type": "object",
-                        "properties": {"timezone": {"type": "string"}},
-                    },
-                ),
-            )
-        ]
+        extra_tools = self._tools_with_time()
         chunks = [
             "Hello! ",
             '<|tool_call>call:get_weather{location:<|"|>Paris<|"|>}<tool_call|>',
             " Let me also check ",
             '<|tool_call>call:get_time{timezone:<|"|>UTC<|"|>}<tool_call|>',
         ]
-        normal_text = ""
-        tool_calls_by_index = {}
-        for chunk in chunks:
-            result = self.detector.parse_streaming_increment(chunk, extra_tools)
-            normal_text += result.normal_text
-            for call in result.calls:
-                if call.tool_index is not None:
-                    if call.tool_index not in tool_calls_by_index:
-                        tool_calls_by_index[call.tool_index] = {
-                            "name": "",
-                            "parameters": "",
-                        }
-                    if call.name:
-                        tool_calls_by_index[call.tool_index]["name"] = call.name
-                    if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+        normal_text, tool_calls_by_index, _ = _collect_indexed_stream(
+            self.detector, extra_tools, chunks
+        )
         self.assertIn("Hello!", normal_text)
         self.assertIn("Let me also check", normal_text)
         self.assertEqual(len(tool_calls_by_index), 2)
@@ -6490,57 +5566,51 @@ class TestTopLevelCompositeToolSchema(unittest.TestCase):
 
     def setUp(self):
         self.oneof_tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="acme",
-                    description="Send a value to Acme.",
-                    parameters={
-                        "type": "object",
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": {"const": "acme"},
-                                    "payload": {
-                                        "type": "object",
-                                        "properties": {
-                                            "value": {"type": "string"},
-                                        },
-                                        "required": ["value"],
+            function_tool(
+                name="acme",
+                description="Send a value to Acme.",
+                parameters={
+                    "type": "object",
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"const": "acme"},
+                                "payload": {
+                                    "type": "object",
+                                    "properties": {
+                                        "value": {"type": "string"},
                                     },
+                                    "required": ["value"],
                                 },
-                                "required": ["kind", "payload"],
                             },
-                            {
-                                "type": "object",
-                                "properties": {"kind": {"const": "other"}},
-                                "required": ["kind"],
-                            },
-                        ],
-                    },
-                ),
+                            "required": ["kind", "payload"],
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"kind": {"const": "other"}},
+                            "required": ["kind"],
+                        },
+                    ],
+                },
             ),
         ]
         self.flat_tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="acme",
-                    description="Send a value to Acme.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "kind": {"type": "string"},
-                            "payload": {
-                                "type": "object",
-                                "properties": {"value": {"type": "string"}},
-                                "required": ["value"],
-                            },
+            function_tool(
+                name="acme",
+                description="Send a value to Acme.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "payload": {
+                            "type": "object",
+                            "properties": {"value": {"type": "string"}},
+                            "required": ["value"],
                         },
-                        "required": ["kind", "payload"],
                     },
-                ),
+                    "required": ["kind", "payload"],
+                },
             ),
         ]
         self.glm47_text = (
@@ -6805,15 +5875,12 @@ class TestStreamChunkOrder(unittest.TestCase):
     """Text and calls streamed in one chunk keep their generation order."""
 
     def setUp(self):
-        tool = Tool(
-            type="function",
-            function=Function(
-                name="get_weather",
-                parameters={
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                },
-            ),
+        tool = function_tool(
+            name="get_weather",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
         )
         self.parser = FunctionCallParser(tools=[tool], tool_call_parser="glm47")
 

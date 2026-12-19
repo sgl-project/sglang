@@ -55,7 +55,7 @@ export const config = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "none",
       options: [
         { id: "none", label: "None" },
@@ -93,11 +93,11 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Who are you? Please briefly introduce yourself."}] }'`,
 
-  // Reproduce command for the Benchmark card's "⚡ Reproduce" modal. No
+  // Reproduce command for the Benchmark card's "Reproduce" modal. No
   // `accuracy` entry: the page carries no accuracy numbers yet.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

@@ -9,12 +9,15 @@ from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import numpy as np
 import requests
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG, WATERMARK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -23,18 +26,15 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
 )
-from sglang.srt.disaggregation.nixl.conn import (
-    _STATE_LAYOUT,
-    GUARD,
-    KVArgsRegisterInfo,
-    NixlKVManager,
-    TransferInfo,
-)
+from sglang.srt.disaggregation.nixl.conn import _KV_LAYOUT, _STATE_LAYOUT, NixlKVManager
+from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
     NixlTransport,
     StridedRun,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -277,7 +277,7 @@ class TestNixlTransferWorker(CustomTestCase):
         }
         mgr.decode_kv_args_table = {
             "agent": SimpleNamespace(
-                unified_layout_error=None,
+                layout_error=None,
                 decode_tp_size=1,
                 decode_tp_rank=0,
                 dst_kv_ptrs=[0],
@@ -363,7 +363,7 @@ class TestNixlTransferWorker(CustomTestCase):
 
     def test_cached_layout_rejection_blocks_aux_only_transfer(self):
         mgr = self._make_manager(34)
-        mgr.decode_kv_args_table["agent"].unified_layout_error = "layout mismatch"
+        mgr.decode_kv_args_table["agent"].layout_error = "layout mismatch"
         mgr.transport.is_loaded = MagicMock(return_value=False)
         mgr.transport.reload = MagicMock()
         mgr.send_kvcache = MagicMock()
@@ -647,7 +647,7 @@ class TestNixlTransferWorker(CustomTestCase):
         }
         mgr.decode_kv_args_table = {
             agent: SimpleNamespace(
-                unified_layout_error=None,
+                layout_error=None,
                 decode_tp_size=len(agents),
                 dst_kv_ptrs=[0x3000 + i * 0x100],
                 dst_aux_ptrs=[0],
@@ -851,8 +851,10 @@ class TestNixlTransferWorker(CustomTestCase):
 
     def _make_staging_manager(self, room):
         mgr = self._make_manager(room)
-        req = TransferInfo(**vars(mgr.transfer_infos[room]["agent"]))
-        req.dst_kv_indices = np.array([100, 101], dtype=np.int32)
+        req = msgspec.structs.replace(
+            mgr.transfer_infos[room]["agent"],
+            dst_kv_indices=np.array([100, 101], dtype=np.int32),
+        )
         mgr.transfer_infos[room] = {"agent": req}
         peer = SimpleNamespace(**vars(mgr.decode_kv_args_table["agent"]))
         peer.decode_tp_size = 2
@@ -1504,11 +1506,12 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.enable_unified_memory = True
         self.agent = StagingFakeAgent()
         mgr.attn_tp_size = mgr.state_tp_size = mgr.pp_size = 1
-        mgr.is_mla_backend = False
+        mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
             page_size=16,
             prefill_start_layer=0,
+            dsa_kv_format=None,
             kv_data_ptrs=[0x10000],
             kv_data_lens=[65536],
             kv_item_lens=[256],
@@ -1537,17 +1540,81 @@ class TestNixlUnifiedMemory(CustomTestCase):
             agent_name="peer",
             dst_dcp_size=1,
             dst_dcp_rank=0,
-            unified_layout_error=None,
+            layout_error=None,
             dst_unified_layout=mgr._unified_wire_layout(),
+            dst_dsa_kv_format=None,
             decode_tp_size=1,
             gpu_id=0,
             staging_base_ptr=0,
             dst_kv_ptrs=[0x40000],
             dst_kv_item_lens=[256],
+            dst_kv_layer_ids=[],
             dst_kv_mem_kinds=["VRAM"],
             dst_state_item_lens=[[128], [512]],
             dst_state_data_ptrs=[[0x40000], [0x40000]],
         )
+
+    def test_plain_layout_rejection_does_not_prevent_next_peer(self):
+        """Reject incompatible rows and preserve the stride of padded host pages."""
+        mgr = self._manager()
+        mgr.enable_unified_memory = False
+        mgr.is_hybrid_mla_backend = False
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.requires_dcp_relayout = MagicMock(return_value=False)
+        mgr.decode_kv_args_table = {}
+        mgr.check_peer_aux_buffer_count = MagicMock()
+        mgr._prepare_state_xfer = MagicMock()
+        agent = DlistCaptureAgent()
+        mgr.transport = NixlTransport(agent=agent)
+        mgr._num_slots_src = 4
+        mgr.transport.register(mgr._local_keys.kv[0], 0x10000, 4 * 256, 0)
+        raw, packed = "raw_fp8:240:16", "fp8_ds_mla:240:16"
+        for number, (src_format, dst_format, kind, stride, valid) in enumerate(
+            (
+                (None, None, "VRAM", 128, False),
+                (None, None, "VRAM", 512, False),
+                (raw, packed, "DRAM", 512, False),
+                (packed, raw, "DRAM", 256, False),
+                (raw, None, "DRAM", 512, False),
+                (None, raw, "DRAM", 512, False),
+                (raw, raw, "DRAM", 128, False),
+                (None, None, "DRAM", 512, True),
+                (raw, raw, "DRAM", 512, True),
+                (raw, None, "DRAM", 256, True),
+            )
+        ):
+            with self.subTest(src=src_format, dst=dst_format, kind=kind, stride=stride):
+                peer = self._peer(mgr)
+                peer.agent_name = f"peer-{number}"
+                peer.agent_metadata = b"metadata"
+                peer.dst_aux_ptrs = [0x30000]
+                peer.dst_num_slots = 4
+                peer.dst_kv_mem_kinds = [kind]
+                peer.dst_dsa_kv_format = dst_format
+                mgr.kv_args.dsa_kv_format = src_format
+                peer.dst_kv_item_lens = [stride]
+                mgr._add_remote_peer(peer)
+                if not valid:
+                    self.assertIn("KV", peer.layout_error)
+                    self.assertNotIn(peer.agent_name, mgr._peers)
+                else:
+                    self.assertIsNone(peer.layout_error)
+                    name, runs, mem_kind = agent.calls[-1]
+                    self.assertEqual((name, mem_kind), (peer.agent_name, kind))
+                    self.assertEqual(runs.tolist(), [[0x40000, 256, 0, stride, 4]])
+                    if stride > 256:
+                        mgr.transport.discard_prepared(
+                            remote=mgr._peers[peer.agent_name].remote, layout=_KV_LAYOUT
+                        )
+                        with patch.object(
+                            mgr, "_transfer_copies", return_value=[]
+                        ) as write:
+                            mgr.send_kvcache(peer.agent_name, [0, 1], [2, 3])
+                        (copy,) = write.call_args.args[1]
+                        self.assertEqual(
+                            copy.ranges.tolist(),
+                            [[0, 2 * stride, 256], [256, 3 * stride, 256]],
+                        )
 
     def test_registration_roundtrip_and_legacy_marker(self):
         mgr = self._manager()
@@ -1557,21 +1624,65 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.kv_args.engine_rank = 0
         mgr.kv_args.state_layer_ids = [[], []]
         mgr.kv_args.draft_rows_dcp_collapsed = False
+        mgr.kv_args.state_dim_per_tensor = []
         self.agent.name = "decode"
         self.agent.get_agent_metadata = lambda: b"metadata"
         message = mgr.build_receiver_registration_message()[1:]
-        peer = KVArgsRegisterInfo.from_zmq(message)
+        peer = nixl_legacy.parse_register(message)
         self.assertEqual(peer.dst_unified_layout, mgr._unified_wire_layout())
         mgr._validate_unified_peer(peer)
-        legacy = KVArgsRegisterInfo.from_zmq(message[:-1])
+        legacy = nixl_legacy.parse_register(message[:-1])
         self.assertIsNone(legacy.dst_unified_layout)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(legacy)
         mgr.enable_unified_memory = False
         self.assertEqual(mgr.build_receiver_registration_message()[1:], message[:-1])
+        mgr.kv_args.dsa_kv_format = "raw_fp8:240:16"
+        plain = mgr.build_receiver_registration_message()[1:]
+        self.assertEqual(
+            nixl_legacy.parse_register(plain).dst_dsa_kv_format,
+            mgr.kv_args.dsa_kv_format,
+        )
+        self.assertIsNone(legacy.dst_dsa_kv_format)
         mgr._validate_unified_peer(legacy)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(peer)
+
+        # A rejected REGISTER and a failed import must not block a corrected retry.
+        mgr.decode_kv_args_table = {}
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr._prepare_payload_xfer = MagicMock()
+        mgr._prepare_state_xfer = MagicMock()
+        mgr._on_prefill_inbound(peer)
+        self.assertIsNotNone(peer.layout_error)
+        with patch.object(
+            self.agent, "add_remote_agent", side_effect=RuntimeError("offline")
+        ):
+            mgr._on_prefill_inbound(nixl_legacy.parse_register(plain))
+        self.assertIn("offline", mgr.decode_kv_args_table["decode"].layout_error)
+        self.assertNotIn("decode", mgr._peers)
+        mgr._prepare_payload_xfer.assert_not_called()
+
+        self.agent.remove_remote_agent = MagicMock()
+        with patch.object(
+            mgr, "_prepare_payload_xfer", side_effect=RuntimeError("prep_xfer_dlist")
+        ):
+            mgr._on_prefill_inbound(nixl_legacy.parse_register(plain))
+        self.assertIn(
+            "prep_xfer_dlist", mgr.decode_kv_args_table["decode"].layout_error
+        )
+        self.assertNotIn("decode", mgr._peers)
+        self.agent.remove_remote_agent.assert_called_once_with("decode")
+
+        retry = nixl_legacy.parse_register(plain)
+        mgr._on_prefill_inbound(retry)
+        self.assertIs(mgr.decode_kv_args_table["decode"], retry)
+        self.assertIsNone(retry.layout_error)
+        mgr._invalidate_peer_registration("decode", ValueError("bad REGISTER"))
+        mgr._on_prefill_inbound(nixl_legacy.parse_register(plain))
+        self.assertIs(mgr.decode_kv_args_table["decode"], retry)
+        self.assertIsNotNone(retry.layout_error)
+        mgr._prepare_payload_xfer.assert_called_once_with(retry)
 
     def test_peer_checks_all_entry_geometry_before_preparing(self):
         mgr = self._manager()
@@ -1601,21 +1712,83 @@ class TestNixlUnifiedMemory(CustomTestCase):
                 if field is not None:
                     setattr(peer, field, value)
                 mgr.decode_kv_args_table = {}
+                mgr._peers.clear()
                 self.agent.add_remote_agent.reset_mock()
                 mgr._prepare_payload_xfer.reset_mock()
                 mgr._prepare_state_xfer.reset_mock()
                 mgr._add_remote_peer(peer)
                 self.assertIs(mgr.decode_kv_args_table["peer"], peer)
                 if field is None:
-                    self.assertIsNone(peer.unified_layout_error)
+                    self.assertIsNone(peer.layout_error)
                     self.agent.add_remote_agent.assert_called_once_with(b"metadata")
                     mgr._prepare_payload_xfer.assert_called_once_with(peer)
                     mgr._prepare_state_xfer.assert_called_once_with(peer)
                 else:
-                    self.assertIn("NIXL unified-memory PD", peer.unified_layout_error)
+                    self.assertIn("NIXL unified-memory PD", peer.layout_error)
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+
+
+class _StopServing(Exception):
+    pass
+
+
+class TestNixlLegacyControlMessages(CustomTestCase):
+    def test_malformed_frames_are_dropped_and_the_listener_keeps_serving(self):
+        """A truncated or misaligned frame must be dropped, not end the
+        listener thread with IndexError or struct.error."""
+        transfer = nixl_legacy.encode_transfer(
+            room=5,
+            host="127.0.0.1",
+            port=1234,
+            agent_name="healthy",
+            kv_indices=np.arange(4, dtype=np.int32),
+            aux_index=0,
+            state_indices=[[1, 2]],
+            required_dst_info_num=1,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+        misaligned = list(transfer)
+        misaligned[8] = b"\x01"
+        inbox = iter(
+            [
+                [],
+                [GUARD, b"None", b"127.0.0.1"],
+                [GUARD, b"None", b"127.0.0.1", b"1234", b"decode"],
+                [GUARD, b"None", b"127.0.0.1", b"1234", b"healthy\xff"],
+                transfer[:4],
+                misaligned,
+                [WATERMARK_TAG],
+                [ABORT_TAG, b"7"],
+            ]
+        )
+
+        def recv():
+            msg = next(inbox, None)
+            if msg is None:
+                raise _StopServing
+            return msg
+
+        mgr = object.__new__(NixlKVManager)
+        mgr.enable_staging = True
+        stale = SimpleNamespace(layout_error=None)
+        healthy = SimpleNamespace(layout_error=None)
+        mgr.decode_kv_args_table = {
+            "decode": stale,
+            "healthy": healthy,
+        }
+        mgr._on_abort_notification = MagicMock()
+        with self.assertRaises(_StopServing):
+            mgr._serve_control_messages(
+                recv, mgr._parse_prefill_inbound, mgr._on_prefill_inbound
+            )
+        mgr._on_abort_notification.assert_called_once_with(AbortNotification(room=7))
+        self.assertIsNone(healthy.layout_error)
+        self.assertIsNotNone(stale.layout_error)
+        with self.assertRaisesRegex(ValueError, "NIXL peer registration failed"):
+            mgr._prepare_payload_xfer(stale)
 
 
 class TestNixlPrefillComplete(CustomTestCase):

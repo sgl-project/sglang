@@ -12,7 +12,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,12 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     inkling2 = any(arch in INKLING2_ARCHS for arch in hf_config.architectures)
     if inkling2:
+        # Fails before any scheduler launches; models/inkling2.py keeps the same check.
+        if attn_dp_enabled_of(cfg) and not cfg.encoder_only:
+            raise ValueError(
+                "Inkling2 does not support attention data parallelism "
+                "(including elastic EP offset joiners); use --dp-size replicas instead"
+            )
         if cfg.tool_call_parser is None:
             overrides["tool_call_parser"] = "inkling2"
         if cfg.reasoning_parser is None:
@@ -79,7 +85,7 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         # Inkling2's MegaMoE path slices the replicated attention-TP tokens itself;
         # the scheduler-side attn-TP gather would only pad batches to attn_tp_size.
         megamoe = overrides.get("moe_a2a_backend", cfg.moe_a2a_backend) == "megamoe"
-        if megamoe and cfg.attn_dp_size == 1:
+        if megamoe:
             overrides["disable_attn_tp_gather"] = True
         # NVFP4 experts need expert parallelism. ep_size == 1 is the field
         # default; any other value is the user's and wins.

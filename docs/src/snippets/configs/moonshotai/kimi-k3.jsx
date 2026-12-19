@@ -496,11 +496,11 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce command for the benchmark card's "⚡ Reproduce" modal. The
+  // Reproduce command for the benchmark card's "Reproduce" modal. The
   // sweep is 8k-in / 1k-out random, num_prompts = 5 × concurrency, cache-cold.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -769,9 +769,9 @@ export const config = {
         // CUDA-side transfer engines; the NPU PD recipe (A3) transfers over
         // the Ascend memory fabric instead, so they stay off a3.
         {
-          id: "nixl", label: "NiXL",
+          id: "nixl", label: "NIXL",
           disable: [{ when: { hw: ["a3"] },
-            reason: "NiXL is CUDA-side; NPU PD transfers use the Ascend memory fabric." }],
+            reason: "NIXL is CUDA-side; NPU PD transfers use the Ascend memory fabric." }],
         },
         {
           id: "mooncake", label: "Mooncake",
@@ -823,7 +823,7 @@ export const config = {
           get disable() { return config.dcpStorageDisableRules; } },
         { id: "hf3fs",    label: "HF3FS",
           get disable() { return config.dcpStorageDisableRules; } },
-        { id: "nixl",     label: "NiXL",
+        { id: "nixl",     label: "NIXL",
           get disable() { return config.dcpStorageDisableRules; } },
       ],
       writePolicies: [
@@ -2486,7 +2486,7 @@ export const config = {
         "--tp-size 64",
         "--attn-dp-size 4",
         "--enable-dp-lm-head",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--mem-fraction-static 0.78",
         "--chunked-prefill-size 16384",
@@ -2556,7 +2556,7 @@ export const config = {
         "--pp-size 2",
         "--attn-dp-size 2",
         "--enable-dp-lm-head",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 8",
         "--enable-dense-mlp-attn-tp",
         "--disable-radix-cache",
         "--disable-custom-all-reduce",
@@ -2623,7 +2623,7 @@ export const config = {
         "--pp-size 1",
         "--attn-dp-size 4",
         "--enable-dp-lm-head",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--disable-radix-cache",
         "--disable-custom-all-reduce",
@@ -2695,7 +2695,6 @@ export const config = {
         "--chunked-prefill-size 2048",
         "--cuda-graph-bs-decode 32",
         "--max-running-requests 32",
-        "--enable-shared-experts-attn-tp",
         "--enable-dense-mlp-attn-tp",
         "--shared-experts-tp-size 4",
         "--reasoning-parser kimi_k3",
