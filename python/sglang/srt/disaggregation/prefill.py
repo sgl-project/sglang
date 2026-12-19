@@ -2770,10 +2770,6 @@ class SchedulerDisaggregationPrefillMixin:
         # The checkpoint above already handed the prefill KV to the tree; the
         # request is not finished, so the release only frees the rest.
         release_kv_cache(req, self.tree_cache, checkpoint=False)
-        # A parked prefill has accepted its tentative handoff token once.
-        if req.output_ids and req.grammar is not None:
-            req.grammar.rollback(len(req.output_ids))
-            req.grammar.finished = False
         req.discard_unsent_output()
         req.reset_for_retract()
         req.start_send_idx = 0

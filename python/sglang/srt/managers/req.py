@@ -1153,13 +1153,18 @@ class Req(ReqDllmMixin):
         *,
         defer_cow_slot: bool = False,
     ):
-        # Grammar rollback may be bounded. Keep the configured starting state
-        # only for prompts whose local re-prefill can restart generation.
+        # Rollback may be bounded or unsupported. Save the configured matcher
+        # before a tentative handoff or a restartable embedding generation.
         if (
-            self.input_embeds is not None
-            and isinstance(self.grammar, BaseGrammarObject)
+            isinstance(self.grammar, BaseGrammarObject)
             and self._initial_grammar is None
-            and get_disagg().disaggregation_mode == "null"
+            and (
+                self.pending_bootstrap
+                or (
+                    self.input_embeds is not None
+                    and get_disagg().disaggregation_mode == "null"
+                )
+            )
         ):
             self._initial_grammar = self.grammar.copy()
 

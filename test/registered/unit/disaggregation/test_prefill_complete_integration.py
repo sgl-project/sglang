@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import numpy as np
 import torch
 
+from sglang.srt.constrained.outlines_backend import OutlinesGrammar
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -412,13 +414,18 @@ class TestAllocationIntegration(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
-        req = Req("retry", "", list(range(32)), SamplingParams(), return_logprob=True)
+        req = Req(
+            "retry", "", array("q", range(32)), SamplingParams(), return_logprob=True
+        )
         req.prefill_attempt_count = 1
+        req.pending_bootstrap = True
+        # Outlines can start a fresh matcher but cannot roll back a token.
+        req.grammar = OutlinesGrammar(Mock(get_next_state=Mock(return_value=1)))
+        req.init_next_round_input()
+        req.grammar.accept_token(42)
         req.output_ids.append(42)
         req.logprob.output_token_logprobs_idx.append(42)
-        req.grammar = Mock()
         req.kv.cache_protected_len = 16
-        req.full_untruncated_fill_ids = list(range(32))
         req.logprob_start_len = -1
         req.storage_prefetch_retry_attempts = 3
         req.storage_prefetch_last_match_len = 8
@@ -450,7 +457,7 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(list(req.output_ids), [])
             self.assertEqual(req.logprob.output_token_logprobs_idx, [])
             self.assertEqual(req.cache_request_handle.attempt_id, 1)
-            req.grammar.rollback.assert_called_once_with(1)
+            self.assertEqual(req.grammar.state, 0)
             self.assertTrue(req.pending_bootstrap)
             self.assertEqual(req.storage_prefetch_retry_attempts, 0)
             self.assertEqual(req.storage_prefetch_last_match_len, 16)
