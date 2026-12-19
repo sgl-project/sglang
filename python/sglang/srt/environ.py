@@ -948,6 +948,11 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Offload decode destination ZMQ send_metadata serialization and I/O to a
+    # background thread so DP barriers do not stall on per-peer socket locks.
+    SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)

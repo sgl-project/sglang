@@ -1091,6 +1091,7 @@ class KVStorage:
         reads them, before its first wait, so nothing else pays a device
         read for them."""
         release = ReceiveHold()
+        self.end_receive_hold(req)
         self._receive_holds[_lifetime(req)] = (req, release)
         # One copy of the rows, which every member band's record shares.
         tokens = self.requests.req_to_token[
