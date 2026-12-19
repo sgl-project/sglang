@@ -614,6 +614,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "kv_cache_dtype_skip_layers",
     "qsa_decode_backend",
 )
 # fmt: on
