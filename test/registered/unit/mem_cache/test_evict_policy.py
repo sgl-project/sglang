@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import MagicMock
 
 from sglang.srt.mem_cache.evict_policy import (
+    EvictionStrategy,
     FIFOStrategy,
     FILOStrategy,
     LFUStrategy,
@@ -16,6 +17,8 @@ from sglang.srt.mem_cache.evict_policy import (
     MRUStrategy,
     PriorityStrategy,
     SLRUStrategy,
+    StateCostStrategy,
+    TLRUStrategy,
 )
 
 
@@ -185,6 +188,32 @@ class TestEvictionOrdering(unittest.TestCase):
         ]
         actual = [strategy.get_priority(n) for n in eviction_order]
         self.assertEqual(actual, expected)
+
+
+class TestMonotonicPriorityContract(unittest.TestCase):
+    def test_monotonic_priority_flags(self):
+        for cls in (
+            LRUStrategy,
+            LFUStrategy,
+            FIFOStrategy,
+            FILOStrategy,
+            StateCostStrategy,
+            SLRUStrategy,
+        ):
+            self.assertTrue(cls.monotonic_priority, f"{cls.__name__} must be monotonic")
+
+        for cls in (EvictionStrategy, MRUStrategy, TLRUStrategy, PriorityStrategy):
+            self.assertFalse(
+                cls.monotonic_priority, f"{cls.__name__} must not be monotonic"
+            )
+
+    def test_custom_strategy_defaults_to_non_monotonic(self):
+        class _CustomStrategy(EvictionStrategy):
+            def get_priority(self, node):
+                return -node.last_access_time
+
+        self.assertFalse(_CustomStrategy.monotonic_priority)
+        self.assertFalse(_CustomStrategy().monotonic_priority)
 
 
 if __name__ == "__main__":
