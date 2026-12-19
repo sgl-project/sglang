@@ -37,10 +37,11 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -606,11 +607,14 @@ class QSAIndexer(MultiPlatformOp):
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
+        deterministic = is_batch_invariant_mode_enabled()
+        # Batch-invariant mode on HIP keeps the generic path: qsa_fast_topk does not
+        # use the deterministic kernel there.
         use_fast_topk = (
             not _is_npu
             and q.is_cuda
             and self.block_topk == 512
-            and not is_batch_invariant_mode_enabled()
+            and not (deterministic and _is_hip)
         )
         logits = qsa_mqa_decode(
             q,
@@ -632,6 +636,7 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths.to(torch.int32),
                 topk=self.block_topk,
                 row_starts=None,
+                deterministic=deterministic,
             )
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
