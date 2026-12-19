@@ -135,8 +135,8 @@ For DeepSeek-V4.1 Flash on 910B, the C1/C2 history and Indexer K default to BF16
 You can enable either INT8 format independently with the `dsv4` attention backend.
 The attention queries and sliding windows stay in BF16, including the DSpark window.
 
-Use CANN 9.2.x with a matching 910B build of `sgl-kernel-npu`. The stock images above
-may lack these experimental operators. Check the following dependencies before enabling them.
+Use CANN 9.2.0 or 9.2.1 with a matching 910B build of `sgl-kernel-npu`. The stock
+images above may lack these experimental operators.
 
 - **G64 history** requires the 910B backport of [ops-transformer #19817](https://gitcode.com/cann/ops-transformer/pull/19817).
   The `sgl_ops_transformer_g64` vendor must register both MixedQuantSparseFlashMla mode 5
@@ -148,7 +148,27 @@ may lack these experimental operators. Check the following dependencies before e
   transforms mixes Indexer Q and K after RoPE. Each 128-value vector uses one FP16
   scale. Only K and its scale are cached, using 130 bytes per row.
 
-Set the same environment on every prefill and decode worker before launch.
+[sgl-kernel-npu #1230](https://github.com/sgl-project/sgl-kernel-npu/pull/1230)
+packages both operators and applies the CANN 9.2 compiler fix to the pinned
+ops-transformer source. If your wheel lacks these bindings, build the 910B
+profile on Linux after installing SGLang. Use the same CANN SDK, PyTorch and
+`torch_npu` versions as your workers. Adjust the toolkit path for your installation.
+
+```bash
+git clone https://github.com/sgl-project/sgl-kernel-npu.git
+cd sgl-kernel-npu
+git fetch origin refs/pull/1230/head
+git checkout --detach b7fc0297ddb7af88f4537c3b52c044dc4c30da7d
+git submodule update --init --recursive
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python3 -m pip install build
+SGL_KERNEL_NPU_910B_NATIVE=1 python3 setup.py --arch-version 2201 -j 4
+python3 -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
+```
+
+Install the same wheel on each worker. In a fresh process with a visible 910B,
+[check the bindings](https://github.com/sgl-project/sgl-kernel-npu/blob/b7fc0297ddb7af88f4537c3b52c044dc4c30da7d/docs/build.md#native-int8-history-and-indexing-on-ascend-910b)
+before setting these variables on all prefill and decode workers.
 
 ```bash
 export SGLANG_NPU_DSV41_G64_KV=1
