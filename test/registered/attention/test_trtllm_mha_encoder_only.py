@@ -6,6 +6,10 @@ layers, which need bidirectional attention), and the expanded formulation
 (bs*L single-token rows, kv length = prefix + L) matches the full-window
 reference -- what TRTLLMHAAttnBackend runs for ENCODER_ONLY layers on the
 draft worker.
+
+A third pin covers a sliding-window ENCODER_ONLY layer: the kernel takes one
+window per call, counted back from the end of the KV, so each block position
+takes its own call with its own window.
 """
 
 import math
@@ -27,6 +31,7 @@ L = 7
 NUM_Q_HEADS = 8
 NUM_KV_HEADS = 2
 HEAD_DIM = 64
+WINDOW_LEFT = 15
 
 
 def _build_inputs(seed=3):
@@ -61,10 +66,11 @@ def _gather_kv(kv_cache, block_tables, req):
     return k[:, :seq_len], v[:, :seq_len]
 
 
-def _sdpa_reference(q, kv_cache, block_tables, *, bidirectional):
+def _sdpa_reference(q, kv_cache, block_tables, *, bidirectional, window_left=-1):
     """Per-request SDPA over the paged KV; the L query tokens sit at the last
     L positions. bidirectional=True lets every query see all prefix+L keys;
-    False applies the verify-style causal mask (query i sees prefix+i+1)."""
+    False applies the verify-style causal mask (query i sees prefix+i+1).
+    window_left >= 0 also hides the keys more than window_left before a query."""
     seq_len = PREFIX + L
     group = NUM_Q_HEADS // NUM_KV_HEADS
     outs = []
@@ -78,6 +84,10 @@ def _sdpa_reference(q, kv_cache, block_tables, *, bidirectional):
             kv_pos = torch.arange(seq_len, device=DEVICE).view(1, 1, -1)
             q_pos = (PREFIX + torch.arange(L, device=DEVICE)).view(1, -1, 1)
             scores = scores.masked_fill(kv_pos > q_pos, float("-inf"))
+        if window_left >= 0:
+            kv_pos = torch.arange(seq_len, device=DEVICE).view(1, 1, -1)
+            q_pos = (PREFIX + torch.arange(L, device=DEVICE)).view(1, -1, 1)
+            scores = scores.masked_fill(kv_pos < q_pos - window_left, float("-inf"))
         out = torch.einsum("hqk,hkd->hqd", torch.softmax(scores, dim=-1), v)
         outs.append(out.permute(1, 0, 2))
     return torch.cat(outs, dim=0).to(q.dtype)
@@ -142,6 +152,59 @@ class TestTrtllmMhaEncoderOnlyVerify(CustomTestCase):
             full_ref.float(),
             atol=2e-2,
             rtol=2e-2,
+        )
+
+    def test_per_position_calls_match_windowed_bidirectional_reference(self):
+        import flashinfer
+
+        q, kv_cache, block_tables, workspace = _build_inputs()
+        seq_lens = torch.full((BS,), PREFIX + L, dtype=torch.int32, device=DEVICE)
+
+        def decode(query, tables, lens, window_left):
+            return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                query=query.contiguous(),
+                kv_cache=kv_cache,
+                workspace_buffer=workspace,
+                block_tables=tables,
+                seq_lens=lens,
+                max_seq_len=PREFIX + L,
+                bmm1_scale=1.0 / math.sqrt(HEAD_DIM),
+                bmm2_scale=1.0,
+                window_left=window_left,
+                out_dtype=torch.bfloat16,
+                q_len_per_req=1,
+            )
+
+        windowed_ref = _sdpa_reference(
+            q, kv_cache, block_tables, bidirectional=True, window_left=WINDOW_LEFT
+        )
+        q_block = q.view(BS, L, NUM_Q_HEADS, HEAD_DIM)
+        per_position = torch.stack(
+            [
+                decode(q_block[:, i], block_tables, seq_lens, WINDOW_LEFT + L - 1 - i)
+                for i in range(L)
+            ],
+            dim=1,
+        )
+        torch.testing.assert_close(
+            per_position.view(-1, NUM_Q_HEADS, HEAD_DIM).float(),
+            windowed_ref.float(),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+        # One shared window drops keys that the early block positions read.
+        row_map = torch.arange(BS * L, device=DEVICE) // L
+        shared_window = decode(
+            q, block_tables[row_map].contiguous(), seq_lens[row_map], WINDOW_LEFT
+        )
+        self.assertFalse(
+            torch.allclose(
+                shared_window.view(-1, NUM_Q_HEADS, HEAD_DIM).float(),
+                windowed_ref.float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
         )
 
 
