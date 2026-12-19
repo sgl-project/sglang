@@ -972,7 +972,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Answer a non-streaming request, running web tools between turns."""
         session = request._web_tools
         config = session.config
-        budget = WebToolBudget()
+        budget = WebToolBudget(parallel_tool_calls=request.parallel_tool_calls)
         max_turns = config.max_calls
         working_messages = list(request.messages)
         all_executions: list[WebToolExecution] = []
@@ -1141,7 +1141,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Stream one answer, running web tools between the turns it takes."""
         session = request._web_tools
         config = session.config
-        budget = WebToolBudget()
+        budget = WebToolBudget(parallel_tool_calls=request.parallel_tool_calls)
         max_turns = config.max_calls
         working_messages = list(request.messages)
         usage = _WebSearchUsage()

@@ -127,6 +127,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     WebToolConfig,
     append_web_tool_turn,
     build_builtin_chat_tools,
+    check_external_web_access,
     execute_web_tool_calls,
     extract_responses_web_tool_config,
     parse_tool_arguments,
@@ -361,7 +362,7 @@ class _WebToolState(msgspec.Struct):
     reasoning_tokens: int = 0
     finish_reason: Any = None
     sampling_params: dict[str, Any] = {}
-    # Whether a built-in call the model asked for was reported but never run.
+    # A terminal refusal or a call beyond the request's total budget.
     refused_call: bool = False
     # This request's claim on its response id; None leaves that id's stored
     # response to whoever does own it.
@@ -628,14 +629,6 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _has_response_tool(request: ResponsesRequest, *tool_types: str) -> bool:
         return any(tool.type in tool_types for tool in (request.tools or []))
 
-    @staticmethod
-    def _has_web_search_filters(request: ResponsesRequest) -> bool:
-        return any(
-            tool.type in ("web_search", "web_search_preview")
-            and (tool.model_extra or {}).get("filters")
-            for tool in (request.tools or [])
-        )
-
     # error helpers dedicated for v1/responses
     def create_error_response(
         self,
@@ -838,30 +831,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "structured output (text.format) is not supported with gpt-oss models",
                 param="text",
             )
-        if self.use_harmony and self._has_response_tool(
-            request, "web_search", "web_search_preview"
-        ):
-            if not self.supports_browsing:
-                return self.create_error_response(
-                    "web_search requires a browser backend. Configure a native "
-                    "provider on the SGLang server with "
-                    "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
-                    "or EXA_API_KEY, or configure a browser MCP tool server.",
-                    param="tools",
-                )
-            if self._has_web_search_filters(request):
-                # Dropping the allowlist would search domains the client ruled out.
-                return self.create_error_response(
-                    "web_search filters are not supported by the built-in browser tool",
-                    param="tools",
-                )
-
-        if self.use_harmony and self._has_response_tool(request, "web_fetch"):
-            return self.create_error_response(
-                "web_fetch tool type is not supported with gpt-oss Harmony models; "
-                "use web_search instead.",
-                param="tools",
-            )
 
         if web_tool_config is not None:
             rejection = self._reject_web_tool_request(request, native=native)
@@ -972,18 +941,17 @@ class OpenAIServingResponses(OpenAIServingChat):
 
                     context: ConversationContext
                     if self.use_harmony:
-                        if request.stream:
-                            context = StreamingHarmonyContext(
-                                messages,
-                                tool_sessions,
-                                max_tool_calls=request.max_tool_calls,
-                            )
-                        else:
-                            context = HarmonyContext(
-                                messages,
-                                tool_sessions,
-                                max_tool_calls=request.max_tool_calls,
-                            )
+                        context_cls = (
+                            StreamingHarmonyContext
+                            if request.stream
+                            else HarmonyContext
+                        )
+                        context = context_cls(
+                            messages,
+                            tool_sessions,
+                            max_tool_calls=request.max_tool_calls,
+                            max_output_tokens=request.max_output_tokens,
+                        )
                     else:
                         context = SimpleContext()
 
@@ -1006,7 +974,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         sampling_params,
                         context,
                         raw_request=raw_request,
-                        priority=request.priority,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -1426,7 +1393,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             status = self._status_from_finish_reason(finish_reason)
             if status == "completed" and context.ends_with_unexecuted_tool_call():
                 status = "incomplete"
-                refused_tool_call = True
+                refused_tool_call = context.remaining_output_tokens != 0
         else:
             assert isinstance(context, SimpleContext)
             final_res = context.last_output
@@ -4140,15 +4107,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         request_id: str,
         request_prompt: Any,
         adapted_request: GenerateReqInput,
-        sampling_params: Any,
+        sampling_params: dict[str, Any],
         context: ConversationContext,
         raw_request: Optional[Request] = None,
-        priority: Optional[int] = None,
-        **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
-        orig_priority = priority or 0
-
         while True:
             # Generate using SGLang's tokenizer manager
             generator = self.tokenizer_manager.generate_request(
@@ -4174,14 +4137,20 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_output = await context.call_tool()
             context.append_output(tool_output)
 
-            # Prepare for the next generation turn
-            # Render the updated conversation for the next completion
+            assert isinstance(context, HarmonyContext)
             prompt_token_ids = context.render_for_completion()
-
-            # Update the adapted request with new prompt
+            room = max(
+                self.tokenizer_manager.max_req_len
+                - len(prompt_token_ids)
+                - self.tokenizer_manager.num_reserved_tokens,
+                1,
+            )
+            remaining = context.remaining_output_tokens
+            if remaining is not None:
+                room = min(room, remaining)
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
-                sampling_params=sampling_params,
+                sampling_params={**sampling_params, "max_new_tokens": room},
                 stream=adapted_request.stream,
                 rid=request_id,
                 session_id=adapted_request.session_id,
@@ -4196,27 +4165,32 @@ class OpenAIServingResponses(OpenAIServingChat):
                 require_reasoning=adapted_request.require_reasoning,
             )
 
-            # Update sampling params with reduced max_tokens
-            if hasattr(sampling_params, "max_new_tokens") or isinstance(
-                sampling_params, dict
-            ):
-                context_max_new_tokens = (
-                    self.tokenizer_manager.max_req_len
-                    - len(prompt_token_ids)
-                    - self.tokenizer_manager.num_reserved_tokens
-                )
-
-                if isinstance(sampling_params, dict):
-                    sampling_params["max_new_tokens"] = max(context_max_new_tokens, 1)
-                else:
-                    sampling_params.max_new_tokens = max(context_max_new_tokens, 1)
-
-            # Slightly reduce priority for subsequent tool calls
-            priority = orig_priority - 1
-
     def _web_tool_config(self, request: ResponsesRequest) -> Optional[WebToolConfig]:
-        """The built-in web tools a non-Harmony request asks for, else None."""
-        if self.use_harmony or request.tool_choice == "none":
+        """Validate Harmony browser options or configure the native web tool loop."""
+        if self.use_harmony:
+            for tool in request.tools:
+                if tool.type == "web_fetch":
+                    raise ValueError(
+                        "web_fetch tool type is not supported with gpt-oss Harmony models; "
+                        "use web_search instead."
+                    )
+                if tool.type not in ("web_search", "web_search_preview"):
+                    continue
+                if not self.supports_browsing:
+                    raise ValueError(
+                        "web_search requires a browser backend. Configure a native "
+                        "provider on the SGLang server with "
+                        "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
+                        "or EXA_API_KEY, or configure a browser MCP tool server."
+                    )
+                extra = tool.model_extra or {}
+                check_external_web_access(extra.get("external_web_access"))
+                if extra.get("filters"):
+                    raise ValueError(
+                        "web_search filters are not supported by the built-in browser tool"
+                    )
+            return None
+        if request.tool_choice == "none":
             return None
         # A forced client tool is the only call the turn can make.
         if isinstance(request.effective_tool_choice(), dict):
@@ -4425,7 +4399,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         first turn keeps the request its prompt was prepared from: rendering
         resolves template state onto it.
         """
-        budget = WebToolBudget()
+        budget = WebToolBudget(parallel_tool_calls=request.parallel_tool_calls)
         max_turns = config.max_calls
         builtin_names = _builtin_tool_names(config)
         remaining_tokens = request.max_output_tokens
@@ -4485,9 +4459,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             pending = [
                 _web_search_item(config, call, "in_progress") for call in web_calls
             ]
-            # execute_web_tool_calls refuses the rest, so they are never announced.
+            # The per-turn cap limits announcements. A later turn can retry.
             headroom = config.max_calls - budget.total_used
-            for item in pending[:headroom]:
+            for item in pending[: budget.turn_limit(headroom)]:
                 yield item
             executions = await execute_web_tool_calls(
                 self.web_search_backend, call_specs, config, budget=budget
