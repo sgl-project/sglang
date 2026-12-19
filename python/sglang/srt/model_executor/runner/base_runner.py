@@ -264,7 +264,7 @@ class BaseRunner(ABC):
         return self.model_runner.model_context()
 
     def warmup(self) -> None:
-        with self.model_context():
+        with torch.no_grad(), self.model_context():
             self._warmup()
 
     def _warmup(self) -> None:

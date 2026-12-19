@@ -1972,6 +1972,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (
+            torch.no_grad(),
             self.model_context(),
             get_foundry_adapter().capture_scope(
                 phase="prefill",
