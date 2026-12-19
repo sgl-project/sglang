@@ -49,9 +49,9 @@ See [Install → Method 3: Using Docker](../../../docs/get-started/install#metho
 </Accordion>
 
 <Note>
-On RTX 5090, RTX PRO 6000 and DGX Spark, **Verified** covers text generation with a BF16 KV cache on [SGLang commit 871b8b40](https://github.com/sgl-project/sglang/commit/871b8b40bbc70334b8384e1d7f8f60dcc05a7b00). Each verified Standard and DFlash-2 recipe answered the first 10 GSM8K test questions correctly using the source build. The DFlash-2 runs also confirmed draft token acceptance.
+On RTX 5090, RTX PRO 6000 and DGX Spark, **Verified** covers single-GPU text generation with a BF16 KV cache. We tested all 13 Standard and DFlash-2 recipes with cached checkpoints using both the [source build](https://github.com/sgl-project/sglang/commit/871b8b40bbc70334b8384e1d7f8f60dcc05a7b00) and the [`lmsysorg/sglang:dev-muse-glimmer-15` image](https://github.com/sgl-project/sglang/actions/runs/50404428988) from commit `871b8b40`. Each recipe answered the first 10 GSM8K test questions correctly in both runs. All five DFlash-2 recipes accepted draft tokens.
 
-The B200 BF16 Standard recipe is additionally verified from the Docker image `lmsysorg/sglang:dev-muse-glimmer-15` at the same commit, on both Modality options (sgl-eval 0.1.3 GSM8K, 200 examples: 0.990 text-only, 0.985 with the vision tower loaded). Docker image validation of the other recipes is pending.
+The B200 BF16 Standard recipe is additionally verified from the Docker image `lmsysorg/sglang:dev-muse-glimmer-15` at the same commit, on both Modality options (sgl-eval 0.1.3 GSM8K, 200 examples: 0.990 text-only, 0.985 with the vision tower loaded).
 </Note>
 
 Choose a checkpoint format and a decoding strategy.
