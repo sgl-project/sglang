@@ -425,20 +425,45 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
             torch.testing.assert_close(a, e, rtol=0, atol=0)
 
 
+def test_dspark_commit_swa_graph():
+    from sglang.kernels.ops.speculative.dspark.commit_swa import committed_swa_locations
+
+    # An odd width splits a request across the 256-slot block boundary.
+    bs, width = 87, 3
+    loc = torch.arange(bs * width, device="cuda")
+    loc[-1] = -1
+    mapping = torch.arange(loc.numel() + 1, device="cuda", dtype=torch.int32).flip(0)
+    lens = torch.zeros(bs, device="cuda", dtype=torch.int32)
+
+    committed_swa_locations(loc, mapping, lens, width)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = committed_swa_locations(loc, mapping, lens, width)
+
+    for length in (width, 1, 0):
+        lens.fill_(length)
+        graph.replay()
+        committed = torch.arange(width, device="cuda") < lens[:, None]
+        expected = torch.where(committed.flatten(), mapping[loc], -1)
+        torch.testing.assert_close(out, expected)
+
+
 @pytest.mark.parametrize(
     "operation",
-    ["cache", "commit", "commit_basic", "inputs", "lengths", "layout", "tree"],
+    ["cache", "commit", "commit_basic", "swa", "inputs", "lengths", "layout", "tree"],
 )
 def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
     """Changing request counts must not create new eager preparation variants."""
     from collections import defaultdict
 
     from sglang.kernels.ops.speculative import cache_locs, eagle
+    from sglang.kernels.ops.speculative.dspark import commit_swa
 
     kernels = {
         "cache": cache_locs.assign_draft_cache_locs_contiguous,
         "commit": eagle._verify_commit_outputs_kernel,
         "commit_basic": eagle._verify_commit_outputs_kernel,
+        "swa": commit_swa._committed_swa_locations,
         "inputs": eagle._draft_extend_inputs_kernel,
         "lengths": eagle._prepare_draft_extend_lengths_kernel,
         "layout": eagle._prepare_draft_extend_lengths_kernel,
@@ -458,6 +483,12 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
     table = torch.arange(max_bs * 64, device="cuda", dtype=torch.int32).reshape(
         max_bs, 64
     )
+    if operation == "swa":
+        mapping = table.flatten().flip(0)
+        commit_lens = (requests % (width + 1)).int()
+        committed = torch.arange(width, device="cuda") < commit_lens[:, None]
+        expected_swa = torch.where(committed, mapping[indices], -1)
+
     sizes = [1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257, 257]
     for i, bs in enumerate(sizes):
         token_count = bs * width + (3 if i == len(sizes) - 1 else 0)
@@ -479,6 +510,11 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
             torch.testing.assert_close(
                 mrope, seq[:bs][None, :].expand(3, -1), rtol=0, atol=0
             )
+        elif operation == "swa":
+            out = commit_swa.committed_swa_locations(
+                indices[:bs].flatten(), mapping, commit_lens[:bs], width
+            )
+            torch.testing.assert_close(out, expected_swa[:bs].flatten())
         elif operation in ("commit", "commit_basic"):
             out = eagle.prepare_verify_commit_outputs(
                 predict[:token_count],
