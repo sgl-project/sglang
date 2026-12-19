@@ -432,6 +432,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         req = reqs[0]
         self.assertTrue(req.is_warmup)
         self.assertTrue(req.metrics.suppress_stage_breakdown)
+        self.assertFalse(req.metrics.auto_residency_calibration)
         self.assertEqual(req.num_inference_steps, 2)
         self.assertEqual(req.extra["cache_dit_num_inference_steps"], 20)
         self.assertEqual(req.negative_prompt, "model default negative")
@@ -496,6 +497,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         )
         self.assertTrue(reqs[1].extra["auto_residency_full_shape_probe"])
         self.assertFalse(reqs[1].metrics.suppress_stage_breakdown)
+        self.assertTrue(reqs[1].metrics.auto_residency_calibration)
         self.assertEqual(reqs[1].num_inference_steps, 4)
         self.assertIn(
             "auto residency probe (1280x720x81f, 4/35 steps)",
@@ -1156,6 +1158,21 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 task_type.name,
             )
 
+    def test_ideogram46_skips_synthetic_warmup_image(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
+            Ideogram46PipelineConfig,
+        )
+
+        server_args = MagicMock()
+        server_args.pipeline_config = Ideogram46PipelineConfig()
+
+        self.assertFalse(
+            should_include_warmup_image(server_args, server_based_warmup=True)
+        )
+        self.assertFalse(
+            should_include_warmup_image(server_args, server_based_warmup=False)
+        )
+
     def test_action_pipeline_skips_synthetic_warmup_before_sampling_defaults(self):
         server_args = MagicMock()
         server_args.pipeline_config.task_type = ModelTaskType.VLA_ACTION
@@ -1334,7 +1351,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])
 
-    def test_server_based_warmup_keeps_image_input_count(self):
+    def test_server_based_warmup_keeps_configured_images_without_bcg(self):
         server_args = MagicMock()
         server_args.warmup_steps = 1
         server_args.enable_cfg_parallel = False
@@ -1358,7 +1375,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         self.assertEqual(
             reqs[0].image_path,
-            ["/tmp/warmup.png", "/tmp/warmup.png"],
+            ["first.png", "second.png"],
         )
 
     def test_breakable_warmup_uses_configured_references(self):

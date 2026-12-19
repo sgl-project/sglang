@@ -291,7 +291,11 @@ class TestPrePermuteDeepep(CustomTestCase):
         self.assertEqual(state["topk_ids"], "topk_ids")
 
     def test_ll(self):
-        dispatch: Any = (
+        from sglang.srt.layers.moe.token_dispatcher.deepep import (
+            DeepEPLLDispatchOutput,
+        )
+
+        dispatch: Any = DeepEPLLDispatchOutput(
             "hs",
             "scale",
             "topk_ids",
