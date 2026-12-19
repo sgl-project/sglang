@@ -838,7 +838,7 @@ class MultimodalInputs:
 
         if envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0:
             for item in mm_items:
-                if item.feature is not None:
+                if isinstance(item.feature, torch.Tensor):
                     item.feature = item.feature.to("cpu", non_blocking=True)
 
         mm_inputs = MultimodalInputs(

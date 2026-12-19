@@ -9,6 +9,8 @@ from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 class POINTSV15ChatProcessor(QwenVLImageProcessor):
     models = [POINTSV15ChatModel]
+    # process_mm_data_async below loads media without the preprocess cache.
+    uses_preprocess_cache = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # Compatible with POINTSV15Chat
