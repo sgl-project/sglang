@@ -208,6 +208,10 @@ def _tpmoe(rank, world, cpu, car):
     if not hasattr(tlx_lang, "local_gather"):
         _emit(rank, dict(op="tpmoe_mxfp4", skipped="needs tlx.local_gather (fbtriton)"))
         return
+    if POOL // world != 512:
+        _emit(rank, dict(op="tpmoe_mxfp4[boundary]", world=world,
+                         skipped="boundary= takes 512 unpooler columns per rank (--world 8)"))  # fmt: skip
+        return
     from sglang.kernels.ops.moe import tlx
     from sglang.kernels.ops.moe.tlx_tpmoe_mxfp4 import TpBoundary
 

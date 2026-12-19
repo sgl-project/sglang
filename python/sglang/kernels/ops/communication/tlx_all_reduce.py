@@ -49,7 +49,8 @@ WORD_TOPK = 16
 # Most programs of ``moe_mxfp4_mids_all_gather``. Its flags, in uncached peer-mapped memory, hold a done and a started
 # region of one slot per source rank and program; its receive buffer holds two halves of ``world * gather_bytes``.
 GATHER_PROGRAMS = 64
-# Bounded waits of the ops that poll words written by other ranks (``moe_finalize_sharded`` and the ops built on it):
+# Bounded waits of the ops that poll words written by other ranks (``moe_finalize_sharded`` and the ops built on it,
+# and the fused kernels of ``all_reduce_norm_residual_norm``; the plain ``all_reduce`` waits without a bound):
 # a wait gives up after ``timeout_s`` seconds of the real-time counter (or ``NO_TIMEOUT_SPINS`` polls without one),
 # sets the error word of every rank (``Workspace.err``) and, with ``trap``, traps. A call that starts with the error
 # word set skips its waits (and with ``trap`` traps there), so after a timeout every later call fails fast until
@@ -105,6 +106,30 @@ def _barrier(peer_sig, own, rank, slot, value, W: tl.constexpr, RELEASE: tl.cons
     if RELEASE:
         tl.atomic_load(flags, sem="acquire", scope="gpu")
     tl.debug_barrier()
+
+
+@triton.jit
+def _bounded_barrier(peer_sig, own, rank, slot, value, failed, ERR, W: tl.constexpr, MAX_SPINS: tl.constexpr,
+                     TIMEOUT: tl.constexpr, NW: tl.constexpr):
+    """``_barrier`` (relaxed) with a bounded wait, as ``moe_finalize_sharded``'s: returns 1 once the wait gave up or
+    ``failed`` was already set (the wait is then skipped)."""
+    base = (tl.program_id(0) * _BARRIERS_PER_CALL + slot) * W
+    tl.debug_barrier()
+    tl.atomic_store(peer_sig + base + rank, tl.full((W, ), value, tl.int32), sem="relaxed", scope="sys")
+    flags = own + base + tl.arange(0, W)
+    seen = tl.load(flags, volatile=True)
+    n = 0
+    late = failed * 2
+    st = 1
+    t0 = tl.to_tensor(0).to(tl.int64)
+    while (st == 1) & (n < MAX_SPINS):
+        st = program_max(tl.max((seen != value).to(tl.int32) | late), NW)
+        if st == 1:
+            seen = tl.load(flags, volatile=True)
+            n += 1
+            late, t0 = poll_late(t0, n, ERR, TIMEOUT, NW)
+    tl.debug_barrier()
+    return (st != 0).to(tl.int32)
 
 
 @triton.jit
@@ -344,7 +369,10 @@ class Workspace(HipIpcWorkspace):
             self.err = _device_bytes(errs, 4, self.device).view(torch.int32)
             recv = self._uncached_alloc(max(2 * self.world * self.gather_bytes, 64))
             gflags = self._uncached_alloc(2 * self.world * GATHER_PROGRAMS * 4)
-            self.row_sync_ptr = self._uncached_local(ROW_SYNC_BYTES)
+            row_sync = self._uncached_alloc(ROW_SYNC_BYTES)
+            self.row_sync_ptr = torch.tensor([row_sync], device=self.device, dtype=torch.int64)
+            self._row_sync = _device_bytes(row_sync, ROW_SYNC_BYTES, self.device)
+            self._sig = _device_bytes(sig, _BARRIERS_PER_CALL.value * MAX_PROGRAMS * self.world * 4, self.device)
             self.flags = torch.zeros(MAX_PROGRAMS, device=self.device, dtype=torch.int32)
             self.word_tags = torch.zeros(WORD_TOKENS, device=self.device, dtype=torch.int32)
             # Per program slot (all slots equal): calls so far, and the last call that used each half.
@@ -405,8 +433,8 @@ class Workspace(HipIpcWorkspace):
 
     def reset(self):
         """After a timeout (``err`` set): clear the word buffers, the per-token tags, the gather flags and call counts,
-        and the error word on every rank. Collective: every rank's calls have finished (and their late stores landed)
-        before any rank clears."""
+        the barrier signals and counters, the row words of the fused boundary and the error word on every rank.
+        Collective: every rank's calls have finished (and their late stores landed) before any rank clears."""
         import torch.distributed as dist
 
         if self._closed:
@@ -418,6 +446,9 @@ class Workspace(HipIpcWorkspace):
         self._gflags.zero_()
         self.gather_state.zero_()
         self.gather_calls = 0
+        self._sig.zero_()
+        self.flags.zero_()
+        self._row_sync.zero_()
         self.err.zero_()
         torch.cuda.synchronize(self.device)
         dist.barrier(self.group)

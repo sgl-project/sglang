@@ -74,6 +74,58 @@ def mm_all_reduce_norm_residual_norm_accepts(T, H, K, world, route=False):
     return 1 <= T <= 64 and world in (2, 4, 8) and (H, K) in shapes
 
 
+# uTLX builds before 3.9.0.post8 drop the spin loops of the collectives' barriers.
+COLLECTIVES_MIN_UTLX = "3.9.0.post8"
+
+
+def tlx_build():
+    """("fb", None) on fbtriton, ("utlx", version) with the uTLX plugin (its distribution version, None when
+    unknown), None without TLX."""
+    import importlib.metadata
+    import importlib.util
+
+    try:
+        if importlib.util.find_spec("triton.language.extra.tlx") is None:
+            return None
+    except ModuleNotFoundError:
+        return None
+    if triton.__version__.endswith("+fb"):
+        return ("fb", None)
+    for dist_name in ("triton-utlx-rocm", "triton-utlx"):
+        try:
+            version = importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        return ("utlx", version)
+    return ("utlx", None)
+
+
+def collectives_supported(build) -> bool:
+    """Whether ``build`` (``tlx_build()``) runs the TLX collectives: fbtriton, or uTLX 3.9.0.post8 and later."""
+    from packaging.version import InvalidVersion, Version
+
+    if build is None:
+        return False
+    if build[0] == "fb":
+        return True
+    try:
+        return Version(build[1]) >= Version(COLLECTIVES_MIN_UTLX)
+    except (InvalidVersion, TypeError):
+        return False
+
+
+def tpmoe_mxfp4_supported_runtime(build) -> bool:
+    """Whether ``build`` also runs ``tpmoe_mxfp4``: the collectives and ``tlx.local_gather`` / ``local_scatter`` /
+    ``local_reshape``."""
+    if not collectives_supported(build):
+        return False
+    import triton.language.extra.tlx as tlx
+
+    return all(
+        hasattr(tlx, n) for n in ("local_gather", "local_scatter", "local_reshape")
+    )
+
+
 @functools.cache
 def add_missing_triton_knobs() -> None:
     """Define fbtriton-only instrumentation knobs as False on stock Triton; a no-op on fbtriton.
