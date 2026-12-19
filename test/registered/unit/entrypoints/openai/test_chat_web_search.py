@@ -141,6 +141,53 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
                 span = citation["url_citation"]
                 self.assertEqual(span["url"], cited)
                 self.assertEqual(answer[span["start_index"] : span["end_index"]], cited)
+        # An apostrophe inside a path belongs to the URL: cutting there cited
+        # the shorter ``/wiki/King`` page (or nothing) for a link to
+        # ``/wiki/King's_College_London``. A quote that only wraps the URL is
+        # still not part of it.
+        king = "https://example.org/wiki/King"
+        university = king + "'s_College_London"
+        for results, answer, cited in (
+            (
+                [{"url": king, "title": "King"}, {"url": university, "title": "U"}],
+                f"[University]({university})",
+                university,
+            ),
+            (
+                [{"url": university, "title": "U"}, {"url": king, "title": "King"}],
+                f"[University]({university})",
+                university,
+            ),
+            (
+                [{"url": university, "title": "U"}],
+                f"'{university}'",
+                university,
+            ),
+            (
+                [{"url": "https://example.org/report", "title": "report"}],
+                "'https://example.org/report'",
+                "https://example.org/report",
+            ),
+        ):
+            with self.subTest(answer):
+                quoted = web_tools.WebToolExecution(
+                    call_id="c1", formatted_output="", results=results
+                )
+                (citation,) = web_tools.build_url_citations([quoted], answer)
+                span = citation["url_citation"]
+                self.assertEqual(span["url"], cited)
+                self.assertEqual(answer[span["start_index"] : span["end_index"]], cited)
+        # With only the shorter page among the results, the longer link is
+        # not a citation of it.
+        only_king = web_tools.WebToolExecution(
+            call_id="c1",
+            formatted_output="",
+            results=[{"url": king, "title": "King"}],
+        )
+        self.assertEqual(
+            web_tools.build_url_citations([only_king], f"[University]({university})"),
+            [],
+        )
         # A result the answer never names has no span to point at.
         self.assertEqual(web_tools.build_url_citations([execution], "no url here"), [])
 

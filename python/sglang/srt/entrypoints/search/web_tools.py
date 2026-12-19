@@ -854,11 +854,14 @@ async def execute_web_tool_calls(
     return [execution for execution in results if execution is not None]
 
 
-# A URL as an answer writes one: markdown brackets, quotes and the parentheses
-# around a link end it, while a pair balanced inside the URL stays part of it
-# (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is cited by
-# its whole URL and not as the prefix of a deeper page the answer links instead.
-_URL_CHAR = r"[^\s<>\"'`\[\]()\\{}]"
+# A URL as an answer writes one: markdown brackets, double quotes and the
+# parentheses around a link end it, while a pair balanced inside the URL stays
+# part of it (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is
+# cited by its whole URL and not as the prefix of a deeper page the answer
+# links instead. An apostrophe is a valid path character (``King's_College``),
+# so it stays in the URL; one that only closes a quoted URL is trimmed below
+# when the untrimmed form matches no search result.
+_URL_CHAR = r"[^\s<>\"`\[\]()\\{}]"
 _ANSWER_URL = re.compile(rf"https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+")
 _URL_SENTENCE_PUNCTUATION = ".,;:!?"
 
@@ -871,11 +874,10 @@ def build_url_citations(
     An annotation names the span of the answer it belongs to, so a result the
     answer never spells out is not reported as a citation of text citing it.
     """
-    spans: dict[str, tuple[int, int]] = {}
-    for match in _ANSWER_URL.finditer(answer):
-        url = match.group().rstrip(_URL_SENTENCE_PUNCTUATION)
-        if url and url not in spans:
-            spans[url] = (match.start(), match.start() + len(url))
+    matches = [
+        (match.group().rstrip(_URL_SENTENCE_PUNCTUATION), match.start())
+        for match in _ANSWER_URL.finditer(answer)
+    ]
     titles: dict[str, str] = {}
     for execution in executions:
         if execution.error:
@@ -884,6 +886,16 @@ def build_url_citations(
             url = item.get("final_url") or item.get("url")
             if url and url not in titles:
                 titles[url] = item.get("title") or url
+    spans: dict[str, tuple[int, int]] = {}
+    for url, start in matches:
+        # Prefer the whole URL as written; fall back to trimming a closing
+        # quote (and any sentence punctuation inside it) only when that is
+        # the form a search result actually has.
+        trimmed = url.rstrip("'").rstrip(_URL_SENTENCE_PUNCTUATION).rstrip("'")
+        for candidate in (url, trimmed):
+            if candidate in titles and candidate not in spans:
+                spans[candidate] = (start, start + len(candidate))
+                break
     citations = [
         {
             "type": "url_citation",
