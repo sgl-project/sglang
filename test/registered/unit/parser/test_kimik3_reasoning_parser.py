@@ -289,6 +289,34 @@ def _stream_with_finish(detector: KimiK3Detector, chunks: list[str]) -> tuple[st
     return reasoning + result.reasoning_text, content + result.normal_text
 
 
+@pytest.mark.parametrize("stream_reasoning", [False, True])
+@pytest.mark.parametrize("force_nonempty_content", [False, True])
+@pytest.mark.parametrize(
+    ("tail", "expected_tail"),
+    [
+        ("<|close|>", ""),
+        (THINK_CLOSE.removesuffix("<|sep|>"), ""),
+        (" <3", " <3"),
+    ],
+)
+def test_stream_finish_preserves_reasoning_without_partial_close(
+    stream_reasoning: bool,
+    force_nonempty_content: bool,
+    tail: str,
+    expected_tail: str,
+) -> None:
+    detector = KimiK3Detector(
+        force_reasoning=True,
+        stream_reasoning=stream_reasoning,
+        force_nonempty_content=force_nonempty_content,
+    )
+    reasoning, content = _stream_with_finish(
+        detector, ["deep thought", tail[:4], tail[4:]]
+    )
+    assert reasoning == "deep thought" + expected_tail
+    assert content == ""
+
+
 @pytest.mark.parametrize(
     ("text", "reasoning", "content"),
     [
