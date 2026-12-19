@@ -25,13 +25,15 @@ pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#s
 
 <Deployment config={config} />
 
+For the OpenPI LIBERO recipe, select **LIBERO** and append `--action-horizon 10` to the server command. The checkpoint sets `chunk_size=50` by default. The override also sets the horizon reported by `/v1/actions/metadata` and the expected number of rows in the action noise tensor.
+
 <a id="1-model-introduction" />
 
 ## 2. Model capabilities
 
 Pi0.5 is an OpenPI / LeRobot diffusion Vision-Language-Action (dVLA) policy. It consumes camera images, a language instruction, and robot state, then returns a continuous action chunk for robot control.
 
-Choose `pi05_base` for three camera views and a 32-value state. For LIBERO, send only `image` and `image2` with an eight-value state. The policy fills the unused camera slot. Both return 50 actions, but their action widths differ.
+Choose `pi05_base` for three camera views and a 32-value state. For LIBERO, send only `image` and `image2` with an eight-value state. The policy fills the unused camera slot. Both return 50 actions by default, with different action widths.
 
 | Checkpoint | Cameras | State Dim | Output Action Dim | Action Horizon | Denoise Steps |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -70,6 +72,7 @@ sglang serve lerobot/pi05_base \
 SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 sglang serve lerobot/pi05_libero_base \
   --model-type diffusion \
+  --action-horizon 10 \
   --host 127.0.0.1 \
   --port 30000
 ```
@@ -92,7 +95,7 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 | `input.observation.state` | array or tensor object | Robot state vector. Use the same normalization convention as the OpenPI / LeRobot checkpoint. |
 | `input.observation.noise` | array or tensor object, optional | Initial action noise with shape `[action_horizon, action_dim]`. Use this for deterministic debugging. |
 | `parameters.num_inference_steps` | integer, optional | Flow-matching denoise steps. Defaults to `10`. |
-| `parameters.action_horizon` | integer, optional | Output action horizon. Defaults to the checkpoint config. |
+| `parameters.action_horizon` | integer, optional | Output action horizon. If supplied, it must match the server horizon. Use the server's `--action-horizon` flag to override the checkpoint's `chunk_size`. |
 | `parameters.action_dim` | integer, optional | Internal padded action dimension. Defaults to the checkpoint config. |
 | `parameters.rtc_guidance` | object, optional | Guide the next action chunk with the unexecuted part of the previous chunk. |
 | `runtime.return_timing` | boolean, optional | Return stage timing fields. Defaults to `true`. |
