@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
@@ -39,6 +39,19 @@ class ShortestPrefillFirstRanker(BaseRanker):
 
     def _leader_key(self, r: Req) -> tuple[int, float]:
         return self._priority_tier(r), prefill_work(self.tree_cache, r)
+
+    def match_leader_key(
+        self, processed_tokens: int = 0
+    ) -> Callable[[Req], tuple[int, float, float]]:
+        """Leader by priority and aged admission rank, then the arrival tie-break."""
+
+        def key(r: Req) -> tuple[int, float, float]:
+            tier, rank = self.prefill_rank(
+                r, prefill_work(self.tree_cache, r), processed_tokens
+            )
+            return tier, rank, r.time_stats.wait_queue_entry_time
+
+        return key
 
     def prefill_rank(
         self, r: Req, work: int, processed_tokens: int
