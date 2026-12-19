@@ -1,0 +1,113 @@
+name: CI Change Guard
+
+# Fails when a PR from an author without CI trust edits files that CI executes
+# (.github/, scripts/ci/), until a .github code owner approves the PR's head commit.
+# Trusted authors: write access, entries in .github/CI_PERMISSIONS.json, and bots.
+# After approving, re-run the failed job: review events cannot re-trigger it safely,
+# because pull_request_review runs the PR's own copy of this workflow.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-change-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ci-change-guard:
+    runs-on: ubuntu-latest
+    steps:
+      # Read metadata only; never check out or execute code from the PR.
+      - name: Check CI file changes
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const GUARDED_PREFIXES = ['.github/', 'scripts/ci/'];
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const author = pr.user.login;
+            const headSha = pr.head.sha;
+            const defaultBranch = context.payload.repository.default_branch;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number: pr.number, per_page: 100,
+            });
+            const guarded = files
+              .flatMap(f => [f.filename, f.previous_filename].filter(Boolean))
+              .filter(path => GUARDED_PREFIXES.some(prefix => path.startsWith(prefix)));
+            if (guarded.length === 0) {
+              core.info('No guarded files changed.');
+              return;
+            }
+
+            async function readFile(path) {
+              const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: defaultBranch });
+              return Buffer.from(data.content, data.encoding).toString();
+            }
+
+            async function authorTrusted() {
+              if (pr.user.type === 'Bot') return 'is a bot';
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: author });
+                if (['admin', 'maintain', 'write'].includes(data.permission)) return `has ${data.permission} access`;
+              } catch (e) {
+                if (e.status !== 403 && e.status !== 404) throw e;
+              }
+              try {
+                const perms = JSON.parse(await readFile('.github/CI_PERMISSIONS.json'));
+                if (perms[author]) return 'is listed in .github/CI_PERMISSIONS.json';
+              } catch (e) {
+                core.warning(`Could not read CI_PERMISSIONS.json: ${e.message}`);
+              }
+              return null;
+            }
+
+            const trustReason = await authorTrusted();
+            if (trustReason) {
+              core.info(`${author} ${trustReason}; guarded changes allowed.`);
+              return;
+            }
+
+            // Approvers: the users CODEOWNERS on the default branch assigns to .github paths.
+            const approvers = new Map();  // lowercase login -> login as written
+            for (const line of (await readFile('.github/CODEOWNERS')).split('\n')) {
+              const [pattern, ...owners] = line.replace(/#.*/, '').trim().split(/\s+/);
+              if (!pattern || !pattern.replace(/^\//, '').startsWith('.github')) continue;
+              for (const o of owners) {
+                if (o.startsWith('@') && !o.includes('/')) approvers.set(o.slice(1).toLowerCase(), o.slice(1));
+              }
+            }
+
+            // Each approver's latest review counts only if it approves the current head commit.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner, repo, pull_number: pr.number, per_page: 100,
+            });
+            const latest = new Map();
+            for (const r of reviews) {
+              if (!r.user || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
+              latest.set(r.user.login.toLowerCase(), r);
+            }
+            const approvedBy = [...latest.entries()]
+              .filter(([login, r]) => approvers.has(login) && r.state === 'APPROVED' && r.commit_id === headSha)
+              .map(([, r]) => r.user.login);
+            if (approvedBy.length > 0) {
+              core.info(`Guarded changes at ${headSha} approved by ${approvedBy.join(', ')}.`);
+              return;
+            }
+
+            const list = guarded.map(p => `- ${p}`).join('\n');
+            await core.summary
+              .addHeading('CI change guard', 3)
+              .addRaw(`@${author} has no CI trust, and this PR changes files that CI executes:\n\n${list}\n\n`)
+              .addRaw(`A .github code owner must approve commit ${headSha} and then re-run this job.\n`)
+              .write();
+            core.setFailed(
+              `${author} has no write access and is not in .github/CI_PERMISSIONS.json, so changes to ` +
+              `${guarded.join(', ')} need an approval of ${headSha} from a .github code owner ` +
+              `(${[...approvers.values()].join(', ')}). After approving, re-run this job.`
+            );
