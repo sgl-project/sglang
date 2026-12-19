@@ -993,6 +993,9 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
     def supports_structural_tag(self) -> bool:
         return False
 
+    def supports_json_answer_or_tools(self) -> bool:
+        return False
+
     def open_call_closer(self, text: str) -> str | None:
         """The closer for a call that `text` leaves open at its end."""
         if not self.tool_close_literals:

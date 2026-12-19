@@ -599,6 +599,25 @@ pub fn lower_chat(
         }
         sampling.spaces_between_special_tokens = Some(false);
     }
+    // Python composes `OrFormat(json_schema, tool_calls)` for `tool_choice="auto"`
+    // (and Kimi-K3's response-wrapped answer tag for `tool_choice="none"` with
+    // tools) when a JSON `response_format` and tool-call parser are active. This
+    // intentionally falls back conservatively for any parser/backend so the
+    // processor never drops tools or diverges from Python's structural_tag path.
+    let kimi_k3_none_tools = model.is_kimi_k3()
+        && tool_call_parser == Some("kimi_k3")
+        && reasoning_parser == Some("kimi_k3")
+        && tools.is_none()
+        && tool_definitions.as_ref().is_some_and(|t| !t.is_empty());
+    if tool_call_parser.is_some()
+        && (tools.as_ref().is_some_and(RequestTools::is_auto) || kimi_k3_none_tools)
+        && sampling
+            .json_schema
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(Unsupported("tools_with_json_schema"));
+    }
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
     // tests the constraints by truthiness, so empty strings are unset.
@@ -1909,6 +1928,107 @@ mod tests {
             .collect();
         assert!(created.len() > 1, "{events:?}");
         assert!(created.iter().all(|c| *c == json!(1)), "{created:?}");
+    }
+
+    #[test]
+    fn auto_tools_with_json_response_format_falls_back_to_python() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "list /tmp"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "list_files",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            }],
+            "tool_choice": "auto",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "files",
+                    "schema": {"type": "object", "properties": {"count": {"type": "integer"}}}
+                }
+            }
+        });
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let err = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &model,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .err()
+        .expect("expected fallback to Python for auto tools + json_schema");
+        assert_eq!(err.0, "tools_with_json_schema");
+    }
+
+    #[test]
+    fn kimi_k3_none_tools_with_json_response_format_falls_back_to_python() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "list /tmp"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "list_files",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            }],
+            "tool_choice": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "files",
+                    "schema": {"type": "object", "properties": {"count": {"type": "integer"}}}
+                }
+            }
+        });
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            reasoning_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let err = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &model,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .err()
+        .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
+        assert_eq!(err.0, "tools_with_json_schema");
+        // Without --reasoning-parser kimi_k3, Python keeps bare json_schema too.
+        let no_rp = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        assert!(
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &no_rp,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .is_ok()
+        );
     }
 
     /// A K3 cache hit reaching the generation stub left out of `prompt_tokens`
