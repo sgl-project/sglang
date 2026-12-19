@@ -111,7 +111,8 @@ class FusedSparseKVCacheManager:
             group=get_parallel().attn_tp_group,
         )
         self.dev_ptr_list, self.rope_dev_ptr_list = (
-            [x.data_ptr() for x in component] for component in self.host_pool.buffers
+            [self.host_pool.device_address(x) for x in component]
+            for component in self.host_pool.buffers
         )
         self.host_k_buffer, self.host_v_buffer = self.host_pool.buffers
 

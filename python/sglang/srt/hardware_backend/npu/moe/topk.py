@@ -1,3 +1,5 @@
+from functools import lru_cache, partial
+from importlib import import_module
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -24,6 +26,26 @@ from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
+
+
+@lru_cache(maxsize=1)
+def _grouped_gating_op():
+    from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+    # On 9.1 the default backend needs the optional recipes binding. Keep the
+    # kernel package's dispatch whenever its preferred binding is installed.
+    if not detect_cann_version().startswith("9.1."):
+        return moe_gating_top_k
+    bridge = "sgl_kernel_npu._third_party.sgl_cann_recipes_infer"
+    try:
+        recipes = import_module(bridge)
+    except ModuleNotFoundError as exc:
+        if exc.name not in (bridge, "sgl_kernel_npu._third_party"):
+            raise
+    else:
+        if callable(getattr(recipes, "npu_moe_gating_top_k", None)):
+            return moe_gating_top_k
+    return partial(moe_gating_top_k, impl="torch_native")
 
 
 def fused_topk_npu(
@@ -89,7 +111,8 @@ def fused_topk_npu(
         or topk_config.scoring_func == "sigmoid"
         or num_token_non_padded is not None
     ):
-        topk_weights, topk_ids, _ = moe_gating_top_k(
+        gating_op = _grouped_gating_op()
+        topk_weights, topk_ids, _ = gating_op(
             x=router_logits.to(torch.float32),
             k=k_routed,
             bias=(

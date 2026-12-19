@@ -1485,6 +1485,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     def configure_pd_dcp(self, kv_args):
         if self.is_draft_worker:
             return
+        if self.pd_host_pool is not None:
+            kv_args.ascend_host_region = self.pd_host_pool.pd_registration_region
         kv_args.kv_buf_groups = self._pd_kv_buffer_groups
         # This pool keeps Index-K in allocator-global slots on Decode.
         kv_args.dsa_index_k_replicated_on_decode = self.index_head_dim is not None

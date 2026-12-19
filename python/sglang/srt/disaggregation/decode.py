@@ -4352,7 +4352,7 @@ class SchedulerDisaggregationDecodeMixin:
                 )
                 if lifecycle is not None:
                     row_ids = [req.kv.req_pool_idx for req in new_prebuilt_batch.reqs]
-                    if self.enable_overlap:
+                    if get_schedule().launches_before_result:
                         with self.forward_stream_ctx:
                             lifecycle.admit(row_ids)
                     else:

@@ -45,6 +45,13 @@ class AscendKVManager(MooncakeKVManager):
             disaggregation_mode=self.disaggregation_mode,
         )
 
+        region = getattr(self.kv_args, "ascend_host_region", None)
+        if region is not None:
+            addr, size = region
+            rc = self.engine.engine.batch_register_memory([addr], [size])
+            if rc != 0:
+                raise RuntimeError(f"MF shared host region registration failed: {rc}")
+
     def get_mla_kv_ptrs_with_pp(
         self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int], state_type=None
     ) -> Tuple[List[int], List[int], int]:

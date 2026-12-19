@@ -1,5 +1,6 @@
 """Unit tests for sglang.srt.hardware_backend.npu.moe.topk."""
 
+import sys
 import types
 import unittest
 from types import SimpleNamespace
@@ -150,12 +151,46 @@ class TestFusedTopkFastPath(CustomTestCase):
 
 
 class TestFusedTopkGroupedPath(CustomTestCase):
+    def test_selects_packaged_gating_implementation(self):
+        bridge = "sgl_kernel_npu._third_party.sgl_cann_recipes_infer"
+        cann_mod = "sgl_kernel_npu.operators.utils.cann"
+        cases = (
+            ("9.1.0", SimpleNamespace(npu_moe_gating_top_k=MagicMock()), True),
+            ("9.1.0", SimpleNamespace(), False),
+            ("9.1.0", ModuleNotFoundError(name=bridge), False),
+            ("9.2.0", None, True),
+        )
+        for version, binding, use_auto in cases:
+            with (
+                self.subTest(version=version, binding=binding),
+                patch.dict(
+                    sys.modules,
+                    {
+                        cann_mod: SimpleNamespace(
+                            detect_cann_version=MagicMock(return_value=version)
+                        )
+                    },
+                ),
+                patch.object(npu_topk, "import_module") as load_bridge,
+            ):
+                if isinstance(binding, Exception):
+                    load_bridge.side_effect = binding
+                else:
+                    load_bridge.return_value = binding
+                impl = npu_topk._grouped_gating_op.__wrapped__()
+                if use_auto:
+                    self.assertIs(impl, npu_topk.moe_gating_top_k)
+                else:
+                    self.assertIs(impl.func, npu_topk.moe_gating_top_k)
+                    self.assertEqual(impl.keywords, {"impl": "torch_native"})
+                if version == "9.2.0":
+                    load_bridge.assert_not_called()
+
     def _run(self, cfg, **kwargs):
         weights, ids, aux = _softmax_result()
+        gating = MagicMock(return_value=(weights, ids, aux))
         with (
-            patch.object(
-                npu_topk, "moe_gating_top_k", return_value=(weights, ids, aux)
-            ) as gating,
+            patch.object(npu_topk, "_grouped_gating_op", return_value=gating),
             patch.object(npu_topk, "_finalize_topk_npu", return_value="final"),
         ):
             npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg, **kwargs)

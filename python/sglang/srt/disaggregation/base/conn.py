@@ -64,6 +64,7 @@ class KVTransferDestination(str, enum.Enum):
 
 
 class KVArgs:
+    ascend_host_region: Optional[Tuple[int, int]] = None
     engine_rank: int
     kv_data_ptrs: List[int]
     kv_data_lens: List[int]
