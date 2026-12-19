@@ -3,13 +3,18 @@
 
 //! The OpenAI response to a request served through the engine's `/generate`.
 
+use crate::proxy::grpc::GrpcResponse;
+use crate::server::error::ApiError;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Response, StatusCode};
+use axum::response::IntoResponse;
 use bytes::{Bytes, BytesMut};
 use futures::{stream, Stream, StreamExt};
 use serde_json::Value;
-use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
+use sglang_api_types::api::v1::{generate_stream_item, GenerateResponse, GenerateStreamError};
 use sglang_processor::openai::{Reply, Responder};
+
+type Output = Result<GenerateResponse, GenerateStreamError>;
 
 pub(super) async fn respond(
     responder: &mut Option<Responder>,
@@ -85,6 +90,96 @@ pub(super) async fn respond(
         .chain(rest);
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from_stream(events))
+}
+
+/// [`respond`] for an engine reached over gRPC `Generate`, which streams its
+/// reply whether or not the client asked for a stream.
+pub(super) async fn respond_grpc(
+    responder: &mut Option<Responder>,
+    reply: GrpcResponse,
+    streaming: bool,
+) -> Response<Body> {
+    let GrpcResponse { status, replies } = reply;
+    let mut outputs = Box::pin(
+        replies.filter_map(|reply| async { reply.map(|item| item.item.map(output)).transpose() }),
+    );
+    if !streaming || status != StatusCode::OK {
+        let mut output = Vec::new();
+        while let Some(item) = outputs.next().await {
+            let Ok(item) = item else {
+                return empty_response(StatusCode::BAD_GATEWAY);
+            };
+            output.push(item);
+        }
+        // Keep the responder for a retry when the engine rejects this attempt.
+        let reply = if status != StatusCode::OK {
+            output.into_iter().find_map(Responder::rejection)
+        } else {
+            let responder = responder.take().expect("OpenAI responder");
+            responder.unary_from_stream(output)
+        };
+        return match reply {
+            Some(reply) => json_response(reply),
+            None if status == StatusCode::OK => empty_response(StatusCode::BAD_GATEWAY),
+            None => empty_response(status),
+        };
+    }
+
+    let mut responder = responder.take().expect("OpenAI responder");
+    // As over HTTP, the status is decided by the first OpenAI chunk.
+    let mut first = Vec::new();
+    let mut ended = false;
+    while first.is_empty() && !ended {
+        match outputs.next().await {
+            None => (first, ended) = (responder.stream_end(), true),
+            // Nothing was sent yet, so the failure is still the response's status.
+            Some(Err(status)) => return ApiError::UpstreamGrpc(status).into_response(),
+            Some(Ok(output)) => match responder.stream_data(output) {
+                Ok(events) => first = events,
+                Err(reply) => return json_response(reply),
+            },
+        }
+    }
+    // The end of the reply is the engine's `[DONE]`. Dropping an unfinished
+    // reply aborts the engine request, as at an abort or error over HTTP.
+    let pending = (!ended).then_some((outputs, responder));
+    let rest = stream::unfold(pending, |pending| async move {
+        let (mut outputs, mut responder) = pending?;
+        if responder.done() {
+            return None;
+        }
+        let (events, pending) = match outputs.next().await {
+            None => (responder.stream_end(), None),
+            Some(Ok(output)) => (
+                responder.stream_data(output).unwrap_or_default(),
+                Some((outputs, responder)),
+            ),
+            Some(Err(status)) => return Some((stream::iter(vec![Err(status)]), None)),
+        };
+        let events = events.into_iter().map(|event| Ok(Bytes::from(event)));
+        Some((stream::iter(events.collect::<Vec<_>>()), pending))
+    })
+    .flatten();
+    let events = stream::iter(first.into_iter().map(|event| Ok(Bytes::from(event)))).chain(rest);
+    let mut response = Response::new(Body::from_stream(events));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
+}
+
+fn output(item: generate_stream_item::Item) -> Output {
+    match item {
+        generate_stream_item::Item::Frame(frame) => Ok(frame),
+        generate_stream_item::Item::Error(error) => Err(error),
+    }
+}
+
+fn empty_response(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
+    response
 }
 
 fn generate_result(

@@ -49,6 +49,18 @@ impl Responder {
         }
     }
 
+    /// The buffered response of a request the engine answered as a stream.
+    pub fn unary_from_stream(
+        self,
+        frames: impl IntoIterator<Item = Result<GenerateResponse, GenerateStreamError>>,
+    ) -> Option<Reply> {
+        let incremental = match &self {
+            Self::Completion(responder) => responder.incremental(),
+            Self::Chat(responder) => responder.incremental(),
+        };
+        self.unary(wire::fold_stream(frames, incremental))
+    }
+
     /// One decoded `/generate` stream item. `Err` replaces the whole stream,
     /// before anything was sent.
     pub fn stream_data(
@@ -80,6 +92,16 @@ impl Responder {
     /// A `/generate` response with an error status.
     pub fn rejected(error: GenerateStreamError) -> Reply {
         wire::engine_error_reply(error)
+    }
+
+    /// The reply to a stream item that rejects the request: an error, or an
+    /// abort that carries a status.
+    pub fn rejection(item: Result<GenerateResponse, GenerateStreamError>) -> Option<Reply> {
+        let error = match item {
+            Ok(frame) => wire::abort_error(&frame)?,
+            Err(error) => error,
+        };
+        Some(Self::rejected(error))
     }
 
     /// The engine returned an output missing a field required by OpenAI.

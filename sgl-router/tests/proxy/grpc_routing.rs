@@ -4,16 +4,18 @@
 //! Native gRPC: each RPC is routed like its HTTP route and sent to the
 //! engine's own RPC.
 
-use crate::common::cache_aware_fixture;
+use crate::common::cache_aware_fixture::{self, MODEL};
+use crate::common::streaming::{collect_body, parse_sse_data};
 use axum::http::{Request as HttpRequest, Response as HttpResponse};
 use futures::future::{ready, BoxFuture, Ready};
 use futures::stream::{self, BoxStream, StreamExt};
-use serde_json::json;
+use serde_json::{json, Value};
 use sgl_router::config::PolicyKind;
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use sgl_router::policies::factory::build_registry_with_defaults;
 use sgl_router::policies_reorg::factory::build_resolver;
 use sgl_router::proxy::Proxy;
+use sgl_router::server::app::build_router;
 use sgl_router::server::app_context::{AppContext, ChatRouting};
 use sgl_router::state::kv_events::KvEventIndex;
 use sgl_router::tokenizer::TokenizerRegistry;
@@ -22,6 +24,7 @@ use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
 use sglang_api_types::api::v1::{
     self as proto, generate_stream_item, sampling_params_or_list, string_or_list, token_ids_or_list,
 };
+use sglang_processor::openai::OpenAiSettings;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -33,6 +36,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
 use tonic_types::{ErrorDetails, StatusExt};
+use tower::ServiceExt;
 
 type Replies<T> = BoxStream<'static, Result<T, Status>>;
 type Handler =
@@ -242,8 +246,22 @@ fn router_ctx_with(
     reorg: bool,
     proxy: Proxy,
 ) -> Arc<AppContext> {
+    router_ctx_for(workers, reorg, proxy, None)
+}
+
+/// [`router_ctx_with`] over engines that reported `openai` settings: the
+/// router lowers OpenAI requests for them and sends those over gRPC.
+fn router_ctx_for(
+    workers: &[(WorkerMode, &str, Option<u16>)],
+    reorg: bool,
+    proxy: Proxy,
+    openai: Option<OpenAiSettings>,
+) -> Arc<AppContext> {
     let mut cfg = cache_aware_fixture::config();
-    cfg.model.id = "tiny".into();
+    cfg.server.lower_openai_over_grpc = openai.is_some();
+    // The fixture's model renders chat in the router, which lowering chat needs.
+    let model = if openai.is_some() { MODEL } else { "tiny" };
+    cfg.model.id = model.into();
     cfg.model.policy = PolicyKind::RoundRobin;
     cfg.model.cache_aware = None;
     let registry = WorkerRegistry::default();
@@ -252,12 +270,12 @@ fn router_ctx_with(
             id: WorkerId(url.into()),
             url: url.into(),
             mode,
-            model_ids: vec![ModelId("tiny".into())],
+            model_ids: vec![ModelId(model.into())],
             bootstrap_port: (mode == WorkerMode::Prefill).then_some(8998),
             ..Default::default()
         };
         let profile = EngineProfile {
-            openai: None,
+            openai: openai.clone().map(Arc::new),
             protocol: WireProtocol::default(),
             dp_ranks: 2,
             grpc_port,
@@ -865,4 +883,342 @@ async fn pd_decode_failure_aborts_grpc_prefill() {
     })
     .await
     .unwrap();
+}
+
+/// An OpenAI completion, or a chat when `body` has `messages`, sent to a
+/// router that lowers it for `workers`.
+async fn complete(
+    workers: &[(WorkerMode, &str, Option<u16>)],
+    settings: OpenAiSettings,
+    body: Value,
+) -> (axum::http::StatusCode, Vec<u8>) {
+    let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+    let app = build_router(router_ctx_for(workers, false, proxy, Some(settings)));
+    let chat = body.get("messages").is_some();
+    let uri = ["/v1/completions", "/v1/chat/completions"][usize::from(chat)];
+    let request = HttpRequest::post(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    (status, collect_body(response.into_body()).await.to_vec())
+}
+
+/// [`complete`] with one engine, which answers `Generate` with `items`.
+async fn lowered_completion(
+    settings: OpenAiSettings,
+    items: Vec<proto::GenerateStreamItem>,
+    body: Value,
+) -> (axum::http::StatusCode, Vec<u8>, proto::GenerateRequest) {
+    let seen = Seen::new();
+    let engine = MockEngine::default()
+        .stream("Generate", generate_rpc(&seen, items))
+        .start()
+        .await;
+    let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+    let (status, body) = complete(&workers, settings, body).await;
+    (status, body, seen.last().await)
+}
+
+/// A gateway between the router and its engines speaks `Generate` and needs
+/// the first output frame, so a lowered request is streamed from the engine
+/// even for a client that asked for one JSON response.
+#[tokio::test]
+async fn a_lowered_completion_is_streamed_from_the_engine_for_a_buffered_client() {
+    let request = json!({"model": MODEL, "prompt": "hi", "max_tokens": 4});
+    for (incremental, second) in [(false, "ok"), (true, "k")] {
+        let settings = OpenAiSettings {
+            incremental_streaming_output: incremental,
+            ..Default::default()
+        };
+        let frames = vec![frame("o", false), frame(second, true)];
+
+        let (status, body, sent) = lowered_completion(settings, frames, request.clone()).await;
+
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["object"], "text_completion");
+        assert_eq!(response["choices"][0]["text"], "ok");
+        assert_eq!(response["choices"][0]["finish_reason"], "stop");
+        assert_eq!(sent.stream, Some(true));
+        // The router mints the engine's rid, as over HTTP.
+        let rid = sent.rid.unwrap().value.unwrap();
+        assert!(matches!(rid, string_or_list::Value::One(rid) if !rid.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn a_lowered_completion_stream_becomes_openai_chunks() {
+    let request = json!({"model": MODEL, "prompt": "hi", "stream": true});
+    let frames = vec![frame("o", false), frame("ok", true)];
+
+    let (status, body, sent) = lowered_completion(Default::default(), frames, request).await;
+
+    assert_eq!(status, 200);
+    let events = parse_sse_data(&body);
+    let chunk = |i: usize| serde_json::from_str::<Value>(&events[i]).unwrap();
+    assert_eq!(chunk(0)["choices"][0]["text"], "o");
+    assert_eq!(chunk(1)["choices"][0]["text"], "k");
+    assert_eq!(chunk(1)["choices"][0]["finish_reason"], "stop");
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert_eq!(sent.stream, Some(true));
+}
+
+#[tokio::test]
+async fn a_lowered_chat_is_streamed_from_the_engine() {
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for stream in [false, true] {
+        let request = json!({"model": MODEL, "messages": messages, "stream": stream});
+        let frames = vec![frame("o", false), frame("ok", true)];
+
+        let (status, body, sent) = lowered_completion(Default::default(), frames, request).await;
+
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let content: String = if stream {
+            let events = parse_sse_data(&body);
+            assert_eq!(events.last().unwrap(), "[DONE]");
+            let chunks = events.iter().filter_map(|e| serde_json::from_str(e).ok());
+            chunks
+                .filter_map(|chunk: Value| {
+                    Some(chunk["choices"][0]["delta"]["content"].as_str()?.to_owned())
+                })
+                .collect()
+        } else {
+            let response: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(response["object"], "chat.completion");
+            response["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .into()
+        };
+        assert_eq!(content, "ok");
+        assert_eq!(sent.stream, Some(true));
+        // The router rendered the chat; the engine gets its token ids.
+        assert!(sent.input_ids.is_some());
+    }
+}
+
+/// An engine that rejects the request answers with its status and message,
+/// in OpenAI's error shape, for both kinds of client.
+#[tokio::test]
+async fn an_engine_rejection_of_a_lowered_completion_keeps_its_status() {
+    for stream in [false, true] {
+        let request = json!({"model": MODEL, "prompt": "hi", "stream": stream});
+
+        let (status, body, _) =
+            lowered_completion(Default::default(), vec![error(503)], request).await;
+
+        assert_eq!(status, 503);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["message"], "engine failed");
+    }
+}
+
+/// A stream that fails before its first OpenAI chunk answers with the
+/// failure's status, not a 200 whose body breaks: as the engine's first
+/// reply, or after replies that carry no output.
+#[tokio::test]
+async fn a_lowered_stream_failing_before_its_first_chunk_is_an_error_response() {
+    for empty_replies in [0, 1] {
+        let engine = MockEngine::default()
+            .stream(
+                "Generate",
+                move |_: tonic::Request<proto::GenerateRequest>| {
+                    let empty = proto::GenerateStreamItem { item: None };
+                    let failure = Err(Status::unavailable("engine gone"));
+                    stream::iter(vec![Ok(empty); empty_replies].into_iter().chain([failure]))
+                        .boxed()
+                },
+            )
+            .start()
+            .await;
+        let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+        let request = json!({"model": MODEL, "prompt": "hi", "stream": true});
+
+        let (status, body) = complete(&workers, Default::default(), request).await;
+
+        assert_eq!(status, 502);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["error"]["message"], "engine gone");
+    }
+}
+
+/// A rejection is retried on another worker, whose stream the same response
+/// builder then answers from.
+#[tokio::test]
+async fn a_rejected_lowered_completion_is_retried_on_another_worker() {
+    // Whichever worker a request reaches first rejects it.
+    let calls = Arc::new(Mutex::new(0));
+    let engine = |seen: &Seen<proto::GenerateRequest>| {
+        let (record, calls) = (seen.record(), Arc::clone(&calls));
+        MockEngine::default()
+            .stream(
+                "Generate",
+                move |request: tonic::Request<proto::GenerateRequest>| {
+                    record(request.into_inner());
+                    let mut calls = calls.lock().unwrap();
+                    *calls += 1;
+                    let reply = [error(503), frame("ok", true)][(*calls + 1) % 2].clone();
+                    stream::iter([Ok(reply)]).boxed()
+                },
+            )
+            .start()
+    };
+    let seen = [Seen::new(), Seen::new()];
+    let workers = [
+        (
+            WorkerMode::Plain,
+            "http://127.0.0.1:1",
+            Some(engine(&seen[0]).await),
+        ),
+        (
+            WorkerMode::Plain,
+            "http://127.0.0.1:2",
+            Some(engine(&seen[1]).await),
+        ),
+    ];
+    let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+    let settings = Some(OpenAiSettings::default());
+    let app = build_router(router_ctx_for(&workers, false, proxy, settings));
+    for (stream, requests) in [(false, 1), (true, 2)] {
+        let body = json!({"model": MODEL, "prompt": "hi", "stream": stream}).to_string();
+        let request = HttpRequest::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+
+        let response = app.clone().oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+        let body = collect_body(response.into_body()).await;
+        assert!(String::from_utf8_lossy(&body).contains(r#""text":"ok""#));
+        // One attempt on each worker.
+        for seen in &seen {
+            assert_eq!(seen.0.lock().unwrap().len(), requests);
+        }
+    }
+}
+
+/// Each choice of a buffered request is joined from its own delta frames,
+/// however the choices interleave.
+#[tokio::test]
+async fn a_lowered_completion_joins_each_choices_deltas() {
+    let delta = |index, text: &str, finished| {
+        let mut item = frame(text, finished);
+        let Some(generate_stream_item::Item::Frame(frame)) = &mut item.item else {
+            unreachable!()
+        };
+        frame.index = Some(index);
+        item
+    };
+    let settings = OpenAiSettings {
+        incremental_streaming_output: true,
+        ..Default::default()
+    };
+    let frames = vec![
+        delta(1, "x", false),
+        delta(0, "o", false),
+        delta(0, "k", true),
+        delta(1, "y", true),
+    ];
+    let request = json!({"model": MODEL, "prompt": "hi", "n": 2});
+
+    let (status, body, _) = lowered_completion(settings, frames, request).await;
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["choices"][0]["text"], "ok");
+    assert_eq!(response["choices"][1]["text"], "xy");
+}
+
+/// A client that leaves a lowered stream aborts the engine request, by the
+/// rid the router minted.
+#[tokio::test]
+async fn a_client_leaving_a_lowered_stream_aborts_the_engine_request() {
+    let (dropped_tx, mut dropped) = tokio::sync::mpsc::unbounded_channel();
+    let (generates, aborts) = (Seen::new(), Seen::new());
+    let (record_generate, record_abort) = (generates.record(), aborts.record());
+    let engine = MockEngine::default()
+        .stream(
+            "Generate",
+            move |request: tonic::Request<proto::GenerateRequest>| {
+                record_generate(request.into_inner());
+                stalled_after_one_chunk(dropped_tx.clone())
+            },
+        )
+        .unary("Abort", move |request: proto::AbortRequest| {
+            record_abort(request);
+            proto::AbortResponse::default()
+        })
+        .start()
+        .await;
+    let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+    let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+    let app = build_router(router_ctx_for(
+        &workers,
+        false,
+        proxy,
+        Some(Default::default()),
+    ));
+    let body = json!({"model": MODEL, "prompt": "hi", "stream": true}).to_string();
+    let request = HttpRequest::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    let mut chunks = response.into_body().into_data_stream();
+    assert!(chunks.next().await.unwrap().is_ok());
+    drop(chunks);
+
+    tokio::time::timeout(Duration::from_secs(5), dropped.recv())
+        .await
+        .expect("the engine call outlived the client");
+    let rid = generates.last().await.rid.unwrap().value.unwrap();
+    assert_eq!(rid, string_or_list::Value::One(aborts.last().await.rid));
+}
+
+/// The legs of a prefill and decode pair get the same lowered request, both
+/// streamed, with the rendezvous the router adds to each call.
+#[tokio::test]
+async fn a_lowered_completion_reaches_both_pd_legs() {
+    let (prefills, decodes) = (Seen::new(), Seen::new());
+    let reply = vec![frame("ok", true)];
+    let prefill = MockEngine::default()
+        .stream("Generate", generate_rpc(&prefills, reply.clone()))
+        .start()
+        .await;
+    let decode = MockEngine::default()
+        .stream("Generate", generate_rpc(&decodes, reply))
+        .start()
+        .await;
+    let workers = [
+        (WorkerMode::Prefill, "http://127.0.0.1:1", Some(prefill)),
+        (WorkerMode::Decode, "http://127.0.0.1:2", Some(decode)),
+    ];
+    let request = json!({"model": MODEL, "prompt": "hi"});
+
+    let (status, body) = complete(&workers, Default::default(), request).await;
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["choices"][0]["text"], "ok");
+    let (p, d) = (prefills.last().await, decodes.last().await);
+    assert_eq!((p.stream, d.stream), (Some(true), Some(true)));
+    assert_eq!((&p.input_ids, &p.text), (&d.input_ids, &d.text));
+    assert!(p.rid.is_some() && p.rid == d.rid);
+    assert!(p.bootstrap_room.is_some() && p.bootstrap_room == d.bootstrap_room);
+}
+
+/// A worker without a gRPC port cannot take the call; the request fails
+/// rather than fall back to HTTP.
+#[tokio::test]
+async fn a_lowered_completion_needs_the_workers_grpc_port() {
+    let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", None)];
+    let request = json!({"model": MODEL, "prompt": "hi"});
+
+    let (status, _) = complete(&workers, Default::default(), request).await;
+
+    assert!(status.is_server_error(), "{status}");
 }

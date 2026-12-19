@@ -740,6 +740,14 @@ For a request the router cannot lower, it returns HTTP 400 with
 the workers have no common OpenAI settings. This also applies to
 `/v1/messages` and `/v1/responses`, which the router converts to chat.
 
+Use `--lower-openai-over-grpc` to send the requests the router lowers to a
+worker's gRPC `Generate` in place of its HTTP `/generate`. The call always sets
+`stream`, so a gateway between the router and its workers sees the first output
+frame of a request whose client asked for one JSON response. Every worker
+needs `--grpc-port`; a request for one without it fails with
+`worker_misconfigured`. A request the router does not lower still goes to the
+worker's OpenAI route over HTTP, unless `--strict-openai-lowering` rejects it.
+
 ## Embeddings
 
 `/v1/embeddings` has the engine's interface: the same OpenAI `EmbeddingRequest`

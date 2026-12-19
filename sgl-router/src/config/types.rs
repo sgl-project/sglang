@@ -355,6 +355,8 @@ pub struct ServerConfig {
     pub grpc_port: Option<u16>,
     /// Require local lowering for HTTP requests served through OpenAI chat or completions.
     pub strict_openai_lowering: bool,
+    /// Send locally lowered OpenAI requests over the engines' gRPC `Generate`.
+    pub lower_openai_over_grpc: bool,
     /// Pause after SIGTERM with `/readyz` returning 503 before stopping accepts.
     /// Allows endpoint removal or readiness-probe failures to reach load balancers.
     /// Leave time in the pod grace period for in-flight draining; 0 disables the pause.
@@ -394,6 +396,7 @@ impl Default for ServerConfig {
             port: default_port(),
             grpc_port: None,
             strict_openai_lowering: false,
+            lower_openai_over_grpc: false,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
             worker_auth: None,

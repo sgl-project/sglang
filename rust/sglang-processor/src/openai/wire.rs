@@ -1,10 +1,11 @@
 //! Response pieces shared by the OpenAI endpoints, shaped as Python serializes them.
 
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1::{
-    FinishReason, GenerateMetaInfo, GenerateResponse, GenerateStreamError, finish_reason,
+    ErrorBody, FinishReason, GenerateMetaInfo, GenerateResponse, GenerateStreamError, finish_reason,
 };
 
 use crate::py::python_json;
@@ -299,6 +300,22 @@ fn abort_status(reason: Option<&FinishReason>) -> Option<(u16, &str)> {
     ))
 }
 
+/// The error the engine answers a buffered request with when `frame` is an
+/// abort that carries a status.
+pub(super) fn abort_error(frame: &GenerateResponse) -> Option<GenerateStreamError> {
+    let reason = frame.meta_info.as_ref()?.finish_reason.as_ref();
+    let (code, message) = abort_status(reason)?;
+    let error = ErrorBody {
+        message: message.to_owned(),
+        code: code.into(),
+        ..Default::default()
+    };
+    Some(GenerateStreamError {
+        error: Some(error),
+        index: frame.index,
+    })
+}
+
 pub(super) fn client_abort_reply(reason: Option<&FinishReason>) -> Option<Reply> {
     let (code, message) = abort_status(reason)?;
     (400..500)
@@ -337,9 +354,194 @@ pub(super) fn logprobs_length(meta: &GenerateMetaInfo, prev: usize, incremental:
     if incremental { prev + listed } else { listed }
 }
 
+/// The buffered `/generate` output of a streamed request: one item per
+/// choice, in choice order. A cumulative stream's last frame is the choice's
+/// output; `incremental` frames are deltas and are joined. An abort with a
+/// status is the error the engine answers a buffered request with.
+pub(super) fn fold_stream(
+    frames: impl IntoIterator<Item = Result<GenerateResponse, GenerateStreamError>>,
+    incremental: bool,
+) -> Vec<Result<GenerateResponse, GenerateStreamError>> {
+    let mut choices: BTreeMap<u32, Result<GenerateResponse, GenerateStreamError>> = BTreeMap::new();
+    for frame in frames {
+        let (index, frame) = match frame {
+            Ok(frame) => {
+                let index = frame.index.unwrap_or(0);
+                match abort_error(&frame) {
+                    Some(error) => (index, Err(error)),
+                    None => (index, Ok(frame)),
+                }
+            }
+            Err(error) => (error.index.unwrap_or(0), Err(error)),
+        };
+        match choices.entry(index) {
+            Entry::Vacant(choice) => _ = choice.insert(frame),
+            Entry::Occupied(mut choice) => {
+                // A choice's first error stands.
+                if let Ok(earlier) = choice.get_mut() {
+                    let earlier = std::mem::take(earlier);
+                    *choice.get_mut() = frame.map(|frame| join_frames(earlier, frame, incremental));
+                }
+            }
+        }
+    }
+    choices.into_values().collect()
+}
+
+/// `later` after `earlier` for one choice. The prompt's token ids and
+/// logprobs come with the first frame that has them.
+fn join_frames(
+    earlier: GenerateResponse,
+    mut later: GenerateResponse,
+    incremental: bool,
+) -> GenerateResponse {
+    if incremental {
+        let mut text = earlier.text;
+        text.push_str(&later.text);
+        later.text = text;
+        if let Some(mut ids) = earlier.output_ids {
+            ids.ids
+                .extend(later.output_ids.take().unwrap_or_default().ids);
+            later.output_ids = Some(ids);
+        }
+    }
+    later.prompt_token_ids = later.prompt_token_ids.or(earlier.prompt_token_ids);
+    let (Some(earlier), meta) = (earlier.meta_info, &mut later.meta_info) else {
+        return later;
+    };
+    let meta = meta.get_or_insert_with(Default::default);
+    if incremental {
+        if let Some(mut logprobs) = earlier.output_token_logprobs {
+            let later = meta.output_token_logprobs.take().unwrap_or_default();
+            logprobs.entries.extend(later.entries);
+            meta.output_token_logprobs = Some(logprobs);
+        }
+        let join = |earlier: Vec<_>, later: &mut Vec<_>| {
+            let rest = std::mem::replace(later, earlier);
+            later.extend(rest);
+        };
+        join(earlier.output_top_logprobs, &mut meta.output_top_logprobs);
+        join(
+            earlier.output_token_ids_logprobs,
+            &mut meta.output_token_ids_logprobs,
+        );
+    }
+    meta.input_token_logprobs = meta
+        .input_token_logprobs
+        .take()
+        .or(earlier.input_token_logprobs);
+    keep_earlier(earlier.input_top_logprobs, &mut meta.input_top_logprobs);
+    keep_earlier(
+        earlier.input_token_ids_logprobs,
+        &mut meta.input_token_ids_logprobs,
+    );
+    keep_earlier(earlier.hidden_states, &mut meta.hidden_states);
+    later
+}
+
+fn keep_earlier<T>(earlier: Vec<T>, later: &mut Vec<T>) {
+    if later.is_empty() {
+        *later = earlier;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use sglang_api_types::api::v1::{FinishAbort, LogprobEntries, TokenIds};
+
     use super::*;
+
+    fn frame(index: u32, text: &str, ids: &[i64], logprobs: usize) -> GenerateResponse {
+        GenerateResponse {
+            text: text.into(),
+            index: Some(index),
+            output_ids: Some(TokenIds { ids: ids.to_vec() }),
+            meta_info: Some(GenerateMetaInfo {
+                completion_tokens: ids.len() as u64,
+                output_token_logprobs: Some(LogprobEntries {
+                    entries: vec![Default::default(); logprobs],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn folded(frames: Vec<GenerateResponse>, incremental: bool) -> Vec<(String, Vec<i64>, usize)> {
+        fold_stream(frames.into_iter().map(Ok), incremental)
+            .into_iter()
+            .map(|choice| {
+                let choice = choice.unwrap();
+                let meta = choice.meta_info.unwrap();
+                (
+                    choice.text,
+                    choice.output_ids.unwrap().ids,
+                    meta.output_token_logprobs.unwrap().entries.len(),
+                )
+            })
+            .collect()
+    }
+
+    /// A buffered client gets the same output whichever way the engine
+    /// streams, with the choices in order.
+    #[test]
+    fn a_stream_folds_to_one_output_per_choice() {
+        let cumulative = vec![
+            frame(1, "x", &[7], 1),
+            frame(0, "a", &[1], 1),
+            frame(0, "ab", &[1, 2], 2),
+        ];
+        let deltas = vec![
+            frame(1, "x", &[7], 1),
+            frame(0, "a", &[1], 1),
+            frame(0, "b", &[2], 1),
+        ];
+        let expected = vec![
+            ("ab".to_owned(), vec![1, 2], 2),
+            ("x".to_owned(), vec![7], 1),
+        ];
+
+        assert_eq!(folded(cumulative, false), expected);
+        assert_eq!(folded(deltas, true), expected);
+    }
+
+    #[test]
+    fn the_first_frame_keeps_the_prompt_fields() {
+        let mut first = frame(0, "a", &[1], 0);
+        first.prompt_token_ids = Some(TokenIds { ids: vec![9] });
+        first.meta_info.as_mut().unwrap().input_token_logprobs = Some(LogprobEntries {
+            entries: vec![Default::default()],
+        });
+
+        let choice = fold_stream([Ok(first), Ok(frame(0, "ab", &[1, 2], 0))], false)
+            .pop()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(choice.prompt_token_ids.unwrap().ids, [9]);
+        let logprobs = choice.meta_info.unwrap().input_token_logprobs.unwrap();
+        assert_eq!(logprobs.entries.len(), 1);
+    }
+
+    /// The engine answers a buffered request it aborted with the abort's
+    /// status, not with the text generated so far.
+    #[test]
+    fn an_abort_with_a_status_is_the_choices_error() {
+        let mut aborted = frame(0, "ab", &[1, 2], 0);
+        let abort = FinishAbort {
+            message: Some("OOM".into()),
+            status_code: Some(503),
+            ..Default::default()
+        };
+        aborted.meta_info.as_mut().unwrap().finish_reason = Some(FinishReason {
+            kind: Some(finish_reason::Kind::Abort(Box::new(abort))),
+        });
+
+        let choice = fold_stream([Ok(frame(0, "a", &[1], 0)), Ok(aborted)], false).pop();
+
+        let error = choice.unwrap().unwrap_err().error.unwrap();
+        assert_eq!((error.code, error.message.as_str()), (503, "OOM"));
+    }
 
     #[test]
     fn cache_report_keeps_zero_cached_tokens() {
