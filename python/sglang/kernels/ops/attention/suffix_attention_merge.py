@@ -48,24 +48,26 @@ def _fused_suffix_attention_merge_kernel(
     v_stride_d,
     page_stride_t,
     page_stride_s,
+    suffix_seqlens_stride,
     prefix_stride_t,
     prefix_stride_h,
     prefix_stride_d,
     prefix_lse_stride_h,
     prefix_lse_stride_t,
+    suffix_cols,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_SUFFIX: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    token = tl.program_id(0)
-    q_head = tl.program_id(1)
+    token = tl.program_id(0).to(tl.int64)
+    q_head = tl.program_id(1).to(tl.int64)
     kv_head = q_head // (NUM_Q_HEADS // NUM_KV_HEADS)
 
     suffix_offsets = tl.arange(0, BLOCK_SUFFIX)
-    suffix_length = tl.load(suffix_seqlens_ptr + token)
-    suffix_valid = suffix_offsets < suffix_length
+    suffix_length = tl.load(suffix_seqlens_ptr + token * suffix_seqlens_stride)
+    suffix_valid = (suffix_offsets < suffix_length) & (suffix_offsets < suffix_cols)
     slots = tl.load(
         page_table_ptr + token * page_stride_t + suffix_offsets * page_stride_s,
         mask=suffix_valid,
@@ -94,9 +96,13 @@ def _fused_suffix_attention_merge_kernel(
     prefix_lse = tl.load(
         prefix_lse_ptr + q_head * prefix_lse_stride_h + token * prefix_lse_stride_t
     ).to(tl.float32)
+    # FlashAttention uses +inf or -inf as the empty-row LSE sentinel.
+    prefix_lse = tl.where(prefix_lse == float("inf"), float("-inf"), prefix_lse)
+    has_prefix = prefix_lse > float("-inf")
     global_max = tl.maximum(prefix_lse, suffix_max)
-    prefix_weight = tl.exp(prefix_lse - global_max)
-    suffix_weights = tl.exp(scores - global_max)
+    safe_global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
+    prefix_weight = tl.where(has_prefix, tl.exp(prefix_lse - safe_global_max), 0.0)
+    suffix_weights = tl.where(suffix_valid, tl.exp(scores - safe_global_max), 0.0)
     denominator = prefix_weight + tl.sum(suffix_weights, axis=0)
 
     v = tl.load(
@@ -113,16 +119,21 @@ def _fused_suffix_attention_merge_kernel(
         + token * prefix_stride_t
         + q_head * prefix_stride_h
         + dims * prefix_stride_d,
-        mask=dim_valid,
+        mask=dim_valid & has_prefix,
         other=0.0,
     ).to(tl.float32)
-    output = (prefix * prefix_weight + suffix_numerator) / denominator
+    safe_denom = tl.where(denominator > 0.0, denominator, 1.0)
+    output = tl.where(
+        denominator > 0.0,
+        (prefix * prefix_weight + suffix_numerator) / safe_denom,
+        0.0,
+    )
     tl.store(
         prefix_ptr
         + token * prefix_stride_t
         + q_head * prefix_stride_h
         + dims * prefix_stride_d,
-        output,
+        output.to(prefix_ptr.dtype.element_ty),
         mask=dim_valid,
     )
 
@@ -164,15 +175,24 @@ def merge_suffix_attention_in_place(
         raise ValueError("suffix page table must have one row per query")
     if suffix_cache_seqlens.numel() != num_queries:
         raise ValueError("suffix cache lengths must have one value per query")
-    if suffix_page_table.shape[1] == 0 or num_queries == 0:
+    if num_queries == 0:
+        return prefix
+    if suffix_page_table.shape[1] == 0:
+        empty_prefix = (~torch.isfinite(prefix_lse)).transpose(0, 1).unsqueeze(-1)
+        prefix.masked_fill_(empty_prefix, 0)
         return prefix
 
+    seqlens = (
+        suffix_cache_seqlens
+        if suffix_cache_seqlens.ndim == 1
+        else suffix_cache_seqlens.reshape(-1)
+    )
     _fused_suffix_attention_merge_kernel[(num_queries, num_q_heads)](
         q,
         k_cache,
         v_cache,
         suffix_page_table,
-        suffix_cache_seqlens,
+        seqlens,
         prefix,
         prefix_lse,
         softmax_scale,
@@ -187,11 +207,13 @@ def merge_suffix_attention_in_place(
         v_cache.stride(2),
         suffix_page_table.stride(0),
         suffix_page_table.stride(1),
+        seqlens.stride(0),
         prefix.stride(0),
         prefix.stride(1),
         prefix.stride(2),
         prefix_lse.stride(0),
         prefix_lse.stride(1),
+        suffix_page_table.shape[1],
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
