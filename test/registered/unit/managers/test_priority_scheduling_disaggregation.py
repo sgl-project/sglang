@@ -521,6 +521,7 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            watermark=None,
         )
 
     def _new_req(self):

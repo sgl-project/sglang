@@ -41,6 +41,7 @@ from sglang.srt.configs.model_config import (
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
@@ -183,14 +184,17 @@ def _should_elide_dsa_index_k(
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse, MLA host backup, and PD transfer copy every latent layer, so
-    # they keep the consumers' latent buffers even where index keys are elided.
+    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
     memory_config = get_memory()
+    disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
-        and not memory_config.enable_hierarchical_cache
-        and get_disagg().disaggregation_mode == "null"
+        and memory_config.hicache_storage_key_scheme != "unified"
+        and (
+            disagg.disaggregation_mode == "null"
+            or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
+        )
     )
 
 
@@ -2929,7 +2933,7 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+            fp8_cast_on_write=uses_dsa_fp8_cast_on_write(self.model_config.hf_config),
             use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             **pool_kwargs,
         )
@@ -3027,6 +3031,14 @@ class KVCacheConfigurator:
                     f"{mla_pool_class.__name__}."
                 )
             mla_pool_kwargs["post_capture_active"] = True
+        if (
+            _is_hip
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dflash()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            # Only draft keys may saturate on FP8 writes.
+            mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3219,7 +3231,9 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+                    fp8_cast_on_write=uses_dsa_fp8_cast_on_write(
+                        self.model_config.hf_config
+                    ),
                     skip_topk_layers=(
                         None
                         if self.is_draft_worker

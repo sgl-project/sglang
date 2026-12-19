@@ -993,6 +993,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     self.assertLess(delta_peak, 2 * 8192 * itemsize)
                 from sglang.srt.managers.io_struct import GenerateReqInput
 
+                manager = SimpleNamespace(mm_processor=None)
                 tok_obj = GenerateReqInput(
                     input_ids=[1, 2, 3],
                     session_params={"id": "s1"},
@@ -1007,7 +1008,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 if field is not None:
                     with self.assertRaisesRegex(ValueError, "sessions"):
                         TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
+                            manager, tok_obj, [1, 2, 3]
                         )
                     for null_sp in (
                         {"id": None},
@@ -1015,11 +1016,11 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     ):
                         tok_obj.session_params = null_sp
                         TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
+                            manager, tok_obj, [1, 2, 3]
                         )
                 else:
                     TokenizerManager._validate_token_indices_to_pool(
-                        None, tok_obj, [1, 2, 3]
+                        manager, tok_obj, [1, 2, 3]
                     )
         algo = NemotronFastDiffuser(_nemotron_config(mask_id=3))
         runner = SimpleNamespace(
