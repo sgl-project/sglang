@@ -260,6 +260,66 @@ class TestFusedTransfer(CustomTestCase):
                 fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
             move.assert_not_called()
 
+    def test_startup_env_check_rejects_mismatch(self):
+        def run_check(enabled, total):
+            def reduce_sum(tensor, op):
+                self.assertEqual(op, fused_transfer.dist.ReduceOp.SUM)
+                self.assertEqual(tensor.item(), int(enabled))
+                tensor.fill_(total)
+
+            with (
+                envs.SGLANG_EPLB_FUSED_TRANSFER.override(enabled),
+                patch.object(fused_transfer.dist, "is_available", return_value=True),
+                patch.object(fused_transfer.dist, "is_initialized", return_value=True),
+                patch.object(fused_transfer.dist, "get_world_size", return_value=8),
+                patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch, "device", return_value=torch.device("cpu")),
+                patch.object(
+                    fused_transfer.dist, "all_reduce", side_effect=reduce_sum
+                ) as reduce_call,
+            ):
+                fused_transfer.validate_fused_transfer_env()
+                reduce_call.assert_called_once()
+
+        run_check(False, 0)
+        run_check(True, 8)
+        for enabled in (False, True):
+            with self.assertRaisesRegex(ValueError, "uniformly.*4/8"):
+                run_check(enabled, 4)
+
+    def test_eplb_manager_validates_fused_transfer_env_for_static_ep(self):
+        from sglang.srt.eplb import eplb_manager
+
+        recorder = SimpleNamespace(recording=True)
+        for elastic_backend, should_check in ((None, True), ("mooncake", False)):
+            exec_ctx = SimpleNamespace(
+                moe=SimpleNamespace(
+                    eplb_rebalance_layers_per_chunk=None,
+                    eplb_rebalance_num_iterations=16,
+                    expert_distribution_recorder_buffer_size=8,
+                    elastic_ep_backend=elastic_backend,
+                )
+            )
+            with (
+                self.subTest(elastic_backend=elastic_backend),
+                patch.object(eplb_manager, "get_exec", return_value=exec_ctx),
+                patch.object(
+                    eplb_manager,
+                    "get_global_expert_distribution_recorder",
+                    return_value=recorder,
+                ),
+                patch.object(fused_transfer, "validate_fused_transfer_env") as check,
+            ):
+                eplb_manager.EPLBManager(
+                    model_config=None,
+                    get_model=lambda: None,
+                    get_expert_location_updater=lambda: None,
+                    get_expert_backup_client=lambda: None,
+                    get_weight_updater=lambda: None,
+                )
+                self.assertEqual(check.call_count, int(should_check))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,9 +6,38 @@ import logging
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
 from sglang.srt.eplb.fused_transfer_plan import plan
 
 logger = logging.getLogger(__name__)
+
+
+def validate_fused_transfer_env():
+    """Fail early at EPLB startup if SGLANG_EPLB_FUSED_TRANSFER differs across ranks."""
+    if not dist.is_available() or not dist.is_initialized():
+        return
+    world = dist.get_world_size()
+    if world <= 1:
+        return
+    backend = dist.get_backend()
+    if backend == "nccl":
+        device = torch.device("cuda", torch.cuda.current_device())
+    elif backend == "gloo":
+        device = torch.device("cpu")
+    else:
+        return
+    count = torch.tensor(
+        [int(envs.SGLANG_EPLB_FUSED_TRANSFER.get())],
+        dtype=torch.int64,
+        device=device,
+    )
+    dist.all_reduce(count, op=dist.ReduceOp.SUM)
+    total = count.item()
+    if total not in (0, world):
+        raise ValueError(
+            "SGLANG_EPLB_FUSED_TRANSFER must be set uniformly on all EP ranks "
+            f"({total}/{world} ranks enabled)."
+        )
 
 
 def _wire_format(tensors, capacity, device):

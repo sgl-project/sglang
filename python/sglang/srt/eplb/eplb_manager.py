@@ -69,6 +69,11 @@ class EPLBManager:
         if not get_global_expert_distribution_recorder().recording:
             get_global_expert_distribution_recorder().start_record()
 
+        if getattr(get_exec().moe, "elastic_ep_backend", None) is None:
+            from sglang.srt.eplb.fused_transfer import validate_fused_transfer_env
+
+            validate_fused_transfer_env()
+
         logger.info(
             f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
         )
