@@ -100,7 +100,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_MOE_DEFERRED_FINALIZE` | Defer the MoE finalize step to overlap it with other work. | `true` |
 | `SGLANG_PATCH_TOKENIZER` | Patch the tokenizer to cache `all_special_tokens`/`all_special_ids` (notably for Kimi tiktoken, where ITL can otherwise regress under high batch size). | `true` |
 | `SGLANG_ENABLE_LOGPROB_CHUNK` | Process logits in chunks to reduce peak memory. | `true` |
-| `SGLANG_LOGPROB_CHUNK_SIZE` | Chunk size (in tokens) used when logits-processor chunking is enabled. | `2048` |
+| `SGLANG_LOGPROB_CHUNK_SIZE` | Chunk size (in tokens) used when logits-processor chunking is enabled. When unset, it scales with the vocabulary so that three full-vocabulary fp32 copies of a chunk fit in 1 GiB, rounded down to a multiple of 64 and kept between 64 and 2048 (320 rows for a 248K vocabulary, 2048 for a 32K one). | Scaled by vocabulary |
 | `SGLANG_FLASHINFER_USE_PAGED` | Use the paged FlashInfer attention path. | `false` |
 | `SGLANG_FLASHINFER_USE_TENSOR_CORE` | Force FlashInfer decode on (`1`) or off (`0`) tensor cores. Unset picks from the KV cache dtype and the GQA group size. | Not set |
 | `SGLANG_FLASHINFER_WORKSPACE_SIZE` | FlashInfer workspace size in bytes (default ≈ 384 MiB). | `402653184` |
