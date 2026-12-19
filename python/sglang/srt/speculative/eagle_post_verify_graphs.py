@@ -224,8 +224,11 @@ class EaglePostVerifyGraphs:
             # the replayed sampling info carries no seeds and no min-p
             or info.facts.seeded
             or info.facts.need_min_p
-            # compute_spec_logprobs reads the gathered logits off logits_output
-            or (batch.return_logprob and is_vocab_sharded)
+            # compute_spec_logprobs and sampling mask capture read the gathered logits off logits_output
+            or (
+                (batch.return_logprob or info.sampling_mask_batch_indices is not None)
+                and is_vocab_sharded
+            )
         ):
             return None
         return (
