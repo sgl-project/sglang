@@ -3,7 +3,7 @@ import logging
 import math
 from array import array
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -164,6 +164,9 @@ from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.device import get_device_capability
 from sglang.srt.utils.log_utils import log_info_on_rank0
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 
 _is_cuda = is_cuda()
 _device_sm = get_device_sm()
@@ -345,10 +348,21 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
     ) -> torch.Tensor:
         # The kernels apply_fp8_linear picks here, minus its per-call branching,
         # whose host time eager prefill pays on every projection.
-        weight, weight_scale = layer.weight, layer.weight_scale
         x_2d = x.view(-1, x.shape[-1])
-        num_tokens = x_2d.shape[0]
         x_q, x_scale = sglang_per_token_quant_fp8(x_2d)
+        out = self._apply_quantized(layer, x_q, x_scale, x.dtype)
+        return out.view(*x.shape[:-1], layer.weight.shape[1])
+
+    def _apply_quantized(
+        self,
+        layer: nn.Module,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        # Both paths retain the existing GEMM selection and accumulation.
+        weight, weight_scale = layer.weight, layer.weight_scale
+        num_tokens = x_q.shape[0]
         tile = get_w8a8_channelwise_fp8_config(
             N=weight.shape[1], K=weight.shape[0], M=num_tokens
         )
@@ -358,7 +372,7 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
                 weight,
                 x_scale,
                 weight_scale,
-                x.dtype,
+                out_dtype,
                 None,
                 block_size_m=tile["BLOCK_SIZE_M"],
                 block_size_n=tile["BLOCK_SIZE_N"],
@@ -376,11 +390,64 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
 
             # fp8_scaled_mm selects this kernel below 8192 rows unless a backend is forced.
             out = sgl_kernel.fp8_scaled_mm(
-                x_q, weight, x_scale, weight_scale, x.dtype, None
+                x_q, weight, x_scale, weight_scale, out_dtype, None
             )
         else:
-            out = fp8_scaled_mm(x_q, weight, x_scale, weight_scale, out_dtype=x.dtype)
-        return out.view(*x.shape[:-1], weight.shape[1])
+            out = fp8_scaled_mm(x_q, weight, x_scale, weight_scale, out_dtype=out_dtype)
+        return out
+
+
+def _kda_cp_gathers_input() -> bool:
+    parallel = get_parallel()
+    return (
+        parallel.enable_cp_tp_group_sharing
+        and parallel.enable_prefill_cp
+        and parallel.cp_strategy == "interleave"
+        and _KDA_FP8_INPUT_MODULES.issubset(
+            envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get()
+        )
+    )
+
+
+def _try_kda_cp_fp8_projection(
+    hidden_states: torch.Tensor,
+    linear: nn.Module,
+    *,
+    metadata: "InterleaveContextParallelMetadata",
+    cp_size: int,
+) -> Optional[torch.Tensor]:
+    """Return None before collectives when the ordinary FP8 path is required."""
+    method = linear.quant_method
+    if (
+        cp_size <= 1
+        or metadata.gather_index is not None
+        or not isinstance(method, _KdaFp8LinearMethod)
+        or not method._dynamic_per_token
+        or not method._in_tree_platform
+        or getattr(linear, "bias", None) is not None
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim != 2
+        or not hidden_states.is_contiguous()
+        or hidden_states.shape[-1] % 16
+    ):
+        return None
+    num_tokens = (
+        metadata.graph_num_tokens
+        if metadata.graph_num_tokens is not None
+        else metadata.total_seq_lens
+    )
+    if not 0 < num_tokens <= hidden_states.shape[0] * cp_size:
+        return None
+    from sglang.kernels.jit.utils.common import is_sail_runtime
+
+    if is_sail_runtime():
+        return None
+    from sglang.srt.layers.cp.kda_fp8_transport import cp_kda_fp8_all_gather
+
+    x_q, x_scale = cp_kda_fp8_all_gather(hidden_states, cp_size, num_tokens)
+    out = method._apply_quantized(linear, x_q, x_scale, hidden_states.dtype)
+    return out[..., : linear.output_size_per_partition]
 
 
 @torch.compile(disable=is_npu())
@@ -661,6 +728,8 @@ class Glm5NextLinearAttention(nn.Module):
         )
         fp8_modules = _kda_fp8_modules()
         fp8_input_proj = _KDA_FP8_INPUT_MODULES <= fp8_modules
+        # Match the boundary's construction-time CP gather ownership.
+        self._gathers_attn_cp_input = _kda_cp_gathers_input()
         if fp8_input_proj and not self.do_fuse_qkvbfg:
             raise ValueError(
                 "SGLANG_OPT_GLM53_KDA_PTPC_MODULES=qkv_proj,f_a_proj,g_a_proj needs "
@@ -929,9 +998,16 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        projected_states: Optional[torch.Tensor] = None,
     ):
-        fused_states = self.fused_qkvbfg_a_proj(hidden_states)
+        fused_states = (
+            self.fused_qkvbfg_a_proj(hidden_states)
+            if projected_states is None
+            else projected_states
+        )
 
         qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
 
@@ -956,16 +1032,34 @@ class Glm5NextLinearAttention(nn.Module):
             return hidden_states
 
         from sglang.srt.layers.cp.interleave import (
+            attn_cp_interleave_gather,
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
+            is_interleave_extend,
         )
 
         gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        projected_states = None
+        if self._gathers_attn_cp_input and is_interleave_extend(forward_batch):
+            cp_size = get_parallel().attn_cp_size
+            gathered_rows *= cp_size
+            if self.do_fuse_qkvbfg:
+                projected_states = _try_kda_cp_fp8_projection(
+                    hidden_states,
+                    self.fused_qkvbfg_a_proj,
+                    metadata=forward_batch.attn_cp_metadata,
+                    cp_size=cp_size,
+                )
+            if projected_states is None:
+                hidden_states = attn_cp_interleave_gather(hidden_states)
+        if projected_states is None:
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
 
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, forward_batch
+                hidden_states, forward_batch, projected_states=projected_states
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
@@ -1193,6 +1287,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 if config.is_kda_layer(layer_id)
                 and linear_attn_parallel_group() == "tp"
                 else SumGroup.ATTN_TP,
+                gathers_attn_cp_input=(
+                    config.is_kda_layer(layer_id) and _kda_cp_gathers_input()
+                ),
             ),
             declare_ffn(
                 sparse=sparse,

@@ -5,7 +5,10 @@ import torch
 from sgl_kernel import sgl_per_token_quant_fp8 as aot_per_token_quant_fp8
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
-from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
+from sglang.kernels.ops.quantization.per_token_quant_fp8 import (
+    per_token_quant_fp8,
+    per_token_quant_fp8_with_dispatch,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=16, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -151,6 +154,28 @@ def test_per_token_quant_fp8_preserves_padded_tail():
 
     assert torch.all(output[1:].float() == 1.0)
     assert torch.all(scale[1:] == 2.0)
+
+
+@pytest.mark.parametrize("threshold_offset", [-1, 0])
+def test_cp_shard_preserves_global_dispatch(threshold_offset):
+    """A CP shard must not switch warp/CTA rounding or zero-scale behavior."""
+    from sglang.kernels.jit.utils.common import is_sail_runtime
+
+    if is_sail_runtime():
+        pytest.skip("Global dispatch applies to the CUDA CTA/warp quantizer")
+    tokens = _warp_dispatch_num_tokens() + threshold_offset
+    x = torch.randn((tokens, 512), dtype=torch.bfloat16, device="cuda")
+    x[::17] = 0
+    # Include FP8 rounding ties in both dispatch regimes.
+    x[1, :4] = torch.tensor([448, 1.0625, -1.1875, 1.375], device="cuda")
+    expected_q, expected_scale = _run_impl(x, use_jit=True)
+    for shard in x.tensor_split(4):
+        q = torch.empty_like(shard, dtype=torch.float8_e4m3fn)
+        scale = torch.empty((shard.shape[0], 1), device="cuda")
+        per_token_quant_fp8_with_dispatch(shard, q, scale, dispatch_num_tokens=tokens)
+        rows = shard.storage_offset() // x.shape[1]
+        _assert_bitwise_equal(q, expected_q[rows : rows + shard.shape[0]])
+        _assert_bitwise_equal(scale, expected_scale[rows : rows + shard.shape[0]])
 
 
 if __name__ == "__main__":

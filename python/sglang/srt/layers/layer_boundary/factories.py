@@ -313,6 +313,7 @@ class StageDeclaration:
         reduction: Whether the next stage's input always completes the sum
             (an attention's), or the exit decides (an FFN's or a mixer's).
         gathers_attn_tp_input: Whether attention gathers TP-sharded input itself.
+        gathers_attn_cp_input: Whether attention gathers CP shards itself.
         tp_group: Group partitioning attention heads. Full TP consumers require
             full token rows, including when TP shares the prefill CP group.
         in_token_order: Whether an attention reads the whole sequence in token
@@ -366,6 +367,7 @@ class StageDeclaration:
     output_transform: Optional[OutputTransform] = None
     reduction: ProducerReduction = ProducerReduction.EXIT_SCOPED
     gathers_attn_tp_input: bool = False
+    gathers_attn_cp_input: bool = False
     tp_group: SumGroup = SumGroup.ATTN_TP
     ordinary_tp_group: Optional[SumGroup] = None
     in_token_order: bool = False
@@ -480,6 +482,7 @@ def declare_attn(
     update=PLAIN_ADD,
     reduction=ProducerReduction.ALWAYS_PARTIAL,
     gathers_attn_tp_input=True,
+    gathers_attn_cp_input=False,
     output_transform=None,
     tp_group=SumGroup.ATTN_TP,
     ordinary_tp_group=None,
@@ -496,6 +499,7 @@ def declare_attn(
         reduction: ALWAYS_PARTIAL for an attention whose sum the next stage's
             input always completes; EXIT_SCOPED for a mixer whose exit decides.
         gathers_attn_tp_input: Whether compute gathers attention-TP input slices itself.
+        gathers_attn_cp_input: Whether compute gathers CP input shards itself.
         output_transform: Optional operation on the output once its sum is
             complete, before the residual update (a sandwich norm). The next
             stage's input runs it, so no fused add + norm takes that input.
@@ -528,6 +532,7 @@ def declare_attn(
         output_transform=output_transform,
         reduction=reduction,
         gathers_attn_tp_input=gathers_attn_tp_input,
+        gathers_attn_cp_input=gathers_attn_cp_input,
         tp_group=tp_group,
         ordinary_tp_group=ordinary_tp_group,
         attn_tp_gather=attn_tp_gather,
@@ -776,6 +781,8 @@ def _resolve_stage(
         else frozenset()
     )
     owes = not sp and axes[TokenAxis.ATTN_TP] > 1
+    if stage.gathers_attn_cp_input and variant is BatchVariant.CONTEXT_PARALLEL:
+        gathers |= frozenset({TokenAxis.ATTN_CP})
     group = SumGroup.ATTN_TP
     compute_rows = attention
     tp_group = (

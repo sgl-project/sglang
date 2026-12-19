@@ -323,6 +323,21 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "needs a BF16 o_proj"):
             self.build("o_proj", MockFp8Config(QKV + BFG))
 
+    def test_cp_gather_ownership_is_fixed_at_construction(self):
+        with get_parallel().override(
+            tp_size=4,
+            moe_tp_size=4,
+            attn_cp_size=4,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
+            cp_strategy="interleave",
+        ):
+            attention = self.build(",".join(KDA_FP8_INPUT_MODULES))
+            output_only = self.build("o_proj")
+        # build() restores the environment; ownership must remain as declared.
+        self.assertTrue(attention._gathers_attn_cp_input)
+        self.assertFalse(output_only._gathers_attn_cp_input)
+
     def test_unsupported_loads_and_runtime_modes_are_rejected(self):
         # These load formats copy processed tensors into parameters built from the
         # checkpoint; a transfer-engine seed serves its FP8 tensors to such peers.
@@ -422,6 +437,97 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                     check_ipc_quant_support(
                         "fp8", {"weight_block_size": [128, 128]}, where=where
                     )
+
+
+class TestKdaCpInputTransport(CustomTestCase):
+    def test_projection_and_bf16_fallback_preserve_cp_rows(self):
+        """A compute-owned gather must restore padding exactly once on return."""
+        from sglang.srt.layers.cp import interleave
+
+        gathered = torch.arange(32, dtype=torch.float32).view(8, 4)
+        shard = gathered[:2].clone()
+        metadata = interleave.InterleaveContextParallelMetadata(total_seq_lens=7)
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_idle=lambda: False,
+                is_decode=lambda: False,
+                is_context_parallel_extend=lambda: True,
+            ),
+            logical_forward_mode=SimpleNamespace(is_decode=lambda: False),
+            attn_cp_metadata=metadata,
+        )
+
+        def fused(hidden, batch, projected_states=None):
+            projected = hidden + 5 if projected_states is None else projected_states
+            return (
+                projected[:, :2],
+                projected[:, :1],
+                projected[:, :1],
+                projected[:, :2],
+            )
+
+        attention = SimpleNamespace(
+            do_fuse_qkvbfg=True,
+            _gathers_attn_cp_input=True,
+            fused_qkvbfg_a_proj=object(),
+            forward_qkvbfg_fused=fused,
+            head_dim=2,
+            attn=lambda batch, mixed_qkv, **kw: mixed_qkv.view(1, -1, 1, 2),
+            o_norm=lambda hidden, gate: hidden,
+            o_proj=lambda hidden: (hidden * 3, None),
+        )
+        with (
+            patch.object(
+                glm5_next,
+                "_kda_cp_gathers_input",
+                side_effect=AssertionError(
+                    "forward must use construction-time ownership"
+                ),
+            ),
+            get_parallel().override(
+                tp_size=4,
+                attn_tp_size=1,
+                attn_dp_size=1,
+                attn_cp_size=4,
+                enable_prefill_cp=True,
+                enable_cp_tp_group_sharing=True,
+                cp_strategy="interleave",
+            ),
+            envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(
+                ",".join(KDA_FP8_INPUT_MODULES)
+            ),
+        ):
+            for rows in (7, 8):
+                metadata.graph_num_tokens = rows if rows == 8 else None
+                ordered = gathered.view(4, 2, 4).transpose(0, 1).reshape(8, 4)[:rows]
+                padded = torch.zeros(8, 2)
+                padded[:rows] = (ordered[:, :2] + 5) * 3
+                expected = padded.view(2, 4, 2).transpose(0, 1).reshape(8, 2)
+                for fp8_transport in (False, True):
+                    with (
+                        self.subTest(rows=rows, fp8_transport=fp8_transport),
+                        patch.object(
+                            glm5_next,
+                            "_try_kda_cp_fp8_projection",
+                            return_value=ordered + 5 if fp8_transport else None,
+                        ),
+                        patch.object(
+                            interleave,
+                            "attn_cp_interleave_gather",
+                            return_value=gathered,
+                        ) as gather,
+                        patch.object(
+                            interleave,
+                            "cp_interleave_to_sequence_order",
+                            wraps=interleave.cp_interleave_to_sequence_order,
+                        ) as reorder,
+                    ):
+                        actual = glm5_next.Glm5NextLinearAttention.forward(
+                            attention, shard, batch
+                        )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    self.assertEqual(gather.call_count, 0 if fp8_transport else 1)
+                    self.assertEqual(reorder.call_count, 0 if fp8_transport else 1)
 
 
 if __name__ == "__main__":
