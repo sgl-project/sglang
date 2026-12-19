@@ -249,16 +249,19 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     node_rank = server_args.node_rank
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
+    if server_args.enable_topology_aware_placement:
+        from sglang.multimodal_gen.runtime.distributed.placement import (
+            plan_gpu_placement,
+        )
+
+        devices = plan_gpu_placement(server_args)
+    else:
+        start = server_args.base_gpu_id if server_args.stage_role else 0
+        devices = range(start, start + local_num_gpus)
     server_args_payload = ServerArgsPayload.capture(server_args)
     processes = _start_scheduler_processes(
         server_args_payload,
-        [
-            (
-                server_args.base_gpu_id + i if server_args.stage_role else i,
-                rank_offset + i,
-            )
-            for i in range(local_num_gpus)
-        ],
+        [(device, rank_offset + i) for i, device in enumerate(devices)],
         "sglang-diffusionWorker-",
         _ulysses_peer_devices(server_args, local_num_gpus),
         numa_node=server_args.numa_node,
