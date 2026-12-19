@@ -1,5 +1,6 @@
 """Native weight updates preserve rank selection and receive complete manifests."""
 
+import pickle
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -102,6 +103,14 @@ def _cpu_runner(model):
     )
 
 
+def _unreadable(payloads):
+    raise pickle.UnpicklingError("pickle data was truncated")
+
+
+def _cannot_open(payloads):
+    raise RuntimeError("this rank cannot see the sender's GPU")
+
+
 class _GemmaNorm(torch.nn.Module):
     load_weights = GemmaForCausalLM.load_weights
 
@@ -134,14 +143,21 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         selector="all",
         load_format="direct",
         flush_cache=None,
+        session=True,
+        device="cpu",
+        deserialize_own_rank=None,
+        release_own_rank=None,
     ):
         """``draft=None`` is a PP stage that does not host the draft runner."""
         with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
             manager = SchedulerWeightUpdaterManager(
                 tp_worker=SimpleNamespace(
-                    model_runner=SimpleNamespace(device="cpu"),
+                    model_runner=SimpleNamespace(device=device),
                     weight_update_runners=lambda: [("target", target)],
-                    deserialize_own_rank=lambda payloads: named_tensors,
+                    deserialize_own_rank=deserialize_own_rank
+                    or (lambda payloads: named_tensors),
+                    release_own_rank=release_own_rank
+                    or (lambda payloads: named_tensors),
                 ),
                 draft_worker=SimpleNamespace(
                     weight_update_runners=lambda: (
@@ -156,7 +172,8 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                     wait_for_launched_forward=lambda: None,
                 ),
             )
-        manager._session = _WeightUpdateSession(selector=selector)
+        if session:
+            manager._session = _WeightUpdateSession(selector=selector)
         request = SimpleNamespace(
             serialized_named_tensors=[b""],
             load_format=load_format,
@@ -195,17 +212,57 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         self.assertTrue(torch.equal(draft_model.weight.detach(), per_rank[1]))
 
     def test_a_stage_hosting_no_selected_runner_opens_no_ipc_tensor(self):
-        """A draft-only update reaches PP stages whose GPUs cannot open the handles."""
+        """A draft-only update reaches PP stages whose GPUs cannot open the handles;
+        their copies are released unopened, or the sender never frees that memory."""
         payload = LocalSerializedTensor(values=[b"rank0", b"rank1"])
-        with patch.object(LocalSerializedTensor, "get", autospec=True) as get:
+        with (
+            patch.object(LocalSerializedTensor, "get", autospec=True) as get,
+            patch.object(LocalSerializedTensor, "release", autospec=True) as release,
+        ):
             output = self._update(
                 [("weight", payload)],
                 _cpu_runner(torch.nn.Linear(2, 2, bias=False)),
                 None,
                 selector="draft",
+                device="cuda",
             )
         self.assertTrue(output.success, output.message)
         get.assert_not_called()
+        release.assert_called_once_with(payload, 1)
+
+    def test_a_refused_update_releases_its_copies_unopened(self):
+        """A refused update releases this rank's copies without opening a tensor;
+        a rank that cannot open the sender's tensors still frees them."""
+        payload = LocalSerializedTensor(values=[b"rank0", b"rank1"])
+        with (
+            patch.object(LocalSerializedTensor, "get", autospec=True) as get,
+            patch.object(LocalSerializedTensor, "release", autospec=True) as release,
+        ):
+            output = self._update(
+                [("weight", payload)],
+                _cpu_runner(torch.nn.Linear(2, 2, bias=False)),
+                _cpu_runner(torch.nn.Linear(2, 2, bias=False)),
+                session=False,
+                device="cuda",
+                deserialize_own_rank=_cannot_open,
+            )
+        self.assertFalse(output.success)
+        get.assert_not_called()
+        release.assert_called_once_with(payload, 1)
+
+    def test_a_refused_update_with_an_unreadable_payload_is_still_refused(self):
+        """Releasing a refused update is best effort: a payload this rank cannot read
+        must not take down the scheduler."""
+        output = self._update(
+            [],
+            _cpu_runner(torch.nn.Linear(2, 2, bias=False)),
+            None,
+            session=False,
+            deserialize_own_rank=_unreadable,
+            release_own_rank=_unreadable,
+        )
+        self.assertFalse(output.success)
+        self.assertIn("begin_weight_update", output.message)
 
     def test_rebuilt_tensors_are_released_before_the_cache_flush(self):
         """torch_empty_cache returns no block a rebuilt tensor still occupies."""

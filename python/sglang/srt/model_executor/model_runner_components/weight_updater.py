@@ -728,6 +728,16 @@ def unwrap_local_serialized_tensors(named_tensors, device: str):
     ]
 
 
+def release_local_serialized_tensors(named_tensors, device: str) -> None:
+    # release returns CUDA references only; it would open other devices' tensors
+    if device != "cuda":
+        return
+    rank = _engine_rank()
+    for _, tensor in named_tensors:
+        if isinstance(tensor, LocalSerializedTensor):
+            tensor.release(rank)
+
+
 @dataclass
 class LocalSerializedTensor:
     """torch.Tensor that gets serialized by MultiprocessingSerializer (which only serializes a pointer and not the data).
@@ -738,3 +748,6 @@ class LocalSerializedTensor:
 
     def get(self, rank: int):
         return MultiprocessingSerializer.deserialize(self.values[rank])
+
+    def release(self, rank: int) -> None:
+        MultiprocessingSerializer.release(self.values[rank])

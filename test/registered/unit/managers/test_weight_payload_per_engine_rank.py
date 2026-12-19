@@ -47,6 +47,13 @@ class TestDeserializeOwnRank(unittest.TestCase):
             tensor = self.worker.deserialize_own_rank(_payloads_tagged_by_rank(2))
         self.assertTrue(torch.equal(tensor, torch.full((2,), 1.0)))
 
+    def test_a_refused_update_releases_its_world_rank_entry(self):
+        """A refused update reads this rank's world-rank entry, as a load does,
+        and returns what it holds so the copies inside can be released."""
+        with get_parallel().override(tp_size=2, pp_size=2, pp_rank=1, tp_rank=0):
+            tensor = self.worker.release_own_rank(_payloads_tagged_by_rank(4))
+        self.assertTrue(torch.equal(tensor, torch.full((2,), 2.0)))
+
 
 class TestSerializePerEngineRank(unittest.TestCase):
     def test_engine_serializes_one_payload_per_engine_rank(self):

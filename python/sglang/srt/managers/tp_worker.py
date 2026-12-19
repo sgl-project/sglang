@@ -89,6 +89,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _own_rank_payload(serialized_named_tensors):
+    parallel = get_parallel()
+    return serialized_named_tensors[
+        parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+    ]
+
+
 class BaseTpWorker(ABC):
     @abstractmethod
     def forward_batch_generation(self, forward_batch: ForwardBatch):
@@ -210,12 +217,17 @@ class BaseTpWorker(ABC):
         """Each rank deserializes only its own payload, at its engine world rank
         (tp_size * pp_rank + tp_rank); deserializing another rank's copy would
         break producer-side CUDA-IPC refcounting."""
-        parallel = get_parallel()
         monkey_patch_torch_reductions()
         return MultiprocessingSerializer.deserialize(
-            serialized_named_tensors[
-                parallel.tp_size * parallel.pp_rank + parallel.tp_rank
-            ]
+            _own_rank_payload(serialized_named_tensors)
+        )
+
+    def release_own_rank(self, serialized_named_tensors):
+        """Load this rank's payload without opening its CUDA tensors, releasing each."""
+        # other devices' tensors are rebuilt, as deserialize_own_rank rebuilds them
+        monkey_patch_torch_reductions()
+        return MultiprocessingSerializer.release(
+            _own_rank_payload(serialized_named_tensors)
         )
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
