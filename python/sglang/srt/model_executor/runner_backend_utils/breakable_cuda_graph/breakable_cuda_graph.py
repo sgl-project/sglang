@@ -427,6 +427,7 @@ class BreakableCUDAGraphCapture:
         capture_error_mode: str = "global",
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
         segment_graph_factory: Optional[Callable[[], Any]] = None,
+        empty_cache_before_capture: bool = False,
     ):
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
@@ -449,6 +450,13 @@ class BreakableCUDAGraphCapture:
         self._arc_capture_ctx = None
         # Makes each segment's graph on the plain path; None: the device graph class.
         self._segment_graph_factory = segment_graph_factory
+        # Opt-in per caller, not a default for every BreakableCUDAGraphCapture
+        # user: see capture_one()/_capture_body() in breakable_cuda_graph_backend.py,
+        # the only caller that currently sets this. Scoped to the plain path
+        # below (not XPU, no custom segment_capture, no segment_graph_factory):
+        # see _begin_new_segment()'s capture_begin dispatch for why a
+        # segment_graph_factory (Foundry's SAVE capture) is excluded too.
+        self._empty_cache_before_capture = empty_cache_before_capture
 
     def __enter__(self):
         _install_wait_stream_hook()
@@ -530,6 +538,16 @@ class BreakableCUDAGraphCapture:
             self._arc_capture_ctx = arc_allreduce_graph_capture()
             self._arc_capture_ctx.__enter__()
         else:
+            if self._empty_cache_before_capture and self._segment_graph_factory is None:
+                # The graph's private pool cannot reuse blocks cached in
+                # other pools; return them to the driver before this
+                # segment allocates. Skipped when a segment_graph_factory is
+                # supplied (Foundry's SAVE capture): Foundry manages the
+                # persisted graph's own memory layout, and we have not
+                # verified that releasing cached blocks here is safe
+                # alongside it -- the same conservative reasoning as the
+                # segment_capture exclusion above.
+                torch.cuda.empty_cache()
             graph.capture_begin(
                 pool=self._pool, capture_error_mode=self._capture_error_mode
             )
