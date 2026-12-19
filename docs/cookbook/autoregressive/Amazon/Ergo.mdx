@@ -2,7 +2,11 @@
 title: Amazon Ergo
 description: "Deploy Amazon Ergo (1.1T / 55B active MoE, 1M context) with SGLang on NVIDIA GB300, Vera Rubin, B300, GB200, B200, and 2× DGX Station using MXFP4, MXFP8, BF16, and DSpark speculative decoding, and on AWS Trainium3 (trn3.48xlarge) with MXFP4 and prefill/decode disaggregation over EFA."
 tag: NEW
+modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -57,12 +61,12 @@ The selector opens on **GB300 · MXFP4 · Single Node · 4× GPU** (single-node 
 - **Overlays** — enable **DSpark** speculative decoding ([`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark)), switch KV cache to **FP8 (`fp8_e4m3`)**, or add **HiCache L1 + L2** host DRAM offload (`160 GiB/rank` on Vera Rubin, `120 GiB/rank` on Blackwell).
 - **AWS Trainium3** — trn3.48xlarge serving (single node, or prefill/decode disaggregation over EFA up to 1M context) runs through the sglang-neuron plugin with its own launch commands; see [AWS Trainium deployment](#trainium).
 
-A **Verified** badge means that exact platform and command passed serving, quality, and speed gates. **Final Verification In Progress** means the configuration has real-weight serving runs and awaits exact-command benchmark completion. **Not Verified** means the recipe is a supported starting point that needs workload validation on that platform.
+A **Verified** badge means that exact platform and command passed serving, quality, and speed gates. **Verifying** means the configuration has real-weight serving runs and awaits exact-command benchmark completion. **Not Verified** means the recipe is a supported starting point that needs workload validation on that platform.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/amazon/ergo.jsx";
 
-<Deployment config={config} />
+<Deployment config={config} agenticLink="agentic-long-context-deployment" />
 
 ## Playground
 
@@ -70,13 +74,26 @@ Use the Playground to explore additional controls on top of the active Deploymen
 
 - **MoE Backend** — switch between `DeepEP v2 (DeepGEMM)`, `MegaMoE (Fused)`, `All-Reduce EP (DeepGEMM)` (`--moe-a2a-backend none`), `All-Reduce EP (FlashInfer MXFP4)` on Blackwell, and `All-Reduce EP (Auto / Prims-TS MXFP4)` on Vera Rubin.
 - **DSpark Proposed Draft Tokens** — shown when **DSpark** is active; adjust `--speculative-dspark-block-size` (checkpoint default `8`, `3` on 2× DGX Station, or `7 / 6 / 4` to match Pareto operating points).
-- **Prefill-Decode Interval & MegaMoE Implementation** — tune `--prefill-decode-interval` (paired with `--prefill-decode-interval-min-bs 8`) to trade interactivity for throughput, and switch `SGLANG_ERGO_MEGAMOE_IMPL` between `JIT` (stock `sgl-deep-gemm 0.2.9`) and `DeepGEMM` (baked kernel in `lmsysorg/sglang:ergo`).
+- **Prefill-Decode Interval** — tune `--prefill-decode-interval` (paired with `--prefill-decode-interval-min-bs 8`) to trade interactivity for throughput.
 - **Tool Schema Enforcement** — toggle `SGLANG_TOOL_STRICT_LEVEL=1` to enable structural-tag tool grammar across all tools while enforcing parameter schemas on tools that set `strict: true`.
-- **Memory, Concurrency, and Scheduling** — tune `--max-running-requests` (auto by KV capacity standalone, `48` default under DSpark), `--mem-fraction-static`, `SGLANG_ERGO_GPU_EXPERT_LAYERS` (DGX Station), `--disable-prefill-cuda-graph`, `--deepep-v2-mode` (`direct` vs `hybrid`), `--tokenizer-worker-num`, adaptive prefill delayer, and `--hicache-write-policy` (when HiCache L2 is active).
+- **Memory, Concurrency, and Scheduling** — tune `--max-running-requests` (auto by KV capacity standalone, `48` default under DSpark), `--mem-fraction-static`, `--disable-prefill-cuda-graph`, `--deepep-v2-mode` (`direct` vs `hybrid`), `--tokenizer-worker-num`, adaptive prefill delayer, and `--hicache-write-policy` (when HiCache L2 is active).
 
 import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
+
+## Agentic Long-Context Deployment
+
+Agentic workloads, such as coding agents and other multi-turn, tool-using assistants, send long prompts whose prefixes grow and repeat from turn to turn. Serving them well depends on reusing the KV cache across turns, offloading it beyond GPU memory, and keeping each session on the workers that already hold its prefix. This section gives complete launch commands for such deployments, each benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) and linked to the run that measured it. Pick a hardware platform, checkpoint, deployment shape, concurrency, KV cache offloading mechanism and router to get every process of the deployment as a raw command, one tab per process in launch order.
+
+- **Router.** Each configuration was submitted behind one front door: Dynamo (`dynamo.frontend` with `dynamo.sglang` workers) or SGLang (`sglang.launch_server`, behind a router when there are several workers or DP-attention ranks).
+- **KV offload.** Choose among these KV cache offloading mechanisms: none (GPU KV only), HiCache (host DRAM), or a Mooncake store attached through the external linker. The Mooncake option needs an image whose SGLang build includes `--enable-unified-cache-external-linker`.
+- **Container image.** Run the commands inside the image listed for each configuration. Several are SGLang nightly images, so flag names follow that image.
+
+import { AgentX } from "/src/snippets/_agentx.jsx";
+import { agentx } from "/src/snippets/agentx/Amazon-FMR/ergo.jsx";
+
+<AgentX data={agentx} />
 
 ## 1. Model introduction
 
@@ -243,7 +260,7 @@ Only the 256 routed experts are quantized in MXFP4 and MXFP8 checkpoints; attent
 </table>
 
 - **Equal TP and EP.** `ErgoMoEFeedForward` normalizes each expert output before summing routes across experts, so `--ep-size` must equal `--tp-size`.
-- **Shared-expert sharding (`--enable-shared-experts-attn-tp`).** Shards the 15.75 GiB BF16 shared expert across the attention-TP group (freeing ~13.8 GiB/GPU at TP8 and ~8 GiB/GPU at TP2) and fuses the shared-expert reduction with the routed all-reduce during decode.
+- **Shared-expert sharding (`--shared-experts-tp-size <attention TP size>`).** Shards the 15.75 GiB BF16 shared expert across the attention-TP group (freeing ~13.8 GiB/GPU at TP8 and ~8 GiB/GPU at TP2) and fuses the shared-expert reduction with the routed all-reduce during decode.
 - **FP32 LM head (`--enable-fp32-lm-head`).** Computes output logits in FP32 across the 262,144-token vocabulary.
 - **Quantizing from BF16.** If you start from [`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16) or a custom BF16 fine-tune, you can quantize routed experts to MXFP8 on load with `--quantization mxfp8`, or convert offline once for faster startup:
 
@@ -276,12 +293,12 @@ wait
 Select **Single Node · 4× GPU**, **Low Latency**, **Balanced · MegaMoE**, or **High Throughput** in Deployment, or swap MoE backends directly in the Playground:
 
 - **All-Reduce EP (`--moe-a2a-backend none`).** Selected by **Low Latency** (and used on 2× DGX Station). Pairs with `--moe-runner-backend flashinfer_mxfp4` on Blackwell MXFP4, `--moe-runner-backend auto` (SM107 Prims-TS MXFP4) on Vera Rubin MXFP4, or DeepGEMM on MXFP8. Avoids symmetric-memory buffers using a gather-free indexed finalizer and fused shared+routed all-reduce for the lowest single-request and low-concurrency latency. Requires `TP == EP` with no attention DP.
-- **MegaMoE (`--moe-a2a-backend megamoe`).** Selected by **Balanced · MegaMoE** (and Vera Rubin **High Throughput**). Runs a fused SM100/SM103/SM107 kernel over NVLink/MNNVL symmetric memory that combines dispatch, MXFP4/MXFP8 grouped GEMM, per-expert output RMSNorm, and combine inside unbroken prefill and decode CUDA graphs. Use **MegaMoE Implementation** in the Playground to switch `SGLANG_ERGO_MEGAMOE_IMPL`: `deepgemm` enables the baked DeepGEMM MegaMoE kernel in `lmsysorg/sglang:ergo` (enabled by default on Vera Rubin), while `jit` works out of the box on stock `sgl-deep-gemm 0.2.9`. Requires MXFP4 or MXFP8 weights (not BF16) and a single NVLink/IMEX domain.
+- **MegaMoE (`--moe-a2a-backend megamoe`).** Selected by **Balanced · MegaMoE** (and Vera Rubin **High Throughput**). Runs a fused SM100/SM103/SM107 kernel over NVLink/MNNVL symmetric memory that combines dispatch, MXFP4/MXFP8 grouped GEMM, per-expert output RMSNorm, and combine inside unbroken prefill and decode CUDA graphs. Requires MXFP4 or MXFP8 weights (not BF16) and a single NVLink/IMEX domain.
 - **DeepEP v2 + DeepGEMM (default when unset).** Selected by **Single Node · 4× GPU** (1×4 GB300) and 16-GPU **High Throughput** (TP16 · EP16 · Attn-DP4). Supports MXFP4, MXFP8, and BF16 across both single NVLink domains (`--deepep-v2-mode direct`, default) and multi-node RDMA clusters (`--deepep-v2-mode hybrid`). SGLang validates `SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK` (default `128`) at startup against `ceil(chunked_prefill_size / (tp_size / attn_dp_size))` and the decode CUDA graph verify budget — set `4096` for TP4 with 16K chunks, or `2048` for TP8 (16K chunks) and TP16 · Attn-DP4 (8K per-DP chunks).
 
 ### AgentX coding-trace Pareto operating points
 
-For long-context agentic-coding workloads on 2×4 **Vera Rubin** or 2×4 **GB300** (TP8 · EP8, MXFP4), enable **DSpark** and **FP8 (`fp8_e4m3`)** KV cache in Deployment, turn on **HiCache L1 + L2** at mid-to-high concurrency (`160 GiB/rank` on Vera Rubin, `120 GiB/rank` on GB300), and tune **DSpark Proposed Draft Tokens**, **Prefill-Decode Interval** (`--prefill-decode-interval`, paired with `--prefill-decode-interval-min-bs 8`), **MegaMoE Implementation** (`SGLANG_ERGO_MEGAMOE_IMPL=deepgemm` in `lmsysorg/sglang:ergo`), and `--max-running-requests` to move along the latency–throughput frontier:
+For long-context agentic-coding workloads on 2×4 **Vera Rubin** or 2×4 **GB300** (TP8 · EP8, MXFP4), enable **DSpark** and **FP8 (`fp8_e4m3`)** KV cache in Deployment, turn on **HiCache L1 + L2** at mid-to-high concurrency (`160 GiB/rank` on Vera Rubin, `120 GiB/rank` on GB300), and tune **DSpark Proposed Draft Tokens**, **Prefill-Decode Interval** (`--prefill-decode-interval`, paired with `--prefill-decode-interval-min-bs 8`), and `--max-running-requests` to move along the latency–throughput frontier:
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -407,9 +424,9 @@ Toggle **Spec Decode → DSpark** in Deployment to enable [`Amazon-FMR/Ergo-dspa
 
 ### Host-backed experts on 2× NVIDIA DGX Station
 
-On two DGX Stations (250 GiB GB300 HBM + 494 GiB coherent host RAM per node over 400G RDMA), a TP2/EP2 rank's MXFP4 routed experts (~290 GiB) exceed one GPU's HBM. `SGLANG_ERGO_GPU_EXPERT_LAYERS` keeps the first `N` of 63 MoE layers in GPU HBM and pins the rest in page-locked host memory read in place by the GPU while keeping block scales, dense weights, and shared experts on GPU:
+On two DGX Stations (250 GiB GB300 HBM + 494 GiB coherent host RAM per node over 400G RDMA), a TP2/EP2 rank's MXFP4 routed experts (~290 GiB) exceed one GPU's HBM. Host-backed expert placement keeps the leading MoE layers in GPU HBM and pins the remaining layers in page-locked host memory read in place by the GPU while keeping block scales, dense weights, and shared experts on GPU:
 
-- Use `SGLANG_ERGO_GPU_EXPERT_LAYERS=38` with `--mem-fraction-static 0.846` standalone, or `40` with `--mem-fraction-static 0.862` and `--speculative-dspark-block-size 3` when DSpark is enabled (add `+0.016` per additional GPU-resident layer).
+- Use `--mem-fraction-static 0.846` standalone (38 GPU-resident layers), or `--mem-fraction-static 0.862` with `--speculative-dspark-block-size 3` when DSpark is enabled (40 GPU-resident layers; add `+0.016` per additional GPU-resident layer).
 - Leave at least 1/16 of GPU HBM (~24–31 GiB) free for host-mapped driver allocations; the loader refuses to map host memory below that threshold.
 - Requires `--moe-runner-backend deep_gemm` (default) and a pre-quantized MXFP4/MXFP8 or BF16 checkpoint. Prefill CUDA graphs are disabled (`--disable-prefill-cuda-graph`) to save ~13.5 GiB of HBM per Station.
 

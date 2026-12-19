@@ -43,6 +43,9 @@ from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.configuration_n
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.configuration_neo_vit import (
     NEOVisionConfig,
 )
+from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
+    generation_graph,
+)
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
     NEOChatModel,
     _copy_right_aligned_prefix_bnsd,
@@ -77,6 +80,7 @@ class _FakeSenseNovaModel:
         self.call_kwargs = None
 
     def t2i_generate(self, tokenizer, prompt, **kwargs):
+        self.graph = generation_graph.get()
         self.call_kwargs = {"tokenizer": tokenizer, "prompt": prompt, **kwargs}
         sample = torch.tensor(
             [
@@ -523,7 +527,7 @@ def test_sensenova_u1_registry_resolves_local_and_hf_paths(tmp_path):
 def test_sensenova_u1_registry_requires_exact_hub_id(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _: {},
+        lambda _, *, revision=None: {},
     )
     _get_config_info.cache_clear()
     get_model_info.cache_clear()
@@ -553,7 +557,7 @@ def test_sensenova_u1_registry_does_not_route_lora_only_repositories(tmp_path):
 def test_sensenova_u1_known_adapter_only_repo_rejected_before_backend_resolution(
     monkeypatch, backend
 ):
-    def fail_model_index_download(_):
+    def fail_model_index_download(_, *, revision=None):
         raise AssertionError("adapter-only repo should not download model_index")
 
     def fail_diffusers_resolution(**_kwargs):
@@ -1098,6 +1102,40 @@ def test_sensenova_u1_generation_stage_passes_dynamic_batch_inputs():
     ]
     assert model.call_kwargs["batch_size"] == 2
     assert model.call_kwargs["seed"] == [7, 19]
+
+
+def test_sensenova_u1_graph_pair_warmup_and_merged_seeds(monkeypatch):
+    """Warmup expands one seed, but serving must keep the scheduler's lane order."""
+    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
+    args = SimpleNamespace(enable_breakable_cuda_graph=True, warmup_mode="server")
+    runner = object()
+    model = _FakeSenseNovaModel()
+    model.language_model = SimpleNamespace(
+        model=SimpleNamespace(generation_graph_for_request=lambda warmup: runner)
+    )
+    stage = SenseNovaU1GenerationStage(model=model, tokenizer="tok")
+    batch = _make_sensenova_u1_scheduler_request("pair", "short", 7)
+    batch.prompt = ["short", "a longer prompt"]
+    batch.generator_device = "cpu"
+    batch.is_warmup = True
+    InputValidationStage()._generate_seeds(batch, args)
+    stage.forward(batch, args)
+    assert model.call_kwargs["seed"] == [7, 8]
+    assert model.graph == (runner, True)
+
+    batch.is_warmup = False
+    with pytest.raises(ValueError, match="one seed per prompt"):
+        stage.forward(batch, args)
+    batch.extra["dynamic_batch_seeds"] = [19, 7]
+    stage.forward(batch, args)
+    assert model.call_kwargs["seed"] == [19, 7]
+    assert model.graph == (runner, False)
+    assert generation_graph.get() is None
+
+    batch.prompt.append("third")
+    batch.extra["dynamic_batch_seeds"].append(23)
+    stage.forward(batch, args)
+    assert model.graph is None
 
 
 def test_sensenova_u1_generation_stage_rejects_batched_think_mode():

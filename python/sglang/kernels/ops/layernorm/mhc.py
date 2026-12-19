@@ -3,7 +3,7 @@ import importlib
 import logging
 import math
 import threading
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -222,7 +222,15 @@ pass_configs = {
 
 
 def _use_deep_gemm_hc_prenorm() -> bool:
-    if is_hip() or not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get():
+    # SAIL dense/MoE support does not imply TF32 MHC split-k support; keep the
+    # existing fallback path. On the server path platform_hook pins
+    # SGLANG_OPT_DEEPGEMM_HC_PRENORM off, but kernels can be called without that
+    # hook (unit tests do), so the platform check here is the load-bearing one.
+    if (
+        get_platform().is_sail
+        or is_hip()
+        or not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+    ):
         return False
 
     from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
@@ -2439,7 +2447,7 @@ def _hc_mix_reduce_sinkhorn_kernel(
     NUM_SLICES: tl.constexpr,
     ITERS: tl.constexpr,
     EPS: tl.constexpr,
-    part_mix_residual_ptr=None,
+    part_mix_residual_ptr,
 ):
     """One CTA per row keeps the sinkhorn reductions two-dimensional."""
     row = tl.program_id(0)
@@ -2576,6 +2584,7 @@ def hc_mix_stats_sinkhorn(
         NUM_SLICES=num_slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb
@@ -2629,6 +2638,7 @@ def _hc_mix_stats_bf16x3_kernel(
     MIX_PAD: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    TRANSPOSE_DOT: tl.constexpr,
 ):
     # M stays runtime-valued so variable prefill lengths reuse the same binary.
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -2650,9 +2660,16 @@ def _hc_mix_stats_bf16x3_kernel(
         w_hi = tl.load(W_HI + offsets, cols[None, :] < MIX_COLS, 0)
         w_mid = tl.load(W_MID + offsets, cols[None, :] < MIX_COLS, 0)
         w_lo = tl.load(W_LO + offsets, cols[None, :] < MIX_COLS, 0)
-        hi = tl.dot(x, w_hi, hi)
-        mid = tl.dot(x, w_mid, mid)
-        lo = tl.dot(x, w_lo, lo)
+        if TRANSPOSE_DOT:
+            # On Hopper, pipelined WGMMA can still be reading X when the next
+            # prefetch reuses its shared memory. A 32-row LHS selects mma.sync.
+            hi = tl.dot(w_hi.T, x.T, hi.T).T
+            mid = tl.dot(w_mid.T, x.T, mid.T).T
+            lo = tl.dot(w_lo.T, x.T, lo.T).T
+        else:
+            hi = tl.dot(x, w_hi, hi)
+            mid = tl.dot(x, w_mid, mid)
+            lo = tl.dot(x, w_lo, lo)
         xf = x.to(tl.float32)
         sq += tl.sum(xf * xf, 1)
     offsets = (tl.program_id(1) * M + rows[:, None]) * MIX_COLS + cols[None, :]
@@ -2672,6 +2689,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
     hc_eps: float,
     hc_mult: int = 4,
     decode_grid: bool = False,
+    sm103_packed: Optional[torch.Tensor] = None,
 ):
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
@@ -2689,6 +2707,36 @@ def hc_mix_stats_sinkhorn_bf16x3(
         w.shape == (mix, k) and w.dtype == torch.bfloat16 and w.is_contiguous()
         for w in weight_parts
     )
+    if (
+        decode_grid
+        and sm103_packed is not None
+        and current_arch().is_sm(10, 3)
+        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        and not is_batch_invariant_mode_enabled()
+        and x.is_cuda
+        and 0 < m <= 256
+        and hc_mult == 4
+        and k == 20480
+        and sinkhorn_iters == 20
+        and scale.dtype == torch.float32
+        and base.dtype == torch.float32
+        and scale.is_contiguous()
+        and base.is_contiguous()
+        and (x.data_ptr() & 15) == 0
+    ):
+        from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+            hc_mix_stats_sinkhorn_sm103,
+        )
+
+        return hc_mix_stats_sinkhorn_sm103(
+            x,
+            sm103_packed,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+        )
+
     part_mix = torch.empty((slices, m, mix), device=x.device, dtype=torch.float32)
     sq = torch.empty((slices, m), device=x.device, dtype=torch.float32)
     pre = torch.empty((m, hc_mult), device=x.device, dtype=torch.float32)
@@ -2706,6 +2754,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         MIX_PAD=triton.next_power_of_2(mix),
         BLOCK_K=_HC_MIX_BF16X3_BLOCK_K,
         BLOCK_M=block_m,
+        TRANSPOSE_DOT=get_platform().is_sm90,
         num_warps=4,
         num_stages=3,
     )
@@ -2725,6 +2774,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         NUM_SLICES=slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb

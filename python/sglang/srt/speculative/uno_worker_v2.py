@@ -20,7 +20,7 @@ from sglang.srt.model_executor.forward_context import (
     forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
@@ -80,7 +80,6 @@ class UnoWorkerV2(BaseSpecWorker):
         self.uno_lora_id = self.model_runner.uno_lora_id
         self.device = target_worker.device
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         configured_topk = int(get_spec().speculative_eagle_topk or 1)
         self.tree_mode = configured_topk > 1
         # Linear UNO stores F in speculative_num_draft_tokens.  Tree UNO reuses
@@ -766,9 +765,7 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
     ) -> GenerationBatchResult:
-        del grammar_barrier
         self._validate_batch(batch)
 
         if batch.forward_mode == ForwardMode.EXTEND:

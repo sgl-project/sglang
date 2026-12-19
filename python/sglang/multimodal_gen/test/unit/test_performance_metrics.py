@@ -9,11 +9,12 @@ import torch
 import sglang.multimodal_gen.runtime.managers.gpu_worker as gpu_worker_module
 import sglang.multimodal_gen.runtime.managers.memory_managers.component_manager as component_manager_module
 import sglang.multimodal_gen.runtime.utils.perf_logger as perf_logger_module
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     _deserialize_request_metrics,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av import (
@@ -782,3 +783,62 @@ def test_log_request_summary_records_requested_tag(monkeypatch, tmp_path):
     )
 
     assert "custom_tag" in (tmp_path / "performance.log").read_text()
+
+
+def test_request_metrics_attribute_steps_to_the_active_stage():
+    metrics = RequestMetrics("request")
+    metrics.record_step(0.125)
+    metrics.active_stage_name = "ShapeStage"
+    metrics.record_step(0.25)
+    metrics.active_stage_name = "PaintStage"
+    metrics.record_step(0.5)
+
+    assert metrics.steps == [125.0, 250.0, 500.0]
+    assert metrics.steps_by_stage == {"ShapeStage": [250.0], "PaintStage": [500.0]}
+
+
+@pytest.mark.parametrize(
+    "is_warmup,suppressed",
+    [(False, False), (True, True), (True, False)],
+    ids=["serving", "default-warmup", "residency-warmup"],
+)
+def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
+    is_warmup, suppressed, monkeypatch
+):
+    req = Req(
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
+        is_warmup=is_warmup,
+    )
+    metrics = req.metrics
+    metrics.suppress_stage_breakdown = suppressed
+    stage = DenoisingStage.__new__(DenoisingStage)
+    stage.server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False, comfyui_mode=False
+    )
+    stage.set_registered_stage_name("denoise")
+    stage.set_profile_stage_name("custom_denoise")
+    monkeypatch.setattr(
+        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
+    )
+    monkeypatch.setattr(
+        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
+    )
+    active_during_forward = []
+
+    def forward(batch, args):
+        active_during_forward.append(batch.metrics.active_stage_name)
+        for _ in range(2):
+            batch.metrics.record_step(0.001)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    assert stage(req, stage.server_args) is req
+
+    assert active_during_forward == ["custom_denoise" if is_warmup else None]
+    assert metrics.active_stage_name is None
+    assert metrics.steps == ([] if suppressed else [1.0, 1.0])
+    if suppressed or not is_warmup:
+        assert metrics.steps_by_stage == {}
+        return
+    assert "custom_denoise" in metrics.stages
+    assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}

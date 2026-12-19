@@ -71,6 +71,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     is_deepep_class_backend,
+    is_draft_moe_model,
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -104,7 +105,6 @@ from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_parallel,
 )
@@ -498,11 +498,11 @@ class MiMoV2MoE(nn.Module):
             self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod
         )
         self._uses_expert_remap = (
-            not get_flags().moe.in_speculative_scope and is_expert_remapping_enabled()
+            not is_draft_moe_model() and is_expert_remapping_enabled()
         )
         use_bypassed_topk = (
             uses_cutedsl_ar_fusion()
-            and not get_flags().moe.in_speculative_scope
+            and not is_draft_moe_model()
             and not self._uses_expert_remap
             and not get_exec().features.enable_return_routed_experts
             and get_exec().moe.expert_distribution_recorder_mode is None
@@ -969,7 +969,7 @@ class MiMoV2DecoderLayer(nn.Module):
         attn, ffn = self.stage_facts(config, layer_id)
         fusions = (
             CuteDSLFusion()
-            if uses_cutedsl_ar_fusion() and not get_flags().moe.in_speculative_scope
+            if uses_cutedsl_ar_fusion() and not is_draft_moe_model()
             else None
         )
         self.attn_boundary, self.ffn_boundary = append_stages(

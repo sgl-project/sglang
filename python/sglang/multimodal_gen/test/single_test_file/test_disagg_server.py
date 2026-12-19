@@ -191,14 +191,20 @@ class DisaggCluster:
 
     # -- internals -----------------------------------------------------------
 
-    def _start_proc(self, cmd: list[str], log_path: Path) -> subprocess.Popen:
+    def _start_proc(
+        self,
+        cmd: list[str],
+        log_path: Path,
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.Popen:
         fh = open(log_path, "w")
         proc = subprocess.Popen(
             cmd,
             stdout=fh,
             stderr=subprocess.STDOUT,
             preexec_fn=os.setsid,
-            env=os.environ.copy(),
+            env={**os.environ, **(env_overrides or {})},
         )
         self._procs.append(proc)
         self._fhs.append(fh)
@@ -812,6 +818,12 @@ class TestStageEncoderPools(CustomTestCase):
                             str(find_free_port(HOST)),
                         ],
                         log,
+                        # Compare two uncached VAE encodes bit-for-bit on ROCm.
+                        env_overrides=(
+                            {"MIOPEN_DEBUG_CONVOLUTION_DETERMINISTIC": "1"}
+                            if torch.version.hip and role == "image"
+                            else None
+                        ),
                     )
                     self.assertTrue(
                         _wait_for_log(

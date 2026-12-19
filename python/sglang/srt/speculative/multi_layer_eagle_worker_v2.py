@@ -22,16 +22,13 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.layers.dp_attention import require_gathered_buffer
-from sglang.srt.layers.moe.utils import (
-    draft_model_build_scope,
-    speculative_moe_backend_context,
-)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -114,6 +111,42 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _rotate_mm_input_embeds(
+    mm_input_embeds: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_seq_lens_cpu: Optional[list[int]] = None,
+) -> torch.Tensor:
+    rotated = torch.empty_like(mm_input_embeds)
+    if extend_seq_lens_cpu is not None:
+        start = 0
+        for length in extend_seq_lens_cpu:
+            if length > 1:
+                rotated[start : start + length - 1] = mm_input_embeds[
+                    start + 1 : start + length
+                ]
+            start += length
+        return rotated
+    for start, length in zip(extend_start_loc.tolist(), extend_seq_lens.tolist()):
+        if length > 1:
+            rotated[start : start + length - 1] = mm_input_embeds[
+                start + 1 : start + length
+            ]
+    return rotated
+
+
+def draft_step_capture_mode(
+    *,
+    chain_mtp_hidden_states: bool,
+    step: int,
+    num_steps: int,
+    mode: CaptureHiddenMode,
+) -> CaptureHiddenMode:
+    if chain_mtp_hidden_states and step == num_steps - 1:
+        return CaptureHiddenMode.NULL
+    return mode
+
+
 class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     last_draft_extend_staged: bool = False
 
@@ -140,8 +173,8 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         # Leviathan/Chen rejection sampling (temp>0): the draft samples X ~ q and
         # provides q so the verify accepts iff coin*q < p and resamples the residual.
-        # Single-CG runner samples in-graph (_sample_draft_proposal); per-step
-        # runner samples worker-side between replays.
+        # Draft-extend graphs sample in-graph where the runner can
+        # (samples_in_graph); otherwise the worker samples between replays.
         self.use_rejection_sampling = get_spec().speculative_use_rejection_sampling
         self.use_fused_draft_sample = self.use_rejection_sampling and (
             use_fused_draft_sample(self.target_worker.model_config.vocab_size)
@@ -162,12 +195,12 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only.
+        # Load draft model weights only, in the draft's scope (its own MoE
+        # runner, the target's all-to-all backend), as every draft phase runs.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
-            speculative_moe_backend_context(),
-            draft_model_build_scope(),
+            draft_model_scope(),
         ):
             self.draft_worker = TpModelWorker(
                 server_args=server_args,
@@ -189,9 +222,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         draft_arch = self.draft_worker.model_config.hf_config.architectures[0]
         self.chain_mtp_hidden_states = draft_arch in [
             "Step3p5MTP",
+            "Step5MTP",
             "InklingForConditionalGenerationMTP",
             "GigaChat35ForCausalLMNextN",
         ]
+        self.draft_consumes_mm_input_embeds = bool(
+            getattr(self.draft_runner.model, "consumes_mm_input_embeds", False)
+        )
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
@@ -226,7 +263,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
-            speculative_moe_backend_context(),
+            draft_model_scope(),
         ):
             super().init_attention_backends()
 
@@ -234,7 +271,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
-            speculative_moe_backend_context(),
+            draft_model_scope(),
         ):
             super().init_cuda_graphs()
 
@@ -578,6 +615,16 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     def draft_extend(self):
         pass
 
+    def _draft_step_capture_mode(
+        self, step: int, mode: CaptureHiddenMode
+    ) -> CaptureHiddenMode:
+        return draft_step_capture_mode(
+            chain_mtp_hidden_states=self.chain_mtp_hidden_states,
+            step=step,
+            num_steps=self.speculative_num_steps,
+            mode=mode,
+        )
+
     def _apply_deferred_mamba_init_to_draft_pools(self, forward_batch) -> None:
         if (
             self.draft_runner.model_config.hf_config.architectures[0]
@@ -618,6 +665,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         target_hidden_states: torch.Tensor,
         next_token_ids: torch.Tensor,
         iteration_ids: Optional[IterationIds] = None,
+        mm_input_embeds: Optional[torch.Tensor] = None,
     ):
         """
         Run draft model extend to correctly fill the KV cache.
@@ -679,6 +727,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 forward_batch.extend_seq_lens,
                 next_token_ids,
             )
+            if self.draft_consumes_mm_input_embeds and mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
+                    mm_input_embeds,
+                    forward_batch.extend_start_loc,
+                    forward_batch.extend_seq_lens,
+                    forward_batch.extend_seq_lens_cpu,
+                )
+                forward_batch.replace_embeds = None
+                forward_batch.replace_positions = None
 
         self._seed_boundary_kv_stash(forward_batch, target_hidden_states)
 
@@ -694,7 +751,12 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             ].token_to_kv_pool
             # DP/MLP-sync padding mutates ForwardBatch fields in place. Keep
             # those per-runner mutations from leaking into the next MTP step.
-            step_forward_batch = replace(forward_batch)
+            step_forward_batch = replace(
+                forward_batch,
+                capture_hidden_mode=self._draft_step_capture_mode(
+                    step, draft_capture_hidden_mode
+                ),
+            )
             output: ModelRunnerOutput = self.draft_runner_list[step].forward(
                 step_forward_batch
             )
@@ -742,6 +804,21 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.extend_seq_lens,
                     topk_index,
                 )
+                if (
+                    forward_batch.mm_input_embeds is not None
+                    and step < self.speculative_num_steps - 1
+                ):
+                    source_mm_embeds = (
+                        step_forward_batch.mm_input_embeds
+                        if step_forward_batch.mm_input_embeds is not None
+                        else forward_batch.mm_input_embeds
+                    )
+                    forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
+                        source_mm_embeds[: forward_batch.mm_input_embeds.shape[0]],
+                        forward_batch.extend_start_loc,
+                        forward_batch.extend_seq_lens,
+                        forward_batch.extend_seq_lens_cpu,
+                    )
 
         next_draft_input = EagleDraftInput(
             topk_p=torch.cat(topk_p_list, dim=1),
@@ -779,6 +856,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 and not b.draft_extend_metadata_captured_in_graph()
                 for b in self.draft_extend_attn_backend_list
             )
+            or self.draft_runner_list[0].runner_ids.is_translating
             or runner.require_mlp_tp_gather
             or len(batch.seq_lens) > runner.max_bs
             or (runner.disable_padding and len(batch.seq_lens) not in runner.capture_bs)
@@ -908,15 +986,16 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 # against it and the chain is advanced in place between steps.
                 cgr.prepare(forward_batch, staged=staged)
                 rotates_in_graph = cgr.rotates_in_graph
+                samples_in_graph = cgr.samples_in_graph
                 for step in range(self.speculative_num_steps):
                     _out, ret_topk_p, ret_topk_index = cgr.replay(step)
-                    # Rejection sampling with the per-step runner re-picks X ~ q
-                    # worker-side so the worker rotation carries it to step N+1; the
-                    # single-CG runner samples in-graph (q cloned after the loop).
+                    # Rejection sampling on a runner whose graphs don't sample
+                    # re-picks X ~ q here so the rotation carries it to step N+1;
+                    # otherwise the graph drew X (q cloned after the loop).
                     if (
                         self.use_rejection_sampling
                         and self.topk == 1
-                        and not rotates_in_graph
+                        and not samples_in_graph
                     ):
                         if cgr.prune_draft_extend_logits:
                             step_logits = _out.next_token_logits
@@ -956,7 +1035,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                             ret_topk_index,
                             cgr.buffers.select_index[: cgr.raw_bs],
                         )
-                if self.use_rejection_sampling and self.topk == 1 and rotates_in_graph:
+                if samples_in_graph:
                     ret_draft_probs = cgr.clone_draft_probs()
         else:
             logger.warning_once(
@@ -996,6 +1075,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_runner_list[step].attn_backend.init_forward_metadata(
                         forward_batch
                     )
+                forward_batch.capture_hidden_mode = self._draft_step_capture_mode(
+                    step, forward_batch.capture_hidden_mode
+                )
                 draft_logits_output = self.draft_runner_list[step].forward(
                     forward_batch
                 )
@@ -1154,7 +1236,6 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors=None,
     ):
         self.draft_worker.last_draft_extend_staged = False
@@ -1182,12 +1263,16 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
 
             # Chain-style MTP needs FULL to get all-token hidden states;
             # non-chain only needs LAST (the target model's hidden states).
-            batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
-                batch,
-                batch_output.logits_output.hidden_states,
-                batch_output.next_token_ids,
-                iteration_ids=iteration_ids,
-            )
+            with draft_model_scope():
+                batch_output.next_draft_input = (
+                    self.draft_worker._draft_extend_for_prefill(
+                        batch,
+                        batch_output.logits_output.hidden_states,
+                        batch_output.next_token_ids,
+                        iteration_ids=iteration_ids,
+                        mm_input_embeds=batch_output.logits_output.mm_input_embeds,
+                    )
+                )
             return batch_output
         else:
             if batch.spec_info is None:
@@ -1206,23 +1291,25 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                     topk=self.topk * self.speculative_num_steps,
                     capture_hidden_mode=capture_mode,
                 )
-            verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
-            assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            staged = self.draft_worker._draft_extend_plan_for_decode(batch)
-            batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+            with draft_model_scope():
+                verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+                assert verify_input.is_verify_input()
+                batch.spec_info = verify_input
+                staged = self.draft_worker._draft_extend_plan_for_decode(batch)
+            batch_output = self.verify(batch)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
-            self.draft_worker._draft_extend_for_decode(
-                batch,
-                batch_output,
-                staged=staged,
-                iteration_ids=verify_input.iteration_ids,
-            )
+            with draft_model_scope():
+                self.draft_worker._draft_extend_for_decode(
+                    batch,
+                    batch_output,
+                    staged=staged,
+                    iteration_ids=verify_input.iteration_ids,
+                )
             return batch_output
 
-    def verify(self, batch: ScheduleBatch, grammar_barrier=None):
+    def verify(self, batch: ScheduleBatch):
         return run_eagle_verify(
             batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
@@ -1235,5 +1322,5 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             finalize_tree_path=False,
-            grammar_barrier=grammar_barrier,
+            sampling_barrier=self.target_worker.sampling_barrier,
         )
