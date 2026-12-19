@@ -1647,6 +1647,16 @@ class DenoisingStage(PipelineStage):
                 "cfg_gate_step (SGLANG_DIFFUSION_CFG_GATE_STEP) must be between "
                 f"0.0 and 1.0, got {fraction}."
             )
+        refresh_every = getattr(batch.sampling_params, "cfg_gate_refresh_every", 0)
+        if (
+            isinstance(refresh_every, bool)
+            or not isinstance(refresh_every, int)
+            or refresh_every < 0
+        ):
+            raise ValueError(
+                "cfg_gate_refresh_every must be a non-negative int, "
+                f"got {refresh_every!r}"
+            )
 
         num_steps = len(ctx.timesteps)
         requested = fraction < 1.0 and batch.do_classifier_free_guidance
@@ -1657,10 +1667,12 @@ class DenoisingStage(PipelineStage):
             "requested": requested,
             "active": active,
             "gate_step": gate_step,
+            "refresh_every": refresh_every,
             "delta": None,
             "model_id": None,
             "fresh_uncond": 0,
             "reused": 0,
+            "refreshes": 0,
             "invalidations": 0,
         }
 
@@ -1675,10 +1687,11 @@ class DenoisingStage(PipelineStage):
         if active:
             logger.info(
                 "CFG gating enabled: reuse unconditioned residual after step %d/%d "
-                "(fraction=%.3f).",
+                "(fraction=%.3f, refresh_every=%d).",
                 gate_step,
                 num_steps,
                 fraction,
+                refresh_every,
             )
             if batch.guidance_rescale > 0:
                 logger.warning(
@@ -1923,12 +1936,15 @@ class DenoisingStage(PipelineStage):
 
         logger.info(
             "CFG gating summary: fraction=%.3f, gate_step=%d/%d, "
-            "fresh_uncond=%d, reused=%d, invalidations=%d, guidance_rescale=%s.",
+            "refresh_every=%d, fresh_uncond=%d, reused=%d, refreshes=%d, "
+            "invalidations=%d, guidance_rescale=%s.",
             state["fraction"],
             state["gate_step"],
             len(ctx.timesteps),
+            state["refresh_every"],
             state["fresh_uncond"],
             state["reused"],
+            state["refreshes"],
             state["invalidations"],
             batch.guidance_rescale,
         )
@@ -2482,6 +2498,21 @@ class DenoisingStage(PipelineStage):
             m is module for m in self._offloaded_dit_modules_for_compile
         )
 
+    def _cfg_branch_topology(self, cfg_policy: CFGPolicy) -> Any:
+        """Return model-specific branch settings that affect cached deltas.
+
+        ``None`` means topology tracking is unnecessary. Models whose negative
+        branch changes during denoising can override this hook.
+        """
+        return None
+
+    @staticmethod
+    def _cfg_delta_compatible(pos_t, delta_t) -> bool:
+        return len(pos_t) == len(delta_t) and all(
+            p.shape == d.shape and p.dtype == d.dtype and p.device == d.device
+            for p, d in zip(pos_t, delta_t)
+        )
+
     def _predict_noise_with_cfg(
         self,
         current_model: nn.Module,
@@ -2589,17 +2620,40 @@ class DenoisingStage(PipelineStage):
             and not cfg_policy.branches[1].is_conditional
         ):
             model_id = id(current_model)
-            if cfg_gate_state["model_id"] not in (None, model_id):
+            model_changed = cfg_gate_state["model_id"] not in (None, model_id)
+            topology = self._cfg_branch_topology(cfg_policy)
+            topology_changed = (
+                cfg_gate_state.get("branch_topology") is not None
+                and topology != cfg_gate_state["branch_topology"]
+            )
+            if (model_changed or topology_changed) and cfg_gate_state[
+                "delta"
+            ] is not None:
                 cfg_gate_state["delta"] = None
                 cfg_gate_state["invalidations"] += 1
+            cfg_gate_state["branch_topology"] = topology
+
+            refresh_every = cfg_gate_state["refresh_every"]
+            scheduled_refresh = (
+                timestep_index >= cfg_gate_state["gate_step"]
+                and refresh_every > 0
+                and (timestep_index - cfg_gate_state["gate_step"]) % refresh_every == 0
+            )
+            if scheduled_refresh and cfg_gate_state["delta"] is not None:
+                cfg_gate_state["delta"] = None
+                cfg_gate_state["refreshes"] += 1
 
             pos_pred = predict_fn(cfg_policy.branches[0])
             pos_t = _wrap(pos_pred)
             delta_t = cfg_gate_state["delta"]
+            if delta_t is not None and not self._cfg_delta_compatible(pos_t, delta_t):
+                # Resolution or output-structure transitions invalidate the
+                # residual even when the model and branch topology are unchanged.
+                cfg_gate_state["delta"] = None
+                delta_t = None
+                cfg_gate_state["invalidations"] += 1
             can_reuse = (
-                timestep_index >= cfg_gate_state["gate_step"]
-                and delta_t is not None
-                and len(pos_t) == len(delta_t)
+                timestep_index >= cfg_gate_state["gate_step"] and delta_t is not None
             )
 
             if can_reuse:

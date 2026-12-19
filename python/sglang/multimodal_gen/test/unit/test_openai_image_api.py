@@ -23,7 +23,7 @@ from sglang.multimodal_gen.configs.sample.ming_image import (
     MingImageLayerSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
+from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, utils
 from sglang.multimodal_gen.runtime.entrypoints.openai.image_api import (
     _build_image_response_kwargs,
     _fallback_image_urls,
@@ -134,6 +134,71 @@ def test_image_generator_device_default_is_model_owned(
             )
     assert response.json()["detail"] == "captured before inference"
     assert captured["generator_device"] == expected
+
+
+def test_image_generations_forwards_cfg_gate_refresh_every(monkeypatch):
+    monkeypatch.setattr(
+        image_api,
+        "get_global_server_args",
+        lambda: SimpleNamespace(input_save_path=None, output_path=None),
+    )
+    monkeypatch.setattr(
+        image_api, "resolve_sampling_params_cls", lambda _: SamplingParams
+    )
+    monkeypatch.setattr(image_api, "maybe_enhance_prompt", AsyncMock(return_value="p"))
+    captured = {}
+
+    def capture(request_id, **kwargs):
+        captured.update(kwargs)
+        raise HTTPException(status_code=400, detail="captured before inference")
+
+    monkeypatch.setattr(image_api, "_build_request_sampling_params", capture)
+    app = FastAPI()
+    app.include_router(image_api.router)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/images/generations",
+            json={
+                "prompt": "p",
+                "response_format": "b64_json",
+                "cfg_gate_refresh_every": 2,
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "captured before inference"
+    assert captured["cfg_gate_refresh_every"] == 2
+
+
+def test_build_sampling_params_defaults_cfg_gate_refresh_every(monkeypatch):
+    server_args = SimpleNamespace(
+        model_path="/models/test",
+        input_save_path=None,
+        output_path=None,
+        backend=None,
+        model_id=None,
+        pipeline_class_name=None,
+        pipeline_config=None,
+    )
+    monkeypatch.setattr(utils, "get_global_server_args", lambda: server_args)
+    monkeypatch.setattr(utils, "_validate_file_output_paths", lambda *args: None)
+    monkeypatch.setattr(
+        SamplingParams, "from_pretrained", lambda *args, **kwargs: SamplingParams()
+    )
+    monkeypatch.setattr(SamplingParams, "_adjust", lambda self, server_args: None)
+    monkeypatch.setattr(
+        SamplingParams, "_validate_with_pipeline_config", lambda self, config: None
+    )
+
+    params = utils.build_sampling_params(
+        "request-id", prompt="p", cfg_gate_refresh_every=None
+    )
+    assert params.cfg_gate_refresh_every == 0
+
+    params = utils.build_sampling_params(
+        "request-id", prompt="p", cfg_gate_refresh_every=2
+    )
+    assert params.cfg_gate_refresh_every == 2
 
 
 def test_image_edits_rejects_a_mask():
