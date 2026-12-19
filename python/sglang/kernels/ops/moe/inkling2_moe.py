@@ -382,13 +382,15 @@ def _routed_partial(
     tl.store(Y + src * N + cols, total, cols < N)
 
 
-def routed_partial(x, offsets, src2dst, top_k, *, nvfp4_scales=None):
+def routed_partial(
+    x, offsets, src2dst, top_k, *, nvfp4_scales=None, out_dtype=torch.float32
+):
     """Per token, the FP32 sum in top-k order of its rows in [offsets[0],
     offsets[-1]), each rounded to bfloat16 (scaled like the NVFP4 GEMM output
-    when nvfp4_scales is given)."""
+    when nvfp4_scales is given). Cast only at the final store."""
     experts = offsets.numel() - 1
     out = torch.empty(
-        (src2dst.numel() // top_k, x.shape[1]), device=x.device, dtype=torch.float32
+        (src2dst.numel() // top_k, x.shape[1]), device=x.device, dtype=out_dtype
     )
     if out.numel():
         x_amax, w_amax, w_denominator = nvfp4_scales or (None, None, None)

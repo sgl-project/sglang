@@ -1231,11 +1231,11 @@ class Inkling2Experts(nn.Module):
         if self._routed_kernels == torch.uint8:
             down, scales = self._sm120_nvfp4(
                 x=x.contiguous(),
+                ids=ids,
+                src2dst=src2dst,
                 dst2src=dst2src,
                 gammas=gammas,
                 offsets=offsets,
-                top_k=top_k,
-                tokens=tokens,
             )
         else:
             down = self._sm120_mxfp8(
@@ -1246,8 +1246,8 @@ class Inkling2Experts(nn.Module):
                 top_k=top_k,
             )
             scales = None
-        out = routed_partial(down, offsets, src2dst, top_k, nvfp4_scales=scales).to(
-            x.dtype
+        out = routed_partial(
+            down, offsets, src2dst, top_k, nvfp4_scales=scales, out_dtype=x.dtype
         )
         return out if combine else RoutedOutput(out, None, 0)
 
@@ -1276,10 +1276,22 @@ class Inkling2Experts(nn.Module):
             offsets,
         )
 
-    def _sm120_nvfp4(self, x, dst2src, gammas, offsets, top_k, tokens):
-        values, scales, amax = experts_sm120.nvfp4_routed_quantize(
-            x=x, dst2src=dst2src, top_k=top_k, offsets=offsets
-        )
+    def _sm120_nvfp4(self, x, ids, src2dst, dst2src, gammas, offsets):
+        tokens, top_k = ids.shape
+        # The eight routes share the same token and activation scale.
+        if (
+            self.num_global_experts == 128
+            and top_k == 8
+            and x.shape[1] == 2304
+            and ids.dtype == torch.int32
+        ):
+            values, scales, amax = moe_lowm_sm120.nvfp4_quant_dedup_lowm(
+                x, ids, src2dst, offsets, grouped=True
+            )
+        else:
+            values, scales, amax = experts_sm120.nvfp4_routed_quantize(
+                x=x, dst2src=dst2src, top_k=top_k, offsets=offsets
+            )
         gate_up = grouped_sm120.nvfp4_expert_matmul(
             values=values,
             scales=scales,

@@ -151,6 +151,38 @@ def test_low_m_forward_matches_general_path(
     assert len(low_m_routes) == forwards
 
 
+def test_grouped_prefill_quant_and_combine():
+    # Partial scale tiles, empty experts and a row whose reciprocal underflows.
+    n, width = 129, 2304
+    g = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(n, width, device="cuda", generator=g).bfloat16()
+    x[0] = 0
+    x[1] *= 2.0**-125
+    ids = torch.arange(TOP_K, device="cuda", dtype=torch.int32).repeat(n)
+    dst = ids.argsort(stable=True).int()
+    src = dst.argsort().int()
+    offsets = (
+        torch.arange(EXPERTS + 1, device="cuda", dtype=torch.int32).clamp_max(TOP_K) * n
+    )
+    ref = moe.experts_sm120.nvfp4_routed_quantize(x, dst, TOP_K, offsets)
+    got = lowm.nvfp4_quant_dedup_lowm(x, ids, src, offsets, grouped=True)
+    assert _bitwise(got[0], ref[0]) and _bitwise(got[2], ref[2])
+    # 129 rows per active expert give two adjacent 128-row tiles, tails included.
+    end = TOP_K * 256
+    assert _bitwise(got[1][:end], ref[1][:end])
+
+    down = torch.randn(n * TOP_K, width, device="cuda", generator=g).bfloat16()
+    scales = (
+        got[2],
+        torch.ones(EXPERTS, device="cuda"),
+        torch.tensor(2688.0, device="cuda"),
+    )
+    args = (down, offsets, src, TOP_K)
+    expected = moe.routed_partial(*args, nvfp4_scales=scales).bfloat16()
+    actual = moe.routed_partial(*args, nvfp4_scales=scales, out_dtype=x.dtype)
+    assert _bitwise(actual, expected)
+
+
 def test_forward_hooks_on_gate_or_experts_still_fire(monkeypatch):
     """The fused route calls neither module, so a hooked one takes the module path."""
     mlp = _mlp(monkeypatch, "nvfp4", 640, 256)
