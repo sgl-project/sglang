@@ -32,6 +32,11 @@ DEFAULT_FLASHINFER_A2A_FLOOR = 4096
 DEFAULT_MORI_CAPACITY = 4096
 DEFAULT_PPLX_CAPACITY = 128
 DEFAULT_NIXL_CAPACITY = 128
+DEFAULT_SYMM_EP_CAPACITY = 256
+
+_SYMM_EP_SLOT_ALIGN = 128
+_SYMM_EP_WORKSPACE_ALIGN = 1024
+_SYMM_EP_FP8_GROUP_SIZE = 128
 
 _STANDARD_EP_WARN_BYTES = 1 << 30
 _FP8_WIRE_QUANTS = frozenset({"fp8", "w8a8_fp8", "mxfp8", "modelopt_fp8"})
@@ -96,6 +101,34 @@ def _activation_workspace_bytes(
     return routed_slots * elems * model_facts.dtype_bytes
 
 
+def _ceil_align(nbytes: int, align: int) -> int:
+    return (nbytes + align - 1) // align * align
+
+
+def symm_ep_push_slot_bytes(
+    max_tokens_per_rank: int,
+    hidden_size: int,
+    top_k: int,
+    dtype_bytes: int = 2,
+) -> int:
+    """Compute per-sender SymmEP symmetric push-slot bytes (matching PR #59594)."""
+    m = max(1, max_tokens_per_rank)
+    num_groups = math.ceil(hidden_size / _SYMM_EP_FP8_GROUP_SIZE)
+    max_tiles = max(m, DEFAULT_SYMM_EP_CAPACITY)
+
+    fp8_payload = _ceil_align(m * hidden_size, _SYMM_EP_SLOT_ALIGN)
+    fp8_scales = _ceil_align(fp8_payload + m * num_groups * 4, _SYMM_EP_SLOT_ALIGN)
+    fp8_ids = _ceil_align(fp8_scales + m * top_k * 4, _SYMM_EP_SLOT_ALIGN)
+    fp8_weights = _ceil_align(fp8_ids + m * top_k * 4, _SYMM_EP_SLOT_ALIGN)
+    fp8_total = _ceil_align(fp8_weights + max_tiles * 4, _SYMM_EP_SLOT_ALIGN)
+
+    bf16_payload = _ceil_align(m * hidden_size * dtype_bytes, _SYMM_EP_SLOT_ALIGN)
+    bf16_ids = _ceil_align(bf16_payload + m * top_k * 4, _SYMM_EP_SLOT_ALIGN)
+    bf16_weights = _ceil_align(bf16_ids + m * top_k * 4, _SYMM_EP_SLOT_ALIGN)
+    bf16_total = _ceil_align(bf16_weights + max_tiles * 4, _SYMM_EP_SLOT_ALIGN)
+    return _ceil_align(max(fp8_total, bf16_total), _SYMM_EP_WORKSPACE_ALIGN)
+
+
 def _symmetric_slab_bytes(
     tokens: int, ep: int, hidden: int, wire_bytes: float, dtype_bytes: int
 ) -> int:
@@ -112,7 +145,9 @@ def compute_moe_capacity_budget(
     Models per-rank dispatch budgets matching ``moe_hook.py`` for DeepEP v2,
     FlashInfer A2A, MoRI, PPLX, and NIXL, the ``O(ep_size)`` AllGather
     activation expansion of ``StandardDispatcher`` (``none`` with ``ep > 1``),
-    and the ``O(1)``-in-EP compact per-rank recv buffer of ``symm_ep``.
+    and the ``symm_ep`` symmetric lane (``2 * ep_size * push_slot_bytes``
+    bounded by ``cap = min(max_tokens_per_rank, 256)`` when chunked) plus its
+    ``[ep_size * M, H]`` active-batch recv buffer (``O(ep_size * M * H)``).
     """
     a2a = launch.a2a_backend
     ep = max(1, launch.ep_size)
@@ -252,23 +287,56 @@ def compute_moe_capacity_budget(
             )
         dispatch_bytes = _symmetric_slab_bytes(cap, ep, hidden, wire_bytes, dtype_bytes)
     elif a2a == "symm_ep":
-        # Compact O(1)-in-EP per-rank recv/combine slab sized by tokens * top_k.
+        # PR #59594 SymmEP allocates:
+        # 1) A double-buffered symmetric lane: 2 * ep_size * push_slot_bytes(symm_ep_cap),
+        #    bounded by cap = min(max_tokens_per_rank, 256) under default chunking
+        #    (or SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK when explicitly configured).
+        # 2) An active-batch recv buffer [ep_size * M, H] = O(ep_size * M * H),
+        #    while local MoE GEMMs operate on the rank's routed share (M * top_k).
         max_prefill_per_rank = scattered_prefill
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
         active_tokens = max_dispatch_per_rank
-        cap = configured if configured is not None else max(1, max_dispatch_per_rank)
-        if configured is not None and max_dispatch_per_rank > cap:
+        slab_limit = configured if configured is not None else DEFAULT_SYMM_EP_CAPACITY
+        symm_ep_cap = (
+            configured
+            if configured is not None
+            else (
+                min(max_dispatch_per_rank, slab_limit)
+                if max_dispatch_per_rank > 0
+                else slab_limit
+            )
+        )
+        if configured is not None and decode_tokens > configured:
             errors.append(
-                f"SymmEP per-rank dispatch budget exceeds capacity: "
-                f"required={max_dispatch_per_rank}, capacity={cap}."
+                f"SymmEP per-rank decode CUDA graph exceeds capacity: "
+                f"required={decode_tokens}, capacity={configured}."
             )
         if ep > 1 and not platform_facts.has_symm_mem:
             warnings.append(
                 "SymmEP NVLink A2A requires CUDA symmetric memory (has_symm_mem=True on SM90+)."
             )
-        dispatch_bytes = int(
-            math.ceil(cap * hidden * (wire_bytes + top_k * (wire_bytes + dtype_bytes)))
+        push_slot_bytes = symm_ep_push_slot_bytes(
+            symm_ep_cap, hidden, top_k, dtype_bytes
         )
+        symm_slab_bytes = 2 * ep * push_slot_bytes
+        recv_tokens = ep * max_dispatch_per_rank
+        is_fp8_b128 = (
+            model_facts.quantization in ("fp8", "w8a8_fp8")
+            and model_facts.fp8_block_shape == (128, 128)
+            and hidden % _SYMM_EP_FP8_GROUP_SIZE == 0
+        )
+        if is_fp8_b128:
+            # recv_x_fp8 ([EP*M, H] FP8) + recv_x_scale ([EP*M, H/128] FP32)
+            # + BF16 runner output placeholder ([EP*M, H] BF16) + routing metadata.
+            recv_bytes = recv_tokens * (
+                hidden * (1 + dtype_bytes)
+                + (hidden // _SYMM_EP_FP8_GROUP_SIZE) * 4
+                + top_k * 8
+                + 1
+            )
+        else:
+            recv_bytes = recv_tokens * (hidden * dtype_bytes + top_k * 8 + 1)
+        dispatch_bytes = symm_slab_bytes + recv_bytes
     else:
         default_cap = DEFAULT_DEEPEP_CAPACITY if a2a == "deepep" else None
         cap = configured if configured is not None else default_cap

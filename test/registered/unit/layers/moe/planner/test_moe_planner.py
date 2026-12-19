@@ -32,7 +32,9 @@ from sglang.srt.layers.moe.planner.budget import (
     DEFAULT_MORI_CAPACITY,
     DEFAULT_NIXL_CAPACITY,
     DEFAULT_PPLX_CAPACITY,
+    DEFAULT_SYMM_EP_CAPACITY,
     compute_moe_capacity_budget,
+    symm_ep_push_slot_bytes,
 )
 from sglang.srt.layers.moe.planner.facts import (
     MoeForwardPhase,
@@ -231,6 +233,7 @@ class TestWeightLayoutCompatibility(CustomTestCase):
         canonical_layouts = (
             WeightLayoutClass.CANONICAL_BF16,
             WeightLayoutClass.CANONICAL_FP8_B128_FP32,
+            WeightLayoutClass.CANONICAL_FP8_PER_TENSOR,
             WeightLayoutClass.DEEPGEMM_FP8_UE8M0,
             WeightLayoutClass.CANONICAL_MXFP4,
             WeightLayoutClass.CANONICAL_NVFP4,
@@ -274,6 +277,10 @@ class TestWeightLayoutCompatibility(CustomTestCase):
                 WeightLayoutClass.CANONICAL_FP8_B128_FP32,
             ),
             (WeightLayoutClass.CANONICAL_MXFP4, WeightLayoutClass.CANONICAL_NVFP4),
+            (
+                WeightLayoutClass.CANONICAL_FP8_B128_FP32,
+                WeightLayoutClass.CANONICAL_FP8_PER_TENSOR,
+            ),
             (
                 WeightLayoutClass.CANONICAL_FP8_B128_FP32,
                 WeightLayoutClass.CANONICAL_MXFP4,
@@ -354,6 +361,150 @@ class TestCrossArchitectureExecutionSolver(CustomTestCase):
         # Frozen structs reject mutation.
         with self.assertRaises(AttributeError):
             plan.is_valid = False  # type: ignore[misc]
+
+    def test_per_tensor_fp8_never_selects_block128_splitk_or_deep_gemm(self):
+        per_tensor_cfg = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV3ForCausalLM"],
+                n_routed_experts=256,
+                num_experts_per_tok=8,
+                hidden_size=7168,
+                moe_intermediate_size=2048,
+                num_hidden_layers=61,
+                first_k_dense_replace=3,
+                quantization_config={"quant_method": "fp8"},
+            ),
+            quantization="fp8",
+        )
+        per_tensor_model = MoeModelFacts.from_model_config(per_tensor_cfg)
+        self.assertIsNotNone(per_tensor_model)
+        self.assertIsNone(per_tensor_model.fp8_block_shape)
+
+        sm90 = _sm90_platform(num_sms=78)
+        layout_pt, sidecar_pt = resolve_runner_weight_layout(
+            "triton", "fp8", sm90, fp8_block_shape=None
+        )
+        self.assertIs(layout_pt, WeightLayoutClass.CANONICAL_FP8_PER_TENSOR)
+        self.assertIs(sidecar_pt, ScaleSidecarKind.NONE)
+
+        layout_other, _ = resolve_runner_weight_layout(
+            "triton", "fp8", sm90, fp8_block_shape=(64, 64)
+        )
+        self.assertIs(layout_other, WeightLayoutClass.OTHER)
+
+        launch = MoeLaunch(
+            runner_backend="auto",
+            a2a_backend="none",
+            tp_size=4,
+            ep_size=1,
+            moe_tp_size=4,
+            enable_splitk_fp8=True,
+        )
+        plan_sm90 = select_moe_execution_plan(launch, per_tensor_model, sm90)
+        self.assertTrue(plan_sm90.is_valid, plan_sm90.diagnostics)
+        self.assertIs(
+            plan_sm90.regime_plan.canonical_layout,
+            WeightLayoutClass.CANONICAL_FP8_PER_TENSOR,
+        )
+        self.assertEqual(
+            plan_sm90.regime_plan.resolve(MoeForwardPhase.DECODE, 1).runner_variant,
+            "triton",
+        )
+        self.assertEqual(
+            plan_sm90.regime_plan.resolve(MoeForwardPhase.VERIFY, 4).runner_variant,
+            "triton",
+        )
+        self.assertEqual(
+            plan_sm90.regime_plan.resolve(MoeForwardPhase.PREFILL, 2048).runner_variant,
+            "triton",
+        )
+
+        # SM100 auto-selection must also keep Triton (not block-128 DeepGEMM).
+        sm100 = MoePlatformFacts(
+            device_type="cuda",
+            sm_version=100,
+            num_sms=148,
+            has_deep_gemm=True,
+            deepgemm_uses_ue8m0=True,
+        )
+        plan_sm100 = select_moe_execution_plan(launch, per_tensor_model, sm100)
+        self.assertTrue(plan_sm100.is_valid, plan_sm100.diagnostics)
+        self.assertEqual(
+            plan_sm100.regime_plan.resolve(MoeForwardPhase.DECODE, 1).runner_variant,
+            "triton",
+        )
+        self.assertIs(
+            plan_sm100.regime_plan.canonical_layout,
+            WeightLayoutClass.CANONICAL_FP8_PER_TENSOR,
+        )
+
+        # Explicit triton_splitk_fp8 on per-tensor FP8 must be rejected.
+        bad_splitk = select_moe_execution_plan(
+            MoeLaunch(
+                runner_backend="triton_splitk_fp8",
+                tp_size=4,
+                ep_size=1,
+                moe_tp_size=4,
+            ),
+            per_tensor_model,
+            sm90,
+        )
+        self.assertFalse(bad_splitk.is_valid)
+        self.assertTrue(any("block-128" in d for d in bad_splitk.diagnostics))
+
+    def test_push_plane_finalize_guards_symm_mem_ep_and_paged_experts(self):
+        model = _dsv3_fp8_model()
+        base_launch = MoeLaunch(
+            runner_backend="auto",
+            a2a_backend="none",
+            tp_size=4,
+            ep_size=1,
+            moe_tp_size=4,
+        )
+        # Missing symmetric memory disables push-plane finalize.
+        no_symm_plan = select_moe_execution_plan(
+            base_launch, model, _sm90_platform(has_symm_mem=False)
+        )
+        self.assertEqual(
+            no_symm_plan.regime_plan.resolve(MoeForwardPhase.DECODE, 1).finalize_mode,
+            MoeFinalizeMode.STANDARD.value,
+        )
+
+        # ep_size > 1 disables push-plane TP finalize.
+        ep_plan = select_moe_execution_plan(
+            MoeLaunch(
+                runner_backend="auto",
+                a2a_backend="none",
+                tp_size=4,
+                ep_size=4,
+                moe_tp_size=1,
+            ),
+            model,
+            _sm90_platform(has_symm_mem=True),
+        )
+        self.assertEqual(
+            ep_plan.regime_plan.resolve(MoeForwardPhase.DECODE, 1).finalize_mode,
+            MoeFinalizeMode.STANDARD.value,
+        )
+
+        # paged_experts_enabled disables push-plane finalize even on TP4 EP1.
+        paged_tp4 = select_moe_execution_plan(
+            MoeLaunch(
+                runner_backend="auto",
+                a2a_backend="none",
+                tp_size=4,
+                ep_size=1,
+                moe_tp_size=4,
+                paged_experts_enabled=True,
+            ),
+            model,
+            _sm90_platform(has_symm_mem=True),
+        )
+        self.assertTrue(paged_tp4.is_valid, paged_tp4.diagnostics)
+        self.assertEqual(
+            paged_tp4.regime_plan.resolve(MoeForwardPhase.DECODE, 1).finalize_mode,
+            MoeFinalizeMode.STANDARD.value,
+        )
 
     def test_sm90_wide_n_ep4_skips_splitk_and_uses_triton(self):
         # DSV3 EP4 has local intermediate 2048 (K=7168 < 4 * 2048), so Split-K is off.
@@ -666,6 +817,31 @@ class TestCrossArchitectureExecutionSolver(CustomTestCase):
         self.assertEqual(facts.num_moe_layers, 58)
         self.assertEqual(facts.fp8_block_shape, (128, 128))
         self.assertTrue(facts.has_shared_experts)
+        self.assertEqual(facts.num_redundant_experts, 0)
+
+        facts_explicit_red = MoeModelFacts.from_model_config(
+            moe_cfg, num_redundant_experts=16
+        )
+        self.assertIsNotNone(facts_explicit_red)
+        self.assertEqual(facts_explicit_red.num_redundant_experts, 16)
+
+        fake_ctx_red = SimpleNamespace(
+            is_config_namespace_published=lambda ns: ns == "exec"
+        )
+        fake_exec_red = SimpleNamespace(
+            moe=SimpleNamespace(ep_num_redundant_experts=32)
+        )
+        with (
+            mock.patch(
+                "sglang.srt.runtime_context.get_context", return_value=fake_ctx_red
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_exec", return_value=fake_exec_red
+            ),
+        ):
+            facts_pub_red = MoeModelFacts.from_model_config(moe_cfg)
+        self.assertIsNotNone(facts_pub_red)
+        self.assertEqual(facts_pub_red.num_redundant_experts, 32)
 
         exec_ctx = MoeExpertExecutorContext(
             model_family="gemma4",
@@ -737,7 +913,30 @@ class TestUnifiedCapacityBudget(CustomTestCase):
             std_budget.estimated_total_moe_workspace_bytes,
         )
 
-        # SymmEP dispatch buffer is O(1) in ep_size for fixed per-rank token load.
+        # SymmEP dispatch buffer aligns with PR #59594:
+        # 2 * ep * symm_ep_push_slot_bytes(min(M, 256)) + [ep * M, H] recv buffer.
+        expected_slab_ep8 = (
+            2
+            * 8
+            * symm_ep_push_slot_bytes(
+                min(512, DEFAULT_SYMM_EP_CAPACITY),
+                model.hidden_size,
+                model.top_k,
+                model.dtype_bytes,
+            )
+        )
+        expected_recv_ep8 = (8 * 512) * (
+            model.hidden_size * (1 + model.dtype_bytes)
+            + (model.hidden_size // 128) * 4
+            + model.top_k * 8
+            + 1
+        )
+        self.assertEqual(
+            symm_budget.estimated_dispatch_buffer_bytes,
+            expected_slab_ep8 + expected_recv_ep8,
+        )
+
+        # SymmEP dispatch buffer scales O(ep_size) for fixed per-rank token load.
         symm_ep4 = compute_moe_capacity_budget(
             MoeLaunch(
                 a2a_backend="symm_ep",
@@ -767,8 +966,69 @@ class TestUnifiedCapacityBudget(CustomTestCase):
             sm90,
         )
         self.assertEqual(
-            symm_ep4.estimated_dispatch_buffer_bytes,
             symm_ep8.estimated_dispatch_buffer_bytes,
+            2 * symm_ep4.estimated_dispatch_buffer_bytes,
+        )
+
+        # When chunked (M > 256), the symmetric slab stays bounded at cap=256 while
+        # only the active [ep * M, H] recv buffer grows linearly with M.
+        symm_ep8_m256 = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="symm_ep",
+                tp_size=8,
+                ep_size=8,
+                moe_tp_size=1,
+                attn_dp_enabled=True,
+                attn_dp_size=8,
+                chunked_prefill_size=256,
+                cuda_graph_max_bs=64,
+            ),
+            model,
+            sm90,
+        )
+        symm_ep8_m1024 = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="symm_ep",
+                tp_size=8,
+                ep_size=8,
+                moe_tp_size=1,
+                attn_dp_enabled=True,
+                attn_dp_size=8,
+                chunked_prefill_size=1024,
+                cuda_graph_max_bs=64,
+            ),
+            model,
+            sm90,
+        )
+        delta_256_to_512 = (
+            symm_ep8.estimated_dispatch_buffer_bytes
+            - symm_ep8_m256.estimated_dispatch_buffer_bytes
+        )
+        delta_512_to_1024 = (
+            symm_ep8_m1024.estimated_dispatch_buffer_bytes
+            - symm_ep8.estimated_dispatch_buffer_bytes
+        )
+        self.assertEqual(delta_512_to_1024, 2 * delta_256_to_512)
+
+        # Explicit configured SymmEP capacity smaller than decode CUDA graph errors.
+        symm_decode_overflow = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="symm_ep",
+                tp_size=4,
+                ep_size=4,
+                moe_tp_size=1,
+                cuda_graph_max_bs=128,
+                configured_max_dispatch_tokens_per_rank=64,
+                disaggregation_mode="decode",
+            ),
+            model,
+            sm90,
+        )
+        self.assertTrue(
+            any(
+                "required=128" in e and "capacity=64" in e
+                for e in symm_decode_overflow.errors
+            )
         )
 
         # DeepEP v2 with adequate capacity also stays bounded far below StandardDispatcher.
@@ -999,6 +1259,237 @@ class TestModelExecutionShadowIntegration(CustomTestCase):
             ).finalize_mode,
             MoeFinalizeMode.STANDARD.value,
         )
+
+    def test_shadow_mode_auto_resolved_triton_preserves_auto_and_sm90_multi_regime(
+        self,
+    ):
+        # Real shadow mode: build_moe_backends resolves CLI "auto" to TRITON
+        # with runner_backend_explicit=False. The planner must still run
+        # _resolve_auto_base_runner() and SM90 multi-regime prefill upgrade.
+        auto_resolved = MoeBackends(
+            runner_backend=MoeRunnerBackend.TRITON,
+            runner_backend_explicit=False,
+            a2a_backend=MoeA2ABackend.NONE,
+            is_draft=False,
+        )
+        explicit_triton = MoeBackends(
+            runner_backend=MoeRunnerBackend.TRITON,
+            runner_backend_explicit=True,
+            a2a_backend=MoeA2ABackend.NONE,
+            is_draft=False,
+        )
+        model = _dsv3_fp8_model()
+        launch = MoeLaunch(
+            runner_backend="triton",
+            a2a_backend="none",
+            tp_size=4,
+            ep_size=1,
+            moe_tp_size=4,
+        )
+        sm90 = _sm90_platform(num_sms=78)
+
+        # Direct select_moe_execution_plan: SM90 upgrades prefill to deep_gemm.
+        sm90_auto_plan = select_moe_execution_plan(
+            launch, model, sm90, resolved_backends=auto_resolved
+        )
+        self.assertTrue(sm90_auto_plan.is_valid, sm90_auto_plan.diagnostics)
+        self.assertEqual(
+            sm90_auto_plan.regime_plan.resolve(
+                MoeForwardPhase.DECODE, 1
+            ).runner_variant,
+            "triton_splitk_fp8",
+        )
+        self.assertEqual(
+            sm90_auto_plan.regime_plan.resolve(
+                MoeForwardPhase.PREFILL, 4096
+            ).runner_variant,
+            "deep_gemm",
+        )
+
+        # Direct select_moe_execution_plan: SM100 fires _resolve_auto_base_runner()
+        # and selects deep_gemm despite resolved_backends.runner_backend == TRITON.
+        sm100 = MoePlatformFacts(
+            device_type="cuda",
+            sm_version=100,
+            num_sms=148,
+            has_deep_gemm=True,
+            deepgemm_uses_ue8m0=True,
+        )
+        sm100_auto_plan = select_moe_execution_plan(
+            launch, model, sm100, resolved_backends=auto_resolved
+        )
+        self.assertTrue(sm100_auto_plan.is_valid, sm100_auto_plan.diagnostics)
+        self.assertEqual(
+            sm100_auto_plan.regime_plan.resolve(
+                MoeForwardPhase.DECODE, 1
+            ).runner_variant,
+            "deep_gemm",
+        )
+
+        # Contrast with runner_backend_explicit=True: keeps explicit triton on both.
+        sm90_explicit_plan = select_moe_execution_plan(
+            launch, model, sm90, resolved_backends=explicit_triton
+        )
+        self.assertEqual(
+            sm90_explicit_plan.regime_plan.resolve(
+                MoeForwardPhase.PREFILL, 4096
+            ).runner_variant,
+            "triton",
+        )
+        sm100_explicit_plan = select_moe_execution_plan(
+            launch, model, sm100, resolved_backends=explicit_triton
+        )
+        self.assertEqual(
+            sm100_explicit_plan.regime_plan.resolve(
+                MoeForwardPhase.PREFILL, 4096
+            ).runner_variant,
+            "triton",
+        )
+        self.assertEqual(
+            sm100_explicit_plan.regime_plan.resolve(
+                MoeForwardPhase.DECODE, 16
+            ).runner_variant,
+            "triton",
+        )
+        self.assertIs(
+            sm100_explicit_plan.regime_plan.canonical_layout,
+            WeightLayoutClass.CANONICAL_FP8_B128_FP32,
+        )
+
+        # End-to-end through _with_moe_and_layout (exact real startup path).
+        moe_model_cfg = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV3ForCausalLM"],
+                n_routed_experts=256,
+                num_experts_per_tok=8,
+                hidden_size=7168,
+                moe_intermediate_size=2048,
+                num_hidden_layers=61,
+                first_k_dense_replace=3,
+                n_shared_experts=1,
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+            ),
+            quantization="fp8",
+        )
+        with (
+            mock.patch(
+                "sglang.srt.configs.model_execution.build_moe_backends",
+                return_value=auto_resolved,
+            ),
+            mock.patch(
+                "sglang.srt.configs.model_execution.resolve_role_shared_experts",
+                return_value=SharedExpertsConfig(),
+            ),
+            mock.patch(
+                "sglang.srt.configs.model_execution.MoeLaunch.from_published",
+                return_value=launch,
+            ),
+            mock.patch(
+                "sglang.srt.configs.model_execution.MoePlatformFacts.probe",
+                return_value=sm90,
+            ),
+        ):
+            entry = _with_moe_and_layout(
+                ModelRole.TARGET, moe_model_cfg, ModelExecutionConfig()
+            )
+        self.assertIsNotNone(entry.moe_plan)
+        self.assertEqual(
+            entry.moe_plan.regime_plan.resolve(
+                MoeForwardPhase.DECODE, 1
+            ).runner_variant,
+            "triton_splitk_fp8",
+        )
+        self.assertEqual(
+            entry.moe_plan.regime_plan.resolve(
+                MoeForwardPhase.PREFILL, 4096
+            ).runner_variant,
+            "deep_gemm",
+        )
+
+    def test_nvls_multicast_hardware_probe_and_env_override(self):
+        import os
+
+        from sglang.srt.hardware_backend.mlx import runtime as mlx_runtime
+        from sglang.srt.layers.moe.planner.facts import _probe_nvls_multicast
+
+        class _FakeSymmMemTrue:
+            @staticmethod
+            def has_multicast_support(device_type, idx):
+                return True
+
+        class _FakeSymmMemFalse:
+            @staticmethod
+            def has_multicast_support(device_type, idx):
+                return False
+
+        class _FakeSymmMemRaises:
+            @staticmethod
+            def has_multicast_support(device_type, idx):
+                raise RuntimeError("driver probe failed")
+
+        # Direct probe: supported, PCIe/unsupported, env-disabled, and exception.
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch("torch.cuda.current_device", return_value=0),
+            mock.patch("torch._C._distributed_c10d._SymmetricMemory", _FakeSymmMemTrue),
+        ):
+            os.environ.pop("TORCH_SYMM_MEM_DISABLE_MULTICAST", None)
+            self.assertTrue(_probe_nvls_multicast())
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch("torch.cuda.current_device", return_value=0),
+            mock.patch(
+                "torch._C._distributed_c10d._SymmetricMemory", _FakeSymmMemFalse
+            ),
+        ):
+            os.environ.pop("TORCH_SYMM_MEM_DISABLE_MULTICAST", None)
+            self.assertFalse(_probe_nvls_multicast())
+
+        with (
+            mock.patch.dict(
+                os.environ, {"TORCH_SYMM_MEM_DISABLE_MULTICAST": "1"}, clear=False
+            ),
+            mock.patch("torch.cuda.current_device", return_value=0),
+            mock.patch("torch._C._distributed_c10d._SymmetricMemory", _FakeSymmMemTrue),
+        ):
+            self.assertFalse(_probe_nvls_multicast())
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch("torch.cuda.current_device", return_value=0),
+            mock.patch(
+                "torch._C._distributed_c10d._SymmetricMemory", _FakeSymmMemRaises
+            ),
+        ):
+            os.environ.pop("TORCH_SYMM_MEM_DISABLE_MULTICAST", None)
+            self.assertFalse(_probe_nvls_multicast())
+
+        # MoePlatformFacts.probe() reflects PCIe SM90 (has_symm_mem=True, multicast=False).
+        with (
+            mock.patch.object(mlx_runtime, "use_mlx", return_value=False),
+            mock.patch("sglang.srt.utils.device.is_cuda", return_value=True),
+            mock.patch("sglang.srt.utils.device.get_device_sm", return_value=90),
+            mock.patch(
+                "sglang.srt.utils.device.get_device_core_count", return_value=78
+            ),
+            mock.patch(
+                "sglang.srt.utils.device.is_flashinfer_available", return_value=True
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.planner.facts.find_spec", return_value=None
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.planner.facts._probe_nvls_multicast",
+                return_value=False,
+            ),
+        ):
+            pcie_probed = MoePlatformFacts.probe()
+        self.assertTrue(pcie_probed.has_symm_mem)
+        self.assertFalse(pcie_probed.has_nvls_multicast)
 
     def test_mlx_early_return_skips_moe_plan_and_probes(self):
         from sglang.srt.hardware_backend.mlx import runtime as mlx_runtime

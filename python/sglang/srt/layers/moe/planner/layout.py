@@ -358,8 +358,13 @@ def resolve_runner_weight_layout(
                 ScaleSidecarKind.FP8_SWIZZLED_SCALES,
             )
         if quant in _FP8_QUANTS:
+            layout = (
+                WeightLayoutClass.CANONICAL_FP8_B128_FP32
+                if fp8_block_shape == (128, 128)
+                else WeightLayoutClass.CANONICAL_FP8_PER_TENSOR
+            )
             return (
-                WeightLayoutClass.CANONICAL_FP8_B128_FP32,
+                layout,
                 ScaleSidecarKind.FP8_SWIZZLED_SCALES,
             )
         return spec.required_layout, spec.scale_sidecar
@@ -370,11 +375,12 @@ def resolve_runner_weight_layout(
     if quant == "mxfp8":
         return WeightLayoutClass.OTHER, ScaleSidecarKind.NONE
     if quant in _FP8_QUANTS:
-        layout = (
-            WeightLayoutClass.CANONICAL_FP8_B128_FP32
-            if fp8_block_shape in (None, (128, 128))
-            else WeightLayoutClass.OTHER
-        )
+        if fp8_block_shape == (128, 128):
+            layout = WeightLayoutClass.CANONICAL_FP8_B128_FP32
+        elif fp8_block_shape is None:
+            layout = WeightLayoutClass.CANONICAL_FP8_PER_TENSOR
+        else:
+            layout = WeightLayoutClass.OTHER
         return layout, ScaleSidecarKind.NONE
     if quant in _MXFP4_QUANTS:
         return WeightLayoutClass.CANONICAL_MXFP4, ScaleSidecarKind.NONE

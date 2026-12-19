@@ -108,10 +108,7 @@ def _is_fp8_block128(model_facts: MoeModelFacts) -> bool:
     return model_facts.quantization in (
         "fp8",
         "w8a8_fp8",
-    ) and model_facts.fp8_block_shape in (
-        None,
-        (128, 128),
-    )
+    ) and model_facts.fp8_block_shape == (128, 128)
 
 
 def _is_splitk_fp8_eligible(
@@ -165,6 +162,9 @@ def _select_finalize_mode(
         and runner_variant in ("triton", "triton_splitk_fp8")
         and platform_facts.device_type == "cuda"
         and (platform_facts.sm_version or 0) >= 90
+        and platform_facts.has_symm_mem
+        and launch.ep_size == 1
+        and not launch.paged_experts_enabled
         and not launch.enable_tbo
         and not launch.enable_sbo
         and not model_facts.is_draft
@@ -319,6 +319,11 @@ def _validate_backend_constraints(
     ):
         errors.append("MoE runner 'aiter' requires AITER on ROCm.")
 
+    if base_runner == "triton_splitk_fp8" and not _is_fp8_block128(model_facts):
+        errors.append(
+            "MoE runner 'triton_splitk_fp8' requires FP8 block-128 weights "
+            f"(fp8_block_shape=(128, 128)), got {model_facts.fp8_block_shape!r}."
+        )
     if (
         base_runner == "cutlass"
         and model_facts.quantization in ("fp8", "mxfp8")
@@ -379,7 +384,12 @@ def select_moe_execution_plan(
         else launch
     )
 
-    explicit_runner = eff_launch.runner_backend != "auto"
+    explicit_runner = (
+        bool(resolved_backends.runner_backend_explicit)
+        and eff_launch.runner_backend != "auto"
+        if resolved_backends is not None
+        else eff_launch.runner_backend != "auto"
+    )
     base_runner, base_reason = (
         (
             eff_launch.runner_backend,

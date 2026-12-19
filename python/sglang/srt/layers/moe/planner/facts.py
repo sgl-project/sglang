@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import enum
+import os
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -45,6 +46,8 @@ class WeightLayoutClass(str, enum.Enum):
     CANONICAL_BF16 = "canonical_bf16"
     # [E, 2N, K] FP8 E4M3 + [E, ceil(2N/128), ceil(K/128)] FP32 scales.
     CANONICAL_FP8_B128_FP32 = "canonical_fp8_b128_fp32"
+    # [E, 2N, K] FP8 E4M3 + per-tensor or per-channel FP32 scales (no 128x128 blocks).
+    CANONICAL_FP8_PER_TENSOR = "canonical_fp8_per_tensor"
     # SM100+ DeepGEMM UE8M0 packed scales (needs scale sidecar to pair w/ Triton).
     DEEPGEMM_FP8_UE8M0 = "deepgemm_fp8_ue8m0"
     FLASHINFER_TRTLLM_SHUFFLED = "flashinfer_trtllm_shuffled"
@@ -62,6 +65,21 @@ class ScaleSidecarKind(str, enum.Enum):
     NONE = "none"
     FP8_SWIZZLED_SCALES = "fp8_swizzled_scales"
     UE8M0_SCALES = "ue8m0_scales"
+
+
+def _probe_nvls_multicast() -> bool:
+    """Query CUDA device NVLS multicast support conservatively without allocation."""
+    if os.environ.get("TORCH_SYMM_MEM_DISABLE_MULTICAST", "0") not in ("", "0"):
+        return False
+    try:
+        import torch
+        from torch._C._autograd import DeviceType
+        from torch._C._distributed_c10d import _SymmetricMemory
+
+        idx = int(torch.cuda.current_device())
+        return bool(_SymmetricMemory.has_multicast_support(DeviceType.CUDA, idx))
+    except Exception:
+        return False
 
 
 class MoePlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
@@ -136,7 +154,7 @@ class MoePlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
                     num_sms=num_sms,
                     has_flashinfer=bool(is_flashinfer_available()),
                     has_symm_mem=has_symm,
-                    has_nvls_multicast=has_symm,
+                    has_nvls_multicast=has_symm and _probe_nvls_multicast(),
                     deepgemm_uses_ue8m0=ue8m0,
                 )
             elif is_hip():
@@ -223,6 +241,20 @@ def _dtype_bytes(model_config: Any) -> int:
     return 4 if "32" in s else (1 if "8" in s else 2)
 
 
+def _published_num_redundant_experts() -> int:
+    try:
+        from sglang.srt.runtime_context import get_context, get_exec
+
+        ctx = get_context()
+        if ctx.is_config_namespace_published("exec"):
+            val = getattr(get_exec().moe, "ep_num_redundant_experts", 0)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+    except Exception:
+        pass
+    return 0
+
+
 class MoeModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     """Model-level MoE geometry and quantization facts for one model role."""
 
@@ -243,7 +275,11 @@ class MoeModelFacts(msgspec.Struct, frozen=True, kw_only=True):
 
     @classmethod
     def from_model_config(
-        cls, model_config: Any, *, is_draft: bool = False
+        cls,
+        model_config: Any,
+        *,
+        is_draft: bool = False,
+        num_redundant_experts: Optional[int] = None,
     ) -> Optional[MoeModelFacts]:
         """Extract MoE facts from a ``ModelConfig`` or lightweight test stand-in.
 
@@ -316,6 +352,13 @@ class MoeModelFacts(msgspec.Struct, frozen=True, kw_only=True):
             hf_text, "activation", "silu"
         )
 
+        resolved_redundant = (
+            max(0, num_redundant_experts)
+            if isinstance(num_redundant_experts, int)
+            and not isinstance(num_redundant_experts, bool)
+            else _published_num_redundant_experts()
+        )
+
         return cls(
             architecture=arch,
             num_experts=num_experts,
@@ -329,6 +372,7 @@ class MoeModelFacts(msgspec.Struct, frozen=True, kw_only=True):
             is_gated=bool(getattr(hf_text, "is_gated", True)),
             activation=str(act).lower() if act else "silu",
             is_draft=is_draft,
+            num_redundant_experts=resolved_redundant,
             dtype_bytes=_dtype_bytes(model_config),
         )
 
@@ -377,6 +421,7 @@ def _configured_a2a_capacity(a2a_backend: str) -> Optional[int]:
         "mori": envs.SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
         "pplx": envs.SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
         "nixl": envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+        "symm_ep": getattr(envs, "SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK", None),
     }.get(a2a_backend)
     return None if env_var is None else env_var.get()
 
