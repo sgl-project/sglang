@@ -92,6 +92,19 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         self.mms.append(mm)
         return tensor
 
+    def close(self) -> None:
+        """Close owned mappings and FDs after dropping tensor views."""
+        for index, mm in enumerate(self.mms):
+            if mm is not None:
+                mm.close()
+                self.mms[index] = None
+        for index, fd in enumerate(self.fds):
+            if fd is not None:
+                os.close(fd)
+                self.fds[index] = None
+        self.mms.clear()
+        self.fds.clear()
+
     def __del__(self):
         for fd in getattr(self, "fds", []):
             if fd is not None:
