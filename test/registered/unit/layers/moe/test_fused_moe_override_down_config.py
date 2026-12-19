@@ -54,6 +54,64 @@ def _resolve_configs():
     )
 
 
+class TestSplitTunerConfig(CustomTestCase):
+    def test_int8_configs_match_serving_lookup(self):
+        """Both projections need the channel tag only for non-block INT8."""
+        import json
+        import sys
+        from contextlib import chdir
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+
+        import torch
+
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            fused_moe_triton_config as cfg,
+        )
+
+        tuner_dir = (
+            Path(__file__).resolve().parents[5] / "benchmark/kernels/fused_moe_triton"
+        )
+        # Saving configs needs neither Ray workers nor a GPU.
+        with (
+            patch("sys.path", [str(tuner_dir), *sys.path]),
+            patch.dict(
+                sys.modules, {"ray": Mock(), "ray.experimental.tqdm_ray": Mock()}
+            ),
+            patch.object(cfg, "get_device_name", return_value="Test GPU"),
+            TemporaryDirectory() as tmp,
+            chdir(tmp),
+        ):
+            import tuning_fused_moe_triton_sep as tuner
+
+            for block_shape, per_channel in [(None, True), ([128, 128], False)]:
+                for down, config in [(False, UP_CONFIG), (True, DOWN_CONFIG)]:
+                    tuner.save_configs_sep(
+                        configs={4: config},
+                        num_experts=8,
+                        shard_intermediate_size=256,
+                        hidden_size=256,
+                        topk=2,
+                        dtype=torch.bfloat16,
+                        use_fp8_w8a8=False,
+                        use_int8_w8a8=True,
+                        use_int8_w8a16=False,
+                        use_int4_w4a16=False,
+                        block_shape=block_shape,
+                        down_moe=down,
+                    )
+                    name = cfg.get_config_file_name(
+                        8,
+                        128,
+                        "int8_w8a8",
+                        block_shape,
+                        per_channel_quant=per_channel,
+                        down_moe=down,
+                    )
+                    self.assertEqual(json.loads(Path(name).read_text()), {"4": config})
+
+
 class TestOverrideDownConfig(CustomTestCase):
     def test_override_pairs_up_config_with_given_down_config(self):
         with override_config(UP_CONFIG, down_config=DOWN_CONFIG):

@@ -141,6 +141,10 @@ def load_topk_ids(topk_ids_dir, i: int):
     )
 
 
+def _use_per_channel_quant(use_int8_w8a8: bool, block_shape: List[int] | None) -> bool:
+    return use_int8_w8a8 and block_shape is None
+
+
 def benchmark_config(
     config: BenchmarkConfig,
     num_tokens: int,
@@ -241,8 +245,9 @@ def benchmark_config(
         w2_scale = torch.randn(
             (num_experts, n_tiles_w2, k_tiles_w2), dtype=torch.bfloat16
         )
+    per_channel_quant = _use_per_channel_quant(use_int8_w8a8, block_shape)
     if use_fp8_w8a8 or use_int8_w8a8:
-        if use_int8_w8a8 and block_shape is None:
+        if per_channel_quant:
             w1_scale = torch.randn(
                 num_experts, shard_intermediate_size, dtype=torch.float32
             )
@@ -373,7 +378,7 @@ def benchmark_config(
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             use_int4_w4a16=use_int4_w4a16,
-            per_channel_quant=False,
+            per_channel_quant=per_channel_quant,
             block_shape=block_shape,
             b_use_tma=False,
             c_sorted=c_sorted,
@@ -401,7 +406,7 @@ def benchmark_config(
                 use_int8_w8a8=use_int8_w8a8,
                 use_int8_w8a16=use_int8_w8a16,
                 use_int4_w4a16=use_int4_w4a16,
-                per_channel_quant=False,
+                per_channel_quant=per_channel_quant,
                 block_shape=block_shape,
                 b_use_tma=True,
                 c_sorted=c_sorted,
@@ -431,7 +436,7 @@ def benchmark_config(
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             use_int4_w4a16=use_int4_w4a16,
-            per_channel_quant=False,
+            per_channel_quant=per_channel_quant,
             block_shape=block_shape,
             a_use_tma=False,
             b_use_tma=False,
@@ -458,7 +463,7 @@ def benchmark_config(
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             use_int4_w4a16=use_int4_w4a16,
-            per_channel_quant=False,
+            per_channel_quant=per_channel_quant,
             block_shape=block_shape,
             a_use_tma=True,
             b_use_tma=True,
@@ -911,6 +916,7 @@ def save_configs_sep(
         get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
         dtype_str,
         block_shape,
+        per_channel_quant=_use_per_channel_quant(use_int8_w8a8, block_shape),
         down_moe=down_moe,
     )
 
@@ -1065,8 +1071,8 @@ def main(args: argparse.Namespace):
         use_int8_w8a8,
         use_int8_w8a16,
         use_int4_w4a16,
-        False,
-        block_shape,
+        per_channel_quant=_use_per_channel_quant(use_int8_w8a8, block_shape),
+        block_shape=block_shape,
         is_gated=is_gated,
     )
     print(
