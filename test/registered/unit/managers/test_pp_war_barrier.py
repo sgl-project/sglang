@@ -10,7 +10,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import GenerationBatchResult, is_war_barrier_enabled
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -237,6 +237,37 @@ class TestPPRowReuseOnDevice(CustomTestCase):
             NEW_OWNER,
             self._seen_by_running_chunk(barrier=False, reads_end_early=True),
         )
+
+
+class TestIsWarBarrierEnabled(CustomTestCase):
+    def test_is_war_barrier_enabled_sources(self):
+        for cuda_on, musa_on, unified_mem, env_on, expected in (
+            (True, False, False, False, True),
+            (False, True, False, False, True),
+            (False, False, True, False, True),
+            (False, False, False, True, True),
+            (False, False, False, False, False),
+        ):
+            with self.subTest(
+                cuda_on=cuda_on,
+                musa_on=musa_on,
+                unified_mem=unified_mem,
+                env_on=env_on,
+            ):
+                with (
+                    mock.patch(
+                        "sglang.srt.managers.utils.is_cuda", return_value=cuda_on
+                    ),
+                    mock.patch(
+                        "sglang.srt.managers.utils.is_musa", return_value=musa_on
+                    ),
+                    mock.patch(
+                        "sglang.srt.managers.utils.get_memory",
+                        return_value=SimpleNamespace(enable_unified_memory=unified_mem),
+                    ),
+                    envs.SGLANG_ENABLE_WAR_BARRIER.override(env_on),
+                ):
+                    self.assertEqual(is_war_barrier_enabled(), expected)
 
 
 if __name__ == "__main__":
