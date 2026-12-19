@@ -123,6 +123,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
         qsa_max_rows_per_request: int = 1,
+        qsa_index_buf_size: Optional[int] = None,
     ):
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
@@ -192,10 +193,19 @@ class QSATokenToKVPool(HybridLinearKVPool):
             else 1
         )
         state_size = (size + page_size) * shard_size
+        index_state_size = (
+            max(state_size, int(qsa_index_buf_size))
+            if qsa_index_buf_size is not None
+            else state_size
+        )
         # Compressed slots mirror the full-KV slot space 1:ratio; the "page"
         # seen by the scoring kernels is one full-KV page's worth of groups.
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
-        self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
+        self.qsa_compressed_capacity = -(index_state_size // -self.qsa_compress_ratio)
+        self.qsa_base_pages = (size // page_size + 1) * shard_size
+        self.qsa_index_pages = (
+            self.qsa_compressed_capacity // self.qsa_compressed_page_size
+        )
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
         # only the members of groups still to be compressed must survive a
         # forward, addressed as ``req_pool_idx * ring + position % ring``
