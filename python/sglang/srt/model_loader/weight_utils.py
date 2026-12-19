@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Generator,
@@ -1716,6 +1717,45 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 pbar.update(1)
     if prefetch_handle is not None:
         prefetch_handle.stop()
+
+
+def selective_pread_safetensors_weights_iterator(
+    hf_weights_files: List[str],
+    model: torch.nn.Module,
+    *,
+    source_prefix: str = "",
+    draft_model_idx: Optional[int] = None,
+    max_workers: int = 1,
+    drop_cache_after_load: bool = False,
+    max_inflight_bytes: Optional[int] = None,
+) -> Tuple[Generator[Tuple[str, torch.Tensor], None, None], Any]:
+    """Create a selective per-rank ``os.pread`` safetensors iterator + context.
+
+    Returns ``(weights_iterator, selective_load_context)``. Callers must invoke
+    ``selective_load_context.verify_completeness(model, loaded_params)`` after
+    ``model.load_weights()`` finishes.
+    """
+    from sglang.srt.model_loader.selective_safetensors import (
+        SelectiveLoadContext,
+        build_rank_ownership_policy,
+        selective_safetensors_weights_iterator,
+    )
+
+    policy = build_rank_ownership_policy(
+        model,
+        source_prefix=source_prefix,
+        draft_model_idx=draft_model_idx,
+    )
+    context = SelectiveLoadContext(policy=policy)
+    iterator = selective_safetensors_weights_iterator(
+        hf_weights_files,
+        context,
+        max_workers=max_workers,
+        drop_cache_after_load=drop_cache_after_load,
+        max_inflight_bytes=max_inflight_bytes,
+        drop_cache_fn=_drop_file_cache_after_load,
+    )
+    return iterator, context
 
 
 def _load_pt_file(bin_file: str) -> dict:

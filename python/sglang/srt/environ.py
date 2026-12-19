@@ -394,6 +394,10 @@ class Envs:
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
+    # Opt-in per-rank selective safetensors os.pread loader (zero mmap).
+    # Reads only safetensors JSON headers and owned PP/EP/w13-TP spans, then
+    # verifies 100% model parameter coverage after load_weights().
+    SGLANG_SELECTIVE_SAFETENSORS_PREAD = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)

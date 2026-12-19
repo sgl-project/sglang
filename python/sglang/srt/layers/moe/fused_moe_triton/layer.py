@@ -979,10 +979,21 @@ class FusedMoE(torch.nn.Module):
         else:
             start = 0
 
+        presliced = getattr(loaded_weight, "_sglang_presliced_dim0", None)
+        if presliced is not None and (
+            presliced != (self.moe_tp_rank, self.moe_tp_size) or shard_dim != 0
+        ):
+            raise RuntimeError(
+                f"Mismatched pre-sliced w13 tensor metadata {presliced!r} for "
+                f"moe_tp_rank={self.moe_tp_rank}, moe_tp_size={self.moe_tp_size}, "
+                f"shard_dim={shard_dim}."
+            )
+        is_presliced = presliced is not None
+
         if self.use_padded_loading:
             if _is_cpu and is_bias:
                 shard_dim = 1
-            weight_start = shard_size * self.moe_tp_rank
+            weight_start = 0 if is_presliced else shard_size * self.moe_tp_rank
             # Pre-sharded CPU weights are rank-local; do not apply the TP offset again.
             if _is_cpu and self.use_presharded_weights:
                 weight_start = 0
@@ -993,10 +1004,10 @@ class FusedMoE(torch.nn.Module):
                 weight_start,
                 shard_dim,
                 shard_size,
-                not self.use_presharded_weights,
+                not (self.use_presharded_weights or is_presliced),
             )
         else:
-            if not self.use_presharded_weights:
+            if not (self.use_presharded_weights or is_presliced):
                 # When the buffer is padded (e.g., MXFP4 SM100 rounds
                 # intermediate up to 256), shard_size from the buffer may
                 # exceed the checkpoint's per-TP slice.  Derive the actual

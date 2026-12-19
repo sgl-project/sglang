@@ -1852,6 +1852,7 @@ class DFlashDraftModel(nn.Module):
                 )
         self._last_loaded_params = loaded_params
         self.post_load_weights()
+        return loaded_params
 
     def begin_full_weight_load(self) -> None:
         """Start a load that carries the whole checkpoint."""

@@ -140,6 +140,7 @@ from sglang.srt.model_loader.weight_utils import (
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
+    selective_pread_safetensors_weights_iterator,
     set_runai_streamer_env,
 )
 from sglang.srt.platforms import current_platform
@@ -496,7 +497,14 @@ def _load_validated_weights(
     validate = validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
     if validate:
         model.begin_full_weight_load()
-    model.load_weights(weights)
+    try:
+        loaded_params = model.load_weights(weights)
+    finally:
+        selective_ctxs = getattr(model, "_sglang_selective_load_ctxs", None)
+        if selective_ctxs is not None:
+            delattr(model, "_sglang_selective_load_ctxs")
+    for selective_ctx in selective_ctxs or ():
+        selective_ctx.verify_completeness(model, loaded_params)
     if validate:
         model.validate_loaded_weights()
 
@@ -752,6 +760,7 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        model: Optional[nn.Module] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -824,9 +833,16 @@ class DefaultModelLoader(BaseModelLoader):
             # only by the multi-threaded iterator, so it signals intent);
             # e.g. local NVMe, where prefetch is a no-op and multi-threading
             # helps.
+            use_selective_pread = (
+                envs.SGLANG_SELECTIVE_SAFETENSORS_PREAD.get()
+                and model is not None
+                and not isinstance(self, LayeredModelLoader)
+                and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
+            )
             if (
                 concurrent_prefetch_active
                 and not weight_loader_disable_mmap
+                and not use_selective_pread
                 and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
                 and use_multithread
                 and not (
@@ -849,6 +865,37 @@ class DefaultModelLoader(BaseModelLoader):
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
+            elif use_selective_pread:
+                if start_iterator_prefetch:
+                    logger.debug(
+                        "Skipping whole-file checkpoint prefetch while "
+                        "SGLANG_SELECTIVE_SAFETENSORS_PREAD=1 is active."
+                    )
+                selective_workers = (
+                    extra_config.get("num_threads", self.DEFAULT_NUM_THREADS)
+                    if use_multithread
+                    else 1
+                )
+                weights_iterator, selective_ctx = (
+                    selective_pread_safetensors_weights_iterator(
+                        hf_weights_files,
+                        model,
+                        source_prefix=source.prefix,
+                        draft_model_idx=self.load_config.draft_model_idx,
+                        max_workers=selective_workers,
+                        drop_cache_after_load=weight_loader_drop_cache_after_load,
+                        max_inflight_bytes=(
+                            extra_config.get("max_inflight_bytes")
+                            if use_multithread
+                            else None
+                        ),
+                    )
+                )
+                ctxs = getattr(model, "_sglang_selective_load_ctxs", None)
+                if ctxs is None:
+                    ctxs = []
+                    model._sglang_selective_load_ctxs = ctxs
+                ctxs.append(selective_ctx)
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
                     hf_weights_files,
@@ -926,13 +973,13 @@ class DefaultModelLoader(BaseModelLoader):
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(primary_weights, model=model)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, model=model)
 
     def resolve_model_weights(
         self,
@@ -1062,6 +1109,7 @@ class DefaultModelLoader(BaseModelLoader):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
+                    model=model,
                 )
 
         with set_default_torch_dtype(model_config.dtype):

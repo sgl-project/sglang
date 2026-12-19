@@ -1133,6 +1133,7 @@ class Glm4MoeForCausalLM(nn.Module):
 
         if params_dict is None:
             params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:
             if not is_nextn:
@@ -1189,6 +1190,7 @@ class Glm4MoeForCausalLM(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 # Track if this is an expert weight to enable early skipping
@@ -1216,6 +1218,7 @@ class Glm4MoeForCausalLM(nn.Module):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    loaded_params.add(name)
                     break
                 else:
                     if is_expert_weight:
@@ -1234,6 +1237,8 @@ class Glm4MoeForCausalLM(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    loaded_params.add(name)
+        return loaded_params
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
