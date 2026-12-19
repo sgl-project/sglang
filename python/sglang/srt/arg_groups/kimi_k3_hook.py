@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from sglang.srt.arg_groups.attention_hook import pin_deterministic_kda_verify_backend
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.runtime_context import get_platform
@@ -24,7 +25,14 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
     # Decode is left free (its bf16-ssm SM100+ flashinfer default is fine -- the
     # target only verifies under spec); the verify backend is pinned directly.
     # CuTeDSL is CUDA-only; gfx950 keeps the Triton verify kernel.
-    if cfg.linear_attn_verify_backend is None and not get_platform().is_gfx95:
+    pinned = pin_deterministic_kda_verify_backend(
+        server_args, "apply_kimi_k3_spec_backend_defaults"
+    )
+    if (
+        not pinned
+        and cfg.linear_attn_verify_backend is None
+        and not get_platform().is_gfx95
+    ):
         if get_platform().is_sm100:
             declare_resolution(
                 server_args,
