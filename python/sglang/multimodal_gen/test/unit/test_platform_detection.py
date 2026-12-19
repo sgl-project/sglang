@@ -461,5 +461,28 @@ def test_use_aiter_accepts_every_declared_boolean_spelling(monkeypatch):
             importlib.reload(aiter)
 
 
+class TestPlatformChecksTraceUnderCompile(unittest.TestCase):
+    def test_capability_checks_trace_fullgraph(self):
+        """Capability checks called in compiled forwards must not graph-break or raise in Dynamo."""
+        from sglang.multimodal_gen.runtime.platforms.interface import Platform
+        from sglang.multimodal_gen.runtime.platforms.mps import MpsPlatform
+        from sglang.multimodal_gen.runtime.platforms.npu import NPUPlatformBase
+
+        x = torch.zeros(4)
+        for platform_cls in (Platform, MpsPlatform, NPUPlatformBase):
+            # Callers go through the current_platform instance, not the class.
+            platform = platform_cls()
+            for method in ("is_amp_supported", "is_float64_supported"):
+                expected = x + 1 if getattr(platform, method)() else x - 1
+
+                def fn(t, platform=platform, method=method):
+                    return t + 1 if getattr(platform, method)() else t - 1
+
+                with self.subTest(platform=platform_cls.__name__, method=method):
+                    torch._dynamo.reset()
+                    compiled = torch.compile(fn, fullgraph=True, backend="eager")
+                    torch.testing.assert_close(compiled(x), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
