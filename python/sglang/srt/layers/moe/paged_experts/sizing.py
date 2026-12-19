@@ -199,6 +199,8 @@ class ExpertSlotSizing:
         per_slot = (
             kvc.mambaish_config.mamba2_cache_params.mamba_cache_per_req
             + kvc.extra_mamba_cache_bytes_per_req
+            # The same per-slot PLE side-state price the KV budget charges.
+            + kvc.ple_slot_state_bytes_per_slot
         )
         share = _mamba_share(self.budget_before_kv, ratio, per_slot)
         per_request = kvc._calculate_mamba_ratio()  # state slots one request needs

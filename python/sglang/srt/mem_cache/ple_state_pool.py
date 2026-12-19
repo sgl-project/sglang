@@ -4,6 +4,7 @@ so every slot lifecycle event carries them along."""
 
 from __future__ import annotations
 
+import math
 from contextlib import nullcontext
 from typing import Any, List, Optional, Protocol, Tuple
 
@@ -23,6 +24,58 @@ SHORT_CONV_PART = "short_conv"
 NGRAM_PART = "ngram"
 
 
+def slot_state_bytes_per_slot(
+    *,
+    short_conv_layer_ids,
+    short_conv_state_shape,
+    conv_dtype: torch.dtype,
+    ngram_context_len: int,
+) -> int:
+    """Bytes the PLE side-state pools allocate for one Mamba slot.
+
+    Mirrors ``ShortConvPool.__init__`` / ``NGramPool.__init__`` exactly (keep the
+    two in sync); the pools' padding row is not a slot and is priced separately.
+    The KV budget runs before the pools exist, so it prices the same declaration
+    the pools are built from rather than a second model-side constant.
+    """
+    total = 0
+    if short_conv_layer_ids and short_conv_state_shape is not None:
+        total += (
+            len(short_conv_layer_ids)
+            * math.prod(short_conv_state_shape)
+            * conv_dtype.itemsize
+        )
+    if ngram_context_len:
+        total += ngram_context_len * torch.int64.itemsize
+    return total
+
+
+def slot_state_spec_scratch_bytes_per_row(
+    *,
+    short_conv_layer_ids,
+    short_conv_state_shape,
+    conv_dtype: torch.dtype,
+    ngram_context_len: int,
+    speculative_num_draft_tokens: Optional[int],
+) -> int:
+    """Bytes of ``intermediate_conv_state`` / ``intermediate_context`` per row.
+
+    A row is one request of the verify batch (the pools size this scratch by
+    ``spec_state_size``, not by the slot count), so it is priced per request row
+    as ``memory_pool.spec_intermediate_bytes_per_req`` does for the GDN scratch
+    (#42388) -- not per slot, and not over the request-row count a PD decode or
+    attn_dp > 1 would get wrong.
+    """
+    if speculative_num_draft_tokens is None:
+        return 0
+    return int(speculative_num_draft_tokens) * slot_state_bytes_per_slot(
+        short_conv_layer_ids=short_conv_layer_ids,
+        short_conv_state_shape=short_conv_state_shape,
+        conv_dtype=conv_dtype,
+        ngram_context_len=ngram_context_len,
+    )
+
+
 class SlotIndexedState(Protocol):
     """Per-request state addressed by MambaPool slot index,
     carried through every slot handoff;
@@ -37,6 +90,10 @@ class SlotIndexedState(Protocol):
     def load_cpu_slots(self, data: Any, indices: torch.Tensor) -> None: ...
 
     def iter_transfer_state_entries(self): ...
+
+    def slot_state_bytes_per_slot(self) -> int: ...
+
+    def slot_state_spec_scratch_bytes_per_row(self) -> int: ...
 
 
 class ShortConvPool:
@@ -94,6 +151,26 @@ class ShortConvPool:
     @property
     def enabled(self) -> bool:
         return self.conv_state is not None
+
+    def slot_state_bytes_per_slot(self) -> int:
+        """What this pool really allocated per slot (padding row excluded)."""
+        if self.conv_state is None:
+            return 0
+        return int(self.conv_state.numel() * self.conv_state.element_size()) // (
+            self.size + 1
+        )
+
+    def slot_state_spec_scratch_bytes_per_row(self) -> int:
+        if self.intermediate_conv_state is None:
+            return 0
+        rows = self.intermediate_conv_state.shape[1]
+        return (
+            int(
+                self.intermediate_conv_state.numel()
+                * self.intermediate_conv_state.element_size()
+            )
+            // rows
+        )
 
     def layer_cache(self, layer_id: int) -> torch.Tensor:
         assert self.conv_state is not None
@@ -196,6 +273,26 @@ class NGramPool:
     @property
     def enabled(self) -> bool:
         return self.context is not None
+
+    def slot_state_bytes_per_slot(self) -> int:
+        """What this pool really allocated per slot (padding row excluded)."""
+        if self.context is None:
+            return 0
+        return int(self.context.numel() * self.context.element_size()) // (
+            self.size + 1
+        )
+
+    def slot_state_spec_scratch_bytes_per_row(self) -> int:
+        if self.intermediate_context is None:
+            return 0
+        rows = self.intermediate_context.shape[0]
+        return (
+            int(
+                self.intermediate_context.numel()
+                * self.intermediate_context.element_size()
+            )
+            // rows
+        )
 
     def get_context(self, indices: torch.Tensor) -> torch.Tensor:
         assert self.context is not None
