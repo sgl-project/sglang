@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sglang.srt.disaggregation.common.dcp.topology import PeerRoles
 from sglang.srt.disaggregation.common.peer import Peer
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.transport import MooncakeRemoteBuffers
@@ -18,3 +19,4 @@ class MooncakePeer(Peer, frozen=True, eq=False):
     has_elided_kv: bool
     # Registration cleared the state strides; skip the per-transfer check.
     state_strides_validated: bool
+    dcp_roles: PeerRoles | None = None

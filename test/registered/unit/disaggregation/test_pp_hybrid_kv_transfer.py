@@ -245,6 +245,7 @@ class _RecordingKVManager:
     def __init__(self, *, prefill_start_layer: int, pp_size: int):
         self.is_mla_backend = False
         self.is_hybrid_mla_backend = False
+        self.dcp_size = 1
         self.enable_custom_mem_pool = False
         self.max_transfer_batch_indices = 0
         self.pp_size = pp_size
