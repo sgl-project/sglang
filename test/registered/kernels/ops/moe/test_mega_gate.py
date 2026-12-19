@@ -138,6 +138,97 @@ class TestMegaGate(CustomTestCase):
                             graph.replay()
                             self._assert_routes_close(actual, expected)
 
+    def test_high_m_boundaries_eplb_and_fallback(self):
+        torch.manual_seed(123)
+        cases = (
+            (384, 6, (192, 193, 256, 257, 288, 384, 512, 645, 768, 960, 1024, 1025)),
+            (384, 8, (288, 768)),
+            (128, 3, (24, 192, 288, 768, 960, 1024, 1025)),
+        )
+        for num_experts, top_k, token_counts in cases:
+            weight = (
+                torch.randn((num_experts, 5120), device="cuda", dtype=torch.bfloat16)
+                * 0.001
+            )
+            bias = torch.arange(num_experts, device="cuda").float() * 0.25
+            image_bias = bias.flip(0)
+            logical_count = torch.where(
+                torch.arange(num_experts, device="cuda") % 2 == 0, 2, 1
+            ).to(torch.int32)
+            to_phys_i32 = torch.stack(
+                [
+                    torch.arange(num_experts, device="cuda", dtype=torch.int32),
+                    (
+                        torch.arange(num_experts, device="cuda", dtype=torch.int32)
+                        + num_experts
+                    ),
+                ],
+                dim=-1,
+            ).contiguous()
+            to_phys_i64 = to_phys_i32.to(torch.int64)
+
+            for tokens in token_counts:
+                with self.subTest(
+                    num_experts=num_experts, top_k=top_k, tokens=tokens
+                ):
+                    x_padded = torch.randn(
+                        (tokens, 5136), device="cuda", dtype=torch.bfloat16
+                    )
+                    x = (
+                        x_padded[:, :5120]
+                        if tokens <= 1024
+                        else x_padded[:, :5120].contiguous()
+                    )
+                    valid_mask = torch.arange(tokens, device="cuda") < max(
+                        1, tokens - tokens // 5
+                    )
+                    x[~valid_mask] = float("nan")
+                    image_mask = (torch.arange(tokens, device="cuda") % 3) == 0
+
+                    ref_w, ref_ids = self._reference(
+                        x,
+                        weight,
+                        top_k,
+                        bias,
+                        image_bias,
+                        image_mask,
+                        valid_mask,
+                        None,
+                    )
+                    ep_rank = 3
+                    tok_idx = torch.arange(tokens, device="cuda", dtype=torch.int64)[
+                        :, None
+                    ]
+                    safe_ids = ref_ids.clamp(min=0)
+                    cnt = logical_count[safe_ids].to(torch.int64)
+                    slot = torch.where(
+                        cnt > 1, (ep_rank + tok_idx * 23333) % cnt, 0
+                    )
+                    ref_phys = to_phys_i64[safe_ids, slot].masked_fill(
+                        ~valid_mask[:, None], -1
+                    )
+
+                    phys_maps = (
+                        (to_phys_i32, to_phys_i64)
+                        if tokens <= 1024
+                        else (to_phys_i32,)
+                    )
+                    for to_phys in phys_maps:
+                        actual = bf16_mega_gate(
+                            x,
+                            weight,
+                            top_k,
+                            routed_scaling_factor=1.5,
+                            ep_rank=ep_rank,
+                            bias=bias,
+                            image_bias=image_bias,
+                            image_token_mask=image_mask,
+                            valid_token_mask=valid_mask,
+                            to_physical_map=to_phys,
+                            logical_count=logical_count,
+                        )
+                        self._assert_routes_close(actual, (ref_w, ref_phys))
+
 
 if __name__ == "__main__":
     unittest.main()

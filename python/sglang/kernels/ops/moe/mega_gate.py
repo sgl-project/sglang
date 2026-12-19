@@ -17,8 +17,12 @@ from sglang.srt.environ import envs
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_MAX_TOKENS, _NUM_EXPERTS, _HIDDEN_SIZE = 192, 384, 5120
+_LOW_M_MAX_TOKENS, _MAX_TOKENS, _HIDDEN_SIZE = 192, 1024, 5120
+_SUPPORTED_EXPERTS = (128, 384)
+_DEFAULT_WORKSPACE_ELEMS = 1024 * 6 * 384
+_SCORE_BARRIER_ELEMS = 32 * 16
 _LOGITS_CACHE: dict[int, torch.Tensor] = {}
+_BARRIER_CACHE: dict[int, torch.Tensor] = {}
 
 
 @cache_once
@@ -34,21 +38,60 @@ def _jit_sm103_fast_mega_gate() -> Module:
     )
 
 
-def _get_logits_buffer(device: torch.device, num_tokens: int) -> torch.Tensor:
+def _umma_splits(num_experts: int, num_tokens: int) -> int:
+    if num_experts == 384:
+        if num_tokens <= 384:
+            return 8
+        if num_tokens <= 512:
+            return 6
+        if num_tokens <= 768:
+            return 8
+        if num_tokens <= 960:
+            return 5
+        return 6
+    if num_tokens <= 512:
+        return 10
+    return 16
+
+
+def _get_logits_workspace(
+    device: torch.device, num_tokens: int, num_experts: int, is_low_m: bool
+) -> torch.Tensor:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    need = (
+        num_tokens * num_experts
+        if is_low_m
+        else num_tokens * _umma_splits(num_experts, num_tokens) * num_experts
+    )
     buf = _LOGITS_CACHE.get(dev_idx)
-    if buf is None or buf.shape[0] < num_tokens:
+    if buf is None or buf.numel() < need:
         capturing = torch.cuda.is_current_stream_capturing()
-        rows = num_tokens if capturing else max(num_tokens, _MAX_TOKENS)
-        new_buf = torch.empty((rows, _NUM_EXPERTS), dtype=torch.float32, device=device)
+        elems = need if capturing else max(need, _DEFAULT_WORKSPACE_ELEMS)
+        new_buf = torch.empty((elems,), dtype=torch.float32, device=device)
         if capturing:
-            return new_buf
+            return new_buf.view(num_tokens, num_experts) if is_low_m else new_buf
         buf = _LOGITS_CACHE[dev_idx] = new_buf
-    return buf[:num_tokens]
+    view = buf[:need]
+    return view.view(num_tokens, num_experts) if is_low_m else view
+
+
+def _get_score_barriers(device: torch.device) -> torch.Tensor:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _BARRIER_CACHE.get(dev_idx)
+    if buf is None:
+        new_buf = torch.zeros(
+            (_SCORE_BARRIER_ELEMS,), dtype=torch.int64, device=device
+        )
+        if torch.cuda.is_current_stream_capturing():
+            return new_buf
+        buf = _BARRIER_CACHE[dev_idx] = new_buf
+    return buf
 
 
 def _as_contig_fp32(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    if t is not None and (t.dtype != torch.float32 or not t.is_contiguous()):
+    if t is not None and (
+        t.dtype != torch.float32 or not t.is_contiguous() or t.data_ptr() % 16 != 0
+    ):
         return t.float().contiguous()
     return t
 
@@ -96,13 +139,15 @@ def bf16_mega_gate(
     else:
         ids, weights = out
 
-    dev, e, pm = hidden_states.device, _NUM_EXPERTS, to_physical_map
+    dev, pm = hidden_states.device, to_physical_map
+    e = weight.shape[0] if weight.dim() == 2 else 0
     if (
         envs.SGLANG_OPT_SM103_FAST_MEGA_GATE.get()
         and current_arch().is_sm(10, 3)
         and hash_topk_ids is None
         and ep_rank >= 0
-        and top_k in (6, 8)
+        and e in _SUPPORTED_EXPERTS
+        and top_k in ((6, 8) if e == 384 else (3, 6, 8))
         and hidden_states.is_cuda
         and hidden_states.dim() == 2
         and 0 < (m := hidden_states.shape[0]) <= _MAX_TOKENS
@@ -123,12 +168,15 @@ def bf16_mega_gate(
         )
         and _ok(pm, dev, (e, -1), (torch.int32, torch.int64))
     ):
-        logits = _get_logits_buffer(dev, m)
+        is_low_m = e == 384 and m <= _LOW_M_MAX_TOKENS
+        logits = _get_logits_workspace(dev, m, e, is_low_m)
+        score_barriers = None if is_low_m else _get_score_barriers(dev)
         with device_guard(hidden_states):
             _jit_sm103_fast_mega_gate().run(
                 hidden_states,
                 weight,
                 logits,
+                score_barriers,
                 _as_contig_fp32(bias),
                 _as_contig_fp32(image_bias),
                 image_token_mask,
