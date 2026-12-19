@@ -10,7 +10,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import _parse_finite_float, get_schema_properties
 
 TOOL_CALL_BEGIN = "<tool_call>"
 TOOL_CALL_END = "</tool_call>"
@@ -66,19 +66,23 @@ def _convert_value(value: str, param_type: str) -> Any:
         if normalized_type in {"integer", "int"}:
             return int(value)
         if normalized_type in {"number", "float"}:
-            number = float(value)
+            number = _parse_finite_float(value)
             return int(number) if number.is_integer() else number
         if normalized_type in {"boolean", "bool"}:
             normalized_value = value.strip().lower()
             if normalized_value not in {"true", "1", "false", "0"}:
                 raise ValueError(f"invalid boolean: {value}")
             return normalized_value in {"true", "1"}
-        return json.loads(value)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return value
+    except (TypeError, ValueError):
+        pass
+
+    # The JSON fallback also handles nested values and failed scalar conversions.
+    try:
+        return json.loads(
+            value, parse_constant=_parse_finite_float, parse_float=_parse_finite_float
+        )
+    except (TypeError, ValueError):
+        return value
 
 
 def _parse_tool_call_xml(tool_xml: str, tools: list[Tool]) -> _Spark2_5ToolCall | None:
