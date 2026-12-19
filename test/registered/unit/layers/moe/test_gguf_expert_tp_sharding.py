@@ -62,8 +62,11 @@ class TestGgufExpertTpSharding(CustomTestCase):
     def test_down_shard_that_splits_a_quant_block_is_rejected(self):
         """Three blocks cannot split across two ranks without cutting a block in half."""
         three_blocks = quantize(np.ones((4, 3 * _Q8_0_BLOCK), dtype=np.float32), _Q8_0)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as ctx:
             _load_local_shard(weight=three_blocks, shard_id="w2", tp_size=2, tp_rank=0)
+        message = str(ctx.exception)
+        self.assertIn("3 Q8_0 blocks of 32 values", message)
+        self.assertIn("split it evenly: [1, 3]", message)
 
     def test_f16_down_projection_shards_elements(self):
         down = self.down.astype(np.float16)

@@ -177,6 +177,7 @@ def _shard_gguf_expert_weight(
 ) -> torch.Tensor:
     # A GGUF expert is [out_features, packed in_features bytes]. Gate/up are
     # column-parallel and shard rows; down is row-parallel and shards the packed axis.
+    block_size = 1
     if shard_id == "w2":
         from gguf import GGML_QUANT_SIZES
 
@@ -190,11 +191,64 @@ def _shard_gguf_expert_weight(
     full_size = loaded_weight.size(shard_dim)
     if full_size % (tp_size * align) != 0:
         raise ValueError(
-            f"GGUF expert {shard_id} with shape {tuple(loaded_weight.shape)} cannot "
-            f"be split into {tp_size} TP shards of whole quant blocks."
+            _gguf_expert_split_error(
+                shard_id=shard_id,
+                shape=tuple(loaded_weight.shape),
+                num_units=full_size // align,
+                block_size=block_size,
+                w2_weight_type=w2_weight_type,
+                tp_size=tp_size,
+            )
         )
     shard_size = full_size // tp_size
     return loaded_weight.narrow(shard_dim, tp_rank * shard_size, shard_size).clone()
+
+
+# Arbitrary cap on the TP sizes the split error suggests.
+_MAX_SUGGESTED_TP_SIZE = 64
+# Block size of the legacy GGUF quants (Q4_0, Q5_0, Q8_0), per GGML_QUANT_SIZES.
+_SMALL_GGUF_BLOCK_SIZE = 32
+
+
+def _gguf_expert_split_error(
+    *,
+    shard_id: str,
+    shape: tuple,
+    num_units: int,
+    block_size: int,
+    w2_weight_type: Optional[int],
+    tp_size: int,
+) -> str:
+    """Explain why a GGUF expert cannot split across ``tp_size`` ranks and which sizes can."""
+    valid_tp_sizes = [
+        size
+        for size in range(1, min(num_units, _MAX_SUGGESTED_TP_SIZE) + 1)
+        if num_units % size == 0
+    ]
+    if shard_id == "w2" and block_size > 1:
+        from gguf import GGMLQuantizationType
+
+        quant_name = GGMLQuantizationType(w2_weight_type).name
+        what = (
+            f"{num_units} {quant_name} blocks of {block_size} values along the "
+            "split axis, and a block cannot be cut between GPUs"
+        )
+        if block_size > _SMALL_GGUF_BLOCK_SIZE:
+            alternative = (
+                ", or a GGUF file whose experts use a smaller-block quantization "
+                "(Q4_0, Q5_0 and Q8_0 pack 32 values per block)"
+            )
+        else:
+            alternative = ""
+    else:
+        what = f"{num_units} indivisible slices along the split axis"
+        alternative = ""
+    return (
+        f"Cannot split GGUF expert {shard_id} with shape {shape} across "
+        f"tensor-parallel size {tp_size}: it holds {what}. Tensor-parallel sizes "
+        f"that split it evenly: {valid_tp_sizes} (other layers may rule some out). "
+        f"Use one of those{alternative}."
+    )
 
 
 def _weight_layout_method(layer):
