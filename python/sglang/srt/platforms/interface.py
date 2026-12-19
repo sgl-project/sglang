@@ -127,6 +127,39 @@ class SRTPlatform(DeviceMixin):
     # Subsystem factory methods
     # ------------------------------------------------------------------
 
+    def create_torch_profiler(
+        self, *, activities, output_dir: str, graph_capture: bool, **options
+    ):
+        import torch
+
+        return torch.profiler.profile(activities=activities, **options)
+
+    def stop_torch_profiler(self, profiler, *, graph_capture: bool, export: bool):
+        profiler.stop()
+
+    def export_torch_profiler_trace(self, profiler, path: str):
+        profiler.export_chrome_trace(path)
+
+    def get_vendor_profiler(self, activity: str, context):
+        """Build an optional vendor profiler, with no work until start().
+
+        The profiler owns its artifacts and implements stop(export=...) so
+        rollback can release vendor resources without exporting a trace.
+        Set `replaces_torch_profiler = True` on the returned profiler when it
+        must run in place of the Torch collector.
+        Return a `NativeProfile` for a platform's external profiler window
+        when it must bracket and coordinate the other collectors.
+        """
+        return None
+
+    def get_graph_capture_profile_config(self):
+        """Return graph-specific trace and snapshot options."""
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig()
+
     def get_default_attention_backend(self) -> str:
         """Return the default attention backend name for this platform."""
         raise NotImplementedError

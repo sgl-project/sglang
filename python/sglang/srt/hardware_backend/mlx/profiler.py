@@ -119,19 +119,16 @@ class MetalTorchProfiler:
         if not result.success:
             raise RuntimeError(result.message)
         if self.torch_profiler is not None:
-            try:
-                self.torch_profiler.start()
-            except Exception:
-                self.metal_profiler.stop()
-                raise
+            self.torch_profiler.start()
 
     def stop(self):
+        if self.metal_profiler is None:
+            return
         try:
             if self.torch_profiler is not None:
                 self.torch_profiler.stop()
         finally:
-            if self.metal_profiler is not None:
-                self.metal_profiler.stop()
+            self.metal_profiler.stop()
 
     def export_chrome_trace(self, path: str):
         if self.torch_profiler is not None:
@@ -149,73 +146,13 @@ class MetalTorchProfiler:
             logger.info("Metal trace saved to: %s", final_path)
 
 
-def apply_metal_profiler_patches() -> None:
-    if getattr(torch.profiler.profile, "_sglang_metal_patched", False):
-        return
-
-    original_profile = torch.profiler.profile
-
-    def profile(*args, **kwargs):
-        activities = _get_activities(args, kwargs)
-        if not _has_cuda_activity(activities):
-            return original_profile(*args, **kwargs)
-
-        if use_mlx():
-            return MetalTorchProfiler(
-                start_metal_capture=MetalCaptureProfiler.start_mlx
-            )
-
-        torch_activities = [
-            activity for activity in activities if not _is_cuda_activity(activity)
-        ]
-        torch_profiler = None
-        if torch_activities:
-            patched_args, patched_kwargs = _replace_activities(
-                args, kwargs, torch_activities
-            )
-            torch_profiler = original_profile(*patched_args, **patched_kwargs)
-
-        return MetalTorchProfiler(
-            start_metal_capture=MetalCaptureProfiler.start_mps,
-            torch_profiler=torch_profiler,
-        )
-
-    profile._sglang_metal_patched = True
-    profile._sglang_original_profile = original_profile
-    torch.profiler.profile = profile
-
-
-def _get_activities(args, kwargs):
-    if "activities" in kwargs:
-        return kwargs["activities"]
-    if args:
-        return args[0]
-    return None
-
-
-def _replace_activities(args, kwargs, activities):
-    kwargs = dict(kwargs)
-    if "activities" in kwargs:
-        kwargs["activities"] = activities
-        return args, kwargs
-
-    if args:
-        args = list(args)
-        args[0] = activities
-        return tuple(args), kwargs
-
-    kwargs["activities"] = activities
-    return args, kwargs
-
-
-def _has_cuda_activity(activities) -> bool:
-    if activities is None:
-        return False
-    return any(_is_cuda_activity(activity) for activity in activities)
-
-
-def _is_cuda_activity(activity) -> bool:
-    return activity == torch.profiler.ProfilerActivity.CUDA
+def create_metal_torch_profiler(cpu_profiler_factory=None) -> MetalTorchProfiler:
+    if use_mlx():
+        return MetalTorchProfiler(start_metal_capture=MetalCaptureProfiler.start_mlx)
+    return MetalTorchProfiler(
+        start_metal_capture=MetalCaptureProfiler.start_mps,
+        torch_profiler=cpu_profiler_factory() if cpu_profiler_factory else None,
+    )
 
 
 def _new_temp_gputrace_path() -> Path:

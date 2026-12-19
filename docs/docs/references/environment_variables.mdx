@@ -270,7 +270,6 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_TRACE_ASYNC` | Enable async tracing: span creation is offloaded to a dedicated exporter process via ZMQ, reducing OTel overhead on the inference hot path | `false` |
 | `SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD` | Number of buffered trace operations before an automatic flush to the exporter process | `100` |
 | `SGLANG_ENABLE_REQUEST_TRACE_LEVEL` | Let a request set its own trace level through the `sglang-trace-level` entry of its `tracestate` header; ignored while the global trace level is 0 | `false` |
-| `SGLANG_PROFILE_V2` | Use the v2 profiler implementation. | `false` |
 | `SGLANG_DETECT_SLOW_RANK` | Detect and report ranks that fall behind during collective ops. | `false` |
 | `SGLANG_ENABLE_RANK_CONSENSUS_CHECKER` | Check for PP/TP-rank divergence.  Kill the server when divergence occurs.  Helpful for trouble-shooting server hangs issues. | `False` |
 | `SGLANG_FORCE_SHUTDOWN` | Force an immediate process-group shutdown on exit. | `false` |

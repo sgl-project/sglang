@@ -79,7 +79,7 @@ class ServerEndpointArgs(OptionGroup):
 @dataclasses.dataclass
 class ServerProfileArgs(OptionGroup):
     profile: bool = False
-    profile_activities: Tuple[str, ...] = ("CPU", "GPU")
+    profile_activities: Optional[Tuple[str, ...]] = None
     profile_start_step: Optional[int] = None
     profile_steps: Optional[int] = None
     profile_by_stage: bool = False
@@ -98,11 +98,11 @@ class ServerProfileArgs(OptionGroup):
             "--profile-activities",
             type=str,
             nargs="+",
-            default=list(cls.profile_activities),
+            default=cls.profile_activities,
             # MEM is a server-side memory snapshot, not a profiler activity.
             choices=[*PROFILE_ACTIVITIES, "MEM"],
             help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, ROCPROF, MEM "
-            "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
+            "(MEM dumps an allocator snapshot). By default, the server chooses.",
         )
         parser.add_argument(
             "--profile-start-step",

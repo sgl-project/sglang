@@ -60,7 +60,7 @@ def _make_scheduler(schedule):
     scheduler.scripted_scheduler_hook = SimpleNamespace(
         on_run_batch=Mock(side_effect=_BeforeModelForward)
     )
-    scheduler.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
+    scheduler.profiler_manager = SimpleNamespace(step=Mock())
     scheduler.total_prefill_busy_us = 0
     scheduler.total_prefill_uncached_tokens = 0
     scheduler.total_prefill_steps = 0

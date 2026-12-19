@@ -252,238 +252,132 @@ class TestRoctxProfiler(CustomTestCase):
                 model_batch._should_profile_rank(True, ("CUDA_PROFILER",), 1)
             )
 
-    def test_v2_profile_manager_validates_upfront_and_brackets_one_step_without_dup(
-        self,
-    ):
-        from sglang.srt.model_executor.forward_mode import ForwardMode
+    def _make_serving_manager(self):
+        from sglang.srt import platforms
         from sglang.srt.observability import profile_utils
+        from sglang.srt.platforms.rocm import RocmSRTPlatform
+        from sglang.srt.runtime_context import get_parallel
 
-        fake_device = SimpleNamespace(gpu_id=1, base_gpu_id=0)
-        with patch.object(profile_utils, "get_device", return_value=fake_device):
-            manager = profile_utils.ProfileManager(cpu_group=None)
+        self.enterContext(
+            patch.object(platforms, "_current_platform", RocmSRTPlatform())
+        )
+        self.enterContext(
+            patch.object(
+                profile_utils,
+                "get_device",
+                return_value=SimpleNamespace(gpu_id=1, base_gpu_id=0),
+            )
+        )
+        self.enterContext(
+            get_parallel().override(tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1)
+        )
+        self.forward_ct = 0
+        return profile_utils.ProfileManager(
+            cpu_group=None, get_forward_ct=lambda: self.forward_ct
+        )
 
-        # Missing ROCTx fails immediately at configure() and leaves no pending trigger.
+    def test_serving_manager_validates_upfront_and_brackets_one_step_without_dup(self):
+        from sglang.srt.managers.io_struct import ProfileReq
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        manager = self._make_serving_manager()
+        request = ProfileReq(
+            start_step=1,
+            num_steps=1,
+            profile_by_stage=True,
+            profile_stages=["decode"],
+            activities=["CUDA_PROFILER", "ROCPROF"],
+        )
         with (
             patch.object(
-                roctx_profiler,
-                "_roctx_library_candidates",
-                return_value=["missing.so"],
+                roctx_profiler, "_roctx_library_candidates", return_value=["missing.so"]
             ),
             patch.object(roctx_profiler.ctypes, "CDLL", side_effect=OSError("missing")),
         ):
-            res = manager.configure(
-                output_dir="/tmp",
-                start_step=None,
-                num_steps=1,
-                activities=["ROCPROF"],
-                with_stack=False,
-                record_shapes=False,
-                profile_by_stage=True,
-                profile_id="test",
-                merge_profiles=False,
-                profile_prefix="",
-            )
-        self.assertFalse(res.success)
-        self.assertIn("roctxProfilerResume/roctxProfilerPause", res.message)
-        manager.step(ForwardMode.DECODE)  # safe no-op
+            result = manager.handle_request(request)
+        self.assertFalse(result.success)
+        self.assertIn("roctxProfilerResume/roctxProfilerPause", result.message)
+        self.assertIsNone(manager.request)
 
-        # On HIP, ["CUDA_PROFILER", "ROCPROF"] invokes ROCTx exactly once per boundary.
         fake_lib = _FakeRoctxLib()
-        with (
-            patch.object(profile_utils, "is_hip", return_value=True),
-            patch.object(roctx_profiler, "is_hip", return_value=True),
-            patch.object(roctx_profiler, "_load_roctx_lib", return_value=fake_lib),
-        ):
-            res = manager.configure(
-                output_dir="/tmp",
-                start_step=None,
-                num_steps=1,
-                activities=["CUDA_PROFILER", "ROCPROF"],
-                with_stack=False,
-                record_shapes=False,
-                profile_by_stage=True,
-                profile_id="test",
-                merge_profiles=False,
-                profile_prefix="",
-                profile_stages=["decode"],
-            )
-            self.assertTrue(res.success)
-            manager.step(ForwardMode.DECODE)  # starts
+        with patch.object(roctx_profiler, "_load_roctx_lib", return_value=fake_lib):
+            result = manager.handle_request(request)
+            self.assertTrue(result.success, result.message)
+            self.forward_ct += 1
+            manager.step(ForwardMode.DECODE, lambda: 1)
             self.assertEqual(fake_lib.calls, [("resume", 0)])
-            manager.step(ForwardMode.DECODE)  # counts 1 step (still inside region)
-            self.assertEqual(fake_lib.calls, [("resume", 0)])
-            manager.step(ForwardMode.DECODE)  # exceeds num_steps=1 -> pauses
+            self.forward_ct += 1
+            manager.step(ForwardMode.DECODE, lambda: 1)
             self.assertEqual(fake_lib.calls, [("resume", 0), ("pause", 0)])
 
-    def test_scheduler_profiler_manager_error_propagation_and_group_agreement(self):
+    def test_serving_manager_error_propagation_and_group_agreement(self):
+        import torch
+
         from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
-        from sglang.srt.managers.scheduler_components import profiler_manager
+        from sglang.srt.runtime_context import get_parallel
 
-        fake_group = SimpleNamespace(cpu_group=None)
-        fake_device = SimpleNamespace(gpu_id=0, base_gpu_id=0)
-
+        manager = self._make_serving_manager()
+        bad_resume = _FakeRoctxLib(resume_rc=1)
         with (
-            patch.object(
-                profiler_manager.envs.SGLANG_PROFILE_V2, "get", return_value=False
-            ),
-            patch.object(profiler_manager, "get_dp_tp_group", return_value=fake_group),
-            patch.object(profiler_manager, "get_device", return_value=fake_device),
-            profiler_manager.get_parallel().override(pp_size=1),
+            patch.object(roctx_profiler, "_load_roctx_lib", return_value=bad_resume),
+            patch.object(torch.cuda.memory, "_record_memory_history") as record_memory,
         ):
-            mgr = profiler_manager.SchedulerProfilerManager(get_forward_ct=lambda: 0)
+            result = manager.handle_request(ProfileReq(activities=["MEM", "ROCPROF"]))
+        self.assertFalse(result.success)
+        self.assertIn("status 1", result.message)
+        record_memory.assert_not_called()
+        self.assertIsNone(manager.profiler)
 
-            # 1. Deferred start_step with missing ROCTx fails upfront without arming state.
-            with (
-                patch.object(
-                    roctx_profiler,
-                    "_roctx_library_candidates",
-                    return_value=["missing.so"],
-                ),
-                patch.object(
-                    roctx_profiler.ctypes, "CDLL", side_effect=OSError("missing")
-                ),
-            ):
-                res = mgr._profile(
-                    ProfileReq(
-                        req_type=ProfileReqType.START_PROFILE,
-                        output_dir="/tmp",
-                        start_step=3,
-                        num_steps=2,
-                        activities=["ROCPROF"],
-                        profile_id="p1",
+        for failures in (
+            [None, "peer resume failed"],
+            [None, None, "peer Torch startup failed"],
+        ):
+            with self.subTest(failures=failures):
+                fake_lib = _FakeRoctxLib()
+                with (
+                    patch.object(
+                        roctx_profiler, "_load_roctx_lib", return_value=fake_lib
+                    ),
+                    patch.object(
+                        roctx_profiler, "gather_group_error", side_effect=failures
+                    ),
+                    patch.object(torch.profiler, "profile") as torch_profile,
+                    patch.object(torch.distributed, "barrier") as barrier,
+                ):
+                    result = manager.handle_request(
+                        ProfileReq(activities=["CPU", "ROCPROF"])
                     )
-                )
-            self.assertFalse(res.success)
-            self.assertIsNone(mgr.profiler_start_forward_ct)
-            self.assertFalse(mgr.profile_in_progress)
+                self.assertFalse(result.success)
+                self.assertEqual(result.message, failures[-1])
+                self.assertEqual(fake_lib.calls, [("resume", 0), ("pause", 0)])
+                if len(failures) == 2:
+                    torch_profile.assert_not_called()
+                else:
+                    torch_profile.return_value.stop.assert_called_once()
+                    torch_profile.return_value.export_chrome_trace.assert_not_called()
+                barrier.assert_not_called()
+                self.assertIsNone(manager.profiler)
 
-            # 2. Combined ["MEM", "ROCPROF"] with failing resume never enables memory history.
-            bad_resume_lib = _FakeRoctxLib(resume_rc=1)
-            with (
-                patch.object(
-                    roctx_profiler, "_load_roctx_lib", return_value=bad_resume_lib
-                ),
-                patch.object(
-                    profiler_manager.torch.cuda.memory, "_record_memory_history"
-                ) as mock_mem,
-            ):
-                res = mgr._profile(
-                    ProfileReq(
-                        req_type=ProfileReqType.START_PROFILE,
-                        output_dir="/tmp",
-                        activities=["MEM", "ROCPROF"],
-                        profile_id="p2",
+        bad_pause = _FakeRoctxLib(pause_rc=3)
+        with patch.object(roctx_profiler, "_load_roctx_lib", return_value=bad_pause):
+            result = manager.handle_request(ProfileReq(activities=["ROCPROF"]))
+            self.assertTrue(result.success, result.message)
+            result = manager.handle_request(
+                ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
+            )
+        self.assertFalse(result.success)
+        self.assertIn("status 3", result.message)
+        self.assertIsNone(manager.profiler)
+
+        with get_parallel().override(pp_size=2, pp_rank=0):
+            for activity in ("ROCPROF", "CUDA_PROFILER"):
+                with self.subTest(activity=activity):
+                    result = manager.handle_request(
+                        ProfileReq(start_step=3, activities=[activity])
                     )
-                )
-            self.assertFalse(res.success)
-            self.assertIn("status 1", res.message)
-            mock_mem.assert_not_called()
-            self.assertFalse(mgr.profile_in_progress)
-
-            # 3. Peer rank failure in ["CPU", "ROCPROF"] unwinds local ROCTx and skips torch.profiler.
-            ok_lib = _FakeRoctxLib()
-            with (
-                patch.object(roctx_profiler, "_load_roctx_lib", return_value=ok_lib),
-                patch.object(
-                    profiler_manager,
-                    "gather_group_error",
-                    return_value="peer rank failed",
-                ),
-                patch.object(
-                    profiler_manager.torch.profiler, "profile"
-                ) as mock_torch_prof,
-            ):
-                res = mgr._profile(
-                    ProfileReq(
-                        req_type=ProfileReqType.START_PROFILE,
-                        output_dir="/tmp",
-                        activities=["CPU", "ROCPROF"],
-                        profile_id="p3",
-                    )
-                )
-            self.assertFalse(res.success)
-            self.assertEqual(res.message, "peer rank failed")
-            self.assertEqual(ok_lib.calls, [("resume", 0), ("pause", 0)])
-            mock_torch_prof.assert_not_called()
-            self.assertFalse(mgr.profile_in_progress)
-
-            # 4. Non-zero pause rc on /stop_profile still clears state and reports failure.
-            bad_pause_lib = _FakeRoctxLib(resume_rc=0, pause_rc=3)
-            with patch.object(
-                roctx_profiler, "_load_roctx_lib", return_value=bad_pause_lib
-            ):
-                start_res = mgr._profile(
-                    ProfileReq(
-                        req_type=ProfileReqType.START_PROFILE,
-                        output_dir="/tmp",
-                        activities=["ROCPROF"],
-                        profile_id="p4",
-                    )
-                )
-                self.assertTrue(start_res.success)
-                self.assertTrue(mgr.profile_in_progress)
-
-                stop_res = mgr._profile(
-                    ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
-                )
-            self.assertFalse(stop_res.success)
-            self.assertIn("status 3", stop_res.message)
-            self.assertFalse(mgr.profile_in_progress)
-            self.assertIsNone(mgr._native_profiler_active)
-
-            # A peer can fail Torch startup after both ranks have resumed ROCTx.
-            ok_lib.calls.clear()
-            with (
-                patch.object(roctx_profiler, "_load_roctx_lib", return_value=ok_lib),
-                patch.object(
-                    profiler_manager,
-                    "gather_group_error",
-                    side_effect=[None, "peer Torch startup failed"],
-                ),
-                patch.object(
-                    profiler_manager.torch.profiler, "profile"
-                ) as mock_torch_prof,
-                patch.object(profiler_manager.torch.distributed, "barrier") as barrier,
-            ):
-                res = mgr._profile(
-                    ProfileReq(
-                        req_type=ProfileReqType.START_PROFILE,
-                        output_dir="/tmp",
-                        activities=["CPU", "ROCPROF"],
-                        profile_id="p5",
-                    )
-                )
-            self.assertFalse(res.success)
-            self.assertEqual(res.message, "peer Torch startup failed")
-            self.assertEqual(ok_lib.calls, [("resume", 0), ("pause", 0)])
-            mock_torch_prof.return_value.stop.assert_called_once()
-            mock_torch_prof.return_value.export_chrome_trace.assert_not_called()
-            barrier.assert_not_called()
-            self.assertFalse(mgr.profile_in_progress)
-            self.assertIsNone(mgr.torch_profiler)
-
-            # Stage 0 must reject ROCTx even when its local library is available.
-            with (
-                profiler_manager.get_parallel().override(pp_size=2),
-                patch.object(roctx_profiler, "is_hip", return_value=True),
-                patch.object(roctx_profiler, "_load_roctx_lib", return_value=ok_lib),
-            ):
-                for activity in ("ROCPROF", "CUDA_PROFILER"):
-                    with self.subTest(activity=activity):
-                        res = mgr._profile(
-                            ProfileReq(
-                                req_type=ProfileReqType.START_PROFILE,
-                                output_dir="/tmp",
-                                start_step=3,
-                                num_steps=2,
-                                activities=[activity],
-                                profile_id="p6",
-                            )
-                        )
-                        self.assertFalse(res.success)
-                        self.assertIn("pipeline parallel size 1", res.message)
-                        self.assertIsNone(mgr.profiler_start_forward_ct)
-            self.assertFalse(mgr.profile_in_progress)
+                    self.assertFalse(result.success)
+                    self.assertIn("pipeline parallel size 1", result.message)
+                    self.assertIsNone(manager.request)
 
 
 if __name__ == "__main__":

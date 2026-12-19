@@ -836,13 +836,14 @@ async def async_request_profile(
                 output_dir = str(output_dir)
 
                 body = {
-                    "activities": list(args.profile_activities),
                     "num_steps": num_steps,
                     "profile_by_stage": profile_by_stage,
                     "profile_stages": args.profile_stages,
                     "output_dir": output_dir,
                     "profile_prefix": args.profile_prefix,
                 }
+                if args.profile_activities is not None:
+                    body["activities"] = list(args.profile_activities)
             else:
                 # stop_profile doesn't need any parameters
                 body = {}
