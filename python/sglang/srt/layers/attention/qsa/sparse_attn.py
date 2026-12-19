@@ -10,6 +10,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_gfx95_supported
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -791,6 +792,17 @@ def _resolve_prefill_slots(
     tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
 
 
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)
+
+
+def _paged_prefill_config(total_q: int, k_cache: torch.Tensor):
+    block_n, warps, stages = _get_best_config(total_q)
+    if k_cache.dtype in _FP8_DTYPES and is_gfx95_supported():
+        # Measured on MI355X: two stages over 1-byte K/V gathers run 3.5-3.9x slower.
+        stages = 1
+    return block_n, warps, stages
+
+
 def sparse_gqa_paged_prefill_triton(
     q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
 ):
@@ -835,7 +847,7 @@ def sparse_gqa_paged_prefill_triton(
         num_warps=4,
     )
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _paged_prefill_config(total_q, k_cache)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
