@@ -314,6 +314,7 @@ def _padded_batch_layout(
 
     Returns ``(padded_cu_seqlens, seq_lens)``: each image's offset in the padded
     rows and its real length, both int32 on the device and without a host sync.
+    Pass prepared ``seq_lens`` to reuse them instead of recomputing them.
     Returns None for packed batches (``bsz == 1``) and for the uniform offsets
     from ``_get_cu_seqlens_for_shape`` (e.g. InternVL's equal-length tiles),
     which already match the padded layout.
@@ -899,9 +900,13 @@ class VisionFlash4Attention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
+        padded = None
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
             # a runner keep passing tensors even when the graph env var is set.
@@ -910,10 +915,22 @@ class VisionFlash4Attention(nn.Module):
         else:
             cu_seqlens_gpu = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
             cu_seqlens_gpu = cu_seqlens_gpu.to(dtype=torch.int32).to(q.device)
-            max_seqlen = resolve_precomputed_max_seqlen(
-                cu_seqlens_gpu, kwargs.get("max_seqlen")
-            )
+            if cu_seqlens is not None:
+                padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            if padded is None:
+                max_seqlen = resolve_precomputed_max_seqlen(
+                    cu_seqlens_gpu, kwargs.get("max_seqlen")
+                )
 
+        fa_kwargs = {}
+        if padded is not None:
+            # Padded offsets plus the real lengths in seqused_q/k: the kernel
+            # skips the padding rows and leaves `out` untouched there.
+            cu_seqlens_gpu, seq_lens = padded
+            max_seqlen = seq_len
+            fa_kwargs.update(
+                seqused_q=seq_lens, seqused_k=seq_lens, out=torch.zeros_like(q)
+            )
         output = flash_attn_func(
             q,
             k,
@@ -924,7 +941,14 @@ class VisionFlash4Attention(nn.Module):
             max_seqlen_k=max_seqlen,
             softmax_scale=softmax_scale,
             ver=4,
+            **fa_kwargs,
         )
+
+        if padded is not None and output.data_ptr() != fa_kwargs["out"].data_ptr():
+            # A kernel without `out` allocated its own output, whose padding
+            # rows were never written.
+            pad = torch.arange(seq_len, device=q.device) >= seq_lens.unsqueeze(1)
+            output.unflatten(0, (bsz, seq_len)).masked_fill_(pad[:, :, None, None], 0)
 
         return output
 

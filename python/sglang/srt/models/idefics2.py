@@ -28,6 +28,7 @@ from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
+    _get_cu_seqlens_for_shape,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.conv import Conv2dLayer
@@ -317,10 +318,10 @@ class Idefics2VisionTransformer(nn.Module):
         if tgt_sizes is not None:
             seqlen = tgt_sizes[:, 0] * tgt_sizes[:, 1]
         elif input_embeds is not None:
-            seqlen = torch.full(
-                size=(input_embeds.shape[0],),
-                fill_value=input_embeds.shape[1],
-                dtype=torch.int32,
+            # Equal-length crops: the cached uniform offsets keep the packed path.
+            return _get_cu_seqlens_for_shape(
+                input_embeds.shape[0],
+                input_embeds.shape[1],
                 device=input_embeds.device,
             )
         else:
