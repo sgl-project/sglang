@@ -532,6 +532,11 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
 
     def _simulate(self, config: BenchmarkConfig, dataset: BaseDataset) -> dict:
         """Run both passes over the routed workload."""
+        # Capture the first submitted arrival before Decode rebases its inputs.
+        origin = min(
+            (req.custom_params.get("created_time", 0) for req in dataset),
+            default=0.0,
+        )
         logger.info("PD pass 1/2: %d prefill instance(s)", len(self.prefill_runners))
         prefill_metrics, self.prefill_stats = self._run_pass(
             self.prefill_runners, 0, config, dataset
@@ -567,7 +572,6 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         self.request_stats = self.build_combined_request_stats(decode_dataset)
         # Aggregate metrics start at the first arrival; the stats themselves keep
         # the workload timeline that routing feedback reads.
-        origin = min((stat.created_time for stat in self.request_stats), default=0.0)
         metric_stats = [
             replace(
                 stat, **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS}
@@ -578,6 +582,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
 
         return {
             **combined_metrics,
+            "num_requests": len(dataset),
             "prefill": prefill_metrics,
             "decode": decode_metrics,
             "prefill_rebased": len(decode_requests),

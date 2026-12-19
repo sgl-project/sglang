@@ -641,7 +641,9 @@ the waves were built from. Each request statistic also carries
 `prefill_instance`, `decode_instance`, `kv_xfer_send_s` (summed send time),
 `kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`, and
 `kv_xfer_wave_tokens`. Exported request times stay on the workload's timeline;
-aggregate duration and throughput are measured from the first arrival.
+aggregate duration and throughput are measured from the first submitted arrival
+to the last paired completion. `num_requests` counts the submitted workload,
+even when some requests have no paired record.
 `prefill_rebased` counts requests passed to Decode with a Prefill end time;
 `paired_requests` requires records from both stages. The result reports
 `missing_prefill_request_ids` and `missing_decode_request_ids` separately.
