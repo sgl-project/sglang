@@ -171,6 +171,8 @@ pub struct Bucket {
     pub limits: TokenLimits,
     /// Full sequence capacity, checked against the expected peak when known.
     pub max_context_tokens: Option<u64>,
+    /// Upper bound on the input still to prefill on this bucket's engines; `None` = no bound.
+    pub max_uncached_tokens: Option<u64>,
     /// Optional service estimates used only for bucket ordering.
     pub ttft_ms: Option<u64>,
     pub tokens_per_second: Option<f64>,
@@ -184,6 +186,7 @@ impl Bucket {
             rank: 0,
             limits: TokenLimits::default(),
             max_context_tokens: None,
+            max_uncached_tokens: None,
             ttft_ms: None,
             tokens_per_second: None,
             groups,
@@ -219,9 +222,46 @@ impl Bucket {
         self.limits.min.is_some()
             || self.limits.max.is_some()
             || self.max_context_tokens.is_some()
+            || self.max_uncached_tokens.is_some()
             || groups
                 .iter()
                 .any(|group| group.policy.needs_request_tokens())
+    }
+
+    /// The group that runs this bucket's prompt work: the plain group, or the
+    /// prefill group of a P/D bucket.
+    pub fn first_stage(&self) -> (&EngineGroup, Stage) {
+        match &self.groups {
+            BucketGroups::Plain(group) => (group, Stage::Plain),
+            BucketGroups::Pd { prefill, .. } => (prefill, Stage::Prefill),
+        }
+    }
+
+    /// URLs of the first-stage engines [`Self::pick_engines`] may choose for
+    /// `request`: members not excluded and, in a P/D bucket, only prefills with
+    /// a decode candidate in their version group.
+    pub fn first_stage_urls(
+        &self,
+        workers: &WorkerRegistry,
+        request: &BucketRequest<'_>,
+    ) -> HashSet<String> {
+        let engines = match &self.groups {
+            BucketGroups::Plain(group) => group.candidates(workers, request, Stage::Plain),
+            BucketGroups::Pd { prefill, decode } => paired_prefills(
+                prefill.candidates(workers, request, Stage::Prefill),
+                &decode.candidates(workers, request, Stage::Decode),
+            ),
+        };
+        engines
+            .into_iter()
+            .map(|engine| engine.url.clone())
+            .collect()
+    }
+
+    /// Whether `uncached_tokens` of new prefill work is within `max_uncached_tokens`.
+    pub fn admits_uncached(&self, uncached_tokens: u64) -> bool {
+        self.max_uncached_tokens
+            .is_none_or(|max| uncached_tokens <= max)
     }
 
     /// Readiness uses this bucket's actual membership and pairing constraints.

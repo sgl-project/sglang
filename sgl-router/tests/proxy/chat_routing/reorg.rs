@@ -711,6 +711,95 @@ async fn cache_aware_routes_tokenized_prompt_and_rechecks_the_next_bucket() {
     assert!(owner.captured.lock().unwrap().last_body.is_some());
 }
 
+/// A bounded bucket is tried only while an engine it may choose holds enough of
+/// the prompt; a bucket with no engine up reports the outage (503), not a length
+/// mismatch (400).
+#[tokio::test]
+async fn max_uncached_tokens_gates_on_the_cached_prefix_and_reports_outages_as_503() {
+    use sgl_router::config::AffinityConfig;
+    use sgl_router::policies_reorg::cache_aware::{CacheAwarePolicy, CacheSource};
+    use sgl_router::state::kv_events::{
+        compute_block_hashes, BlockSizeOracle, HashTree, KvWorkerId, RadixTreePrefixProvider,
+    };
+    use sgl_router::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+
+    let owner = MockWorker::start(vec![]).await;
+    let cold = MockWorker::start(vec![]).await;
+    let value = body("hello world");
+    let config = config_for("");
+    let tokenizers = TokenizerRegistry::load_from_config(&config).unwrap();
+    let ids = sgl_router::tokenizer::prompt::request_tokens_for(
+        &tokenizers,
+        &ModelId("tiny".into()),
+        &value,
+    )
+    .unwrap()
+    .ids;
+    assert!(ids.len() > 1, "the prompt must exceed the bound below");
+    let tree = Arc::new(HashTree::new());
+    tree.insert(
+        &KvWorkerId::new(owner.url.clone(), 0),
+        None,
+        &compute_block_hashes(&ids, 1),
+    );
+    let oracle = BlockSizeOracle::new();
+    oracle.try_set(1).unwrap();
+    let source = Arc::new(CacheSource::Local(RadixTreePrefixProvider::new(
+        tree, oracle,
+    )));
+    let table = EngineReportedLoadTable::new();
+    let affinity = AffinityConfig {
+        cache_affinity_min_matched_tokens: Some(1),
+        ..Default::default()
+    };
+    let warm = |id: &str, members: &[&str], rank: u32| {
+        let policy = CacheAwarePolicy::new(source.clone(), table.clone(), affinity.clone());
+        let mut bucket = Bucket::new(
+            id,
+            BucketGroups::Plain(EngineGroup {
+                worker_services: None,
+                worker_ids: Some(members.iter().map(|m| WorkerId((*m).into())).collect()),
+                policy: Arc::new(policy.unwrap()),
+            }),
+        );
+        bucket.max_uncached_tokens = Some(1);
+        bucket.rank = rank;
+        bucket
+    };
+    let workers = [
+        ("owner", Stage::Plain, &owner),
+        ("cold", Stage::Plain, &cold),
+    ];
+
+    // The cold bucket is skipped; the bucket whose engine holds the prompt serves it.
+    let ctx = context(
+        &workers,
+        vec![warm("cold", &["cold"], 0), warm("warm", &["owner"], 1)],
+    );
+    let response = build_router(ctx)
+        .oneshot(request(value.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.into_body().collect().await.unwrap();
+    assert!(owner.captured.lock().unwrap().last_body.is_some());
+    assert!(cold.captured.lock().unwrap().last_body.is_none());
+
+    // Every bucket that fits the length is above its bound: no bucket takes it.
+    let ctx = context(&workers, vec![warm("cold", &["cold"], 0)]);
+    let response = build_router(ctx)
+        .oneshot(request(value.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // No engine up in the bounded bucket: the pick reports it, as without the bound.
+    let ctx = context(&workers, vec![warm("down", &["missing"], 0)]);
+    let response = build_router(ctx).oneshot(request(value)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(cold.captured.lock().unwrap().last_body.is_none());
+}
+
 #[tokio::test]
 async fn default_pd_groups_apply_configured_inflight_admission() {
     use sgl_router::config::PolicyKind;

@@ -3518,6 +3518,7 @@ mod tests {
             json!({"buckets": [{"id": "x", "min_input_tokens": 9, "max_input_tokens": 8, "plain": {}}]}),
             json!({"buckets": [{"id": "x", "min_input_tokens": 9, "max_context_tokens": 8, "plain": {}}]}),
             json!({"buckets": [{"id": "x", "max_context_tokens": 0, "plain": {}}]}),
+            json!({"buckets": [{"id": "x", "max_uncached_tokens": 16, "plain": {"policy": "power_of_two"}}]}),
             json!({"buckets": [{"id": "x", "ttft_ms": 0, "plain": {}}]}),
             json!({"buckets": [{"id": "x", "tokens_per_second": 0.0, "plain": {}}]}),
             json!({"buckets": [{"id": "x", "plain": {"worker_ids": []}}]}),
@@ -3538,6 +3539,55 @@ mod tests {
         ] {
             assert!(build(&bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn reorg_bucket_max_uncached_tokens_needs_a_positive_bound_and_cache_aware() {
+        use crate::buckets_reorg::BucketResolver;
+        use serde_json::json;
+        fn build(buckets: &serde_json::Value) -> Result<BucketResolver> {
+            let file = tempfile::NamedTempFile::new()?;
+            std::fs::write(file.path(), buckets.to_string())?;
+            let config = into_config_owned(with_model(&[
+                "--worker-urls",
+                "http://worker:30000",
+                "--policy",
+                "cache_aware",
+                "--bucket-config",
+                file.path().to_str().unwrap(),
+            ]))?;
+            let state = crate::state::kv_events::KvEventIndex::new();
+            let (resolver, _) =
+                crate::policies_reorg::factory::build_resolver(&config.model, &state, None)?;
+            Ok(resolver)
+        }
+        let resolver = build(&json!({"buckets": [
+            {"id": "warm", "max_uncached_tokens": 4096, "plain": {}},
+            {"id": "long", "rank": 1, "prefill": {}, "decode": {}},
+            {"id": "warm-pd", "rank": 2, "max_uncached_tokens": 8192, "prefill": {}, "decode": {}}
+        ]}))
+        .unwrap();
+        let bounds: Vec<_> = (resolver.buckets.iter())
+            .map(|b| (b.id.as_str(), b.max_uncached_tokens))
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                ("warm", Some(4096)),
+                ("long", None),
+                ("warm-pd", Some(8192))
+            ]
+        );
+        let err = build(&json!({"buckets": [{"id": "x", "max_uncached_tokens": 0, "plain": {}}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be positive"), "{err}");
+        let err = build(&json!({"buckets": [
+            {"id": "x", "max_uncached_tokens": 16, "plain": {"policy": "power_of_two"}}
+        ]}))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs a cache_aware first-stage"), "{err}");
     }
 
     /// The flag reaches `ModelConfig`, and is opt-in: unset leaves the model

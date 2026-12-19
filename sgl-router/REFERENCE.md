@@ -1031,5 +1031,8 @@ change for a launch that passed no `--chat-routing`:
   `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
   `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
 
+For `--route-by-uncached-tokens`, a bucket can set `max_uncached_tokens`
+instead; see Example D in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 `--chat-routing legacy` restores the previous path with all of the above, and
 logs a warning at startup. A later release removes it.

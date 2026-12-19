@@ -119,6 +119,20 @@ impl PrefixMemo {
             .find_map(|(_, cell)| cell.get().cloned().flatten())
     }
 
+    /// `source`'s answer for this request, looked up at most once and shared
+    /// with every policy that reads the same source.
+    pub async fn signal(
+        &self,
+        source: &Arc<CacheSource>,
+        tokens: Option<&[u32]>,
+        namespace: &CacheNamespace,
+    ) -> Result<Signal, PickError> {
+        self.cell(source)
+            .get_or_try_init(|| source.lookup(tokens, namespace))
+            .await
+            .cloned()
+    }
+
     fn cell(&self, source: &Arc<CacheSource>) -> Lookup {
         let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         match cells.iter().find(|(s, _)| Arc::ptr_eq(s, source)) {
@@ -282,6 +296,10 @@ impl CacheAwarePolicy {
 }
 
 impl Policy for CacheAwarePolicy {
+    fn cache_source(&self) -> Option<&Arc<CacheSource>> {
+        Some(&self.source)
+    }
+
     fn supports(&self, stage: Stage) -> bool {
         stage != Stage::Decode
     }
