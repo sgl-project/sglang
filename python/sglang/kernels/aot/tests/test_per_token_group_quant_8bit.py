@@ -189,5 +189,45 @@ def test_int8_oracle_rejects_magnitude_error():
         assert_all_close_or_tiny_diff(a, magnitude_error)
 
 
+def test_ue8m0_exact_exponent_bytes():
+    """UE8M0 scale bytes must match IEEE-754 ceil(log2(max(amax/448, 1e-10))) + 127
+    across scales < 1, == 1, > 1, exact powers of two, and zero groups."""
+    arch_major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
+    if arch_major < 9:
+        pytest.skip("Requires SM90+ for UE8M0 FP8 group quantization")
+
+    # Values chosen so amax / 448 spans < 1 (e.g. 3/448 -> 2^-7 -> byte 120),
+    # exact power-of-two (448 * 2^-4 = 28 -> byte 123, 448 -> byte 127, 896 -> byte 128),
+    # and all-zero (clamped to 1e-10 -> 2^-33 -> byte 94).
+    group_size = 128
+    vals = [3.0, 28.0, 448.0, 896.0, 0.0, 1.0, 100.0, 1000.0]
+    x = torch.zeros((len(vals), group_size), dtype=torch.bfloat16, device="cuda")
+    for i, v in enumerate(vals):
+        x[i, 0] = v
+
+    x_q_ref, x_s_ref = triton_per_token_group_quant_8bit(
+        x=x,
+        masked_m=None,
+        group_size=group_size,
+        eps=1e-10,
+        dst_dtype=torch.float8_e4m3fn,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    x_q_aot, x_s_aot = sglang_per_token_group_quant_8bit(
+        x=x,
+        masked_m=None,
+        group_size=group_size,
+        eps=1e-10,
+        dst_dtype=torch.float8_e4m3fn,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    assert torch.equal(x_s_aot.view(torch.uint8), x_s_ref.view(torch.uint8))
+    assert_all_close_or_tiny_diff(x_q_ref, x_q_aot)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
