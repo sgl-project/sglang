@@ -4496,6 +4496,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             request._response_parser_grammar_start,
                         ),
                         stop_token_ids=request.stop_token_ids,
+                        parallel_tool_calls=request.parallel_tool_calls,
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -4719,6 +4720,7 @@ class OpenAIServingChat(OpenAIServingBase):
         response_parser_prefix: str = "",
         constrained: bool = False,
         stop_token_ids: Sequence[int] | None = None,
+        parallel_tool_calls: bool = True,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -4735,6 +4737,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_choice=tool_choice,
                 prefix=response_parser_prefix,
                 constrained=constrained,
+                parallel_tool_calls=parallel_tool_calls,
             )
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
@@ -5255,6 +5258,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tool_choice=request.tool_choice,
                         prefix=request._response_parser_prefix,
                         constrained=constrained,
+                        parallel_tool_calls=request.parallel_tool_calls,
                     )
                     use_native_parser = probe.owns_tool_format()
                 if use_native_parser:
@@ -5268,6 +5272,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     tokenizer=self.tokenizer_manager.tokenizer,
                     prefix=request._response_parser_prefix,
                     constrained=constrained,
+                    parallel_tool_calls=request.parallel_tool_calls,
                 )
 
         parser = parser_dict[index]
@@ -5442,6 +5447,10 @@ class OpenAIServingChat(OpenAIServingBase):
         if tool_index < 0 or tool_index >= len(detector.streamed_args_for_tool):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
+            return None
+        if isinstance(parser, FunctionCallParser) and parser.drops_tool_call(
+            tool_index
+        ):
             return None
 
         # Get expected vs actual arguments
