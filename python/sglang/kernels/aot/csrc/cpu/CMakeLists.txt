@@ -17,6 +17,7 @@ execute_process(
 message(STATUS ${TORCH_PY_PREFIX})
 list(APPEND CMAKE_PREFIX_PATH ${TORCH_PY_PREFIX}/Torch)
 find_package(Torch REQUIRED)
+find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 include_directories(
     ${TORCH_INCLUDE_DIRS}
@@ -128,7 +129,6 @@ if(MY_ARCH_DIR STREQUAL "x86_64")
         -mamx-tile
         -mamx-bf16
         -mamx-int8
-        -fopenmp
     )
 
     include(CheckCXXSourceCompiles)
@@ -155,12 +155,11 @@ else()
         -O3
         -Wno-unknown-pragmas
         -march=native
-        -fopenmp
     )
 endif()
 
 Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})
-target_link_libraries(common_ops PRIVATE ${TORCH_LIBRARIES} ${NUMA_LIB})
+target_link_libraries(common_ops PRIVATE ${TORCH_LIBRARIES} ${NUMA_LIB} OpenMP::OpenMP_CXX)
 target_include_directories(common_ops PRIVATE ${TORCH_INCLUDE_DIRS})
 
 install(TARGETS common_ops
