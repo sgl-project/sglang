@@ -113,12 +113,11 @@ from sglang.srt.layers.attention.dsa.utils import (
     dsa_cache_seqlens_may_be_padded,
     dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
-    kv_balanced_row_bounds,
     pad_dsa_cache_seqlens,
     resolve_num_sms,
     resolve_paged_mqa_logits_metadata_fn,
+    shard_q_row_bounds,
     should_use_dsa_fused_topk,
-    sparse_attention_balanced,
 )
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -5475,6 +5474,7 @@ class DeepseekSparseAttnBackend(
         )
         if (
             not (self._prims_ts_prefill_shard_q or self._trtllm_prefill_shard_q)
+            or forward_batch.global_num_token_non_padded_cpu == 0
             or self.use_mha
             or not forward_batch.forward_mode.is_extend_without_speculative()
             or is_cp_active(forward_batch)
@@ -5498,23 +5498,16 @@ class DeepseekSparseAttnBackend(
             or get_shard_q_exchange(group) is None
         ):
             return {}
-        bounds = kv_balanced_row_bounds(
+        bounds = shard_q_row_bounds(
             forward_batch.seq_lens_cpu,
             extend_lens,
             total_rows,
             self._shard_q_world,
+            self.dsa_index_topk,
+            try_even=self._trtllm_prefill_shard_q,
         )
-        if not sparse_attention_balanced(
-            bounds, forward_batch.seq_lens_cpu, extend_lens, self.dsa_index_topk
-        ):
-            if not self._trtllm_prefill_shard_q:
-                return {}
-            per = -(-total_rows // self._shard_q_world)
-            bounds = [min(r * per, total_rows) for r in range(self._shard_q_world + 1)]
-            if not sparse_attention_balanced(
-                bounds, forward_batch.seq_lens_cpu, extend_lens, self.dsa_index_topk
-            ):
-                return {}
+        if bounds is None:
+            return {}
         return {
             "shard_q_bounds": bounds,
             "shard_q_bounds_gpu": torch.tensor(
@@ -5570,7 +5563,8 @@ class DeepseekSparseAttnBackend(
         if count > 0:
             kernel_heads = trtllm_padded_heads(all_heads)
             if kernel_heads != all_heads:
-                padded_q = q_rows.new_zeros((count, kernel_heads, head_dim))
+                padded_q = q_rows.new_empty((count, kernel_heads, head_dim))
+                padded_q[:, all_heads:].zero_()
                 padded_q[:, :all_heads].copy_(q_rows)
                 q_rows = padded_q
             q_in = q_rows.view(count, 1, kernel_heads, head_dim)
