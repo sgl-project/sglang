@@ -21,7 +21,7 @@ import logging
 import os
 from bisect import bisect_left
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from functools import cache, cached_property
 from typing import Any
 
@@ -231,6 +231,10 @@ class MegaMoeTunedForward:
                 # Enum fields (e.g. finalize_mode) are not JSON-serializable;
                 # .name stays stable across processes for the cached key.
                 config[item.name] = value.name
+            elif is_dataclass(value):
+                # A nested config, such as a fused shared expert, selects a
+                # different kernel and is not JSON-serializable as an object.
+                config[item.name] = asdict(value)
             elif not isinstance(value, torch.Tensor):
                 config[item.name] = value
         # The enclosing flashinfer.autotune context validates runtime/compiler

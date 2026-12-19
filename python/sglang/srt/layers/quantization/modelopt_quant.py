@@ -3561,6 +3561,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 apply_routed_scaling_factor=(
                     not layer.should_fuse_routed_scaling_factor_in_topk
                 ),
+                shared_expert_fused=(
+                    layer._flashinfer_megamoe_shared_expert is not None
+                ),
             )
             return self.runner.run(dispatch_output, quant_info)
 
