@@ -52,7 +52,11 @@ from sglang.srt.mem_cache.cpp_utils.native_hash import (
     get_native_hash,
     get_native_media_hash,
 )
-from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
+from sglang.srt.mem_cache.events import (
+    KVCacheEventRecorder,
+    LoRANameTable,
+    split_deferred_event_hash,
+)
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
@@ -786,6 +790,7 @@ class RadixCache(BasePrefixCache):
         new_node.event_hash_value, child.event_hash_value = split_node_hash_value(
             child.event_hash_value, split_len, self.page_size
         )
+        split_deferred_event_hash(child, new_node, split_len, self.page_size)
 
         return new_node
 

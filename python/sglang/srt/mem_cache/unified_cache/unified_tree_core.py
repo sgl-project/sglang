@@ -39,7 +39,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     _dfs_weight_order,
 )
-from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.events import (
+    KVCacheEventRecorder,
+    split_deferred_event_hash,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -1703,6 +1706,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.event_hash_value, child.event_hash_value = split_node_hash_value(
             child.event_hash_value, split_len, self.page_size
         )
+        split_deferred_event_hash(child, new_node, split_len, self.page_size)
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)

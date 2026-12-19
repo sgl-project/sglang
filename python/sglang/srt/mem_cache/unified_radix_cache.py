@@ -6230,6 +6230,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # Drain the KV event queue from the TreeCore.
         return self.tree_core.take_events()
 
+    def take_deferred_events(self):
+        """Drain raw KV events for background hashing/materialization, or None."""
+        kv_events = getattr(self.tree_core, "kv_events", None)
+        if kv_events is None or not hasattr(kv_events, "take_deferred"):
+            return None
+        return kv_events.take_deferred()
+
     def resolve_node_handle(self, node_handle):
         """Look up the node object from its NodeId.
 

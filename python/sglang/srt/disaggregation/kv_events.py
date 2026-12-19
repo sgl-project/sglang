@@ -401,6 +401,31 @@ class KVEventBatch(EventBatch):
     events: list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
 
 
+class DeferredKVEventBatch:
+    """Lazy KVEventBatch whose events are materialized on the publisher thread."""
+
+    __slots__ = ("ts", "attn_dp_rank", "_materialize")
+
+    def __init__(
+        self,
+        materialize: Callable[
+            [], list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
+        ],
+        *,
+        ts: float = 0.0,
+        attn_dp_rank: Optional[int] = None,
+    ) -> None:
+        self.ts = ts
+        self.attn_dp_rank = attn_dp_rank
+        self._materialize = materialize
+
+    def materialize(self) -> Optional[KVEventBatch]:
+        events = self._materialize()
+        if not events:
+            return None
+        return KVEventBatch(ts=self.ts, events=events, attn_dp_rank=self.attn_dp_rank)
+
+
 class EventPublisher(ABC):
     """
     Lightweight publisher for EventBatch batches with
@@ -414,6 +439,8 @@ class EventPublisher(ABC):
     - Publishers annotate events with the dp rank
     - This allows consumers to distinguish events from different DP ranks
     """
+
+    supports_deferred_publish: bool = False
 
     @abstractmethod
     def publish(self, events: EventBatch) -> None:
@@ -486,6 +513,7 @@ class ZmqEventPublisher(EventPublisher):
         embedded Rust server serves over gRPC.
     """
 
+    supports_deferred_publish: bool = True
     SHUTDOWN_TIMEOUT: float = 1.0
     END_SEQ = (-1).to_bytes(8, "big", signed=True)
     MAX_PENDING_REPLAYS = 16
@@ -731,6 +759,12 @@ class ZmqEventPublisher(EventPublisher):
                 continue
 
             try:
+                if isinstance(event, DeferredKVEventBatch):
+                    event = event.materialize()
+                    if event is None:
+                        self._event_queue.task_done()
+                        continue
+
                 seq = next(self._seq_gen)
 
                 payload = self._pack.encode(event)
@@ -743,6 +777,7 @@ class ZmqEventPublisher(EventPublisher):
             except Exception as e:
                 # Publishing failed;  back-off a bit to avoid a tight error loop
                 logger.exception("Error in publisher thread: %s", e)
+                self._event_queue.task_done()
                 time.sleep(0.1)
 
     def _service_replay(self) -> None:

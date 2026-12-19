@@ -888,6 +888,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def take_events(self):
         return [] if self.kv_events is None else self.kv_events.take()
 
+    def take_deferred_events(self):
+        """Take raw KV events for background hashing/materialization, or None."""
+        if self.kv_events is None or not hasattr(self.kv_events, "take_deferred"):
+            return None
+        return self.kv_events.take_deferred()
+
     def supports_swa(self) -> bool:
         return False
 
