@@ -518,6 +518,11 @@ def minimax_h3_denoise_loop(
     rollout_ctx=None,
     renoise_generator: torch.Generator | None = None,
     on_denoised: Callable[[int, torch.Tensor], None] | None = None,
+    window_predictor: Callable[
+        [Any, torch.Tensor, torch.Tensor, int, _StepTimesteps, torch.Tensor | None],
+        tuple[torch.Tensor, torch.Tensor],
+    ]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -637,14 +642,14 @@ def minimax_h3_denoise_loop(
             if rollout_ctx is not None:
                 rollout_ctx.batch._rollout_loop_step_index = step
 
-            fk = positive.forward_kwargs(
-                video_rows=video_rows,
-                audio_rows=audio_rows,
-                step_timesteps=timestep_plan[step],
-                adaln_slot=(
-                    None if adaln_plan_slots is None else adaln_plan_slots[step]
-                ),
-            )
+            slot = None if adaln_plan_slots is None else adaln_plan_slots[step]
+            if window_predictor is None:
+                fk = positive.forward_kwargs(
+                    video_rows=video_rows,
+                    audio_rows=audio_rows,
+                    step_timesteps=timestep_plan[step],
+                    adaln_slot=slot,
+                )
             if attn_metadata is not None and hasattr(attn_metadata, "current_timestep"):
                 attn_metadata.current_timestep = step
             if model_forward is None and attn_metadata is not None:
@@ -655,7 +660,11 @@ def minimax_h3_denoise_loop(
             else:
                 forward_cm = nullcontext()
             with forward_cm, torch.inference_mode():
-                if model_forward is None:
+                if window_predictor is not None:
+                    v_video, v_audio = window_predictor(
+                        model, video_rows, audio_rows, step, timestep_plan[step], slot
+                    )
+                elif model_forward is None:
                     v_video, v_audio = model(**fk)
                 else:
                     v_video, v_audio = model_forward(model, fk, step)
