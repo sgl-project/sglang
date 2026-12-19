@@ -623,6 +623,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        # Parked slots go back now: a reap after the pool clear would free them twice.
+        self._reap_parked_mamba_slots()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -1006,7 +1008,16 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True, same_results=True)
     def evict(self, params: EvictParams) -> EvictResult:
+        if params.mamba_num > 0:
+            self._reap_parked_mamba_slots()
         return self._evict(params)
+
+    def _reap_parked_mamba_slots(self) -> None:
+        # Host-only checkpoints need the HiCache controller; without it nothing parks.
+        if self.cache_controller is not None and self._mamba_host_only_checkpoint():
+            # Host-only keeps no device Mamba state in the tree, so the slots a finished
+            # request parked (its checkpoint still copying to host) are the only reclaim.
+            self.components[ComponentType.MAMBA].reap_parked_slots(force=True)
 
     @rank_consensus(same_params=True, same_results=True)
     def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
@@ -1021,6 +1032,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.disable:
             return EvictResult()
+        if demand.state_slots > 0:
+            self._reap_parked_mamba_slots()
         return super().evict_for_alloc(demand)
 
     def reclaim_jointly(
@@ -5286,23 +5299,28 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode != "decode"
         )
 
+    def _write_back_wait_streams(self) -> tuple:
+        """The streams that wait on a stream-fenced copy: the forward stream (and
+        through it the load stream), and the current stream when needed."""
+        cc = self.cache_controller
+        # Without overlap the forward and state copies run on the current stream.
+        # Frees that act at once take effect on the current stream too.
+        if (
+            cc.forward_on_fence_stream
+            and not self.token_to_kv_pool_allocator.frees_act_at_once
+        ):
+            return (cc.write_fence_stream,)
+        return (device_module.current_stream(), cc.write_fence_stream)
+
     def _fence_write_back_on_streams(self) -> None:
         """Submit queued write-backs and order the forward stream (and through it
         the load stream) behind them instead of blocking the host on the copies."""
         cc = self.cache_controller
         cc.start_writing()
-        # Without overlap the forward and state copies run on the current stream.
-        # Frees that act at once take effect on the current stream too.
-        current_stream = (
-            None
-            if cc.forward_on_fence_stream
-            and not self.token_to_kv_pool_allocator.frees_act_at_once
-            else device_module.current_stream()
-        )
+        streams = self._write_back_wait_streams()
         for ack in cc.ack_write_queue:
-            if current_stream is not None:
-                current_stream.wait_event(ack.finish_event)
-            cc.write_fence_stream.wait_event(ack.finish_event)
+            for stream in streams:
+                stream.wait_event(ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(ack_id)
@@ -5410,6 +5428,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 "write_back duplicate-reclaim victims diverged across TP ranks"
             )
 
+        if self._mamba_host_only_checkpoint():
+            self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
@@ -6102,9 +6122,14 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def mamba_protected_size(self) -> int:
-        return self.tree_core.mamba_protected_size() + (
+        size = self.tree_core.mamba_protected_size() + (
             self.linker.prefetch_size(PoolName.MAMBA) if self.linker is not None else 0
         )
+        if self._mamba_host_only_checkpoint():
+            # Parked slots (a finished request's checkpoint still copying to host)
+            # are neither free, evictable nor held by a request.
+            size += self.components[ComponentType.MAMBA].parked_slot_count()
+        return size
 
     def total_size(self) -> tuple[int, int]:
         return self.tree_core.total_size()
