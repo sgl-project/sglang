@@ -12,7 +12,6 @@ from typing import (
     Dict,
     List,
     Literal,
-    NamedTuple,
     Optional,
     Set,
     Tuple,
@@ -38,17 +37,48 @@ from sglang.srt.disaggregation.base.conn import (
     KVTransferMetric,
     StateType,
 )
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
-from sglang.srt.disaggregation.common.wire import (
+from sglang.srt.disaggregation.common.header import (
+    MsgType,
+    TransportId,
+    WireCodec,
+    has_wire_header,
+    peek_msg_type,
+)
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
+from sglang.srt.disaggregation.common.messages import (
+    AbortAck,
+    AbortNotification,
+    AckTarget,
+    Bootstrap,
+    ChunkReady,
+    Inbound,
+    KvStatus,
+    StagingReq,
+    StagingRsp,
+    Watermark,
+    WireChunkReady,
+    WireError,
+    WireStagingReq,
+    WireStagingRsp,
+    WireTransfer,
+    WireWatermark,
+)
+from sglang.srt.disaggregation.common.negotiation import (
     LEGACY_VERSIONS,
+    LEGACY_WIRE,
     SupportedVersions,
+    WireVersion,
+    cap_versions,
     decode_route_versions,
     encode_route_versions,
     negotiate_versions,
 )
+from sglang.srt.disaggregation.common.utils import AuxDataCodec, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -62,6 +92,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsv41_spec_layout,
     get_spec_kv_layout,
     is_abort_failure_reason,
+    pp_local_result_key,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -88,8 +119,9 @@ from sglang.srt.utils.network import (
 
 logger = logging.getLogger(__name__)
 
-ABORT_TAG = b"ABORT"
-ABORT_ACK_TAG = b"ABORT_ACK"
+# Connect budget for the retract rebootstrap POST: an unreachable prefill must
+# fail in seconds, not waiting_timeout (urllib3 also applies it to body writes).
+REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -155,11 +187,14 @@ class PrefillServerInfo:
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
+    watermark_policy: Optional[str] = None
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
     # None when pipeline stages register different ones or ranks do not report them.
     state_wire: Optional[List[List[Optional[str]]]] = None
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
+    # All current prefill ranks register non-checksum row sizes. Older peers may omit them.
+    aux_item_lens: Optional[List[int]] = None
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
@@ -201,6 +236,11 @@ class PrefillServerInfo:
         self.prefill_http_port = (
             int(self.prefill_http_port) if self.prefill_http_port is not None else None
         )
+        self.aux_item_lens = (
+            [int(x) for x in self.aux_item_lens]
+            if self.aux_item_lens is not None
+            else None
+        )
 
 
 @dataclasses.dataclass
@@ -213,111 +253,6 @@ class PrefillRankInfo:
         self.rank_port = int(self.rank_port)
 
 
-class AckTarget(NamedTuple):
-    ip: str
-    port: int
-    generation: int
-
-
-class AbortNotification(msgspec.Struct, frozen=True):
-    room: int
-    decode_ip: Optional[str] = None
-    decode_port: Optional[int] = None
-    generation: Optional[int] = None
-
-    @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> Optional[AbortNotification]:
-        if len(msg) < 2:
-            logger.warning("Malformed ABORT message: too few frames (%d)", len(msg))
-            return None
-
-        try:
-            room = int(msg[1].decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("Malformed ABORT message: invalid room field %r", msg[1])
-            return None
-
-        if len(msg) < 4:
-            return cls(room=room)
-
-        try:
-            decode_ip = msg[2].decode("ascii")
-            decode_port = int(msg[3].decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("Malformed ABORT message: invalid return address")
-            return cls(room=room)
-
-        generation = None
-        if len(msg) >= 5:
-            try:
-                generation = int(msg[4].decode("ascii"))
-            except (ValueError, UnicodeDecodeError):
-                logger.warning("Malformed ABORT message: invalid generation")
-        return cls(
-            room=room,
-            decode_ip=decode_ip,
-            decode_port=decode_port,
-            generation=generation,
-        )
-
-    def to_zmq(self) -> List[bytes]:
-        frames = [ABORT_TAG, str(self.room).encode("ascii")]
-        if self.decode_ip is not None and self.decode_port is not None:
-            frames.extend(
-                [
-                    self.decode_ip.encode("ascii"),
-                    str(self.decode_port).encode("ascii"),
-                ]
-            )
-            if self.generation is not None:
-                frames.append(str(self.generation).encode("ascii"))
-        return frames
-
-    def deferred_ack_target(self) -> Optional[AckTarget]:
-        if self.decode_ip is None or self.decode_port is None:
-            return None
-        if self.generation is None:
-            # Normal for a decode that did not arm (e.g. a prealloc abort before
-            # metadata was published): it does not wait for an ACK. An older
-            # decode that does wait falls back to its release timeout.
-            logger.debug(
-                "Generation-less ABORT for room %s; no deferred ACK", self.room
-            )
-            return None
-        return AckTarget(self.decode_ip, self.decode_port, self.generation)
-
-
-class AbortAck(msgspec.Struct, frozen=True):
-    room: int
-    prefill_rank: int
-    generation: Optional[int] = None
-
-    @classmethod
-    def from_zmq(cls, msg: List[bytes]) -> Optional[AbortAck]:
-        if len(msg) < 3:
-            logger.warning("Incomplete ABORT_ACK received")
-            return None
-        try:
-            return cls(
-                room=int(msg[1].decode("ascii")),
-                prefill_rank=int(msg[2].decode("ascii")),
-                generation=(int(msg[3].decode("ascii")) if len(msg) >= 4 else None),
-            )
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("Malformed ABORT_ACK received")
-            return None
-
-    def to_zmq(self) -> List[bytes]:
-        frames = [
-            ABORT_ACK_TAG,
-            str(self.room).encode("ascii"),
-            str(self.prefill_rank).encode("ascii"),
-        ]
-        if self.generation is not None:
-            frames.append(str(self.generation).encode("ascii"))
-        return frames
-
-
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
@@ -326,7 +261,7 @@ class DeferredAbortAckState(msgspec.Struct):
 class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
     page move can tell when the engine is done with one send's rows; and the
-    sends held until decode's transfer info is complete (Mooncake)."""
+    sends held until decode's transfer info is complete."""
 
     __slots__ = ("queued", "finished", "held")
 
@@ -338,12 +273,22 @@ class SendRecord:
 
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
-    # under it; a transport adds Header Ver 1 once it gains a v1 codec.
+    # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
     supported_versions: SupportedVersions = LEGACY_VERSIONS
+    # (Msg Type, Transport Ver) -> body struct of each hv1 message it speaks.
+    wire_bodies: Dict[Tuple[MsgType, int], type] = {}
+    # Prefill only: the version each decode rank (host, port) last spoke, which
+    # replies to it use. Created on first use.
+    _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
+    # Set by a backend's teardown to end its control-message loops; a backend
+    # without teardown never flips it.
+    _stopped: bool = False
     defer_decode_allocation: bool = False
+    is_hybrid_mla_backend: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
+    _dropped_aux_rooms: Optional[set[int]] = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -373,6 +318,10 @@ class CommonKVManager(BaseKVManager):
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
     kv_shard_state_peer_only: bool = False
+    # Several prefill ranks can send one decode rank a request, but only rank 0
+    # observes auxiliary output, so the aux row has one writer (_is_aux_writer).
+    # This rank's registered attention TP (size, rank), or None if it never is.
+    aux_writer_tp: Optional[Tuple[int, int]] = (1, 0)
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -403,11 +352,19 @@ class CommonKVManager(BaseKVManager):
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
+        self.supported_versions = cap_versions(
+            self.supported_versions,
+            envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
+        )
+        self.wire_codec = WireCodec(
+            transport=TransportId[self.transfer_backend.upper()],
+            versions=self.supported_versions,
+            bodies=self.wire_bodies,
+        )
         self.kv_layout = args.kv_layout
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
-        self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
         # (MLA under Prefill-CP + Decode-TP, or decode_tp > prefill_tp).
@@ -478,6 +435,7 @@ class CommonKVManager(BaseKVManager):
             and cp_tp_group_sharing
             and StateType.QSA_COMPRESSED in args.state_types
         )
+        self.aux_writer_tp = self._resolve_aux_writer_tp()
 
         # bind zmq socket
         self._zmq_ctx = zmq.Context()
@@ -598,6 +556,11 @@ class CommonKVManager(BaseKVManager):
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
 
+    @property
+    def prefill_dp_rank(self) -> int:
+        # Match the rank topology stored by the bootstrap server.
+        return self.attn_dp_rank if self.system_dp_size == 1 else self.system_dp_rank
+
     def prepare_send_state_indices(
         self, state_indices: Optional[List]
     ) -> Optional[List]:
@@ -619,6 +582,35 @@ class CommonKVManager(BaseKVManager):
             and not get_parallel().enable_cp_tp_group_sharing
             and getattr(self, "kv_shard_size", 1) <= 1
         )
+
+    def _registered_attn_tp_cp(self) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        """The attention TP and CP ``(size, rank)`` this prefill rank registers
+        with the bootstrap server, which decode maps its own ranks onto."""
+        attn_tp = (self.attn_tp_size, self.attn_tp_rank)
+        attn_cp = (self.attn_cp_size, self.attn_cp_rank)
+        if get_parallel().enable_cp_tp_group_sharing:
+            # Decode pairs its TP rank r with this CP rank r (see __init__).
+            attn_tp, attn_cp = attn_cp, (1, 0)
+        return attn_tp, attn_cp
+
+    def _resolve_aux_writer_tp(self) -> Optional[Tuple[int, int]]:
+        attn_tp, (_, attn_cp_rank) = self._registered_attn_tp_cp()
+        # Decode always pulls from CP rank 0, alone or with the other CP ranks.
+        return attn_tp if attn_cp_rank == 0 else None
+
+    def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
+        """Whether this prefill rank writes a request's aux row into the slot of
+        decode TP rank ``dst_tp_rank``; the other ranks it pulls from send none."""
+        if self.kv_shard_state_peer_only:
+            # The aux travels with the per-request state, which has one sender.
+            return self._is_request_peer(dst_tp_rank)
+        if self.aux_writer_tp is None:
+            return False
+        tp_size, tp_rank = self.aux_writer_tp
+        # The first prefill TP rank the decode rank pulls from (see
+        # _resolve_rank_mapping), so decode rank 0 reads prefill rank 0's row.
+        dst_rank_in_group = dst_tp_rank % dst_attn_tp_size
+        return dst_rank_in_group * tp_size // dst_attn_tp_size == tp_rank
 
     def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):
         """Pair target/draft indexer pages before narrowing to this owner."""
@@ -722,6 +714,12 @@ class CommonKVManager(BaseKVManager):
             if dst_item_len is None:
                 continue
             is_draft_entry = i >= num_entries - num_draft
+            if not is_draft_entry and (
+                self.kv_args.kv_item_lens[i] == 0 or dst_item_len == 0
+            ):
+                # Elided shared-KV consumer layer on either peer: move 0 bytes.
+                src_token_lens[i] = 0
+                continue
             dst_page_scale = page_size * (
                 dst_dcp_size if is_draft_entry and not draft_rows_collapsed else 1
             )
@@ -761,24 +759,11 @@ class CommonKVManager(BaseKVManager):
         )
         self._dcp_pack_max_tokens = max_tokens
 
-    def max_transfer_tokens(self, bootstrap_room: int) -> Optional[int]:
-        """The most KV tokens one send of the room carries: bounded by the DCP
-        pack buffer when one of its decode peers needs a relayout."""
-        if self._dcp_pack_max_tokens is None:
-            return None
-        for peer, info in self.transfer_infos.get(bootstrap_room, {}).items():
-            if (
-                not info.is_dummy
-                and self.decode_kv_args_table[peer].requires_dcp_relayout
-            ):
-                return self._dcp_pack_max_tokens
-        return None
-
     def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
         """Every decode peer of the room sent its transfer info (bootstrap
         thread): record the replica factor and the prefix decode already holds
-        (the first one a peer sets), and mark the room WaitingForInput. Returns
-        the prefix length."""
+        (the first one a peer sets), mark the room WaitingForInput, and queue
+        its held sends. Returns the prefix length."""
         infos = self.transfer_infos[bootstrap_room]
         self.resolve_kv_replica_factor(infos)
         decode_prefix_len = next(
@@ -791,7 +776,51 @@ class CommonKVManager(BaseKVManager):
         )
         self.req_to_decode_prefix_len[bootstrap_room] = decode_prefix_len
         self.update_status(bootstrap_room, KVPoll.WaitingForInput)
+        self._queue_held_sends(bootstrap_room)
         return decode_prefix_len
+
+    def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
+        """Put a built send on a transfer queue; a backend that holds sends
+        implements it."""
+        raise NotImplementedError
+
+    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
+        """Hold a send that arrives while its room is Bootstrapping, or while
+        the room still holds earlier ones: only a parked request's last send
+        does. A held send counts as queued."""
+        room = kv_chunk.room
+        record = (self._send_records or {}).get(room)
+        holding = record is not None and record.held is not None
+        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
+            return False
+        with self._status_lock:
+            record = self.send_record(room)
+            if record.held is None:
+                record.held = []
+            kv_chunk.send_record = record
+            record.held.append(kv_chunk)
+            # Counted before the bootstrap thread can queue it.
+            record.queued += 1
+        # The room may have left Bootstrapping since the check above.
+        self._queue_held_sends(room)
+        return True
+
+    def _queue_held_sends(self, room: int) -> None:
+        """Queue the room's held sends once it leaves Bootstrapping; a failed or
+        cleared room drops them."""
+        with self._status_lock:
+            record = (self._send_records or {}).get(room)
+            if record is None or not record.held:
+                return
+            status = self.request_status.get(room, KVPoll.Failed)
+            if status == KVPoll.Bootstrapping:
+                return
+            held, record.held = record.held, None
+            # A dummy rank concludes without transfer info.
+            if status == KVPoll.Failed or room not in self.transfer_infos:
+                return
+            for kv_chunk in held:
+                self._queue_transfer_chunk(kv_chunk)
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
@@ -835,6 +864,15 @@ class CommonKVManager(BaseKVManager):
         # entry is only removed after cleanup) before the room can be reused.
         return self._staging_outstanding.get(bootstrap_room, 0) > 0 or (
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
+        )
+
+    def awaits_dequeued_chunk(self, bootstrap_room: int) -> bool:
+        """Whether a transfer worker dequeued a chunk of the room and will report
+        its end. A failed or cleared room's later chunks are dropped; a send the
+        backend could not settle may stay counted for good, so it does not count."""
+        return (
+            self._staging_outstanding.get(bootstrap_room, 0) > 0
+            and bootstrap_room not in self._deferred_ack_poisoned_rooms
         )
 
     def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
@@ -908,6 +946,139 @@ class CommonKVManager(BaseKVManager):
                 min(num_remote, num_local),
             )
 
+    def note_peer_wire_version(
+        self, host: str, port: int, version: WireVersion
+    ) -> None:
+        # Only the control thread writes, so creating the map here is safe.
+        if self._peer_wire_versions is None:
+            self._peer_wire_versions = {}
+        self._peer_wire_versions[(host, port)] = version
+
+    def peer_wire_version(self, host: str, port: int) -> WireVersion:
+        """A decode rank not heard from yet is answered in legacy frames."""
+        versions = self._peer_wire_versions
+        return (
+            LEGACY_WIRE if versions is None else versions.get((host, port), LEGACY_WIRE)
+        )
+
+    def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
+        """A shared message whose legacy frames are the same on every backend."""
+        if version.header_ver == 0:
+            return legacy.encode(body)
+        return self.wire_codec.encode(self._wire_body(body), version=version)
+
+    def _wire_body(self, body):
+        """Staging messages drop the legacy transport key for the decode rank;
+        those from a decode rank carry its REGISTER address instead."""
+        if isinstance(body, StagingReq):
+            return WireStagingReq(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                num_pages=body.num_pages,
+                pp_rank=body.pp_rank,
+            )
+        if isinstance(body, ChunkReady):
+            return WireChunkReady(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                page_start=body.page_start,
+                num_pages=body.num_pages,
+                prefill_rank=body.prefill_rank,
+            )
+        if isinstance(body, StagingRsp):
+            return WireStagingRsp(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                offset=body.offset,
+                round=body.round,
+                end=body.end,
+                host=self.local_ip,
+                port=self.rank_port,
+            )
+        if isinstance(body, Watermark):
+            return WireWatermark(
+                round=body.round,
+                tail=body.tail,
+                host=self.local_ip,
+                port=self.rank_port,
+            )
+        return body
+
+    def encode_to_decode(self, body, *, host: str, port: int) -> List[bytes]:
+        return self.encode_shared(body, version=self.peer_wire_version(host, port))
+
+    def decode_versioned(self, frames: List[bytes]) -> Optional[Inbound]:
+        """An hv1 message, or None after logging why it is dropped."""
+        try:
+            return self.wire_codec.decode(frames)
+        except ValueError as e:
+            logger.error("Dropping a PD control message: %s", e)
+            return None
+
+    def _serve_control_messages(self, recv, parse, handle) -> None:
+        """Parse and handle each control message until teardown."""
+        while not self._stopped:
+            msg = recv()
+            if msg is None:
+                continue
+            try:
+                parsed = parse(msg)
+            except ValueError as e:
+                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
+                # msgspec before 0.23 raises for a str field that is not
+                # UTF-8. Only the parse is guarded, so a handler's own
+                # ValueError still surfaces.
+                logger.error("Dropping a PD control message: %s", e)
+                continue
+            if parsed is None:
+                continue
+            try:
+                handle(parsed)
+            except WireError as e:
+                logger.error("Dropping a PD control message: %s", e)
+
+    def drop_from_unregistered(self, body) -> None:
+        """Drops an hv1 message from a decode rank this prefill has no REGISTER
+        from; a TRANSFER also fails its room, which no transfer can serve."""
+        if not isinstance(body, WireTransfer):
+            logger.warning(
+                "Dropping %s from unregistered decode rank %s:%s",
+                type(body).__name__,
+                body.host,
+                body.port,
+            )
+            return
+        room = body.room
+        reason = f"Prefill has no registration from decode rank {body.host}:{body.port}"
+        logger.error("Failing room %s: %s", room, reason)
+        target = (body.host, body.port)
+        targets = self._room_notify_targets(room)
+        if target not in targets:
+            targets.append(target)
+        if (
+            self.conclude_failure(
+                bootstrap_room=room,
+                failure_reason=reason,
+                targets=targets,
+            )
+            is None
+        ):
+            self.transfer_infos.pop(room, None)
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
+        return self.build_receiver_registration_message()
+
+    def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
+        """A TRANSFER in ``version``; legacy-only backends ignore it."""
+        return self.build_receiver_metadata_message(**fields)
+
     def build_receiver_registration_message(self) -> List[bytes]:
         raise NotImplementedError
 
@@ -969,6 +1140,34 @@ class CommonKVManager(BaseKVManager):
             src <= dst if i == hidden_states_index else src == dst
             for i, (src, dst) in enumerate(zip(src_item_lens, dst_item_lens))
         )
+
+    def _required_aux_item_lens(self) -> List[int]:
+        lens = list(self.kv_args.aux_item_lens)
+        if get_disagg().disaggregation_enable_kv_checksum and lens:
+            return lens[:-1]
+        return lens
+
+    def validate_prefill_aux_buffers(
+        self, src_aux_item_lens: Optional[List[int]]
+    ) -> None:
+        if not self.exchange_aux_item_lens and src_aux_item_lens is None:
+            return
+
+        dst_item_lens = self._required_aux_item_lens()
+        if not (
+            src_aux_item_lens is not None
+            and len(src_aux_item_lens) == len(dst_item_lens)
+            and self._aux_rows_match(src_aux_item_lens, dst_item_lens)
+        ):
+            raise ValueError(
+                "Disaggregation metadata buffer layout mismatch: "
+                f"prefill has item sizes {src_aux_item_lens}, "
+                f"decode has item sizes {dst_item_lens}. "
+                "Both servers must run a build that reports metadata buffer sizes, "
+                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, "
+                "--disaggregation-max-top-logprobs-num and --sampling-mask-max-tokens, "
+                "and compatible metadata buffers."
+            )
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
@@ -1047,26 +1246,54 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
+        if has_wire_header(msg[0]):
+            return self._handle_versioned_bootstrap_message(msg)
+        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
             return False
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
-            fan_in = int(msg[4]) if msg[0] == b"BOOTSTRAP" and len(msg) > 4 else 1
+            fan_in = int(msg[4]) if msg[0] == BOOTSTRAP_TAG and len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
-        if msg[0] == b"BOOTSTRAP":
+        if msg[0] == BOOTSTRAP_TAG:
+            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
+        self._fail_bootstrap_room(room)
+        return False
+
+    def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
+        if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
+            return False
+        inbound = self.decode_versioned(msg)
+        if inbound is None:
+            return True
+        body = inbound.body
+        if isinstance(body, Bootstrap):
+            self.note_peer_wire_version(body.host, body.port, inbound.version)
+            self._notify_bootstrap(
+                body.room,
+                self.deferred_bootstrap.register(
+                    body.room,
+                    (body.host, body.port),
+                    fan_in=body.required_dst_info_num,
+                ),
+            )
+            return True
+        if isinstance(body, AbortNotification):
+            self._fail_bootstrap_room(body.room)
+        return False
+
+    def _fail_bootstrap_room(self, room: int) -> None:
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
         self.deferred_bootstrap.cancel(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
-        return False
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -1110,7 +1337,18 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        version: WireVersion = LEGACY_WIRE,
     ) -> List[bytes]:
+        if version.header_ver > 0:
+            return self.wire_codec.encode(
+                KvStatus(
+                    room=bootstrap_room,
+                    status=int(status),
+                    prefill_rank=self._prefill_unique_rank(),
+                    failure_reason=failure_reason,
+                ),
+                version=version,
+            )
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
@@ -1122,9 +1360,7 @@ class CommonKVManager(BaseKVManager):
             parts.insert(0, self.kv_status_msg_tag)
         return parts
 
-    def parse_kv_status_message(
-        self, msg: List[bytes]
-    ) -> Optional[Tuple[int, int, int, Optional[str]]]:
+    def parse_legacy_kv_status(self, msg: List[bytes]) -> Optional[KvStatus]:
         """Decode a prefill status message, or None when it is not one."""
         if self.kv_status_msg_tag is not None:
             if not msg or msg[0] != self.kv_status_msg_tag:
@@ -1147,7 +1383,15 @@ class CommonKVManager(BaseKVManager):
             if len(msg) > 3 and msg[3]
             else None
         )
-        return bootstrap_room, status, prefill_rank, failure_reason
+        return KvStatus(bootstrap_room, status, prefill_rank, failure_reason)
+
+    def apply_kv_status(self, status: KvStatus) -> None:
+        self.apply_prefill_status(
+            bootstrap_room=status.room,
+            status=status.status,
+            prefill_rank=status.prefill_rank,
+            failure_reason=status.failure_reason,
+        )
 
     def send_kv_status_message(
         self,
@@ -1158,14 +1402,17 @@ class CommonKVManager(BaseKVManager):
         failure_reason: Optional[str] = None,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
-        if not targets:
-            return
-        parts = self._encode_kv_status_message(
-            bootstrap_room=bootstrap_room,
-            status=status,
-            failure_reason=failure_reason,
-        )
+        parts_by_version: Dict[WireVersion, List[bytes]] = {}
         for endpoint, dst_port in targets:
+            version = self.peer_wire_version(endpoint, dst_port)
+            parts = parts_by_version.get(version)
+            if parts is None:
+                parts = parts_by_version[version] = self._encode_kv_status_message(
+                    bootstrap_room=bootstrap_room,
+                    status=status,
+                    failure_reason=failure_reason,
+                    version=version,
+                )
             na = NetworkAddress(endpoint, dst_port)
             try:
                 self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
@@ -1187,38 +1434,38 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Notify decode that a staging chunk RDMA is complete (every chunk;
         scatter is arrival-driven)."""
-        parts = [
-            b"CHUNK_READY",
-            str(room).encode("ascii"),
-            str(chunk_idx).encode("ascii"),
-            str(page_start).encode("ascii"),
-            str(num_pages).encode("ascii"),
-            writer_id.encode("ascii"),
-            str(self._prefill_unique_rank()).encode("ascii"),
-        ]
+        chunk = ChunkReady(
+            room=room,
+            chunk_idx=chunk_idx,
+            page_start=page_start,
+            num_pages=num_pages,
+            writer_id=writer_id,
+            prefill_rank=self._prefill_unique_rank(),
+        )
         for endpoint, port in targets:
             na = NetworkAddress(endpoint, port)
-            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
-
-    def handle_chunk_ready(self, msg: List[bytes]) -> bool:
-        if not msg or msg[0] != b"CHUNK_READY":
-            return False
-        try:
-            room, chunk_idx, page_start, num_pages = (
-                int(part.decode("ascii")) for part in msg[1:5]
+            self._send_multipart_locked(
+                na.to_tcp(),
+                self.encode_to_decode(chunk, host=endpoint, port=port),
+                is_ipv6=na.is_ipv6,
             )
-            writer_id = msg[5].decode("ascii")
-        except (IndexError, ValueError, UnicodeDecodeError):
-            logger.warning("Dropping malformed CHUNK_READY message")
-            return True
-        if room not in self.request_status:
-            return True
+
+    def on_chunk_ready(self, chunk: ChunkReady) -> None:
+        if chunk.room not in self.request_status:
+            return
         handler = self._staging_handler
         if handler is None:
-            logger.warning("CHUNK_READY for room %s without a staging handler", room)
-            return True
-        handler.handle_chunk_arrived(room, chunk_idx, page_start, num_pages, writer_id)
-        return True
+            logger.warning(
+                "CHUNK_READY for room %s without a staging handler", chunk.room
+            )
+            return
+        handler.handle_chunk_arrived(
+            chunk.room,
+            chunk.chunk_idx,
+            chunk.page_start,
+            chunk.num_pages,
+            chunk.writer_id,
+        )
 
     def conclude_transfer(
         self,
@@ -1371,23 +1618,17 @@ class CommonKVManager(BaseKVManager):
         if state is not None and state.generation == generation:
             state.prefill_ranks.add(prefill_rank)
 
-    def handle_abort_ack_message(self, msg: List[bytes]) -> bool:
-        """Consume an ABORT_ACK and record it for an armed decode room."""
-        if not msg or msg[0] != ABORT_ACK_TAG:
-            return False
+    def on_abort_ack(self, ack: AbortAck) -> None:
+        """Record an ABORT_ACK for an armed decode room."""
         if not self.enable_deferred_decode_kv_release:
-            return True
-        ack = AbortAck.from_zmq(msg)
-        if ack is None:
-            return True
+            return
         if ack.generation is None:
             logger.warning_once(
                 "Generation-less ABORT_ACK received; ignoring it. "
                 "Mixed SGLang versions may wait for the KV release timeout."
             )
-            return True
+            return
         self.note_abort_ack(ack.room, ack.prefill_rank, ack.generation)
-        return True
 
     def is_abort_release_safe(self, bootstrap_room: int, required_acks: int) -> bool:
         """True once every prefill rank that could still write these pages has acked."""
@@ -1410,9 +1651,14 @@ class CommonKVManager(BaseKVManager):
         """Best-effort ack that this rank's transfer for an aborted room drained."""
         try:
             na = NetworkAddress(target.ip, target.port)
+            ack = AbortAck(
+                room=room,
+                prefill_rank=self._prefill_unique_rank(),
+                generation=target.generation,
+            )
             self._send_multipart_locked(
                 na.to_tcp(),
-                AbortAck(room, self._prefill_unique_rank(), target.generation).to_zmq(),
+                self.encode_to_decode(ack, host=target.ip, port=target.port),
                 is_ipv6=na.is_ipv6,
             )
         except Exception as e:
@@ -1626,10 +1872,10 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
-                not kv_receiver._owns_bootstrap_room
-                or kv_receiver.conclude_state == KVPoll.Success
+            if (
+                kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
+                or not kv_receiver._owns_bootstrap_room
             ):
                 # The HTTP response can arrive after KV transfer has succeeded.
                 # Serialize errors with polling/retirement so an old callback
@@ -1642,11 +1888,12 @@ class CommonKVManager(BaseKVManager):
         self, kv_receiver: CommonKVReceiver, prefill_url: str, payload: dict
     ) -> None:
         rid = payload.get("rid")
+        connect_timeout = min(REBOOTSTRAP_CONNECT_TIMEOUT_S, self.waiting_timeout)
         try:
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
                 json=payload,
-                timeout=self.waiting_timeout,
+                timeout=(connect_timeout, self.waiting_timeout),
             )
             if response.status_code >= 400:
                 logger.error(
@@ -1718,6 +1965,9 @@ class CommonKVManager(BaseKVManager):
             return False
 
         # Sanity checks
+        if info.watermark_policy != self.kv_args.watermark_policy:
+            logger.error("Watermark policy mismatch with prefill %s", bootstrap_addr)
+            return False
         # A mismatched prefill fails only the requests routed to it: in a
         # router pool, raising here would take down this whole decode.
         if (
@@ -1842,8 +2092,9 @@ class CommonKVManager(BaseKVManager):
                 "the same speculative algorithm and draft KV layout."
             )
 
-        # Every send path rejects head-sharded MXFP8 block scales across
-        # attention TP sizes, so each request would fail at its first transfer.
+        # Every send path rejects head-sharded KV block scales (MXFP8, FP4)
+        # across attention TP sizes, so each request would fail at its first
+        # transfer.
         if (
             info.attn_tp_size != self.attn_tp_size
             and not self.is_mla_backend
@@ -1857,7 +2108,7 @@ class CommonKVManager(BaseKVManager):
             if block_scale_states:
                 raise RuntimeError(
                     "PD Disaggregation does NOT support different attention TP "
-                    "sizes with MXFP8 KV cache: prefill attn_tp_size="
+                    "sizes with a block-scaled (MXFP8/FP4) KV cache: prefill attn_tp_size="
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
                     f"state types {[st.value for st in block_scale_states]}."
                 )
@@ -2025,11 +2276,7 @@ class CommonKVManager(BaseKVManager):
 
         bootstrap_na = NetworkAddress(host, self.bootstrap_port)
         url = f"{bootstrap_na.to_url()}/route"
-        attn_tp = (self.attn_tp_size, self.attn_tp_rank)
-        attn_cp = (self.attn_cp_size, self.attn_cp_rank)
-        if get_parallel().enable_cp_tp_group_sharing:
-            # Decode pairs its TP rank r with this CP rank r (see __init__).
-            attn_tp, attn_cp = attn_cp, (1, 0)
+        attn_tp, attn_cp = self._registered_attn_tp_cp()
         payload = {
             "attn_tp_size": attn_tp[0],
             "attn_tp_rank": attn_tp[1],
@@ -2065,11 +2312,14 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
+        if self.kv_args.watermark_policy is not None:
+            payload["watermark_policy"] = self.kv_args.watermark_policy
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
         if wire:
             payload["state_wire"] = wire
+        payload["aux_item_lens"] = self._required_aux_item_lens()
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)
@@ -2177,9 +2427,18 @@ class CommonKVManager(BaseKVManager):
             sock.send_multipart(parts)
 
     def get_mha_kv_ptrs_with_pp(
-        self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+        self,
+        src_kv_ptrs: List[int],
+        dst_kv_ptrs: List[int],
+        state_type: Optional[StateType] = None,
     ) -> Tuple[List[int], List[int], List[int], List[int], int]:
-        start_layer = self.kv_args.prefill_start_layer
+        # Sliding-window state lists the window layers only, counted on their own.
+        swa_list = state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+        start_layer = (
+            self.kv_args.prefill_swa_start_layer
+            if swa_list
+            else self.kv_args.prefill_start_layer
+        )
         num_kv_layers = len(src_kv_ptrs) // 2
         end_layer = start_layer + num_kv_layers
         dst_num_total_layers = len(dst_kv_ptrs) // 2
@@ -2188,23 +2447,26 @@ class CommonKVManager(BaseKVManager):
         if num_kv_layers == dst_num_total_layers:
             dst_k_ptrs = dst_kv_ptrs[:dst_num_total_layers]
             dst_v_ptrs = dst_kv_ptrs[dst_num_total_layers:]
-        elif (
-            num_kv_layers < dst_num_total_layers
-            and dst_num_total_layers % num_kv_layers != 0
-        ):
-            # Case: Decode has draft model KV while Prefill is deployed without speculative decoding
-            # dst_kv_ptrs layout: [K_main..., V_main..., draft_K..., draft_V...]
-            multiplier_ratio = dst_num_total_layers // num_kv_layers
+        else:
+            # Decode pp size should be equal to prefill pp size or 1. At 1 its layout is
+            # [K_main..., V_main..., draft_K..., draft_V...]: V_main starts after the
+            # model's layers, which a PP stage cannot count from its own entries.
+            if self.pp_size == 1:
+                num_main_layers = num_kv_layers
+            else:
+                # Each list of an SWA hybrid holds one kind of layer, fewer than
+                # the model has: V_main starts after the model's layers of it.
+                num_main_layers = (
+                    self.kv_args.hidden_swa_kv_layers
+                    if swa_list
+                    else self.kv_args.hidden_full_kv_layers
+                )
+                if num_main_layers is None:
+                    num_main_layers = self.kv_args.hidden_kv_layers
+            v_ptr_offset = min(num_main_layers, dst_num_total_layers)
             dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            v_ptr_offset = num_kv_layers * multiplier_ratio
             dst_v_ptrs = dst_kv_ptrs[
                 v_ptr_offset + start_layer : v_ptr_offset + end_layer
-            ]
-        else:
-            # Decode pp size should be equal to prefill pp size or 1
-            dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            dst_v_ptrs = dst_kv_ptrs[
-                dst_num_total_layers + start_layer : dst_num_total_layers + end_layer
             ]
         layers_current_pp_stage = len(src_k_ptrs)
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage
@@ -2220,8 +2482,8 @@ class CommonKVManager(BaseKVManager):
         dst_attn_tp_size: int,
         dst_tp_rank: int,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # SWA state has no layer ids and its pool starts every PP stage at layer
-        # 0, so a prefill stage's entries cannot be paired with the decode layers.
+        # The pairing below places both lists by the KV list's stage offset, which
+        # misplaces sliding-window state, and no PP prefill has run this path.
         if self.pp_size > 1:
             raise RuntimeError(
                 "PD Disaggregation does NOT support PD different TP sizes for "
@@ -2525,6 +2787,27 @@ class CommonKVManager(BaseKVManager):
         t.start()
         return t
 
+    def _store_aux_row(
+        self, *, room: int, buffer_index: int, aux_index: int, data: bytes
+    ) -> None:
+        with self._status_lock:
+            # clear() removes the room under this lock before its slot can be
+            # reused. After a dropped row, ignore later rows for the room.
+            dropped = self._dropped_aux_rooms
+            if room not in self.request_status or (dropped and room in dropped):
+                return
+            try:
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args, buffer_index, aux_index, data
+                )
+            except ValueError as exc:
+                logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
+                self.record_failure(room, f"AUX_DATA rejected: {exc}")
+                if self._dropped_aux_rooms is None:
+                    self._dropped_aux_rooms = set()
+                self._dropped_aux_rooms.add(room)
+                self.request_status[room] = KVPoll.Failed
+
     def _on_heartbeat_success(self, bootstrap_addr: str):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
@@ -2595,7 +2878,7 @@ class CommonKVSender(BaseKVSender):
         self.conclude_state: Optional[KVPoll] = None
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
-        self._transfer_num_state_indices = 0
+        self._transfer_state_bytes = 0
         self._transfer_start_time: Optional[float] = None
         self._next_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
@@ -2632,20 +2915,18 @@ class CommonKVSender(BaseKVSender):
 
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
         if get_parallel().num_dp_ranks > 1 and not req_has_disagg_prefill_dp_rank:
+            dp_rank = self.kv_mgr.prefill_dp_rank
             if (
                 get_parallel().load_balance_method != "follow_bootstrap_room"
                 or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
             ):
                 self._register_prefill_dp_rank()
-            elif (
-                self.kv_mgr.attn_dp_rank
-                != self.bootstrap_room % get_parallel().num_dp_ranks
-            ):
+            elif dp_rank != self.bootstrap_room % get_parallel().num_dp_ranks:
                 # follow_bootstrap_room was overridden by external routed_dp_rank
                 self.kv_mgr.record_failure(
                     self.bootstrap_room,
                     f"follow_bootstrap_room conflict: dispatched to dp_rank "
-                    f"{self.kv_mgr.attn_dp_rank} but bootstrap_room "
+                    f"{dp_rank} but bootstrap_room "
                     f"{self.bootstrap_room} implies dp_rank "
                     f"{self.bootstrap_room % get_parallel().num_dp_ranks}. "
                     f"Set SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 "
@@ -2661,7 +2942,7 @@ class CommonKVSender(BaseKVSender):
         url = f"http://{self.bootstrap_server_url}/register_dp_rank"
         payload = {
             "bootstrap_room": self.bootstrap_room,
-            "dp_rank": self.kv_mgr.attn_dp_rank,
+            "dp_rank": self.kv_mgr.prefill_dp_rank,
         }
         try:
             response = requests.post(url, json=payload, timeout=5)
@@ -2707,14 +2988,9 @@ class CommonKVSender(BaseKVSender):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return decode_prefix_len
 
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        return self.kv_mgr.max_transfer_tokens(self.bootstrap_room)
-
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
-        total_bytes += (
-            self._transfer_num_state_indices * self.kv_mgr.state_item_lens_sum
-        )
+        total_bytes += self._transfer_state_bytes
         # Pinned to 1 for MHA (disjoint slices); only MLA replication makes it > 1.
         total_bytes *= self.kv_mgr.get_kv_replica_factor()
         self._transfer_metric.transfer_total_bytes = total_bytes
@@ -2727,21 +3003,26 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
+            args = self.kv_mgr.kv_args
             for i, indices in enumerate(state_indices):
-                if indices is None:
+                if indices is None or len(indices) == 0:
                     continue
-                if (
-                    self.kv_mgr.kv_shard_size > 1
-                    and self.kv_mgr.kv_args.state_types[i] == StateType.DSA
-                ):
-                    # Both workers receive logical indexer pages but only send
-                    # pages owned by this rank.
-                    self._transfer_num_state_indices += np.count_nonzero(
+                state_type = args.state_types[i]
+                item_bytes = sum(args.state_item_lens[i])
+                if state_type == StateType.DSA_TAIL:
+                    # The descriptor names two live segments of one ring row.
+                    _, _, first, _, second, ring_size = indices
+                    num_indices = first + second
+                    item_bytes //= ring_size
+                elif self.kv_mgr.kv_shard_size > 1 and state_type == StateType.DSA:
+                    # Workers receive logical pages but only send their own shard.
+                    num_indices = np.count_nonzero(
                         np.asarray(indices) % self.kv_mgr.kv_shard_size
                         == self.kv_mgr.kv_shard_rank
                     )
                 else:
-                    self._transfer_num_state_indices += len(indices)
+                    num_indices = len(indices)
+                self._transfer_state_bytes += int(num_indices) * item_bytes
 
     def _prepare_send_indices(
         self,
@@ -2793,6 +3074,7 @@ class CommonKVSender(BaseKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        send_aux: bool = True,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -2819,7 +3101,10 @@ class CommonKVSender(BaseKVSender):
             kv_indices,
             index_slice,
             is_last_chunk,
-            aux_index=self.aux_index if is_last_chunk else None,
+            # send_aux=False: another PP stage writes this room's aux. Only the
+            # Mooncake manager accepts a last chunk without one; the early-send
+            # gate requires that backend.
+            aux_index=self.aux_index if is_last_chunk and send_aux else None,
             state_indices=state_indices if is_last_chunk else None,
             num_kv_tokens=num_kv_tokens,
             wait_event=wait_event,
@@ -2945,6 +3230,9 @@ class CommonKVSender(BaseKVSender):
                     self.kv_mgr.request_status.pop(
                         _pp_held_key(self.bootstrap_room), None
                     )
+                    self.kv_mgr.request_status.pop(
+                        pp_local_result_key(self.bootstrap_room), None
+                    )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self._retire_sends()
@@ -3025,9 +3313,10 @@ class CommonKVSender(BaseKVSender):
 
 
 class CommonKVReceiver(BaseKVReceiver):
+    # Set by init() from the /route answer.
+    prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
-    _lifecycle_lock = nullcontext()
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3044,8 +3333,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
-        if mgr.defer_decode_allocation:
-            self._lifecycle_lock = threading.RLock()
+        # Serializes the rebootstrap error callback with poll() and clear().
+        self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None
         self.require_staging: bool = False
         # Filled by send_metadata; staging cleanup can run before it under overlap.
@@ -3100,6 +3389,11 @@ class CommonKVReceiver(BaseKVReceiver):
                 "prefill_complete requires decode attention TP of at least the "
                 "prefill attention TP for MLA models"
             )
+        if reason is None:
+            try:
+                self.kv_mgr.validate_prefill_aux_buffers(info.aux_item_lens)
+            except ValueError as exc:
+                reason = str(exc)
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -3137,16 +3431,21 @@ class CommonKVReceiver(BaseKVReceiver):
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
                     sock.send_multipart(
-                        [
-                            b"BOOTSTRAP",
-                            str(self.bootstrap_room).encode("ascii"),
-                            self.kv_mgr.local_ip.encode("ascii"),
-                            str(self.kv_mgr.rank_port).encode("ascii"),
-                            str(self.required_dst_info_num).encode("ascii"),
-                        ]
+                        self.encode_to_prefill(
+                            Bootstrap(
+                                room=self.bootstrap_room,
+                                host=self.kv_mgr.local_ip,
+                                port=self.kv_mgr.rank_port,
+                                required_dst_info_num=self.required_dst_info_num,
+                            )
+                        )
                     )
         except zmq.ZMQError:
             self.abort()
+
+    def _dropped_aux_row(self) -> bool:
+        rooms = self.kv_mgr._dropped_aux_rooms
+        return rooms is not None and self.bootstrap_room in rooms
 
     def poll(self) -> KVPoll:
         with self._lifecycle_lock:
@@ -3154,8 +3453,12 @@ class CommonKVReceiver(BaseKVReceiver):
 
     def _poll(self) -> KVPoll:
         if self.conclude_state is not None:
+            if self.conclude_state == KVPoll.Success and self._dropped_aux_row():
+                self.conclude_state = KVPoll.Failed
             return self.conclude_state
         status = self.kv_mgr.check_status(self.bootstrap_room)
+        if status == KVPoll.Success and self._dropped_aux_row():
+            status = KVPoll.Failed
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
@@ -3266,6 +3569,15 @@ class CommonKVReceiver(BaseKVReceiver):
             response = _get_bootstrap_session(self.bootstrap_addr).get(url, timeout=5)
             if response.status_code == 200:
                 bootstrap_info = response.json()
+                if (
+                    bootstrap_info.get("watermark_policy")
+                    != self.kv_mgr.kv_args.watermark_policy
+                ):
+                    logger.error(
+                        "Watermark policy mismatch with prefill %s",
+                        self.bootstrap_addr,
+                    )
+                    return None
                 bootstrap_info["pp_rank"] = int(target_pp_rank)
                 return bootstrap_info
             else:
@@ -3356,6 +3668,17 @@ class CommonKVReceiver(BaseKVReceiver):
         if entries:
             logger.debug(f"Closed {len(entries)} receiver ZMQ PUSH socket(s)")
 
+    @property
+    def wire_version(self) -> WireVersion:
+        """The version negotiated with this receiver's prefill on /route."""
+        info = self.prefill_info
+        if info is None or info.header_ver is None:
+            return LEGACY_WIRE
+        return WireVersion(header_ver=info.header_ver, transport_ver=info.transport_ver)
+
+    def encode_to_prefill(self, body) -> List[bytes]:
+        return self.kv_mgr.encode_shared(body, version=self.wire_version)
+
     @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):
         ip_address = bootstrap_info["rank_ip"]
@@ -3370,7 +3693,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if not self.bootstrap_infos:
             return True
 
-        message = self.kv_mgr.build_receiver_registration_message()
+        message = self.kv_mgr.build_registration_frames(version=self.wire_version)
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -3430,7 +3753,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         for bootstrap_info in self.bootstrap_infos:
-            message = self.kv_mgr.build_receiver_metadata_message(
+            message = self.kv_mgr.build_transfer_frames(
+                version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
                 required_dst_info_num=self.required_dst_info_num,
                 kv_indices=kv_indices,
@@ -3499,6 +3823,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            if self.kv_mgr._dropped_aux_rooms is not None:
+                self.kv_mgr._dropped_aux_rooms.discard(self.bootstrap_room)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
@@ -3561,12 +3887,14 @@ class CommonKVReceiver(BaseKVReceiver):
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
                     sock.send_multipart(
-                        AbortNotification(
-                            room=self.bootstrap_room,
-                            decode_ip=self.kv_mgr.local_ip,
-                            decode_port=self.kv_mgr.rank_port,
-                            generation=self._abort_generation,
-                        ).to_zmq()
+                        self.encode_to_prefill(
+                            AbortNotification(
+                                room=self.bootstrap_room,
+                                decode_ip=self.kv_mgr.local_ip,
+                                decode_port=self.kv_mgr.rank_port,
+                                generation=self._abort_generation,
+                            )
+                        )
                     )
                 logger.debug(
                     f"Sent abort notification for room {self.bootstrap_room} "
@@ -3601,7 +3929,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
+        self.watermark_policy: Optional[str] = None
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
+        self.aux_item_lens: Optional[List[int]] = None
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
         self.enable_kv_cache_sharding: Optional[bool] = None
@@ -3697,6 +4027,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
+        aux_item_lens = data.get("aux_item_lens")
+        if aux_item_lens is not None:
+            aux_item_lens = [int(x) for x in aux_item_lens]
         transfer_backend = data.get("transfer_backend")
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
@@ -3728,13 +4061,16 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="Inconsistent prefill allocation policies", status=400
             )
-        self.transfer_backend = transfer_backend
-        self.header_vers = header_vers
-        self.transport_vers = transport_vers
-        self.dsv41_spec_layout = dsv41_spec_layout
-        if self.spec_kv_layout is None:
-            self.spec_kv_layout = spec_kv_layout
-        self.decode_allocation_policy = policy
+        watermark_policy = data.get("watermark_policy")
+        if self._registered_count and self.watermark_policy != watermark_policy:
+            return web.Response(
+                text="Watermark policies differ across prefill ranks", status=400
+            )
+        if self._registered_count and self.aux_item_lens != aux_item_lens:
+            return web.Response(
+                text="Disaggregation metadata buffer layout differs across prefill ranks",
+                status=400,
+            )
         rank_state_wire = data.get("state_wire")
         if (
             pp_rank in self.state_wire_by_stage
@@ -3744,6 +4080,15 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="PD state entries differ across the ranks of one pipeline stage",
                 status=400,
             )
+        self.transfer_backend = transfer_backend
+        self.header_vers = header_vers
+        self.transport_vers = transport_vers
+        self.dsv41_spec_layout = dsv41_spec_layout
+        if self.spec_kv_layout is None:
+            self.spec_kv_layout = spec_kv_layout
+        self.decode_allocation_policy = policy
+        self.watermark_policy = watermark_policy
+        self.aux_item_lens = aux_item_lens
         self.state_wire_by_stage[pp_rank] = rank_state_wire
 
         if self.attn_tp_size is None:
@@ -3853,8 +4198,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
+                watermark_policy=self.watermark_policy,
                 state_wire=self._state_wire(),
                 state_wires=self._state_wires(),
+                aux_item_lens=self.aux_item_lens,
                 follow_bootstrap_room=(
                     self.follow_bootstrap_room
                     if self.follow_bootstrap_room is not None
@@ -3882,12 +4229,16 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             # Decode fills in the negotiated pair; prefill never sends one.
             payload.pop("header_ver")
             payload.pop("transport_ver")
+            if info.watermark_policy is None:
+                payload.pop("watermark_policy")
             # No state entries are stated as none, as a server that predates
             # them answers, so an older decode reads a dense prefill's answer.
             if not info.state_wire:
                 payload.pop("state_wire")
             if not info.state_wires:
                 payload.pop("state_wires")
+            if info.aux_item_lens is None:
+                payload.pop("aux_item_lens")
             return web.json_response(payload, status=200)
 
         if not self._is_ready():
@@ -3910,7 +4261,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if self.watermark_policy is not None:
+            payload["watermark_policy"] = self.watermark_policy
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()
@@ -3970,7 +4324,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._runner = web.AppRunner(self.app, access_log=access_log)
             self._loop.run_until_complete(self._runner.setup())
 
-            site = web.TCPSite(self._runner, host=self.host, port=self.port)
+            site = web.TCPSite(
+                self._runner,
+                host=self.host,
+                port=self.port,
+                backlog=envs.SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG.get(),
+            )
             self._loop.run_until_complete(site.start())
             logger.info(
                 f"CommonKVBootstrapServer started successfully on {self.host}:{self.port}"

@@ -3,6 +3,19 @@
 import itertools
 
 
+def finalized(result):
+    """``result`` (an input-logprob ``LogprobResult``) as the scheduler reads
+    it: ``finalize_input_logprobs`` has turned the forward's spans into rows."""
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+    output = LogitsProcessorOutput(next_token_logits=None)
+    result.write_input_to(output)
+    # Finalizing replaces the shared lists' entries in place.
+    output.finalize_input_logprobs()
+    result.input_copy_done = None
+    return result
+
+
 def coverage_cases(menu, max_seqs):
     """Every singleton, every ordered pair, and wider heterogeneous cases.
 

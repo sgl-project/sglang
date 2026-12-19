@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from abc import ABC, abstractmethod
 from collections import Counter
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields
@@ -64,6 +65,21 @@ class BatchMetricsWindow:
     full_dispatches: int = 0
     wait_times_ms: list[float] = field(default_factory=list)
     reject_reasons: Counter[str] = field(default_factory=Counter)
+
+
+class RequestResource(ABC):
+    """A stage's hand-off in ``Req.extra``, closed by the executor if the request stops early."""
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+def close_request_resources(requests: Sequence[Req]) -> None:
+    for request in requests:
+        for key, value in list(request.extra.items()):
+            if isinstance(value, RequestResource):
+                del request.extra[key]
+                value.close()
 
 
 @dataclass(init=False, repr=False)
@@ -361,6 +377,7 @@ class Req:
         self.suppress_logs = True
         self.metrics.suppress_stage_breakdown = True
         self.extra["cache_dit_num_inference_steps"] = self.num_inference_steps
+        self.extra["warmup_target_num_inference_steps"] = self.num_inference_steps
         floor = getattr(type(self.sampling_params), "min_num_inference_steps", 1)
         self.num_inference_steps = max(warmup_steps, floor)
 
@@ -368,6 +385,11 @@ class Req:
         req = deepcopy(self)
         req.set_as_warmup(warmup_steps)
         return req
+
+    def warmup_target_num_inference_steps(self) -> int:
+        """Step count of the request this warmup stands in for."""
+        target = self.extra.get("warmup_target_num_inference_steps")
+        return int(self.num_inference_steps if target is None else target)
 
     def validate(self):
         """Initialize dependent fields after dataclass initialization."""
@@ -473,6 +495,8 @@ class OutputBatch:
     error: str | None = None
     # the client cancelled the request; error tells which one
     cancelled: bool = False
+    # the scheduler dropped the request after its deadline; error tells which one
+    deadline_expired: bool = False
     # the workers cannot serve another request after this error: the HTTP
     # server turns unhealthy with it until the server is restarted
     fatal_error: str | None = None

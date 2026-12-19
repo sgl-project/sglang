@@ -3,9 +3,13 @@ title: Step-3.5-Flash
 metatags:
     description: "Deploy Step-3.5 reasoning engine with SGLang. "
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
 
-import { Step35Deployment } from '/src/snippets/autoregressive/step-35-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/stepfun-ai/step-35.jsx";
 
 ## 1. Model Introduction
 
@@ -61,7 +65,7 @@ The Step-3.5-Flash series comes in only one sizes. Recommended starting configur
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-<Step35Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -342,7 +346,7 @@ sglang serve \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model stepfun-ai/Step-3.5-Flash \
   --dataset-name random \
@@ -399,7 +403,7 @@ Max ITL (ms):                            20.77
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model stepfun-ai/Step-3.5-Flash \
   --dataset-name random \
@@ -456,7 +460,7 @@ Max ITL (ms):                            460.85
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model stepfun-ai/Step-3.5-Flash \
   --dataset-name random \

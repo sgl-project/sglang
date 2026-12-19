@@ -187,7 +187,7 @@ class _SharedPageEnvelopeHostBacking:
 
         self.pin_memory = pin_memory
         self.lock = threading.RLock()
-        alloc_func = ALLOC_MEMORY_FUNCS[device_buffers[0].device]
+        alloc_func = ALLOC_MEMORY_FUNCS[device_buffers[0].device.type]
         # Kept for the release/resume round trip: the backing is re-allocated
         # with the same geometry once every sharing pool has been offloaded.
         self._alloc_func = alloc_func

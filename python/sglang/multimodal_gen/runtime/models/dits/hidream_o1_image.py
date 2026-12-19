@@ -153,6 +153,33 @@ class HiDreamO1MLP(nn.Module):
         return x
 
 
+def _mixed_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_causal_tokens: int,
+    scale: float,
+) -> torch.Tensor:
+    # The timestep token is the last prompt token. It sees the full sequence,
+    # just like the image patches. The preceding text rows see a causal prefix.
+    q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+    enable_gqa = q.size(1) != k.size(1)
+    suffix = torch.nn.functional.scaled_dot_product_attention(
+        q[:, :, num_causal_tokens:], k, v, scale=scale, enable_gqa=enable_gqa
+    )
+    if not num_causal_tokens:
+        return suffix.transpose(1, 2)
+    prefix = torch.nn.functional.scaled_dot_product_attention(
+        q[:, :, :num_causal_tokens],
+        k[:, :, :num_causal_tokens],
+        v[:, :, :num_causal_tokens],
+        is_causal=True,
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )
+    return torch.cat((prefix, suffix), dim=2).transpose(1, 2)
+
+
 class HiDreamO1Attention(nn.Module):
     def __init__(
         self,
@@ -273,7 +300,8 @@ class HiDreamO1Attention(nn.Module):
         hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        num_causal_tokens: int = 0,
     ) -> torch.Tensor:
         batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
         qkv, _ = self.qkv_proj(hidden_states)
@@ -306,7 +334,10 @@ class HiDreamO1Attention(nn.Module):
         else:
             q, k = qwen3_apply_rotary_pos_emb(q, k, cos, sin)
 
-        attn_output = self._masked_attention(q, k, v, attention_mask)
+        if attention_mask is None:
+            attn_output = _mixed_attention(q, k, v, num_causal_tokens, self.scaling)
+        else:
+            attn_output = self._masked_attention(q, k, v, attention_mask)
         output, _ = self.o_proj(attn_output.reshape(batch_size, seq_len, -1))
         return output
 
@@ -344,14 +375,17 @@ class HiDreamO1DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        num_causal_tokens: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(hidden_states, cos, sin, attention_mask)
+        hidden_states = self.self_attn(
+            hidden_states, cos, sin, attention_mask, num_causal_tokens
+        )
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
@@ -396,14 +430,15 @@ class HiDreamO1TextModel(nn.Module):
         self,
         inputs_embeds: torch.Tensor,
         position_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        num_causal_tokens: int = 0,
     ) -> torch.Tensor:
         cos, sin = self.rotary_emb(position_ids, inputs_embeds.dtype)
         hidden_states = inputs_embeds
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(
-                hidden_states, residual, cos, sin, attention_mask
+                hidden_states, residual, cos, sin, attention_mask, num_causal_tokens
             )
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
@@ -552,7 +587,7 @@ class HiDreamO1ImageModel(nn.Module):
         patchified_latents: torch.Tensor,
         timestep: torch.Tensor,
         position_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
     ) -> torch.Tensor:
         inputs_embeds = self.language_model.embed_tokens(input_ids)
         # <|tms_token|> slots carry the flow timestep instead of a token embedding.
@@ -566,7 +601,9 @@ class HiDreamO1ImageModel(nn.Module):
         image_embeds = self.x_embedder(patchified_latents).to(inputs_embeds.dtype)
         inputs_embeds = torch.cat([inputs_embeds, image_embeds], dim=1)
 
-        hidden_states = self.language_model(inputs_embeds, position_ids, attention_mask)
+        hidden_states = self.language_model(
+            inputs_embeds, position_ids, attention_mask, input_ids.size(1) - 1
+        )
         return self.final_layer2(hidden_states)
 
 
@@ -575,8 +612,8 @@ class HiDreamO1ImageTransformer(BaseDiT):
     _compile_conditions = [lambda n, m: isinstance(m, HiDreamO1DecoderLayer)]
     param_names_mapping = HiDreamO1ImageDitConfig().arch_config.param_names_mapping
     reverse_param_names_mapping: dict = {}
-    # The mixed causal/bidirectional mask is passed to attention as a dense
-    # [B, 1, S, S] additive tensor, which only the SDPA path consumes.
+    # A dense additive mask is the reference path. The compact mixed mask
+    # uses causal and unmasked SDPA calls.
     _supported_attention_backends = {AttentionBackendEnum.TORCH_SDPA}
 
     def __init__(
@@ -607,7 +644,7 @@ class HiDreamO1ImageTransformer(BaseDiT):
         *,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
         **kwargs,
     ) -> torch.Tensor:
         # Text conditioning arrives as input_ids because the backbone embeds the
@@ -615,7 +652,7 @@ class HiDreamO1ImageTransformer(BaseDiT):
         seq_len = position_ids.shape[-1]
         # Dim 0 may be 1: every request in a batch shares one prompt, so SDPA
         # broadcasts a single [1, 1, S, S] mask across the batch.
-        if tuple(attention_mask.shape) not in (
+        if attention_mask is not None and tuple(attention_mask.shape) not in (
             (1, 1, seq_len, seq_len),
             (hidden_states.shape[0], 1, seq_len, seq_len),
         ):

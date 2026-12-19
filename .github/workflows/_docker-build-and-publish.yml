@@ -6,6 +6,10 @@ name: Build and Publish Multi-Arch Docker Images
 on:
   workflow_call:
     inputs:
+      docker_target:
+        description: "Dockerfile target stage (framework or runtime)"
+        required: true
+        type: string
       sgl_version:
         description: "Version string passed as SGL_VERSION build arg (empty to skip)"
         required: false
@@ -162,11 +166,11 @@ jobs:
           mapfile -t METADATA_ARGS < /tmp/docker-metadata-cu130.args
 
           docker buildx build \
-            --target framework_final \
+            --target ${{ inputs.docker_target }} \
             --platform linux/amd64 \
             --output type=image,name=${{ inputs.image_repo }},push-by-digest=true,name-canonical=true,push=true \
             -f docker/Dockerfile \
-            --build-arg CUDA_VERSION=13.0.3 \
+            --build-arg CUDA_VERSION=13.4.1 \
             --build-arg BUILD_TYPE=all \
             --build-arg INSTALL_FLASHINFER_JIT_CACHE=1 \
             "${METADATA_ARGS[@]}" \
@@ -243,11 +247,11 @@ jobs:
           mapfile -t METADATA_ARGS < /tmp/docker-metadata-cu130.args
 
           docker buildx build \
-            --target framework_final \
+            --target ${{ inputs.docker_target }} \
             --platform linux/arm64 \
             --output type=image,name=${{ inputs.image_repo }},push-by-digest=true,name-canonical=true,push=true \
             -f docker/Dockerfile \
-            --build-arg CUDA_VERSION=13.0.3 \
+            --build-arg CUDA_VERSION=13.4.1 \
             --build-arg BUILD_TYPE=all \
             --build-arg INSTALL_FLASHINFER_JIT_CACHE=1 \
             "${METADATA_ARGS[@]}" \

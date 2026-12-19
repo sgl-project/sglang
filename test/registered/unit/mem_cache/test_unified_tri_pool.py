@@ -29,7 +29,10 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_mamba_slots,
 )
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
-from sglang.srt.mem_cache.capacity import check_decode_capacity
+from sglang.srt.mem_cache.capacity import (
+    check_decode_capacity,
+    create_prefill_budget,
+)
 from sglang.srt.mem_cache.kv.alloc.band import FloatBand
 from sglang.srt.mem_cache.kv.alloc.chain import (
     ChainAllocator,
@@ -38,9 +41,8 @@ from sglang.srt.mem_cache.kv.alloc.chain import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import FLUSH_ENDS, plan
+from sglang.srt.mem_cache.kv.decl import StateGeometry
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
@@ -66,7 +68,7 @@ from sglang.test.unified_allocator_fixtures import (
 
 # Hermetic convention of this directory's pool tests: plain unittest.TestCase,
 # only ci_register imported (no heavy sglang.test.test_utils chain).
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 
@@ -1183,17 +1185,14 @@ class TestTriFactorySizing(_PoolTestCase):
         self.assertEqual(outcomes[True], outcomes[False])
 
     def _state_placement(self):
-        region = DraftStateRegion(
-            lane_num=2,
-            state=DraftStateGeometry(
-                conv_state_shapes=((3, 8),),
-                conv_dtype=torch.bfloat16,
-                temporal_state_shape=(0, 0, 0),
-                temporal_dtype=torch.float32,
-            ),
+        state = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(0, 0, 0),
+            temporal_dtype=torch.float32,
         )
         return FusedDraftPlacement.from_counts(
-            counts={"mamba": [1, 1]}, regions={"mamba": region}
+            counts={"mamba": [1, 1]}, geometries={"mamba": state}
         )
 
     def test_bs1_floor_fails_loud_before_construction(self):
@@ -1544,7 +1543,35 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
             mamba_evictable_size=lambda: 0,
             supports_mamba=lambda: True,
             window_retain_size=lambda component: 1 << 20,
+            supports_prefix_sharing=lambda: False,
+            window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda: 0,
         )
+
+    def test_shared_pool_rejects_scalar_preallocation(self):
+        _, allocator, _, _ = self._build()
+        page = allocator.page_size
+        demand = token_demand(allocator, page, page)
+        with self.assertRaises(TypeError):
+            allocator.prealloc_fits(demand, evictable={}, full_budget_tokens=page)
+
+    def test_unknown_window_rejects_the_entire_hold(self):
+        _, allocator, _, _ = self._build()
+        budget = create_prefill_budget(allocator, self._empty_tree())
+        window = allocator.target_window_pool()
+        with self.assertRaises(KeyError):
+            budget.hold_at_least(8, {window: 4, "typo": 4})
+        self.assertEqual(budget.total_offset, 0)
+        self.assertEqual(budget.window_offsets[window], 0)
+
+    def test_pending_holds_cannot_mask_invalid_demand(self):
+        _, allocator, _, _ = self._build()
+        budget = create_prefill_budget(allocator, self._empty_tree())
+        budget.hold_at_least(4, {allocator.target_window_pool(): 4})
+        with self.assertRaises(ValueError):
+            budget.admits(token_demand(allocator, -1, 4))
+        with self.assertRaises(ValueError):
+            budget.admits(KVDemand(4, {}))
 
     def test_a_pair_each_side_can_host_alone_is_still_refused(self):
         # page_size 1 leaves no slack between the per-side and joint views;
@@ -1554,26 +1581,15 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         full_demand = largest_take(allocator, owner)
         swa_demand = largest_take(allocator, window)
         self.assertGreater(min(full_demand, swa_demand), 0)
-        # Each side alone has room for its own half ...
+        # Each demand fits alone, but both draw on the same bytes.
         self.assertTrue(allocator.units_fit({owner: full_demand // 4}))
         self.assertTrue(allocator.units_fit({window: swa_demand // 4}))
-        # ... yet the two draw on the same bytes, so the grid refuses the pair,
-        # with budgets holding nothing back (counted from zero).
-        self.assertFalse(
-            allocator.ensure_capacity(token_demand(allocator, full_demand, swa_demand))
-        )
-        self.assertFalse(
-            allocator.prealloc_fits(
-                token_demand(allocator, full_demand, swa_demand),
-                evictable=evictable_by_sub_pool(self._empty_tree(), allocator),
-                full_budget_tokens=0,
-                window_budget_tokens={allocator.target_window_pool(): 0},
-            )
-        )
+        demand = token_demand(allocator, full_demand, swa_demand)
+        budget = create_prefill_budget(allocator, self._empty_tree())
+        self.assertFalse(allocator.ensure_capacity(demand))
+        self.assertFalse(budget.admits(demand))
 
     def test_the_scheduler_budget_still_binds(self):
-        # Over a shared memory decode budgets count from zero: minus the tokens held
-        # back for running requests, charged beside the request on both sides at once.
         _, allocator, _, _ = self._build()
         page_size = allocator.page_size
         owner, (window,), _ = allocator.sub_pool_roles()
@@ -1581,12 +1597,9 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         request = token_demand(allocator, page_size, page_size)
 
         def fits(full_held, window_held):
-            return allocator.prealloc_fits(
-                request,
-                evictable=evictable,
-                full_budget_tokens=-full_held,
-                window_budget_tokens={allocator.target_window_pool(): -window_held},
-            )
+            budget = create_prefill_budget(allocator, self._empty_tree())
+            budget.hold_at_least(full_held, {window: window_held})
+            return budget.admits(request)
 
         held = 2 * page_size
         self.assertTrue(fits(held, held))

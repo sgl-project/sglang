@@ -12,9 +12,6 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     PdRoleSwitchReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
-from sglang.srt.managers.scheduler_components.prefill_busy_clock import (  # noqa: E402
-    PrefillBusyClock,
-)
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     IndexedReqList,
     ListKind,
@@ -23,9 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
-
-SECOND_NS = 1_000_000_000
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestHandlePdRoleSwitch(unittest.TestCase):
@@ -44,7 +39,6 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
 
     def _scheduler(self, mode, *, enable=True, idle=True):
         s = Scheduler.__new__(Scheduler)
-        s.disaggregation_mode = mode
         sa = ServerArgs(
             model_path="dummy",
             disaggregation_mode=mode.value,
@@ -58,14 +52,11 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.teardown_disaggregation = teardown_patcher.start()
         self.addCleanup(teardown_patcher.stop)
         s.init_disaggregation = MagicMock()
-        s.gc_freezer = MagicMock()
-        s._sync_disaggregation_mode_to_subcomponents = MagicMock()
+        s.gc_controller = MagicMock()
         s._event_loop_should_restart = False
         s._pd_role_switch_in_progress = False
         s._pd_role_switch_unhealthy = False
         s.tp_worker = MagicMock()
-        s.metrics_reporter = SimpleNamespace(prefill_busy_clock=PrefillBusyClock())
-        s.total_prefill_busy_us = 0
         return s
 
     def test_rejected_when_not_idle(self):
@@ -122,73 +113,6 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.teardown_disaggregation.assert_not_called()
         self.assertEqual(rc.get_disagg().disaggregation_mode, "prefill")
 
-    def test_flip_keeps_the_published_prefill_busy_time_continuous(self):
-        s = self._scheduler(DisaggregationMode.DECODE)
-        # Like the real rebuild, re-read the flipped role from the context.
-        s.init_disaggregation = MagicMock(
-            side_effect=lambda: setattr(
-                s,
-                "disaggregation_mode",
-                DisaggregationMode(rc.get_disagg().disaggregation_mode),
-            )
-        )
-        s.total_prefill_busy_us = 7
-        clock = s.metrics_reporter.prefill_busy_clock
-        # An hour of decode work runs the clock, which a decode engine does not publish.
-        clock.mark_busy(0)
-        published = []
-
-        def at(now_s):
-            return patch(
-                "sglang.srt.managers.scheduler.time.monotonic_ns",
-                return_value=now_s * SECOND_NS,
-            )
-
-        def flip(new_role):
-            out = Scheduler.handle_pd_role_switch(
-                s, PdRoleSwitchReqInput(new_role=new_role)
-            )
-            self.assertTrue(out.success, out.message)
-
-        with at(3600):
-            published.append(s._get_total_prefill_busy_us())
-            flip("prefill")
-            published.append(s._get_total_prefill_busy_us())
-        clock.mark_busy(3601 * SECOND_NS)
-        with at(3602):
-            published.append(s._get_total_prefill_busy_us())
-            flip("decode")
-            published.append(s._get_total_prefill_busy_us())
-        with at(4000):
-            published.append(s._get_total_prefill_busy_us())
-            flip("prefill")
-            published.append(s._get_total_prefill_busy_us())
-
-        self.assertEqual(published, [7, 7, 1_000_007, 1_000_007, 1_000_007, 1_000_007])
-
-    def test_failed_rebuild_keeps_the_published_prefill_busy_time(self):
-        s = self._scheduler(DisaggregationMode.DECODE)
-
-        def assign_role_then_fail():
-            s.disaggregation_mode = DisaggregationMode(
-                rc.get_disagg().disaggregation_mode
-            )
-            raise RuntimeError("rebuild failed")
-
-        s.init_disaggregation = MagicMock(side_effect=assign_role_then_fail)
-        s.total_prefill_busy_us = 7
-        # An hour of decode work runs the clock, which a decode engine does not publish.
-        s.metrics_reporter.prefill_busy_clock.mark_busy(0)
-        with patch(
-            "sglang.srt.managers.scheduler.time.monotonic_ns",
-            return_value=3600 * SECOND_NS,
-        ):
-            out = Scheduler.handle_pd_role_switch(
-                s, PdRoleSwitchReqInput(new_role="prefill")
-            )
-            self.assertFalse(out.success)
-            self.assertEqual(s._get_total_prefill_busy_us(), 7)
-
     def test_rejected_when_switch_in_progress(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s._pd_role_switch_in_progress = True
@@ -231,7 +155,8 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # Teardown + rebuild attempted exactly once (no rollback).
         self.assertEqual(s.teardown_disaggregation.call_count, 1)
         self.assertEqual(s.init_disaggregation.call_count, 1)
-        s._sync_disaggregation_mode_to_subcomponents.assert_not_called()
+        # The override stands: every reader sees the new role.
+        self.assertEqual(s.disaggregation_mode, DisaggregationMode.DECODE)
         # A subsequent switch is rejected because the instance is unhealthy.
         out2 = Scheduler.handle_pd_role_switch(
             s, PdRoleSwitchReqInput(new_role="prefill")
@@ -260,7 +185,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # Teardown raised, so rebuild is never attempted.
         self.assertEqual(s.teardown_disaggregation.call_count, 1)
         s.init_disaggregation.assert_not_called()
-        s._sync_disaggregation_mode_to_subcomponents.assert_not_called()
+        self.assertEqual(s.disaggregation_mode, DisaggregationMode.PREFILL)
 
 
 class TestPdRoleSwitchStartupValidation(unittest.TestCase):
@@ -367,7 +292,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
     """teardown() must stop+join the transfer workers it started, so a P->D->P
     flip loop does not leak transfer threads per cycle."""
 
-    def test_teardown_joins_transfer_workers(self):
+    def _manager(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
         m._stopped = False
@@ -381,12 +306,17 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._socket_cache = {}
         m._monitor_cache = {}
         m.transport = MagicMock()
+        m._tp_up_scratch = MagicMock()
         m.request_status = MagicMock(spec=PPConsensusStore)
         # Built from KVArgs' own annotations: teardown walks several ptr/len
         # pairs, and hardcoding them here goes stale every time one is added.
         from sglang.srt.disaggregation.base.conn import KVArgs
 
         m.kv_args = SimpleNamespace(**{name: [] for name in KVArgs.__annotations__})
+        return m
+
+    def test_teardown_joins_transfer_workers(self):
+        m = self._manager()
         for i, (q, ex) in enumerate(zip(m.transfer_queues, m.executors)):
             t = threading.Thread(
                 target=m.transfer_worker, args=(q, ex, None, i), daemon=True
@@ -406,6 +336,74 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         self.assertEqual(m.transfer_queues, [])
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
+        # The gather scratch is registered with the engine, not the transport.
+        m._tp_up_scratch.close.assert_called_once_with()
+
+    def test_teardown_pins_the_gather_scratch_of_a_worker_that_outlives_the_join(self):
+        """A worker still running after the join may read its gather scratch, so it
+        stays registered and allocated after the manager is discarded."""
+        from sglang.srt.disaggregation.mooncake import tp_up_gather
+
+        class _ShortJoinThread(threading.Thread):
+            # Shortens teardown's 3 s join; the worker is held either way.
+            def join(self, timeout=None):
+                super().join(timeout=0.05)
+
+        def _buffer(size, device, gpu_id, custom_mem_pool=None):
+            return MagicMock(
+                get_ptr=MagicMock(return_value=0x1000),
+                get_size=MagicMock(return_value=size),
+            )
+
+        m = self._manager()
+        engine = MagicMock()
+        engine.try_register.return_value = True
+        pool = tp_up_gather.GatherScratchPool(engine=engine, gpu_id=0)
+        m._tp_up_scratch = pool
+        holding, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def worker():
+            # Hold the scratch mid-send across teardown, then ask for a larger one.
+            seen["scratch"] = pool.get(64)
+            holding.set()
+            release.wait(10)
+            seen["pinned"] = any(
+                s is seen["scratch"] for s in tp_up_gather._PINNED_SCRATCH
+            )
+            try:
+                pool.get(tp_up_gather.STATE_SCRATCH_MIN_BYTES * 2)
+            except RuntimeError as e:
+                seen["regrow"] = e
+
+        pinned = len(tp_up_gather._PINNED_SCRATCH)
+        t = _ShortJoinThread(target=worker, daemon=True)
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
+                return_value=(None, None),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.staging_buffer.StagingBuffer",
+                side_effect=_buffer,
+            ),
+        ):
+            try:
+                t.start()
+                self.assertTrue(holding.wait(10))
+                m._worker_threads = [t]
+                MooncakeKVManager.teardown(m)
+                self.assertTrue(t.is_alive())
+                release.set()
+                threading.Thread.join(t, timeout=10)
+                self.assertFalse(t.is_alive())
+                self.assertTrue(seen["pinned"])
+                self.assertRegex(str(seen["regrow"]), "torn down")
+                engine.batch_deregister.assert_not_called()
+                engine.try_register.assert_called_once()
+            finally:
+                release.set()
+                del tp_up_gather._PINNED_SCRATCH[pinned:]
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")
@@ -552,25 +550,22 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             scheduler.tp_worker.get_decode_cuda_graph_bs.return_value = (
                 [] if insufficient_memory else [1]
             )
-            scheduler.init_disaggregation.side_effect = lambda s=scheduler: setattr(
-                s,
-                "disaggregation_mode",
-                DisaggregationMode(rc.get_disagg().disaggregation_mode),
-            )
+        # The workers share this process's context, so each one's role is kept
+        # here and published before its handler runs.
+        roles = [DisaggregationMode.PREFILL.value] * len(schedulers)
 
         async def fanout(req):
             results = []
             for index, scheduler in enumerate(schedulers):
                 rc.get_context().set_server_args(scheduler.server_args)
-                rc.get_context().override(
-                    "test.role", disaggregation_mode=scheduler.disaggregation_mode.value
-                )
+                rc.get_context().override("test.role", disaggregation_mode=roles[index])
                 with patch.object(
                     role_switch,
                     "get_available_gpu_memory",
                     return_value=available_memory[index],
                 ):
                     results.append(role_switch.handle_pd_role_switch(scheduler, req))
+                roles[index] = rc.get_disagg().disaggregation_mode
             if req.prepare_only:
                 for scheduler in schedulers:
                     scheduler.init_disaggregation.assert_not_called()
@@ -614,9 +609,7 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             for scheduler in schedulers:
                 scheduler.init_disaggregation.assert_not_called()
                 scheduler.teardown_disaggregation.assert_not_called()
-                self.assertEqual(
-                    scheduler.disaggregation_mode, DisaggregationMode.PREFILL
-                )
+            self.assertEqual(roles, ["prefill"] * len(schedulers))
 
             available_memory[1] = 2.0
             schedulers[1].is_fully_idle.return_value = True
@@ -625,9 +618,7 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manager.disaggregation_mode, DisaggregationMode.DECODE)
             for scheduler in schedulers:
                 scheduler.init_disaggregation.assert_called_once()
-                self.assertEqual(
-                    scheduler.disaggregation_mode, DisaggregationMode.DECODE
-                )
+            self.assertEqual(roles, ["decode"] * len(schedulers))
 
 
 class TestStartupDecodeGraphReuse(unittest.TestCase):
