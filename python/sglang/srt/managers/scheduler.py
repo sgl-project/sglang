@@ -139,7 +139,6 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs, freeze_env_reads
-from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -185,8 +184,6 @@ from sglang.srt.managers.io_struct import (
     DumperControlReqOutput,
     EndWeightUpdateReqInput,
     ExpertDistributionReq,
-    ExpertDistributionReqOutput,
-    ExpertDistributionReqType,
     FinishReasonDict,
     FlushCacheReqInput,
     FreezeGCReq,
@@ -292,12 +289,16 @@ from sglang.srt.managers.scheduler_components.dp_attn import (
     DRAIN_STATE_NO_LISTENER,
     MLP_SYNC_CARRIES_DRAIN_STATE,
     SchedulerDPAttnAdapter,
+    control_requests_agree_through_gather,
     should_skip_scheduler_all_gather,
 )
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+from sglang.srt.managers.scheduler_components.expert_distribution_control import (
+    ExpertDistributionControl,
+)
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.gc_controller import GCController
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
@@ -858,8 +859,9 @@ class Scheduler(
 
         self.maybe_init_mm_feature_receive_budget()
 
-        # Before the DP-attention adapter, which carries its full-GC votes.
+        # Before the DP-attention adapter, which carries their votes.
         self.init_gc_controller()
+        self.init_expert_distribution_control()
         self.init_dp_attn_adapter()
 
         self.init_pool_stats_observer()
@@ -3169,6 +3171,7 @@ class Scheduler(
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
             **self.gc_controller.full_gc_vote_callbacks(),
+            **self.expert_distribution_control.dp_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
         )
 
@@ -3258,6 +3261,15 @@ class Scheduler(
             sync_full_gc=not should_skip_scheduler_all_gather(
                 get_parallel().num_dp_ranks
             ),
+        )
+
+    def init_expert_distribution_control(self) -> None:
+        """Start, stop and dump the expert-distribution record; with
+        attention-DP gathers, on every rank at the same step."""
+        self.expert_distribution_control = ExpertDistributionControl(
+            agree_through_gather=control_requests_agree_through_gather(),
+            wait_for_launched_forward=self.wait_for_launched_forward,
+            send_output=self.send_control_output,
         )
 
     def init_rank_consensus_checker(self) -> None:
@@ -7945,16 +7957,7 @@ class Scheduler(
         return role_switch.handle_pd_role_switch(self, recv_req)
 
     def expert_distribution_handle(self, recv_req: ExpertDistributionReq):
-        action = recv_req.action
-        if action == ExpertDistributionReqType.START_RECORD:
-            get_global_expert_distribution_recorder().start_record()
-        elif action == ExpertDistributionReqType.STOP_RECORD:
-            get_global_expert_distribution_recorder().stop_record()
-        elif action == ExpertDistributionReqType.DUMP_RECORD:
-            get_global_expert_distribution_recorder().dump_record()
-        else:
-            raise ValueError(f"Unrecognized ExpertDistributionReq value: {recv_req=}")
-        return ExpertDistributionReqOutput()
+        return self.expert_distribution_control.handle(recv_req)
 
     def open_session(self, recv_req: OpenSessionReqInput):
         if (

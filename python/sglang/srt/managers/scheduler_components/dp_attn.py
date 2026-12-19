@@ -181,12 +181,15 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
+    # Expert-distribution requests this rank holds (see DPExpertDistributionVote).
+    num_pending_expert_distribution_reqs: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
     any_full_gc_vote: bool = False
+    min_pending_expert_distribution_reqs: int = 0
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -215,6 +218,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                self.num_pending_expert_distribution_reqs,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +244,9 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                # An absent slot holds no request, so none is applied while one is
+                # absent: the dump's WORLD all-reduce would wait for it.
+                0,  # num_pending_expert_distribution_reqs
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -259,6 +266,9 @@ class MLPSyncBatchInfo:
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
+        self.min_pending_expert_distribution_reqs = (
+            self.num_pending_expert_distribution_reqs
+        )
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -351,6 +361,8 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        # Every rank's count: a request runs only once every rank holds it.
+        self.min_pending_expert_distribution_reqs = int(global_info_cpu[..., 15].min())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -422,6 +434,21 @@ def should_skip_scheduler_all_gather(num_dp_ranks: int) -> bool:
     """
 
     return num_dp_ranks == 1 or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+
+
+def control_requests_agree_through_gather() -> bool:
+    """Whether a control request whose collective spans the DP groups waits for
+    a vote in the MLP-sync gather. Every attention-DP rank gathers once per step
+    over the TP group there, and all of them read the same rows. PP and elastic
+    EP stay out, as for DPStepCounter: that their ranks always read the same rows
+    is unverified."""
+    parallel = get_parallel()
+    return (
+        parallel.attn_dp_size > 1
+        and parallel.pp_size == 1
+        and get_exec().moe.elastic_ep_backend is None
+        and not should_skip_scheduler_all_gather(parallel.num_dp_ranks)
+    )
 
 
 def _local_decode_cuda_graph_vote(
@@ -637,6 +664,20 @@ class DPFullGCVote:
         self.any = local
 
 
+class DPExpertDistributionVote:
+    """Carries how many expert-distribution requests (start, stop, dump record)
+    this rank holds through the MLP-sync gather. Under local control broadcast
+    each DP group receives a request in its own step, but the dump all-reduces
+    over WORLD; so after a gather every rank applies the requests that every
+    rank holds, the minimum, and a rank holding one its peers lack waits."""
+
+    __slots__ = ("local", "agreed")
+
+    def __init__(self, local: int) -> None:
+        self.local = local
+        self.agreed = 0
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -690,6 +731,7 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
+    expert_distribution_vote: Optional[DPExpertDistributionVote] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -814,6 +856,11 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        num_pending_expert_distribution_reqs=(
+            expert_distribution_vote.local
+            if expert_distribution_vote is not None
+            else 0
+        ),
     )
 
     if num_dp_ranks == 1:
@@ -834,6 +881,10 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if expert_distribution_vote is not None and metadata_ready:
+        expert_distribution_vote.agreed = (
+            mlp_sync_info.min_pending_expert_distribution_reqs
+        )
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -941,6 +992,10 @@ class SchedulerDPAttnAdapter:
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
     on_full_gc_vote: Optional[Callable[[], object]] = None
+    # How many expert-distribution requests this rank holds, and how many every
+    # rank applies after a gather (see DPExpertDistributionVote).
+    get_num_pending_expert_distribution_reqs: Callable[[], int] = lambda: 0
+    on_expert_distribution_agreed: Optional[Callable[[int], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -979,6 +1034,9 @@ class SchedulerDPAttnAdapter:
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
         full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
+        expert_distribution_vote = DPExpertDistributionVote(
+            self.get_num_pending_expert_distribution_reqs()
+        )
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -993,11 +1051,17 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            expert_distribution_vote=expert_distribution_vote,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
+        if (
+            expert_distribution_vote.agreed > 0
+            and self.on_expert_distribution_agreed is not None
+        ):
+            self.on_expert_distribution_agreed(expert_distribution_vote.agreed)
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (
