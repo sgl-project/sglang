@@ -1500,6 +1500,7 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    SGLANG_NPU_A5_MEGAMOE_SHARED_EXPERT_OPT = EnvBool(False)
 
     # ===================================================================
     # MUSA
