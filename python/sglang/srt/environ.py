@@ -313,6 +313,15 @@ def _with_amd_k31(nv_preset: EnvBool) -> Callable[[], bool]:
     )
 
 
+def _default_spec_tp_sync() -> str:
+    # On MI35x, a one-ULP difference can split greedy acceptance across ranks.
+    if envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get() and _default_hip():
+        return "all"
+    if envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get():
+        return "all,-dflash-accept-greedy"
+    return "init"
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -2151,7 +2160,7 @@ class Envs:
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     # The default syncs only the startup memory probes: ranks compute every per-step
     # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
-    SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "init"))
+    SGLANG_SPEC_TP_SYNC = EnvStr(_default_spec_tp_sync)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
