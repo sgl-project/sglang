@@ -91,9 +91,14 @@ def qsa_fast_topk(
         length = int(lengths[row])
         width = min(length, topk)
         if width:
-            output[row, :width] = torch.topk(
-                logits[row, start : start + length], width
-            ).indices.to(torch.int32)
+            scores = logits[row, start : start + length]
+            if logits.device.type == "mps":
+                # ReLU can leave many zero scores at the cutoff. Keep the
+                # lowest logical block ids for deterministic prefix reuse.
+                indices = scores.argsort(descending=True, stable=True)[:width]
+            else:
+                indices = scores.topk(width).indices
+            output[row, :width] = indices.to(torch.int32)
     return output
 
 
@@ -306,9 +311,17 @@ def gather_qsa_compressed_keys(
     one launch: rows ``cu_blocks[i]:cu_blocks[i + 1]`` are sequence ``i``'s
     blocks. ``total_blocks``/``max_blocks`` are host ints."""
     heads, dim = compressed.shape[1:]
-    output = compressed.new_empty((total_blocks, heads, dim))
     if total_blocks == 0:
-        return output
+        return compressed.new_empty((0, heads, dim))
+    if compressed.device.type in ("cpu", "mps"):
+        # cu_blocks partitions the packed output by request. A group's first
+        # token owns its compressed slot, even when physical pages are shuffled.
+        block = torch.arange(total_blocks, device=compressed.device)
+        req = torch.searchsorted(cu_blocks[1:].long(), block, right=True)
+        first = (block - cu_blocks[req]) * compress_ratio
+        slots = token_slot_table[req, first].long() // compress_ratio
+        return compressed.index_select(0, slots)
+    output = compressed.new_empty((total_blocks, heads, dim))
     # Copy raw bytes: one kernel for every cache dtype (bf16 or FP8).
     row = heads * dim * compressed.element_size()
     assert compressed.is_contiguous() and row == triton.next_power_of_2(row)

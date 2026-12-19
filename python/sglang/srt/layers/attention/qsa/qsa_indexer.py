@@ -892,6 +892,8 @@ class QSAIndexer(MultiPlatformOp):
             )
         return selected
 
+    forward_native = _forward_impl
+
     def forward_cuda(
         self,
         hidden_states: torch.Tensor,
