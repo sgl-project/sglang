@@ -249,5 +249,34 @@ class TestQwen4ExpAbortedForward(CustomTestCase):
         self.assertEqual(waited, ["prefetch stream"])
 
 
+class TestQwen4OnePassVerifyConvGate(CustomTestCase):
+    def test_only_the_measured_tp1_shape_takes_the_one_pass_conv(self):
+        def uses(on_sm100=True, channels=8192, tp_size=1):
+            with (
+                patch.object(qwen4_exp, "is_sm100_supported", lambda: on_sm100),
+                patch.object(
+                    qwen4_exp, "get_parallel", lambda: SimpleNamespace(tp_size=tp_size)
+                ),
+            ):
+                return qwen4_exp._uses_one_pass_verify_conv(
+                    channels=channels, kernel=4, dilation=3
+                )
+
+        self.assertTrue(uses())
+        for name, kwargs in (
+            ("not SM100", dict(on_sm100=False)),
+            ("other channels", dict(channels=4096)),
+            ("TP2", dict(tp_size=2)),
+        ):
+            with self.subTest(name):
+                self.assertFalse(uses(**kwargs))
+
+    def test_verify_conv_tracks_adaptive_width(self):
+        """A layer initialized for one-pass conv must fall back on wider verify batches."""
+        for width, expected in ((4, True), (8, False)):
+            with self.subTest(width=width):
+                self.assertEqual(qwen4_exp._one_pass_verify_conv_width(width), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

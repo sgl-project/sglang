@@ -250,6 +250,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
     supports_request_scratch = True
 
     uses_state_checkpoints = True
+    wants_int64_query_start_loc = True
     # extend() gathers each request's state by pool index and scatters the
     # final state back the same way, so any slot pitch works.
     extend_honors_slot_pitch = True
@@ -541,6 +542,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        query_start_loc_i64: Optional[torch.Tensor] = None,
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
@@ -590,7 +592,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         initial_state_fi = initial_state_fi.to(
             self._prefill_state_dtype(initial_state_fi.dtype)
         )
-        cu_seqlens = query_start_loc.to(torch.int64)
+        cu_seqlens = (
+            query_start_loc_i64
+            if query_start_loc_i64 is not None
+            else query_start_loc.to(torch.int64)
+        )
 
         # Keep final state and checkpoints in the same kernel state dtype.
         state_checkpoints = (
