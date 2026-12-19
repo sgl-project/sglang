@@ -1939,13 +1939,39 @@ class TestKV4Compatibility(unittest.TestCase):
         args = self._make_nvfp4_args()
         handle_kv4_compatibility(args)
 
+    @staticmethod
+    def _make_nvfp4_hicache_args(*, is_hybrid_swa=False, **overrides):
+        args = TestKV4Compatibility._make_nvfp4_args(
+            **{
+                "enable_hierarchical_cache": True,
+                "hicache_mem_layout": "page_first",
+                "hicache_io_backend": "kernel",
+                **overrides,
+            }
+        )
+        args._model_config = SimpleNamespace(is_hybrid_swa=is_hybrid_swa)
+        return args
+
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
-    def test_sm100_native_nvfp4_rejects_host_tiered_cache(self):
-        for option in ("enable_hierarchical_cache", "enable_lmcache"):
-            with self.subTest(option=option):
-                args = self._make_nvfp4_args(**{option: True})
-                with self.assertRaisesRegex(ValueError, "host pools"):
+    @patch("sglang.srt.arg_groups.kv_cache_hook.mambaish_config", return_value=None)
+    def test_sm100_native_nvfp4_rejects_unsupported_host_tiered_cache(self, _):
+        for overrides in (
+            {"enable_lmcache": True},
+            {"enable_hierarchical_cache": True, "hicache_mem_layout": "layer_first"},
+            {"enable_hierarchical_cache": True, "hicache_io_backend": "direct"},
+            {"enable_hierarchical_cache": True, "speculative_algorithm": "NEXTN"},
+            {"enable_hierarchical_cache": True, "pp_size": 2},
+            {"enable_hierarchical_cache": True, "is_hybrid_swa": True},
+        ):
+            with self.subTest(**overrides):
+                args = self._make_nvfp4_hicache_args(**overrides)
+                with self.assertRaisesRegex(ValueError, "hierarchical KV cache"):
                     handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    @patch("sglang.srt.arg_groups.kv_cache_hook.mambaish_config", return_value=None)
+    def test_sm100_native_nvfp4_allows_page_first_kernel_hicache(self, _):
+        handle_kv4_compatibility(self._make_nvfp4_hicache_args())
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_sm100_native_nvfp4_rejects_pd_disaggregation(self):
