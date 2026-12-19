@@ -75,8 +75,12 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
                 "weight shape. This can be caused by too large "
                 "tensor parallel size."
             )
-        output_size_per_partition = sum(output_partition_sizes)
-        if output_size_per_partition % self.quant_config.pack_factor.numerator != 0:
+        # Only qzeros packs output channels. Symmetric INT4 regenerates it at load time.
+        symmetric_int4 = self.quant_config.weight_bits == 4 and self.quant_config.is_sym
+        if not symmetric_int4 and any(
+            size % self.quant_config.pack_factor.numerator
+            for size in output_partition_sizes
+        ):
             raise ValueError(
                 "The output size is not aligned with the quantized "
                 "weight shape. This can be caused by too large "
@@ -88,6 +92,7 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
         else:
             group_size = input_size
 
+        output_size_per_partition = sum(output_partition_sizes)
         scale_and_zero_size = input_size_per_partition // group_size
 
         qweight = PackedvLLMParameter(
