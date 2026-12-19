@@ -316,7 +316,7 @@ def flash_mla_with_kvcache_sm120(**kwargs):
     extra_topk_length = kwargs.get("extra_topk_length")
 
     if _sm120_default_backend == "flashinfer":
-        if q.shape[0] > SM120_DECODE_MAX_TOKENS:
+        if q.shape[0] > SM120_DECODE_MAX_TOKENS and k_cache.shape[-1] != 528:
             return _flash_mla_sm120_prefill(
                 q,
                 k_cache,
@@ -619,9 +619,14 @@ def _flash_mla_flashinfer(
     # the persistent dst buffer is left untouched and never read).
     kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
     src_pbs = k_cache.shape[1] if k_cache.ndim >= 3 else _PBS_SRC
+    # V4.1 uses runtime page sizes and a different scale footer. Splitting
+    # these pages with the V4 (584-byte) copier would corrupt both regions.
+    v41 = k_cache.shape[-1] == 528
+    if v41 and extra_k_cache is not None and extra_k_cache.shape[-1] not in (288, 528):
+        raise ValueError("Expected a V4.1 compressed cache with 288 or 528 bytes")
     kv_64 = (
         _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
-        if src_pbs != _PBS_DST
+        if not v41 and src_pbs != _PBS_DST
         else kv_u8
     )
 
@@ -640,6 +645,46 @@ def _flash_mla_flashinfer(
 
     output = torch.empty(B, H, head_dim_v, dtype=torch.bfloat16, device=dev)
     out_lse = torch.empty(B, H, dtype=torch.float32, device=dev)
+
+    if (
+        v41
+        and extra_k_cache is not None
+        and extra_k_cache.shape[-1] == 288
+        and idx.shape[-1] <= 128
+        and extra_idx.shape[-1] <= 512
+        and B > 0
+    ):
+        from flashinfer.mla import (
+            cake_sparse_mla_sm120_dsv41_mixed_decode,
+            cake_sparse_mla_sm120_dsv41_mixed_supported_heads,
+        )
+
+        if H in cake_sparse_mla_sm120_dsv41_mixed_supported_heads():
+            # Each prefill row has its own causal sparse selection, so the
+            # mixed-cache kernel also handles chunked prefill. Bound partials
+            # for large prefill batches by using direct output.
+            splits = 10 if B <= 256 else 1
+            partial = partial_lse = None
+            if splits > 1:
+                partial = output.new_empty((B, H, splits, head_dim_v))
+                partial_lse = out_lse.new_empty((B, H, splits))
+            cake_sparse_mla_sm120_dsv41_mixed_decode(
+                q.squeeze(1).contiguous(),
+                kv_64,
+                idx,
+                output,
+                out_lse,
+                softmax_scale,
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+                extra_kv_cache=extra_kv_64,
+                extra_indices=extra_idx,
+                extra_topk_length=extra_topk_length,
+                mid_out=partial,
+                mid_lse=partial_lse,
+                max_splits=splits,
+            )
+            return output.unsqueeze(1), None
 
     # Use split-K for decode-sized batches and paged attention otherwise.
     if B <= _FI_DECODE_MAX_TOKENS:
@@ -665,6 +710,14 @@ def _flash_mla_flashinfer(
         out_lse,
         softmax_scale,
         d_v=head_dim_v,
+        **(
+            dict(
+                kv_scale_format="ue8m0_g32",
+                extra_fp4=extra_k_cache is not None and extra_k_cache.shape[-1] == 288,
+            )
+            if v41
+            else {}
+        ),
         topk_length=topk_length,
         attn_sink=attn_sink,
         extra_kv_cache=extra_kv_64,

@@ -127,6 +127,18 @@ def _npu_sparse_attention(
     return sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale)
 
 
+def _use_sm120_fp4_qsa(q, layer, fp4_kv):
+    return (
+        fp4_kv is not None
+        and envs.SGLANG_QSA_SM120_FLASHINFER_FP4.get()
+        and is_sm120()
+        and not is_batch_invariant_mode_enabled()
+        and q.dtype == torch.bfloat16
+        and q.shape[-1] == 256
+        and layer.scaling == 256**-0.5
+    )
+
+
 def _extend_token_to_batch_idx(
     extend_seq_lens: torch.Tensor,
     extend_seq_lens_cpu: Optional[List[int]],
@@ -2016,6 +2028,22 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = (None, None)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
+        if _use_sm120_fp4_qsa(q, layer, fp4_kv):
+            from sglang.srt.layers.attention.qsa.sparse_attn import flashinfer_fp4_qsa
+
+            batch_idx = _extend_token_to_batch_idx(
+                forward_batch.extend_seq_lens, extend_lens, len(extend_lens), q.device
+            )
+            output = flashinfer_fp4_qsa(
+                q,
+                fp4_kv,
+                req_to_token,
+                req_indices[batch_idx],
+                topk_indices,
+                sequence_lens_tensor[batch_idx],
+                True,
+            )
+            return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,
             v=v_cache,
@@ -2611,6 +2639,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if _use_sm120_fp4_qsa(q, layer, fp4_kv) and self._kv_shard_pool is None:
+            from sglang.srt.layers.attention.qsa.sparse_attn import flashinfer_fp4_qsa
+
+            requests = metadata.row_req_pool_indices
+            if requests is None:
+                requests = forward_batch.req_pool_indices
+            return flashinfer_fp4_qsa(
+                q,
+                fp4_kv,
+                self.req_to_token_pool.req_to_token,
+                requests,
+                topk_indices,
+                metadata.sequence_lengths,
+                False,
+            ).reshape(q.shape[0], -1)
         if (
             _sm120_fp4_sparse_decode()
             # One request's rows (a decode token or its verify tokens); larger
