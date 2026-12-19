@@ -201,6 +201,30 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
         ):
             self.assertTrue(_refreshes_rope_cos_sin(config, 0, is_nextn=True))
 
+    def test_qwen4_exp_relays_mm_embeds_beside_the_captured_proxy(self):
+        """The last stage's MTP draft prefill reads the multimodal embeddings
+        only the first stage composes. A prefill graph replay returns the same
+        captured proxy every time, so the relay must leave that proxy unchanged."""
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang.srt.models.qwen4_exp import (
+            _receive_mm_input_embeds,
+            _send_mm_input_embeds,
+        )
+
+        mm_input_embeds = torch.randn(3, 4)
+        captured = PPProxyTensors({"hidden_states": torch.zeros(3, 4)})
+        sent = _send_mm_input_embeds(
+            SimpleNamespace(mm_input_embeds=mm_input_embeds), captured
+        )
+        self.assertIs(sent["hidden_states"], captured["hidden_states"])
+        self.assertNotIn("mm_input_embeds", captured.tensors)
+        text_batch = SimpleNamespace(mm_input_embeds=None)
+        self.assertIs(_send_mm_input_embeds(text_batch, captured), captured)
+
+        receiving_batch = SimpleNamespace(mm_input_embeds=None)
+        _receive_mm_input_embeds(receiving_batch, sent)
+        self.assertIs(receiving_batch.mm_input_embeds, mm_input_embeds)
+
 
 if __name__ == "__main__":
     unittest.main()

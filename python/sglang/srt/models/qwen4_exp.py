@@ -2435,11 +2435,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             residual_batch.start(forward_batch)
         else:
             assert pp_proxy_tensors is not None
-            # Only the first stage embeds multimodal inputs; the last stage needs
-            # them for the MTP draft prefill, so relay them with the hidden states.
-            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
-            if mm_input_embeds is not None:
-                forward_batch.mm_input_embeds = mm_input_embeds
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
@@ -2525,10 +2520,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if not self.pp_group.is_last_rank:
             # The streams ride in the widened hidden state: the FFN write-back
             # already wrote them, so to_pp sends no separate residual.
-            proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
-            if forward_batch.mm_input_embeds is not None:
-                proxy_tensors["mm_input_embeds"] = forward_batch.mm_input_embeds
-            return proxy_tensors
+            return residual_batch.to_pp(hidden_states, forward_batch)
 
         hc_hidden_states = hidden_states
         hidden_states = residual_batch.final_norm(
@@ -2643,6 +2635,28 @@ def _expert_mapping_matcher(expert_params_mapping):
     return match
 
 
+def _receive_mm_input_embeds(
+    forward_batch: ForwardBatch, pp_proxy_tensors: PPProxyTensors
+) -> None:
+    mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
+    if mm_input_embeds is not None:
+        forward_batch.mm_input_embeds = mm_input_embeds
+
+
+def _send_mm_input_embeds(
+    forward_batch: ForwardBatch, pp_proxy_tensors: PPProxyTensors
+) -> PPProxyTensors:
+    if forward_batch.mm_input_embeds is None:
+        return pp_proxy_tensors
+    # A replay returns the captured proxy object; extend a copy of it.
+    return PPProxyTensors(
+        {
+            **pp_proxy_tensors.tensors,
+            "mm_input_embeds": forward_batch.mm_input_embeds,
+        }
+    )
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2706,6 +2720,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
+        # The last stage's MTP draft reads multimodal embeddings only stage 0 composes;
+        # relay them here: prefill graph replay replaces the language model forward.
+        if not self.pp_group.is_first_rank:
+            _receive_mm_input_embeds(forward_batch, pp_proxy_tensors)
         output = super().forward(
             input_ids=input_ids,
             positions=positions,
@@ -2713,6 +2731,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             get_embedding=get_embedding,
             pp_proxy_tensors=pp_proxy_tensors,
         )
+        if isinstance(output, PPProxyTensors):
+            return _send_mm_input_embeds(forward_batch, output)
         hc_hidden_states = self.model.last_hc_hidden_states
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             if not self.capture_aux_hidden_states:

@@ -570,7 +570,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner._capture_req_slots = 4
         runner.enable_lora = False
         runner._qwen_bcg_hc_sidechannel = False
-        runner._qwen_bcg_mtp_draft = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.max_num_tokens = 4
         runner.capture_num_tokens = [4]
@@ -709,7 +708,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner._is_full_backend = False
         runner._fa4_prefill = False
         runner._qwen_bcg_hc_sidechannel = False
-        runner._qwen_bcg_mtp_draft = False
         runner.has_mha_companion_layers = False
         runner._capture_chunked_prefix = False
 

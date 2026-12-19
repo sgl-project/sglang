@@ -18,6 +18,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     get_prefill_num_tokens_to_capture,
 )
+from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -301,23 +302,19 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             hidden_only_proxy["hidden_states"],
         )
 
-    def _check_bcg_eager_tail(self, live_embeds):
-        live_batch = SimpleNamespace(mm_input_embeds=live_embeds)
+    def test_breakable_draft_tail_reads_multimodal_embeds_at_the_bucket(self):
+        """The MTP draft's eager wrapper fuses the target's multimodal
+        embeddings with draft hidden states padded to the replay bucket, so the
+        embeddings must reach it padded to the bucket as well. EAGLE3 drafts
+        read the static input_embeds slot and need no padded copy."""
+        live_embeds = torch.randn(3, 8)
+        padded_embeds = torch.cat((live_embeds, torch.zeros(1, 8)))
         static_batch = SimpleNamespace(
-            input_ids=None,
-            positions=None,
-            mm_input_embeds=None,
+            input_ids=None, positions=None, input_embeds=torch.zeros(4, 8)
         )
-
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = False
-        runner.is_dsv41_model = False
-        runner._qwen_bcg_hc_sidechannel = False
-        runner._qwen_bcg_mtp_draft = True
-        runner._input_embeds_arg_idx = None
-        runner.buffer_registry = SimpleNamespace(has_slot=lambda _name: False)
-        runner.backend = SimpleNamespace(replay=lambda *_args, **_kwargs: None)
-        runner.layer_model = SimpleNamespace(forward=lambda *_args, **_kwargs: None)
+        runner.layer_model = SimpleNamespace(forward=None)
         runner.model_runner = SimpleNamespace(
             model=SimpleNamespace(
                 forward=lambda _ids, _positions, batch, **_kwargs: batch.mm_input_embeds
@@ -325,15 +322,21 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         )
         runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
 
-        output = runner._execute_body_capture(
-            live_batch,
-            static_batch,
-            static_num_tokens=1 if live_embeds is not None else 8,
-            raw_num_tokens=1,
-            shape_key=object(),
-        )
-
-        self.assertIs(output, live_embeds)
+        for eagle3, live, expected in (
+            (False, live_embeds, padded_embeds),
+            (True, live_embeds, live_embeds),
+            (False, None, None),
+        ):
+            with self.subTest(eagle3=eagle3, multimodal=live is not None):
+                runner._use_draft_input_embeds = eagle3
+                tail_embeds = runner._execute_body_capture(
+                    SimpleNamespace(mm_input_embeds=live),
+                    static_batch,
+                    static_num_tokens=4,
+                    raw_num_tokens=3,
+                    shape_key=ShapeKey(size=4),
+                )
+                torch.testing.assert_close(tail_embeds, expected)
 
 
 if __name__ == "__main__":
