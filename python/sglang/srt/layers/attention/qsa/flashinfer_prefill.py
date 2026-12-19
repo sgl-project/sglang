@@ -1,0 +1,575 @@
+"""FlashInfer 0.7.4+ QToken-KvBlock-Sparse paged prefill for QSA on Blackwell.
+
+Attends ``FLASHINFER_QSA_PREFILL_GROUP_SIZE`` (8) consecutive query rows of a
+request as one CUTLASS tile over the union of their selected compressed KV
+blocks, reading each KV block once per group instead of once per query row.
+Consumes SGLang's NHD paged KV pool zero-copy via a ``.transpose(1, 2)`` view.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from typing import Any, Optional
+
+import torch
+import triton
+import triton.language as tl
+
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_hip, is_npu, is_sm100_supported
+
+# 8 query rows per FlashInfer route (matches Qwen3.8 QSA prefill geometry).
+FLASHINFER_QSA_PREFILL_GROUP_SIZE = 8
+
+_SUPPORTED_BLOCK_SIZES = frozenset({4, 8, 16, 32, 64, 128})
+_SUPPORTED_HEAD_DIMS = frozenset({64, 128, 192, 256})
+_SUPPORTED_KV_DTYPES = frozenset({torch.bfloat16, torch.float8_e4m3fn})
+_SUPPORTED_Q_DTYPES = frozenset({torch.bfloat16, torch.float8_e4m3fn})
+_FLASHINFER_PREFILL_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
+_MAX_BLOCK_TOPK = 512
+_PIN_RING_SLOTS = 4
+_DEFAULT_MAX_CACHED_WRAPPERS = 1024
+_DEFAULT_MAX_WS_SIZE_ENTRIES = 1024
+_WS_MIN_BYTES = 1 << 20
+_WS_GROWTH_STEP_BYTES = 4 << 20
+
+_UNINITIALIZED = object()
+_prims_ts_api: Any = _UNINITIALIZED
+
+
+def _is_cuda_stream_capturing() -> bool:
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _align_workspace_bytes(target_bytes: int) -> int:
+    target = max(0, int(target_bytes))
+    step = _WS_GROWTH_STEP_BYTES
+    return max(_WS_MIN_BYTES, ((target + step - 1) // step) * step)
+
+
+def _get_flashinfer_prims_ts():
+    """Lazily import FlashInfer 0.7.4+ ``prims_ts`` block-sparse prefill APIs."""
+    global _prims_ts_api
+    if _prims_ts_api is _UNINITIALIZED:
+        try:
+            import inspect
+
+            from flashinfer.attention.prims_ts import (
+                QTokenKvBlockSparsePagedTSWrapper,
+                get_q_token_kv_block_sparse_workspace_size,
+                make_q_token_kv_block_sparse_qo_indptr,
+            )
+
+            ws_params = inspect.signature(
+                get_q_token_kv_block_sparse_workspace_size
+            ).parameters
+            plan_params = inspect.signature(
+                QTokenKvBlockSparsePagedTSWrapper.plan
+            ).parameters
+            if "group_size" in ws_params and "group_size" in plan_params:
+                _prims_ts_api = (
+                    QTokenKvBlockSparsePagedTSWrapper,
+                    get_q_token_kv_block_sparse_workspace_size,
+                    make_q_token_kv_block_sparse_qo_indptr,
+                )
+            else:
+                _prims_ts_api = None
+        except Exception:
+            _prims_ts_api = None
+    return _prims_ts_api
+
+
+def _ensure_int32_contiguous(
+    tensor: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    if (
+        tensor.device != device
+        or tensor.dtype != torch.int32
+        or not tensor.is_contiguous()
+    ):
+        return tensor.to(device=device, dtype=torch.int32).contiguous()
+    return tensor
+
+
+def is_flashinfer_qsa_prefill_supported(
+    kv_dtype: torch.dtype,
+    block_size: int,
+    block_topk: int,
+    head_dim: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    page_size: int,
+    q_dtype: Optional[torch.dtype] = None,
+) -> bool:
+    """Return whether FlashInfer ``QTokenKvBlockSparsePagedTSWrapper`` can run."""
+    if (
+        is_npu()
+        or is_hip()
+        or not is_sm100_supported()
+        or (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability() not in _FLASHINFER_PREFILL_CCS
+        )
+        or is_batch_invariant_mode_enabled()
+        or _is_cuda_stream_capturing()
+        or _get_flashinfer_prims_ts() is None
+    ):
+        return False
+    q_ok = q_dtype is None or (
+        q_dtype in _SUPPORTED_Q_DTYPES
+        and (q_dtype != torch.float8_e4m3fn or kv_dtype == torch.float8_e4m3fn)
+    )
+    return (
+        q_ok
+        and kv_dtype in _SUPPORTED_KV_DTYPES
+        and block_size in _SUPPORTED_BLOCK_SIZES
+        and page_size >= block_size
+        and page_size % block_size == 0
+        and head_dim in _SUPPORTED_HEAD_DIMS
+        and 0 < block_topk <= _MAX_BLOCK_TOPK
+        and num_kv_heads > 0
+        and num_q_heads > 0
+        and num_q_heads % num_kv_heads == 0
+        and FLASHINFER_QSA_PREFILL_GROUP_SIZE * (num_q_heads // num_kv_heads) <= 128
+    )
+
+
+def build_qsa_prefill_qo_indptr_cpu(
+    cu_seqlens_q_cpu: torch.Tensor,
+    num_tokens: int,
+    group_size: int = FLASHINFER_QSA_PREFILL_GROUP_SIZE,
+) -> torch.Tensor:
+    """Vectorized CPU builder matching ``make_q_token_kv_block_sparse_qo_indptr``."""
+    if group_size <= 0 or num_tokens <= 0:
+        raise ValueError(
+            f"group_size ({group_size}) and num_tokens ({num_tokens}) must be positive"
+        )
+    offsets = [int(v) for v in cu_seqlens_q_cpu.tolist()]
+    if (
+        len(offsets) < 2
+        or offsets[0] != 0
+        or offsets[-1] < 0
+        or offsets[-1] > num_tokens
+        or any(end < begin for begin, end in zip(offsets, offsets[1:]))
+    ):
+        raise ValueError(
+            "cu_seqlens_q_cpu must start at 0, be non-decreasing, and end <= num_tokens"
+        )
+
+    intervals = list(zip(offsets, offsets[1:]))
+    if offsets[-1] < num_tokens:
+        intervals.append((offsets[-1], num_tokens))
+    parts: list[torch.Tensor] = [torch.zeros(1, dtype=torch.int32)]
+    for begin, end in intervals:
+        length = end - begin
+        if length <= 0:
+            continue
+        full = length // group_size
+        if full > 0:
+            parts.append(
+                torch.arange(1, full + 1, dtype=torch.int32) * group_size + begin
+            )
+        if length % group_size != 0:
+            parts.append(torch.tensor([end], dtype=torch.int32))
+    return torch.cat(parts)
+
+
+class QSAFlashInferPrefillCache:
+    """Persistent workspace, 4-slot pinned qo_indptr ring, and wrapper LRU cache."""
+
+    def __init__(
+        self,
+        max_wrappers: int = _DEFAULT_MAX_CACHED_WRAPPERS,
+        max_ws_size_entries: int = _DEFAULT_MAX_WS_SIZE_ENTRIES,
+    ) -> None:
+        self._max_wrappers = max(1, int(max_wrappers))
+        self._max_ws_size_entries = max(1, int(max_ws_size_entries))
+        self._workspace: Optional[torch.Tensor] = None
+        self._ws_size_cache: OrderedDict[tuple[Any, ...], int] = OrderedDict()
+        self._wrappers: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._qo_gpu: Optional[torch.Tensor] = None
+        self._qo_pin_ring: list[torch.Tensor] = []
+        self._qo_pin_events: list[torch.cuda.Event] = []
+        self._qo_pin_idx: int = 0
+        self._qo_pin_cap: int = 0
+
+    def prepare_qo_indptr(
+        self,
+        cu_seqlens_q_cpu: torch.Tensor,
+        num_tokens: int,
+        device: torch.device,
+        group_size: int = FLASHINFER_QSA_PREFILL_GROUP_SIZE,
+    ) -> torch.Tensor:
+        """Build ``qo_indptr`` on CPU and DMA it into the persistent GPU buffer."""
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        if device.type == "cuda" and _is_cuda_stream_capturing():
+            raise RuntimeError(
+                "QSA FlashInfer prefill cannot stage qo_indptr during CUDA "
+                "graph capture"
+            )
+        qo_cpu = build_qsa_prefill_qo_indptr_cpu(
+            cu_seqlens_q_cpu, num_tokens, group_size=group_size
+        )
+        n = qo_cpu.numel()
+        if (
+            self._qo_gpu is None
+            or self._qo_gpu.device != device
+            or self._qo_gpu.numel() < n
+        ):
+            cap = max(n, 4096)
+            self._qo_gpu = torch.empty(cap, dtype=torch.int32, device=device)
+            # Persistent qo_indptr storage changed; evict stale wrappers.
+            self._wrappers.clear()
+
+        if device.type == "cuda":
+            if self._qo_pin_cap < n or not self._qo_pin_ring:
+                for ev in self._qo_pin_events:
+                    if not ev.query():
+                        ev.synchronize()
+                pin_cap = max(n, 4096)
+                self._qo_pin_ring = [
+                    torch.empty(pin_cap, dtype=torch.int32, pin_memory=True)
+                    for _ in range(_PIN_RING_SLOTS)
+                ]
+                self._qo_pin_events = [
+                    torch.cuda.Event() for _ in range(_PIN_RING_SLOTS)
+                ]
+                self._qo_pin_cap, self._qo_pin_idx = pin_cap, 0
+            slot = self._qo_pin_idx
+            self._qo_pin_idx = (slot + 1) % len(self._qo_pin_ring)
+            pin_buf, event = self._qo_pin_ring[slot], self._qo_pin_events[slot]
+            if not event.query():
+                event.synchronize()
+            pin_buf[:n].copy_(qo_cpu)
+            dst = self._qo_gpu[:n]
+            dst.copy_(pin_buf[:n], non_blocking=True)
+            event.record()
+            return dst
+        dst = self._qo_gpu[:n]
+        dst.copy_(qo_cpu)
+        return dst
+
+    def get_workspace(
+        self,
+        ws_key: tuple[Any, ...],
+        compute_bytes,
+        device: torch.device,
+    ) -> torch.Tensor:
+        ws_bytes = self._ws_size_cache.get(ws_key)
+        if ws_bytes is not None:
+            self._ws_size_cache.move_to_end(ws_key)
+        else:
+            ws_bytes = max(0, int(compute_bytes()))
+            self._ws_size_cache[ws_key] = ws_bytes
+            while len(self._ws_size_cache) > self._max_ws_size_entries:
+                self._ws_size_cache.popitem(last=False)
+        if (
+            self._workspace is None
+            or self._workspace.device != device
+            or self._workspace.numel() < ws_bytes
+        ):
+            if device.type == "cuda" and _is_cuda_stream_capturing():
+                raise RuntimeError(
+                    "QSA FlashInfer prefill cannot grow workspace during CUDA graph capture"
+                )
+            prev = (
+                0
+                if self._workspace is None or self._workspace.device != device
+                else self._workspace.numel()
+            )
+            self._workspace = torch.empty(
+                _align_workspace_bytes(max(ws_bytes, prev * 2)),
+                dtype=torch.uint8,
+                device=device,
+            )
+            self._wrappers.clear()
+        return self._workspace
+
+    def get_wrapper(
+        self,
+        wrapper_cls,
+        plan_key: tuple[Any, ...],
+        *plan_args: Any,
+        **plan_kwargs: Any,
+    ):
+        wrapper = self._wrappers.get(plan_key)
+        if wrapper is not None:
+            self._wrappers.move_to_end(plan_key)
+            return wrapper
+        device = plan_kwargs.get("device")
+        if device is not None and device.type == "cuda" and _is_cuda_stream_capturing():
+            raise RuntimeError(
+                "QSA FlashInfer prefill cannot plan a wrapper during CUDA graph capture"
+            )
+        wrapper = wrapper_cls()
+        wrapper.plan(*plan_args, **plan_kwargs)
+        self._wrappers[plan_key] = wrapper
+        while len(self._wrappers) > self._max_wrappers:
+            self._wrappers.popitem(last=False)
+        return wrapper
+
+
+@triton.jit
+def _zero_partial_tail_kv_kernel(
+    k_ptr,
+    v_ptr,
+    block_table_ptr,
+    seq_lens_ptr,
+    stride_k_page,
+    stride_k_tok,
+    stride_k_head,
+    stride_v_page,
+    stride_v_tok,
+    stride_v_head,
+    stride_table,
+    PAGE_SIZE: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_DIM_BLOCK: tl.constexpr,
+    KV_BLOCK: tl.constexpr,
+):
+    """Zero unwritten tail slots in each request's final partial KV block."""
+    req = tl.program_id(0)
+    seq_len = tl.load(seq_lens_ptr + req).to(tl.int64)
+    block_end = ((seq_len + KV_BLOCK - 1) // KV_BLOCK) * KV_BLOCK
+    cols = tl.arange(0, HEAD_DIM_BLOCK)
+    col_mask = cols < HEAD_DIM
+    zeros_k = tl.zeros([HEAD_DIM_BLOCK], dtype=k_ptr.dtype.element_ty)
+    zeros_v = tl.zeros([HEAD_DIM_BLOCK], dtype=v_ptr.dtype.element_ty)
+    for k_off in tl.static_range(KV_BLOCK - 1):
+        pos = seq_len + k_off
+        if pos < block_end:
+            page = tl.load(block_table_ptr + req * stride_table + pos // PAGE_SIZE).to(
+                tl.int64
+            )
+            tok = pos % PAGE_SIZE
+            k_base = page * stride_k_page + tok * stride_k_tok
+            v_base = page * stride_v_page + tok * stride_v_tok
+            for h in tl.static_range(NUM_KV_HEADS):
+                tl.store(
+                    k_ptr + k_base + h * stride_k_head + cols, zeros_k, mask=col_mask
+                )
+                tl.store(
+                    v_ptr + v_base + h * stride_v_head + cols, zeros_v, mask=col_mask
+                )
+
+
+def zero_partial_tail_kv(
+    k_pages_nhd: torch.Tensor,
+    v_pages_nhd: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+) -> None:
+    """Zero unwritten tail slots in separate NHD paged K/V buffers."""
+    num_reqs = seq_lens.numel()
+    if num_reqs == 0 or block_size <= 1:
+        return
+    _, page_size, num_kv_heads, head_dim = k_pages_nhd.shape
+    _zero_partial_tail_kv_kernel[(num_reqs,)](
+        k_pages_nhd,
+        v_pages_nhd,
+        block_table,
+        seq_lens,
+        *k_pages_nhd.stride()[:3],
+        *v_pages_nhd.stride()[:3],
+        block_table.stride(0),
+        PAGE_SIZE=page_size,
+        NUM_KV_HEADS=num_kv_heads,
+        HEAD_DIM=head_dim,
+        HEAD_DIM_BLOCK=triton.next_power_of_2(head_dim),
+        KV_BLOCK=block_size,
+    )
+
+
+def qsa_sparse_paged_prefill_flashinfer(
+    q: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_indices: torch.Tensor,
+    token_to_req: torch.Tensor,
+    positions: torch.Tensor,
+    cu_seqlens_q_cpu: Optional[torch.Tensor] = None,
+    *,
+    page_size: int,
+    block_size: int,
+    scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    qo_indptr: Optional[torch.Tensor] = None,
+    prefill_cache: Optional[QSAFlashInferPrefillCache] = None,
+    skip_zero_partial_tail: bool = False,
+) -> torch.Tensor:
+    """Run FlashInfer ``QTokenKvBlockSparsePagedTSWrapper`` over SGLang's NHD pool."""
+    api = _get_flashinfer_prims_ts()
+    if api is None:
+        raise RuntimeError(
+            "FlashInfer >= 0.7.4 prims_ts is required for QSA FlashInfer prefill"
+        )
+    wrapper_cls, get_ws_size, _ = api
+
+    if q.ndim != 3 or q.dtype not in _SUPPORTED_Q_DTYPES:
+        raise ValueError(f"unsupported q shape/dtype: {tuple(q.shape)}/{q.dtype}")
+    if (
+        k_buffer.ndim != 3
+        or v_buffer.shape != k_buffer.shape
+        or v_buffer.dtype != k_buffer.dtype
+        or not (k_buffer.is_contiguous() and v_buffer.is_contiguous())
+        or k_buffer.dtype not in _SUPPORTED_KV_DTYPES
+    ):
+        raise ValueError(
+            f"unsupported KV cache: k={tuple(k_buffer.shape)}/{k_buffer.dtype}"
+        )
+    if q.dtype == torch.float8_e4m3fn and k_buffer.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"fp8 query requires fp8 KV cache, got {k_buffer.dtype}")
+    num_tokens, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_buffer.shape[1]
+    if page_size <= 0 or k_buffer.shape[2] != head_dim or k_buffer.shape[0] < page_size:
+        raise ValueError(
+            f"invalid KV geometry: shape={tuple(k_buffer.shape)}, page_size={page_size}"
+        )
+    num_pages = k_buffer.shape[0] // page_size
+
+    out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+    out = torch.empty(q.shape, dtype=out_dtype, device=q.device)
+    if num_tokens == 0:
+        return out
+
+    usable_slots = num_pages * page_size
+    k_pages_nhd = k_buffer[:usable_slots].view(
+        num_pages, page_size, num_kv_heads, head_dim
+    )
+    v_pages_nhd = v_buffer[:usable_slots].view(
+        num_pages, page_size, num_kv_heads, head_dim
+    )
+
+    block_table = _ensure_int32_contiguous(block_table, q.device)
+    block_indices = _ensure_int32_contiguous(block_indices, q.device)
+    token_to_req = _ensure_int32_contiguous(token_to_req, q.device)
+    positions = _ensure_int32_contiguous(positions, q.device)
+    if not skip_zero_partial_tail:
+        zero_partial_tail_kv(
+            k_pages_nhd,
+            v_pages_nhd,
+            block_table,
+            _ensure_int32_contiguous(seq_lens, q.device),
+            block_size,
+        )
+
+    # Zero-copy HND view over SGLang's NHD paged pool.
+    k_pages_hnd, v_pages_hnd = k_pages_nhd.transpose(1, 2), v_pages_nhd.transpose(1, 2)
+    kv_dtype = k_buffer.dtype
+    q_input = (
+        q.to(torch.float8_e4m3fn).contiguous()
+        if kv_dtype == torch.float8_e4m3fn and q.dtype != torch.float8_e4m3fn
+        else q.contiguous()
+    )
+    cache = (
+        prefill_cache
+        if prefill_cache is not None
+        else QSAFlashInferPrefillCache(max_wrappers=1, max_ws_size_entries=1)
+    )
+    if qo_indptr is None:
+        if cu_seqlens_q_cpu is None:
+            raise ValueError("either qo_indptr or cu_seqlens_q_cpu must be provided")
+        qo_indptr = cache.prepare_qo_indptr(
+            cu_seqlens_q_cpu, num_tokens, device=q.device
+        )
+    else:
+        if qo_indptr.ndim != 1 or qo_indptr.numel() < 2:
+            raise ValueError(
+                f"qo_indptr must be 1-D with >= 2 elements, got {tuple(qo_indptr.shape)}"
+            )
+        qo_indptr = _ensure_int32_contiguous(qo_indptr, q.device)
+
+    max_seq_len_kv = int(block_table.shape[1]) * page_size
+    block_topk = int(block_indices.shape[1])
+    num_routes = qo_indptr.numel() - 1
+    ws_key = (
+        q_input.shape,
+        q_input.dtype,
+        k_pages_hnd.shape[1:],
+        kv_dtype,
+        block_table.shape,
+        block_topk,
+        max_seq_len_kv,
+        qo_indptr.numel(),
+        block_size,
+        out.dtype,
+        q.device,
+    )
+    workspace = cache.get_workspace(
+        ws_key,
+        lambda: get_ws_size(
+            q_input,
+            k_pages_hnd,
+            block_table,
+            block_topk=block_topk,
+            max_seq_len_kv=max_seq_len_kv,
+            qo_indptr=qo_indptr,
+            group_size=FLASHINFER_QSA_PREFILL_GROUP_SIZE,
+            kv_block_size=block_size,
+            split_kv=False,
+            out_dtype=out.dtype,
+        ),
+        q.device,
+    )
+
+    def _tkey(t: torch.Tensor):
+        return (t.data_ptr(), t.shape, t.stride())
+
+    plan_key = (
+        _tkey(k_pages_hnd),
+        _tkey(v_pages_hnd),
+        qo_indptr.data_ptr(),
+        workspace.data_ptr(),
+        workspace.numel(),
+        *ws_key,
+    )
+    wrapper = cache.get_wrapper(
+        wrapper_cls,
+        plan_key,
+        num_routes,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        block_size,
+        page_size,
+        block_topk,
+        max_seq_len_kv,
+        device=q.device,
+        workspace_buffer=workspace,
+        group_size=FLASHINFER_QSA_PREFILL_GROUP_SIZE,
+        packed_query=True,
+        split_kv=False,
+        q_dtype=q_input.dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out.dtype,
+    )
+    wrapper.run(
+        q_input,
+        (k_pages_hnd, v_pages_hnd),
+        block_table,
+        block_indices,
+        token_to_req,
+        positions,
+        qo_indptr=qo_indptr,
+        sm_scale=scale * k_scale,
+        v_scale=v_scale,
+        out=out,
+    )
+    return out
+
+
+__all__ = [
+    "FLASHINFER_QSA_PREFILL_GROUP_SIZE",
+    "QSAFlashInferPrefillCache",
+    "build_qsa_prefill_qo_indptr_cpu",
+    "is_flashinfer_qsa_prefill_supported",
+    "qsa_sparse_paged_prefill_flashinfer",
+    "zero_partial_tail_kv",
+]
