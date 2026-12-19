@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
@@ -1357,7 +1358,6 @@ class SchedulerBatchResultProcessor:
             result.logits_output,
             result.can_run_cuda_graph,
         )
-        self.materialize_sampling_mask_output(batch.reqs, logits_output)
         if not result.output_emitted:
             materialize_typed_customized_info(logits_output)
 
@@ -1367,6 +1367,7 @@ class SchedulerBatchResultProcessor:
             still_in_batch_rows=still_in_batch_rows,
             logits_output=logits_output,
         )
+        self.materialize_sampling_mask_output(batch.reqs, logits_output, output_ids)
         if result.output_emitted:
             self._check_emitted_output(result, output_ids, still_in_batch_rows)
 
@@ -1632,6 +1633,7 @@ class SchedulerBatchResultProcessor:
         masks: list,
         logprobs: list,
         status_by_batch: list,
+        output_ids: Optional[List[List[int]]],
     ) -> None:
         """Speculative rows carry one support per draft position; keep the
         accepted prefix, as a list with one entry per accepted token."""
@@ -1643,6 +1645,20 @@ class SchedulerBatchResultProcessor:
             )
             num_tokens = num_accept_tokens[row]
             status = max(statuses[row][:num_tokens])
+            if status != SamplingMaskStatus.OK and output_ids is not None:
+                # An over-accepted suffix can extend past EOS, a stop string,
+                # grammar termination or the length cap. Only on error, preview
+                # the normal finish check without committing any tokens.
+                tokens = output_ids[batch_index]
+                preview = copy(reqs[batch_index])
+                preview.output_ids = preview.output_ids[:]
+                start = len(preview.output_ids)
+                preview.output_ids.extend(tokens)
+                if tokens:
+                    preview.update_finish_state(len(tokens))
+                end = SchedulerBatchResultProcessor._visible_output_len(preview)
+                num_tokens = max(0, min(num_tokens, end - start))
+                status = max(statuses[row][:num_tokens], default=SamplingMaskStatus.OK)
             status_by_batch[batch_index] = status
             if status == SamplingMaskStatus.OK:
                 row_lengths = lengths[row][:num_tokens]
@@ -1667,6 +1683,7 @@ class SchedulerBatchResultProcessor:
     def materialize_sampling_mask_output(
         reqs: List[Req],
         output: Optional[LogitsProcessorOutput],
+        output_ids: Optional[List[List[int]]] = None,
     ) -> None:
         """Convert opted-in tensor rows to batch-aligned host rows."""
         if output is None or output.sampling_mask_output is None:
@@ -1702,6 +1719,7 @@ class SchedulerBatchResultProcessor:
                 masks=masks,
                 logprobs=logprobs,
                 status_by_batch=status_by_batch,
+                output_ids=output_ids,
             )
             output.next_token_sampling_mask_idx = masks
             output.next_token_sampling_logprobs = logprobs

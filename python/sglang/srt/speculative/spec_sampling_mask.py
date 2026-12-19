@@ -36,6 +36,10 @@ def validate_spec_sampling_mask_request(
 
     if is_eagle:
         cfg = get_spec()
+        # The multi-layer worker does not compact a branching tree into
+        # output order. A skipped sibling would misalign the returned mask.
+        if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
+            return "Multi-layer EAGLE sampling masks require chain drafting."
         if (
             cfg.speculative_use_rejection_sampling
             and cfg.speculative_use_block_verification
