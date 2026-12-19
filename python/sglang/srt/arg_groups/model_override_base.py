@@ -206,6 +206,49 @@ def use_mla_backend(server_args: Any):
     return model_config.attention_arch == AttentionArch.MLA
 
 
+# Text model types treated as dense regardless of expert-count fields.
+_DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def has_routed_experts(model_config: Any) -> bool:
+    text_config = model_config.hf_text_config
+    text_model_type = getattr(text_config, "model_type", None)
+    if text_model_type in _DENSE_TEXT_MODEL_TYPES:
+        return False
+    # Dense configs of these models still carry an expert count.
+    if text_model_type in ("nemotron_h", "nemotron_h_puzzle"):
+        return "moe" in text_config.layers_block_type
+    if text_model_type in ("gemma4", "gemma4_text"):
+        return bool(getattr(text_config, "enable_moe_block", False))
+    # A checkpoint that says `use_moe: false` is saying it builds no MoE layer,
+    # whatever counts it carries: ERNIE 4.5 VL reads this field ahead of its
+    # per-tower counts (models/ernie45_moe_vl.py:371) and returns not-an-MoE for
+    # every layer id. Only that family defines it on a config today.
+    for config in (text_config, model_config.hf_config):
+        if getattr(config, "use_moe", None) is False:
+            return False
+    # A single expert routes nothing, so the bar is "more than one" rather than
+    # "present": `models/hunyuan.py:60-67` already answers this question that
+    # way for both spellings, and a dense HunYuan config ships `num_experts: [1,
+    # 1]`.
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 1:
+                return True
+            # ERNIE 4.5 VL carries a per-tower count, not one number, and builds
+            # both halves from it (models/ernie45_vl.py takes max(), [0] and [1]).
+            if isinstance(value, (list, tuple)):
+                if any(isinstance(v, int) and v > 1 for v in value):
+                    return True
+    return False
+
+
 def model_config_of(server_args: Any):
     """Build and memoize ModelConfig on the underlying record, accepting records or views."""
     if isinstance(server_args, (ResolvedView, ResolvingConfig)):
