@@ -5,7 +5,9 @@ values and the weights are dequantized in the main loop, so every product matche
 block-scaled MMA exactly; only the FP32 accumulation order differs. NVFP4 values
 without the outer scale lie in [2^-10, 2688], exact in FP16, so on gfx950 the NVFP4
 GEMM runs FP16 MMA on natively converted weights; MXFP8 weights convert to BF16 with
-their UE8M0 scale in one step. The GEMM reads the rows routed to this rank's experts
+their UE8M0 scale in one step; on gfx942, weights fnuz_compatible accepts go through
+the hardware FNUZ conversion (_mxfp8_fnuz_tile), with a GEMM result bitwise the
+software dequantization's. The GEMM reads the rows routed to this rank's experts
 through dst2src and writes each result back to its source row."""
 
 from typing import NamedTuple
@@ -102,6 +104,63 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# gfx942 (CDNA3) converts only the FNUZ FP8 encodings in hardware (v_cvt_f32_fp8);
+# see _mxfp8_fnuz_tile.
+FNUZ_CVT = tl.constexpr(
+    is_hip()
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_properties().gcnArchName.startswith("gfx942")
+)
+
+
+def fnuz_compatible(tensor, kind):
+    """Whether an MXFP8 expert tensor meets _mxfp8_fnuz_tile's preconditions: kind
+    "weight" (e4m3fn) has no NaN byte, kind "scale" (ue8m0) no exponent above 253,
+    where doubling the scale would overflow. Checked once at load."""
+    assert kind in ("weight", "scale"), kind
+    # One expert at a time bounds the temporaries, as the loader's reorder does.
+    for expert in tensor.view(torch.uint8):
+        bad = (expert & 0x7F) == 0x7F if kind == "weight" else expert > 253
+        if bool(bad.any()):
+            return False
+    return True
+
+
+@triton.jit
+def _mxfp8_fnuz_tile(
+    W,
+    WS,
+    expert,
+    cols,
+    col_mask,
+    k0,
+    N,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """_mxfp8_weight_tile through gfx942's FNUZ conversion. An e4m3fn byte read as
+    e4m3fnuz is exactly half its value, so the factor 2 goes into the block scale; 0x80
+    (-0, NaN in e4m3fnuz) is read as +0. Valid only for weights that fnuz_compatible
+    accepts (no NaN bytes, no scale exponent above 253); the GEMM result then equals
+    the software tile's bitwise, since a +-0 weight adds +-0 to an accumulator started
+    at +0. Measured on MI300X: each extra full-tile op costs ~10% at decode shapes."""
+    rows = expert * N + cols
+    k = k0 + tl.arange(0, BK)
+    bits = tl.load(
+        W.to(tl.pointer_type(tl.uint8)) + rows[:, None] * K + k[None, :],
+        col_mask[:, None],
+        other=0,
+    )
+    w = tl.where(bits == 0x80, 0, bits).to(tl.float8e4b8, bitcast=True).to(tl.float32)
+    scale_cols = k0 // 32 + tl.arange(0, BK // 32)
+    exponent = tl.load(
+        WS + rows[:, None] * (K // 32) + scale_cols[None, :],
+        col_mask[:, None],
+        other=127,
+    )
+    w = tl.reshape(w, (BN, BK // 32, 32)) * (_ue8m0(exponent) * 2.0)[:, :, None]
+    return tl.reshape(w, (BN, BK)).to(tl.bfloat16)
 
 
 @triton.jit
@@ -292,6 +351,7 @@ def _grouped_dequant_gemm(
     GATHER_DIV: tl.constexpr,
     NVFP4: tl.constexpr,
     MFMA_ORDER: tl.constexpr,
+    FNUZ: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -325,6 +385,8 @@ def _grouped_dequant_gemm(
             w = _nvfp4_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         elif NATIVE_CVT:
             w = _mxfp8_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+        elif FNUZ:
+            w = _mxfp8_fnuz_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         else:
             w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         w = w.to(x.dtype)
@@ -428,6 +490,7 @@ def expert_gemm(
     num_experts,
     config=None,
     mfma_order=False,
+    fnuz=False,
 ):
     """Row r (source order, routed to a local expert) of the result is
     x[r // gather_div] times that expert's dequantized weights; other rows are unset.
@@ -438,7 +501,9 @@ def expert_gemm(
     rows, out_size) FP32 (one split: the result itself, unsqueezed), which the
     consumer sums in split order.
     mfma_order: weights and scales in experts_gluon's MFMA order; 16-row tiles then
-    run the Gluon kernel, which is bitwise the Triton one."""
+    run the Gluon kernel, which is bitwise the Triton one.
+    fnuz: the MXFP8 weights passed fnuz_compatible; on gfx942 they then take the
+    hardware FNUZ conversion."""
     dst2src, counts, offsets = route_info.dst2src, route_info.counts, route_info.offsets
     nvfp4 = weight.dtype == torch.uint8
     assert x.dtype == activation_dtype(weight.dtype), x.dtype
@@ -500,6 +565,7 @@ def expert_gemm(
             gather_div,
             nvfp4,
             mfma_order,
+            bool(FNUZ_CVT) and fnuz and not nvfp4 and not mfma_order,
             cfg.bm,
             cfg.bn,
             cfg.bk,
