@@ -2769,6 +2769,7 @@ class TranscriptionRequest(BaseModel):
 
     model: str = DEFAULT_MODEL_NAME
     language: Optional[str] = None
+    prompt: Optional[str] = None
     response_format: str = "json"
     temperature: float = 0.0
     timestamp_granularities: Optional[List[str]] = None
