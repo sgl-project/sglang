@@ -163,5 +163,12 @@ class QwenImage21VAEConfig(VAEConfig):
         default_factory=QwenImage21VAEArchConfig
     )
     use_tiling: bool = False
-    parallel_decode_mode: str = "tiled"
+    # Shards the decoder over image height once every rank gets 2048 latent
+    # pixels (a 2048x2048 image on 8 ranks); smaller images decode whole.
+    auto_parallel_decode_min_latent_elements_per_rank: int = 2048
     use_temporal_tiling: bool = False
+
+    def auto_parallel_decode_prefers_spatial_shard(self) -> bool:
+        # The decoder's norms are per pixel, and its attention block gathers
+        # the full height, so a sharded decode computes the same image.
+        return True
