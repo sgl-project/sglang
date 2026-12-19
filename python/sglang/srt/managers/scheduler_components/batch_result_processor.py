@@ -532,6 +532,7 @@ class SchedulerBatchResultProcessor:
                             next_token_ids=next_token_ids,
                             logprob_pt=logprob_pt,
                             store=False,
+                            prefix_len=batch.prefix_lens[i],
                         )
                     continue
 
@@ -613,6 +614,7 @@ class SchedulerBatchResultProcessor:
                             next_token_ids=next_token_ids,
                             logprob_pt=logprob_pt,
                             store=discard_finish_reason is None,
+                            prefix_len=batch.prefix_lens[i],
                         )
 
                     if discard_finish_reason is not None:
@@ -647,6 +649,7 @@ class SchedulerBatchResultProcessor:
                             extend_input_len_per_req=extend_input_len_per_req,
                             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
                             logprob_pt=logprob_pt,
+                            prefix_len=batch.prefix_lens[i],
                         )
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
@@ -818,6 +821,7 @@ class SchedulerBatchResultProcessor:
         extend_logprob_start_len_per_req: Optional[List[int]],
         next_token_ids: List[int],
         logprob_pt: int,
+        prefix_len: int,
         store: bool = True,
     ) -> int:
         """Advance the logprob cursor, optionally storing this request's values."""
@@ -830,6 +834,7 @@ class SchedulerBatchResultProcessor:
             req,
             extend_input_len,
             extend_logprob_start_len,
+            prefix_len,
         )
 
         if store and req.return_logprob:
@@ -995,6 +1000,7 @@ class SchedulerBatchResultProcessor:
         extend_input_len_per_req: Optional[List[int]],
         extend_logprob_start_len_per_req: Optional[List[int]],
         logprob_pt: int,
+        prefix_len: int,
     ) -> int:
         extend_logprob_start_len = extend_logprob_start_len_per_req[i]
         extend_input_len = extend_input_len_per_req[i]
@@ -1005,6 +1011,7 @@ class SchedulerBatchResultProcessor:
                     req,
                     extend_input_len,
                     extend_logprob_start_len,
+                    prefix_len,
                 )
             )
             if req.return_logprob:

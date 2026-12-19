@@ -234,21 +234,30 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     shards, TP partitioning and derived weights such as a copied tied head match
     a fresh load.
 
-    A tensor with a parameter's own name and local shape is this rank's value
-    of it, and is copied as other modules copy it, converted to the
-    parameter's dtype if both are floating point. Every tensor is checked
-    against shape-only parameters before anything is written; the parameters
-    are then written a group at a time, a group being the parameters some
-    tensors fill together, so at most one group's read-only host values are
-    copied.
+    A tensor with a parameter's own name, or a checkpoint name the module's
+    ``checkpoint_parameter_name`` resolves to a parameter it fills whole, and
+    that parameter's local shape is this rank's value of it, and is copied as
+    other modules copy it, converted to the parameter's dtype if both are
+    floating point. Every tensor is checked against shape-only parameters
+    before anything is written; the parameters are then written a group at a
+    time, a group being the parameters some tensors fill together, so at most
+    one group's read-only host values are copied.
     """
     entries = list(weights_iter)
     check = _UpdateTargets(module, shape_only=True)
     whole_only = getattr(module, "updates_need_full_tensor", frozenset())
+    param_name = getattr(module, "checkpoint_parameter_name", None)
     local: set[int] = set()
     writes: list[tuple[int, set[int]]] = []
     for index, (name, tensor) in enumerate(entries):
-        dtype = None if name in whole_only else check.local_dtype(name, tensor)
+        target = (
+            name if name in check or param_name is None else param_name(name, check)
+        )
+        dtype = (
+            None
+            if target is None or target in whole_only
+            else check.local_dtype(target, tensor)
+        )
         if dtype is not None:
             if tensor.dtype != dtype and not (
                 tensor.dtype.is_floating_point and dtype.is_floating_point
@@ -257,7 +266,8 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
                     f"Cannot update {name} ({dtype}) from a {tensor.dtype} tensor"
                 )
             local.add(index)
-            writes.append((index, {check.param_id(name)}))
+            entries[index] = (target, tensor)
+            writes.append((index, {check.param_id(target)}))
             continue
         check.read.clear()
         try:

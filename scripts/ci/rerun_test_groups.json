@@ -302,7 +302,17 @@
     "registered/basic_perf/test_vlm_serving_flashinfer.py",
     "registered/disaggregation/test_epd_disaggregation.py",
     "registered/e2e/models/test_vlm_models.py",
-    "registered/perf/models/test_vlms_perf.py"
+    "registered/perf/models/test_vlms_perf.py",
+    "registered/unit/entrypoints/openai/test_whisper_adapter.py",
+    "registered/unit/layers/test_bailing_mrope_shape.py",
+    "registered/unit/managers/test_mm_shm_error_consensus.py",
+    "registered/unit/models/test_kimi_k25.py",
+    "registered/unit/models/test_llava.py",
+    "registered/unit/models/test_llava_processor_pool.py",
+    "registered/unit/models/test_moss_vl_processor.py",
+    "registered/unit/models/test_nemotron_parse.py",
+    "registered/unit/models/test_nemotron_shortcut_model.py",
+    "registered/unit/models/test_unlimited_ocr_spatial_metadata.py"
   ],
   "diffusion": [
     "registered/unit/diffusion/"
