@@ -4412,6 +4412,32 @@ class TestLfm2Detector(unittest.TestCase):
 
 
 class TestCohereCommand4Detector(unittest.TestCase):
+    def test_non_streaming_parses_subsequent_action_blocks(self):
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name=name, parameters={"type": "object", "properties": {}}
+                ),
+            )
+            for name in ("get_weather", "search")
+        ]
+        detector = CohereCommand4Detector()
+
+        result = detector.detect_and_parse(
+            "Checking both."
+            '<|START_ACTION|>[{"tool_call_id": "0", '
+            '"tool_name": "get_weather", "parameters": {}}]<|END_ACTION|>'
+            '<|START_ACTION|>[{"tool_call_id": "1", '
+            '"tool_name": "search", "parameters": {}}]<|END_ACTION|>',
+            tools,
+        )
+
+        self.assertEqual(result.normal_text, "Checking both.")
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "search"]
+        )
+
     def test_streaming_tool_index_is_call_ordinal(self):
         """Streamed calls are numbered in emission order. Two calls to one
         tool must not share an index (a client would merge them), and the

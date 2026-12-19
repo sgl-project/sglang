@@ -59,15 +59,26 @@ class CohereCommand4Detector(BaseFormatDetector):
         if idx == -1:
             return StreamingParseResult(normal_text=text)
         normal_text = text[:idx]
-        body_start = idx + len(self.bot_token)
-        eot_idx = text.find(self.eot_token, body_start)
-        body = text[body_start:eot_idx] if eot_idx != -1 else text[body_start:]
+        normalized: List[dict] = []
+        while idx != -1:
+            body_start = idx + len(self.bot_token)
+            eot_idx = text.find(self.eot_token, body_start)
+            body = text[body_start:eot_idx] if eot_idx != -1 else text[body_start:]
+            normalized.extend(self._parse_action_body(body))
+            if eot_idx == -1:
+                break
+            idx = text.find(self.bot_token, eot_idx + len(self.eot_token))
 
+        return StreamingParseResult(
+            normal_text=normal_text,
+            calls=self.parse_base_json(normalized, tools),
+        )
+
+    def _parse_action_body(self, body: str) -> List[dict]:
         # body should be ``[ {...}, {...} ]`` (with arbitrary whitespace).
         # Prefer the full-text JSON parser when the block is complete; fall
         # back to ``_partial_json_loads`` to be forgiving when generation was
         # truncated before ``<|END_ACTION|>``.
-        arr = None
         try:
             arr = meteorjson.loads(body)
         except (meteorjson.JSONDecodeError, TypeError, ValueError):
@@ -76,15 +87,11 @@ class CohereCommand4Detector(BaseFormatDetector):
             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:
                 logger.warning(
                     f"Cohere tool-call body did not parse as JSON: {e}; "
-                    "returning surrounding text as normal output."
+                    "skipping this action block."
                 )
-                return StreamingParseResult(normal_text=normal_text)
+                return []
 
-        normalized = self._normalize_calls(arr)
-        return StreamingParseResult(
-            normal_text=normal_text,
-            calls=self.parse_base_json(normalized, tools),
-        )
+        return self._normalize_calls(arr)
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
