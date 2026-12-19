@@ -127,6 +127,9 @@ class ServerContext(msgspec.Struct, frozen=True):
     skip_max_running_requests_threshold: float
     skip_token_capacity_threshold: float
     admin_api_key: Optional[str] = None
+    # Per-DP-rank effective max running requests; -1 when the server did not
+    # report it. Bounds the runtime M domain (x verify_num_draft_tokens).
+    max_running_per_dp: int = -1
 
 
 class RoundSettings(msgspec.Struct, frozen=True):
@@ -318,8 +321,12 @@ def fit_profile(
         raise RuntimeError(f"{paths['rounds']} has no rounds to fit.")
     offdiag = any(summary.get("frac") is not None for summary in summaries)
 
+    max_runtime_m = read_max_runtime_m(manifest_path=paths["manifest"])
     table = build_table_from_summaries(
-        summaries=summaries, max_batch_tokens=max_batch_tokens, offdiag=offdiag
+        summaries=summaries,
+        max_batch_tokens=max_batch_tokens,
+        offdiag=offdiag,
+        max_runtime_m=max_runtime_m,
     )
     paths["table"].write_text(table.to_json(), encoding="utf-8")
     if offdiag:
@@ -402,11 +409,16 @@ def summaries_to_cells(*, summaries: list[dict]) -> list[dict]:
 
 
 def build_table_from_summaries(
-    *, summaries: list[dict], max_batch_tokens: Optional[int], offdiag: bool
+    *,
+    summaries: list[dict],
+    max_batch_tokens: Optional[int],
+    offdiag: bool,
+    max_runtime_m: Optional[int] = None,
 ):
     if offdiag:
         return build_additive_table_from_cells(
-            cells=summaries_to_cells(summaries=summaries)
+            cells=summaries_to_cells(summaries=summaries),
+            max_runtime_m=max_runtime_m,
         )
 
     by_batch_tokens: dict[int, list[float]] = {}
@@ -533,6 +545,11 @@ def fetch_server_context(
         simulate_acc_len=REQUIRED_SIMULATE_ACC_LEN,
         cuda_graph_max_bs=cuda_graph_max_bs,
         skip_max_running_requests_threshold=skip_max_running,
+        max_running_per_dp=(
+            int(max_running_per_dp)
+            if max_running_per_dp and max_running_per_dp > 0
+            else -1
+        ),
         skip_token_capacity_threshold=skip_token_capacity,
         admin_api_key=admin_api_key,
     )
@@ -1187,7 +1204,9 @@ def plot_fit(*, cells: list[dict], table, plot_path: Path) -> None:
     logger.info("Wrote fit plot to %s", plot_path)
 
 
-def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTable:
+def build_additive_table_from_cells(
+    *, cells: list[dict], max_runtime_m: Optional[int] = None
+) -> SpsAdditiveCostTable:
     if len(cells) < 4:
         raise RuntimeError(
             f"Off-diagonal fit needs at least 4 cells, got {len(cells)}."
@@ -1195,13 +1214,39 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
     bias, alpha, theta, _rel, _stats = ols_resid_backfit(cells)
     bs_probes = sorted(alpha)
     m_probes = sorted(theta)
-    return SpsAdditiveCostTable(
+    table = SpsAdditiveCostTable(
         bias_seconds=bias,
         bs_probes=bs_probes,
         alpha_seconds=[alpha[b] for b in bs_probes],
         m_probes=m_probes,
         theta_seconds=[theta[m] for m in m_probes],
     )
+    if max_runtime_m is not None:
+        check_additive_domain(table=table, max_runtime_m=int(max_runtime_m))
+    return table
+
+
+def check_additive_domain(
+    *, table: SpsAdditiveCostTable, max_runtime_m: int
+) -> None:
+    """The runtime planner reads the table at M = num_reqs + budget, and the
+    largest candidate budget spans the whole verify window, so M reaches
+    num_reqs * verify_num_draft_tokens on a full-width step. step_time clamps
+    (never extrapolates) past the last probe, so an M domain shorter than the
+    runtime maximum silently under-predicts step times for the widest
+    budgets and the planner over-trims (observed as multi-percent throughput
+    losses once deployed concurrency exceeds the profiled sweep). Warn loudly
+    instead of shipping a table that cannot cover the deployment."""
+    if max_runtime_m > table.m_probes[-1]:
+        logger.warning(
+            "Additive SPS table covers M up to %s but the runtime can reach "
+            "M=%s (max_running_requests x verify_num_draft_tokens): lookups "
+            "beyond the last probe clamp, so wide-budget steps are "
+            "mis-predicted. Extend --fracs toward 1.0 and/or --batch-sizes "
+            "toward the deployed max running requests, then re-profile.",
+            table.m_probes[-1],
+            max_runtime_m,
+        )
 
 
 def ols_resid_backfit(cells: list, mbin_w: int = 64):
@@ -1302,6 +1347,25 @@ def append_round_files(
         )
 
 
+def read_max_runtime_m(*, manifest_path: Path) -> Optional[int]:
+    """The runtime M domain top: max_running_per_dp x verify_num_draft_tokens.
+
+    Read from the run's manifest; None when the manifest is absent (an old
+    run) or the server did not report its running cap, in which case the
+    build-time domain check is skipped rather than guessed."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    max_running_per_dp = manifest.get("max_running_per_dp", -1)
+    vndt = manifest.get("verify_num_draft_tokens")
+    if not isinstance(max_running_per_dp, int) or max_running_per_dp <= 0:
+        return None
+    if not isinstance(vndt, int) or vndt <= 0:
+        return None
+    return max_running_per_dp * vndt
+
+
 def write_manifest(
     *,
     manifest_path: Path,
@@ -1321,6 +1385,7 @@ def write_manifest(
         "dp_size": context.dp_size,
         "verify_num_draft_tokens": context.verify_num_draft_tokens,
         "simulate_acc_len": context.simulate_acc_len,
+        "max_running_per_dp": context.max_running_per_dp,
         "batch_size_per_rank_sweep": batch_sizes,
         "fracs": fracs,
         "settings": msgspec.to_builtins(settings),

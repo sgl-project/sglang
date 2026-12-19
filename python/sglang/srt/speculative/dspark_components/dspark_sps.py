@@ -40,6 +40,21 @@ class SpsCostTable(msgspec.Struct, frozen=True):
             floor_probe_index(self.sample_batch_tokens, batch_tokens)
         ]
 
+    def clamp_mode(self, batch_tokens: int) -> Optional[str]:
+        """Whether a lookup at ``batch_tokens`` extrapolates past the probes.
+
+        ``lookup`` deliberately clamps instead of extrapolating (measured
+        steps-per-second are only trusted inside the probed domain), so a
+        runtime batch beyond the largest probe silently reads the last probe's
+        value. Callers that need to detect that under-coverage (the SPS planner
+        mis-predicts step times and over-trims verify budgets) ask here.
+        """
+        if batch_tokens < self.sample_batch_tokens[0]:
+            return "below"
+        if batch_tokens > self.sample_batch_tokens[-1]:
+            return "above"
+        return None
+
     def to_json(self) -> str:
         return msgspec.json.encode(self).decode("utf-8")
 
@@ -93,6 +108,28 @@ class SpsAdditiveCostTable(msgspec.Struct, frozen=True):
                 self.m_probes, self.theta_seconds, float(num_reqs + budget)
             )
         )
+
+    def clamp_mode(self, *, num_reqs: int, budget: int) -> Optional[str]:
+        """Whether a step_time at this (num_reqs, budget) extrapolates.
+
+        ``step_time`` clamps both axes instead of extrapolating, so a runtime
+        batch whose request count or token count (num_reqs + budget) exceeds
+        the probes silently reads the last probe's value and the SPS planner
+        mis-predicts step times (it then over-trims verify budgets -- observed
+        as whole-percentage-point throughput losses once the deployed
+        concurrency grows past the profiled sweep). ``below``/``above`` name
+        which axis is out of domain (``bs`` first, then ``m``).
+        """
+        if num_reqs < self.bs_probes[0]:
+            return "bs-below"
+        if num_reqs > self.bs_probes[-1]:
+            return "bs-above"
+        m = num_reqs + budget
+        if m < self.m_probes[0]:
+            return "m-below"
+        if m > self.m_probes[-1]:
+            return "m-above"
+        return None
 
     def to_json(self) -> str:
         return msgspec.json.encode(self).decode("utf-8")
