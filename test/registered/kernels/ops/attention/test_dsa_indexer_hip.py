@@ -207,7 +207,14 @@ class TestNoPEPrologueHip(CustomTestCase):
         loc = loc[:num_tokens]
         self._check_same(indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size)
 
-    def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size):
+        # Wide Stage 1 supplies K and gate weights. The query must still
+        # come from the normalized q_lora, even when x is no longer needed.
+        pre = {"k": indexer.wk(x[2])[0], "w": indexer.weights_proj(x[2])[0]}
+        self._check_same(
+            indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size, pre=pre
+        )
+
+    def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size, *, pre=None):
         rank = dcp_size - 1
         with patch.object(dcp_layout, "_dsa_shards_index_k", dcp_size > 1):
             with published_topology(tp_size=dcp_size, dcp_size=dcp_size):
@@ -216,9 +223,13 @@ class TestNoPEPrologueHip(CustomTestCase):
                     generic = self._forward(
                         indexer, generic_pool, mode, x, q_lora, loc, False
                     )
-                    prologue = self._forward(
-                        indexer, prologue_pool, mode, x, q_lora, loc, True
-                    )
+                    if pre is not None:
+                        # Recomputing either projection would give a different result.
+                        x = (x[0], None, torch.zeros_like(x[2]))
+                    with patch.object(indexer, "_mono_pre", pre, create=True):
+                        prologue = self._forward(
+                            indexer, prologue_pool, mode, x, q_lora, loc, True
+                        )
         q8, generic_q8 = prologue["q_fp8"], generic["q_fp8"]
         self.assertTrue(torch.equal(q8.view(torch.uint8), generic_q8.view(torch.uint8)))
         weights, generic_weights = prologue["weights"], generic["weights"]
