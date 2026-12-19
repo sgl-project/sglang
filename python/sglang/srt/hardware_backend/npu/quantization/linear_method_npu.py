@@ -136,23 +136,51 @@ class NPUW8A8Int8LinearMethod(_NPULinearMethodBase):
 
 
 class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
+    def __init__(
+        self,
+        quant_config: Optional["QuantizationConfig"] = None,
+        *,
+        online_weights: bool = False,
+    ):
+        super().__init__(quant_config)
+        self.online_weights = online_weights
+
     def process_weights_after_loading(self, layer: torch.nn.Module):
+        if self.online_weights:
+            weight = layer.weight.data
+            if weight.dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError(
+                    f"Online W8A8 requires FP16 or BF16 weights, got {weight.dtype}"
+                )
+            if not weight.is_npu:
+                weight = weight.to(f"npu:{torch.npu.current_device()}")
+            quantized_weight, weight_scale = npu_quant_ops.dynamic_quant(weight)
+            layer.weight = Parameter(quantized_weight, requires_grad=False)
+            layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+
         prepare_w8a8_int8_linear_weights(layer)
 
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-
         if isinstance(x, tuple):
-            """dynamic_scale is calculated in malprolog kernel"""
+            # MLAProlog supplies quantized activations with BF16 output.
             original_dtype = torch.bfloat16
             quant_out, dynamic_scale = x
-            if quant_out.numel() == 0:
-                return _empty_quant_matmul_output(quant_out, layer, original_dtype)
-            return npu_matmul_ops.quant_matmul(
+            original_shape = quant_out.shape
+        else:
+            original_dtype = x.dtype
+            original_shape = x.shape
+            x_2d = x.reshape(-1, x.shape[-1]) if x.ndim > 2 else x
+            quant_out, dynamic_scale = npu_quant_ops.dynamic_quant(x_2d)
+
+        if quant_out.numel() == 0:
+            out = _empty_quant_matmul_output(quant_out, layer, original_dtype)
+        else:
+            out = npu_matmul_ops.quant_matmul(
                 quant_out,
                 layer.weight,
                 layer.weight_scale,
@@ -160,25 +188,7 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
                 bias=bias,
                 output_dtype=original_dtype,
             )
-
-        # The vision encoder feeds linears a 3-D (seq, 1, hidden) layout that
-        # the NPU quant ops only accept flattened to 2-D.  Fold the leading
-        # batch dims into m for the quantized GEMM, then restore the layout.
-        original_dtype = x.dtype
-        original_shape = x.shape
-        x_2d = x.reshape(-1, original_shape[-1]) if x.ndim > 2 else x
-        quant_out, dynamic_scale = npu_quant_ops.dynamic_quant(x_2d)
-        if quant_out.numel() == 0:
-            return _empty_quant_matmul_output(quant_out, layer, original_dtype)
-        out = npu_matmul_ops.quant_matmul(
-            quant_out,
-            layer.weight,
-            layer.weight_scale,
-            pertoken_scale=dynamic_scale.flatten(),
-            bias=bias,
-            output_dtype=original_dtype,
-        )
-        if x.ndim > 2:
+        if len(original_shape) > 2:
             out = out.reshape(*original_shape[:-1], out.shape[-1])
         return out
 
