@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["matplotlib", "prometheus-client"]
+# dependencies = ["blake3", "matplotlib", "prometheus-client"]
 # ///
 """Plot one or more synthetic-session result directories; no running server needed."""
 
@@ -12,6 +12,7 @@ import os
 from collections import defaultdict
 from pathlib import Path
 
+import paired
 from metrics import counter_rate, metric_values
 
 
@@ -69,9 +70,11 @@ def export_csv(path, rows):
         writer.writerows(rows)
 
 
-def analyze(directory, window):
+def analyze(directory, window, samples=None):
     manifest = json.loads((directory / "manifest.json").read_text())
     all_rows = list(read_rows(directory / "requests.jsonl"))
+    if samples is not None:
+        samples.append(paired.sample(manifest, all_rows))
     rows = [r for r in all_rows if "error" not in r]
     start, finish = manifest["started_at"], manifest["finished_at"]
     windows, turns, rates = defaultdict(list), defaultdict(list), defaultdict(int)
@@ -134,9 +137,10 @@ def plot(directories, output, window):
     configs = {}
     common = Path(os.path.commonpath([p.resolve().parent for p in directories]))
     colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    samples = [] if len(directories) > 1 else None
     for run_index, directory in enumerate(directories):
         color = colors[run_index % len(colors)]
-        manifest, by_time, by_turn = analyze(directory, window)
+        manifest, by_time, by_turn = analyze(directory, window, samples)
         label = str(directory.resolve().relative_to(common)) + (
             " [FAILED]" if manifest["status"] != "completed" else ""
         )
@@ -144,6 +148,8 @@ def plot(directories, output, window):
             "arguments": manifest["arguments"],
             "server_info": manifest["server_info"],
         }
+        if samples is not None:
+            label = f"run{run_index} {label}"
         x = [r["elapsed_s"] for r in by_time]
         for axis, key, suffix in [
             (0, "ttft_p50_s", "p50"),
@@ -248,6 +254,16 @@ def plot(directories, output, window):
         axis.grid(alpha=0.2)
         if axis.lines:
             axis.legend(fontsize=7)
+    if samples:
+        try:
+            caption = paired.compare(samples, output)
+        except Exception:
+            plt.close(figure)
+            plt.close(turn_figure)
+            raise
+        if caption:
+            for chart in (figure, turn_figure):
+                chart.suptitle(caption, fontsize=10)
     figure.savefig(output, dpi=160)
     turn_figure.savefig(output.with_name(output.stem + "-turns.png"), dpi=160)
     output.with_suffix(".configs.json").write_text(json.dumps(configs, indent=2) + "\n")

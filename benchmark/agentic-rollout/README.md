@@ -76,6 +76,24 @@ The plotter accepts multiple directories and writes elapsed-time and per-turn pl
 
 TTFT starts when the client submits HTTP work and ends at the first generated-token event. Local semaphore waiting and tool delays are separate. Token timing uses observed stream events; several tokens can arrive together, so it is not a kernel timing or a distribution of individual token gaps. Output rate counts token increments in their arrival windows. Cache-hit fractions are token-weighted; missing GPU/host breakdowns stay unavailable.
 
+### Paired time to first token
+
+For matched comparisons, install the [Throng 0.5.20 CLI](https://github.com/Mattbusel/throng/releases/tag/v0.5.20) on PATH first. The plotter requires this version for offline paired analysis. It runs no models and never downloads a binary. Single runs and diagnostic plots of unmatched or failed recordings do not need the CLI.
+
+```bash
+uv run benchmark/agentic-rollout/plot.py results/ordinary results/streaming --output comparison.png
+```
+
+The first directory is the baseline (`run0`). Further runs follow argument order. Compare only the same simulator, model path, tokenizer, synthetic workload, seed and rank assignments. Mode and endpoint addresses may differ. Missing, duplicate or failed turns invalidate the comparison. Verify model revisions and server settings separately.
+
+`comparison.ttft.zip` contains the per-conversation measurements, evidence and decision record, or a diagnostic when pairing was skipped. After extracting a valid archive, read `report.txt` and run `throng decide replay ttft <decision-id>` in the extracted directory using the ID on its first line.
+
+Both figures show the observed mean TTFT difference in milliseconds against run0 and the estimated probability of lower TTFT. To bound CPU costs the plotter skips statistical analysis above eight recordings or 512 conversations per run.
+
+Each conversation contributes its mean TTFT across turns. Higher utility means shorter TTFT. Throng estimates lift with a paired Bayesian bootstrap and defaults to a minimum of 20 matched conversations. With fewer observations, expect an inconclusive result. Shared server conditions can correlate conversations. Repeat with fresh servers and reversed order before drawing conclusions. No setting is changed automatically.
+
+### Server metrics
+
 By default, scrape the generation endpoint's `/metrics` once per second. Repeat `--metrics-url http://NODE:PORT/metrics` for **distinct** distributed exporters. Do not list the same exporter twice through aliases. Plots keep exporters separate and show maximum reported occupancy across ranks; raw labels remain intact. Only exported ranks are observed. A flat total hit rate can conceal a shift from GPU hits to more expensive CPU restores.
 
 A candidate slowdown is three consecutive 30-second windows with p95 TTFT at least twice a preceding stable period while total cache hit stays within five percentage points. Inspect context lengths and queueing before attributing it to HiCache. Compare matching turns as well as elapsed time; faster runs advance through the workload sooner. The plotter exposes measurements rather than automatically declaring a cause.
