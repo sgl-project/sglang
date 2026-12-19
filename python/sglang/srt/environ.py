@@ -2852,6 +2852,10 @@ class Envs:
     SGLANG_MINIMAX_VIT_TOKEN_BLOCK = EnvInt(32768)
     # MiniMax-M3 sparse decode indexer: single JIT radix-select kernel replaces the 2-stage split-K Triton topk.
     SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX = EnvBool(True)
+    # SM100 low-latency MXFP8 o_proj takes up to 32 rows at TP4/TP8 or 64 at attention DP.
+    SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ = EnvBool(False)
+    # Debug: also run the stock o_proj on eager low-batch calls and log the output error.
+    SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ_COMPARE = EnvBool(False)
     # Fused JIT store (minimax_store_kv_index) of main+index K/V instead of separate
     # set_*_buffer copies; falls back when main/index dtypes differ or non-CUDA.
     SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE = EnvBool(True)
