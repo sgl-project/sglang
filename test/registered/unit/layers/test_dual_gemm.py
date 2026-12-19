@@ -108,6 +108,44 @@ class TestDualGemm(CustomTestCase):
             )
         )
 
+    def test_deterministic_and_rl_on_policy_disable_dual_gemm(self):
+        """Batch-invariant modes must not take the small-batch fused path."""
+        for deterministic, rl_on_policy_target in ((True, None), (False, "fsdp")):
+            with self.subTest(
+                deterministic=deterministic,
+                rl_on_policy_target=rl_on_policy_target,
+            ):
+                execution = SimpleNamespace(
+                    deterministic=SimpleNamespace(
+                        enable_deterministic_inference=deterministic,
+                        rl_on_policy_target=rl_on_policy_target,
+                    )
+                )
+                with (
+                    patch(
+                        "sglang.srt.layers.dual_gemm.get_context",
+                        return_value=SimpleNamespace(
+                            is_config_namespace_published=lambda name: name == "exec"
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.layers.dual_gemm.get_exec",
+                        return_value=execution,
+                    ),
+                ):
+                    mlp, _ = _make_llama_mlp()
+                self.assertIsNone(mlp.dual_gemm.mode)
+                self.assertFalse(
+                    mlp.dual_gemm.can_run(
+                        torch.empty(
+                            (16, _HIDDEN_SIZE),
+                            device="cuda",
+                            dtype=torch.bfloat16,
+                        ),
+                        mlp.gate_up_proj,
+                    )
+                )
+
     def test_gate_up_lora_wrapper_falls_back(self):
         """Replacing gate/up with a LoRA wrapper must bypass the fused kernel."""
 
