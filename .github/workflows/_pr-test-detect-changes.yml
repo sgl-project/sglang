@@ -220,6 +220,9 @@ jobs:
               - "python/sglang/srt/observability/**"
               - *shared_media
               - *diffusion_srt_models
+              - "python/sglang/srt/layers/{activation,aux_hidden_states,layernorm,linear,radix_attention,vocab_parallel_embedding}.py"
+              - "python/sglang/srt/layers/{layer_boundary,rotary_embedding}/**"
+              - "python/sglang/srt/model_executor/prefill_only.py"
               - *diffusion_kernel_paths
               - "test/registered/e2e/diffusion/**"
               - *cli_source
@@ -250,6 +253,9 @@ jobs:
               - "python/sglang/srt/observability/**"
               - *shared_media
               - *diffusion_srt_models
+              - "python/sglang/srt/layers/{activation,aux_hidden_states,layernorm,linear,radix_attention,vocab_parallel_embedding}.py"
+              - "python/sglang/srt/layers/{layer_boundary,rotary_embedding}/**"
+              - "python/sglang/srt/model_executor/prefill_only.py"
               - *diffusion_kernel_paths
               - "test/registered/e2e/diffusion/**"
               - *cli_source
