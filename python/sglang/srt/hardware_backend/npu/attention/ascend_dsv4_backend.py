@@ -1675,7 +1675,7 @@ class LowRatioCompressAscendBackendMixin:
         # FINAL KV length (it includes the rows this block writes); decode
         # keeps reading seq_lens. Both are graph inputs refreshed every replay,
         # never a captured metadata buffer.
-        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+        seqused_k, residual = self._dsv41_index_lengths(forward_batch, ratio)
         # Same index_topk the metadata op and the graph buffer are sized with.
         topk = self._dsv4_index_topk
         key = (
@@ -1698,8 +1698,8 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(kv_lens // ratio).to(torch.int32),
-            cmp_residual_k=(None if ratio == 1 else (kv_lens % ratio).to(torch.int32)),
+            seqused_k=seqused_k,
+            cmp_residual_k=residual,
             block_table=page_table.to(torch.int32),
             output_idx_offset=None,
             metadata=metadata,
@@ -1722,11 +1722,11 @@ class LowRatioCompressAscendBackendMixin:
         return scored, (candidate_indices, candidate_lengths)
 
     def _dsv41_a3_index_kwargs(self, forward_batch, ratio):
-        seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
+        _, compressed, residual = self._dsv41_a3_layer_lengths(forward_batch, ratio)
         return dict(
             cu_seqlens_q=self.forward_metadata.actual_seq_lengths_q_pa,
-            seqused_k=seq_lens // ratio,
-            cmp_residual_k=seq_lens % ratio if ratio > 1 else None,
+            seqused_k=compressed,
+            cmp_residual_k=residual,
             block_table=getattr(self.forward_metadata, f"c{ratio}_index_page_table").to(
                 torch.int32
             ),
@@ -1798,7 +1798,7 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32),
+            seqused_k=self._dsv41_index_lengths(forward_batch, ratio)[0],
             # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
             # ratio-1 layers.
             cmp_residual_k=None,
@@ -1842,6 +1842,55 @@ class LowRatioCompressAscendBackendMixin:
         if final is not None and 0 < bs <= int(final.numel()):
             return final[:bs].to(torch.int64)
         return forward_batch.seq_lens.to(torch.int64)
+
+    @staticmethod
+    def _dsv41_split_lengths(lengths, ratio):
+        if ratio == 1:
+            return lengths.to(torch.int32), None
+        return (lengths // ratio).to(torch.int32), (lengths % ratio).to(torch.int32)
+
+    def _prepare_dsv41_layer_lengths(self, forward_batch):
+        """Build each ratio once per eager forward or inside the captured graph.
+
+        Verify indexers use final lengths, not the committed prefix consumed by
+        the reserved MQSMLA argument. CP can select a different view per layer.
+        """
+        fm = self.forward_metadata
+        fm.dsv41_layer_lengths = None
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return
+        if getattr(forward_batch, "attn_cp_metadata", None) is not None:
+            return
+        parallel = get_parallel()
+        if parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1:
+            return
+        lengths = (
+            self._dsv41_qli_kv_lens(forward_batch)
+            if is_npu_arch35()
+            else self._dsv41_a3_kv_lengths(forward_batch)
+        )
+        bounds = {0: (lengths, None, None)}
+        for ratio in self._dsv41_low_ratios():
+            bounds[ratio] = (lengths, *self._dsv41_split_lengths(lengths, ratio))
+        fm.dsv41_layer_lengths = bounds
+
+    def _dsv41_index_lengths(self, forward_batch, ratio):
+        cached = getattr(self.forward_metadata, "dsv41_layer_lengths", None)
+        if cached is not None and ratio in cached:
+            return cached[ratio][1:]
+        return self._dsv41_split_lengths(self._dsv41_qli_kv_lens(forward_batch), ratio)
+
+    def _dsv41_a3_layer_lengths(self, forward_batch, ratio, *, metadata=None):
+        if metadata is None:
+            fm = self.forward_metadata
+            cached = getattr(fm, "dsv41_layer_lengths", None)
+            if cached is not None and ratio in cached:
+                return cached[ratio]
+        lengths = self._dsv41_a3_kv_lengths(forward_batch, metadata=metadata)
+        if not ratio:
+            return lengths, None, None
+        return lengths, *self._dsv41_split_lengths(lengths, ratio)
 
     def _dsv41_index_kernel_metadata(
         self, forward_batch: ForwardBatch, *, kv_lens: Optional[torch.Tensor] = None
@@ -2313,13 +2362,15 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_a3_attention_kwargs(self, forward_batch, ratio, *, metadata=None):
         # Unlike MQSMLA, the BF16 A3 kernel derives causal windows and the
         # compressed prefix from lengths, masks and the unfinished C2 pair.
-        seq_lens = self._dsv41_a3_kv_lengths(forward_batch, metadata=metadata)
+        seq_lens, compressed, residual = self._dsv41_a3_layer_lengths(
+            forward_batch, ratio, metadata=metadata
+        )
         fm = self.forward_metadata if metadata is None else metadata
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_ori_kv=seq_lens,
-            seqused_cmp_kv=seq_lens // ratio if ratio else None,
-            cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
+            seqused_cmp_kv=compressed,
+            cmp_residual_kv=residual,
             cmp_ratio=ratio or 1,
             ori_mask_mode=4,
             cmp_mask_mode=3 if ratio else 0,
@@ -3744,6 +3795,8 @@ class DeepseekV4AscendAttnBackend(
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         fm = self.forward_metadata
+        if self._dsv4_has_low_ratio:
+            self._prepare_dsv41_layer_lengths(forward_batch)
         if not getattr(fm, "dsv41_verify_metadata_in_graph", False):
             return
         # The runner stages positions and full-cache slots at fixed addresses.
@@ -4834,6 +4887,8 @@ class DeepseekV4AscendAttnBackend(
         )
         self._init_dspark_sparse_metadata(forward_batch)
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
+        if self._dsv4_has_low_ratio:
+            self._prepare_dsv41_layer_lengths(forward_batch)
 
         if self._dsv4_compress_ratios:
             self._build_npu_compress_metadata(forward_batch)
