@@ -55,7 +55,10 @@ from sglang.srt.multimodal.media_budget import (
     check_decoded_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
-from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+from sglang.srt.utils.video_decoder import (
+    VideoDecoderWrapper,
+    select_video_decoder_backend,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +191,7 @@ def configure_media_url_security(
 
 
 def configure_worker_media_policy(config):
+    select_video_decoder_backend(config.video_decoder_backend)
     return configure_media_url_security(
         config.allowed_media_domains,
         config.media_url_max_file_size_mb,

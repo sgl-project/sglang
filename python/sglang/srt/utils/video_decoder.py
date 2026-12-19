@@ -9,8 +9,6 @@ from typing import Protocol
 
 import numpy as np
 
-from sglang.srt.environ import envs
-
 logger = logging.getLogger(__name__)
 
 
@@ -86,17 +84,24 @@ class VideoDecoderBackendFactory(Protocol):
 
 
 _VIDEO_DECODER_BACKENDS: dict[str, VideoDecoderBackendFactory] = {}
+_selected_backend = "auto"
 
 
 def register_video_decoder_backend(
     name: str, factory: VideoDecoderBackendFactory
 ) -> None:
-    """Make SGLANG_VIDEO_DECODER_BACKEND=name open videos with factory."""
+    """Make --video-decoder-backend name open videos with factory."""
     if name == "auto":
         raise ValueError('Video decoder backend name "auto" is reserved')
     # A name is never re-pointed, so a plugin cannot replace a built-in backend.
     if _VIDEO_DECODER_BACKENDS.setdefault(name, factory) != factory:
         raise ValueError(f"Video decoder backend {name!r} is already registered")
+
+
+def select_video_decoder_backend(name: str) -> None:
+    """Open this process's videos with the backend registered as name."""
+    global _selected_backend
+    _selected_backend = name
 
 
 def get_video_decoder_backend(name: str) -> VideoDecoderBackendFactory:
@@ -112,14 +117,14 @@ def get_video_decoder_backend(name: str) -> VideoDecoderBackendFactory:
     if factory is None:
         # ImportError, not ValueError: load_video reports ValueError as a bad payload.
         raise ImportError(
-            f"SGLANG_VIDEO_DECODER_BACKEND={name!r} is not registered. "
+            f"--video-decoder-backend {name!r} is not registered. "
             f"Registered backends: {sorted(_VIDEO_DECODER_BACKENDS)}"
         )
     return factory
 
 
 class VideoDecoderWrapper:
-    """A video opened by the backend SGLANG_VIDEO_DECODER_BACKEND selects.
+    """A video opened by the backend --video-decoder-backend selects.
 
     Frames are NHWC uint8: numpy on the host, a torch tensor on a device.
     """
@@ -142,7 +147,7 @@ class VideoDecoderWrapper:
         self._source = source
         self._num_decode_threads = num_decode_threads
         # Resolved per video: plugins register after this module is imported.
-        name = envs.SGLANG_VIDEO_DECODER_BACKEND.get() or "auto"
+        name = _selected_backend
         try:
             self._backend = get_video_decoder_backend(name)(
                 source, device=device, num_decode_threads=num_decode_threads

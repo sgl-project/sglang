@@ -303,6 +303,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=get_mm().image_processor_backend,
+            video_decoder_backend=get_mm().video_decoder_backend,
             mm_process_config=get_mm().mm_process_config,
             # A processor built without the feature pool runs its calls synchronously.
             mm_processor_worker_num=(

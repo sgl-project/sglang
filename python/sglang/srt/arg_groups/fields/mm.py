@@ -184,6 +184,12 @@ class Mm(msgspec.Struct):
         "Image processor backend. 'auto' lets Transformers select the best "
         "available backend.",
     ] = "auto"
+    video_decoder_backend: A[
+        str,
+        "Library that decodes video inputs. 'auto' takes torchcodec when it is "
+        "importable and decord otherwise; 'torchcodec' or 'decord' force one; "
+        "any other value names a backend registered by a plugin.",
+    ] = "auto"
     mm_global_cache_backend: A[
         str,
         Arg(

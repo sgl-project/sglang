@@ -610,5 +610,6 @@ POSITIONAL_FIELD_ORDER = (
     "training_free_loop",
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
+    "video_decoder_backend",
 )
 # fmt: on

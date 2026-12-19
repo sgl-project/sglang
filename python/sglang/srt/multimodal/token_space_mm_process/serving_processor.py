@@ -100,6 +100,7 @@ class TokenSpaceSGLangProcessor:
         self._rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=mm.image_processor_backend,
+            video_decoder_backend=mm.video_decoder_backend,
             mm_process_config=mm.mm_process_config,
             # As in legacy: a processor built without the feature pool runs synchronously.
             mm_processor_worker_num=1

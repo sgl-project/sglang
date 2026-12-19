@@ -18,19 +18,21 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.multimodal import media_budget
 from sglang.srt.multimodal.media_io import load_video
 from sglang.srt.multimodal.processors import ernie45_vl
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     preprocess_qwen3_vl_video_sync,
     preprocess_video_sync,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import (
     VideoDecoderBackend,
     VideoDecoderWrapper,
     register_video_decoder_backend,
+    select_video_decoder_backend,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -112,6 +114,9 @@ class _FramesBackend(VideoDecoderBackend):
 
 
 class TestVideoDecoderNoPinMemory(CustomTestCase):
+    def setUp(self):
+        self.addCleanup(select_video_decoder_backend, "auto")
+
     def _forbid_pin_memory(self):
         return patch.object(
             torch.Tensor,
@@ -130,9 +135,9 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
 
         decoders = SimpleNamespace(VideoDecoder=_fake_ctor)
         for name, threads in (("auto", 1), ("torchcodec", 2)):
+            select_video_decoder_backend(name)
             with (
                 self.subTest(backend=name, threads=threads),
-                envs.SGLANG_VIDEO_DECODER_BACKEND.override(name),
                 patch.dict("sys.modules", {"torchcodec.decoders": decoders}),
                 self._forbid_pin_memory(),
                 VideoDecoderWrapper(b"fake", num_decode_threads=threads) as wrapper,
@@ -145,6 +150,7 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
     def test_get_frames_as_tensor_decord_no_pin(self):
         """Decord's torch bridge returns tensors with no asnumpy method."""
         frames = _make_frames(6, 32, 48)
+        select_video_decoder_backend("decord")
         for batch in (frames, torch.from_numpy(frames)):
             decord = SimpleNamespace(
                 VideoReader=lambda path, ctx: _FakeDecordReader(batch),
@@ -152,7 +158,6 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
             )
             with (
                 self.subTest(bridge=type(batch)),
-                envs.SGLANG_VIDEO_DECODER_BACKEND.override("decord"),
                 patch.dict("sys.modules", {"decord": decord}),
                 self._forbid_pin_memory(),
                 VideoDecoderWrapper("clip.mp4") as wrapper,
@@ -238,13 +243,26 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
 class TestVideoDecoderBackendSelection(CustomTestCase):
     def setUp(self):
         self.enterContext(patch.dict(video_decoder._VIDEO_DECODER_BACKENDS))
+        self.addCleanup(select_video_decoder_backend, "auto")
 
     def test_registered_backend_decodes_within_the_wrapper_budget(self):
         frames = _make_frames()
         factory = Mock(return_value=_FramesBackend(frames))
         register_video_decoder_backend("in_memory", factory)
+        # Selected as in serving: by the processor built from the server arguments.
+        self.enterContext(
+            get_context().override_server_args(
+                video_decoder_backend="in_memory",
+                mm_process_config={},
+                skip_tokenizer_init=True,
+            )
+        )
+        with patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()):
+            processor = BaseMultimodalProcessor(
+                None, SimpleNamespace(base_gpu_id=0), None, "cpu", skip_mm_pool=True
+            )
+        self.addCleanup(processor.shutdown)
         with (
-            envs.SGLANG_VIDEO_DECODER_BACKEND.override("in_memory"),
             patch("sglang.srt.platforms.current_platform.device_type", "xpu"),
             patch.object(media_budget, "MAX_DECODED_BYTES", frames[0].nbytes),
             load_video(b"video") as video,
@@ -265,20 +283,16 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
                 video_decoder.get_video_decoder_backend("auto"),
                 video_decoder.DecordBackend,
             )
-            with (
-                envs.SGLANG_VIDEO_DECODER_BACKEND.override("torchcodec"),
-                self.assertRaises(ImportError),
-            ):
+            select_video_decoder_backend("torchcodec")
+            with self.assertRaises(ImportError):
                 load_video(b"video", use_gpu=False)
 
     def test_backend_oom_is_not_a_client_error(self):
         """An allocation failure during open used to flag a valid video as corrupt."""
         oom = torch.OutOfMemoryError("decoder allocation failed")
         register_video_decoder_backend("oom", Mock(side_effect=oom))
-        with (
-            envs.SGLANG_VIDEO_DECODER_BACKEND.override("oom"),
-            self.assertRaises(torch.OutOfMemoryError) as caught,
-        ):
+        select_video_decoder_backend("oom")
+        with self.assertRaises(torch.OutOfMemoryError) as caught:
             load_video(b"video")
         self.assertIs(caught.exception, oom)
 
