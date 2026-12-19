@@ -66,6 +66,7 @@ def test_eagle_dense_verify_applies_min_p():
 
     with (
         patch.object(eagle_utils, "_is_cpu", False),
+        patch.object(eagle_utils, "SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE", True),
         patch.object(
             eagle_utils,
             "get_spec",
