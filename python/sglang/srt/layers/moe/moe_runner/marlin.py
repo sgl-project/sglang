@@ -141,6 +141,23 @@ def fused_experts_none_to_marlin(
         marlin_hidden_states = hidden_states.to(torch.bfloat16)
         marlin_inplace = False
 
+    gemm1_clamp_limit = runner_config.gemm1_clamp_limit
+    if runner_config.activation == "situ":
+        # SiTU reads gemm1_clamp_limit as its linear beta, not a SwiGLU clamp.
+        clamp_limit = gemm1_clamp_limit
+        silu_clamp_limit = None
+    elif runner_config.gemm1_alpha is not None:
+        clamp_limit = gemm1_clamp_limit
+        silu_clamp_limit = None
+    elif gemm1_clamp_limit is not None and runner_config.swiglu_limit is None:
+        # Alpha-free gemm1_clamp_limit clamps after SiLU (Bailing). swiglu_limit
+        # keeps its pre-SiLU clamp when both are set, as in deep_gemm.
+        clamp_limit = None
+        silu_clamp_limit = gemm1_clamp_limit
+    else:
+        clamp_limit = runner_config.swiglu_limit
+        silu_clamp_limit = None
+
     output = fused_marlin_moe(
         hidden_states=marlin_hidden_states,
         w1=quant_info.w13_qweight,
@@ -170,11 +187,8 @@ def fused_experts_none_to_marlin(
         is_k_full=quant_info.is_k_full,
         inplace=marlin_inplace,
         routed_scaling_factor=runner_config.routed_scaling_factor,
-        clamp_limit=(
-            runner_config.gemm1_clamp_limit
-            if runner_config.gemm1_alpha is not None
-            else runner_config.swiglu_limit
-        ),
+        clamp_limit=clamp_limit,
+        silu_clamp_limit=silu_clamp_limit,
         gemm1_alpha=runner_config.gemm1_alpha,
         activation=runner_config.activation,
         is_gated=runner_config.is_gated,
