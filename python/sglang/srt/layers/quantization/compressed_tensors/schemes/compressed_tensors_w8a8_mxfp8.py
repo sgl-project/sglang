@@ -13,10 +13,13 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    XPU_MXFP8_DEEPKLOX_MIN_M,
     dispatch_w8a8_mxfp8_linear,
     resolve_mxfp8_dense_gemm_backend,
+    xpu_mxfp8_scaled_mm_linear_kmajor,
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
+from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.utils import is_xpu
 
 __all__ = ["CompressedTensorsW8A8MXFp8"]
@@ -35,6 +38,12 @@ def dequant_mxfp8_weight(
     blocks = weight.float().unflatten(-1, (-1, MXFP8_GROUP_SIZE))
     scales = weight_scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
     return (blocks * scales).flatten(-2).to(out_dtype)
+
+
+def _num_rows(x) -> int:
+    # The activation, or an already quantized (codes, scales) pair.
+    x = x[0] if isinstance(x, tuple) else x
+    return x.numel() // x.shape[-1]
 
 
 @lru_cache(maxsize=None)
@@ -104,6 +113,8 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
     ):
         del input_size, output_size
         output_size_per_partition = sum(output_partition_sizes)
+        # Consumed by apply_weights as the scaled_mm output dtype.
+        layer.orig_dtype = params_dtype
 
         assert input_size_per_partition % self.group_size == 0, (
             f"K={input_size_per_partition} must be a multiple of "
@@ -145,6 +156,27 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
                     layer.weight, layer.weight_scale, self.params_dtype
                 ),
             )
+            return
+        if not _is_xpu:
+            return
+        # XPU keeps the weight [N, K] and the scale as a contiguous [K/32, N] e8m0
+        # (see xpu_mxfp8_scaled_mm_linear_kmajor).
+        weight_scale_e8m0 = (
+            layer.weight_scale.data.view(torch.float8_e8m0fnu).t().contiguous()
+        )
+        layer.weight_scale = torch.nn.Parameter(weight_scale_e8m0, requires_grad=False)
+        # sgl_kernel.mxfp8_linear (deepklox) for large M: it reads a prepacked
+        # copy of the weight and the [K/32, N] scale above.
+        layer.weight_deepklox = None
+        if (
+            layer.weight.device.type == "xpu"
+            and dsv41_xpu.mxfp8_deepklox_gemm_enabled()
+        ):
+            from sgl_kernel import mxfp8_linear_supported, prepack_mxfp8_linear_weight
+
+            n, k = layer.weight.shape
+            if mxfp8_linear_supported(n, k):
+                layer.weight_deepklox = prepack_mxfp8_linear_weight(layer.weight.data)
 
     def apply_weights(
         self,
@@ -154,6 +186,27 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
     ) -> torch.Tensor:
         if not self.use_native:
             return torch.nn.functional.linear(x, layer.dequantized_weight, bias)
+        if _is_xpu:
+            if (
+                layer.weight_deepklox is not None
+                and bias is None
+                and layer.orig_dtype == torch.bfloat16
+                and _num_rows(x) >= XPU_MXFP8_DEEPKLOX_MIN_M
+            ):
+                from sgl_kernel import mxfp8_linear
+
+                return mxfp8_linear(
+                    x,
+                    weight_packed=layer.weight_deepklox,
+                    weight_scale=layer.weight_scale,
+                )
+            return xpu_mxfp8_scaled_mm_linear_kmajor(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                bias=bias,
+                output_dtype=layer.orig_dtype,
+            )
         return self.w8a8_mxfp8_linear(
             input=x,
             weight=layer.weight,

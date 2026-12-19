@@ -73,6 +73,7 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -667,12 +668,69 @@ def _uses_stage_local_draft_weights() -> bool:
     return _model_ops is not None and _model_ops.uses_stage_local_draft_weights()
 
 
+def dspark_v4_ckpt_name_to_param(name: str) -> Optional[str]:
+    """The draft parameter a checkpoint ``mtp.<stage>.*`` tensor loads into, or
+    None for a tensor the draft does not own."""
+    if not name.startswith("mtp."):
+        return None
+    parts = name.split(".", 2)
+    if len(parts) < 3:
+        return None
+    stage_id, rest = parts[1], parts[2]
+
+    if rest.startswith("markov_head."):
+        rest = rest.replace("markov_head.embed.", "markov_head.markov_w1.", 1)
+        rest = rest.replace("markov_head.head.", "markov_head.markov_w2.", 1)
+        return f"markov_head.{rest[len('markov_head.') :]}"
+
+    if rest.startswith("confidence_head."):
+        return f"confidence_head.{rest[len('confidence_head.') :]}"
+
+    mapped_rest = rest
+    mapped_rest = mapped_rest.replace("attn.", "self_attn.", 1)
+    mapped_rest = mapped_rest.replace("ffn.", "mlp.", 1)
+    mapped_rest = mapped_rest.replace("attn_norm.", "input_layernorm.", 1)
+    mapped_rest = mapped_rest.replace("ffn_norm.", "post_attention_layernorm.", 1)
+    mapped_rest = mapped_rest.replace(".w1.", ".gate_proj.")
+    mapped_rest = mapped_rest.replace(".w2.", ".down_proj.")
+    mapped_rest = mapped_rest.replace(".w3.", ".up_proj.")
+    mapped_rest = mapped_rest.replace(".gate.tid2eid", ".topk.tid2eid")
+    if mapped_rest.endswith(".gate.bias_vl"):
+        return None
+    mapped_rest = mapped_rest.replace(".gate.bias", ".gate.e_score_correction_bias")
+    mapped_rest = mapped_rest.replace(".scale", ".weight_scale_inv")
+    # compressed-tensors packs 4-bit weights under `weight_packed`; sglang
+    # registers them as `weight` (as the target's loader maps them).
+    mapped_rest = mapped_rest.replace(".weight_packed", ".weight")
+    return f"stages.{stage_id}.{mapped_rest}"
+
+
+class _DSparkV4QuantNameMapper(WeightsMapper):
+    """Maps quant-config module names (``mtp.<stage>.*`` in the checkpoint) onto
+    the draft's modules, so per-layer schemes and ignores reach the draft."""
+
+    def _map_name(self, key: str) -> Optional[str]:
+        if key.startswith("re:") or not key.startswith("mtp."):
+            return key
+        mapped = dspark_v4_ckpt_name_to_param(key + ".weight")
+        if mapped is None:
+            return key
+        return mapped.removesuffix(".weight")
+
+
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
 
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
+
+    @classmethod
+    def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
+        quantization_config = getattr(config, "quantization_config", None) or {}
+        if quantization_config.get("quant_method") != "compressed-tensors":
+            return None
+        return _DSparkV4QuantNameMapper()
 
     @classmethod
     def shared_experts_fusion_disable_reason(
@@ -1143,37 +1201,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if "rotary_emb.inv_freq" in name:
             return None
 
-        if not name.startswith("mtp."):
-            return None
-        parts = name.split(".", 2)
-        if len(parts) < 3:
-            return None
-        stage_id, rest = parts[1], parts[2]
-
-        if rest.startswith("markov_head."):
-            rest = rest.replace("markov_head.embed.", "markov_head.markov_w1.", 1)
-            rest = rest.replace("markov_head.head.", "markov_head.markov_w2.", 1)
-            return f"markov_head.{rest[len('markov_head.') :]}"
-
-        if rest.startswith("confidence_head."):
+        if name.startswith("mtp.") and ".confidence_head." in name:
             if self.confidence_head is None:
                 return None
-            return f"confidence_head.{rest[len('confidence_head.') :]}"
-
-        mapped_rest = rest
-        mapped_rest = mapped_rest.replace("attn.", "self_attn.", 1)
-        mapped_rest = mapped_rest.replace("ffn.", "mlp.", 1)
-        mapped_rest = mapped_rest.replace("attn_norm.", "input_layernorm.", 1)
-        mapped_rest = mapped_rest.replace("ffn_norm.", "post_attention_layernorm.", 1)
-        mapped_rest = mapped_rest.replace(".w1.", ".gate_proj.")
-        mapped_rest = mapped_rest.replace(".w2.", ".down_proj.")
-        mapped_rest = mapped_rest.replace(".w3.", ".up_proj.")
-        mapped_rest = mapped_rest.replace(".gate.tid2eid", ".topk.tid2eid")
-        if mapped_rest.endswith(".gate.bias_vl"):
-            return None
-        mapped_rest = mapped_rest.replace(".gate.bias", ".gate.e_score_correction_bias")
-        mapped_rest = mapped_rest.replace(".scale", ".weight_scale_inv")
-        return f"stages.{stage_id}.{mapped_rest}"
+        return dspark_v4_ckpt_name_to_param(name)
 
 
 EntryClass = [DeepseekV4ForCausalLMDSpark]

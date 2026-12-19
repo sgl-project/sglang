@@ -14,6 +14,7 @@ from sglang.srt.multimodal.media_io import _load_image, load_image
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
+    _repeat_by_counts_searchsorted,
     async_h2d_tensor,
     is_cuda,
     is_gfx95_supported,
@@ -316,6 +317,20 @@ class TestDeclaredBoolEnvSpellings(CustomTestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[-1], "True")
+
+
+class TestRepeatByCountsSearchsorted(CustomTestCase):
+    """The XPU rewrite of repeat_interleave must match it, including empty runs
+    (a request with no rows) at the start, middle and end."""
+
+    def test_matches_repeat_interleave(self):
+        values = torch.tensor([10, 11, 12, 13, 14])
+        for counts in ([3, 0, 2, 0, 1], [0, 0, 4, 1, 0], [32768, 0, 0, 0, 0], [0] * 5):
+            counts = torch.tensor(counts)
+            want = torch.repeat_interleave(values, counts)
+            for size in (int(counts.sum()), None):
+                got = _repeat_by_counts_searchsorted(values, counts, output_size=size)
+                self.assertTrue(torch.equal(got, want), (counts, size))
 
 
 if __name__ == "__main__":

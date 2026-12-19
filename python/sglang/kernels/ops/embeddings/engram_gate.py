@@ -5,7 +5,14 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
+
+
+@triton.jit
+def _copysign(magnitude, sign):
+    """libdevice.copysign on the bits, so every backend computes it the same way."""
+    m = magnitude.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    s = sign.to(tl.int32, bitcast=True) & -0x80000000
+    return (m | s).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -38,7 +45,7 @@ def _engram_gate_kernel(
         tl.sum(key * key, 0) / D + EPS
     )
     dot = tl.sum((x * weight) * key, 0) * rstd * (D**-0.5)
-    gate = tl.sigmoid(libdevice.copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot))
+    gate = tl.sigmoid(_copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot))
     value = tl.load(KV + token * (HC + 1) * D + HC * D + col, mask, 0).to(tl.float32)
     out = x + gate * value
     if HAS_IDS:
@@ -62,11 +69,13 @@ def fused_engram_gate(
     assert kv.shape == (t, (hc + 1) * d)
     assert q_weight.shape == k_weight.shape == (hc, d)
     assert input_ids is None or (
-        input_ids.shape == (t,) and input_ids.is_cuda and image_token_id is not None
+        input_ids.shape == (t,)
+        and input_ids.device == x.device
+        and image_token_id is not None
     )
+    assert x.is_cuda or x.is_xpu, x.device
     assert all(
-        a.is_cuda and a.is_contiguous() and a.device == x.device
-        for a in (x, kv, q_weight, k_weight)
+        a.is_contiguous() and a.device == x.device for a in (x, kv, q_weight, k_weight)
     )
     assert all(
         a.dtype in (torch.bfloat16, torch.float32) for a in (x, kv, q_weight, k_weight)

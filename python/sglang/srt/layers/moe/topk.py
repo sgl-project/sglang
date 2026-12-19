@@ -1107,8 +1107,19 @@ class TopK(BaseFusedOp):
         # [NOTE] XPU device support for topk kernels
         #   - support 'topk_softmax' and 'topk_sigmoid'
         #   - support up to 8 top-k and 256 experts
+        # The biased sqrtsoftplus / sigmoid kernel (biased_topk_xpu) takes up to
+        # 512 experts and top-k 16, so DSv4's 384-expert router stays on it.
+        cfg = self.topk_config
+        biased_kernel_ok = (
+            cfg.scoring_func in ("sqrtsoftplus", "sigmoid")
+            and cfg.correction_bias is not None
+            and not cfg.use_grouped_topk
+            and cfg.top_k <= 16
+            and router_logits.shape[1] <= 512
+        )
         self.topk_config.torch_native = not (
-            self.topk_config.top_k <= 8 and router_logits.shape[1] <= 256
+            biased_kernel_ok
+            or (self.topk_config.top_k <= 8 and router_logits.shape[1] <= 256)
         )
 
         return select_experts(
@@ -1775,7 +1786,11 @@ def biased_topk_xpu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
+    sqrtsoftplus_log1p: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    # The XPU kernel always scores sqrtsoftplus as sqrt(log1p(exp(x))), the
+    # DeepSeek-V4.1 form sqrtsoftplus_log1p asks for.
+    del sqrtsoftplus_log1p
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
     num_rows, _ = gating_output.shape
@@ -2948,7 +2963,11 @@ def _post_process_topk_ids(
             topk_ids = topk_ids_logical_to_physical(
                 topk_ids, expert_location_dispatch_info, log2phy_prob
             )
-        _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+        # The XPU router kernels mask padded rows themselves when no remap runs.
+        if not (
+            _is_xpu and padded_rows_masked and expert_location_dispatch_info is None
+        ):
+            _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
 
     if recorder_topk_ids is None and not recorder_was_fused:
         recorder_topk_ids = (

@@ -65,6 +65,14 @@ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 logger = logging.getLogger(__name__)
 
+
+def _capturing(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is mid graph capture (XPU or CUDA)."""
+    if device.type == "xpu":
+        return torch.xpu.is_current_stream_capturing()
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
 _is_npu = is_npu()
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
@@ -874,9 +882,9 @@ class DsparkVerifyEpilogue:
         if self.commit_ctx is None:
             return
         if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-            ), "the future relay is built at a warmup, before capture"
+            assert not _capturing(req_pool_indices.device), (
+                "the future relay is built at a warmup, before capture"
+            )
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
                 device=req_pool_indices.device,

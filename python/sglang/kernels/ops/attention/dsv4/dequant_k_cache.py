@@ -13,7 +13,9 @@ from sglang.kernels.ops.quantization.fp8_bytes import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_xpu
+
+_is_xpu = is_xpu()
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
@@ -127,12 +129,15 @@ def dequantize_k_cache_paged_v41(
     assert layout.encoding in (KVLayout.V41, KVLayout.V41_FP4), layout
     if is_hip_runtime():
         supported = is_gfx95_supported()
+    elif _is_xpu:
+        # The Triton kernels below are plain loads / converts and run on Triton-XPU.
+        supported = True
     else:
         # Without FP8 types (SM80, SM86) the e4m3 bytes are decoded with integer ops.
         supported = current_arch().is_sm_at_least(8)
     if not supported:
         raise RuntimeError(
-            "DeepSeek V4.1 KV cache dequantization requires CUDA SM80 or newer, or gfx950"
+            "DeepSeek V4.1 KV cache dequantization requires CUDA SM80 or newer, gfx950, or XPU"
         )
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)

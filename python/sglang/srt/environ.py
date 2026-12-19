@@ -2447,8 +2447,8 @@ class Envs:
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
     # bf16 logits vary with the tile's row count, so picks near the selection
-    # floor can differ there.
-    SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
+    # floor can differ there. Unset: on for DeepSeek-V4.1 on XPU, off elsewhere.
+    SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(None)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
@@ -2471,6 +2471,18 @@ class Envs:
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
+    # XPU DeepSeek-V4.1 prefill CP: the MoE combine writes e4m3 blocks and DeepSymm's
+    # reduce-scatter pushes them, half the bytes of bf16 (lossy, ~2% relative error).
+    SGLANG_OPT_DSV41_XPU_CP_FP8_COMM = EnvBool(True)
+    # XPU DeepSeek-V4.1 sparse prefill: deepklox reads the MXFP8 paged caches
+    # directly (dequant inside the kernel) instead of a bf16 workspace. Needs the
+    # deepklox MLA API; not used under prefill CP. Unset: on for DeepSeek-V4.1 on XPU.
+    SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL = EnvBool(None)
+    # XPU: MXFP8 dense linears on deepklox moe_gemm (one expert) instead of oneDNN
+    # _scaled_mm for M >= 2048 (decode keeps oneDNN); keeps a deepklox-prepacked copy
+    # of each weight (~5 GB per rank on DeepSeek-V4.1). Unset: on for DeepSeek-V4.1
+    # on XPU, off elsewhere.
+    SGLANG_OPT_XPU_MXFP8_DEEPKLOX_GEMM = EnvBool(None)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16

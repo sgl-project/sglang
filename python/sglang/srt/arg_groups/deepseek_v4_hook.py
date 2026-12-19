@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.engram_config import (
@@ -12,8 +13,11 @@ from sglang.srt.arg_groups.engram_config import (
     cols_per_rank,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    ResolvedView,
+    ResolvingConfig,
     attention_backends_of,
     model_config_of,
+    record_of,
     reject_dp_size_under_context_parallel,
     resolved_view,
     resolving_view,
@@ -129,9 +133,33 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)
 
 
+def _apply_dsv41_xpu_env_defaults(server_args: ServerArgs) -> None:
+    """DeepSeek-V4.1 on XPU: environment defaults the worker processes inherit;
+    an explicit setting wins. The in-process ones live in models/deepseek_common/
+    dsv41_xpu.py."""
+    cfg = resolving_view(server_args)
+    if not (
+        get_platform().is_xpu
+        and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
+    ):
+        return
+    from sglang.srt.utils import get_bool_env_var
+
+    # deepklox reads the interleaved fp8 V4.1 layout only.
+    if get_bool_env_var("USE_DEEPKLOX") and not envs.SGLANG_DSV4_KV_LAYOUT.is_set():
+        envs.SGLANG_DSV4_KV_LAYOUT.set("v41_new")
+    # The CP MoE prequant runs the replicated shared expert on the local shard;
+    # without CP it costs decode ~1 ms per step and breaks DSpark.
+    if cfg.enable_prefill_cp and not envs.SGLANG_SHARED_EXPERT_TP1.is_set():
+        envs.SGLANG_SHARED_EXPERT_TP1.set(True)
+    # oneCCL reads it when the first communicator is created, in the workers.
+    os.environ.setdefault("CCL_SYCL_COPY_ENGINE", "1")
+
+
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
+    _apply_dsv41_xpu_env_defaults(server_args)
 
     # FlashMLA sparse prefill (SGLANG_OPT_FLASHMLA_SPARSE_PREFILL, default on)
     # currently returns incorrect output for DeepSeek-V4-Flash on ROCm/HIP
@@ -252,6 +280,47 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             )
 
 
+def _xpu_interleave_cp_replays_tail(cfg) -> bool:
+    """XPU prefill CP keeps the decoder bounded replay: the backend splits the
+    tail rows over the CP ranks (LateLayerTail.cp_metadata), so the decoder
+    layers run only the tail instead of every prompt row."""
+    return (
+        get_platform().is_xpu
+        and cfg.enable_prefill_cp
+        and cfg.cp_strategy == "interleave"
+        and cfg.dcp_size == 1
+    )
+
+
+def _resolve_v41_cp_text_only(server_args: ServerArgs) -> None:
+    """A V4.1 checkpoint with a vision tower serves text only under prefill CP:
+    DeepseekV4ForCausalLM refuses to build the tower with CP. Without this, the
+    server fails at model construction, after the weights start loading."""
+    cfg = resolving_view(server_args)
+    hf_config = model_config_of(server_args).hf_config
+    if (
+        hf_config.model_type != "deepseek_v41"
+        or hf_config.vision_n_layers <= 0
+        or cfg.language_model_only
+        or hf_config.language_model_only
+    ):
+        return
+    logger.warning(
+        "DeepSeek-V4.1 prefill CP does not run the vision tower; serving text "
+        "only (--language-model-only). Multimodal requests are rejected."
+    )
+    declare_resolution(server_args, "validate_deepseek_v4_cp", language_model_only=True)
+    record = (
+        record_of(server_args)
+        if isinstance(server_args, (ResolvedView, ResolvingConfig))
+        else server_args
+    )
+    # The memoized ModelConfig was built multimodal; later hooks must see the
+    # text-only one. A fixture-supplied config (no build key) is kept as is.
+    if getattr(record, "_model_config_built_from", None) is not None:
+        record._model_config = None
+
+
 def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
     """Validate DeepSeek V4 context-parallel configuration."""
     cfg = resolving_view(server_args)
@@ -296,6 +365,7 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
                     f"DeepSeekV4 prefill CP on HIP does not support {feature} yet."
                 )
 
+    _resolve_v41_cp_text_only(server_args)
     reject_dp_size_under_context_parallel(cfg, "DeepSeek-V4 context parallelism")
     declare_resolution(
         server_args,
@@ -519,10 +589,15 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         return
 
     enabled = (
-        (get_platform().is_cuda or get_platform().is_hip)
-        # Both PD roles run it on CUDA; ROCm PD decode has not been validated with it.
+        # XPU runs the tail eagerly: DecoderReplayTail captures graphs on CUDA only.
+        (get_platform().is_cuda or get_platform().is_hip or get_platform().is_xpu)
+        # Both PD roles run it on CUDA; ROCm PD decode and XPU PD have not been validated with it.
         and (cfg.disaggregation_mode != "decode" or get_platform().is_cuda)
-        and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
+        and (cfg.disaggregation_mode == "null" or not get_platform().is_xpu)
+        and not (
+            (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
+            and not _xpu_interleave_cp_replays_tail(cfg)
+        )
         # Returning every hidden state runs every prompt row: nothing to trim.
         and not cfg.enable_return_hidden_states
         and not any(enabled for _, enabled in incompatible)

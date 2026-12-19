@@ -28,7 +28,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_xpu
+from sglang.srt.utils.device import repeat_by_counts
 
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
@@ -98,9 +99,7 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
-    return torch.repeat_interleave(
-        req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens
-    )
+    return repeat_by_counts(req, forward_batch.extend_seq_lens, output_size=num_tokens)
 
 
 def rope_tail(
@@ -163,6 +162,7 @@ class DeepseekV41Compressor(nn.Module):
         super().__init__()
         self.compress_ratio = compress_ratio
         self.norm = RMSNorm(head_dim, eps)
+        self.xpu_fused = is_xpu()
         # The loader concatenates ratio-2 wkv/wgate when it finds wkv_gate.weight;
         # ratio 1 must retain wkv.weight because there is no gate half to load.
         self.use_fused_compress = (
@@ -196,6 +196,12 @@ class DeepseekV41Compressor(nn.Module):
         return self.wkv_gate(x)
 
     def finish(self, kv: torch.Tensor) -> torch.Tensor:
+        if self.xpu_fused and kv.dim() == 2:
+            from sglang.kernels.ops.attention.dsv4.low_ratio_compress_xpu import (
+                compress_finish,
+            )
+
+            return compress_finish(kv, self.norm.weight, self.norm.eps)
         return self.norm(kv.to(torch.bfloat16))
 
     @staticmethod

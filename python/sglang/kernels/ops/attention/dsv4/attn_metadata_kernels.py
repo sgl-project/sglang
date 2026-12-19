@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, repeat_by_counts
 
 
 def _inputs_on_cuda(*args, **kwargs) -> bool:
@@ -99,17 +99,15 @@ def expand_prefill_causally(
         # Without host lists, start from the device lengths like the Triton kernel.
         extend_start_loc = torch.cumsum(extend_seq_lens, dim=0) - extend_seq_lens
     if extend_start_loc is not None:
-        repeats = extend_seq_lens.to(torch.int64)
-        req_pool_indices_repeated = torch.repeat_interleave(
-            req_pool_indices, repeats, output_size=num_tokens
+        row_req = repeat_by_counts(
+            torch.arange(extend_seq_lens.numel(), device=device),
+            extend_seq_lens,
+            output_size=num_tokens,
         )
+        req_pool_indices_repeated = req_pool_indices[row_req]
         start_positions = seq_lens.to(torch.int32) - extend_seq_lens.to(torch.int32) + 1
-        start_positions_repeated = torch.repeat_interleave(
-            start_positions, repeats, output_size=num_tokens
-        )
-        start_locs_repeated = torch.repeat_interleave(
-            extend_start_loc.to(torch.int32), repeats, output_size=num_tokens
-        )
+        start_positions_repeated = start_positions[row_req]
+        start_locs_repeated = extend_start_loc.to(torch.int32)[row_req]
         token_offsets = (
             torch.arange(num_tokens, **cuda_int32_kwargs) - start_locs_repeated
         )
@@ -493,7 +491,7 @@ def late_layer_tail_layout(
     )
     extend_lens, tail_lens, seq_lens = lens[0], lens[1], lens[2]
     total = sum(tail_lens_cpu)
-    req = torch.repeat_interleave(
+    req = repeat_by_counts(
         torch.arange(len(tail_lens_cpu), device=device), tail_lens, output_size=total
     )
     offs = (
