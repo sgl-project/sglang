@@ -1710,6 +1710,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 speculative_algorithm=None,
                 speculative_draft_kv_cache_dtype=None,
                 speculative_draft_model_path=None,
+                max_mamba_cache_size=None,
+                mamba_full_memory_ratio=None,
             )
             fields.update(kw)
             hf_config = SimpleNamespace(
