@@ -10,6 +10,7 @@ use tonic::{Code, Status};
 use super::service::ResponseStream;
 use crate::api_server::core::{CoreError, CoreErrorKind, CoreEvent, CoreOutput};
 use crate::api_server::handlers::{CoreCall, recv_indexed};
+use crate::message::response::{HIDDEN_ROW_MATRIX_FIRST, HIDDEN_ROW_MATRIX_NEXT};
 use crate::message::wire::from_legacy_return_hidden_states;
 
 pub(super) struct StreamOptions {
@@ -42,28 +43,32 @@ pub(super) fn take_legacy_return_hidden_states(
     Ok(true)
 }
 
-/// Moves a frame's hidden states to field 11 in the shape old clients read,
-/// one row per item with a prefill matrix flattened into one row.
-fn to_legacy_hidden_states(meta: &mut api::GenerateMetaInfo) {
-    use api::{hidden_state_item::Value as Item, hidden_states::Value};
-    let Some(value) = meta.hidden_states.take().and_then(|states| states.value) else {
-        return;
-    };
-    meta.legacy_hidden_states = match value {
-        Value::Items(items) => items
-            .items
-            .into_iter()
-            .filter_map(|item| item.value)
-            .map(|item| match item {
-                Item::Vector(row) => row,
-                Item::Matrix(matrix) => api::HiddenStateRow {
-                    values: matrix.rows.into_iter().flat_map(|row| row.values).collect(),
-                },
-            })
-            .collect(),
-        // Never reached: field 10 takes booleans only, which never ask for `"last"`.
-        Value::Last(row) => vec![row],
-    };
+/// Field 11's rows for an old client: one row per item,
+/// with a prefill matrix's rows joined into one.
+fn legacy_hidden_state_rows(
+    values: &[f32],
+    lengths: &[u32],
+    kinds: &[u32],
+) -> Vec<api::HiddenStateRow> {
+    let count = lengths.len().min(kinds.len());
+    let mut rows = Vec::with_capacity(count);
+    let (mut offset, mut start) = (0usize, 0usize);
+    while start < count {
+        let mut end = start + 1;
+        if kinds[start] == HIDDEN_ROW_MATRIX_FIRST {
+            while end < count && kinds[end] == HIDDEN_ROW_MATRIX_NEXT {
+                end += 1;
+            }
+        }
+        let length: usize = lengths[start..end].iter().map(|&n| n as usize).sum();
+        let item = values.get(offset..offset + length).unwrap_or(&[]);
+        rows.push(api::HiddenStateRow {
+            values: item.iter().copied().map(f64::from).collect(),
+        });
+        offset += length;
+        start = end;
+    }
+    rows
 }
 
 /// Multiplex the admitted calls into one `GenerateStreamItem` stream, the
@@ -166,15 +171,31 @@ pub(super) fn generate_stream(
 }
 
 fn frame_item(
-    output: CoreOutput,
+    mut output: CoreOutput,
     public_id: &str,
     index: Option<u32>,
     e2e_latency: Option<f64>,
     legacy_hidden_states: bool,
 ) -> api::GenerateStreamItem {
+    // A field-10 request gets field 11 only: with `hidden_lens` empty,
+    // `frame` leaves field 23 empty.
+    let legacy_rows = match output.extras.as_deref_mut() {
+        Some(extras) if legacy_hidden_states => {
+            let rows = legacy_hidden_state_rows(
+                &extras.hidden_val,
+                &extras.hidden_lens,
+                &extras.hidden_kinds,
+            );
+            extras.hidden_lens.clear();
+            Some(rows)
+        }
+        _ => None,
+    };
     let mut frame = output.frame(public_id, index, e2e_latency);
-    if legacy_hidden_states && let Some(meta) = frame.meta_info.as_mut() {
-        to_legacy_hidden_states(meta);
+    if let Some(rows) = legacy_rows
+        && let Some(meta) = frame.meta_info.as_mut()
+    {
+        meta.legacy_hidden_states = rows;
     }
     api::GenerateStreamItem {
         item: Some(api::generate_stream_item::Item::Frame(frame)),
@@ -302,22 +323,21 @@ mod tests {
     /// with a prefill matrix flattened into one row.
     #[test]
     fn legacy_hidden_states_flatten_each_item_to_one_row() {
-        use crate::message::response::{
-            ChunkExtras, HIDDEN_ROW_MATRIX_FIRST, HIDDEN_ROW_MATRIX_NEXT, HIDDEN_ROW_VECTOR,
-        };
+        use crate::message::response::{ChunkExtras, HIDDEN_ROW_VECTOR};
         let row = |values: &[f64]| api::HiddenStateRow {
             values: values.to_vec(),
         };
-        // Two prefill tokens, then one decode step.
+        // Two prefill tokens, one decode step, then a one-row matrix.
         let meta = |legacy| {
             let output = CoreOutput {
                 extras: Some(Box::new(ChunkExtras {
-                    hidden_val: vec![0.5, 0.25, -1.0, 2.0, 4.0, 8.0],
-                    hidden_lens: vec![2, 2, 2],
+                    hidden_val: vec![0.5, 0.25, -1.0, 2.0, 4.0, 8.0, 16.0, 32.0],
+                    hidden_lens: vec![2, 2, 2, 2],
                     hidden_kinds: vec![
                         HIDDEN_ROW_MATRIX_FIRST,
                         HIDDEN_ROW_MATRIX_NEXT,
                         HIDDEN_ROW_VECTOR,
+                        HIDDEN_ROW_MATRIX_FIRST,
                     ],
                     ..Default::default()
                 })),
@@ -332,7 +352,11 @@ mod tests {
         assert_eq!(legacy.hidden_states, None);
         assert_eq!(
             legacy.legacy_hidden_states,
-            [row(&[0.5, 0.25, -1.0, 2.0]), row(&[4.0, 8.0])]
+            [
+                row(&[0.5, 0.25, -1.0, 2.0]),
+                row(&[4.0, 8.0]),
+                row(&[16.0, 32.0])
+            ]
         );
         let current = meta(false);
         assert!(current.hidden_states.is_some());
