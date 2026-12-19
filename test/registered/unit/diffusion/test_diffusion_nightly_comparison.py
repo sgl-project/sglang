@@ -1,13 +1,18 @@
 import importlib.util
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-REPO_ROOT = Path(__file__).resolve().parents[5]
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _load_script(name: str, relative_path: str):
@@ -25,6 +30,11 @@ runner = _load_script(
 dashboard = _load_script(
     "diffusion_nightly_dashboard",
     "scripts/ci/utils/diffusion/generate_diffusion_dashboard.py",
+)
+bench_helper = _load_script(
+    "bench_diffusion_denoise",
+    "python/sglang/multimodal_gen/.agents/skills/"
+    "sglang-diffusion-benchmark-profile/scripts/bench_diffusion_denoise.py",
 )
 
 
@@ -472,3 +482,142 @@ def test_dashboard_risk_uses_only_comparisons_for_the_same_case():
         "broken",
         "slower",
     ]
+
+
+@pytest.mark.parametrize("model_key", ["flux3-base", "flux3-distilled"])
+def test_bench_helper_counts_flux3_image_denoise_stage_without_step_timings(
+    model_key, monkeypatch, tmp_path, capsys
+):
+    """Flux3ImagePipeline logs Flux3ImageDenoiseStage with empty denoise_steps_ms;
+    the benchmark helper must report its stage duration rather than n/a."""
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    perf_dump = {
+        "total_duration_ms": 310.79,
+        "steps": [
+            {"name": "Flux3ImageTextEncodeStage", "duration_ms": 22.72},
+            {"name": "Flux3ImageConditionEncodeStage", "duration_ms": 0.02},
+            {"name": "Flux3ImageDenoiseStage", "duration_ms": 244.19},
+            {"name": "Flux3ImageDecodeStage", "duration_ms": 45.51},
+        ],
+        "denoise_steps_ms": [],
+        "memory_checkpoints": {
+            "after_Flux3ImageDenoiseStage": {"peak_reserved_mb": 17654.0},
+        },
+    }
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            perf_path = Path(cmd[cmd.index("--perf-dump-path") + 1])
+            output_dir = Path(cmd[cmd.index("--output-path") + 1])
+            output_name = cmd[cmd.index("--output-file-name") + 1]
+            perf_path.write_text(json.dumps(perf_dump), encoding="utf-8")
+            (output_dir / f"{output_name}.png").write_bytes(b"png")
+            self.stdout = io.StringIO("")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(bench_helper.subprocess, "Popen", FakePopen)
+
+    result = bench_helper._run_benchmark_once_impl(
+        model_key,
+        "baseline",
+        tmp_path,
+        cuda_visible_devices="0",
+    )
+
+    assert result["error"] is False
+    assert result["denoise_latency_s"] == pytest.approx(0.24419)
+    assert result["e2e_latency_s"] == pytest.approx(0.31079)
+    assert result["peak_memory_gb"] == pytest.approx(17654.0 / 1024.0)
+
+    capsys.readouterr()
+    bench_helper.print_results_table([result])
+    table_lines = [
+        line for line in capsys.readouterr().out.splitlines() if model_key in line
+    ]
+    assert len(table_lines) == 1
+    assert "0.24" in table_lines[0]
+    assert "n/a" not in table_lines[0]
+
+
+def test_bench_helper_denoise_stage_aggregation_excludes_setup_stages(tmp_path):
+    """Setup stages ending in BeforeDenoisingStage/BeforeDenoiseStage must stay
+    excluded while genuine denoise/refinement stages sum and step fallback works."""
+    multi_stage_dump = tmp_path / "multi_stage.json"
+    multi_stage_dump.write_text(
+        json.dumps(
+            {
+                "total_duration_ms": 2000.0,
+                "steps": [
+                    {
+                        "name": "QwenImageLayeredBeforeDenoisingStage",
+                        "duration_ms": 120.0,
+                    },
+                    {"name": "CustomBeforeDenoiseStage", "duration_ms": 80.0},
+                    {"name": "LTX2AVDenoisingStage", "duration_ms": 1100.0},
+                    {"name": "LTX2RefinementStage", "duration_ms": 400.0},
+                    {"name": "DecodingStage", "duration_ms": 300.0},
+                ],
+                "denoise_steps_ms": [],
+                "memory_checkpoints": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bench_helper._parse_perf_dump(multi_stage_dump)[
+        "denoise_latency_s"
+    ] == pytest.approx(1.5)
+
+    fallback_dump = tmp_path / "fallback.json"
+    fallback_dump.write_text(
+        json.dumps(
+            {
+                "total_duration_ms": 500.0,
+                "steps": [
+                    {
+                        "name": "QwenImageLayeredBeforeDenoisingStage",
+                        "duration_ms": 120.0,
+                    },
+                    {"name": "Flux3BeforeDenoiseStage", "duration_ms": 80.0},
+                    {"name": "DecodingStage", "duration_ms": 50.0},
+                ],
+                "denoise_steps_ms": [
+                    {"step": 0, "duration_ms": 100.0},
+                    {"step": 1, "duration_ms": 150.0},
+                ],
+                "memory_checkpoints": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bench_helper._parse_perf_dump(fallback_dump)[
+        "denoise_latency_s"
+    ] == pytest.approx(0.25)
+
+    setup_only_dump = tmp_path / "setup_only.json"
+    setup_only_dump.write_text(
+        json.dumps(
+            {
+                "total_duration_ms": 250.0,
+                "steps": [
+                    {
+                        "name": "QwenImageLayeredBeforeDenoisingStage",
+                        "duration_ms": 120.0,
+                    },
+                    {"name": "Flux3BeforeDenoiseStage", "duration_ms": 80.0},
+                ],
+                "denoise_steps_ms": [],
+                "memory_checkpoints": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bench_helper._parse_perf_dump(setup_only_dump)["denoise_latency_s"] is None
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
