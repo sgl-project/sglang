@@ -168,11 +168,16 @@ struct Threshold {
   uint32_t remaining;
 };
 
-// Top-kTopK set of the valid keys `keys.for_each` enumerates: keys whose high_bits(key - kmin,
-// shift) exceed `prefix` are in, and the first `remaining` keys equal to it complete the set.
-// With at most kTopK valid keys every key is in (shift 32, prefix 0).
+struct KeyRange {
+  uint32_t lo;
+  uint32_t hi;
+  uint32_t cnt;
+};
+
+// Min, max and count of the valid keys over the block. Also zeroes hist[0] for
+// descend_threshold: the barrier inside retires it.
 template <class Keys>
-SGL_DEVICE Threshold select_threshold(Keys& keys, uint32_t& nvalid, Smem& sm) {
+SGL_DEVICE KeyRange reduce_key_range(Keys& keys, Smem& sm) {
   const int tid = threadIdx.x;
   const int lane = tid & 63;
   const int wave = tid >> 6;
@@ -193,20 +198,27 @@ SGL_DEVICE Threshold select_threshold(Keys& keys, uint32_t& nvalid, Smem& sm) {
   for (int b = tid; b < kBins; b += kThreads)
     sm.hist[0][b] = 0;
   lds_barrier();
-  lo = 0xFFFFFFFFu;
-  hi = 0;
-  cnt = 0;
+  KeyRange r{0xFFFFFFFFu, 0, 0};
 #pragma unroll
   for (int w = 0; w < kWaves; ++w) {
-    lo = min(lo, sm.wave_min[w]);
-    hi = max(hi, sm.wave_max[w]);
-    cnt += sm.wave_cnt[w];
+    r.lo = min(r.lo, sm.wave_min[w]);
+    r.hi = max(r.hi, sm.wave_max[w]);
+    r.cnt += sm.wave_cnt[w];
   }
-  nvalid = cnt;
-  Threshold t{lo, 32, 0u, min(cnt, static_cast<uint32_t>(kTopK))};
-  if (cnt <= static_cast<uint32_t>(kTopK)) return t;
+  return r;
+}
 
-  const uint32_t range = hi - lo;
+// The radix descent of select_threshold over a key range that may cover more keys than
+// `keys` enumerates (r.lo below every key, r.cnt the full count): the result is that of the
+// full set whenever the omitted keys fall below threshold_floor of it. hist[0] must be zero
+// behind a barrier.
+template <class Keys>
+SGL_DEVICE Threshold descend_threshold(Keys& keys, const KeyRange& r, Smem& sm) {
+  const int tid = threadIdx.x;
+  Threshold t{r.lo, 32, 0u, min(r.cnt, static_cast<uint32_t>(kTopK))};
+  if (r.cnt <= static_cast<uint32_t>(kTopK)) return t;
+
+  const uint32_t range = r.hi - r.lo;
   t.shift = range == 0 ? 0 : 32 - __clz(range);
   for (int pass = 0; t.shift > 0; ++pass) {
     const int width = min(kDigitBits, t.shift);
@@ -233,6 +245,22 @@ SGL_DEVICE Threshold select_threshold(Keys& keys, uint32_t& nvalid, Smem& sm) {
     if (in_digit == t.remaining || s == 0) break;
   }
   return t;
+}
+
+// The smallest key at threshold t: keys below it are neither above nor at it, and no pass of
+// the descent counted them in a bin it chose.
+SGL_DEVICE uint32_t threshold_floor(const Threshold& t) {
+  return t.shift >= 32 ? t.kmin : t.kmin + (t.prefix << t.shift);
+}
+
+// Top-kTopK set of the valid keys `keys.for_each` enumerates: keys whose high_bits(key - kmin,
+// shift) exceed `prefix` are in, and the first `remaining` keys equal to it complete the set.
+// With at most kTopK valid keys every key is in (shift 32, prefix 0).
+template <class Keys>
+SGL_DEVICE Threshold select_threshold(Keys& keys, uint32_t& nvalid, Smem& sm) {
+  const KeyRange r = reduce_key_range(keys, sm);
+  nvalid = r.cnt;
+  return descend_threshold(keys, r, sm);
 }
 
 // Writes slot e < min(nvalid, kTopK) of the selected set through emit(e, key, id) and pads the rest
