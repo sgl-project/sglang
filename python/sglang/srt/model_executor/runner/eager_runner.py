@@ -37,6 +37,11 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size, require_mlp_sync
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import build_eager_registry
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     forward_context,
@@ -51,6 +56,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_parallel,
@@ -155,11 +161,32 @@ class EagerRunner(BaseRunner):
         num_tokens_per_req = 1
         if mr.spec_algorithm.is_speculative():
             num_tokens_per_req = mr.decode_num_tokens_per_req()
+        autotune_bs = self._eager_max_bs
+        try:
+            cuda_graph_config = get_exec().graph.cuda_graph_config
+            disagg_mode = get_disagg().disaggregation_mode
+        except ValueError:
+            cuda_graph_config = None
+            disagg_mode = "null"
+        if (
+            cuda_graph_config is not None
+            and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            and getattr(mr, "is_generation", True)
+            and not getattr(mr, "is_draft_worker", False)
+            and not (mr.spec_algorithm.is_speculative() and disagg_mode == "prefill")
+        ):
+            widest_rows = self._widest_decode_rows()
+            if widest_rows is not None:
+                decode_max_bs = widest_rows // max(1, mr.decode_num_tokens_per_req())
+                if decode_max_bs > 0:
+                    autotune_bs = min(autotune_bs, decode_max_bs)
         return (
             self._alloc_dummy_decode_buffers(
-                self._eager_max_bs, num_tokens_per_req=num_tokens_per_req
+                autotune_bs,
+                num_tokens_per_req=num_tokens_per_req,
+                allocate_logits_buffer=False,
             ),
-            self._eager_max_bs,
+            autotune_bs,
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
