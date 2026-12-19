@@ -154,6 +154,8 @@ class MiniMaxH3AdalnHostTier:
         self._free_pages = list(range(num_pages))
         self._plans: dict[tuple[int, ...], _HostPlan] = {}
         self._groups: OrderedDict[tuple[tuple[int, ...], ...], tuple] = OrderedDict()
+        # Keep host-tier transfers synchronous on Ascend.
+        self._non_blocking = device.type != "npu"
         self._stream = (
             torch.cuda.Stream(device=device)
             if device.type == "cuda" and self.pinned
@@ -217,10 +219,10 @@ class MiniMaxH3AdalnHostTier:
                     row = self._slab[page]
                     block_params[slot, index].copy_(
                         row[: self.block_numel].view(self.num_layers, self.block_width),
-                        non_blocking=True,
+                        non_blocking=self._non_blocking,
                     )
                     final_params[slot, index].copy_(
-                        row[self.block_numel :], non_blocking=True
+                        row[self.block_numel :], non_blocking=self._non_blocking
                     )
 
     def store_group(
@@ -274,9 +276,9 @@ class MiniMaxH3AdalnHostTier:
                     row = self._slab[page]
                     row[: self.block_numel].view(
                         self.num_layers, self.block_width
-                    ).copy_(block_params[slot, index], non_blocking=True)
+                    ).copy_(block_params[slot, index], non_blocking=self._non_blocking)
                     row[self.block_numel :].copy_(
-                        final_params[slot, index], non_blocking=True
+                        final_params[slot, index], non_blocking=self._non_blocking
                     )
                 staged[key] = _HostPlan(pages=pages, refcount=1)
         self.synchronize()
@@ -378,7 +380,7 @@ def _all_ranks_min(value: int, *, device: torch.device) -> int:
     probe = torch.tensor(
         [value],
         dtype=torch.int64,
-        device=device if device.type == "cuda" else "cpu",
+        device=device if device.type in ("cuda", "npu") else "cpu",
     )
     probe = get_world_group().all_reduce(probe, op=torch.distributed.ReduceOp.MIN)
     return int(probe.item())
@@ -755,12 +757,14 @@ class MiniMaxH3AdalnCache(nn.Module):
         tp_rank: int,
         device: torch.device,
     ) -> None:
+        # Slice checkpoint weights before transferring each TP shard to Ascend.
+        checkpoint_device = "cpu" if device.type == "npu" else str(device)
         with ExitStack() as stack:
             index = {}
             move_to = None
             for f in self.weight_files:
                 handle, move_to = on_device_or_cpu(
-                    partial(safe_open, f, framework="pt"), device=str(device)
+                    partial(safe_open, f, framework="pt"), device=checkpoint_device
                 )
                 stack.enter_context(handle)
                 index.update(dict.fromkeys(handle.keys(), handle))
@@ -772,8 +776,8 @@ class MiniMaxH3AdalnCache(nn.Module):
                     shard = out_features // tp_size
                     start = tp_rank * shard
                     tensor = index[name].get_slice(name)[start : start + shard]
-                if move_to is not None:
-                    tensor = tensor.to(move_to)
+                if device.type == "npu" or move_to is not None:
+                    tensor = tensor.to(device)
                 if self.precision == "fp32":
                     tensor = tensor.float()
                 return tensor
