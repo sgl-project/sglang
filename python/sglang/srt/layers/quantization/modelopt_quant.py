@@ -66,6 +66,7 @@ from sglang.srt.layers.quantization.utils import (
     is_layer_skipped,
     per_tensor_dequantize,
     requantize_with_max_scale,
+    shard_scales_differ,
     swizzle_blockscale,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -648,14 +649,32 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         return k % 16 == 0 and n % 16 == 0
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Requantizes weights after loading using the maximum scale."""
-        max_w_scale, quantized_weight = requantize_with_max_scale(
-            layer.weight, layer.weight_scale, layer.logical_widths
+        """Requantizes weights after loading using the maximum scale, unless the
+        layer runs the CUTLASS GEMM, which takes one weight scale per output
+        channel: then each fused shard keeps its stored weights and scale."""
+        keep_shard_scales = self.cutlass_fp8_supported and shard_scales_differ(
+            layer.weight_scale
         )
+        # FlashInfer's BMM takes one weight scale, so a fused layer whose shards
+        # store different scales runs the CUTLASS GEMM instead. Both weight
+        # dimensions must be multiples of 16, so the transpose below does not
+        # change this.
+        layer.use_flashinfer_bmm = (
+            not keep_shard_scales and self._can_use_flashinfer_bmm(layer)
+        )
+        channelwise = self.cutlass_fp8_supported and not layer.use_flashinfer_bmm
+        if keep_shard_scales:
+            quantized_weight = layer.weight
+            max_w_scale = convert_to_channelwise(
+                layer.weight_scale, layer.logical_widths
+            )
+        else:
+            max_w_scale, quantized_weight = requantize_with_max_scale(
+                layer.weight, layer.weight_scale, layer.logical_widths
+            )
+            if channelwise:
+                max_w_scale = convert_to_channelwise(max_w_scale, layer.logical_widths)
         layer.weight = Parameter(quantized_weight.t(), requires_grad=False)
-        layer.use_flashinfer_bmm = self._can_use_flashinfer_bmm(layer)
-        if self.cutlass_fp8_supported and not layer.use_flashinfer_bmm:
-            max_w_scale = convert_to_channelwise(max_w_scale, layer.logical_widths)
         layer.weight_scale = Parameter(max_w_scale, requires_grad=False)
         layer.input_scale = Parameter(layer.input_scale.max(), requires_grad=False)
         if (

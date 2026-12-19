@@ -22,6 +22,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
     check_deterministic_block_fp8_backend,
+    cutlass_fp8_supported,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     dispatch_w8a8_block_fp8_linear,
     normalize_e4m3fn_to_e4m3fnuz,
@@ -29,8 +30,12 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     validate_fp8_block_shape,
 )
-from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import is_cpu, is_xpu
+from sglang.srt.layers.quantization.utils import (
+    convert_to_channelwise,
+    requantize_with_max_scale,
+    shard_scales_differ,
+)
+from sglang.srt.utils import get_device_capability, is_cpu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["CompressedTensorsW8A8Fp8"]
@@ -143,6 +148,17 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             input_scale[:] = torch.finfo(torch.float32).min
             layer.register_parameter("input_scale", input_scale)
 
+    @staticmethod
+    def _keep_shard_scales(layer) -> bool:
+        # As in Fp8LinearMethod: SM120 runs per-tensor FP8 on a faster kernel
+        # that takes one weight scale, so it keeps the largest scale.
+        return (
+            cutlass_fp8_supported()
+            and not is_fp8_fnuz()
+            and get_device_capability()[0] != 12
+            and shard_scales_differ(layer.weight_scale)
+        )
+
     def process_weights_after_loading(self, layer) -> None:
         if _is_cpu:
             raise NotImplementedError(
@@ -150,11 +166,20 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             )
 
         if self.strategy == QuantizationStrategy.TENSOR:
-            max_w_scale, weight = requantize_with_max_scale(
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                logical_widths=layer.logical_widths,
-            )
+            if self._keep_shard_scales(layer):
+                # The CUTLASS GEMM takes one weight scale per output channel, so
+                # each fused shard keeps its stored weights and scale. Requantizing
+                # to the largest scale would round the other shards' weights again.
+                weight = layer.weight
+                max_w_scale = convert_to_channelwise(
+                    layer.weight_scale, layer.logical_widths
+                )
+            else:
+                max_w_scale, weight = requantize_with_max_scale(
+                    weight=layer.weight,
+                    weight_scale=layer.weight_scale,
+                    logical_widths=layer.logical_widths,
+                )
 
             if is_fp8_fnuz():
                 input_scale = getattr(layer, "input_scale", None)

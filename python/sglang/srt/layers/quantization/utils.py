@@ -234,6 +234,17 @@ def requantize_with_max_scale(
     return max_w_scale, weight
 
 
+def shard_scales_differ(weight_scale: torch.Tensor) -> bool:
+    """Whether a fused layer loaded one scale per shard (none is left at the
+    fill value of a shard that the checkpoint stores fused) and the shards'
+    scales differ."""
+    return bool(
+        weight_scale.numel() > 1
+        and weight_scale.min() > torch.finfo(torch.float8_e4m3fn).min
+        and weight_scale.min() < weight_scale.max()
+    )
+
+
 def update_tensor_inplace(old: torch.Tensor, new: torch.Tensor) -> None:
     old.copy_(new)
 
