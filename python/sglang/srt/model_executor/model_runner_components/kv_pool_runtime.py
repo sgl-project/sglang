@@ -180,9 +180,18 @@ def compute_post_capture_kv_resize(
             "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (not compatible "
             "with Mooncake over EFA or with CUDA IPC sharing of the weight cache)."
         )
+    disagg = get_disagg()
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
+        disaggregation_mode=disagg.disaggregation_mode,
+        language_only=disagg.language_only,
+        enable_pd_role_switch=disagg.enable_pd_role_switch,
+        model_architectures=getattr(
+            getattr(model_runner.model_config, "hf_config", None),
+            "architectures",
+            None,
+        ),
     )
     # Sequential target/draft forwards reuse workspace at unchanged capacities.
     canary_workspace_bytes = max(

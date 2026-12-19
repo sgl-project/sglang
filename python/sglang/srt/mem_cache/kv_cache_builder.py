@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.kv_cache_configurator import mm_embedding_cache_size_mb
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
     fixed_host_token_capacity,
@@ -437,6 +438,23 @@ def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> 
     )
 
 
+def _init_mm_embedding_cache(model_config: ModelConfig) -> None:
+    disagg = get_disagg()
+    embedding_cache_size = mm_embedding_cache_size_mb(
+        is_multimodal=model_config.is_multimodal,
+        disaggregation_mode=disagg.disaggregation_mode,
+        language_only=disagg.language_only,
+        enable_pd_role_switch=disagg.enable_pd_role_switch,
+        model_architectures=getattr(
+            getattr(model_config, "hf_config", None), "architectures", None
+        ),
+    )
+    host_cache_size = (
+        envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get() if embedding_cache_size > 0 else 0
+    )
+    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -607,9 +625,7 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
-    embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
+    _init_mm_embedding_cache(model_config)
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
