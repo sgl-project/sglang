@@ -22,7 +22,7 @@ from sglang.benchmark.datasets.generated_shared_prefix import (
     sample_generated_shared_prefix_requests,
 )
 from sglang.benchmark.options import LoraArgs
-from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.server_traffic import benchmark, get_request
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -198,6 +198,33 @@ class TestServerTrafficLoraSampling(_BenchmarkRunTestCase):
 
 
 class TestLoraSampling(CustomTestCase):
+    def test_skewed_adapter_choice_is_not_correlated_with_request_gaps(self):
+        """Adapter rank must not determine the following Poisson request gap."""
+        self.addCleanup(np.random.set_state, np.random.get_state())
+        np.random.seed(42)
+        names = [f"adapter-{i}" for i in range(4)]
+        args = LoraArgs(lora_name=names, lora_request_distribution="skewed")
+        samples = args.sample_lora_names(seed=42)
+        rows = [DatasetRow(prompt="p", prompt_len=1, output_len=1)] * 4000
+        adapter_indices = []
+        gaps = []
+
+        async def record_gap(delay):
+            gaps.append(delay)
+
+        async def collect():
+            async for _ in get_request(rows, request_rate=10):
+                adapter_indices.append(names.index(next(samples)))
+
+        with patch("sglang.benchmark.server_traffic.asyncio.sleep", new=record_gap):
+            asyncio.run(collect())
+
+        self.assertEqual(len(adapter_indices), len(rows))
+        self.assertEqual(len(gaps), len(rows))
+        correlation = np.corrcoef(adapter_indices, gaps)[0, 1]
+        # Identical seeded streams produce about 0.90 for this fixed workload.
+        self.assertLess(abs(correlation), 0.1)
+
     def test_sampling_is_independent_of_global_rng_draws(self):
         """Adapter draws must neither consume nor depend on request-timing RNG state."""
         self.addCleanup(random.setstate, random.getstate())
