@@ -2229,6 +2229,8 @@ class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         aborts = [m for m in sent if isinstance(m, AbortReq) and m.rid == rid]
         self.assertTrue(aborts, "disconnect must send an AbortReq to the scheduler")
+        self.assertTrue(aborts[0].matches(rid))
+        self.assertFalse(aborts[0].matches(rid + "-other"))
         self.assertIn(rid, tm.rid_to_state)
 
 
@@ -3045,6 +3047,34 @@ class TestPriorityRange(CustomTestCase):
 class TestChatDisconnectAbort(CustomTestCase):
     """Regression tests for Issue #46517: Disconnected chat requests must abort on scheduler."""
 
+    def test_active_stream_cleanup_targets_only_its_own_rid(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        short = self._make_streaming_state(tm, "job")
+        short.obj.is_single = True
+        siblings = [self._make_streaming_state(tm, rid) for rid in ("job-1", "job_0")]
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            asyncio.run(tm.create_abort_task(short.obj)())
+
+        tm._dispatch_to_scheduler.assert_called_once()
+        abort = tm._dispatch_to_scheduler.call_args.args[0]
+        self.assertTrue(abort.matches(short.obj.rid))
+        for other in siblings:
+            self.assertFalse(abort.matches(other.obj.rid))
+            self.assertFalse(other.abort_sent)
+
+    def test_explicit_abort_preserves_group_and_abort_all(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        self._make_streaming_state(tm, "job")
+        tm.abort_request("job")
+        group = tm._dispatch_to_scheduler.call_args.args[0]
+        self.assertTrue(group.matches("job_0"))
+        self.assertFalse(group.matches("other"))
+        tm.abort_request(abort_all=True)
+        self.assertTrue(tm._dispatch_to_scheduler.call_args.args[0].matches("other"))
+
     def test_completed_stream_cleanup_preserves_prefix_related_request(self):
         """Finishing job must not abort job-1 when delayed response cleanup runs."""
 
@@ -3166,6 +3196,7 @@ class TestChatDisconnectAbort(CustomTestCase):
         self.assertEqual(sent_chunks, [])
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         self.assertEqual([m.rid for m in sent], [state.obj.rid])
+        self.assertFalse(sent[0].matches(state.obj.rid + "2"))
         self.assertTrue(state.abort_sent)
 
     def _make_streaming_state(self, tm, rid):
@@ -3233,6 +3264,7 @@ class TestChatDisconnectAbort(CustomTestCase):
         self.assertEqual(request.is_disconnected.await_count, 2)
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         self.assertEqual([m.rid for m in sent], [state.obj.rid])
+        self.assertFalse(sent[0].matches(state.obj.rid + "2"))
         self.assertTrue(state.abort_sent)
 
 
