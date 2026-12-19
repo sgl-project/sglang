@@ -294,6 +294,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Set only where the vision tower casts pixel values to the model dtype
     # before any arithmetic; the processor then sends them in that dtype.
     pixel_values_in_model_dtype = False
+    # Safety net against OOM from oversized image batches: each 4K image can
+    # cost ~1 GiB of GPU memory in the fast image processor. Processors that
+    # support more images override this; an explicit
+    # --limit-mm-data-per-request takes priority over this default.
+    IMAGE_NUM_LIMITATION = 5
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
@@ -998,6 +1003,44 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         return is_precomputed, images, videos, audios
 
+    @classmethod
+    def _get_image_limit(cls) -> Optional[int]:
+        """The effective per-request image count limit, or None for no limit.
+
+        An explicit ``--limit-mm-data-per-request`` image entry wins over this
+        processor's ``IMAGE_NUM_LIMITATION`` default, mirroring the priority
+        order documented on the constant.
+        """
+        cli_limit = (get_mm().limit_mm_data_per_request or {}).get("image")
+        if cli_limit is not None:
+            return int(cli_limit)
+        return cls.IMAGE_NUM_LIMITATION
+
+    @classmethod
+    def validate_image_num_limitation(cls, image_data: Optional[list]) -> None:
+        """Reject requests with more images than the effective limit.
+
+        Runs before any image is fetched or decoded, so an oversized request
+        never reaches the ~1 GiB-per-4K-image preprocessing path.
+        Preprocessed single-item inputs (processor_output /
+        precomputed_embedding) are exempt: they carry no decode cost.
+        """
+        if not image_data:
+            return
+        if cls._is_preprocessed_input(image_data[0] if len(image_data) == 1 else None):
+            return
+        limit = cls._get_image_limit()
+        if limit is None or limit <= 0:
+            return
+        count = len(image_data)
+        if count > limit:
+            raise ValueError(
+                f"This model accepts at most {limit} image(s) per request, "
+                f"but {count} were provided. Raise the limit with "
+                "--limit-mm-data-per-request '{\"image\": N}' if your "
+                "use case needs more."
+            )
+
     async def load_mm_data(
         self,
         prompt: str,
@@ -1010,6 +1053,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         audio_sample_rate: Optional[int] = None,
     ) -> BaseMultiModalProcessorOutput:
         BaseMultimodalProcessor.validate_mm_data(image_data, video_data, audio_data)
+        self.validate_image_num_limitation(image_data)
 
         input_ids = prompt if isinstance(prompt, list) else None
         if input_ids is not None and self._all_mm_data_is_preprocessed(
