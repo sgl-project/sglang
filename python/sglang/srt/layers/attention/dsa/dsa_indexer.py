@@ -616,10 +616,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if self.use_gfx950_fused_indexer:
             # The fused kernels write Hadamard-rotated index-K, and prefill must
             # write the same format; the AITER fused FP8 writer skips the rotation.
+            # A DCP-sharded decode keeps the format too, since its PD prefill (no
+            # DCP) still writes it through the fused kernels.
             self.use_aiter_fused_fp8_writer = False
             self.k_norm = LayerNorm(self.head_dim, dtype=torch.bfloat16)
             # Off rather than fatal: without the fused path both phases share a format.
-            self.use_gfx950_fused_indexer = hadamard_preserved(self)
+            # The fused kernels store index-K at global slots and select over every
+            # key; a sharded index-K holds 1/DCP of the keys at local rows and needs
+            # the DCP top-k merge (dcp_local_topk), which also fills dcp_topk_length.
+            self.use_gfx950_fused_indexer = (
+                hadamard_preserved(self) and not dsa_shards_index_k()
+            )
         if self.use_gfx950_fused_indexer:
             from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
                 Gfx950FusedIndexer,
@@ -934,6 +941,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             out_cache_loc = out_cache_loc.to(torch.int64)
         if not out_cache_loc.is_contiguous():
             out_cache_loc = out_cache_loc.contiguous()
+        dcp_size, dcp_rank = _index_k_dcp()
+        if dcp_size > 1:
+            # a sharded index-K keeps this rank's rows only; -1 skips the K write
+            out_cache_loc = dsa_indexer_hip.dcp_local_store_loc(
+                forward_batch, layer_id, out_cache_loc, dcp_size, dcp_rank
+            )
 
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
@@ -1133,6 +1146,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Prefill/extend.
         if fb.forward_mode.is_extend_without_speculative():
+            if dsa_shards_index_k():
+                # the k-only path's select-all top-k misplaces rows once a request
+                # has a cached prefix; the gathered index-K path handles short rows
+                return False
             if fb.seq_lens_cpu is None or fb.seq_lens_cpu.numel() == 0:
                 return False
             return int(fb.seq_lens_cpu.max().item()) <= self.index_topk
@@ -1644,7 +1661,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dcp_size == 1
             or forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
-        ), "DSA DCP runs the paged top-k in decode and target verify only"
+            # dcp_local_topk writes its per-row counts there, so a draft extend
+            # reaches it only where the backend asked for local rows.
+            or metadata.attn_metadata.dcp_topk_length is not None
+        ), "DSA DCP runs the paged top-k over this rank's local rows only"
         use_cute_dsl = (
             self.paged_mqa_logits_backend.is_cutedsl()
             and not forward_batch.forward_mode.is_draft_extend_v2()

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC
+from contextlib import contextmanager
 from enum import Enum
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Iterator, Optional
 
 import torch
 
@@ -24,6 +25,30 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
+
+
+# Backends may share one set of CUDA-graph buffers per device, on the rule that
+# the graphs replay one at a time and each replay rewrites what it reads. Backends
+# that are filled before a single replay instead -- the two-batch-overlap children --
+# are built under distinct groups so they never land on the same buffer.
+_graph_buffer_group = 0
+
+
+@contextmanager
+def graph_buffer_group(group: int) -> Iterator[None]:
+    """Build the backends in this block into their own graph-buffer group."""
+    global _graph_buffer_group
+    prev = _graph_buffer_group
+    _graph_buffer_group = group
+    try:
+        yield
+    finally:
+        _graph_buffer_group = prev
+
+
+def get_graph_buffer_group() -> int:
+    """The group a backend built here shares its per-device graph buffers in."""
+    return _graph_buffer_group
 
 
 def resolve_window_kv_pool(model_runner: ModelRunner) -> Optional[KVCache]:

@@ -228,6 +228,39 @@ class _DcpIndexK(msgspec.Struct, frozen=True):
     page_bytes: int
 
 
+def _preshuffled_index_k_units(
+    src_rows: npt.NDArray[np.int64],
+    dst_rows: npt.NDArray[np.int64],
+    page_size: int,
+    page_bytes: int,
+    value_bytes: int,
+    tile: int,
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The tile-byte units of the given tokens' preshuffled index-K keys, paired and
+    ordered by destination so a run of destination tokens stays contiguous."""
+    if page_size % tile or value_bytes % tile or page_bytes % tile:
+        raise ValueError(
+            f"a {page_bytes}-byte index-K page of {page_size} tokens does not tile "
+            f"into {tile}-byte units"
+        )
+    units_per_page = page_bytes // tile
+    chunks = np.arange(value_bytes // tile, dtype=np.int64) * tile
+
+    def units(rows: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
+        rows = rows.astype(np.int64)[:, None]
+        in_page = rows % page_size
+        return (
+            rows // page_size * units_per_page
+            + in_page // tile * value_bytes
+            + chunks[None, :]
+            + in_page % tile
+        )
+
+    src_units, dst_units = units(src_rows).ravel(), units(dst_rows).ravel()
+    order = np.argsort(dst_units, kind="stable")
+    return src_units[order], dst_units[order]
+
+
 def _dcp_draft_slice_copies(
     slices: Sequence[_DcpDraftSlice],
     *,
@@ -1752,21 +1785,40 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"DSA index-K page of {page_bytes} bytes does not split into "
                 f"{value_bytes}-byte keys and {scale_bytes}-byte scales"
             )
+        from sglang.srt.layers.attention.dsa.utils import (
+            INDEXER_K_CACHE_PRESHUFFLE_TILE,
+            aiter_can_use_preshuffle_paged_mqa,
+        )
+
+        tile = (
+            INDEXER_K_CACHE_PRESHUFFLE_TILE
+            if aiter_can_use_preshuffle_paged_mqa()
+            else 0
+        )
         copies = []
         # NOTE(kpham-sgl): a page holds its tokens' keys, then their scales;
         # each part is addressed in units of its own width.
         for width, offset in ((value_bytes, 0), (scale_bytes, page_size * value_bytes)):
-            units_per_page = page_bytes // width
-            src_units = (
-                src_rows // page_size * units_per_page
-                + (offset // width)
-                + src_rows % page_size
-            )
-            dst_units = (
-                dst_rows // page_size * units_per_page
-                + (offset // width)
-                + dst_rows % page_size
-            )
+            if tile and offset == 0:
+                # AITER's preshuffled keys tile a page as [token / tile][byte / tile]
+                # [token % tile][tile bytes], so a token's key is value_bytes / tile
+                # separate tile-byte units.
+                src_units, dst_units = _preshuffled_index_k_units(
+                    src_rows, dst_rows, page_size, page_bytes, value_bytes, tile
+                )
+                width = tile
+            else:
+                units_per_page = page_bytes // width
+                src_units = (
+                    src_rows // page_size * units_per_page
+                    + (offset // width)
+                    + src_rows % page_size
+                )
+                dst_units = (
+                    dst_rows // page_size * units_per_page
+                    + (offset // width)
+                    + dst_rows % page_size
+                )
             sources = [(key, 0) for key in index_k.src_keys]
             if pack_buffer is not None:
                 from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
@@ -1781,7 +1833,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if packed is not None:
                     packed_ptrs, src_units = packed
                     sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-                    pack_offset_bytes += src_rows.size * width * len(index_k.src_ptrs)
+                    pack_offset_bytes += src_units.size * width * len(index_k.src_ptrs)
             units = contiguous_units(src_units, dst_units)
             copies += [
                 _DcpEntryCopy(

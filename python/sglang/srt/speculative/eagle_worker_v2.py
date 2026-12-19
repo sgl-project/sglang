@@ -199,6 +199,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    # Stacked draft probs [max_bs, steps, vocab], shared by the draft graphs of every
+    # captured batch size; see _stack_draft_probs.
+    _draft_probs_out: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -854,12 +857,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
                     forward_batch.mark_forward_metadata_ready()
-                parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    self.draft_forward(
-                        forward_batch,
-                        greedy=forward_batch.sampling_info.facts.all_greedy,
+                # The same outer context the draft graph is captured under, which
+                # draft_forward reads before its per-step contexts.
+                with forward_context(
+                    ForwardContext(attn_backend=self.draft_attn_backend),
+                    forward_batch=forward_batch,
+                ):
+                    parent_list, top_scores_index, draft_tokens, draft_probs = (
+                        self.draft_forward(
+                            forward_batch,
+                            greedy=forward_batch.sampling_info.facts.all_greedy,
+                        )
                     )
-                )
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -1097,9 +1106,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """
         if draft_probs_list is None:
             return None
-        draft_probs = torch.stack(draft_probs_list, dim=1)
         if not self.draft_probs_need_vocab_scatter:
-            return draft_probs
+            return self._stack_draft_probs(draft_probs_list)
+        draft_probs = torch.stack(draft_probs_list, dim=1)
         draft_probs = scatter_draft_probs_to_target_vocab(
             draft_probs, self.hot_token_id, self.target_vocab_size
         )
@@ -1116,6 +1125,30 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 "are misaligned with the chain slots or the d2t scatter is wrong",
             )
         return draft_probs
+
+    def _stack_draft_probs(self, draft_probs_list: List[torch.Tensor]) -> torch.Tensor:
+        """``torch.stack(draft_probs_list, dim=1)`` written into one buffer sized for the
+        largest batch, so the draft graph of each captured batch size does not keep its
+        own [bs, steps, vocab] output alive. Sharing it is safe because verify consumes
+        the probs on the same stream before the next draft overwrites them."""
+        first = draft_probs_list[0]
+        bs = first.shape[0]
+        shape = (len(draft_probs_list), first.shape[-1])
+        out = self._draft_probs_out
+        if out is None or out.shape[1:] != shape or out.dtype != first.dtype:
+            max_bs = (
+                self._topk1_parents_prealloc.shape[0]
+                if self._topk1_parents_prealloc is not None
+                else 0
+            )
+            # Allocating inside a capture would place the buffer in that graph's pool.
+            if max_bs == 0 or torch.cuda.is_current_stream_capturing():
+                return torch.stack(draft_probs_list, dim=1)
+            out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
+            self._draft_probs_out = out
+        if bs > out.shape[0]:
+            return torch.stack(draft_probs_list, dim=1)
+        return torch.stack(draft_probs_list, dim=1, out=out[:bs])
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput

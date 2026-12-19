@@ -46,6 +46,26 @@ elif _is_musa:
     from sgl_kernel import concat_mla_k
 
 
+def _dcp_gather_mla_rows(
+    kv_a: torch.Tensor, k_pe: torch.Tensor, seq_lens_cpu: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Every request's MLA latent rows from all DCP ranks, in position order, given
+    this rank's rows request by request in local position order."""
+    from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
+        dcp_gather_request_rows,
+    )
+
+    n = kv_a.shape[0]
+    a_bytes = kv_a.reshape(n, -1).contiguous().view(torch.uint8)
+    pe_bytes = k_pe.reshape(n, -1).contiguous().view(torch.uint8)
+    rows = dcp_gather_request_rows(torch.cat([a_bytes, pe_bytes], dim=-1), seq_lens_cpu)
+    a_rows, pe_rows = rows.split([a_bytes.shape[1], pe_bytes.shape[1]], dim=-1)
+    return (
+        a_rows.contiguous().view(kv_a.dtype).view(-1, *kv_a.shape[1:]),
+        pe_rows.contiguous().view(k_pe.dtype).view(-1, *k_pe.shape[1:]),
+    )
+
+
 def use_dense_prefix_kv(backend) -> bool:
     """Whether the backend substitutes dense K/V for prefix chunks."""
     return (
@@ -695,8 +715,14 @@ class DeepseekMHAForwardMixin:
                 .read(self.attn_mha.layer_id)
                 .read_mla(self.attn_mha, kv_indices, torch.bfloat16)
             )
-            kv_a = kv_a.squeeze(1).contiguous()
-            return kv_a, k_pe
+            kv_a = kv_a.squeeze(1)
+            if dsa_shards_index_k():
+                # Under gfx950 sharding, prepare skips the dcp_kv_buffer all-gather,
+                # so these are this rank's rows only; attention needs all of them.
+                kv_a, k_pe = _dcp_gather_mla_rows(
+                    kv_a, k_pe, forward_batch.seq_lens_cpu
+                )
+            return kv_a.contiguous(), k_pe
 
         kv_cache_fp8 = get_kv_layers().read(self.attn_mha.layer_id).key()
         if dsa_shards_index_k():

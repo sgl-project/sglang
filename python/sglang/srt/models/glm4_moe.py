@@ -38,6 +38,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
 from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
@@ -1269,8 +1270,19 @@ class Glm4MoeForCausalLM(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
+def _maybe_shard_dsa_index_k() -> None:
+    # Before the KV pool is sized: a sharded index-K holds 1/DCP of the keys per rank
+    # instead of every rank holding all of them.
+    if envs.SGLANG_DSA_SHARD_INDEX_K.get() and get_parallel().attn_dcp_size > 1:
+        set_dsa_shards_index_k(local_draft_extend=True)
+
+
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
+
+    def __init__(self, *args, **kwargs) -> None:
+        _maybe_shard_dsa_index_k()
+        super().__init__(*args, **kwargs)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
@@ -1295,6 +1307,10 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
     hf_to_sglang_mapper = WeightsMapper()
 
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
+
+    def __init__(self, *args, **kwargs) -> None:
+        _maybe_shard_dsa_index_k()
+        super().__init__(*args, **kwargs)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:

@@ -34,6 +34,7 @@ from sglang.srt.layers.dcp import (
 )
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
+    dsa_shards_index_k_local_draft_extend,
     is_mla_dcp_lse_base_on_e,
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -222,7 +223,14 @@ class DeepseekMLAForwardMixin:
         return (
             mode.is_decode()
             or mode.is_target_verify()
-            or mode.is_draft_extend_v2()
+            # A sharded index-K only returns draft-extend partials where the
+            # backend produces them; elsewhere it attends the all-gathered KV.
+            or (
+                mode.is_draft_extend_v2()
+                and (
+                    not dsa_shards_index_k() or dsa_shards_index_k_local_draft_extend()
+                )
+            )
             # K3.1's sharded DSA prefill attends over the gathered KV instead; draft
             # extend covers ROCm's DSA draft, which shards KV like the target.
             # A gathered prefix attends this rank's heads, not merged partials.
