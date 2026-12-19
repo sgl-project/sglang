@@ -53,7 +53,9 @@ def reshape_and_cache_shuffle_5d(
     head_block_idx = tl.program_id(1)
 
     slot_idx = tl.load(slot_mapping_ptr + token_idx)
-    if HAS_SWA:
+    # Resolve the SWA slot only for real slots: a padding row (-1) would index
+    # the map from before its start and could turn into a cache write.
+    if HAS_SWA and slot_idx >= 0:
         slot_idx = tl.load(swa_slot_mapping_ptr + slot_idx)
     if slot_idx < 0:
         return
