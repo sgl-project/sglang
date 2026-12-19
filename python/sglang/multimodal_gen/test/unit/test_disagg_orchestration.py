@@ -351,6 +351,65 @@ def test_pipeline_transfer_and_slot_reuse(
         context.destroy(linger=0)
 
 
+def test_json_nesting_depth_exceeds():
+    assert not orchestrator._json_nesting_depth_exceeds(
+        b'{"tensor_descriptors": [], "scalar_fields": {"request_id": "r1"}}', 100
+    )
+    assert orchestrator._json_nesting_depth_exceeds(b"[" * 101, 100)
+    assert not orchestrator._json_nesting_depth_exceeds(b"[" * 100, 100)
+    # Brackets inside a string literal do not count toward the depth.
+    assert not orchestrator._json_nesting_depth_exceeds(
+        b'{"scalar_fields": {"request_id": "' + b"[" * 500 + b'"}}', 100
+    )
+    # Malformed input takes the malformed-frame path too.
+    assert orchestrator._json_nesting_depth_exceeds(b"{]", 100)
+    assert orchestrator._json_nesting_depth_exceeds(b'"unterminated', 100)
+
+
+def test_extract_request_id_rejects_deeply_nested_metadata():
+    server = object.__new__(DiffusionServer)
+    assert server._extract_request_id([b"[" * 2000 + b"]" * 2000]) is None
+    assert server._extract_request_id([b"{]"]) is None
+    assert server._extract_request_id([]) is None
+    valid = json.dumps(
+        {"tensor_descriptors": [], "scalar_fields": {"request_id": "req-1"}}
+    ).encode()
+    assert server._extract_request_id([valid]) == "req-1"
+    # Brackets inside the request_id string are data, not nesting.
+    deep_string = json.dumps(
+        {"tensor_descriptors": [], "scalar_fields": {"request_id": "[" * 2000}}
+    ).encode()
+    assert server._extract_request_id([deep_string]) == "[" * 2000
+
+
+def test_handle_role_result_survives_deeply_nested_frame():
+    """A deeply nested result frame is a malformed frame, not a loop killer.
+
+    Regression test for #52191: the nested frame used to raise RecursionError
+    out of _extract_request_id, escaping the per-request handler and stopping
+    the routing loop.
+    """
+    context = zmq.Context()
+    pull = context.socket(zmq.PULL)
+    pull.bind("inproc://nested-result-frame")
+    push = context.socket(zmq.PUSH)
+    push.connect("inproc://nested-result-frame")
+    server = object.__new__(DiffusionServer)
+    try:
+        # Control: a shallow malformed frame is caught and the handler returns.
+        push.send(b"{]")
+        assert pull.poll(1000)
+        server._handle_role_result(pull, RoleType.ENCODER)
+
+        push.send(b"[" * 2000 + b"]" * 2000)
+        assert pull.poll(1000)
+        server._handle_role_result(pull, RoleType.ENCODER)
+    finally:
+        push.close(0)
+        pull.close(0)
+        context.term()
+
+
 if __name__ == "__main__":
     import sys
 
