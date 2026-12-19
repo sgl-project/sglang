@@ -2674,6 +2674,7 @@ def compute_spec_mrope_positions(
         [
             torch.zeros(1, dtype=torch.int64)
             if multimodal_inputs[i] is None
+            or multimodal_inputs[i].mrope_position_delta is None
             else multimodal_inputs[i].mrope_position_delta.reshape(1)
             for i in range(batch_size)
         ],
