@@ -29,9 +29,15 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx1250_supported,
+    is_hip,
+    is_npu,
+)
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
 
@@ -112,6 +118,11 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
         else:
             BLOCK_M, BLOCK_N = (64, 64)
             num_warps = 4
+    elif _is_npu:
+        # Ascend 910C AI Core UB is 192 KB; (32, 32) fits both full and SWA
+        # relative-bias extend kernels cleanly without UB overflow.
+        BLOCK_M, BLOCK_N = (32, 32)
+        num_warps = 4
     else:
         arch = current_arch()
         if arch.is_sm(12):
@@ -460,6 +471,7 @@ def _fwd_kernel(
     USE_FP8_EXTEND: tl.constexpr,
     FP8_MAX: tl.constexpr,
     IS_GFX1250: tl.constexpr = False,
+    DISABLE_SKIP_TILE: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
     IDENTITY_KV_INDICES: tl.constexpr = False,
     BF16_DOT: tl.constexpr = False,
@@ -570,7 +582,15 @@ def _fwd_kernel(
     e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
 
     prefix_end = 0 if SKIP_PREFIX else cur_seq_len_prefix
-    for start_n in range(0, prefix_end, BLOCK_N_PREFIX):
+    prefix_start = 0
+    if SLIDING_WINDOW_SIZE > 0:
+        prefix_start = (
+            tl.maximum(
+                cur_seq_len_prefix + cur_block_m * BLOCK_M - SLIDING_WINDOW_SIZE, 0
+            )
+            // BLOCK_N_PREFIX
+        ) * BLOCK_N_PREFIX
+    for start_n in range(prefix_start, prefix_end, BLOCK_N_PREFIX):
         start_n = tl.multiple_of(start_n, BLOCK_N_PREFIX)
         mask_n = (start_n + offs_n_prefix) < cur_seq_len_prefix
 
@@ -599,7 +619,9 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if (USE_CUSTOM_MASK and not SKIP_PREFIX_CUSTOM_MASK) or SLIDING_WINDOW_SIZE > 0:
+        if (not DISABLE_SKIP_TILE) and (
+            (USE_CUSTOM_MASK and not SKIP_PREFIX_CUSTOM_MASK) or SLIDING_WINDOW_SIZE > 0
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -827,7 +849,9 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0:
+        if (not DISABLE_SKIP_TILE) and (
+            USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -1274,6 +1298,7 @@ def extend_attention_fwd(
         SKIP_EXTEND=skip_extend,
         HAS_SINK=HAS_SINK,
         IS_GFX1250=_is_gfx1250,
+        DISABLE_SKIP_TILE=_is_npu,
         STORE_TRANSPOSE=_is_hip,
         USE_COMPACT_TILE_GRID=use_compact_tile_grid,
         USE_EXP2=USE_EXP2,
@@ -1338,6 +1363,7 @@ def _fwd_kernel_unified(
     USE_CUSTOM_MASK: tl.constexpr,
     HAS_SINK: tl.constexpr,
     IS_GFX1250: tl.constexpr = False,
+    DISABLE_SKIP_TILE: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
@@ -1488,7 +1514,7 @@ def _fwd_kernel_unified(
 
         # Check if we can skip this tile
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0:
+        if (not DISABLE_SKIP_TILE) and (USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -1783,6 +1809,7 @@ def extend_attention_fwd_unified(
         USE_CUSTOM_MASK=USE_CUSTOM_MASK,
         HAS_SINK=HAS_SINK,
         IS_GFX1250=_is_gfx1250,
+        DISABLE_SKIP_TILE=_is_npu,
         PAGE_SIZE=page_size,
         SCORE_MOD=score_mod,
         Aux0=aux0,

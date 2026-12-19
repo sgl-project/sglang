@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import get_current_device_stream_fast
+from sglang.srt.utils import get_current_device_stream_fast, is_cuda
 
 try:
     import cutlass.cute as cute
@@ -143,7 +143,8 @@ def _rel_proj_kernel_eligible(r: torch.Tensor) -> bool:
     contiguous (h*d_rel) inner block (token rows may be strided), d_rel a
     vector multiple, 16B-aligned base and token stride."""
     return (
-        r.is_cuda
+        is_cuda()
+        and r.is_cuda
         and r.dtype == torch.bfloat16
         and r.stride(-1) == 1
         and r.stride(-2) == r.shape[-1]
@@ -213,7 +214,8 @@ class RelLogitsProj(nn.Module):
             return r @ self.proj  # zero-copy strided-batched GEMM over t
         rows, inner = r.shape[0], r.shape[1] * r.shape[2]
         if (
-            r.is_cuda
+            is_cuda()
+            and r.is_cuda
             and r.dtype == torch.bfloat16
             and r.stride(-1) == 1
             and r.stride(-2) == r.shape[-1]

@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 _PDL = is_arch_support_pdl()
 
@@ -84,6 +84,10 @@ CHUNK_SIZE = 64
 
 
 def _conv_prefix_autotune_configs() -> list[triton.Config]:
+    if is_npu():
+        return [
+            triton.Config({"BLOCK_T": 4, "BLOCK_D": 128}),
+        ]
     """Block-size configs for the prefix conv. D=256, W small => memory-bound; favor
     coalesced D loads (D is the contiguous axis; the token axis is strided).
 
@@ -186,9 +190,7 @@ def _causal_conv1d_fwd_with_prefix_kernel(
     # bf16 0.0/1.0, bit-identical to the old host-side `cache_mask.to(x.dtype)` cast,
     # but with one fewer kernel launch.  Under IS_DECODE this load is constexpr-pruned.
     if not IS_DECODE:
-        m_val = tl.load(cache_mask + si * stride_cm, mask=t_mask, other=0).to(
-            x.dtype.element_ty
-        )
+        m_bool = tl.load(cache_mask + si * stride_cm, mask=t_mask, other=0) != 0
 
     x_row_base = x + d_off[None, :] * stride_x_d  # [1, BLOCK_D] partial
     weight_base = weight + d_off * stride_weight_d  # [BLOCK_D]
@@ -196,8 +198,9 @@ def _causal_conv1d_fwd_with_prefix_kernel(
 
     # Current-token x (tap iw = W-1, always in-sequence for valid t): load ONCE,
     # reused for the last tap and the residual add.
+    safe_t = tl.where(t_mask, t_off, 0)
     x_cur = tl.load(
-        x_row_base + t_off[:, None] * stride_x_t,
+        x_row_base + safe_t[:, None] * stride_x_t,
         mask=td_mask,
         other=0,
     )
@@ -212,9 +215,10 @@ def _causal_conv1d_fwd_with_prefix_kernel(
             # Earlier in-sequence x rows.  These overlap heavily across the tile and
             # across taps; evict_last keeps them resident in L2 so the W-1 history
             # taps coalesce onto cached lines instead of re-streaming from HBM.
-            in_x = (shifted >= bos) & (shifted < T)
+            in_x = t_mask & (shifted >= bos) & (shifted < T)
+            safe_shifted = tl.where(in_x, shifted, 0)
             x_val = tl.load(
-                x_row_base + shifted[:, None] * stride_x_t,
+                x_row_base + safe_shifted[:, None] * stride_x_t,
                 mask=in_x[:, None] & d_mask[None, :],
                 other=0,
                 eviction_policy="evict_last",
@@ -226,18 +230,18 @@ def _causal_conv1d_fwd_with_prefix_kernel(
             tap = x_val.to(tl.float32)
         else:
             prefix_pos = shifted - bos + (W - 1)
-            in_prefix = (shifted < bos) & (prefix_pos >= 0)
+            in_prefix = t_mask & (shifted < bos) & (prefix_pos >= 0)
+            safe_prefix_pos = tl.where(in_prefix, prefix_pos, 0)
             p_val = tl.load(
                 sconv_cache
                 + slot[:, None] * stride_cache_slot
-                + prefix_pos[:, None] * stride_cache_w
+                + safe_prefix_pos[:, None] * stride_cache_w
                 + d_off[None, :] * stride_cache_d,
                 mask=in_prefix[:, None] & d_mask[None, :],
                 other=0,
             )
             if not IS_DECODE:
-                # bf16 mul by the 0/1 mask == pre-kernel `sconv_cache[safe_idx]*cache_mask`.
-                p_val = p_val * m_val[:, None]
+                p_val = tl.where(m_bool[:, None], p_val, 0)
             # bf16 add (in_x / in_prefix mutually exclusive => one operand is 0), then
             # cast to fp32 — bit-identical to the v3 Helion `(x_val + p_val).to(f32)`.
             tap = (x_val + p_val).to(tl.float32)
@@ -465,7 +469,11 @@ def fused_extend_sconv_metadata(
     cuda-graph-static) destinations instead of fresh allocations.
     """
     is_verify = his_mode == HIS_ONES
-    if (not is_verify and B > _FUSED_EXTEND_MAX_B) or not cache_indices.is_cuda:
+    if (
+        (not is_verify and B > _FUSED_EXTEND_MAX_B)
+        or not is_cuda()
+        or not cache_indices.is_cuda
+    ):
         return None
     assert cache_indices.shape[0] >= B and cache_indices.stride(0) == 1
     if is_verify:
@@ -729,6 +737,89 @@ def _update_sconv_cache_kernel(
         tl.store(cache_base + w * stride_cache_w, new_val, mask=write_mask)
 
 
+@triton.jit
+def _update_sconv_cache_npu_kernel(
+    x,
+    sconv_cache,
+    cache_indices,
+    has_initial_state,
+    query_start_loc,
+    stride_x_t,
+    stride_x_d,
+    stride_cache_slot,
+    stride_cache_w,
+    stride_cache_d,
+    B,
+    D,
+    W_MINUS_1: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """NPU-friendly scalar-sequence update_sconv_cache kernel (1D contiguous D loads)."""
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    if pid_b >= B:
+        return
+    ci_raw = tl.load(cache_indices + pid_b)
+    if ci_raw == -1:
+        return
+    end = tl.load(query_start_loc + pid_b + 1).to(tl.int64)
+    start = tl.load(query_start_loc + pid_b).to(tl.int64)
+    query_len = end - start
+    if query_len <= 0:
+        return
+    has_state = tl.load(has_initial_state + pid_b) != 0
+    ci = ci_raw.to(tl.int64)
+    d_off = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_mask = d_off < D
+    cache_base = sconv_cache + ci * stride_cache_slot + d_off * stride_cache_d
+    for w in tl.static_range(W_MINUS_1):
+        need_from_x = W_MINUS_1 - w
+        if query_len >= need_from_x:
+            x_idx = end - need_from_x
+            new_val = tl.load(
+                x + x_idx * stride_x_t + d_off * stride_x_d, mask=d_mask, other=0
+            )
+        else:
+            if has_state:
+                src_w = w + query_len
+                new_val = tl.load(
+                    cache_base + src_w * stride_cache_w, mask=d_mask, other=0
+                )
+            else:
+                new_val = tl.zeros([BLOCK_D], dtype=sconv_cache.dtype.element_ty)
+        tl.store(cache_base + w * stride_cache_w, new_val, mask=d_mask)
+
+
+def _update_sconv_cache_torch(
+    x: torch.Tensor,
+    sconv_cache: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> None:
+    """Pure-PyTorch fallback for update_sconv_cache."""
+    w_minus_1 = sconv_cache.shape[1]
+    ci_cpu = cache_indices.tolist()
+    qsl_cpu = query_start_loc.tolist()
+    his_cpu = has_initial_state.tolist()
+    for b, ci in enumerate(ci_cpu):
+        if ci < 0:
+            continue
+        s, e = qsl_cpu[b], qsl_cpu[b + 1]
+        qlen = e - s
+        if qlen <= 0:
+            continue
+        if qlen >= w_minus_1:
+            sconv_cache[ci].copy_(x[e - w_minus_1 : e])
+        else:
+            keep = w_minus_1 - qlen
+            if his_cpu[b]:
+                sconv_cache[ci, :keep].copy_(sconv_cache[ci, qlen:].clone())
+            else:
+                sconv_cache[ci, :keep].zero_()
+            sconv_cache[ci, keep:].copy_(x[s:e])
+
+
 def update_sconv_cache(
     x: torch.Tensor,
     sconv_cache: torch.Tensor,
@@ -757,6 +848,27 @@ def update_sconv_cache(
             cache_indices.to(torch.int32),
             has_initial_state,
             query_start_loc.to(torch.int32),
+        )
+        return
+
+    if is_npu():
+        BLOCK_D = min(triton.next_power_of_2(D), 1024)
+        grid = (B, triton.cdiv(D, BLOCK_D))
+        _update_sconv_cache_npu_kernel[grid](
+            x,
+            sconv_cache,
+            cache_indices,
+            has_initial_state,
+            query_start_loc,
+            x.stride(0),
+            x.stride(1),
+            sconv_cache.stride(0),
+            sconv_cache.stride(1),
+            sconv_cache.stride(2),
+            B,
+            D,
+            W_MINUS_1=W_minus_1,
+            BLOCK_D=BLOCK_D,
         )
         return
 
@@ -852,9 +964,7 @@ def _fused_causal_conv1d_update_decode_kernel(
     ci = tl.load(cache_indices + t_off, mask=t_mask, other=-1)
     safe_idx = tl.maximum(ci, 0).to(tl.int64)
     valid = ci != -1  # PAD_SLOT_ID = -1 (can't reference Python global in @jit)
-    cm = tl.load(cache_mask + t_off, mask=t_mask, other=0).to(
-        sconv_cache.dtype.element_ty
-    )
+    cm_bool = tl.load(cache_mask + t_off, mask=t_mask, other=0) != 0
 
     cache_base = (
         sconv_cache
@@ -892,7 +1002,8 @@ def _fused_causal_conv1d_update_decode_kernel(
         w = tl.load(weight_base + iw * stride_weight_w, mask=d_mask, other=0).to(
             tl.float32
         )
-        acc += (pv * cm[:, None]).to(tl.float32) * w[None, :]
+        pv_masked = tl.where(cm_bool[:, None], pv, 0)
+        acc += pv_masked.to(tl.float32) * w[None, :]
 
     # Current token: iw = W-1
     xv = tl.load(
@@ -928,7 +1039,7 @@ def _fused_causal_conv1d_update_decode_kernel(
     for iw in tl.static_range(W - 2):
         # Re-read cache[slot, d, iw+1] for the shift
         shifted = tl.load(cache_base + (iw + 1) * stride_cache_w, mask=td_mask, other=0)
-        new_val = shifted * cm[:, None]
+        new_val = tl.where(cm_bool[:, None], shifted, 0)
         tl.store(cache_base + iw * stride_cache_w, new_val, mask=write_mask)
         if DO_TRACK:
             tl.store(track_base + iw * stride_cache_w, new_val, mask=track_write_mask)
