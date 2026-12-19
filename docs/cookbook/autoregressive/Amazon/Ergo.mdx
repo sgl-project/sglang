@@ -61,7 +61,7 @@ The selector opens on **GB300 · MXFP4 · Single Node · 4× GPU** (single-node 
 - **Overlays** — enable **DSpark** speculative decoding ([`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark)), switch KV cache to **FP8 (`fp8_e4m3`)**, or add **HiCache L1 + L2** host DRAM offload (`160 GiB/rank` on Vera Rubin, `120 GiB/rank` on Blackwell).
 - **AWS Trainium3** — trn3.48xlarge serving (single node, or prefill/decode disaggregation over EFA up to 1M context) runs through the sglang-neuron plugin with its own launch commands; see [AWS Trainium deployment](#trainium).
 
-A **Verified** badge means that exact platform and command passed serving, quality, and speed gates. **Final Verification In Progress** means the configuration has real-weight serving runs and awaits exact-command benchmark completion. **Not Verified** means the recipe is a supported starting point that needs workload validation on that platform.
+A **Verified** badge means that exact platform and command passed serving, quality, and speed gates. **Verifying** means the configuration has real-weight serving runs and awaits exact-command benchmark completion. **Not Verified** means the recipe is a supported starting point that needs workload validation on that platform.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/amazon/ergo.jsx";

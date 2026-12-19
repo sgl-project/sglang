@@ -14,9 +14,10 @@ from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
     can_use_set_mla_kv_buffer,
     set_mla_kv_buffer,
 )
+from sglang.kernels.ops.quantization.fp8_kernel import saturate_to_fp8_range
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
@@ -273,6 +274,40 @@ def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
     )
 
     torch.testing.assert_close(kv_buffer, expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None, reason="pins the ROCm fp8 cast-on-write bytes"
+)
+@pytest.mark.parametrize(
+    "fp8_dtype", [torch.float8_e4m3fn, torch.float8_e4m3fnuz], ids=["fn", "fnuz"]
+)
+def test_fp8_combined_rows_saturate_and_write_slot_zero(fp8_dtype):
+    """Combined draft rows include slot zero and saturate out-of-range BF16 values."""
+    width = TRITON_NOPE_DIM + TRITON_ROPE_DIM
+    rows = torch.linspace(-5, 5, 2 * width, device=DEVICE, dtype=torch.bfloat16).view(
+        2, width
+    )
+    rows[0, :6] = torch.tensor(
+        [float("inf"), -float("inf"), 240, -256, 448, -480], device=DEVICE
+    )
+    loc = torch.tensor([0, 2], device=DEVICE)
+    actual = torch.zeros(3, 1, width, dtype=torch.uint8, device=DEVICE)
+    set_mla_kv_buffer_triton_fp8_quant(
+        actual.view(fp8_dtype),
+        loc,
+        rows[:, :TRITON_NOPE_DIM],
+        rows[:, TRITON_NOPE_DIM:],
+        fp8_dtype,
+        reserved_skip_index=-1,
+    )
+    expected = torch.zeros_like(actual)
+    values = saturate_to_fp8_range(rows, fp8_dtype)
+    expected[loc, 0] = values.to(fp8_dtype).view(torch.uint8)
+    if fp8_dtype == torch.float8_e4m3fnuz:
+        # FNUZ maps both infinities to NaN.
+        expected[0, 0, :2] = 0x80
+    assert torch.equal(actual, expected)
 
 
 def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():
