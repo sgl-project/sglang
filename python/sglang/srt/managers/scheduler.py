@@ -3545,23 +3545,21 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
+        group_padding = None
         if is_cp_sharded_padded():
             token_capacity = from_cp_sharded(token_capacity)
             # (-input_len) % size is padding to the next multiple of size.
-            # Replace physical-page padding and decode headroom with a CP group.
+            # The clip charges the group-padded prompt plus a CP group. Admission
+            # (PrefillBudget.check_prefill) charges the raw prompt plus a group,
+            # so the clip is lower by the group padding.
             group_size = self.logical_page_size
             group_padding = (-input_len) % group_size
-            page_padding = (-input_len) % self.page_size
-            extra_padding = group_padding - page_padding
             extra_headroom = group_size - self.page_size
-            token_capacity -= extra_padding + extra_headroom
+            token_capacity -= group_padding + extra_headroom
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
-        max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
-            input_tokens=input_len,
-            max_new_tokens=1 if prefill_handoff else max_new_tokens,
-            token_capacity=token_capacity,
+        memory_kwargs = dict(
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
             chunk_size=None if req.bidir_prefix_len >= 0 else self.chunked_prefill_size,
@@ -3574,6 +3572,22 @@ class Scheduler(
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
         )
+        allocator = self.token_to_kv_pool_allocator
+        max_new_tokens = allocator.max_new_tokens_for_memory(
+            input_len,
+            1 if prefill_handoff else max_new_tokens,
+            token_capacity=token_capacity,
+            **memory_kwargs,
+        )
+        if max_new_tokens is None and group_padding is not None:
+            # The abort decision uses admission's charge, the raw prompt: a prompt
+            # admission accepts runs with no new tokens.
+            max_new_tokens = allocator.max_new_tokens_for_memory(
+                input_len,
+                0,
+                token_capacity=token_capacity + group_padding,
+                **memory_kwargs,
+            )
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
                 f"Request prompt exceeds the KV memory budget: input_len={input_len}."
