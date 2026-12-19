@@ -54,6 +54,11 @@ def apply_interleaved_rope(x: torch.Tensor, mrope_section: list) -> torch.Tensor
     return x_t
 
 
+def apply_axis_map_rope(x: torch.Tensor, axis_map: torch.Tensor) -> torch.Tensor:
+    idx = axis_map.to(x.device).view(1, 1, -1).expand(1, x.shape[1], -1)
+    return torch.gather(x, 0, idx).squeeze(0)
+
+
 class MRotaryEmbedding(RotaryEmbedding):
     """Rotary Embedding with Multimodal Sections."""
 
@@ -150,7 +155,10 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
+        if self.mrope_interleaved_glm:
+            cos = apply_axis_map_rope(cos, self.axis_map)
+            sin = apply_axis_map_rope(sin, self.axis_map)
+        elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
             if support_triton(prefill_backend) and support_triton(decode_backend):
@@ -201,7 +209,10 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved:
+            if self.mrope_interleaved_glm:
+                cos = apply_axis_map_rope(cos, self.axis_map)
+                sin = apply_axis_map_rope(sin, self.axis_map)
+            elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
             else:
