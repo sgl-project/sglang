@@ -2098,6 +2098,23 @@ class DeepseekV2MoE(nn.Module):
                     hidden_states, gateup_pre_quant=pre_quant_input
                 )
                 return out[: hidden_states.shape[0]]
+            if (
+                _is_npu
+                and envs.SGLANG_NPU_TP_SHARED_GMM1.get()
+                and self.moe_a2a_backend.is_none()
+                and not self._shared_expert_tp1
+                and not torch.compiler.is_compiling()
+                and not is_in_breakable_cuda_graph()
+                and not get_forward().sp_active
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+            ):
+                from sglang.srt.hardware_backend.npu.moe.tp_fusion import (
+                    try_shared_gmm1,
+                )
+
+                output = try_shared_gmm1(self.shared_experts, hidden_states)
+                if output is not None:
+                    return output
             return self.shared_experts(
                 hidden_states, gemm_output_zero_allocator=gemm_output_zero_allocator
             )
