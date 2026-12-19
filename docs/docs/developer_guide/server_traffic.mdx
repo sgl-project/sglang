@@ -258,7 +258,7 @@ python3 -m sglang.benchmark.server_traffic \
   --goodput ttft:500 tpot:50 e2el:20000
 ```
 
-Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2el` (end-to-end latency). A request is good if it succeeded and met every listed SLO; a single-token response has a TPOT of 0. The run then also prints:
+Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2el` (end-to-end latency). A request is good if it succeeded and met every listed SLO; a single-token response has a TPOT of 0. When the server does not report an output-token count, TPOT uses the retokenized response; if it yields no tokens, the request does not meet the TPOT SLO. The run then also prints:
 
 - Request goodput (req/s): good requests per second
 - SLO attainment (%): good requests over all requests sent, so failed requests count as misses
