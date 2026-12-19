@@ -23,6 +23,7 @@ from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
+    get_exec,
     get_parallel,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0, print_warning_once
@@ -68,6 +69,639 @@ def use_cutedsl_moe_swap_ab(device: torch.device) -> bool:
 @lru_cache(maxsize=None)
 def _use_cutedsl_moe_swap_ab(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) in ((10, 0), (10, 3))
+
+
+@lru_cache(maxsize=1)
+def _swap_ab_pdl_is_safe() -> bool:
+    """FlashInfer < 0.7.7 lacks the memory clobber on swap-AB PDL waits
+    (flashinfer#10049), so disable PDL when swap_ab is active on older builds."""
+    try:
+        import flashinfer
+        from packaging.version import Version
+
+        return Version(flashinfer.__version__) >= Version("0.7.7")
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=None)
+def _is_sm103_device(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (10, 3)
+
+
+# Pre-tuned GB300 (SM103a) W4A8 ClampedRelu2 SwapAB tactics used strictly as a
+# fallback when FlashInfer's AutoTuner has no cached entry for the token bucket
+# (e.g. prefill buckets above decode autotune max_bs when
+# SGLANG_FLASHINFER_AUTOTUNE_EXTEND is off, or --disable-flashinfer-autotune).
+# Key: (num_experts, top_k, hidden_size, intermediate_size_per_partition).
+_SM103_W4A8_FALLBACK_TACTICS: dict[
+    tuple[int, int, int, int], dict[int, tuple[Any, ...]]
+] = {
+    # Flash TP4 (512E top-10, H=1536, N_local=1792)
+    (512, 10, 1536, 1792): {
+        1: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), True),
+        2: (16, ((128, 16), (1, 1), False), ((128, 16), (1, 1), False), (8, 8), True),
+        4: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), False),
+        8: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), False),
+        16: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), True),
+        32: (16, ((512, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), True),
+        64: (16, ((512, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), True),
+        128: (16, ((512, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 4), True),
+        256: (16, ((512, 16), (2, 1), False), ((512, 16), (2, 1), False), (4, 4), True),
+        512: (32, ((512, 32), (2, 1), False), ((512, 32), (2, 1), False), (4, 4), True),
+        1024: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((512, 32), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        2048: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 8),
+            True,
+        ),
+        4096: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        8192: (
+            256,
+            ((256, 256), (2, 1), False),
+            ((256, 256), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        16384: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        32768: (
+            256,
+            ((256, 256), (2, 1), False),
+            ((256, 256), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+    },
+    # Flash TP8 (512E top-10, H=1536, N_local=896)
+    (512, 10, 1536, 896): {
+        1: (16, ((128, 16), (1, 1), False), ((256, 16), (2, 1), False), (8, 8), False),
+        2: (16, ((256, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        4: (16, ((128, 16), (1, 1), False), ((256, 16), (2, 1), False), (8, 4), False),
+        8: (16, ((256, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        16: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        32: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        64: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        128: (
+            16,
+            ((128, 16), (1, 1), False),
+            ((128, 16), (1, 1), False),
+            (4, 4),
+            False,
+        ),
+        256: (
+            16,
+            ((128, 16), (1, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        512: (
+            16,
+            ((128, 16), (1, 1), False),
+            ((128, 16), (1, 1), False),
+            (4, 4),
+            False,
+        ),
+        1024: (
+            32,
+            ((128, 32), (1, 1), False),
+            ((256, 32), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        2048: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        4096: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        8192: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((512, 64), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        16384: (
+            128,
+            ((128, 128), (1, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        32768: (
+            128,
+            ((128, 128), (1, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+    },
+    # Nano TP4 (512E top-10, H=768, N_local=1024)
+    (512, 10, 768, 1024): {
+        1: (32, ((256, 32), (2, 1), False), ((128, 32), (1, 1), False), (8, 8), False),
+        2: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), False),
+        4: (16, ((128, 16), (1, 1), False), ((128, 16), (1, 1), False), (4, 8), False),
+        8: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), False),
+        16: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 8), False),
+        32: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 4), False),
+        64: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        128: (
+            16,
+            ((256, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        256: (
+            16,
+            ((256, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        512: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        1024: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((128, 32), (1, 1), False),
+            (4, 8),
+            False,
+        ),
+        2048: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        3584: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        8192: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        16384: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+    },
+    # Nano TP2 (512E top-10, H=768, N_local=2048)
+    (512, 10, 768, 2048): {
+        1: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 4), True),
+        2: (16, ((128, 16), (1, 1), False), ((128, 16), (1, 1), False), (4, 8), False),
+        4: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), False),
+        8: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 8), False),
+        16: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 8), False),
+        32: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), False),
+        64: (16, ((512, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), False),
+        128: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (4, 8),
+            False,
+        ),
+        256: (16, ((512, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 4), True),
+        512: (32, ((512, 32), (2, 1), False), ((256, 32), (2, 1), False), (4, 4), True),
+        1024: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((256, 32), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        2048: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        4096: (
+            128,
+            ((128, 128), (1, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        8192: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        16384: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        32768: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+    },
+    # Nano TP1 (512E top-10, H=768, N_local=4096)
+    (512, 10, 768, 4096): {
+        1: (16, ((256, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 8), False),
+        2: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 8), False),
+        4: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), False),
+        8: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 4), False),
+        16: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 4), False),
+        32: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 4), False),
+        64: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 4), False),
+        128: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((128, 16), (1, 1), False),
+            (8, 4),
+            False,
+        ),
+        256: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        512: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        1024: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((256, 32), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        1536: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((256, 32), (2, 1), False),
+            (4, 8),
+            False,
+        ),
+        2048: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 8),
+            True,
+        ),
+        3072: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 8),
+            True,
+        ),
+        4096: (
+            128,
+            ((128, 128), (1, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        8192: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        16384: (
+            128,
+            ((128, 128), (1, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+    },
+}
+
+# Pre-tuned SM103a (B300/GB300) non-SwapAB (activations on A, weights on B,
+# fused finalize) W4A8 ClampedRelu2 tactics for large prefills (eager and
+# breakable prefill CUDA graphs). Shares the exact same MXFP4 weight + MMA
+# block-scale layout as SwapAB and caches one wrapper per shape across all
+# layers, beating tuned SwapAB by +6% to +42% once tokens/expert fills the
+# native M=128 MMA tile.
+# Key: (num_experts, top_k, hidden_size, intermediate_size_per_partition)
+# Value: (min_tokens, {token_bucket: tactic})
+_SM103_W4A8_LARGE_M_NO_SWAP_AB_TACTICS: dict[
+    tuple[int, int, int, int], tuple[int, dict[int, tuple[Any, ...]]]
+] = {
+    # Nano TP4 (512E top-10, H=768, N_local=1024): +14% @ 4K, +28% @ 8K, +42% @ 16K
+    (512, 10, 768, 1024): (
+        4096,
+        {
+            4096: (128, ((128, 128), (1, 1), False), ((128, 192), (1, 2), False)),
+            8192: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 2), False)),
+            16384: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 2), False)),
+        },
+    ),
+    # Nano TP2 (512E top-10, H=768, N_local=2048): +12% @ 4K, +20% @ 8K, +28% @ 16K
+    (512, 10, 768, 2048): (
+        4096,
+        {
+            4096: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 1), False)),
+            8192: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 1), False)),
+            16384: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 2), False)),
+        },
+    ),
+    # Nano TP1 (512E top-10, H=768, N_local=4096): +11% @ 4K, +13% @ 8K, +18-24% @ 16K
+    (512, 10, 768, 4096): (
+        4096,
+        {
+            4096: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 1), False)),
+            8192: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 1), False)),
+            16384: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 1), False)),
+        },
+    ),
+    # Flash TP8 (512E top-10, H=1536, N_local=896): +6% @ 4K, +19% @ 8K, +17% @ 16K
+    (512, 10, 1536, 896): (
+        4096,
+        {
+            4096: (128, ((128, 128), (1, 1), False), ((128, 192), (1, 1), False)),
+            8192: (128, ((128, 128), (1, 1), False), ((128, 192), (1, 2), False)),
+            16384: (128, ((128, 128), (1, 1), False), ((128, 192), (1, 2), False)),
+        },
+    ),
+    # Flash TP4 (512E top-10, H=1536, N_local=1792): +11% @ 8K, +7% @ 16K
+    (512, 10, 1536, 1792): (
+        8192,
+        {
+            8192: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 1), False)),
+            16384: (128, ((128, 256), (1, 1), False), ((128, 192), (1, 2), False)),
+        },
+    ),
+}
+
+_SM103_W4A8_LARGE_M_MIN_TOKENS = min(
+    min_tokens for min_tokens, _ in _SM103_W4A8_LARGE_M_NO_SWAP_AB_TACTICS.values()
+)
+_SM103_W4A8_NOSWAP_WRAPPERS: dict[tuple[Any, ...], Optional[Any]] = {}
+
+
+def _resolve_sm103_w4a8_large_m_noswap(
+    wrapper: Any,
+    probe_inputs: list[Any],
+    seq_len: int,
+    per_token_scale: Optional[torch.Tensor],
+) -> Optional[tuple[Any, tuple[Any, ...]]]:
+    """Return a cached (non-SwapAB wrapper, tactic) pair for large SM103a W4A8
+    eager prefills, or None to stay on the default SwapAB wrapper."""
+    if seq_len < _SM103_W4A8_LARGE_M_MIN_TOKENS or per_token_scale is not None:
+        return None
+    if getattr(wrapper, "quant_mode", None) != "w4a8" or not getattr(
+        wrapper, "swap_ab", False
+    ):
+        return None
+    if getattr(wrapper, "num_local_experts", None) != getattr(
+        wrapper, "num_experts", None
+    ):
+        return None
+    if getattr(wrapper, "output_dtype", None) != torch.bfloat16:
+        return None
+    act_type = getattr(wrapper, "activation_type", None)
+    if getattr(act_type, "name", "") != "ClampedRelu2":
+        return None
+    clamp_val = getattr(wrapper, "_sm103_clamped_relu2_limit_val", None)
+    if clamp_val is None:
+        return None
+
+    x = probe_inputs[0]
+    if x.device.type != "cuda":
+        return None
+    dev_idx = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    if not _is_sm103_device(dev_idx):
+        return None
+
+    shape_key = (
+        wrapper.num_experts,
+        wrapper.top_k,
+        wrapper.hidden_size,
+        wrapper.intermediate_size,
+    )
+    spec = _SM103_W4A8_LARGE_M_NO_SWAP_AB_TACTICS.get(shape_key)
+    if spec is None:
+        return None
+    min_tokens, table = spec
+    if seq_len < min_tokens:
+        return None
+
+    # Never switch wrappers during AutoTuner runs or deterministic inference
+    # (fused finalize uses BF16 atomicAdd).
+    try:
+        if get_exec().deterministic.enable_deterministic_inference:
+            return None
+    except Exception:
+        pass
+    from flashinfer.autotuner import AutoTuner
+
+    if AutoTuner.get().is_tuning_mode:
+        return None
+
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    enable_pdl = bool(getattr(wrapper, "enable_pdl", True))
+    use_cg = bool(getattr(wrapper, "use_cuda_graph", False))
+    cache_key = (dev_idx, *shape_key, clamp_val, enable_pdl, use_cg)
+    if cache_key not in _SM103_W4A8_NOSWAP_WRAPPERS:
+        # Never allocate tensors or compile kernels mid-capture; eager warmup
+        # ahead of CUDA graph capture populates the cache cleanly.
+        if is_capturing:
+            return None
+        try:
+            from flashinfer import CuteDslMoEWrapper
+
+            with torch.inference_mode(False):
+                limit_tensor = torch.tensor(
+                    [clamp_val], dtype=torch.float32, device=x.device
+                )
+                ns_wrapper = CuteDslMoEWrapper(
+                    num_experts=wrapper.num_experts,
+                    top_k=wrapper.top_k,
+                    hidden_size=wrapper.hidden_size,
+                    intermediate_size=wrapper.intermediate_size,
+                    use_cuda_graph=use_cg,
+                    max_num_tokens=16384,
+                    num_local_experts=wrapper.num_local_experts,
+                    local_expert_offset=wrapper.local_expert_offset,
+                    output_dtype=wrapper.output_dtype,
+                    device=str(x.device),
+                    use_fused_finalize=True,
+                    activation_type=act_type,
+                    quant_mode="w4a8",
+                    swap_ab=False,
+                    enable_pdl=enable_pdl,
+                    clamped_relu2_limit=limit_tensor,
+                )
+                ns_wrapper._sm103_limit_tensor_ref = limit_tensor
+                ns_wrapper._sm103_noswap_validated = {}
+            _SM103_W4A8_NOSWAP_WRAPPERS[cache_key] = ns_wrapper
+            log_info_on_rank0(
+                logger,
+                f"Enabled SM103a W4A8 non-SwapAB large-M CuteDSL MoE wrapper "
+                f"(shape={shape_key}, min_tokens={min_tokens}, use_cuda_graph={use_cg}).",
+            )
+        except Exception:
+            _SM103_W4A8_NOSWAP_WRAPPERS[cache_key] = None
+
+    ns_wrapper = _SM103_W4A8_NOSWAP_WRAPPERS[cache_key]
+    if ns_wrapper is None:
+        return None
+
+    bucket = min((b for b in table if b >= seq_len), default=max(table))
+    candidate = table[bucket]
+    validated = ns_wrapper._sm103_noswap_validated
+    if bucket not in validated:
+        if is_capturing:
+            return None
+        try:
+            valid = ns_wrapper._runner.get_valid_tactics(probe_inputs, None)
+            validated[bucket] = candidate if candidate in valid else None
+        except Exception:
+            validated[bucket] = candidate
+    tactic = validated[bucket]
+    if tactic is None:
+        return None
+    return ns_wrapper, tactic
+
+
+def _resolve_w4a8_fallback_tactic(
+    wrapper: Any,
+    probe_inputs: list[Any],
+    seq_len: int,
+) -> Optional[tuple[Any, ...]]:
+    """Return a pre-tuned SM103a W4A8 tactic only on an AutoTuner cache miss.
+
+    Live autotuned winners always take priority; during tuning mode or on any
+    cache hit, returns None so ``wrapper.run`` delegates to ``AutoTuner``.
+    """
+    if getattr(wrapper, "quant_mode", None) != "w4a8" or not getattr(
+        wrapper, "swap_ab", False
+    ):
+        return None
+    if getattr(wrapper, "num_local_experts", None) != getattr(
+        wrapper, "num_experts", None
+    ):
+        return None
+    x = probe_inputs[0]
+    if x.device.type != "cuda":
+        return None
+    dev_idx = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    if not _is_sm103_device(dev_idx):
+        return None
+    shape_key = (
+        wrapper.num_experts,
+        wrapper.top_k,
+        wrapper.hidden_size,
+        wrapper.intermediate_size,
+    )
+    table = _SM103_W4A8_FALLBACK_TACTICS.get(shape_key)
+    if table is None:
+        return None
+
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    if tuner.is_tuning_mode:
+        return None
+    runner = getattr(wrapper, "_runner", None)
+    if runner is None:
+        return None
+
+    act_type = getattr(wrapper, "activation_type", None)
+    act_name = (
+        "Situ"
+        if getattr(wrapper, "situ_beta", None) is not None
+        else getattr(act_type, "name", "")
+    )
+    op_name = f"CuteDslMoEWrapper::run::w4a8::{act_name}::SwapAB"
+    input_shapes = tuple(tuner._get_input_sizes(probe_inputs))
+    is_cache_hit, _, _, _ = tuner.search_cache(
+        op_name,
+        [runner],
+        input_shapes,
+        runner.tuning_config,
+        inputs=probe_inputs,
+    )
+    if is_cache_hit:
+        return None
+
+    bucket = min((b for b in table if b >= seq_len), default=max(table))
+    candidate = table[bucket]
+    # Validate once per (wrapper, bucket) so an incompatible FlashInfer build
+    # degrades cleanly to FlashInfer's built-in fallback instead of raising.
+    validated = getattr(wrapper, "_sm103_fallback_validated", None)
+    if validated is None:
+        validated = {}
+        wrapper._sm103_fallback_validated = validated
+    if bucket not in validated:
+        try:
+            valid = runner.get_valid_tactics(probe_inputs, None)
+            validated[bucket] = candidate if candidate in valid else None
+        except Exception:
+            validated[bucket] = candidate
+    return validated[bucket]
 
 
 def cutedsl_quant_scale_to_scalar(
@@ -381,6 +1015,7 @@ def ensure_cutedsl_wrapper(
             situ_beta=layer.moe_runner_config.gemm1_alpha,
             situ_linear_beta=layer.moe_runner_config.gemm1_clamp_limit,
         )
+    swap_ab = use_cutedsl_moe_swap_ab(layer.w13_weight.device)
     with torch.inference_mode(False):
         layer._cutedsl_wrapper = CuteDslMoEWrapper(
             num_experts=layer.num_experts,
@@ -398,12 +1033,15 @@ def ensure_cutedsl_wrapper(
                 layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),
             quant_mode=quant_mode,
-            swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
+            swap_ab=swap_ab,
+            enable_pdl=(not swap_ab or _swap_ab_pdl_is_safe()),
             **situ_kwargs,
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
+        if relu2_clamp is not None:
+            layer._cutedsl_wrapper._sm103_clamped_relu2_limit_val = float(relu2_clamp)
 
-        if quant_mode == "mxfp8":
+        if quant_mode in ("mxfp8", "w4a8"):
             ones = torch.ones(
                 layer.num_local_experts,
                 dtype=torch.float32,
@@ -528,7 +1166,7 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         x_fp4 = hidden_states
         x_sf = None
         per_token_scale = None
-    elif quant_info.quant_mode == "mxfp8":
+    elif quant_info.quant_mode in ("mxfp8", "w4a8"):
         from flashinfer import mxfp8_quantize
 
         seq_len, hidden_size = hidden_states.shape
@@ -546,14 +1184,50 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         )
         per_token_scale = None
 
-    if quant_info.quant_mode in ("w4a4", "w4a8"):
+    if quant_info.quant_mode == "w4a4":
         seq_len, hidden_size = hidden_states.shape
         x_fp4 = x_fp4.reshape(seq_len, hidden_size // 2)
         x_sf = x_sf.view(torch.float8_e4m3fn).reshape(
             seq_len, hidden_size // _FP4_SF_VEC_SIZE
         )
 
-    output = quant_info.wrapper.run(
+    fc2_input_scale = None if quant_info.quant_mode == "w4a16" else quant_info.a2_scale
+    run_wrapper = quant_info.wrapper
+    run_kwargs: dict[str, Any] = {}
+    if quant_info.quant_mode == "w4a8":
+        probe_inputs = [
+            x_fp4,
+            x_sf,
+            topk_ids,
+            topk_weights,
+            quant_info.w13_weight,
+            quant_info.w13_weight_sf,
+            quant_info.w1_alpha,
+            fc2_input_scale,
+            quant_info.w2_weight,
+            quant_info.w2_weight_sf,
+            quant_info.w2_alpha,
+            hidden_states,
+        ]
+        noswap = _resolve_sm103_w4a8_large_m_noswap(
+            quant_info.wrapper,
+            probe_inputs,
+            hidden_states.shape[0],
+            per_token_scale,
+        )
+        if noswap is not None:
+            run_wrapper, tactic = noswap
+            run_kwargs["tactic"] = tactic
+        else:
+            fallback_tactic = _resolve_w4a8_fallback_tactic(
+                quant_info.wrapper,
+                probe_inputs,
+                hidden_states.shape[0],
+            )
+            if fallback_tactic is not None:
+                run_kwargs["tactic"] = fallback_tactic
+
+    output = run_wrapper.run(
         x=x_fp4,
         x_sf=x_sf,
         token_selected_experts=topk_ids,
@@ -561,13 +1235,12 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         w1_weight=quant_info.w13_weight,
         w1_weight_sf=quant_info.w13_weight_sf,
         w1_alpha=quant_info.w1_alpha,
-        fc2_input_scale=(
-            None if quant_info.quant_mode == "w4a16" else quant_info.a2_scale
-        ),
+        fc2_input_scale=fc2_input_scale,
         w2_weight=quant_info.w2_weight,
         w2_weight_sf=quant_info.w2_weight_sf,
         w2_alpha=quant_info.w2_alpha,
         per_token_scale=per_token_scale,
+        **run_kwargs,
     )
 
     return StandardCombineInput(hidden_states=output)

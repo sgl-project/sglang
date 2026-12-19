@@ -722,7 +722,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _prepared_state_pairs(
         self, *, state_type, src_layer_ids, dst_layer_ids, n_src: int, n_dst: int
     ) -> Optional[List[Tuple[int, int]]]:
-        if not (self.is_mla_backend or state_type in _FLAT_STATE_TYPES):
+        if not (
+            self.is_mla_backend
+            or state_type in _FLAT_STATE_TYPES
+            or src_layer_ids
+            or dst_layer_ids
+        ):
             # The generic MHA K/V split pairs positionally; unequal counts do not line up.
             return [(i, i) for i in range(n_src)] if n_src == n_dst else None
         if n_src != n_dst and self.kv_args.mla_compression_ratios:
@@ -746,7 +751,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return self.is_mla_backend or self.state_tp_size == decode_tp_size
         if state_type in (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV):
             return self.attn_tp_size == decode_tp_size
-        if state_type == StateType.DSA:
+        if state_type == StateType.DSA or (
+            state_type == StateType.BLOCK_SCALE
+            and getattr(self.kv_args, "total_kv_head_num", None) == 1
+        ):
             return True
         return self.is_mla_backend or self.attn_tp_size == decode_tp_size
 
@@ -3504,7 +3512,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
                     else self.attn_tp_size
                 )
-                if not self.is_mla_backend and src_tp_size != decode_tp_size:
+                is_replicated_mqa_block_scale = (
+                    st == StateType.BLOCK_SCALE
+                    and getattr(self.kv_args, "total_kv_head_num", None) == 1
+                )
+                if (
+                    not self.is_mla_backend
+                    and not is_replicated_mqa_block_scale
+                    and src_tp_size != decode_tp_size
+                ):
                     raise RuntimeError(
                         f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                     )
@@ -3525,7 +3541,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     prefill_data_indices=np.array(src_indices, dtype=np.int32),
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     state_type=st,
-                    force_flat=st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED),
+                    force_flat=(
+                        st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
+                        or (st == StateType.BLOCK_SCALE and bool(src_lids))
+                    ),
                     src_layer_ids=src_lids,
                     dst_layer_ids=dst_lids,
                     dst_item_lens=dst_lens,

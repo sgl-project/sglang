@@ -1645,6 +1645,18 @@ class ModelConfig:
             self.hf_text_config = get_hf_text_config(self.hf_config)
             self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
 
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Mistral5ForCausalLM",
+            "Mistral5ForConditionalGeneration",
+        ):
+            # Deep-copy: the target's ModelConfig may share this hf_config object.
+            self.hf_config = copy.deepcopy(self.hf_config)
+            self.hf_text_config = get_hf_text_config(self.hf_config)
+            self.hf_config.architectures[0] = "Mistral5ForCausalLMMTP"
+            mtp_n_layers = max(1, int(getattr(self.hf_text_config, "mtp_n_layers", 1)))
+            self.hf_config.num_nextn_predict_layers = mtp_n_layers
+            self.hf_text_config.num_nextn_predict_layers = mtp_n_layers
+
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "NemotronH_Omni_Reasoning_V3"
@@ -3068,6 +3080,7 @@ multimodal_model_archs = [
     "MiniCPMV",
     "Mistral3ForConditionalGeneration",
     "Mistral3ForSequenceClassification",
+    "Mistral5ForConditionalGeneration",
     "MultiModalityCausalLM",
     "MllamaForConditionalGeneration",
     "MossVLForConditionalGeneration",
@@ -3170,6 +3183,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "KimiK25ForConditionalGeneration",
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
+    "Mistral5ForConditionalGeneration",
 ]
 
 if external_mm_model_arch := envs.SGLANG_EXTERNAL_MM_MODEL_ARCH.get():

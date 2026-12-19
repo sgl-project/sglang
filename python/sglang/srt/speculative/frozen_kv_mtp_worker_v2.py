@@ -699,6 +699,8 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
     are frozen-specific.
     """
 
+    supports_early_prefill_copy: bool = False
+
     def __init__(
         self,
         server_args: ServerArgs,

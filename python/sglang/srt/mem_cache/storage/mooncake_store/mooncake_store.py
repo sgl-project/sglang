@@ -1441,6 +1441,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 ]
         elif pool_name in (
             PoolName.INDEXER,
+            PoolName.KV_SCALE,
             PoolName.DRAFT_INDEXER,
             PoolName.DEEPSEEK_V4_C1,
             PoolName.DEEPSEEK_V4_C1_INDEXER,
@@ -1459,8 +1460,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             PoolName.DEEPSEEK_V4_C128_STATE,
         ):
             # DSA indexer and DeepSeek V4 side pools are page-packed
-            # single-object pools.
-            suffixes = [f"_{self.mla_suffix}_{pool_name}"]
+            # single-object pools. Non-MLA models (e.g. Mistral 5 MQA-DSA) write
+            # from every TP rank, so scope their sidecar keys by rank to avoid
+            # duplicate-put (-701) collisions.
+            if self.is_mla_backend or pool_name not in (
+                PoolName.INDEXER,
+                PoolName.KV_SCALE,
+                PoolName.DRAFT_INDEXER,
+            ):
+                pool_suffix = self.mla_suffix
+            else:
+                pool_suffix = (
+                    f"{self.local_rank}_{self.pp_rank}"
+                    if self.enable_pp
+                    else f"{self.local_rank}"
+                )
+            suffixes = [f"_{pool_suffix}_{pool_name}"]
         elif pool_name == PoolName.SWA or str(pool_name).startswith("window"):
             # A window host pool: `swa`, or a unified pool's window sub-pool,
             # named by the sub-pool and keyed by that name.

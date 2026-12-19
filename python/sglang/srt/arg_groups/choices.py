@@ -55,6 +55,7 @@ QUANTIZATION_CHOICES = [
     "moe_wna16",  # custom loading logic for gptq/awq checkpoints (likely untested/unused)
     "w4afp8",
     "mxfp4",  # MOE-only.
+    "mistral5_mxfp4",  # Mistral 5 mixed MXFP8/BF16 linears + MXFP4 routed experts.
     "auto-round",
     "auto-round-int8",
     "compressed-tensors",  # for Ktransformers
