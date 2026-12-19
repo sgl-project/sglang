@@ -21,7 +21,7 @@ The workflow files settle any disagreement with this guide. Counts that change w
 ## Naming Conventions
 
 - **Suite**: generated from a registration as `{stage}-test-{runner_config}` (`register_cuda_ci(stage="base-b", runner_config="1-gpu-small")` -> `base-b-test-1-gpu-small`), the name `run_suite.py --suite` takes. Every hardware follows one shape, `<tier>[-<stage>]-[<kind>-]test-<runner>[-<hardware>][-<variant>]`:
-  - **Tier**: `base` or `extra` per commit, then `nightly`, `weekly`, or NPU's `full`. NVIDIA and AMD have both `base` and `extra`; every other hardware has only `extra`, which runs on a PR with its `run-ci-<hardware>-extra` label.
+  - **Tier**: `base` or `extra` per commit, then `nightly`, `weekly`, or NPU's `full`. NVIDIA and AMD have both `base` and `extra`; NPU runs key-path tests with `run-ci` and adds longer tests with `run-ci-npu-extra`. The remaining hardware has only `extra`, which runs on a PR with its `run-ci-<hardware>-extra` label.
   - **Stage letter**: only where jobs run in stage order (NVIDIA, AMD, NPU); a suite one job runs as a single pool has none (`extra-test-cpu-intel`).
   - **Kind**: optional, what the suite holds (`kernel-unit`, `diffusion`, `diffusion-unit`, `disaggregation`). It comes before `test`, never after; on CUDA it is part of `stage` (`stage="base-b-diffusion"` -> `base-b-diffusion-test-1-gpu-large`).
   - **Hardware**: omitted for NVIDIA, otherwise a suffix after the runner (`base-b-test-1-gpu-small-amd-mi35x`, `extra-b-test-2-npu-a3`).
