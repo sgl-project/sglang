@@ -1349,11 +1349,19 @@ class DeepseekV4AttnBackend(
     needs_cpu_seq_lens: bool = False
     trtllm_attn: bool = False
     mega_attn: bool = False
+    hisparse_coordinator = None
+    _decode_reads_req_to_token: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Breakable-graph verify rereads shared state across segments.
         # DSPARK verify replays one full (non-breakable) graph that honors the
-        # out-graph/in-graph init contract, so the base IN_REPLAY bound holds.
+        # out-graph/in-graph init contract, unless layers read live shared tables
+        # during replay (low-ratio decode indexers without DeepGEMM/SparseTable,
+        # or HiSparse device mappings).
+        if (fm.is_decode() or fm.is_target_verify()) and (
+            self._decode_reads_req_to_token or self.hisparse_coordinator is not None
+        ):
+            return SharedReadEnds.POST_REPLAY
         if fm.is_target_verify():
             if self.model_runner.spec_algorithm.is_dspark():
                 return SharedReadEnds.IN_REPLAY
@@ -1415,11 +1423,12 @@ class DeepseekV4AttnBackend(
         low_ratio_topk_selector = TopKSelector(
             self.dsa_topk_backend, device=self.device
         )
+        candidate_topk_blocks = getattr(cfg, "candidate_topk_blocks", 0)
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             page_size=self.page_size,
-            candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
+            candidate_topk_blocks=candidate_topk_blocks,
             candidate_block_size=getattr(cfg, "candidate_block_size", 0),
             selector=low_ratio_topk_selector,
         )
@@ -1430,6 +1439,14 @@ class DeepseekV4AttnBackend(
             index_heads=int(cfg.index_n_heads),
             index_topk=self.index_topk,
             selector=low_ratio_topk_selector,
+        )
+        self._decode_reads_req_to_token = bool(self.low_ratios) and (
+            not self.full_topk_indexer.use_deep_gemm_decode
+            or (
+                candidate_topk_blocks > 0
+                and getattr(cfg, "candidate_source_layer_id", -1) >= 0
+                and not isinstance(self.decode_candidates, SparseTableBackend)
+            )
         )
         self.max_kv_len = self.req_to_token_pool.row_width
 
