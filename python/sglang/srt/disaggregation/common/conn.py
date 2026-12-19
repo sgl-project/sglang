@@ -92,6 +92,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsv41_spec_layout,
     get_spec_kv_layout,
     is_abort_failure_reason,
+    pp_local_result_key,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -3221,6 +3222,9 @@ class CommonKVSender(BaseKVSender):
                     )
                     self.kv_mgr.request_status.pop(
                         _pp_held_key(self.bootstrap_room), None
+                    )
+                    self.kv_mgr.request_status.pop(
+                        pp_local_result_key(self.bootstrap_room), None
                     )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
