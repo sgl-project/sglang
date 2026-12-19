@@ -132,7 +132,7 @@ def launch_canary_plan_kernels(
         out_verify_num_valid=verify_plan_out.verify_num_valid,
         out_verify_enable=verify_plan_out.enable,
         out_write_num_valid_reqs=write_plan_out.write_num_valid_reqs,
-        observations=None,
+        observations=write_plan_out.observations,
         num_tokens=out_cache_loc.numel(),
         swa_window_size=swa_window_size,
         verify_capacity=verify_capacity,

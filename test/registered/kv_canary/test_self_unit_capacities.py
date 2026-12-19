@@ -74,6 +74,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
                 expected = ExpectedInputs.allocate(capacity=entries, device=device)
                 plan = PlanInput.allocate(bs_capacity=requests, device=device)
                 group_tensors = (
+                    torch.empty((requests, 2), dtype=torch.int64),
                     verify.address_lanes,
                     verify.offsets,
                     torch.empty(entries, dtype=torch.int64),

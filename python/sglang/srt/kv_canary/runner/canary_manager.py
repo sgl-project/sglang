@@ -209,6 +209,19 @@ class CanaryManager:
             for _ in range(num_sfms)
         )
 
+    @property
+    def num_prefix_bands(self) -> int:
+        return len(self._bands)
+
+    @property
+    def prefix_generation(self) -> int:
+        return self._outer_step_counter
+
+    def prefix_result(self, before: int, lanes: int) -> torch.Tensor | None:
+        if self.prefix_generation != before + 1:
+            return None
+        return self._workspace.observations[:, :lanes].contiguous()
+
     def per_forward_workspace_bytes(self) -> int:
         return self._launch_capacities.per_forward_workspace_bytes(
             num_bands=len(self._bands)

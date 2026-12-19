@@ -291,12 +291,17 @@ def _plan_offsets_kernel(
         # Fresh on every replay, even if HEAD or TAIL never runs. A plan
         # overflow disables the cached checks, so it cannot certify a lane.
         state = tl.where(invalid | (total_verify > VERIFY_CAPACITY), -3, -2)
+        # A rejected lane may have no verify rows. Only an incomplete
+        # result can carry its first address error in place of a hash.
+        detail = 0
         if address_lanes is not None:
-            state = tl.where(failure != 9223372036854775807, -3, state)
+            failed = failure != 9223372036854775807
+            state = tl.where(failed, -3, state)
+            detail = tl.where(is_active & failed & (failure > 0), failure & 255, 0)
         tl.store(
             observations + 2 * bs_offs, tl.where(is_active, state, -1), mask=bs_mask
         )
-        tl.store(observations + 2 * bs_offs + 1, 0, mask=bs_mask)
+        tl.store(observations + 2 * bs_offs + 1, detail, mask=bs_mask)
     # The memory producer has resolved seed rows before this scan. A
     # write-only caller does not consume seeds on empty lanes.
     seeds = tl.load(out_write_seed_slot_indices_ptr + bs_offs, bs_mask, -1)
