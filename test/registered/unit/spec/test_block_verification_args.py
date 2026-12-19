@@ -19,6 +19,7 @@ class TestBlockVerificationArgs(unittest.TestCase):
         args = ServerArgs(
             model_path="dummy",
             device="cuda",
+            page_size=1,
             speculative_algorithm="EAGLE",
             speculative_eagle_topk=1,
             speculative_num_steps=3,
@@ -78,6 +79,46 @@ class TestBlockVerificationArgs(unittest.TestCase):
                     resolution_result(args, "speculative_use_block_verification")
                 )
 
+    def test_supported_tree_block_verification(self):
+        for algorithm in ("EAGLE", "EAGLE3", "NEXTN"):
+            for steps, topk, nd, expected_nd in (
+                (5, 2, 19, 19),
+                (5, 2, None, 19),
+                (5, 4, 60, 60),
+                (5, 4, 69, 69),
+            ):
+                with self.subTest(algorithm=algorithm, steps=steps, topk=topk, nd=nd):
+                    args = self._args(
+                        speculative_algorithm=algorithm,
+                        speculative_num_steps=steps,
+                        speculative_eagle_topk=topk,
+                        speculative_num_draft_tokens=nd,
+                    )
+                    handle_speculative_decoding(args)
+                    self.assertTrue(
+                        resolution_result(args, "speculative_use_block_verification")
+                    )
+                    self.assertTrue(
+                        resolution_result(args, "speculative_use_rejection_sampling")
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "speculative_num_draft_tokens"),
+                        expected_nd,
+                    )
+
+        auto_args = self._args(
+            speculative_algorithm="EAGLE3",
+            speculative_num_steps=None,
+            speculative_eagle_topk=None,
+            speculative_num_draft_tokens=None,
+        )
+        handle_speculative_decoding(auto_args)
+        self.assertEqual(resolution_result(auto_args, "speculative_num_steps"), 5)
+        self.assertEqual(resolution_result(auto_args, "speculative_eagle_topk"), 4)
+        self.assertEqual(
+            resolution_result(auto_args, "speculative_num_draft_tokens"), 60
+        )
+
     def test_dflash_family(self):
         """DFLASH/DSPARK sampled drafts publish their own proposal distribution,
         so block verification must not switch on EAGLE's rejection sampling."""
@@ -134,7 +175,50 @@ class TestBlockVerificationArgs(unittest.TestCase):
                 )
                 for algorithm in ("EAGLE", "NGRAM")
             ),
-            ({"speculative_eagle_topk": 2}, "requires --speculative-eagle-topk=1"),
+            (
+                {
+                    "device": "npu",
+                    "speculative_eagle_topk": 2,
+                    "speculative_num_steps": 3,
+                    "speculative_num_draft_tokens": 11,
+                },
+                "requires CUDA or ROCm",
+            ),
+            (
+                {
+                    "speculative_eagle_topk": 2,
+                    "speculative_num_steps": 3,
+                    "speculative_num_draft_tokens": 4,
+                },
+                "require speculative_num_draft_tokens",
+            ),
+            (
+                {
+                    "speculative_eagle_topk": 2,
+                    "speculative_num_steps": 3,
+                    "speculative_num_draft_tokens": 11,
+                    "enable_multi_layer_eagle": True,
+                },
+                "multi-layer EAGLE",
+            ),
+            (
+                {
+                    "speculative_eagle_topk": 2,
+                    "speculative_num_steps": 3,
+                    "speculative_num_draft_tokens": 11,
+                    "pp_size": 2,
+                },
+                "pipeline parallelism",
+            ),
+            (
+                {
+                    "speculative_eagle_topk": 2,
+                    "speculative_num_steps": 3,
+                    "speculative_num_draft_tokens": 11,
+                    "disaggregation_mode": "decode",
+                },
+                "PD-disaggregation decode",
+            ),
             ({"speculative_accept_threshold_single": 0.5}, "incompatible"),
             ({"speculative_accept_threshold_acc": 0.5}, "incompatible"),
         ]

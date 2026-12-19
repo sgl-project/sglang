@@ -142,8 +142,9 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_use_block_verification: A[
         bool,
-        "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
-        "sampled DFLASH/DSPARK drafts, on CUDA, ROCm, or NPU.",
+        "Use block verification for EAGLE/EAGLE3/NEXTN chains and sampled "
+        "DFLASH/DSPARK drafts (CUDA, ROCm, or NPU), or Tree HSD for sampled "
+        "EAGLE/EAGLE3/NEXTN draft trees (topk > 1, CUDA or ROCm).",
     ] = False
     speculative_token_map: A[
         Optional[str],

@@ -1877,11 +1877,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 f"--speculative-eagle-topk >= 1, got {cfg.speculative_eagle_topk}."
             )
         if cfg.speculative_eagle_topk > 1:
-            if resolved_view(server_args).speculative_use_block_verification:
-                raise ValueError(
-                    "--speculative-use-block-verification requires "
-                    "--speculative-eagle-topk=1."
-                )
             if cfg.device != "cuda":
                 raise ValueError(
                     "--speculative-use-rejection-sampling with "
@@ -2157,10 +2152,14 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
     if cfg.speculative_algorithm == "STANDALONE":
         return (3, 1, 4)
     if model_arch in ("LlamaForCausalLM", "Grok1ForCausalLM", "Grok1VForCausalLM"):
-        if cfg.speculative_use_block_verification:
-            return (3, 1, 4)
-        if cfg.speculative_use_rejection_sampling and cfg.device == "cuda":
-            return (5, 4, 60)
+        if (
+            cfg.speculative_use_rejection_sampling
+            or cfg.speculative_use_block_verification
+        ):
+            if cfg.device == "cuda":
+                return (5, 4, 60)
+            if cfg.speculative_use_block_verification:
+                return (3, 1, 4)
         return (5, 4, 8)
     elif model_arch == ERNIE5_5_MOE_ARCH:
         # One ECHO step; the cookbook's low-latency recipes pass 2.

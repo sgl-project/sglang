@@ -188,6 +188,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     draft_lm_head_nvfp4: bool = False
     topk: int = 1
     target_to_draft_id: Optional[torch.Tensor] = None
+    tree_hsd_spines: int = 0
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
     _sampled_tree_indices_prealloc: Optional[torch.Tensor] = None
@@ -224,6 +225,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._target_worker = target_worker
         self.device = get_device().device
         self.topk = get_spec().speculative_eagle_topk
+        self.tree_hsd_spines = (
+            min(max(int(envs.SGLANG_SPEC_TREE_HSD_SPINES.get()), 0), self.topk)
+            if (self.topk > 1 and get_spec().speculative_use_block_verification)
+            else 0
+        )
         # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -948,6 +954,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 mrope = None  # aliased operands keep the sequential updates
 
         scores = None
+        draft_spines = (
+            self.tree_hsd_spines if (needs_draft_probs and self.topk > 1) else 0
+        )
         with IndexTopKShareState.mtp_iteration(
             forward_batch,
             enabled=self.index_share_for_mtp_iteration,
@@ -958,7 +967,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     input_ids = topk_index.flatten()
                 else:
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
-                        i, topk_p, topk_index, hidden_states, scores, self.topk
+                        i,
+                        topk_p,
+                        topk_index,
+                        hidden_states,
+                        scores,
+                        self.topk,
+                        spines=draft_spines,
                     )
                     score_list.append(tree_info[0])
                     token_list.append(tree_info[1])
