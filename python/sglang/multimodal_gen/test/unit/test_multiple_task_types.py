@@ -175,7 +175,7 @@ def test_batch_signature_separates_tasks():
 
 
 def test_multi_task_warmup_uses_default_without_optional_image(monkeypatch):
-    from sglang.multimodal_gen.runtime import warmup_request_builder as warmup
+    from sglang.multimodal_gen.runtime.warmup import request_builder as warmup
 
     monkeypatch.setattr(
         warmup, "get_model_sampling_defaults", lambda _: SamplingParams()
