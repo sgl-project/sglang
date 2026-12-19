@@ -530,9 +530,10 @@ class MinimaxM3Detector(BaseFormatDetector):
         parent_value[child_tag] = child_value
 
     def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
-        if self._schema_has_type(
-            parameters_schema, ("array",)
-        ) and self._body_starts_with_item(body):
+        if self._schema_has_type(parameters_schema, ("array",)) and (
+            self._body_starts_with_item(body)
+            or not body.replace(MINIMAX_NS_TOKEN, "").strip()
+        ):
             root: Any = []
         else:
             root = {}

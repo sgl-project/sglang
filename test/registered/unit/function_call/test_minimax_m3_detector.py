@@ -417,6 +417,64 @@ class TestMinimaxM3Streaming(CustomTestCase):
         self.assertEqual(sorted({c.tool_index for c in all_calls}), [0, 1])
 
 
+class TestMinimaxM3EmptyContainers(CustomTestCase):
+    def setUp(self):
+        self.tools = _make_tools()
+
+    def _assert_all_chunkings_agree(self, body, expected):
+        segments = (
+            "<tool_call>",
+            '<invoke name="create_event">',
+            *body,
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(calls, [{"name": "create_event", "args": expected}])
+        wire = _wire(*segments)
+        chunkings = {
+            "per_tag": _segments(*segments),
+            "one_chunk": [wire],
+            "per_char": list(wire),
+        }
+        for mode, chunks in chunkings.items():
+            with self.subTest(mode=mode):
+                detector = MinimaxM3Detector()
+                all_calls = []
+                for chunk in chunks:
+                    all_calls.extend(
+                        detector.parse_streaming_increment(chunk, self.tools).calls
+                    )
+                streamed = [
+                    {"name": c["name"], "args": json.loads(c["parameters"])}
+                    for c in _collect_streamed_tool_calls(all_calls)
+                ]
+                self.assertEqual(streamed, calls)
+
+    def test_empty_array_streams_as_list(self):
+        """An array parameter rendered with no <item> streams as [], not {}."""
+        self._assert_all_chunkings_agree(("<tags>", "</tags>"), {"tags": []})
+        self._assert_all_chunkings_agree(
+            ("<tags>\n", "</tags>", "<title>Standup", "</title>"),
+            {"tags": [], "title": "Standup"},
+        )
+
+    def test_empty_object_streams_as_object(self):
+        self._assert_all_chunkings_agree(
+            ("<location>", "</location>"), {"location": {}}
+        )
+
+    def test_single_item_array_streams_as_list(self):
+        self._assert_all_chunkings_agree(
+            ("<tags>", "<item>red", "</item>", "</tags>"), {"tags": ["red"]}
+        )
+
+    def test_array_of_one_empty_item_keeps_the_item(self):
+        self._assert_all_chunkings_agree(
+            ("<tags>", "<item>", "</item>", "</tags>"), {"tags": [""]}
+        )
+
+
 class TestMinimaxM3Malformed(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
