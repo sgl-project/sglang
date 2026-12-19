@@ -24,6 +24,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
@@ -1014,7 +1015,7 @@ class DeepseekSparseAttnBackend(
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
-            and kimi_k31
+            and uses_dsa_fp8_cast_on_write(hf_config)
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
@@ -5039,11 +5040,17 @@ class DeepseekSparseAttnBackend(
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and cos_sin_cache is None
             and q_rope is not None
+            and q.dtype == torch.bfloat16
+            and q_rope.dtype == torch.bfloat16
         )
         if q_prebuilt:
             # The pool casts k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts
+                q,
+                q_rope,
+                layer.tp_q_head_num,
+                pad_heads=not use_prims_ts,
+                zero_q_rope=layer.is_nope_layer,
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -5124,6 +5131,13 @@ class DeepseekSparseAttnBackend(
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
+            if cp_store_cache_loc is None and dsa_use_prefill_cp(forward_batch):
+                # NoPE layers skip the fused RoPE branch above; slice off any
+                # Interleave BCG padding rows before storing MLA KV.
+                n_store = cp_live_store_rows(forward_batch, k.shape[0], "MLA KV")
+                k = k[:n_store]
+                k_rope = k_rope[:n_store]
+                cp_store_cache_loc = forward_batch.out_cache_loc[:n_store]
             write_loc = KVWriteLoc.for_layer(forward_batch, layer)
             if cp_store_cache_loc is not None:
                 # cp_store_cache_loc is a prefix of out_cache_loc, so it keeps
@@ -5616,9 +5630,12 @@ class DeepseekSparseAttnBackend(
         q_rope: torch.Tensor,
         num_heads: int,
         pad_heads: bool = True,
+        zero_q_rope: bool = False,
     ) -> torch.Tensor:
         q_nope = q_nope.view(-1, num_heads, self.kv_lora_rank)
-        q_rope = q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        q_rope = (
+            None if zero_q_rope else q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        )
         rows = q_nope.shape[0]
         # Prims-TS runs any head count natively; trtllm-gen needs the padding.
         target = trtllm_padded_heads(num_heads) if pad_heads else num_heads

@@ -6,6 +6,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.common.dcp_pack import (
+    dcp_pack_buffer_bytes,
+    try_pack_dcp_src,
+)
 from sglang.srt.disaggregation.common.utils import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
@@ -302,6 +306,49 @@ class TestTryDcpPack(CustomTestCase):
         pack_view = copy_mock.call_args.args[2]
         self.assertEqual(pack_view.storage_offset(), pack_offset)
         self.assertEqual(pack_view.numel(), src.size * item_len)
+
+    def test_dcp_pack_skips_elided_zero_entries(self):
+        self.assertEqual(
+            dcp_pack_buffer_bytes(
+                [256, 0, 256], page_size=64, max_tokens=16, dcp_size=2
+            ),
+            2 * 8 * (4 + 4),
+        )
+        pack = torch.zeros(64, dtype=torch.uint8)
+        gather_stream = Mock()
+        buf = type(
+            "Buf",
+            (),
+            {
+                "buffer": pack,
+                "fits": lambda self, n: n <= pack.numel(),
+                "get_ptr": lambda self: 0x2000,
+                "get_size": lambda self: pack.numel(),
+                "get_gather_stream": lambda self: gather_stream,
+                "producer_stream": lambda self: Mock(),
+            },
+        )()
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                return_value=nullcontext(),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+            ) as copy_mock,
+        ):
+            packed = try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000, 0xB000, 0xC000],
+                src_token_indices=np.array([1, 3], dtype=np.int64),
+                token_item_lens=[8, 0, 12],
+            )
+        self.assertIsNotNone(packed)
+        ptrs, indices = packed
+        self.assertEqual(ptrs, [0x2000, 0x2000 + 16, 0x2000 + 16])
+        np.testing.assert_array_equal(indices, [0, 1])
+        self.assertEqual(copy_mock.call_args.args[0], [0xA000, 0xC000])
+        self.assertEqual(copy_mock.call_args.args[3], [8, 12])
 
 
 if __name__ == "__main__":
