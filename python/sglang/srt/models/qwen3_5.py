@@ -25,6 +25,7 @@ from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
+from sglang.kernels.ops.attention.linear import gdn_fused_decode_aiter_hip
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat_contiguous,
     qwen3_5_gdn_prefill_projection_views,
@@ -157,6 +158,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
     is_xpu,
+    print_warning_once,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -344,6 +346,53 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     )
 
 
+# The zero Conv1D bias buffer of a GDN layer armed for AITER's fused decode.
+_AITER_CONV_BIAS = "aiter_fused_decode_conv_bias"
+
+
+def _arm_aiter_fused_decode(layer: nn.Module) -> bool:
+    """Whether a GDN layer offers its decode steps to AITER's fused kernel.
+
+    Arming registers the zero Conv1D bias the kernel adds. The tensors the
+    kernel takes are read from the layer at each offer, by
+    `_aiter_fused_decode_operands`.
+    """
+    if not envs.SGLANG_ENABLE_AITER_GDN_FUSED_DECODE.get():
+        return False
+    reason = gdn_fused_decode_aiter_hip.unsupported_reason(
+        conv_activation=layer.activation, gate_activation=layer.norm.activation
+    )
+    if reason is not None:
+        print_warning_once(f"AITER fused GDN decode is off: {reason}")
+        return False
+    # The kernel always adds a Conv1D bias, and this layer's Conv1D has none.
+    # A buffer, allocated at build outside any captured graph: releasing and
+    # resuming the weights' memory restores buffers in place, and the IPC
+    # weight cache binds the daemon's copy. Non-persistent: no checkpoint has it.
+    conv_weight = layer.conv1d.weight
+    layer.register_buffer(
+        _AITER_CONV_BIAS,
+        conv_weight.new_zeros(conv_weight.shape[0]),
+        persistent=False,
+    )
+    # A constant, not a weight: the weight checker's reset must not randomize
+    # it. Named on the layer, since a loader or a cast may replace the tensor.
+    layer._weight_checker_ignored_buffers = (_AITER_CONV_BIAS,)
+    return True
+
+
+def _aiter_fused_decode_operands(
+    layer: nn.Module,
+) -> Tuple[torch.Tensor, float, torch.Tensor, str]:
+    """An armed layer's norm weight, norm epsilon, Conv1D bias and output gate.
+
+    Read at each offer, none kept from build: a loader may replace the layer's
+    tensors after build, as the IPC weight cache does.
+    """
+    norm = layer.norm
+    return norm.weight, norm.eps, getattr(layer, _AITER_CONV_BIAS), norm.activation
+
+
 def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
     if not isinstance(hidden_states, tuple):
         return hidden_states
@@ -527,6 +576,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 else {}
             ),
         )
+
+        self._aiter_fused_decode_armed = _arm_aiter_fused_decode(self)
 
         self.out_proj = RowParallelLinear(
             self.value_dim,
@@ -1013,6 +1064,43 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             projected_states_ba, _ = self.in_proj_ba(hs_bf16)
         return projected_states_qkvz, projected_states_ba
 
+    def _forward_aiter_fused_decode(
+        self,
+        forward_batch: ForwardBatch,
+        projected_qkvz: torch.Tensor,
+        projected_ba: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """The layer output of AITER's fused decode, or None for the unfused chain.
+
+        The GDN backend either runs the unpack, Conv1D update, recurrence and
+        gated RMSNorm in one launch and marks the offer consumed, or declines
+        before it writes any state.
+        """
+        attn = self.attn
+        attn._gdn_aiter_fused_decode = _aiter_fused_decode_operands(self)
+        attn._gdn_aiter_fused_decode_consumed = False
+        try:
+            core_attn_out = attn(
+                forward_batch,
+                mixed_qkv=(projected_qkvz, projected_ba),
+                a=projected_ba,
+                b=projected_ba,
+            )
+        finally:
+            attn._gdn_aiter_fused_decode = None
+        if not attn._gdn_aiter_fused_decode_consumed:
+            if core_attn_out is not None:
+                # A backend that does not know the offer has run the projections
+                # and written the state; the unfused chain would write it again.
+                raise RuntimeError(
+                    "The linear-attention backend ran the GDN decode projections "
+                    "without consuming the AITER fused-decode offer; unset "
+                    "SGLANG_ENABLE_AITER_GDN_FUSED_DECODE for this backend."
+                )
+            return None
+        output, _ = self.out_proj(core_attn_out.flatten(-2))
+        return output
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1027,6 +1115,24 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )
+
+        if (
+            self._aiter_fused_decode_armed
+            # Plain decode only: a decode that DP attention relabels as an
+            # extend (logical_forward_mode) keeps the unfused chain.
+            and forward_batch.forward_mode.is_decode()
+            and not torch.compiler.is_compiling()
+            and isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_ba, torch.Tensor)
+            # An out_proj fed the per-token FP8 pair keeps the unfused chain,
+            # whose norm kernel also quantizes; the fused kernel emits BF16.
+            and not _fp8_tuple_input(self.out_proj, projected_states_qkvz.shape[0])
+        ):
+            output = self._forward_aiter_fused_decode(
+                forward_batch, projected_states_qkvz, projected_states_ba
+            )
+            if output is not None:
+                return output
 
         use_strided_prefill_z = False
         packed_verify = False

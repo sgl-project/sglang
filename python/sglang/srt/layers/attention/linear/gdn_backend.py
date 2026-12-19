@@ -4,6 +4,7 @@ from typing import Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.linear import gdn_fused_decode_aiter_hip
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
@@ -103,6 +104,8 @@ if is_cuda() or is_hip() or is_xpu():
 MAX_FUSED_QKV_SPLIT_DIM = 8192
 _fused_decode_proj_conv_logged = False
 _fused_decode_proj_conv_fallback_logged = False
+_aiter_fused_decode_logged = False
+_aiter_fused_decode_fallback_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
 _fused_decode_real_tensor_verified_layers: set[int] = set()
 _fused_decode_log_layer_hits = envs.SGLANG_GDN_DECODE_FUSION_LOG_LAYER_HITS.get()
@@ -1141,6 +1144,81 @@ class GDNAttnBackend(MambaAttnBackendBase):
             retrieve_parent_token
         )
 
+    def _forward_decode_aiter_fused(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        projected_qkvz: torch.Tensor,
+        projected_ba: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        replayssm_write_pos: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """The gated-RMSNorm output [T, VH, VD] of AITER's fused decode, or None.
+
+        On success the layer's offer is marked consumed. None is returned before
+        any state is written, and the model then runs its unfused chain.
+        """
+        global _aiter_fused_decode_logged, _aiter_fused_decode_fallback_logged
+        norm_weight, norm_eps, conv_bias, gate_activation = (
+            layer._gdn_aiter_fused_decode
+        )
+        if replayssm_write_pos is not None:
+            # The ring keeps a slot's latest updates outside ssm_states until a
+            # flush, while the fused kernel reads and writes ssm_states.
+            covered, reason = False, "the ReplaySSM decode ring holds the state"
+        else:
+            covered, reason = gdn_fused_decode_aiter_hip.covered(
+                projected_qkvz,
+                projected_ba,
+                conv_states,
+                ssm_states,
+                cache_indices,
+                layer.conv_weights,
+                conv_bias,
+                layer.A_log,
+                layer.dt_bias,
+                norm_weight,
+                gate_activation=gate_activation,
+            )
+        if not covered:
+            if not _aiter_fused_decode_fallback_logged:
+                rank0_log(
+                    "AITER fused GDN decode does not cover this call, "
+                    f"running the unfused chain: {reason}"
+                )
+                _aiter_fused_decode_fallback_logged = True
+            return None
+
+        out = gdn_fused_decode_aiter_hip.run(
+            projected_qkvz,
+            projected_ba,
+            conv_states,
+            ssm_states,
+            cache_indices,
+            layer.conv_weights,
+            conv_bias,
+            layer.A_log,
+            layer.dt_bias,
+            norm_weight,
+            gate_activation=gate_activation,
+            scale=layer.head_k_dim**-0.5,
+            norm_eps=norm_eps,
+            pad_slot_id=self.pad_slot_id,
+        )
+        layer._gdn_aiter_fused_decode_consumed = True
+        if not _aiter_fused_decode_logged:
+            rank0_log(
+                "Using AITER fused GDN decode: unpack, Conv1D, recurrence and "
+                "gated RMSNorm in one launch."
+            )
+            _aiter_fused_decode_logged = True
+        self.track_mamba_state_decode(
+            forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+        )
+        return out
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -1174,6 +1252,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_d = layer_cache.replayssm_d
         replayssm_k = layer_cache.replayssm_k
         replayssm_g = layer_cache.replayssm_g
+
+        if getattr(layer, "_gdn_aiter_fused_decode", None) is not None:
+            # A Qwen3.5-family layer offering its packed projections to AITER's
+            # fused decode: consumed whole, or handed back before any state write.
+            projected_qkvz, projected_ba = mixed_qkv
+            return self._forward_decode_aiter_fused(
+                layer,
+                forward_batch,
+                projected_qkvz,
+                projected_ba,
+                conv_states,
+                ssm_states,
+                cache_indices,
+                replayssm_write_pos,
+            )
 
         return_z = False
         conv_already_applied = False
