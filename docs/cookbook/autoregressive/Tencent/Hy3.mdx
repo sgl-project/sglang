@@ -39,7 +39,7 @@ Run the **Python** output of the command panel below in that environment.
 
 ```bash Command
 # The image bundles the HYV3 model code and the suffix-aware `hunyuan` parser.
-docker pull lmsysorg/sglang:dev
+docker pull lmsysorg/sglang-nightly:dev
 ```
 
 For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker), substituting the inner `sglang serve ...` with what the command generator below produces.
