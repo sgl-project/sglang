@@ -196,6 +196,15 @@ def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
         )
         for image in images
     ]
+    if processor.__class__.__name__ == "Qwen4VLProcessor":
+        # Qwen4VLProcessor subclasses ProcessorMixin directly and omits
+        # _get_num_multimodal_tokens. Match its image_processor patch math.
+        ip = processor.image_processor
+        merge_area = ip.merge_size**2
+        return [
+            int(ip.get_number_of_image_patches(h, w, {}) // merge_area)
+            for h, w in image_sizes
+        ]
     num_image_tokens = processor._get_num_multimodal_tokens(
         image_sizes=image_sizes
     ).num_image_tokens

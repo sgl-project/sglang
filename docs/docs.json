@@ -1344,6 +1344,7 @@
                   {
                     "group": "Cloudflare",
                     "pages": [
+                      "cookbook/autoregressive/Cloudflare/clef-2",
                       "cookbook/autoregressive/Cloudflare/clef"
                     ]
                   },
