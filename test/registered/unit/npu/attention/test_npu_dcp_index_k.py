@@ -86,6 +86,14 @@ class TestNpuDcpIndexK(unittest.TestCase):
         self.assertEqual(table.tolist(), [[0, 0, 0, 0], [0, 1, 2, 0], [4, 0, 0, 0]])
 
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
+        for arch35 in (False, True):
+            with (
+                self.subTest(arch35=arch35),
+                patch.object(dsa_index_k, "is_npu_arch35", return_value=arch35),
+            ):
+                self._check_verify(arch35)
+
+    def _check_verify(self, arch35):
         # Rank 1's local index 4 (global token 9) is visible only to query 2.
         seq_lens = torch.tensor([4, 5], dtype=torch.int32)
         local_indices = torch.tensor([[[3, 4]], [[4, 3]]], dtype=torch.int32)
@@ -104,14 +112,17 @@ class TestNpuDcpIndexK(unittest.TestCase):
 
         group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=all_gather)
         scored_indexer = Mock(return_value=(local_indices, local_scores))
-        indexer_ops = SimpleNamespace(lightning_indexer_v2=scored_indexer)
+        metadata = Mock()
+        indexer_ops = SimpleNamespace(
+            lightning_indexer_v2=scored_indexer, lightning_indexer_v2_metadata=metadata
+        )
         with patch.dict(
             "sys.modules", {"sgl_kernel_npu.operators.indexer": indexer_ops}
         ):
             result = dsa_index_k.score_sharded_index_k(
-                torch.zeros((2, 1, 128), dtype=torch.bfloat16),
+                torch.zeros((2, 32, 128), dtype=torch.bfloat16),
                 torch.zeros((3, 4, 1, 128), dtype=torch.bfloat16),
-                torch.zeros((2, 1), dtype=torch.bfloat16),
+                torch.zeros((2, 32), dtype=torch.bfloat16),
                 2,
                 seq_lens,
                 torch.tensor([[1, 2], [1, 2]], dtype=torch.int32),
@@ -121,6 +132,23 @@ class TestNpuDcpIndexK(unittest.TestCase):
         kwargs = scored_indexer.call_args.kwargs
         self.assertIs(kwargs["seqused_k"], seq_lens)
         self.assertEqual(kwargs["cu_seqlens_q"].tolist(), [0, 1, 2])
+        self.assertEqual(kwargs["return_value"], 1)
+        if arch35:
+            metadata.assert_called_once_with(
+                32,
+                1,
+                128,
+                2,
+                batch_size=2,
+                cu_seqlens_q=kwargs["cu_seqlens_q"],
+                seqused_k=seq_lens,
+                layout_q="TND",
+                layout_k="PA_BBND",
+            )
+            self.assertIs(kwargs["metadata"], metadata.return_value)
+        else:
+            metadata.assert_not_called()
+            self.assertNotIn("metadata", kwargs)
 
 
 if __name__ == "__main__":

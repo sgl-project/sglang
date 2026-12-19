@@ -1,5 +1,6 @@
 import torch
 
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.utils.device import async_h2d_tensor
 
 
@@ -45,19 +46,33 @@ def score_sharded_index_k(
 
     # Decode and Verify both supply one KV frontier per query. Treat each
     # query as a separate request so a page boundary cannot change causality.
+    options = dict(
+        cu_seqlens_q=torch.arange(
+            query.shape[0] + 1, dtype=torch.int32, device=query.device
+        ),
+        seqused_k=seq_lens,
+        layout_q="TND",
+        layout_k="PA_BBND",
+    )
+    if is_npu_arch35():
+        from sgl_kernel_npu.operators.indexer import lightning_indexer_v2_metadata
+
+        options["metadata"] = lightning_indexer_v2_metadata(
+            query.shape[1],
+            key.shape[2],
+            query.shape[2],
+            topk,
+            batch_size=query.shape[0],
+            **options,
+        )
     indices, scores = lightning_indexer_v2(
         query.contiguous(),
         key,
         weights.reshape(query.shape[:-1]).float().contiguous(),
         topk,
-        cu_seqlens_q=torch.arange(
-            query.shape[0] + 1, dtype=torch.int32, device=query.device
-        ),
-        seqused_k=seq_lens,
         block_table=block_table.contiguous(),
-        layout_q="TND",
-        layout_k="PA_BBND",
         return_value=1,
+        **options,
     )
     indices, scores = indices.squeeze(1), scores.squeeze(1)
     valid = (indices >= 0) & (indices < seq_lens[:, None])
