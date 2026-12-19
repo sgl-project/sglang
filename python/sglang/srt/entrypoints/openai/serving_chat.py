@@ -3246,6 +3246,13 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         if template_error is not None:
             raise ValueError(template_error)
+        if (
+            self.chat_encoding_spec in ("dsv4", "dsv41")
+            and request.messages
+            and (last := request.messages[-1]).role == "assistant"
+            and last.prefix
+        ):
+            request.continue_final_message = True
         requested_efforts = (
             request.reasoning_effort,
             (request.chat_template_kwargs or {}).get("reasoning_effort"),
