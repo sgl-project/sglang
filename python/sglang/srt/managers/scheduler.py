@@ -5613,6 +5613,14 @@ class Scheduler(
                     req, self.request_retirer
                 ):
                     break
+                running_batch.batch_is_full = len(
+                    counted_reqs
+                ) >= self.get_num_allocatable_reqs(
+                    len(running_batch.reqs),
+                    running_batch=running_batch,
+                    num_held_rows=num_held_rows,
+                    admitted_reqs=counted_reqs,
+                )
 
             if (
                 self.enable_hicache_storage

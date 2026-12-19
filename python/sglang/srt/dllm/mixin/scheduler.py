@@ -431,7 +431,10 @@ class SchedulerDllmMixin:
             running_bs = len(running_batch.reqs)
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs, num_held_rows=num_held_rows
+                running_bs,
+                running_batch=running_batch,
+                num_held_rows=num_held_rows,
+                admitted_reqs=adder.can_run_list,
             ):
                 running_batch.batch_is_full = True
 
@@ -441,6 +444,14 @@ class SchedulerDllmMixin:
                     req, self.request_retirer
                 ):
                     break
+                running_batch.batch_is_full = len(
+                    adder.can_run_list
+                ) >= self.get_num_allocatable_reqs(
+                    len(running_batch.reqs),
+                    running_batch=running_batch,
+                    num_held_rows=num_held_rows,
+                    admitted_reqs=adder.can_run_list,
+                )
 
             # Prepare and add request
             req.init_next_round_input(self.tree_cache)
