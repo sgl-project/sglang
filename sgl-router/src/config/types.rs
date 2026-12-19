@@ -587,9 +587,9 @@ pub struct CacheAwareConfig {
     pub prefix_provider: CachePrefixProvider,
     /// External Indexer configuration when `prefix_provider = indexer`.
     pub kv_indexer_endpoint: Option<KvIndexerEndpointConfig>,
-    /// Deadline for peer bootstrap, validated by `Config::validate`. Only
-    /// meaningful when a peer selector is set; see
-    /// [`K8sDiscoveryConfig::peer_selector`].
+    /// Router peers resolved independently of the worker discovery backend.
+    pub peer_dns_host: Option<String>,
+    /// Deadline for peer bootstrap, validated by `Config::validate`.
     pub bootstrap_timeout_ms: u64,
     /// Upper bound on the per-fetch timeout derived from `bootstrap_timeout_ms`;
     /// see `snapshot_fetch_timeout`. Validated by `Config::validate`.
@@ -620,6 +620,7 @@ impl Default for CacheAwareConfig {
         Self {
             prefix_provider: CachePrefixProvider::default(),
             kv_indexer_endpoint: None,
+            peer_dns_host: None,
             bootstrap_timeout_ms: DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
             bootstrap_fetch_timeout_cap_ms: DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
             bootstrap_seed_required: false,
@@ -897,7 +898,6 @@ pub enum DiscoveryBackend {
 
 impl DiscoveryBackend {
     /// The peer-bootstrap selector, which only the Kubernetes backend carries.
-    /// `Some` is what enables peer bootstrap.
     pub fn peer_selector(&self) -> Option<&str> {
         match self {
             Self::K8s(k) => k.peer_selector.as_deref(),
@@ -931,7 +931,7 @@ pub struct K8sDiscoveryConfig {
     /// replica cold; `kubernetes.io/service-name=<router-service>` is the
     /// unambiguous choice.
     ///
-    /// `None` disables peer bootstrap. Scoped to the same namespace as
+    /// Scoped to the same namespace as
     /// `namespace` (so an empty `namespace` means every namespace), which is
     /// why this lives here rather than on [`crate::config::CacheAwareConfig`].
     ///

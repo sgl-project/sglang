@@ -161,7 +161,7 @@ engine's [native gRPC](#native-grpc) API.
 | Routing | `--policy`, `--bucket-config`, `--affinity-*`, `--session-id-header` |
 | Admission | `--max-inflight-requests`, `--max-waiting-requests`, `--max-pending-prefill-tokens`, `--max-running-usage`, `--max-kv-usage` |
 | Reliability | `--retry-max-attempts`, `--request-timeout-secs`, `--stale-request-timeout-secs` |
-| KV signals | `--cache-prefix-provider`, `--kv-indexer-endpoint`, `--kv-peer-selector` |
+| KV signals | `--cache-prefix-provider`, `--kv-indexer-endpoint`, `--kv-peer-selector`, `--kv-peer-dns-host` |
 
 This README and [ARCHITECTURE.md](ARCHITECTURE.md) describe the default
 routing path. `--chat-routing legacy` keeps the previous one, with its
@@ -379,10 +379,11 @@ unset fields inherit the CLI flags. See
 - **Pending prefixes**: `--cache-pending-prefix-ttl-ms` keeps bursts that share
   a cold prefix on one worker until its KV events arrive; see
   [pending prefixes](REFERENCE.md#pending-prefixes).
-- **Peer bootstrap (Kubernetes)**: `--kv-peer-selector
-  kubernetes.io/service-name=<router-service>` makes a new replica copy the KV
-  tree from a sibling before `/readyz` passes; see
-  [peer bootstrap](REFERENCE.md#peer-bootstrap-kubernetes).
+- **Peer bootstrap (Kubernetes)** lets new replicas copy a sibling's KV index
+  before serving traffic. Use `--kv-peer-dns-host <headless-router-service>`
+  without Kubernetes API access, or `--kv-peer-selector
+  kubernetes.io/service-name=<router-service>` with EndpointSlice discovery.
+  See [peer bootstrap](REFERENCE.md#peer-bootstrap-kubernetes).
 - **LoRA cache identity**: with workers that publish `BlockStored.lora_name`,
   prefix matches are kept per adapter; see
   [LoRA cache identity](REFERENCE.md#lora-cache-identity).

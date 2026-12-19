@@ -295,8 +295,7 @@ pub struct DiscoveryArgs {
     /// Label selector matching the EndpointSlices of this router's OWN Service
     /// (the Service's labels, not the pods'), so a booting replica can find
     /// siblings to pull a cache-aware tree snapshot from, e.g.
-    /// `kubernetes.io/service-name=sgl-router`. Unset disables peer bootstrap
-    /// and every replica starts cold.
+    /// `kubernetes.io/service-name=sgl-router`. Conflicts with --kv-peer-dns-host.
     #[arg(long)]
     pub kv_peer_selector: Option<String>,
     /// EndpointSlice label key whose value is a worker's PD version group; a
@@ -467,13 +466,19 @@ pub struct CacheArgs {
     #[arg(long)]
     pub kv_indexer_query_max_inflight: Option<usize>,
 
-    /// Peer-bootstrap deadline in milliseconds. Requires --kv-peer-selector.
+    /// DNS name of a headless Service for sibling routers listening on --port.
+    /// Enables KV snapshot bootstrap without Kubernetes API access. Independent
+    /// of worker discovery. Conflicts with --kv-peer-selector.
+    #[arg(long)]
+    pub kv_peer_dns_host: Option<String>,
+
+    /// Peer-bootstrap deadline in milliseconds. Requires peer discovery.
     /// Defaults to 600000 (10 minutes).
     #[arg(long)]
     pub kv_bootstrap_timeout_ms: Option<u64>,
 
     /// Cap on one peer-snapshot fetch in milliseconds; raise it when one
-    /// snapshot transfer + decode outgrows it. Requires --kv-peer-selector.
+    /// snapshot transfer + decode outgrows it. Requires peer discovery.
     /// Defaults to 300000; at least 30000.
     #[arg(long)]
     pub kv_bootstrap_fetch_timeout_cap_ms: Option<u64>,
@@ -481,7 +486,7 @@ pub struct CacheArgs {
     /// Hold `/readyz` at 503 when siblings were found but their tree could not
     /// be pulled. The hold is bounded at max(3x --kv-bootstrap-timeout-ms,
     /// 60s) and nothing re-sweeps during it, so it delays a failed seed's
-    /// replica rather than keeping it out for good. Requires --kv-peer-selector.
+    /// replica rather than keeping it out for good. Requires peer discovery.
     #[arg(long)]
     pub kv_bootstrap_seed_required: bool,
 
@@ -691,24 +696,29 @@ impl Cli {
         let kv_bootstrap_timeout_ms = self.cache.kv_bootstrap_timeout_ms;
         let kv_bootstrap_fetch_timeout_cap_ms = self.cache.kv_bootstrap_fetch_timeout_cap_ms;
         let kv_bootstrap_seed_required = self.cache.kv_bootstrap_seed_required;
+        let peer_flag = match (
+            discovery.peer_selector(),
+            self.cache.kv_peer_dns_host.as_deref(),
+        ) {
+            (Some(_), Some(_)) => bail!("--kv-peer-dns-host conflicts with --kv-peer-selector"),
+            (Some(_), None) => Some("--kv-peer-selector"),
+            (None, Some(_)) => Some("--kv-peer-dns-host"),
+            (None, None) => None,
+        };
         let cache_aware = self.cache.into_config(self.routing.policy)?;
-        // Peer bootstrap grafts into this router's own radix tree, so it needs
-        // cache-aware over a local tree; checked here because it spans groups.
-        let has_peer_selector = discovery.peer_selector().is_some();
         ensure!(
-            has_peer_selector
+            peer_flag.is_some()
                 || (kv_bootstrap_timeout_ms.is_none()
                     && kv_bootstrap_fetch_timeout_cap_ms.is_none()
                     && !kv_bootstrap_seed_required),
             "--kv-bootstrap-timeout-ms / --kv-bootstrap-fetch-timeout-cap-ms / \
-             --kv-bootstrap-seed-required require --kv-peer-selector, which is \
-             what enables peer bootstrap"
+             --kv-bootstrap-seed-required require --kv-peer-selector or --kv-peer-dns-host"
         );
-        if has_peer_selector {
+        if let Some(flag) = peer_flag {
             match cache_aware.as_ref().map(|c| c.prefix_provider) {
-                None => bail!("--kv-peer-selector requires --policy cache_aware"),
+                None => bail!("{flag} requires --policy cache_aware"),
                 Some(p) if p != CachePrefixProvider::RadixTree => bail!(
-                    "--kv-peer-selector requires --cache-prefix-provider radix_tree \
+                    "{flag} requires --cache-prefix-provider radix_tree \
                      (there is no local tree to bootstrap when an external Indexer is \
                      the prefix source)"
                 ),
@@ -1095,6 +1105,7 @@ impl CacheArgs {
         Ok(Some(CacheAwareConfig {
             prefix_provider: cache_prefix_provider,
             kv_indexer_endpoint,
+            peer_dns_host: self.kv_peer_dns_host,
             bootstrap_timeout_ms: self
                 .kv_bootstrap_timeout_ms
                 .unwrap_or(DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS),
@@ -1826,7 +1837,7 @@ mod tests {
 
     // ---- peer bootstrap ----
 
-    /// k8s discovery + cache-aware, the base every peer-bootstrap config needs.
+    /// Kubernetes worker discovery with the local cache-aware tree.
     fn peer_cfg(extra: &[&str]) -> Result<Config> {
         let mut args = vec![
             "--service-discovery",
@@ -1844,6 +1855,84 @@ mod tests {
         let mut args = vec!["--kv-peer-selector", "app=sgl-router"];
         args.extend_from_slice(extra);
         peer_cfg(&args).unwrap().model.cache_aware.unwrap()
+    }
+
+    #[test]
+    fn dns_peers_accept_static_workers_and_bootstrap_options() {
+        let config = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://worker:8000",
+            "--policy",
+            "cache_aware",
+            "--kv-peer-dns-host",
+            "routers.prod.svc.cluster.local",
+            "--kv-bootstrap-timeout-ms",
+            "12000",
+            "--kv-bootstrap-seed-required",
+        ]))
+        .unwrap();
+        assert!(matches!(config.discovery, DiscoveryBackend::StaticUrls(_)));
+        let cache = config.model.cache_aware.unwrap();
+        assert_eq!(
+            cache.peer_dns_host.as_deref(),
+            Some("routers.prod.svc.cluster.local")
+        );
+        assert_eq!(cache.bootstrap_timeout_ms, 12000);
+        assert!(cache.bootstrap_seed_required);
+    }
+
+    #[test]
+    fn dns_peers_require_one_peer_source_and_a_local_tree() {
+        let err = peer_cfg(&[
+            "--kv-peer-dns-host",
+            "routers",
+            "--kv-peer-selector",
+            "app=routers",
+        ])
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("conflicts with --kv-peer-selector"));
+        let err = peer_cfg(&[
+            "--kv-peer-dns-host",
+            "routers",
+            "--cache-prefix-provider",
+            "indexer",
+            "--kv-indexer-endpoint",
+            "http://indexer:50051",
+        ])
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("--cache-prefix-provider radix_tree"));
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://worker:8000",
+            "--kv-peer-dns-host",
+            "routers",
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("--policy cache_aware"));
+    }
+
+    #[test]
+    fn dns_peers_require_a_bare_host() {
+        for invalid in [
+            "",
+            " ",
+            "http://routers",
+            "routers:8090",
+            "routers/path",
+            "a..b",
+            "-routers",
+            "routers-",
+            &"a".repeat(64),
+        ] {
+            let err = peer_cfg(&[&format!("--kv-peer-dns-host={invalid}")]).unwrap_err();
+            assert!(err.to_string().contains("--kv-peer-dns-host"), "{err}");
+        }
+        let config = peer_cfg(&["--kv-peer-dns-host", "routers.svc.cluster.local."]).unwrap();
+        assert!(matches!(config.discovery, DiscoveryBackend::K8s(_)));
     }
 
     #[test]

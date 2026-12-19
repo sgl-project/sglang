@@ -309,18 +309,18 @@ fn start_engine_state_monitor(config: &Config, use_external_indexer: bool) -> Ar
         // External indexing still needs worker hash metadata and engine load, but no local KV tree.
         return KvEventIndex::new_metadata_only_with_http_and_oracle(http, BlockSizeOracle::new());
     }
-    // Only a peer selector enables bootstrap; without one the tracker is
-    // pre-settled and `/readyz` never waits on it.
-    let bootstrap = Arc::new(
-        match (&config.model.cache_aware, config.discovery.peer_selector()) {
-            (Some(cache), Some(_)) => BootstrapTracker::new_with_opts(
+    // Without a peer source the tracker is pre-settled and /readyz never waits on it.
+    let has_selector = config.discovery.peer_selector().is_some();
+    let bootstrap = Arc::new(match &config.model.cache_aware {
+        Some(cache) if has_selector || cache.peer_dns_host.is_some() => {
+            BootstrapTracker::new_with_opts(
                 Duration::from_millis(cache.bootstrap_timeout_ms),
                 Duration::from_millis(cache.bootstrap_fetch_timeout_cap_ms),
                 cache.bootstrap_seed_required,
-            ),
-            _ => BootstrapTracker::disabled(),
-        },
-    );
+            )
+        }
+        _ => BootstrapTracker::disabled(),
+    });
     KvEventIndex::new_with_bootstrap(http, BlockSizeOracle::new(), bootstrap)
 }
 
@@ -338,22 +338,31 @@ fn start_local_inflight_tracker(
     (local_inflight_requests, inflight_cleanup)
 }
 
-/// Watch the EndpointSlices of this router's own Service to keep the peer
-/// registry current.
-///
-/// A no-op unless a peer selector is set and this router maintains its own tree
-/// (no external Indexer). The CLI already rejects that combination; this keeps
-/// the invariant local.
+/// Keep the snapshot peer set current, independently of worker membership.
 async fn start_peer_watch(config: &Config, engine_state: &Arc<KvEventIndex>) {
+    if engine_state.snapshot_source().is_none() {
+        return;
+    }
+    if let Some(host) = config
+        .model
+        .cache_aware
+        .as_ref()
+        .and_then(|cache| cache.peer_dns_host.as_ref())
+    {
+        sgl_router::discovery::peer_dns::spawn(
+            host.clone(),
+            &config.server.host,
+            config.server.port,
+            engine_state.peers(),
+        );
+        return;
+    }
     let DiscoveryBackend::K8s(k8s) = &config.discovery else {
         return;
     };
     let Some(selector) = k8s.peer_selector.as_ref() else {
         return;
     };
-    if engine_state.snapshot_source().is_none() {
-        return;
-    }
     let family = sgl_router::discovery::k8s::peer_address_family(&config.server.host);
     // Non-fatal: routing does not depend on peer discovery.
     if let Err(e) = sgl_router::discovery::k8s::spawn_peer_watch(
