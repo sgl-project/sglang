@@ -771,9 +771,6 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
     return getattr(get_dsa_config(config), "index_kpool_compress", False)
 
 
-REQUANTIZATION_METHODS = ["quark_mxfp4"]
-
-
 def get_num_indexer_layers(config) -> int:
     """Layer count for the global indexer-topk capturer's host buffer.
 
@@ -2584,7 +2581,10 @@ class ModelConfig:
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
-        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+        from sglang.srt.layers.quantization import (
+            QUANTIZATION_METHODS,
+            get_quantization_capabilities,
+        )
 
         supported_quantization = [*QUANTIZATION_METHODS]
         rocm_supported_quantization = [
@@ -2613,6 +2613,7 @@ class ModelConfig:
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
+            "nvfp4",
             "nvfp4_online",
             "gptq_marlin_24",
             "gptq_marlin",
@@ -2634,11 +2635,8 @@ class ModelConfig:
         ]
         compatible_quantization_methods = {
             "modelopt_fp8": ["modelopt"],
-            # Keep explicit or inherited modelopt_fp4 for literal FP8 checkpoints
-            # so eligible MoE experts are requantized online.
-            "modelopt_fp4": ["modelopt", "fp8"],
+            "modelopt_fp4": ["modelopt"],
             "modelopt_mixed": ["modelopt"],
-            "nvfp4_online": ["fp8", "modelopt_fp8"],
             # Resolved by the MiniMax override from the MoE fields.
             "minimax_m3_nvfp4": ["mxfp8"],
             "petit_nvfp4": ["modelopt"],
@@ -2650,6 +2648,12 @@ class ModelConfig:
         }
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
+
+        caps = (
+            get_quantization_capabilities(self.quantization)
+            if self.quantization in QUANTIZATION_METHODS
+            else None
+        )
 
         # Parse quantization method from the HF and ModelSlim model config, if available.
         # Only one function should return config, other should return None.
@@ -2675,37 +2679,56 @@ class ModelConfig:
 
             # ModelOpt FP4 and mixed checkpoints can quantize only the target
             # model; an embedded MTP draft may stay unquantized, so an explicit
-            # nvfp4_online opt-in for the draft wins over checkpoint detection.
+            # nvfp4 / nvfp4_online opt-in for the draft wins over checkpoint detection.
             # The online loader rejects already-packed weights at load time.
             preserve_online_draft_quantization = (
                 self.is_draft_model
-                and self.quantization == "nvfp4_online"
+                and self.quantization in ("nvfp4", "nvfp4_online")
                 and quant_method in ("modelopt_fp4", "modelopt_mixed")
             )
-            # An explicit online-requantization request (e.g. quark_mxfp4 on top
-            # of an NVFP4/mixed checkpoint) must not be overridden back to the
-            # source format
-            if self.quantization not in REQUANTIZATION_METHODS:
+            # An explicit online-only requantization request (e.g. quark_mxfp4
+            # or nvfp4 on top of a quantized checkpoint) must not be overridden
+            # back to the source format.
+            is_online_only_requant = (
+                caps is not None
+                and not caps.supports_offline
+                and bool(caps.requantization_sources)
+            )
+            if not is_online_only_requant and not preserve_online_draft_quantization:
                 # Detect which checkpoint is it
-                if not preserve_online_draft_quantization:
-                    for _, method in QUANTIZATION_METHODS.items():
-                        quantization_override = method.override_quantization_method(
-                            quant_cfg, self.quantization
+                for _, method in QUANTIZATION_METHODS.items():
+                    quantization_override = method.override_quantization_method(
+                        quant_cfg, self.quantization
+                    )
+                    if quantization_override:
+                        quant_method = quantization_override
+                        self.quantization = quantization_override
+                        caps = (
+                            get_quantization_capabilities(self.quantization)
+                            if self.quantization in QUANTIZATION_METHODS
+                            else None
                         )
-                        if quantization_override:
-                            quant_method = quantization_override
-                            self.quantization = quantization_override
-                            break
+                        break
 
             # Verify quantization configurations.
             if self.quantization is None:
                 self.quantization = quant_method
             elif self.quantization != quant_method:
+                is_requant = caps is not None and caps.supports_requantization_from(
+                    quant_method
+                )
+                fp8_only_requant = bool(caps and caps.requantization_sources) and (
+                    caps.requantization_sources <= {"fp8", "modelopt_fp8"}
+                )
                 # Check if the CLI-specified quantization is compatible with HF config's quant_method
-                is_compatible = preserve_online_draft_quantization or (
-                    self.quantization in compatible_quantization_methods
-                    and quant_method
-                    in compatible_quantization_methods[self.quantization]
+                is_compatible = (
+                    preserve_online_draft_quantization
+                    or (
+                        self.quantization in compatible_quantization_methods
+                        and quant_method
+                        in compatible_quantization_methods[self.quantization]
+                    )
+                    or (is_requant and fp8_only_requant)
                 )
                 if is_compatible:
                     # Keep the CLI-specified quantization (e.g., modelopt_fp4) even if
@@ -2716,7 +2739,7 @@ class ModelConfig:
                     )
                 elif self.is_draft_model and not (
                     self.is_draft_quantization_explicit
-                    and self.quantization in REQUANTIZATION_METHODS
+                    and is_requant
                     and is_hip()
                     and is_qwen3_5_mtp_draft(self.hf_config)
                 ):
@@ -2730,7 +2753,7 @@ class ModelConfig:
                         f"Using draft model's detected quantization: {quant_method}"
                     )
                     self.quantization = quant_method
-                elif self.quantization in REQUANTIZATION_METHODS:
+                elif is_requant:
                     logger.info_once(
                         f"Requantizing from quant_method='{quant_method}' to the requested online quantization='{self.quantization}'. Beware that requantization may incur a loss in accuracy, the requantized model should be re-validated/re-evaluated. More details at https://docs.sglang.io/advanced_features/quantization.html#online-quantization."
                     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
 
 import torch
@@ -13,6 +14,7 @@ from torch import nn
 from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
     from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo
     from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
@@ -160,6 +162,18 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         )
 
 
+@dataclass(frozen=True)
+class QuantizationModeCapabilities:
+    """Mode capabilities for a quantization method registration."""
+
+    supports_offline: bool = True
+    supports_online: bool = False
+    requantization_sources: frozenset[str] = frozenset()
+
+    def supports_requantization_from(self, source_format: str) -> bool:
+        return source_format.lower() in self.requantization_sources
+
+
 class QuantizationConfig(ABC):
     """Base class for quantization configs."""
 
@@ -208,10 +222,31 @@ class QuantizationConfig(ABC):
         raise NotImplementedError()
 
     @classmethod
+    def get_mode_capabilities(
+        cls, method: Optional[str] = None
+    ) -> QuantizationModeCapabilities:
+        """Declare offline, online, and requantization mode capabilities."""
+        return QuantizationModeCapabilities()
+
+    @classmethod
     @abstractmethod
     def from_config(cls, config: Dict[str, Any]) -> QuantizationConfig:
         """Create a config class from the model's quantization config."""
         raise NotImplementedError()
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> QuantizationConfig:
+        """Create a config class for runtime weight quantization or online requantization."""
+        raise NotImplementedError(
+            f"{cls.__name__} does not support online weight quantization for method {method!r}."
+        )
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:
@@ -231,13 +266,19 @@ class QuantizationConfig(ABC):
         if hf_quant_config is None:
             return None
 
-        # If the user explicitly requested an online requantization (e.g.
+        # If the user explicitly requested an online-only requantization (e.g.
         # quark_mxfp4 on top of an NVFP4 checkpoint), do not override it back
         # to the source format.
-        from sglang.srt.configs.model_config import REQUANTIZATION_METHODS
+        if user_quant is not None:
+            from sglang.srt.layers.quantization import (
+                QUANTIZATION_METHODS,
+                get_quantization_capabilities,
+            )
 
-        if user_quant == "nvfp4_online" or user_quant in REQUANTIZATION_METHODS:
-            return None
+            if user_quant in QUANTIZATION_METHODS:
+                caps = get_quantization_capabilities(user_quant)
+                if not caps.supports_offline and caps.requantization_sources:
+                    return None
 
         # Check if this is a ModelOpt config
         quant_algo = hf_quant_config.get("quant_algo", "").upper()
