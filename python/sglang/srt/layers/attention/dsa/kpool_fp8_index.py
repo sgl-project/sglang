@@ -1500,8 +1500,10 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
             tl.float32
         )
         new_m = tl.maximum(m, score)
-        rescale = tl.exp(m - new_m)
-        prob = tl.exp(score - new_m)
+        # Guard -inf - -inf = NaN: a leading -inf score must contribute
+        # prob 0 without poisoning denom/acc for later finite slots.
+        rescale = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
+        prob = tl.where(score == -float("inf"), 0.0, tl.exp(score - new_m))
         denom = denom * rescale + prob
         acc = acc * rescale + k * prob
         m = new_m
@@ -1834,8 +1836,11 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                     other=0.0,
                 ).to(tl.float32)
                 new_m = tl.maximum(m, score)
-                rescale = tl.exp(m - new_m)
-                prob = tl.exp(score - new_m)
+                # Guard -inf - -inf = NaN (see assemble kernel above).
+                rescale = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
+                prob = tl.where(
+                    score == -float("inf"), 0.0, tl.exp(score - new_m)
+                )
                 denom = denom * rescale + prob
                 acc = acc * rescale + k_ld * prob
                 m = new_m
