@@ -77,7 +77,6 @@ class TestDPSpecPrefillCoordinationMixed(CustomTestCase):
                     "--cuda-graph-max-bs-decode",
                     "4",
                     "--disable-prefill-cuda-graph",
-                    "--enable-mixed-chunk",
                     "--chunked-prefill-size",
                     "16384",
                 ],
