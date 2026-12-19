@@ -578,6 +578,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_platform,
     get_serving,
     publish,
 )
@@ -2618,7 +2619,11 @@ def _is_vlm_warmup_model(model_info: dict) -> bool:
         bool(model_info.get("has_image_understanding", False))
         and not get_disagg().language_only
         and not get_disagg().language_model_only
-        and not get_exec().features.enable_encoder_swa_bounded_replay
+        # Encoder SWA replay accepts image requests on CUDA only.
+        and (
+            not get_exec().features.enable_encoder_swa_bounded_replay
+            or get_platform().is_cuda
+        )
         and not is_mps()
     )
 
