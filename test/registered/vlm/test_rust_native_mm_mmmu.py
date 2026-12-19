@@ -141,7 +141,7 @@ class TestRustMmMMMU(CustomTestCase):
         # Guard the path under test: if the model ever drops off
         # RUST_MM_FAMILIES, launch fails and this names why.
         self.assertIn(
-            "Rust MM pipeline enabled",
+            "the Rust MM pipeline serves",
             self._read_server_log(),
             "rust server did not enable the Rust MM pipeline for "
             f"{MODEL}; this test must exercise the Rust path",

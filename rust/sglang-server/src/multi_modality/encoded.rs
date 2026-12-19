@@ -31,13 +31,11 @@ pub struct MmTokenIds {
     pub audio_end_id: Option<i64>,
 }
 
-/// A processor-owned per-item attribute: a scalar (a clip index, a count) or
-/// a short list (a `[t, h, w]` grid).
+/// A processor-owned per-item attribute: a scalar (a clip index, a count).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum MmMetaValue {
     Int(i64),
-    Ints(Vec<i64>),
 }
 
 /// The element type of a feature tensor.
@@ -354,11 +352,14 @@ mod tests {
             identity: None,
             descriptor_identity: None,
             offsets: vec![(1, 4)],
-            model_specific_data: BTreeMap::from([(
+            model_specific_data: BTreeMap::new(),
+            auxiliary_tensors: BTreeMap::from([(
                 "image_grid_thw".into(),
-                MmMetaValue::Ints(vec![1, 2, 2]),
+                Tensor {
+                    shape: vec![1, 3],
+                    data: TensorData::I64(vec![1, 2, 2]),
+                },
             )]),
-            auxiliary_tensors: BTreeMap::new(),
         }
     }
 
@@ -380,8 +381,10 @@ mod tests {
         assert_ne!(original, changed.hash_identity().unwrap());
         let mut changed = item();
         changed
-            .model_specific_data
-            .insert("image_grid_thw".into(), MmMetaValue::Ints(vec![1, 1, 4]));
+            .auxiliary_tensors
+            .get_mut("image_grid_thw")
+            .unwrap()
+            .data = TensorData::I64(vec![1, 1, 4]);
         assert_ne!(original, changed.hash_identity().unwrap());
         let mut changed = item();
         // Same bytes and shape, but a different element type.

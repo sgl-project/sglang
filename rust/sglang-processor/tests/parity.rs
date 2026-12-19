@@ -139,8 +139,7 @@ fn check_case(
     let Some(tokenizers) = tokenizers else {
         return Ok(());
     };
-    let ids = match encoder
-        .and_then(|encoder| encoder.encode_request(case["request"].clone(), &defaults))
+    let ids = match encoder.and_then(|encoder| encoder.encode_request(&case["request"], &defaults))
     {
         Some(ids) => ids.map_err(|error| error.to_string())?,
         None => encode(tokenizers, &prompt, &prefix, bos),

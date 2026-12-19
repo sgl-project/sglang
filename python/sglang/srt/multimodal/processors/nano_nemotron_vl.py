@@ -83,6 +83,16 @@ def _resolve_video_sizing(*, hf_config, hf_processor) -> tuple[int, bool]:
     )
 
 
+def _resolve_video_sampling(*, hf_config) -> tuple[float, int]:
+    # hf_config has these only when config.json or --json-model-override-args sets them.
+    desired_fps = getattr(hf_config, "desired_fps", None)
+    max_frames = getattr(hf_config, "max_frames", None)
+    return (
+        DESIRED_FPS if desired_fps is None else desired_fps,
+        MAX_FRAMES if max_frames is None else max_frames,
+    )
+
+
 def _create_visual_items(
     *,
     create_data_items,
@@ -212,10 +222,7 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         self.video_target_num_patches, self.video_maintain_aspect_ratio = (
             _resolve_video_sizing(hf_config=hf_config, hf_processor=self._processor)
         )
-        desired_fps = getattr(hf_config, "desired_fps", None)
-        max_frames = getattr(hf_config, "max_frames", None)
-        self.desired_fps = DESIRED_FPS if desired_fps is None else desired_fps
-        self.max_frames = MAX_FRAMES if max_frames is None else max_frames
+        self.desired_fps, self.max_frames = _resolve_video_sampling(hf_config=hf_config)
 
         self.max_model_len = get_model().context_length or 8192
 
