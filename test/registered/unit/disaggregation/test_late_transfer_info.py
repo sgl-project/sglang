@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import TransferInfo as NixlTransferInfo
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.utils import pp_local_result_key
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
@@ -225,6 +226,35 @@ class TestLateTransferInfo(CustomTestCase):
                     self.assertEqual(mgr.request_status[105], KVPoll.WaitingForInput)
                     self.assertEqual(mgr.transfer_infos[105]["peer-0"], info)
                     self.assertEqual(mgr.req_to_decode_prefix_len[105], 8)
+
+        with self.subTest(
+            scenario="mooncake _on_transfer populates pp_local_result_key before WaitingForInput"
+        ):
+            spec = self._backend_specs()[0]
+            mgr = self._make_manager(spec.manager_class)
+            mgr.pp_rank = 0
+            mgr.pp_size = 2
+            mgr.pp_local_result_last_stage_layers = range(4, 8)
+            mgr.decode_kv_args_table = {
+                "peer-0": SimpleNamespace(dst_kv_layer_ids=[0, 1, 2, 3, 4, 5, 6, 7])
+            }
+            order = []
+
+            class _RecordingStatus(dict):
+                def __setitem__(self, key, value):
+                    order.append((key, value))
+                    super().__setitem__(key, value)
+
+            mgr.request_status = _RecordingStatus()
+            mgr._on_transfer(self._make_info(spec, 106))
+
+            self.assertEqual(
+                order,
+                [
+                    (pp_local_result_key(106), 1),
+                    (106, KVPoll.WaitingForInput),
+                ],
+            )
 
         with self.subTest(scenario="closed room tombstones are bounded LRU"):
             mgr = self._make_manager(CommonKVManager)
