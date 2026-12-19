@@ -324,7 +324,10 @@ class Schedule(msgspec.Struct):
                 "prefilled (while decode exists), then until every rank has prefill "
                 "work and the group's pending tokens fill --prefill-delayer-fill-ratio "
                 "of the chunk, bounded by stall / TTFT / KV-pressure releases. "
-                "In coalesce mode the delayer owns --prefill-decode-interval."
+                "In coalesce mode the delayer owns --prefill-decode-interval. "
+                "A standalone DeepSeek V4.1 CP4 prefill worker can also wait for "
+                "new requests without decode work. A single request gets half "
+                "the stall budget, rounded up. This can increase time to first token."
             ),
             choices=["legacy", "coalesce"],
         ),

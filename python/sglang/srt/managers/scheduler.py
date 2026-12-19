@@ -1754,6 +1754,11 @@ class Scheduler(
                     debug_log_enabled=get_parallel().attn_tp_rank == 0,
                     chunk_tokens=self.chunked_prefill_size or self.max_prefill_tokens,
                     decode_interval=self.prefill_decode_interval,
+                    allow_standalone_prefill=(
+                        getattr(self.model_config.hf_config, "model_type", None)
+                        == "deepseek_v41"
+                        and get_parallel().attn_cp_size == 4
+                    ),
                 )
                 if self.prefill_delayer.coalesce:
                     # The delayer counts the interval from the DP-synchronized
