@@ -216,6 +216,41 @@ class TestNativeStaticCommit(CustomTestCase):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestStaticEpilogueNanBonus(CustomTestCase):
+    def test_nan_bonus_row_commits_a_vocab_id(self):
+        # simulate_fold with one simulated correct draft: requests 0 and 1 draw their
+        # bonus (temperature 0) from an all-NaN target row through the simulated-bonus
+        # select, which picks id 0 (the lowest NaN, as torch.argmax), not VOCAB.
+        device = "cuda"
+        candidates, logits, prefix_lens = (t.to(device) for t in _greedy_inputs())
+        logits[[1, STRIDE + 1]] = float("nan")
+        epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device=device,
+            tp_sync=_RecordingTpSync(),
+            simulated_num_correct_drafts=torch.tensor([1], device=device),
+            simulate_fold=True,
+        )
+        rows = candidates.numel()
+        batch = SimpleNamespace(
+            batch_size=BS,
+            input_ids=candidates.view(-1),
+            seq_lens=prefix_lens,
+            req_pool_indices=torch.arange(BS, device=device),
+            out_cache_loc=candidates.new_zeros(rows),
+            positions=candidates.new_zeros(rows),
+        )
+        out = SimpleNamespace(
+            next_token_logits=logits, hidden_states=logits.new_zeros(rows, 4)
+        )
+        epilogue._static_epilogue(out, batch)
+        bonus = epilogue.read_accept(BS).bonus_tokens.cpu()
+        self.assertEqual(bonus[:2].tolist(), [0, 0])
+        self.assertTrue(0 <= int(bonus[2]) < VOCAB)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestSimBonusSharedLength(CustomTestCase):
     def test_a_stride_0_view_of_the_shared_length_reads_like_a_full_tensor(self):
         """The simulated bonus takes the one shared length as expand(bs) of its [1]
