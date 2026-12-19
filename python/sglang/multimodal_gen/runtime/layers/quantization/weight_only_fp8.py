@@ -490,3 +490,54 @@ def _maybe_promote_fp8_weight(module: nn.Module, x_dtype: torch.dtype) -> None:
             "FP8-resident)."
         )
         _dequant_cache_logged = True
+
+
+_WEIGHT_ONLY_FP8_LINEARS = (
+    WeightOnlyFP8Linear,
+    WeightOnlyFP8ColumnParallelLinear,
+    WeightOnlyFP8RowParallelLinear,
+)
+
+
+def is_promoted_fp8_linear(module: nn.Module) -> bool:
+    """Return whether a weight-only FP8 linear currently caches a dequantized weight."""
+    return (
+        isinstance(module, _WEIGHT_ONLY_FP8_LINEARS)
+        and module.weight.dtype != FP8_WEIGHT_DTYPE
+    )
+
+
+def fp8_weight_attrs(module: nn.Module) -> dict[str, object]:
+    """Return the loader metadata originally attached to a weight-only FP8 weight."""
+    if isinstance(module, WeightOnlyFP8ColumnParallelLinear):
+        return {"output_dim": 0, "weight_loader": module.weight_loader}
+    if isinstance(module, WeightOnlyFP8RowParallelLinear):
+        return {"input_dim": 1, "weight_loader": module.weight_loader}
+    return {}
+
+
+def demote_promoted_fp8_weight(module: nn.Module) -> None:
+    """Restore a promoted weight-only FP8 linear back to an FP8 weight parameter.
+
+    Live weight updates call this once the incoming batch is validated to
+    replace ``module.weight`` so updated FP8 weights and scales load with their
+    original storage dtype and loader metadata, and re-promote on the next
+    eligible forward.
+    """
+    if not is_promoted_fp8_linear(module):
+        return
+    # match _maybe_promote_fp8_weight so the restored parameter is not an inference tensor
+    with torch.inference_mode(False), torch.no_grad():
+        restored = nn.Parameter(
+            torch.empty(
+                module.weight.shape,
+                dtype=FP8_WEIGHT_DTYPE,
+                device=module.weight.device,
+            ),
+            requires_grad=False,
+        )
+    attrs = fp8_weight_attrs(module)
+    if attrs:
+        set_weight_attrs(restored, attrs)
+    module.weight = restored
+    module._fp8_dequant_decided = False
