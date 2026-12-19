@@ -851,6 +851,190 @@ class TestCPInterleaveStrategy(CustomTestCase):
         self.assertTrue(torch.equal(full_k_nope, full_latent[:, :3].unsqueeze(1)))
         self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
 
+    def test_interleave_gather_kv_cache_many_packs_mixed_dtypes_in_one_collective(self):
+        cp_size = 4
+        for total_tokens in (16, 13, 3):
+            with self.subTest(total_tokens=total_tokens):
+                swa_kv = torch.arange(total_tokens * 6, dtype=torch.bfloat16).view(
+                    total_tokens, 6
+                )
+                proj_kv = (
+                    torch.arange(total_tokens * 4, dtype=torch.float32).view(
+                        total_tokens, 4
+                    )
+                    + 0.25
+                )
+                proj_score = (
+                    torch.arange(total_tokens * 2, dtype=torch.float32).view(
+                        total_tokens, 2
+                    )
+                    - 1.5
+                )
+                metas, swa_shards = self._rank_tensors(
+                    swa_kv,
+                    cp_size=cp_size,
+                    seq_lens=[total_tokens],
+                    extend_seq_lens=[total_tokens],
+                )
+                _, kv_shards = self._rank_tensors(
+                    proj_kv,
+                    cp_size=cp_size,
+                    seq_lens=[total_tokens],
+                    extend_seq_lens=[total_tokens],
+                )
+                _, score_shards = self._rank_tensors(
+                    proj_score,
+                    cp_size=cp_size,
+                    seq_lens=[total_tokens],
+                    extend_seq_lens=[total_tokens],
+                )
+                packed_rank_tensors = []
+                for rank in range(cp_size):
+                    phys = max(metas[rank].per_rank_actual_token)
+                    logical = (
+                        metas[rank].per_rank_logical_token
+                        or metas[rank].per_rank_actual_token
+                    )[rank]
+                    buf = torch.zeros((phys, 6 + 8 + 4), dtype=torch.bfloat16)
+                    if logical:
+                        buf[:logical, :6] = swa_shards[rank][:logical]
+                        buf[:logical, 6:14] = (
+                            kv_shards[rank][:logical].contiguous().view(torch.bfloat16)
+                        )
+                        buf[:logical, 14:18] = (
+                            score_shards[rank][:logical]
+                            .contiguous()
+                            .view(torch.bfloat16)
+                        )
+                    packed_rank_tensors.append(buf)
+
+                for rank in range(cp_size):
+                    fb = self._forward_batch(metas[rank], [total_tokens])
+                    pad_extra = 2
+                    local_parts = [
+                        torch.cat(
+                            [
+                                swa_shards[rank],
+                                torch.zeros((pad_extra, 6), dtype=torch.bfloat16),
+                            ],
+                            dim=0,
+                        ),
+                        torch.cat(
+                            [
+                                kv_shards[rank],
+                                torch.zeros((pad_extra, 4), dtype=torch.float32),
+                            ],
+                            dim=0,
+                        ),
+                        torch.cat(
+                            [
+                                score_shards[rank],
+                                torch.zeros((pad_extra, 2), dtype=torch.float32),
+                            ],
+                            dim=0,
+                        ),
+                    ]
+                    calls = 0
+
+                    def single_all_gather(output, input_tensor):
+                        nonlocal calls
+                        calls += 1
+                        output.copy_(torch.cat(packed_rank_tensors, dim=0))
+
+                    with (
+                        get_parallel().override(
+                            attn_cp_rank=rank,
+                            attn_cp_size=cp_size,
+                            attn_cp_group=object(),
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.use_symmetric_memory",
+                            return_value=torch.no_grad(),
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.is_allocation_symmetric",
+                            return_value=False,
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.attn_cp_all_gather_into_tensor",
+                            side_effect=single_all_gather,
+                        ),
+                    ):
+                        out_swa, out_kv, out_score = InterleaveCPStrategy(
+                            cp_size=cp_size
+                        ).gather_kv_cache_many(local_parts, fb, stream=None)
+
+                    self.assertEqual(calls, 1)
+                    self.assertEqual(out_swa.dtype, torch.bfloat16)
+                    self.assertEqual(out_kv.dtype, torch.float32)
+                    self.assertEqual(out_score.dtype, torch.float32)
+                    self.assertTrue(
+                        out_swa.is_contiguous()
+                        and out_kv.is_contiguous()
+                        and out_score.is_contiguous()
+                    )
+                    self.assertTrue(torch.equal(out_swa, swa_kv))
+                    self.assertTrue(torch.equal(out_kv, proj_kv))
+                    self.assertTrue(torch.equal(out_score, proj_score))
+
+    def test_interleave_fast_shard_and_global_order_skip_arange_across_uneven_lengths(
+        self,
+    ):
+        from sglang.srt.layers.cp.interleave import (
+            InterleaveContextParallelMetadata,
+            interleave_global_order,
+        )
+
+        for cp_size in (4, 8):
+            for total_tokens in (0, 1, 3, 7, 8, 9, 13, 16, 25):
+                for extra_pad in (0, 2):
+                    with self.subTest(
+                        cp_size=cp_size,
+                        total_tokens=total_tokens,
+                        extra_pad=extra_pad,
+                    ):
+                        src = torch.arange(total_tokens * 6, dtype=torch.float32).view(
+                            total_tokens, 3, 2
+                        )
+                        base, rem = divmod(total_tokens, cp_size)
+                        logical = [base + int(rank < rem) for rank in range(cp_size)]
+                        phys = max(logical, default=0) + extra_pad
+                        meta = InterleaveContextParallelMetadata(
+                            per_rank_actual_token=[phys] * cp_size,
+                            max_rank_len=[phys] * cp_size,
+                            per_rank_logical_token=logical,
+                            total_seq_lens=total_tokens,
+                            bs=1,
+                        )
+                        rank_slots = []
+                        with patch.object(
+                            torch,
+                            "arange",
+                            side_effect=AssertionError("torch.arange must not run"),
+                        ):
+                            for rank in range(cp_size):
+                                with get_parallel().override(
+                                    attn_cp_rank=rank, attn_cp_size=cp_size
+                                ):
+                                    shard = InterleaveCPStrategy(
+                                        cp_size=cp_size
+                                    )._interleave_shard(src)
+                                self.assertTrue(shard.is_contiguous())
+                                self.assertEqual(shard.shape, (logical[rank], 3, 2))
+                                slot = torch.full((phys, 3, 2), -1.0)
+                                if logical[rank]:
+                                    slot[: logical[rank]] = shard
+                                rank_slots.append(slot)
+                            gathered = torch.cat(rank_slots, dim=0)
+                            reordered = interleave_global_order(
+                                gathered,
+                                meta,
+                                cp_size=cp_size,
+                                physical_rank_len=phys,
+                            )
+                        self.assertTrue(reordered.is_contiguous())
+                        self.assertTrue(torch.equal(reordered, src))
+
 
 if __name__ == "__main__":
     unittest.main()

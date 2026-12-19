@@ -117,6 +117,7 @@ from sglang.srt.layers.cp.interleave import (
 )
 from sglang.srt.layers.cp.utils import (
     cp_materialize_global_token_order,
+    cp_materialize_global_token_order_many,
     is_cp_active,
 )
 from sglang.srt.layers.dp_attention import (
@@ -1186,6 +1187,27 @@ def _copy_tensor_allowing_storage_alias(
 
 
 @dataclass
+class _CpLowRatioStepCache:
+    base_key: tuple
+    total: int
+    q_lens_cpu: List[int]
+    num_local: int
+    req_global: Optional[torch.Tensor]
+    pos_global: Optional[torch.Tensor]
+    q_lens_device: Optional[torch.Tensor] = None
+    q_lens_device_type: Optional[torch.device] = None
+    positions_ptr: Optional[int] = None
+    pos_local_i64: Optional[torch.Tensor] = None
+    seq_lens_cpu: Optional[List[int]] = None
+
+
+def _tensor_cache_token(t: Optional[torch.Tensor]) -> int:
+    if isinstance(t, torch.Tensor):
+        return t.data_ptr()
+    return id(t)
+
+
+@dataclass
 class DSV4Metadata:
     core_attn_metadata: DSV4AttnMetadata
     indexer_metadata: Optional[PagedIndexerMetadata]
@@ -1223,6 +1245,10 @@ class DSV4Metadata:
     # Built at the runner's prefill WAR boundary when the fast path is on,
     # otherwise lazily by ``_forward_prefill_sparse``.
     sparse_prefill_cache: Optional[SparsePrefillChunkCache] = None
+    # Per-step CP low-ratio request/position tensors and cached seq_lens sum,
+    # shared across low-ratio/MegaAttention breaks within one metadata scope.
+    cp_low_ratio_cache: Optional[_CpLowRatioStepCache] = None
+    seq_lens_sum_cache: Optional[int] = None
 
     # Set only on the metadata built for the late layers under bounded SWA replay.
     late_layer_tail: Optional[LateLayerTail] = None
@@ -1247,6 +1273,8 @@ class DSV4Metadata:
             self.c128_compress_metadata, src=other.c128_compress_metadata
         )
         self.sparse_prefill_cache = None
+        self.cp_low_ratio_cache = None
+        self.seq_lens_sum_cache = None
 
     def refresh_for_breakable_cuda_graph_replay_(self, static_metadata: DSV4Metadata):
         self.core_attn_metadata.refresh_for_breakable_cuda_graph_replay_(
@@ -1278,6 +1306,8 @@ class DSV4Metadata:
                 src=static_metadata.c128_compress_metadata,
             )
         self.sparse_prefill_cache = None
+        self.cp_low_ratio_cache = None
+        self.seq_lens_sum_cache = None
 
 
 @dataclass
@@ -3613,6 +3643,16 @@ class DeepseekV4AttnBackend(
 
     # ---- DeepSeek V4.1 ratio 1/2 compressor and indexer, torch bring-up path ----
 
+    def cp_low_ratio_compressor_runs(self, layer, forward_batch: ForwardBatch) -> bool:
+        return (
+            layer.compressor is not None
+            and not forward_batch.forward_mode.is_idle()
+            and not getattr(forward_batch, "encoder_swa_replay", False)
+            and layer.layer_id != getattr(self, "tail_source_kv_layer_id", None)
+            and dsa_use_prefill_cp(forward_batch)
+            and forward_batch.forward_mode.is_extend()
+        )
+
     def forward_low_ratio_sources(
         self,
         *,
@@ -3625,6 +3665,7 @@ class DeepseekV4AttnBackend(
         run_indexer: bool = True,
         index_q: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         compressor_ops: Optional[LowRatioCompressorOps] = None,
+        cp_projected: Optional[Tuple[Optional[torch.Tensor], ...]] = None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention. ``index_q`` holds the
         decode indexer's projected queries for the rows of
@@ -3645,8 +3686,10 @@ class DeepseekV4AttnBackend(
                 forward_batch=forward_batch,
                 run_compressor=run_compressor,
                 run_indexer=run_indexer,
+                cp_projected=cp_projected,
             )
             return
+        assert cp_projected is None
         hoisted_req = getattr(meta, "low_ratio_req_indices", None)
         hoisted_pos = getattr(meta, "low_ratio_pos_i64", None)
         if hoisted_pos is None:
@@ -3757,42 +3800,151 @@ class DeepseekV4AttnBackend(
         return hoisted_pos[: positions.shape[0]]
 
     def _forward_low_ratio_sources_cp(
-        self, *, layer, x, q_lora, positions, forward_batch, run_compressor, run_indexer
+        self,
+        *,
+        layer,
+        x,
+        q_lora,
+        positions,
+        forward_batch,
+        run_compressor,
+        run_indexer,
+        cp_projected: Optional[Tuple[Optional[torch.Tensor], ...]] = None,
     ) -> None:
         # Every rank writes the whole prompt's compressed state, scoring its own rows.
         cp_meta = forward_batch.attn_cp_metadata
-        total = int(cp_meta.total_seq_lens)
-        tail = self.forward_metadata.late_layer_tail
+        metadata = getattr(self, "forward_metadata", None)
+        tail = metadata.late_layer_tail if metadata is not None else None
+        req_token = _tensor_cache_token(
+            getattr(forward_batch, "req_pool_indices", None)
+        )
         if tail is not None:
-            q_lens_cpu = tail.local_lens_cpu
-            req_global, pos_global = tail.req_global, tail.pos_global
+            total = int(cp_meta.total_seq_lens)
+            base_key = ("tail", id(tail), total, req_token)
         else:
             extend_lens_cpu = _as_int_list(forward_batch.extend_seq_lens_cpu)
             # BCG gathers the capture bucket; compressed state belongs to live rows.
             total = sum(extend_lens_cpu)
-            q_lens_cpu = interleave_rows_per_request(
-                extend_lens_cpu,
-                get_parallel().attn_cp_rank,
-                get_parallel().attn_cp_size,
+            parallel = get_parallel()
+            base_key = (
+                "full",
+                tuple(extend_lens_cpu),
+                parallel.attn_cp_rank,
+                parallel.attn_cp_size,
+                req_token,
+                _tensor_cache_token(getattr(forward_batch, "positions", None)),
             )
-            req_global = token_req_indices(forward_batch, num_tokens=total)
-            pos_global = forward_batch.positions[:total].to(torch.int64)
-        num_local = sum(q_lens_cpu)
+        cache = (
+            getattr(metadata, "cp_low_ratio_cache", None)
+            if metadata is not None
+            else None
+        )
+        if cache is None or cache.base_key != base_key:
+            if tail is not None:
+                q_lens_cpu = tail.local_lens_cpu
+                req_global, pos_global = tail.req_global, tail.pos_global
+            else:
+                q_lens_cpu = interleave_rows_per_request(
+                    extend_lens_cpu,
+                    parallel.attn_cp_rank,
+                    parallel.attn_cp_size,
+                )
+                req_global = token_req_indices(forward_batch, num_tokens=total)
+                pos_src = forward_batch.positions[:total]
+                pos_global = (
+                    pos_src if pos_src.dtype == torch.int64 else pos_src.to(torch.int64)
+                )
+            num_local = sum(q_lens_cpu)
+            cache = _CpLowRatioStepCache(
+                base_key=base_key,
+                total=total,
+                q_lens_cpu=q_lens_cpu,
+                num_local=num_local,
+                req_global=req_global,
+                pos_global=pos_global,
+            )
+            if metadata is not None and hasattr(metadata, "cp_low_ratio_cache"):
+                metadata.cp_low_ratio_cache = cache
+        else:
+            q_lens_cpu = cache.q_lens_cpu
+            num_local = cache.num_local
+            req_global = cache.req_global
+            pos_global = cache.pos_global
+
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
-            self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+            if cp_projected is not None:
+                projected = tuple(
+                    value[:total] if value is not None else None
+                    for value in cp_projected
+                )
+            else:
+                # Project this rank's local shard first (~576-1152 B/tok) rather
+                # than all-gathering full hidden states (8192 B/tok) and running
+                # the replicated compressor GEMM across every CP rank's tokens.
+                stream = torch.cuda.current_stream()
+                if (
+                    getattr(layer.compressor, "use_fused_gate", False) is True
+                    and getattr(layer.compressor, "compress_ratio", None) != 1
+                ):
+                    fused_proj = layer.compressor.project_fused(x)
+                    gathered_fused = cp_materialize_global_token_order(
+                        fused_proj.contiguous(), forward_batch, stream
+                    )[:total]
+                    proj_dim = gathered_fused.shape[-1] // 2
+                    projected = (
+                        gathered_fused[..., :proj_dim],
+                        gathered_fused[..., proj_dim:],
+                    )
+                else:
+                    raw_projected = layer.compressor.project(x)
+                    parts = [
+                        value.contiguous()
+                        for value in raw_projected
+                        if value is not None
+                    ]
+                    gathered = iter(
+                        cp_materialize_global_token_order_many(
+                            parts, forward_batch, stream
+                        )
+                    )
+                    projected = tuple(
+                        next(gathered)[:total] if value is not None else None
+                        for value in raw_projected
+                    )
+            self._low_ratio_compress_torch(
+                layer, None, req_global, pos_global, projected=projected
+            )
         if run_indexer and layer.indexer is not None:
+            pos_token = _tensor_cache_token(positions)
+            if cache.pos_local_i64 is None or cache.positions_ptr != pos_token:
+                pos_slice = positions[:num_local]
+                cache.pos_local_i64 = (
+                    pos_slice
+                    if pos_slice.dtype == torch.int64
+                    else pos_slice.to(torch.int64)
+                )
+                cache.positions_ptr = pos_token
+            if cache.q_lens_device is None or cache.q_lens_device_type != x.device:
+                cache.q_lens_device = async_h2d(
+                    q_lens_cpu, dtype=torch.int32, device=x.device
+                )
+                cache.q_lens_device_type = x.device
+            if (
+                cache.seq_lens_cpu is None
+                and getattr(forward_batch, "seq_lens_cpu", None) is not None
+            ):
+                cache.seq_lens_cpu = _as_int_list(forward_batch.seq_lens_cpu)
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(
                 layer,
                 x[:num_local],
                 q_lora[:num_local],
                 None,
-                positions[:num_local].to(torch.int64),
+                cache.pos_local_i64,
                 forward_batch,
                 rows_per_request=q_lens_cpu,
+                rows_per_request_device=cache.q_lens_device,
+                seq_lens_cpu=cache.seq_lens_cpu,
             )
 
     def _low_ratio_compress(
@@ -4242,6 +4394,8 @@ class DeepseekV4AttnBackend(
         forward_batch,
         *,
         rows_per_request=None,  # NOTE: only used in CP
+        rows_per_request_device=None,
+        seq_lens_cpu=None,
         index_q=None,
     ) -> None:
         is_source = layer.indexer.is_candidate_source
@@ -4279,6 +4433,8 @@ class DeepseekV4AttnBackend(
                 pos,
                 forward_batch,
                 rows_per_request,
+                rows_per_request_device=rows_per_request_device,
+                seq_lens_cpu=seq_lens_cpu,
                 allow_row_shard=rows_per_request is None,
             )
             if is_source:
@@ -4344,6 +4500,8 @@ class DeepseekV4AttnBackend(
         forward_batch,
         rows_per_request,
         *,
+        rows_per_request_device: Optional[torch.Tensor] = None,
+        seq_lens_cpu: Optional[List[int]] = None,
         allow_row_shard: bool = False,
     ) -> PrefillInputs:
         core = self.forward_metadata.core_metadata
@@ -4356,16 +4514,18 @@ class DeepseekV4AttnBackend(
             else None
         )
         if rows_per_request is not None:
-            rows_per_request_device = async_h2d(
-                rows_per_request, dtype=torch.int32, device=x.device
-            )
+            if rows_per_request_device is None:
+                rows_per_request_device = async_h2d(
+                    rows_per_request, dtype=torch.int32, device=x.device
+                )
         elif tail is not None:
             rows_per_request = tail.extend_seq_lens_cpu
             rows_per_request_device = tail.extend_seq_lens
         else:
             rows_per_request = _as_int_list(forward_batch.extend_seq_lens_cpu)
             rows_per_request_device = forward_batch.extend_seq_lens
-        seq_lens_cpu = _as_int_list(forward_batch.seq_lens_cpu)
+        if seq_lens_cpu is None:
+            seq_lens_cpu = _as_int_list(forward_batch.seq_lens_cpu)
         k_slots = self.forward_metadata.low_ratio_k_slots
         if k_slots is not None:
             k_slots = k_slots[layer.compress_ratio]

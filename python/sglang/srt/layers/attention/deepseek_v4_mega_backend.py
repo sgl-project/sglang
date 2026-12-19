@@ -113,7 +113,20 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             or self.token_to_kv_pool.get_extra_key_bytes_per_token(layer_id) != 288
         ):
             return False
-        gather_tokens = int(forward_batch.seq_lens_cpu.sum()) // compress_ratio
+        meta = getattr(self, "forward_metadata", None)
+        seq_lens_sum = (
+            getattr(meta, "seq_lens_sum_cache", None) if meta is not None else None
+        )
+        if seq_lens_sum is None:
+            seq_lens_cpu = forward_batch.seq_lens_cpu
+            seq_lens_sum = (
+                int(seq_lens_cpu.sum())
+                if isinstance(seq_lens_cpu, torch.Tensor)
+                else int(sum(seq_lens_cpu))
+            )
+            if meta is not None and hasattr(meta, "seq_lens_sum_cache"):
+                meta.seq_lens_sum_cache = seq_lens_sum
+        gather_tokens = seq_lens_sum // compress_ratio
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
 
     def _forward_mega_decode(

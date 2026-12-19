@@ -87,6 +87,7 @@ from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
     cp_materialize_global_token_order,
+    cp_materialize_global_token_order_many,
     is_cp_active,
 )
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
@@ -900,11 +901,28 @@ bcg_deepseek_v4_mega_attention_with_mxfp8_output = eager_on_graph(True)(
 )
 
 
-def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
+def deepseek_v4_low_ratio_sources(
+    layer, x, q_lora, positions, proj_kv=None, proj_score=None
+) -> None:
     # The compressor and prefill indexer sync with the host, like the attention.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens == 0:
+        return
+    if is_cp_active(forward_batch):
+        cp_projected = (
+            (proj_kv, proj_score)
+            if proj_kv is not None or proj_score is not None
+            else None
+        )
+        get_attn_backend().forward_low_ratio_sources(
+            layer=layer,
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+            cp_projected=cp_projected,
+        )
         return
     get_attn_backend().forward_low_ratio_sources(
         layer=layer,
@@ -2337,6 +2355,81 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _cp_local_kv(
+        self, x_linear: torch.Tensor, qkv_a: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        if qkv_a is not None:
+            return qkv_a[..., self.q_lora_rank :]
+        kv, _ = self.wkv(x_linear)
+        return kv
+
+    def _store_cp_swa_kv(
+        self,
+        x_linear: torch.Tensor,
+        qkv_a: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        attn_backend,
+        *,
+        pack_compressor_x: Optional[torch.Tensor] = None,
+    ) -> Optional[Tuple[Optional[torch.Tensor], ...]]:
+        # Every rank writes the whole chunk's window KV with the fused fp32 store.
+        cp_projected = None
+        local_kv = self._cp_local_kv(x_linear, qkv_a).contiguous()
+        if pack_compressor_x is not None:
+            if (
+                getattr(self.compressor, "use_fused_gate", False) is True
+                and getattr(self.compressor, "compress_ratio", None) != 1
+            ):
+                fused_proj = self.compressor.project_fused(pack_compressor_x)
+                kv, gathered_fused = cp_materialize_global_token_order_many(
+                    [local_kv, fused_proj.contiguous()],
+                    forward_batch,
+                    torch.cuda.current_stream(),
+                )
+                proj_dim = gathered_fused.shape[-1] // 2
+                cp_projected = (
+                    gathered_fused[..., :proj_dim],
+                    gathered_fused[..., proj_dim:],
+                )
+            else:
+                raw_projected = self.compressor.project(pack_compressor_x)
+                proj_parts = [
+                    value.contiguous() for value in raw_projected if value is not None
+                ]
+                gathered = cp_materialize_global_token_order_many(
+                    [local_kv, *proj_parts],
+                    forward_batch,
+                    torch.cuda.current_stream(),
+                )
+                kv = gathered[0]
+                proj_iter = iter(gathered[1:])
+                cp_projected = tuple(
+                    next(proj_iter) if value is not None else None
+                    for value in raw_projected
+                )
+        else:
+            kv = cp_materialize_global_token_order(
+                local_kv,
+                forward_batch,
+                torch.cuda.current_stream(),
+            )
+        tail = attn_backend.forward_metadata.late_layer_tail
+        global_positions = (
+            tail.pos_global
+            if tail is not None
+            else forward_batch.positions[: kv.shape[0]]
+        )
+        get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+            layer_id=self.layer_id,
+            swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+            kv=kv,
+            kv_weight=self.kv_norm.weight.data,
+            eps=self.eps,
+            freqs_cis=self.freqs_cis,
+            positions=global_positions,
+        )
+        return cp_projected
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2359,6 +2452,7 @@ class MQALayer(MqaAttentionBase):
 
         use_cp = is_cp_active(forward_batch)
         kv: Optional[torch.Tensor]
+        cp_projected = None
 
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
@@ -2625,30 +2719,19 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif use_cp:
-                # every rank writes the whole chunk's window KV with the fused fp32 store
-                if qkv_a is not None:
-                    kv = qkv_a[..., self.q_lora_rank :]
-                else:
-                    kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
+                pack_compressor = (
+                    self.compress_ratio in (1, 2)
+                    and callable(
+                        getattr(attn_backend, "cp_low_ratio_compressor_runs", None)
+                    )
+                    and attn_backend.cp_low_ratio_compressor_runs(self, forward_batch)
+                )
+                cp_projected = self._store_cp_swa_kv(
+                    x_linear,
+                    qkv_a,
                     forward_batch,
-                    torch.cuda.current_stream(),
-                )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
+                    attn_backend,
+                    pack_compressor_x=x if pack_compressor else None,
                 )
                 kv = None
             elif in_replay_tail_graph() and not _is_hip:
@@ -2674,7 +2757,12 @@ class MQALayer(MqaAttentionBase):
             self.compressor is not None or self.indexer is not None
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
-                bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+                proj_kv, proj_score = (
+                    cp_projected if cp_projected is not None else (None, None)
+                )
+                bcg_deepseek_v4_low_ratio_sources(
+                    self, x, q_lora, positions, proj_kv, proj_score
+                )
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -2682,6 +2770,7 @@ class MQALayer(MqaAttentionBase):
                     q_lora=q_lora,
                     positions=positions,
                     forward_batch=forward_batch,
+                    cp_projected=cp_projected,
                 )
         else:
             use_npu_cp_full_metadata = use_cp and _is_npu
