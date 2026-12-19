@@ -60,22 +60,21 @@ class VideoDecoderWrapper:
         if _BACKEND == "torchcodec":
             import torch
 
-            kwargs = {"dimension_order": "NHWC"}
+            # TorchCodec otherwise inherits PyTorch's default device.
+            kwargs = {"dimension_order": "NHWC", "device": "cpu"}
             if device == "cuda" and _try_cuda_backend() and torch.cuda.is_available():
                 # Readers on other threads resolve bare "cuda" to their own current GPU,
                 # so pin the GPU this thread selected.
                 kwargs["device"] = f"cuda:{torch.cuda.current_device()}"
-            self._tc_kwargs = kwargs
             try:
                 self._decoder = VideoDecoder(source, **kwargs)
             except RuntimeError:
-                if "device" in kwargs:
-                    logger.warning("CUDA video decoding failed, falling back to CPU.")
-                    kwargs.pop("device")
-                    self._tc_kwargs = kwargs
-                    self._decoder = VideoDecoder(source, **kwargs)
-                else:
+                if kwargs["device"] == "cpu":
                     raise
+                logger.warning("CUDA video decoding failed, falling back to CPU.")
+                kwargs["device"] = "cpu"
+                self._decoder = VideoDecoder(source, **kwargs)
+            self._tc_kwargs = kwargs
         else:
             from decord import VideoReader, cpu
 
