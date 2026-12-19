@@ -88,6 +88,20 @@ def decode_alloc_targets(reqs, *, page_size: int):
     return allocated_lens, target_lens, num_new_tokens
 
 
+def decode_required_tokens(reqs, *, page_size: int) -> int:
+    ahead = get_decode_ahead()
+    rounding = page_size - 1
+    num_new_pages = 0
+    for req in reqs:
+        kv = req.kv
+        target_pages = (kv.kv_committed_len + ahead + rounding) // page_size
+        allocated_pages = (kv.kv_allocated_len + rounding) // page_size
+        # Spare pages from a previous reservation cannot serve another request.
+        if target_pages > allocated_pages:
+            num_new_pages += target_pages - allocated_pages
+    return num_new_pages * page_size
+
+
 def get_max_decode_ahead(page_size: int) -> int:
     """Upper bound of target - kv_committed_len in decode_alloc_targets."""
     return get_decode_ahead() + page_size - 1
