@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    required_weight_prefix = None
     supports_pd_decode_metadata_only_mm_inputs = True
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):
