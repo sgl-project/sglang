@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=327, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=327, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=270, suite="extra-a-test-1-gpu-large-amd")
 """
 Usage:
@@ -172,6 +172,10 @@ class TestVisionChunkedPrefill(CustomTestCase):
             other_args=[
                 "--chunked-prefill-size",
                 f"{chunked_prefill_size}",
+                "--mem-fraction-static",
+                "0.75",
+                "--cuda-graph-max-bs-decode",
+                "8",
             ],
             # llava's per-image CPU preprocessing times out after REQUEST_TIMEOUT
             # (default 10 s); a batch of video frames exceeds that on CI hosts
