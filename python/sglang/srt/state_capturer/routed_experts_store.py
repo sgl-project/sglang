@@ -46,7 +46,9 @@ class _RowsFile:
     """A file of rows, removed with the last reference to it."""
 
     def __init__(self, path: str, rows: np.ndarray):
-        rows.tofile(path)
+        # Not rows.tofile, which drops the error of a failed write below 4 KiB.
+        with open(path, "wb") as f:
+            f.write(np.ascontiguousarray(rows))
         self.path = path
         self.dtype = rows.dtype
         self.shape = rows.shape

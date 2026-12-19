@@ -204,8 +204,9 @@ class ExecFeatures(msgspec.Struct):
         Optional[str],
         "Directory for the held routed experts instead of host memory. Each TP rank "
         "keeps its rows in files of a subdirectory of its own and removes them as "
-        "they are released and when it exits. A killed process leaves its files, so "
-        "give each job a fresh directory and remove it with the job.",
+        "they are released. It removes the rest only when it exits on its own: a "
+        "crash, Engine.shutdown() or a shutdown past its grace period kills it "
+        "first, so give each job a fresh directory and remove it with the job.",
     ] = None
     enable_return_indexer_topk: A[
         bool,
