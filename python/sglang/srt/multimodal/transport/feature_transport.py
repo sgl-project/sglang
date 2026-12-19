@@ -17,6 +17,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
+from sglang.srt.multimodal.transport.shared_feature import prepare_feature_sharing
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
 
@@ -77,6 +78,29 @@ class MultimodalFeatureTransport:
         return get_mm_feature_pool_size_per_worker(
             MM_FEATURE_CACHE_SIZE, get_serving().tokenizer_worker_num
         )
+        # Set by prepare_cached_feature_sharing, for a processor with a cache.
+        self.shares_cached_features = False
+
+    def prepare_cached_feature_sharing(self, *, transport_mode: str) -> None:
+        """Let a preprocess cache's features reach the scheduler without a copy per hit.
+
+        Applies only when the processor's requests send CPU features as
+        shared-memory segments. A processor built with the "default" transport
+        mode runs in the process that uses its features, such as the Rust
+        server's Python fallback or a scheduler rank, and never sends them as
+        segments.
+        """
+        from sglang.srt.managers.mm_utils import sends_features_through_shm
+
+        self.shares_cached_features = (
+            transport_mode != "default"
+            and not self.keep_mm_features_on_device
+            and sends_features_through_shm()
+        )
+        if self.shares_cached_features:
+            prepare_feature_sharing(
+                processes=max(int(get_serving().tokenizer_worker_num), 1)
+            )
 
     def precompute_hashes_before_cpu_transfer(
         self, mm_items: List[MultimodalDataItem]
