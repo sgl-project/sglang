@@ -1041,7 +1041,7 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
         a2a.is_flashinfer()
         or a2a.is_pplx()
         or a2a.is_flashinfer_megamoe()
-        or a2a.is_symm_ep()
+        or (a2a.is_symm_ep() and (not is_tp_path or get_parallel().moe_tp_size == 1))
     )
 
 

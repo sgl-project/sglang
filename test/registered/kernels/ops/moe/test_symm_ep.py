@@ -400,6 +400,142 @@ def test_symm_ep_dispatcher_and_multilane_coexistence():
     assert combined.shape == (rows, hidden_size) and combined.dtype == torch.bfloat16
 
 
+def test_symm_ep_dispatcher_chunked_large_batch_0ulp():
+    """Verify M > max_tokens_per_rank transparent chunking is 0-ULP bit-exact vs unchunked."""
+    coord, _, _ = _init()
+    rank, world_size = coord.rank, coord.world_size
+    hidden_size, num_experts, top_k = 4096, 128, 8
+    e_local = num_experts // world_size
+    rows, cap = 160, 64
+    routed_scale = 2.5
+
+    runner_cfg = MoeRunnerConfig(
+        num_experts=num_experts,
+        num_local_experts=e_local,
+        num_fused_shared_experts=0,
+        hidden_size=hidden_size,
+        top_k=top_k,
+    )
+    chunked = SymmEPDispatcher(
+        group=coord.cpu_group,
+        device=torch.device(f"cuda:{rank}"),
+        moe_runner_config=runner_cfg,
+        max_tokens_per_rank=cap,
+        lane="symm_ep_chunked_test",
+        allow_routes_combine=True,
+    )
+    unchunked = SymmEPDispatcher(
+        group=coord.cpu_group,
+        device=torch.device(f"cuda:{rank}"),
+        moe_runner_config=runner_cfg,
+        max_tokens_per_rank=rows,
+        lane="symm_ep_unchunked_ref",
+        allow_routes_combine=True,
+    )
+    chunked.prebuild()
+    unchunked.prebuild()
+
+    x, ids, w = _make_inputs(rows, hidden_size, num_experts, top_k, seed=31415)
+    topk_out = StandardTopKOutput(topk_weights=w, topk_ids=ids, router_logits=None)
+
+    # 1. BF16 chunked dispatch + 2D combine (default BF16 quant_config)
+    disp_c = chunked.dispatch(x, topk_out)
+    disp_u = unchunked.dispatch(x, topk_out)
+    assert disp_c.hidden_states_pre_quant is None
+    assert torch.equal(disp_c.topk_output.topk_ids, disp_u.topk_output.topk_ids)
+    assert torch.equal(disp_c.topk_output.topk_weights, disp_u.topk_output.topk_weights)
+    active = (disp_u.topk_output.topk_ids >= 0).any(dim=-1)
+    assert torch.equal(disp_c.hidden_states[active], disp_u.hidden_states[active])
+
+    local_out = torch.where(
+        active[:, None],
+        (disp_c.hidden_states.float() * (1.0 + 0.01 * rank)).bfloat16(),
+        torch.tensor(float("nan"), dtype=torch.bfloat16, device="cuda"),
+    )
+    comb_c = chunked.combine(
+        StandardCombineInput(hidden_states=local_out),
+        routed_scaling_factor=routed_scale,
+    )
+    comb_u = unchunked.combine(
+        StandardCombineInput(hidden_states=local_out),
+        routed_scaling_factor=routed_scale,
+    )
+    assert torch.equal(comb_c.view(torch.uint16), comb_u.view(torch.uint16))
+
+    # 2. FP8-B128 chunked dispatch + 2D combine (gated by block-128 non-UE8M0 quant_config)
+    fp8_qcfg = {
+        "weight_dtype": torch.float8_e4m3fn,
+        "use_mxfp8": False,
+        "weight_block_size": [128, 128],
+        "scale_fmt": None,
+    }
+    chunked.set_quant_config(fp8_qcfg)
+    unchunked.set_quant_config(fp8_qcfg)
+    disp_c_fp8 = chunked.dispatch(x, topk_out)
+    disp_u_fp8 = unchunked.dispatch(x, topk_out)
+    assert disp_c_fp8.hidden_states_pre_quant is not None
+    assert disp_u_fp8.hidden_states_pre_quant is not None
+    qc, sc = disp_c_fp8.hidden_states_pre_quant
+    qu, su = disp_u_fp8.hidden_states_pre_quant
+    assert torch.equal(qc[active].view(torch.uint8), qu[active].view(torch.uint8))
+    assert torch.equal(sc[active], su[active])
+
+    dequant = (
+        (qc.float().view(-1, hidden_size // 128, 128) * sc.unsqueeze(-1))
+        .view(-1, hidden_size)
+        .bfloat16()
+    )
+    dequant[~active] = float("nan")
+    comb_c_fp8 = chunked.combine(
+        StandardCombineInput(hidden_states=dequant),
+        routed_scaling_factor=routed_scale,
+    )
+    comb_u_fp8 = unchunked.combine(
+        StandardCombineInput(hidden_states=dequant),
+        routed_scaling_factor=routed_scale,
+    )
+    assert torch.equal(comb_c_fp8.view(torch.uint16), comb_u_fp8.view(torch.uint16))
+
+    # 3. BF16 chunked dispatch + 3D routes combine with dropped -1 slots
+    chunked.set_quant_config({})
+    unchunked.set_quant_config({})
+    ids_dropped = ids.clone()
+    ids_dropped[:, ::5] = -1
+    topk_dropped = StandardTopKOutput(
+        topk_weights=w, topk_ids=ids_dropped, router_logits=None
+    )
+    disp_c_r = chunked.dispatch(x, topk_dropped)
+    disp_u_r = unchunked.dispatch(x, topk_dropped)
+    recv_ids = disp_c_r.topk_output.topk_ids
+    assert torch.equal(recv_ids, disp_u_r.topk_output.topk_ids)
+
+    route_out = torch.full(
+        (world_size * rows, top_k, hidden_size),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    for slot in range(top_k):
+        valid = recv_ids[:, slot] >= 0
+        ge = recv_ids[:, slot].clamp(min=0) + rank * e_local
+        vals = (
+            disp_c_r.hidden_states.float() * (1.0 + 0.01 * ge.float()[:, None])
+        ).bfloat16()
+        route_out[valid, slot, :] = vals[valid]
+
+    comb_routes_c = chunked.combine(
+        StandardCombineInput(hidden_states=route_out),
+        routed_scaling_factor=routed_scale,
+    )
+    comb_routes_u = unchunked.combine(
+        StandardCombineInput(hidden_states=route_out),
+        routed_scaling_factor=routed_scale,
+    )
+    assert torch.equal(
+        comb_routes_c.view(torch.uint16), comb_routes_u.view(torch.uint16)
+    )
+
+
 def test_symm_ep_cuda_graph_100_replays_0ulp_determinism():
     coord, _, comm = _init()
     rank = coord.rank

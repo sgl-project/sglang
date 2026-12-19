@@ -43,6 +43,7 @@ def symm_ep_push_slot_bytes(
     world_size: int = 4,
     allow_bf16_dispatch: bool = True,
     allow_routes_combine: bool = False,
+    semaphores: int = 128,
 ) -> int:
     """Compute required per-sender ``push_slot_bytes`` for a SymmEP workspace lane.
 
@@ -52,11 +53,12 @@ def symm_ep_push_slot_bytes(
     assert max_tokens_per_rank >= 0
     assert hidden_size > 0 and hidden_size % _FP8_GROUP_SIZE == 0
     assert 1 <= top_k <= 32
-    assert world_size >= 2
+    assert 2 <= world_size <= 32
+    assert semaphores >= 1
 
     m = max(1, max_tokens_per_rank)
     num_groups = hidden_size // _FP8_GROUP_SIZE
-    max_tiles = max(m, 256)
+    max_tiles = max(m, semaphores, 256)
 
     # Dispatch FP8 slot
     fp8_payload = _ceil_align(m * hidden_size)

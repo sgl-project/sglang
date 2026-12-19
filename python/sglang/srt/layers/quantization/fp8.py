@@ -3421,6 +3421,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         else getattr(layer, "_aiter_gate_up_interleaved", None),
                     ),
                     "use_mxfp8": self.use_mxfp8,
+                    "weight_block_size": self.weight_block_size,
+                    "scale_fmt": getattr(self.quant_config, "scale_fmt", None),
                 }
             )
 

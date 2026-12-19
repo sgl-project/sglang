@@ -155,6 +155,8 @@ SGL_DEVICE uint32_t load_token_routing(
     uint32_t top_k,
     uint32_t num_experts,
     uint32_t experts_per_rank) {
+  static_assert(
+      kWorldSize >= 2 && kWorldSize <= 32, "SymmEP uses a 32-bit rank bitmask and requires 2 <= kWorldSize <= 32");
   const uint32_t tx = threadIdx.x;
   __syncthreads();
   if (tx < top_k) {
@@ -777,6 +779,9 @@ inline LaunchConfig choose_combine_launch(uint32_t num_tokens, uint32_t hidden_s
 
 template <uint32_t kWorldSize, bool kUsePDL>
 struct SymmEPKernel {
+  static_assert(
+      kWorldSize >= 2 && kWorldSize <= 32, "SymmEP uses a 32-bit rank bitmask and requires 2 <= kWorldSize <= 32");
+
   template <bool kFp8>
   static void run_dispatch(
       CommunicatorRef comm,

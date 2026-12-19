@@ -317,11 +317,40 @@ def create_moe_dispatcher(
             moe_runner_config=moe_runner_config,
         )
     elif a2a_backend.is_symm_ep():
-        tp_group = get_parallel().tp_group
+        parallel = get_parallel()
+        ep_group = parallel.moe_ep_group
+        if ep_group is None or not (2 <= ep_group.world_size <= 32):
+            ep_world_size = None if ep_group is None else ep_group.world_size
+            raise ValueError(
+                f"SymmEP requires 2 <= moe_ep_size <= 32, got {ep_world_size}."
+            )
+        if parallel.moe_tp_size != 1:
+            raise ValueError(
+                "SymmEP does not yet support moe_tp_size > 1 (e.g., TP4/EP2); "
+                f"got moe_tp_size={parallel.moe_tp_size}, "
+                f"moe_ep_size={ep_group.world_size}, tp_size={parallel.tp_size}."
+            )
+        if moe_runner_config.num_fused_shared_experts > 0:
+            raise ValueError(
+                "SymmEP does not support fused shared experts "
+                f"(num_fused_shared_experts={moe_runner_config.num_fused_shared_experts})."
+            )
+        if (
+            moe_runner_config.num_local_experts * ep_group.world_size
+            != moe_runner_config.num_experts
+        ):
+            raise ValueError(
+                "SymmEP requires uniform expert partitioning without redundant or "
+                "fused shared experts: "
+                f"num_local_experts ({moe_runner_config.num_local_experts}) * "
+                f"ep_size ({ep_group.world_size}) != "
+                f"num_experts ({moe_runner_config.num_experts})."
+            )
         return SymmEPDispatcher(
-            group=tp_group.cpu_group,
-            device=tp_group.device,
+            group=ep_group.cpu_group,
+            device=ep_group.device,
             moe_runner_config=moe_runner_config,
+            max_tokens_per_rank=envs.SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK.get(),
         )
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")

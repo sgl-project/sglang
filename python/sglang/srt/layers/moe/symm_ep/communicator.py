@@ -45,6 +45,12 @@ class SymmEPCommunicator:
     Each lane owns an independent double-buffered push plane, rank-local ``EpochCounter``,
     and per-CTA ``Semaphore`` array, preventing interference with ``CustomAllReduceV2``
     on the ``"default"`` lane or with draft/overlap lanes.
+
+    Collective contract: every rank in ``group`` MUST pass the exact same token count
+    ``M = x.shape[0]`` (either all ``M == 0``, which returns early without launching,
+    or uniform ``1 <= M <= config.max_tokens_per_rank``) on each dispatch/combine call;
+    mismatched ``M`` across ranks will deadlock the per-CTA symmetric barrier or read
+    misaligned peer slots.
     """
 
     def __init__(
@@ -58,6 +64,15 @@ class SymmEPCommunicator:
         self.config = config
         self.rank = torch.distributed.get_rank(group=group)
         self.world_size = torch.distributed.get_world_size(group=group)
+        if not (2 <= self.world_size <= 32):
+            raise ValueError(
+                f"SymmEP requires 2 <= EP world_size <= 32, got {self.world_size}."
+            )
+        if config.max_tokens_per_rank <= 0:
+            raise ValueError(
+                "SymmEP requires max_tokens_per_rank > 0, "
+                f"got {config.max_tokens_per_rank}."
+            )
         if config.num_experts % self.world_size != 0:
             raise ValueError(
                 f"SymmEP requires num_experts ({config.num_experts}) to be divisible "
@@ -75,6 +90,7 @@ class SymmEPCommunicator:
             world_size=self.world_size,
             allow_bf16_dispatch=config.allow_bf16_dispatch,
             allow_routes_combine=config.allow_routes_combine,
+            semaphores=config.semaphores,
         )
         lease = request_symm_workspace(
             group,
@@ -165,6 +181,11 @@ class SymmEPCommunicator:
         *,
         routed_scaling_factor: float = 1.0,
     ) -> torch.Tensor:
+        if orig_topk_ids.shape[0] > self.config.max_tokens_per_rank:
+            raise ValueError(
+                f"SymmEP combine batch ({orig_topk_ids.shape[0]}) exceeds lane capacity "
+                f"max_tokens_per_rank={self.config.max_tokens_per_rank}."
+            )
         return symm_ep_combine_bf16(
             self._get_comm(),
             local_out,
@@ -186,6 +207,11 @@ class SymmEPCommunicator:
         if not self.config.allow_routes_combine:
             raise RuntimeError(
                 "SymmEPCommunicator was configured with allow_routes_combine=False."
+            )
+        if orig_topk_ids.shape[0] > self.config.max_tokens_per_rank:
+            raise ValueError(
+                f"SymmEP combine batch ({orig_topk_ids.shape[0]}) exceeds lane capacity "
+                f"max_tokens_per_rank={self.config.max_tokens_per_rank}."
             )
         return symm_ep_combine_routes_bf16(
             self._get_comm(),

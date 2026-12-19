@@ -473,6 +473,48 @@ def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
         ) from e
 
 
+def validate_symm_ep(server_args: Any) -> None:
+    """Validate startup configuration for ``--moe-a2a-backend symm_ep``."""
+    view = resolved_view(server_args)
+    if not get_platform().is_cuda:
+        raise ValueError("SymmEP (--moe-a2a-backend symm_ep) requires a CUDA platform.")
+    if view.nnodes > 1:
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) currently supports single-node "
+            f"NVLink domains only (nnodes == 1), got nnodes={view.nnodes}."
+        )
+    if view.enable_eplb or view.ep_num_redundant_experts > 0:
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) does not support EPLB or "
+            "redundant experts (--enable-eplb / --ep-num-redundant-experts > 0)."
+        )
+    if (
+        view.enforce_shared_experts_fusion
+        or getattr(view, "num_fused_shared_experts", 0) > 0
+    ):
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) does not support fused shared "
+            "experts; remove --enforce-shared-experts-fusion."
+        )
+    ep_size = view.ep_size
+    if not (2 <= ep_size <= 32):
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) requires 2 <= ep_size <= 32, "
+            f"got ep_size={ep_size}."
+        )
+    moe_dp_size = getattr(view, "moe_dp_size", 1)
+    tp_size = view.tp_size
+    moe_tp_size = tp_size // ep_size // moe_dp_size
+    if moe_tp_size != 1 or tp_size != ep_size * moe_dp_size:
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) does not yet support "
+            f"moe_tp_size > 1 (e.g., TP4/EP2); got tp_size={tp_size}, "
+            f"ep_size={ep_size}, moe_dp_size={moe_dp_size}, "
+            f"moe_tp_size={moe_tp_size}. Set --ep-size equal to --tp-size "
+            "(or tp_size // moe_dp_size)."
+        )
+
+
 def handle_a2a_moe(server_args: Any):
     # The backend overrides and the ep_size=tp_size adjustments moved to
     # the resolution pipeline (arg_groups/overrides.py:
@@ -683,6 +725,13 @@ def handle_a2a_moe(server_args: Any):
     # The resolving view, not the field: `_a2a_backend_overrides` may have
     # moved this already (waterfill forces `deepep`).
     a2a_now = resolved_view(server_args).moe_a2a_backend
+
+    if (
+        a2a_now == "symm_ep"
+        or getattr(resolved_view(server_args), "speculative_moe_a2a_backend", None)
+        == "symm_ep"
+    ):
+        validate_symm_ep(server_args)
 
     if a2a_now == "flashinfer_nvlink_one_sided":
         view = resolved_view(server_args)
