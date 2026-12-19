@@ -79,6 +79,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     build_builtin_chat_tools,
     execute_web_tool_calls,
     extract_anthropic_web_tool_config,
+    refused_web_call,
     split_web_tool_calls,
 )
 from sglang.srt.observability.req_time_stats import monotonic_time
@@ -557,18 +558,6 @@ def _tool_input(
     return {}
 
 
-def _refused_web_call(call_id: str) -> WebToolExecution:
-    """A parsed built-in call the loop will not run: a turn that also calls a
-    client tool, or a second call under ``disable_parallel_tool_use``."""
-    message = "The server did not run this web tool call."
-    return WebToolExecution(
-        call_id=call_id,
-        formatted_output=message,
-        error=message,
-        error_code="unavailable",
-    )
-
-
 def _web_result_block(
     kind: str, execution: WebToolExecution, arguments: dict[str, Any]
 ) -> AnthropicContentBlock:
@@ -596,14 +585,12 @@ def _web_result_block(
             ],
         )
 
-    # a fetch the backend answered with no page at all failed, and a document
-    # whose text is genuinely "" did not
-    if execution.error or not execution.results:
+    if execution.error:
         return WebFetchToolResultBlock(
             tool_use_id=execution.call_id,
             content={
                 "type": "web_fetch_tool_result_error",
-                "error_code": execution.error_code or "url_not_accessible",
+                "error_code": execution.error_code,
             },
         )
     page = execution.results[0]
@@ -1539,7 +1526,7 @@ class AnthropicServing:
         """Yield one request's content blocks, running the web tools between turns."""
         chat = self.openai_serving_chat
         config = chat_request._web_tools.config
-        budget = WebToolBudget()
+        budget = WebToolBudget(parallel_tool_calls=chat_request.parallel_tool_calls)
         max_turns = config.max_calls
         messages = list(chat_request.messages)
         tokens = _WebTokenBudget(
@@ -1589,36 +1576,24 @@ class AnthropicServing:
             builtin_calls, client_calls = split_web_tool_calls(
                 config, list(choice.message.tool_calls or [])
             )
-            # Only the parser's own verdict runs a call, as on /v1/chat/completions,
-            # and only one of them where the caller disabled parallel tool use.
-            dispatched = 0
-            if (
+            dispatch = (
                 allow_builtins
-                and builtin_calls
+                and bool(builtin_calls)
                 and choice.finish_reason == "tool_calls"
                 and not tokens.exhausted
                 and not client_calls
-            ):
-                dispatched = (
-                    1
-                    if chat_request.parallel_tool_calls is False
-                    else len(builtin_calls)
-                )
+            )
             calls = [
                 (call.id, call.function.name or "", call.function.arguments or "{}")
                 for call in builtin_calls
             ]
             executions = (
                 await execute_web_tool_calls(
-                    chat.web_search_backend, calls[:dispatched], config, budget=budget
+                    chat.web_search_backend, calls, config, budget=budget
                 )
-                if dispatched
-                else []
+                if dispatch
+                else [refused_web_call(call_id) for call_id, _, _ in calls]
             )
-            # A call the server will not run is reported, never answered.
-            executions += [
-                _refused_web_call(call_id) for call_id, _, _ in calls[dispatched:]
-            ]
             for (call_id, tool_name, raw_arguments), execution in zip(
                 calls, executions
             ):
@@ -1628,7 +1603,7 @@ class AnthropicServing:
                     id=call_id, name=f"web_{kind}", input=arguments
                 )
                 yield _web_result_block(kind, execution, arguments)
-            if dispatched:
+            if dispatch:
                 append_web_tool_turn(
                     messages,
                     content=choice.message.content,
