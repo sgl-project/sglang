@@ -1150,9 +1150,9 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         runtime = Mock(world_size=2)
         c = coordinator.AsyncEplbCoordinator(control, runtime)
         self.addCleanup(c._executor.shutdown)
-        c.phase = coordinator.Phase.STAGING
         c.epoch = 4
         c._layers = (7,)
+        c._enter_phase(coordinator.Phase.STAGING, 7)
         c._future = Future()
         c._future.set_result(Mock())
         return c
@@ -1173,6 +1173,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertFalse(c.poll())
         c.runtime.record_source_ready.assert_called_once()
         self.assertEqual(c.layers_installed, 1)
+        self.assertEqual(c.dp_vote()[:3], (4, coordinator.Phase.STAGING, 9))
 
     def test_idle_scheduler_vote_still_detects_drift(self):
         with patch.object(coordinator, "_FAILED_OWNERS", []):
@@ -1266,7 +1267,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
 
     def test_scheduler_plan_failure_drains_before_disabling(self):
         c = self._staging()
-        c.phase = coordinator.Phase.PLANNING
+        c._enter_phase(coordinator.Phase.PLANNING)
         c._future = Future()
         c._future.set_exception(RuntimeError("plan failed"))
         vote = list(c.dp_vote())
