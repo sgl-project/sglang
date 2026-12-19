@@ -174,9 +174,9 @@ class ExpertSlotSizing:
         if kv_configurator.post_capture_kv_active:
             raise RuntimeError(
                 "Paged experts: --paged-experts-num-resident auto sizes the experts against "
-                "the KV cache before CUDA graph capture, which post-capture KV sizing "
-                "(SGLANG_ENABLE_POST_CAPTURE_KV_SIZING) would resize; set an explicit "
-                "--paged-experts-num-resident"
+                "the KV cache before CUDA graph capture, which auto (post-capture) KV "
+                "sizing would resize; set an explicit --paged-experts-num-resident, "
+                "or --mem-fraction-static to keep the fraction-based KV sizing"
             )
         return cls(
             layers,
