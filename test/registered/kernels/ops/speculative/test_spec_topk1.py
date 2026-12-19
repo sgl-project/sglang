@@ -201,6 +201,113 @@ class TestSpecTopk1Triton(CustomTestCase):
         self.assertEqual(topk_index.shape, (0, 1))
         self.assertEqual(draft_tokens.numel(), 0)
 
+    def test_draft_topk1_postprocess_with_hot_token_id_and_draft_column(self):
+        for hot_dtype in (torch.int32, torch.int64):
+            with self.subTest(hot_dtype=hot_dtype):
+                batch_size = 9
+                vocab_size = 32000
+                logits, raw_index = _make_logits_with_unique_argmax(
+                    batch_size,
+                    vocab_size,
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                    seed=42,
+                )
+                hot_token_id = (
+                    torch.arange(vocab_size, dtype=hot_dtype, device=self.device) * 3
+                    + 7
+                )
+                expected_mapped = hot_token_id[raw_index].to(torch.long)
+                positions = torch.arange(
+                    batch_size, dtype=torch.long, device=self.device
+                )
+                draft_tokens = torch.full(
+                    (batch_size, 5), -1, dtype=torch.long, device=self.device
+                )
+
+                topk_p, topk_index = draft_topk1_postprocess(
+                    logits,
+                    positions,
+                    draft_tokens,
+                    draft_token_column=3,
+                    hot_token_id=hot_token_id,
+                )
+
+                torch.testing.assert_close(topk_index, expected_mapped, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    topk_p, torch.ones_like(topk_p), rtol=0, atol=0
+                )
+                expected_draft = torch.full_like(draft_tokens, -1)
+                expected_draft[:, 3] = expected_mapped[:, 0]
+                torch.testing.assert_close(draft_tokens, expected_draft, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    positions,
+                    torch.arange(
+                        1, batch_size + 1, dtype=torch.long, device=self.device
+                    ),
+                    rtol=0,
+                    atol=0,
+                )
+
+                # Verify CUDA graph capture and replay with hot_token_id
+                graph_positions = torch.zeros(
+                    batch_size, dtype=torch.long, device=self.device
+                )
+                graph_draft = torch.full(
+                    (batch_size, 5), -1, dtype=torch.long, device=self.device
+                )
+                _ = draft_topk1_postprocess(
+                    logits,
+                    graph_positions,
+                    graph_draft,
+                    draft_token_column=2,
+                    hot_token_id=hot_token_id,
+                )
+                graph_positions.zero_()
+                graph_draft.fill_(-1)
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    _, g_index = draft_topk1_postprocess(
+                        logits,
+                        graph_positions,
+                        graph_draft,
+                        draft_token_column=2,
+                        hot_token_id=hot_token_id,
+                    )
+                g.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(g_index, expected_mapped, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    graph_draft[:, 2], expected_mapped[:, 0], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    graph_positions,
+                    torch.ones(batch_size, dtype=torch.long, device=self.device),
+                    rtol=0,
+                    atol=0,
+                )
+
+    def test_draft_topk1_argmax_only_with_hot_token_id(self):
+        batch_size = 5
+        vocab_size = 32000
+        logits, raw_index = _make_logits_with_unique_argmax(
+            batch_size,
+            vocab_size,
+            dtype=torch.bfloat16,
+            device=self.device,
+            seed=7,
+        )
+        hot_token_id = (
+            torch.arange(vocab_size, dtype=torch.int32, device=self.device) * 4 + 11
+        )
+        expected_mapped = hot_token_id[raw_index].to(torch.long)
+
+        topk_p, topk_index = draft_topk1_argmax_only(logits, hot_token_id=hot_token_id)
+
+        torch.testing.assert_close(topk_index, expected_mapped, rtol=0, atol=0)
+        torch.testing.assert_close(topk_p, torch.ones_like(topk_p), rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()
