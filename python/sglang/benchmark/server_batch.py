@@ -1027,6 +1027,11 @@ def should_skip_due_to_token_capacity(
             for rank in range(num_dp_ranks)
         )
         resident_tokens = max(resident_tokens, heaviest * num_dp_ranks)
+    elif num_dp_ranks > 1:
+        # With uniform lengths, at least one rank must hold this many
+        # requests, even with perfect balancing and equal rank capacities.
+        max_prompts_on_rank = (batch_size + num_dp_ranks - 1) // num_dp_ranks
+        resident_tokens = max_prompts_on_rank * (input_len + output_len) * num_dp_ranks
     if resident_tokens > skip_token_capacity_threshold:
         print(
             "=" * 8
