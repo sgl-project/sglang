@@ -2168,6 +2168,13 @@ class Envs:
     # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
     # declare it. Unset is the chunk size; <= 0 turns it off.
     SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
+    # Parallel torchcodec video decoder instances for frame extraction.
+    # 0 = auto (CPU splits up to 32 threads across <=8 decoders and <=4 FFmpeg
+    # threads; CUDA uses up to 16 decoders); 1 = single decoder.
+    SGLANG_VIDEO_DECODE_THREADS = EnvInt(0)
+    # FFmpeg decoder threads per torchcodec VideoDecoder instance.
+    # 0 = auto (up to 4 on CPU, 1 on CUDA); >= 1 = explicit thread count.
+    SGLANG_VIDEO_FFMPEG_THREADS = EnvInt(0)
     # Vision patches one encoder call takes when a video is encoded by frame group, in
     # whole groups. Unset is one call per request and chunk, or four groups per call
     # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
