@@ -106,6 +106,26 @@ class TestBoundedLPMV2(CustomTestCase):
         remaining = self.ordered(q[:W] + q[2 * W :])
         self.assertEqual(self.pass_with_skips(remaining, set(q[:W])), [])
 
+    def test_fallback_selection_stops_scanning_after_window_size(self):
+        q = self.ordered(make_requests(500))
+        consumed = 0
+
+        def tracked_waiting():
+            nonlocal consumed
+            for req in q:
+                consumed += 1
+                yield req
+
+        candidates = self.p.admission_candidates(tracked_waiting())
+        for _ in range(W):
+            self.p.mark_admission_skipped(next(candidates))
+        first_fallback = next(candidates)
+        candidates.close()
+
+        self.assertIs(first_fallback, q[W])
+        self.assertEqual(self.p._bounded._next_members, q[W : 2 * W])
+        self.assertEqual(consumed, 2 * W)
+
 
 if __name__ == "__main__":
     unittest.main()
