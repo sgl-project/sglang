@@ -22,6 +22,7 @@ pub(super) fn model_info(info: ModelInfo) -> Result<api::GetModelInfoResponse, S
         disaggregation_mode: _,
         model_type,
         architectures,
+        media_settings,
         launch_fields: _,
     } = info;
     let preferred_sampling_params = preferred_sampling_params
@@ -40,6 +41,7 @@ pub(super) fn model_info(info: ModelInfo) -> Result<api::GetModelInfoResponse, S
         tool_call_parser,
         model_type,
         architectures: architectures.unwrap_or_default(),
+        media_settings,
     })
 }
 
