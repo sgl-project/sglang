@@ -21,6 +21,9 @@ import unittest
 from sglang.test.agentx_common import POINT, run_point
 from sglang.test.ci.ci_register import register_amd_ci
 
+# Held at the InferenceX commit before the harness moved on: its recipe is unchanged
+INFERENCEX_COMMIT = "32da29d820e322e142c192a939f5c26b949e2888"
+
 # Register for AMD CI - one AgentX point: model load, then InferenceX's one-hour
 # measurement window (this row has no warmup grace).
 register_amd_ci(
@@ -39,6 +42,7 @@ class TestMuseSparkAgentXMI35x(unittest.TestCase):
             self,
             config_key="musespark-fp4-mi355x-sglang-agentic-dflash",
             title="Muse Spark Open MXFP4 DFlash2",
+            inferencex_commit=INFERENCEX_COMMIT,
         )
 
 
