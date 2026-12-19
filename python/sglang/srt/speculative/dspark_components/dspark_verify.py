@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import Callable
 from typing import Optional
 
 import msgspec
@@ -44,6 +46,9 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
+    SKIPPABLE,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -406,12 +411,18 @@ class TargetVerifyExecutor:
         greedy_draft: bool = False,
         sharded_accept: bool = False,
         vp_shard: DsparkVpShard | None = None,
+        sampled_fold: bool = False,
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
         device = self.model_runner.device
         if self.verify_epilogue is not None:
-            self.verify_epilogue.begin_step(None, armed=False)
+            if idle_layout is None:
+                self.verify_epilogue.begin_static_step(
+                    0, armed=False, sampled=sampled_fold
+                )
+            else:
+                self.verify_epilogue.begin_step(None, armed=False)
         num_dummy_tokens = (
             idle_layout.graph_num_tokens if idle_layout is not None else 0
         )
@@ -452,6 +463,12 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
+        if (
+            sampled_fold
+            and target_out is not None
+            and target_out.can_run_cuda_graph
+        ):
+            return
         if vp_shard is None or not vp_shard.spans_replicas:
             return
         vp_group = vp_shard.group
@@ -771,6 +788,9 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
+_SAMPLED_FOLD = "sampled_accept"
+
+
 class DsparkVerifyEpilogue:
     _sim_greedy_bs: Optional[int] = None
     _sim_temp_ref: Optional[torch.Tensor] = None
@@ -788,11 +808,15 @@ class DsparkVerifyEpilogue:
         simulate_fold: bool = False,
         post_fold: bool = False,
         sim_seed_buf: Optional[torch.Tensor] = None,
+        gate_relay: bool = False,
+        vocab_parallel=None,
     ) -> None:
         self.max_bs = int(max_bs)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
+        self._gate_relay = bool(gate_relay)
+        self.vocab_parallel = vocab_parallel
         self.future_relay: Optional[FutureRelayBuffers] = None
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
         # is drawn at the simulated num_correct_drafts from these buffers, which
@@ -834,6 +858,9 @@ class DsparkVerifyEpilogue:
         self.accept_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
+        self.gated_commit_lens_buf = torch.zeros(
+            (self.max_bs,), dtype=torch.int32, device=device
+        )
         self.new_seq_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int64, device=device
         )
@@ -845,13 +872,49 @@ class DsparkVerifyEpilogue:
             if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
             else None
         )
+        self._relay_taken = False
+        self._commit_tail_taken = False
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
         self.simulated_num_correct_drafts = simulated_num_correct_drafts
         self.strided_logits: Optional[torch.Tensor] = None
         self.strided_hidden: Optional[torch.Tensor] = None
-        self._static_step_state: Optional[tuple[int, bool]] = None
+        self._static_step_state: Optional[tuple[int, bool, bool]] = None
         # Set when a captured static epilogue recorded the engram history commit.
         self.folds_engram_commit = False
+        self._skips_disarmed_epilogue = SKIPPABLE.supported
+        if self._skips_disarmed_epilogue:
+            SKIPPABLE.keep_graph = True
+        self._sampled_fold_accept: Optional[Callable] = None
+        self._sampled_fold_gate: Optional[torch.Tensor] = None
+        self._sampled_fold_gate_val: Optional[int] = None
+        self.sampled_fold_io: set[tuple[int, int]] = set()
+        self.sampled_fold_engram = False
+        self.static_io: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def attach_sampled_fold(self, accept: Callable) -> None:
+        assert self._skips_disarmed_epilogue
+        dev = self.inject_gate_buf.device
+        self._sampled_fold_accept = accept
+        self._sampled_fold_gate = torch.ones((1,), dtype=torch.int32, device=dev)
+        self._sampled_fold_gate_val = 1
+        SKIPPABLE.enabled[_SAMPLED_FOLD] = False
+
+    def materialize_verify_logits(
+        self,
+        logits: torch.Tensor,
+        *,
+        graph_replayed: bool,
+        keep_shard: bool = False,
+        local_rows: Optional[int] = None,
+    ) -> torch.Tensor:
+        vp = self.vocab_parallel
+        if vp is None or not vp.is_shard(logits):
+            return logits
+        if graph_replayed and keep_shard:
+            return logits
+        if vp.spans_replicas:
+            return vp.gather(logits, local_rows=local_rows)
+        return vp.gather(logits)
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -862,8 +925,14 @@ class DsparkVerifyEpilogue:
         if (
             not isinstance(out, LogitsProcessorOutput)
             or out.next_token_logits is None
-            or out.vocab_slice is not None
             or out.hidden_states is None
+        ):
+            return
+        if out.vocab_slice is not None and not (
+            self.vocab_parallel is not None
+            and self.vocab_parallel.spans_replicas
+            and out.next_token_logits_layout is not None
+            and out.next_token_logits_layout.group == "lm_head_vp"
         ):
             return
         if not runner.ragged_verify_mode:
@@ -880,6 +949,9 @@ class DsparkVerifyEpilogue:
 
     def begin_step(self, verify_lens, armed: bool) -> None:
         self._static_step_state = None
+        if self._skips_disarmed_epilogue:
+            SKIPPABLE.enabled[SKIPPABLE.DEFAULT] = armed
+            SKIPPABLE.enabled[_SAMPLED_FOLD] = False
         if verify_lens is None:
             self.verify_lens_buf.zero_()
         else:
@@ -889,12 +961,23 @@ class DsparkVerifyEpilogue:
                 self.verify_lens_buf[bs:].zero_()
         self.inject_gate_buf.fill_(1 if armed else 0)
 
-    def begin_static_step(self, bs: int, armed: bool) -> None:
-        state = (bs, armed)
+    def begin_static_step(self, bs: int, armed: bool, sampled: bool = False) -> None:
+        assert not (armed and sampled)
+        if self._skips_disarmed_epilogue:
+            SKIPPABLE.enabled[SKIPPABLE.DEFAULT] = armed
+            SKIPPABLE.enabled[_SAMPLED_FOLD] = sampled
+        if self._sampled_fold_gate is not None:
+            want_gate = 1 if (sampled and bs > 0) else 0
+            if self._sampled_fold_gate_val != want_gate:
+                self._sampled_fold_gate.fill_(want_gate)
+                self._sampled_fold_gate_val = want_gate
+        state = (bs, armed, sampled)
         if self._static_step_state == state:
             return
-        self.verify_lens_buf[:bs].fill_(self.stride)
-        self.verify_lens_buf[bs:].zero_()
+        if bs > 0:
+            self.verify_lens_buf[:bs].fill_(self.stride)
+        if bs < self.max_bs:
+            self.verify_lens_buf[bs:].zero_()
         self.inject_gate_buf.fill_(int(armed))
         self._static_step_state = state
 
@@ -929,33 +1012,51 @@ class DsparkVerifyEpilogue:
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
         return True
 
-    def _static_epilogue(self, out, forward_batch) -> None:
+    def _run_static_branch(
+        self,
+        *,
+        out,
+        forward_batch,
+        accept_fn: Callable,
+        gate: torch.Tensor,
+    ) -> bool:
         bs = forward_batch.batch_size
         candidates = forward_batch.input_ids.view(bs, self.stride)
-        accept_lens = self._accept(
+        verify_lens = self.verify_lens_buf[:bs]
+        self._relay_taken = False
+        self._commit_tail_taken = False
+        accept_lens = accept_fn(
             candidates=candidates,
             logits=out.next_token_logits,
             draft_tokens=candidates[:, 1:].contiguous(),
             seq_lens=forward_batch.seq_lens,
+            req_pool_indices=forward_batch.req_pool_indices,
+            verify_lens=verify_lens,
+            gate=gate,
         )
-        committed_engram = self._commit_engram_history(
-            candidates,
-            forward_batch.req_pool_indices,
-            accept_lens,
-            self.verify_lens_buf[:bs],
-            self.inject_gate_buf,
-        )
-        if committed_engram and (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        ):
-            self.folds_engram_commit = True
-        if self._post_fold:
-            self._scatter_future_relay(forward_batch.req_pool_indices, bs)
+        if self._commit_tail_taken:
+            committed_engram = self.engram_history() is not None
+        else:
+            committed_engram = self._commit_engram_history(
+                candidates,
+                forward_batch.req_pool_indices,
+                accept_lens,
+                verify_lens,
+                gate,
+            )
+        if self._post_fold and not self._relay_taken:
+            self._scatter_future_relay(
+                forward_batch.req_pool_indices,
+                bs,
+                verify_lens=verify_lens,
+                gate=gate,
+            )
         if not self.folds_static_commit:
-            return
+            return committed_engram
         gated_commit_lens = (
-            torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
-            * self.inject_gate_buf
+            self.gated_commit_lens_buf[:bs]
+            if self._commit_tail_taken
+            else torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
         )
         if self._draft_folds_static_commit:
             with draft_model_scope():
@@ -983,6 +1084,83 @@ class DsparkVerifyEpilogue:
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
         )
+        return committed_engram
+
+    def _static_epilogue(self, out, forward_batch) -> None:
+        bs = forward_batch.batch_size
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if capturing:
+            self.static_io[(bs, out.hidden_states.data_ptr())] = (
+                out.next_token_logits,
+                out.hidden_states,
+            )
+        vp = self.vocab_parallel
+        fold = self._sampled_fold_accept is not None
+        if vp is not None and vp.spans_replicas and vp.is_shard(out.next_token_logits):
+            if fold:
+                with SKIPPABLE.region(_SAMPLED_FOLD) as skippable:
+                    if skippable or not capturing:
+                        committed_engram = self._run_static_branch(
+                            out=out,
+                            forward_batch=forward_batch,
+                            accept_fn=self._sampled_fold_accept,
+                            gate=self._sampled_fold_gate,
+                        )
+                if capturing and skippable:
+                    self.sampled_fold_io.add((bs, out.hidden_states.data_ptr()))
+                    self.sampled_fold_engram = committed_engram
+                    if self.commit_ctx is not None:
+                        vp_group = lm_head_vp_group()
+                        if vp_group is None or vp_group.rank_in_group == 0:
+                            logger.info(
+                                "DSpark VP static sampled-accept fold captured: "
+                                "bs=%d engram=%s fused_tail=%s",
+                                bs,
+                                committed_engram,
+                                self._commit_tail_taken,
+                            )
+            return
+        region = (
+            SKIPPABLE.region()
+            if self._skips_disarmed_epilogue
+            else contextlib.nullcontext()
+        )
+        with region as skippable:
+            fold = fold and (not capturing or skippable)
+            committed_engram = self._run_static_branch(
+                out=out,
+                forward_batch=forward_batch,
+                accept_fn=lambda *,
+                candidates,
+                logits,
+                draft_tokens,
+                seq_lens,
+                req_pool_indices,
+                verify_lens,
+                gate: self._accept(
+                    candidates=candidates,
+                    logits=logits,
+                    draft_tokens=draft_tokens,
+                    seq_lens=seq_lens,
+                ),
+                gate=self.inject_gate_buf,
+            )
+        if committed_engram and capturing:
+            self.folds_engram_commit = True
+        if fold:
+            with SKIPPABLE.region(_SAMPLED_FOLD) as sampled_skippable:
+                if sampled_skippable or not capturing:
+                    sampled_engram = self._run_static_branch(
+                        out=out,
+                        forward_batch=forward_batch,
+                        accept_fn=self._sampled_fold_accept,
+                        gate=self._sampled_fold_gate,
+                    )
+            if capturing and sampled_skippable:
+                self.sampled_fold_io.add((bs, out.hidden_states.data_ptr()))
+                self.sampled_fold_engram = sampled_engram
 
     def engram_history(self) -> Optional[torch.Tensor]:
         """The engram history the static epilogue commits into, or None."""
@@ -990,6 +1168,33 @@ class DsparkVerifyEpilogue:
             return None
         hasher = self.commit_ctx.resolve_engram_hasher()
         return None if hasher is None else hasher.history
+
+    def take_engram_history(self) -> Optional[torch.Tensor]:
+        """Claim the engram history and gated commit tail for a fused accept kernel."""
+        self._commit_tail_taken = True
+        return self.engram_history()
+
+    def take_future_relay(
+        self, req_pool_indices: torch.Tensor, bs: int
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Claim the FutureMap relay buffers for a fused accept kernel."""
+        if not self._post_fold or self.commit_ctx is None:
+            return None
+        if self.future_relay is None:
+            assert not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            ), "the future relay is built at a warmup, before capture"
+            self.future_relay = FutureRelayBuffers(
+                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+                device=req_pool_indices.device,
+            )
+            offer_future_relay_buffers(self.future_relay)
+        self._relay_taken = True
+        return (
+            req_pool_indices[:bs],
+            self.future_relay.new_seq_lens,
+            self.future_relay.output_tokens,
+        )
 
     def _sim_bonus_args(self, logits, bs: int) -> dict:
         return dict(
@@ -1024,9 +1229,17 @@ class DsparkVerifyEpilogue:
         )
         return True
 
-    def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
-        """Unconditional: a step that takes another accept publishes and stashes on
-        the host afterwards. Padded rows index slot 0, every pool's dummy row."""
+    def _scatter_future_relay(
+        self,
+        req_pool_indices: torch.Tensor,
+        bs: int,
+        *,
+        verify_lens: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Scatter new seq lens and bonus tokens into FutureMap slots.
+        When ``_gate_relay`` is enabled (attention DP), padded and idle rows
+        preserve their existing relay slots."""
         if self.commit_ctx is None:
             return
         if self.future_relay is None:
@@ -1039,6 +1252,19 @@ class DsparkVerifyEpilogue:
             )
             offer_future_relay_buffers(self.future_relay)
         rows = req_pool_indices[:bs].to(torch.int64)
+        if self._gate_relay and verify_lens is not None and gate is not None:
+            live = (verify_lens[:bs] != 0) & (gate != 0)
+            self.future_relay.new_seq_lens[rows] = torch.where(
+                live,
+                self.new_seq_lens_buf[:bs],
+                self.future_relay.new_seq_lens[rows],
+            )
+            self.future_relay.output_tokens[rows] = torch.where(
+                live,
+                self.bonus_buf[:bs],
+                self.future_relay.output_tokens[rows],
+            )
+            return
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 

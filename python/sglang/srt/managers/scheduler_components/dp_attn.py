@@ -181,6 +181,9 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
+    # Min-reduced across DP ranks: whether every active rank is eligible for
+    # cross-replica vocab-parallel sampled-accept CUDA graph folding.
+    can_run_vp_sampled_fold: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -215,6 +218,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                int(self.can_run_vp_sampled_fold),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +244,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                1,  # can_run_vp_sampled_fold
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -351,6 +356,7 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        self.can_run_vp_sampled_fold = bool(tp0_info_cpu[:, 15].min())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -404,6 +410,8 @@ def _update_gather_batch(
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
     batch.can_run_dp_draft_cuda_graph = mlp_sync_info.can_run_draft_cuda_graph
+    if not skip_global_metadata and isinstance(mlp_sync_info, MLPSyncBatchInfo):
+        batch.can_run_dp_vp_sampled_fold = mlp_sync_info.can_run_vp_sampled_fold
     batch.can_run_dp_prefill_cuda_graph = mlp_sync_info.can_run_prefill_cuda_graph
     batch.dp_prefill_cuda_graph_max_prefix_len = (
         mlp_sync_info.prefill_cuda_graph_max_prefix_len
@@ -437,6 +445,42 @@ def _local_decode_cuda_graph_vote(
         or local_batch.forward_mode.is_decode_or_idle()
         or local_batch.forward_mode.is_prebuilt()
     )
+
+
+def _local_vp_sampled_fold_vote(
+    *,
+    local_batch: Optional[ScheduleBatch],
+    disable_cuda_graph: bool,
+) -> bool:
+    """This rank's vote for cross-replica VP sampled-accept graph fold
+    (min-reduced across DP ranks inside MLPSyncBatchInfo)."""
+    if disable_cuda_graph:
+        return False
+    if (
+        local_batch is None
+        or local_batch.forward_mode.is_idle()
+        or local_batch.forward_mode.is_prebuilt()
+    ):
+        return True
+    if not isinstance(local_batch, ScheduleBatch):
+        return False
+    if not local_batch.forward_mode.is_decode():
+        return False
+    if local_batch.replace_embeds is not None or local_batch.return_logprob:
+        return False
+    sampling_info = local_batch.sampling_info
+    if sampling_info is None or sampling_info.sampling_mask_batch_indices is not None:
+        return False
+    facts = sampling_info.facts
+    if (
+        facts.any_greedy
+        or facts.truncates
+        or facts.edits_logits
+        or facts.watermark
+        or facts.seeded
+    ):
+        return False
+    return True
 
 
 def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
@@ -730,6 +774,10 @@ def prepare_mlp_sync_batch_raw(
         local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
     )
     can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch)
+    can_run_vp_sampled_fold = _local_vp_sampled_fold_vote(
+        local_batch=local_batch,
+        disable_cuda_graph=disable_cuda_graph,
+    )
     breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
     full_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
     coordinated_prefill = breakable_prefill or full_prefill
@@ -814,6 +862,7 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        can_run_vp_sampled_fold=can_run_vp_sampled_fold,
     )
 
     if num_dp_ranks == 1:
