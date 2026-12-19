@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     window_write_locs,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -430,6 +431,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._encoder_only_reads_swa = self._encoder_only_reads_window_table(
             model_runner.model
         )
+        # Static SWA write-slot buffer for breakable prefill CUDA graphs, which
+        # capture and replay through init_forward_metadata rather than the
+        # decode graph path.
+        self.prefill_cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
+        if not skip_prefill and self._swa_kv_pool is not None:
+            prefill_cg = get_exec().graph.cuda_graph_config.prefill
+            if prefill_cg.backend != Backend.DISABLED and prefill_cg.bs:
+                from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+                    get_prefill_num_tokens_to_capture,
+                )
+
+                max_tokens = max(get_prefill_num_tokens_to_capture(prefill_cg.bs))
+                self.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
+                    max_tokens, dtype=torch.int64, device=self.device
+                )
 
         # Static page-table width (upper bound). The CUDA-graph path builds the
         # page table on-device sized to this constant, so it never reads a runtime
@@ -1818,9 +1834,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # int64 scatter index (unlike the int32 read page table above).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
-            metadata.swa_out_cache_loc = self.runner_ids.write_ids(
+            swa_ids = self.runner_ids.write_ids(
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
+            buf = self.prefill_cuda_graph_swa_out_cache_loc
+            if (
+                swa_ids is not None
+                and buf is not None
+                and forward_batch.forward_mode.is_extend()
+                and swa_ids.shape[0] <= buf.shape[0]
+            ):
+                n = swa_ids.shape[0]
+                buf[n:].zero_()
+                buf[:n].copy_(swa_ids)
+                swa_ids = buf[:n]
+            metadata.swa_out_cache_loc = swa_ids
 
         self.forward_metadata = metadata
 

@@ -589,10 +589,10 @@ class MuseSpark1xAttention(nn.Module):
             and self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
-            # Prefill excluded: the fused store segfaults at breakable prefill replay.
+            and forward_batch.out_cache_loc is not None
             and (
                 forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_extend()
             )
             and not is_cp_active(forward_batch)
         ):
