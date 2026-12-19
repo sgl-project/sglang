@@ -468,7 +468,7 @@ class Inkling2Experts(nn.Module):
             l1=l1,
             l2=l2,
             kwargs=kwargs,
-            min_tokens=envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.get(),
+            min_tokens=_mega_moe_min_tokens(nvfp4),
             max_tokens=max_tokens,
             local_input=envs.SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT.get(),
             buffer=_mega_moe_buffer(
@@ -1432,7 +1432,20 @@ class Inkling2Experts(nn.Module):
 PREFILL_EXCHANGE_MAX_TOKENS = 32768
 # Above 256 rows the router and RMSNorm pick the same kernel at any row count.
 MEGA_MOE_LOCAL_INPUT_MIN_ROWS = 257
+MEGA_MOE_MXFP8_DEFAULT_MIN_TOKENS = 1
 PARTIAL_COMBINE_MIN_TOKENS = 16
+
+
+def _mega_moe_min_tokens(nvfp4: bool) -> int:
+    if nvfp4:
+        return envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.get()
+    mxfp8_min_tokens = envs.SGLANG_OPT_INKLING2_MEGA_MOE_MXFP8_MIN_TOKENS.get()
+    if mxfp8_min_tokens is not None:
+        return mxfp8_min_tokens
+    if envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.is_set():
+        return envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.get()
+    return MEGA_MOE_MXFP8_DEFAULT_MIN_TOKENS
+
 
 _MEGA_MOE_BUFFERS = {}
 _MEGA_MOE_MMA_TYPES = ("nvfp4xnvfp4", "fp8xfp8")

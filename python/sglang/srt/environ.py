@@ -2661,6 +2661,9 @@ class Envs:
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+    # Optional MXFP8-specific override for SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.
+    # Unset defaults to 1 (unless SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS is set).
+    SGLANG_OPT_INKLING2_MEGA_MOE_MXFP8_MIN_TOKENS = EnvInt(None)
     # Under MegaMoE, prefill computes the MoE input (AttnRes, norm, router) only
     # for the tokens this rank dispatches.
     SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT = EnvBool(True)

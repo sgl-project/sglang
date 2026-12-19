@@ -347,6 +347,106 @@ def test_mega_nvfp4_padding_matches_padded_checkpoint():
     assert not again[2].any()
 
 
+def test_mega_moe_min_tokens_per_precision():
+    from sglang.srt.environ import envs
+
+    min_env = envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS
+    mxfp8_env = envs.SGLANG_OPT_INKLING2_MEGA_MOE_MXFP8_MIN_TOKENS
+
+    with min_env.override(None), mxfp8_env.override(None):
+        min_env.clear()
+        mxfp8_env.clear()
+        assert moe._mega_moe_min_tokens(nvfp4=True) == 64
+        assert (
+            moe._mega_moe_min_tokens(nvfp4=False)
+            == moe.MEGA_MOE_MXFP8_DEFAULT_MIN_TOKENS
+        )
+
+        with min_env.override(192):
+            assert moe._mega_moe_min_tokens(nvfp4=True) == 192
+            assert moe._mega_moe_min_tokens(nvfp4=False) == 192
+
+            with mxfp8_env.override(16):
+                assert moe._mega_moe_min_tokens(nvfp4=True) == 192
+                assert moe._mega_moe_min_tokens(nvfp4=False) == 16
+
+        with mxfp8_env.override(32):
+            assert moe._mega_moe_min_tokens(nvfp4=True) == 64
+            assert moe._mega_moe_min_tokens(nvfp4=False) == 32
+
+
+def test_mega_moe_dispatch_respects_per_precision_threshold(monkeypatch):
+    from sglang.srt.environ import envs
+
+    min_env = envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS
+    mxfp8_env = envs.SGLANG_OPT_INKLING2_MEGA_MOE_MXFP8_MIN_TOKENS
+
+    def _make_experts(nvfp4: bool):
+        target = _target(
+            monkeypatch,
+            tp_size=1,
+            tp_rank=0,
+            ep_size=4,
+            ep_rank=0,
+            precision=("nvfp4", "nvfp4") if nvfp4 else ("mxfp8", "mxfp8"),
+        )
+        experts = target.llm.layers[0].mlp.experts
+        experts.hip = False
+        experts.native_sm120 = False
+        experts._marlin = {}
+        experts._lacks_routed_kernels = False
+        experts._routed_kernels = torch.uint8 if nvfp4 else torch.float8_e4m3fn
+        experts.max_routed_ids = 1024
+        experts.mega = SimpleNamespace(
+            nvfp4=nvfp4,
+            min_tokens=moe._mega_moe_min_tokens(nvfp4),
+            max_tokens=4096,
+            local_input=True,
+        )
+        calls = []
+        experts._forward_mega = lambda x, w, ids, combine: (
+            calls.append(("mega", x.shape[0], combine)) or x
+        )
+        experts._forward_routed = lambda x, w, ids, combine: (
+            calls.append(("routed", x.shape[0], combine)) or x
+        )
+        return experts, calls
+
+    with min_env.override(None), mxfp8_env.override(None):
+        min_env.clear()
+        mxfp8_env.clear()
+        nvfp4_experts, nvfp4_calls = _make_experts(nvfp4=True)
+        mxfp8_experts, mxfp8_calls = _make_experts(nvfp4=False)
+
+        for tokens in (1, 8, 32, 63, 64):
+            x = torch.zeros(tokens, 16)
+            w = torch.ones(tokens, 8)
+            ids = torch.zeros(tokens, 8, dtype=torch.int32)
+            nvfp4_experts.forward(x, w, ids, combine=False)
+            mxfp8_experts.forward(x, w, ids, combine=False)
+
+        assert nvfp4_calls == [
+            ("routed", 1, False),
+            ("routed", 8, False),
+            ("routed", 32, False),
+            ("routed", 63, False),
+            ("mega", 64, False),
+        ]
+        assert mxfp8_calls == [
+            ("mega", 1, False),
+            ("mega", 8, False),
+            ("mega", 32, False),
+            ("mega", 63, False),
+            ("mega", 64, False),
+        ]
+        assert mxfp8_experts.mega_local_input_rows(32) is None
+        assert mxfp8_experts.mega_local_input_rows(2048) == (0, 512)
+        with mxfp8_env.override(4096):
+            mxfp8_high, _ = _make_experts(nvfp4=False)
+            assert mxfp8_high.mega_local_input_rows(2048) is None
+            assert mxfp8_high.mega_local_input_rows(4096) == (0, 1024)
+
+
 @pytest.fixture
 def logits_runtime(monkeypatch):
     monkeypatch.setattr(logits_module, "lm_head_vp_group", lambda: None)
