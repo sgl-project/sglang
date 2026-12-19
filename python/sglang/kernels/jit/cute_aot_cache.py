@@ -359,11 +359,25 @@ class JITPersistentCache(JITCache):
                         function_name=self.EXPORT_FUNCTION_PREFIX,
                     )
                 else:
-                    fn.export_to_c(
-                        str(self.cache_path),
-                        temp_key,
-                        function_prefix=self.EXPORT_FUNCTION_PREFIX,
-                    )
+                    import cutlass
+
+                    # In 4.8.0 export_to_c writes an unused C header and
+                    # the exact bytes returned by dump_to_object.
+                    if getattr(cutlass, "__version__", None) == "4.8.0" and callable(
+                        getattr(fn, "dump_to_object", None)
+                    ):
+                        temp_obj_path.write_bytes(
+                            fn.dump_to_object(self.EXPORT_FUNCTION_PREFIX)
+                        )
+                    else:
+                        try:
+                            fn.export_to_c(
+                                str(self.cache_path),
+                                temp_key,
+                                function_prefix=self.EXPORT_FUNCTION_PREFIX,
+                            )
+                        finally:
+                            temp_obj_path.with_suffix(".h").unlink(missing_ok=True)
                 os.replace(temp_obj_path, obj_path)
             finally:
                 temp_obj_path.unlink(missing_ok=True)
