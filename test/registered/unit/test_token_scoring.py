@@ -198,6 +198,21 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(manager.requests, [])
 
+    def test_http_rejects_boolean_label_token_ids(self):
+        for labels in ([True, 2], [2, False], [[0], [True, 2]], [[False], [1]]):
+            with (
+                self.subTest(labels=labels),
+                self.assertRaisesRegex(ValueError, "label_token_ids"),
+            ):
+                ScoringRequest.model_validate_json(
+                    json.dumps({"items": [[4], [5]], "label_token_ids": labels})
+                )
+
+        # The integer IDs that booleans would otherwise turn into remain valid.
+        for labels in ([0, 1], [[0], [1, 2]]):
+            request = ScoringRequest(items=[[4], [5]], label_token_ids=labels)
+            self.assertEqual(request.label_token_ids, labels)
+
     async def test_http_out_of_vocabulary_error(self):
         for enable_mis in (False, True):
             for token_id in (8, 999999):
