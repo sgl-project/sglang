@@ -119,6 +119,167 @@ class TestAMXAttentionBatch(CustomTestCase):
         tolerance = precision[torch.bfloat16]
         torch.testing.assert_close(out, expected, atol=tolerance, rtol=tolerance)
 
+    def test_compiled_dynamic_seqlen_reuses_single_graph(self):
+        """AMX attention under torch.compile(dynamic=True) must not specialize
+        on max_seqlen_q / max_seqlen_k when sequence lengths vary."""
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        impl = AMXATTNImpl(
+            num_heads=4,
+            head_size=64,
+            causal=False,
+            softmax_scale=64**-0.5,
+        )
+        cnt = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda q, k, v: impl.forward(q, k, v, attn_metadata=None),
+            backend=cnt,
+            dynamic=True,
+            fullgraph=True,
+        )
+
+        tolerance = precision[torch.bfloat16]
+        for seqlen_q, seqlen_k in ((32, 64), (128, 64), (256, 512)):
+            q = torch.randn(1, seqlen_q, 4, 64, dtype=torch.bfloat16)
+            k = torch.randn(1, seqlen_k, 4, 64, dtype=torch.bfloat16)
+            v = torch.randn(1, seqlen_k, 4, 64, dtype=torch.bfloat16)
+            torch._dynamo.maybe_mark_dynamic(q, 1)
+            torch._dynamo.maybe_mark_dynamic(k, 1)
+            torch._dynamo.maybe_mark_dynamic(v, 1)
+            out = compiled(q, k, v)
+            expected = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            ).transpose(1, 2)
+            torch.testing.assert_close(out, expected, atol=tolerance, rtol=tolerance)
+
+        self.assertEqual(cnt.frame_count, 1)
+
+
+class TestWanAMXUnfusedQKV(CustomTestCase):
+    def test_wan_fuse_qkv_skips_amx_packed_weights(self):
+        """WanTransformerBlock.fuse_qkv_weights must not fuse VNNI-packed AMX
+        weights onto the plain F.linear lossless path."""
+        from sglang.multimodal_gen.runtime.layers.linear import ColumnParallelLinear
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            set_forward_context,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.wanvideo import (
+            WanTransformerBlock,
+        )
+        from sglang.multimodal_gen.runtime.server_args.server_args import (
+            set_global_server_args,
+        )
+        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+            process_model_weights_after_loading,
+        )
+
+        set_global_server_args(
+            SimpleNamespace(
+                attention_backend=None,
+                sp_attention_mode=None,
+                kv_gather_degree=1,
+                ulysses_degree=1,
+                ring_degree=1,
+            )
+        )
+        single_group = SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            ulysses_world_size=1,
+            ring_world_size=1,
+            all_reduce=lambda x, *a, **kw: x,
+            all_gather=lambda x, *a, **kw: x,
+        )
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform",
+                CpuPlatform(),
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state._TP",
+                single_group,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state._SP",
+                single_group,
+            ),
+        ):
+            torch.manual_seed(0)
+            prev_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+            try:
+                block = WanTransformerBlock(
+                    dim=256,
+                    ffn_dim=512,
+                    num_heads=4,
+                    qk_norm="rms_norm_across_heads",
+                    cross_attn_norm=True,
+                    eps=1e-6,
+                    added_kv_proj_dim=None,
+                    supported_attention_backends={
+                        AttentionBackendEnum.TORCH_SDPA,
+                        AttentionBackendEnum.AMX_ATTN,
+                    },
+                )
+            finally:
+                torch.set_default_dtype(prev_dtype)
+
+            with torch.no_grad():
+                for layer in (block.to_q, block.to_k, block.to_v):
+                    assert isinstance(layer, ColumnParallelLinear)
+                    layer.weight.normal_(0.0, 0.02)
+                    layer.bias.normal_(0.0, 0.02)
+                raw_q_w, raw_q_b = (
+                    block.to_q.weight.float().clone(),
+                    block.to_q.bias.float().clone(),
+                )
+                raw_k_w, raw_k_b = (
+                    block.to_k.weight.float().clone(),
+                    block.to_k.bias.float().clone(),
+                )
+                raw_v_w, raw_v_b = (
+                    block.to_v.weight.float().clone(),
+                    block.to_v.bias.float().clone(),
+                )
+
+            process_model_weights_after_loading(block)
+            block.fuse_qkv_weights()
+            self.assertFalse(block.qkv_fusable)
+
+            x = torch.randn(1, 16, 256, dtype=torch.bfloat16)
+            req = SimpleNamespace(sampling_params=SimpleNamespace(quality="lossless"))
+            with (
+                torch.no_grad(),
+                torch.autocast("cpu", dtype=torch.bfloat16),
+                set_forward_context(
+                    current_timestep=0,
+                    attn_metadata=None,
+                    forward_batch=req,
+                    quality="lossless",
+                ),
+            ):
+                q, k, v = block._project_qkv(x)
+
+            tolerance = precision[torch.bfloat16]
+            torch.testing.assert_close(
+                q.float(),
+                F.linear(x.float(), raw_q_w, raw_q_b),
+                atol=tolerance,
+                rtol=tolerance,
+            )
+            torch.testing.assert_close(
+                k.float(),
+                F.linear(x.float(), raw_k_w, raw_k_b),
+                atol=tolerance,
+                rtol=tolerance,
+            )
+            torch.testing.assert_close(
+                v.float(),
+                F.linear(x.float(), raw_v_w, raw_v_b),
+                atol=tolerance,
+                rtol=tolerance,
+            )
+
 
 class TestQwenImagePackedAddedQKV(CustomTestCase):
     def test_split_reads_packed_weight(self):

@@ -123,6 +123,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.step_precision import (
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
+    get_forward_context_or_none,
     set_forward_context,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -172,6 +173,10 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     rollout_step_kwargs,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.cpu_compile import (
+    DiffusionCPUCompileRunner,
+    can_run_cpu_compile,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
@@ -396,6 +401,8 @@ class DenoisingStage(PipelineStage):
         # The quality level whose request-scoped fusions are mounted.
         self._mounted_quality = "exact"
         self._torch_compile_registry = CompiledModuleRegistry()
+        self._cpu_compile_runners: dict[tuple[int, str], DiffusionCPUCompileRunner] = {}
+        self._cpu_compile_skip_reasons_logged: set[str] = set()
         # Breakable CUDA graph runners, lazily created per (module, quality
         # level); see _maybe_get_bcg_runner for why the level is in the key.
         self._bcg_runners: dict[tuple[int, str], Any] = {}
@@ -517,7 +524,8 @@ class DenoisingStage(PipelineStage):
         """
         args = self.server_args
         if (
-            not args.enable_torch_compile
+            current_platform.is_cpu()
+            or not args.enable_torch_compile
             or not args.offload_during_compile
             or args.warmup_mode == "off"
             or not self._owns_compile_warmup_lifecycle()
@@ -576,6 +584,8 @@ class DenoisingStage(PipelineStage):
         if self.server_args.enable_breakable_cuda_graph:
             # BCG captures the eager kernel stream itself; compiling first
             # would capture inductor's own cudagraph trees / guards.
+            return
+        if current_platform.is_cpu():
             return
         if not getattr(
             self.server_args, "enable_torch_compile", False
@@ -2858,12 +2868,89 @@ class DenoisingStage(PipelineStage):
             **guidance_kwargs,
             **kwargs,
         )
-        runner = self._maybe_get_bcg_runner(current_model)
-        if runner is not None:
-            model_output = self._bcg_run(runner, call_kwargs, current_model)
+        cpu_runner = self._maybe_get_cpu_compile_runner(current_model)
+        if cpu_runner is not None:
+            model_output = cpu_runner.run_verified(**call_kwargs)
+            self._maybe_warmup_other_cpu_expert(current_model, call_kwargs)
         else:
-            model_output = current_model(**call_kwargs)
+            runner = self._maybe_get_bcg_runner(current_model)
+            if runner is not None:
+                model_output = self._bcg_run(runner, call_kwargs, current_model)
+            else:
+                model_output = current_model(**call_kwargs)
         return _ensure_tensor_model_output(model_output)
+
+    def _maybe_warmup_other_cpu_expert(
+        self, current_model, call_kwargs: dict[str, Any]
+    ) -> None:
+        if (
+            not in_warmup_forward()
+            or self.transformer_2 is None
+            or self._dual_transformer_execution_mode()
+            != DualTransformerExecutionMode.BOUNDARY_EXPERTS
+        ):
+            return
+
+        other_model = (
+            self.transformer_2
+            if current_model is self.transformer
+            else self.transformer
+        )
+        if other_model is None:
+            return
+
+        param = next(other_model.parameters(), None)
+        if param is None or param.device.type != "cpu":
+            return
+
+        other_runner = self._maybe_get_cpu_compile_runner(other_model)
+        if other_runner is not None and not other_runner.has_compiled_signature(
+            call_kwargs
+        ):
+            other_runner.run_verified(**call_kwargs)
+
+    def _maybe_get_cpu_compile_runner(self, current_model):
+        """Return the CPU compiled runner for the active DiT expert."""
+        if not current_platform.is_cpu():
+            return None
+        if not getattr(self.server_args, "enable_torch_compile", False):
+            return None
+        if not isinstance(current_model, nn.Module):
+            return None
+
+        ctx = get_forward_context_or_none()
+        batch = None if ctx is None else ctx.forward_batch
+        eligible, skip_reason = can_run_cpu_compile(
+            current_model,
+            batch=batch,
+            server_args=self.server_args,
+            cache_dit_enabled=self._cache_dit_enabled,
+        )
+        if not eligible:
+            if skip_reason and skip_reason not in self._cpu_compile_skip_reasons_logged:
+                self._cpu_compile_skip_reasons_logged.add(skip_reason)
+                logger.info(
+                    "Bypassing CPU diffusion torch.compile (%s); running eager.",
+                    skip_reason,
+                )
+            return None
+
+        quality = getattr(self, "_mounted_quality", "exact")
+        key = (id(current_model), quality)
+        runner = self._cpu_compile_runners.get(key)
+        if runner is None:
+            runner = DiffusionCPUCompileRunner(
+                current_model, tp_size=self.server_args.tp_size
+            )
+            self._cpu_compile_runners[key] = runner
+            logger.info(
+                "Enabled CPU diffusion torch.compile for %s (dynamic=%s, mode=%s, quality=%s)",
+                type(current_model).__name__,
+                runner.dynamic,
+                runner.mode,
+                quality,
+            )
+        return runner
 
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
         """Run the DiT through the BCG runner.
@@ -2928,6 +3015,13 @@ class DenoisingStage(PipelineStage):
 
     def drop_breakable_cuda_graphs(self, reason: str) -> None:
         """Disable graphs whose weights changed after capture; serving never re-captures."""
+        if self._cpu_compile_runners:
+            for cpu_runner in self._cpu_compile_runners.values():
+                cpu_runner.reset(disabled_reason=reason)
+            logger.info(
+                "[Diffusion CPU Compile] %s: disabled compiled DiT runners.",
+                reason,
+            )
         dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
         for runner in self._bcg_runners.values():
             runner.reset(disabled_reason=reason)

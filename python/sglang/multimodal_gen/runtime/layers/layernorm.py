@@ -575,7 +575,7 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
 
         # Keep autograd semantics identical to the old path. The diffusion
         # runtime enters here for inference, where grad is disabled.
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
             return param.float().to(device=device)
 
         key = (
