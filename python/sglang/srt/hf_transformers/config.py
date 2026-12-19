@@ -297,10 +297,7 @@ class HfModelConfigParser(ModelConfigParserBase):
             if softcap is not None:
                 config.final_logit_softcapping = float(softcap.contents())
 
-        if (
-            config.architectures is not None
-            and config.architectures[0] == "Phi4MMForCausalLM"
-        ):
+        if config.architectures and config.architectures[0] == "Phi4MMForCausalLM":
             from transformers import SiglipVisionConfig
 
             config.vision_config = SiglipVisionConfig(

@@ -191,6 +191,30 @@ class TestDraftModelConfig(CustomTestCase):
                 )
 
 
+class TestCheckpointArchitectures(CustomTestCase):
+    def test_missing_architectures(self):
+        """A checkpoint without a model class should explain how to specify one."""
+        for fields in ({}, {"architectures": None}, {"architectures": []}):
+            with self.subTest(fields=fields), TemporaryDirectory() as checkpoint:
+                with open(os.path.join(checkpoint, "config.json"), "w") as f:
+                    json.dump({"model_type": "mamba2", **fields}, f)
+                with self.assertRaisesRegex(
+                    ValueError, "architectures.*--json-model-override-args"
+                ):
+                    ModelConfig(model_path=checkpoint)
+
+    def test_empty_architectures_can_be_overridden(self):
+        """An empty list must not fail before the model override is applied."""
+        with TemporaryDirectory() as checkpoint:
+            with open(os.path.join(checkpoint, "config.json"), "w") as f:
+                json.dump({"model_type": "mamba2", "architectures": []}, f)
+            config = ModelConfig(
+                model_path=checkpoint,
+                model_override_args='{"architectures": ["Mamba2ForCausalLM"]}',
+            )
+            self.assertEqual(config.hf_config.architectures, ["Mamba2ForCausalLM"])
+
+
 class TestExternalModelConfig(CustomTestCase):
     def setUp(self):
         registry = mock.patch.dict(
