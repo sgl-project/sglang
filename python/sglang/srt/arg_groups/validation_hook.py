@@ -555,8 +555,11 @@ def check_server_args(server_args: Any):
             "lpm",
             "shortest-prefill-first",
             "uniboost",
+            "dfs-weight",
+            "random",
+            "routing-key",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first', 'uniboost', 'dfs-weight', 'random' or 'routing-key'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_uniboost_gamma_ada:
