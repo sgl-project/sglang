@@ -296,6 +296,11 @@ def try_aiter_fused_mhc_post_pre(
 
     try:
         from aiter.ops.mhc import mhc_fused_post_pre
+
+        from sglang.kernels.ops.layernorm import mhc_gfx942
+
+        if mhc_gfx942.install():
+            mhc_fused_post_pre = mhc_gfx942.mhc_fused_post_pre
     except Exception as err:
         if not _AITER_MHC_IMPORT_WARNED:
             logger.warning("aiter fused mHC is unavailable, falling back: %s", err)
