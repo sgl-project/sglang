@@ -171,6 +171,10 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             # Capture uses tiny dummy seq_lens; bound by full context so replay
             # (longer sequences) does not miss KV blocks.
             self._max_seqlen_k = self.max_kv_len
+        elif forward_batch.seq_lens_cpu is None:
+            # A backend without host seq_lens takes the capture's bound, the
+            # req_to_token row width, which also covers a verify step's draft rows.
+            self._max_seqlen_k = self.max_kv_len
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
             if self._linear_verify and forward_batch.forward_mode.is_target_verify():

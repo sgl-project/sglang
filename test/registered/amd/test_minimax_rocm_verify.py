@@ -109,6 +109,45 @@ class TestMiniMaxROCmVerify(unittest.TestCase):
         )
         self.assertEqual(self.batch.seq_lens.tolist(), [4095, 255])
 
+    def test_eager_verify_without_host_lengths_bounds_its_last_draft_row(self):
+        """ROCm linear verify runs without host seq_lens, so an eager step bounds its
+        KV reads without them. With a 4096-token context, a 4092-token prefix and 8
+        draft rows, the last row reads 4100 keys; a 4096-key bound sizes the eager
+        indexer's score buffer one block short, and it writes past the buffer."""
+        from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
+            MiniMaxROCmSparseAttnBackend,
+        )
+
+        backend = MiniMaxROCmSparseAttnBackend.__new__(MiniMaxROCmSparseAttnBackend)
+        backend._linear_verify = True
+        backend.speculative_num_draft_tokens = 8
+        backend.index_cache_enabled = False
+        backend._msa_owns_decode = False
+        backend.max_kv_len = 4096 + 8
+        self.batch.seq_lens = torch.tensor([4092], dtype=torch.int32, device="cuda")
+        self.batch.seq_lens_cpu = None
+        backend.init_forward_metadata_out_graph(self.batch)
+        self.assertGreaterEqual(backend._max_seqlen_k, 4092 + 8)
+
+    def test_hybrid_asks_for_host_lengths_only_through_its_backends(self):
+        """The scheduler reads needs_cpu_seq_lens from the hybrid backend only: it must
+        follow the sparse backend, and the dense one where its metadata is built."""
+        from sglang.srt.layers.attention.minimax_sparse import (
+            MiniMaxHybridAttnBackend,
+        )
+
+        def hybrid(sparse_needs, dense_needs, skips_dense):
+            dense = SimpleNamespace(runner_ids=(0,), needs_cpu_seq_lens=dense_needs)
+            sparse = SimpleNamespace(
+                needs_cpu_seq_lens=sparse_needs,
+                skips_unused_dense_metadata=lambda: skips_dense,
+            )
+            return MiniMaxHybridAttnBackend(dense, sparse, sparse_layer_ids=[0])
+
+        self.assertFalse(hybrid(False, True, True).needs_cpu_seq_lens)
+        self.assertTrue(hybrid(False, True, False).needs_cpu_seq_lens)
+        self.assertTrue(hybrid(True, False, True).needs_cpu_seq_lens)
+
     def test_missing_metadata_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Missing MiniMax-M3 linear verify"):
             self.backend.forward_extend(
