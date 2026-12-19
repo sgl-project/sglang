@@ -7,8 +7,6 @@ import random
 from array import array
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
-import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -36,14 +34,9 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
-from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    InsertParams,
-    MatchPrefixParams,
-    zero_match_result,
-)
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
@@ -218,8 +211,6 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
-
-        self._in_batch_prefix_tree = RadixCache.create_simulated()
 
     def calc_priority(
         self,
@@ -419,7 +410,6 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-        self._in_batch_prefix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
@@ -431,27 +421,18 @@ class SchedulePlanner:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
+        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
+        seen_in_batch_prefixes: Set[tuple] = set()
         for r, key_ids, threshold, can_follow in candidates:
-            key = RadixKey.from_req(r, key_ids)
-            match_result = self._in_batch_prefix_tree.match_prefix(
-                MatchPrefixParams(key=key)
-            )
-            if envs.SGLANG_RADIX_FORCE_MISS.get():
-                match_result = zero_match_result(
-                    self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
-                )
-            if match_result.device_prefix_len >= threshold:
-                # A request can populate a prefix even when it cannot reuse it.
-                if can_follow:
-                    temporary_deprioritized.add(r.rid)
-            else:
-                # Insert with a dummy value; only the keys are matched.
-                self._in_batch_prefix_tree.insert(
-                    InsertParams(
-                        key=key,
-                        value=torch.empty(len(key_ids), dtype=torch.bool),
-                    )
-                )
+            if threshold <= 0:
+                temporary_deprioritized.add(r.rid)
+            elif not force_miss and len(key_ids) >= threshold:
+                in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
+                if in_batch_key in seen_in_batch_prefixes:
+                    if can_follow:
+                        temporary_deprioritized.add(r.rid)
+                else:
+                    seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
     def _match_for_ranking(
@@ -491,9 +472,9 @@ class SchedulePlanner:
             return
         threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
         if key_limit is not None or is_mm_page_proof_namespace(r.cache_salt):
-            # The temporary tree compares individual tokens, but admission
-            # can reuse only complete pages for recompute and media.
+            # Recompute and media matches can reuse only complete pages.
             threshold = ceil_align(threshold, self.tree_cache.page_size)
+        # A request can populate a prefix even when it cannot reuse it.
         can_follow = key_limit is None or key_limit >= threshold
         candidates.append((r, token_ids[:threshold], threshold, can_follow))
 
