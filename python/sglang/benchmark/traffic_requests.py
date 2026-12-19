@@ -84,6 +84,7 @@ class RequestFuncInput:
     extra_request_body: Dict[str, Any]
     timestamp: Optional[float] = None
     routing_key: Optional[str] = None
+    audio_data: Optional[List[str]] = None
     # Not in the repr: --print-requests prints each input.
     args: Optional["TrafficArgs"] = field(default=None, repr=False)
 
@@ -467,6 +468,28 @@ async def async_request_openai_chat_completions(
                 "content": content_items,
             },
         ]
+    elif request_func_input.audio_data:
+        # Build multi-audio content: a list of inline audio entries followed by
+        # the text. Clips are synthesized as `data:audio/wav;base64,...` URIs,
+        # so strip the data-URI prefix for the OpenAI-style ``input_audio``
+        # part; the server normalizes it back into a data URI.
+        content_items = [
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": audio_url.split(",", 1)[1],
+                    "format": "wav",
+                },
+            }
+            for audio_url in request_func_input.audio_data
+        ]
+        content_items.append({"type": "text", "text": request_func_input.prompt})
+        messages = [
+            {
+                "role": "user",
+                "content": content_items,
+            },
+        ]
     else:
         messages = [{"role": "user", "content": request_func_input.prompt}]
 
@@ -697,6 +720,8 @@ async def async_request_sglang_generate(
         # Add image data if available (list of image urls/base64)
         if request_func_input.image_data:
             payload["image_data"] = request_func_input.image_data
+        if request_func_input.audio_data:
+            payload["audio_data"] = request_func_input.audio_data
 
         headers = get_request_headers(args)
         if request_func_input.routing_key:

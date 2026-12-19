@@ -149,6 +149,11 @@ class TrafficArgs(
     random_input_len: int = 1024
     random_output_len: int = 1024
     random_range_ratio: float = 0.0
+    audio_count: int = 1
+    audio_duration: float = 5.0
+    audio_sample_rate: int = 16000
+    random_audio_count: bool = False
+    audio_content: str = "random"
     image_count: int = 1
     image_resolution: str = "1080p"
     random_image_count: bool = False
@@ -344,6 +349,39 @@ class TrafficArgs(
             type=str,
             default=cls.image_content,
             help=("Content for images for image dataset. Supports random and blank."),
+        )
+        # audio dataset args
+        parser.add_argument(
+            "--audio-count",
+            type=int,
+            default=cls.audio_count,
+            help="Number of audio clips per request (only available with the audio dataset)",
+        )
+        parser.add_argument(
+            "--audio-duration",
+            type=float,
+            default=cls.audio_duration,
+            help="Length in seconds of each synthetic audio clip for the audio dataset.",
+        )
+        parser.add_argument(
+            "--audio-sample-rate",
+            type=int,
+            default=cls.audio_sample_rate,
+            help="Sample rate (Hz) of synthetic audio clips for the audio dataset.",
+        )
+        parser.add_argument(
+            "--random-audio-count",
+            action="store_true",
+            help="Enable random audio clip count per request for the audio dataset.",
+        )
+        parser.add_argument(
+            "--audio-content",
+            type=str,
+            default=cls.audio_content,
+            help=(
+                "Content for clips in the audio dataset. "
+                "Supports random (sine tone + noise) and silence."
+            ),
         )
         parser.add_argument(
             "--request-rate",

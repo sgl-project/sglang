@@ -266,6 +266,8 @@ class DatasetArgs(OptionGroup):
         "generated-shared-prefix",
         "mmmu",
         "image",
+        "audio",
+        "random-audio",
         "mooncake",
         "longbench_v2",
         "speed-bench",
