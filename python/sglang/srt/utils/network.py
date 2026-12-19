@@ -692,11 +692,10 @@ class NetworkAddress:
         host, port_str = addr.rsplit(":", 1)
         if not host:
             raise ValueError(f"Empty host in address: {addr!r}")
-        # Guard against bare IPv6 slipping through
-        if ":" in host and _is_ipv6(host):
+        if ":" in host:
             raise ValueError(
                 f"Bare IPv6 address without brackets is ambiguous: {addr!r}. "
-                f"Use [{host}]:{port_str} instead."
+                "Use the [host]:port form instead."
             )
         return NetworkAddress(host, _parse_port(port_str))
 
