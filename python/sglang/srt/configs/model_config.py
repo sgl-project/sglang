@@ -2132,6 +2132,10 @@ class ModelConfig:
             self.hf_text_config, "num_nextn_predict_layers", None
         )
         self.vocab_size = self.hf_text_config.vocab_size
+        self.input_vocab_size = self.hf_text_config.vocab_size
+        # MllamaTextModel allocates vocab_size + 8 embedding rows for vision tokens.
+        if _hf_arch(self.hf_config) == "MllamaForConditionalGeneration":
+            self.input_vocab_size += 8
         # GLM-Image is the only model here whose output head predicts vision tokens.
         # Use vision_vocab_size for lm_head, LogitsProcessor, and graph-mode logits buffers.
         if _hf_arch(self.hf_config) == "GlmImageForConditionalGeneration":

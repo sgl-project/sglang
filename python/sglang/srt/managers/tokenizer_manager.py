@@ -187,6 +187,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -1742,6 +1743,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         if should_run_mm_processor:
+            if obj.input_ids is not None:
+                self._validate_input_ids_shape(obj.input_ids)
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
             if obj.video_data is not None and not isinstance(obj.video_data, list):
@@ -1832,14 +1835,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             mm_inputs = None
 
-        input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
-            obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
-        )
         is_multimodal = mm_inputs is not None or (
-            isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
+            isinstance(obj, GenerateReqInput)
+            and bool(obj.need_wait_for_mm_inputs)
+            and get_disagg().language_only
+            and contains_mm_input
         )
+        if isinstance(obj, EmbeddingReqInput) and obj.embedding_truncate is not None:
+            self._validate_input_ids(
+                obj,
+                input_ids,
+                check_element_types=obj.input_ids is not None,
+                is_multimodal=is_multimodal,
+                mm_inputs=mm_inputs,
+            )
+            input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
+                obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
+            )
         self._validate_one_request(
-            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
+            obj,
+            input_ids,
+            is_multimodal=is_multimodal,
+            mm_inputs=mm_inputs,
+            token_type_ids=token_type_ids,
         )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
@@ -2047,9 +2065,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         input_ids: List[int],
         *,
         is_multimodal: bool = False,
+        mm_inputs=None,
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
-        """Validates the input and requested token counts against the request length limits."""
+        """Validates request token IDs, length limits, and per-request constraints."""
+        self._validate_input_ids(
+            obj,
+            input_ids,
+            check_element_types=obj.input_ids is not None,
+            is_multimodal=is_multimodal,
+            mm_inputs=mm_inputs,
+        )
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(
@@ -2443,6 +2469,87 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"token_ids_logprob_rows must be {scored} lists (len(input_ids) - "
                 f"logprob_start_len - 1) of token ids in [0, {vocab_size})."
             )
+
+    def _allowed_mm_token_ids(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput], mm_inputs
+    ) -> set[int]:
+        ids: set[int] = set()
+        if mm_inputs is not None:
+            valid_items = [item for item in mm_inputs.mm_items if item.is_valid()]
+            if not valid_items:
+                return ids
+            modalities = {item.modality for item in valid_items}
+            mm_input_ids = {
+                Modality.IMAGE: mm_inputs.im_token_id,
+                Modality.VIDEO: mm_inputs.video_token_id,
+                Modality.AUDIO: mm_inputs.audio_token_id,
+            }
+            for modality in modalities:
+                value = mm_input_ids[modality]
+                if type(value) is int:
+                    ids.add(value)
+            for item in valid_items:
+                for value in item.padding_values():
+                    if type(value) is int:
+                        ids.add(value)
+        else:
+            modalities = {
+                modality
+                for modality, data in (
+                    (Modality.IMAGE, obj.image_data),
+                    (Modality.VIDEO, obj.video_data),
+                    (Modality.AUDIO, obj.audio_data),
+                )
+                if has_valid_data(data)
+            }
+            if not modalities:
+                return ids
+
+        if self.mm_processor is not None and self.mm_processor.mm_tokens is not None:
+            for modality in modalities:
+                value = self.mm_processor.mm_tokens.get_token_id_by_modality(modality)
+                if type(value) is int:
+                    ids.add(value)
+        return ids
+
+    @staticmethod
+    def _validate_input_ids_shape(input_ids) -> None:
+        if not isinstance(input_ids, (list, tuple, array)):
+            raise ValueError("input_ids must be a flat list of integers.")
+        if input_ids and set(map(type, input_ids)) != {int}:
+            raise ValueError("input_ids must be a flat list of integers.")
+
+    def _validate_input_ids(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: Optional[List[int]],
+        *,
+        check_element_types: bool = True,
+        is_multimodal: bool = False,
+        mm_inputs=None,
+    ) -> None:
+        if input_ids is None:
+            return
+        if check_element_types:
+            self._validate_input_ids_shape(input_ids)
+        elif not isinstance(input_ids, (list, tuple, array)):
+            raise ValueError("input_ids must be a flat list of integers.")
+        if not input_ids:
+            return
+        vocab_size = self.model_config.input_vocab_size
+        if 0 <= min(input_ids) and max(input_ids) < vocab_size:
+            return
+        allowed_mm_ids = (
+            self._allowed_mm_token_ids(obj, mm_inputs) if is_multimodal else ()
+        )
+        for token_id in input_ids:
+            if token_id < 0 or token_id >= vocab_size:
+                if token_id in allowed_mm_ids:
+                    continue
+                raise ValueError(
+                    f"input_ids contains out-of-vocabulary token id "
+                    f"{token_id}; valid range is [0, {vocab_size})."
+                )
 
     def _validate_token_ids_logprob(self, obj: GenerateReqInput) -> None:
         # Batch requests are split into per-request sub-objects before this
