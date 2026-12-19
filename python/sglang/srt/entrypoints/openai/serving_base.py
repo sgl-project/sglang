@@ -17,7 +17,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse, http_error_type
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -148,7 +148,7 @@ class OpenAIServingBase(ABC):
                 )
         except HTTPException as e:
             return self.create_error_response(
-                message=e.detail, err_type=str(e.status_code), status_code=e.status_code
+                message=e.detail, err_type=http_error_type(e), status_code=e.status_code
             )
         except ValueError as e:
             return self.create_error_response(
