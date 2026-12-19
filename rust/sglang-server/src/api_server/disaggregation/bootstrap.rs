@@ -40,7 +40,7 @@ struct PrefillServerInfo {
     attn_cp_size: i64,
     dp_size: i64,
     pp_size: i64,
-    dcp_size: i64,
+    attn_dcp_size: i64,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
     /// Omitted, as a server that predates version negotiation answers, when
@@ -134,7 +134,7 @@ struct Topology {
     attn_cp_size: Option<i64>,
     dp_size: Option<i64>,
     pp_size: Option<i64>,
-    dcp_size: Option<i64>,
+    attn_dcp_size: Option<i64>,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
     transfer_backend: Option<String>,
@@ -221,10 +221,6 @@ fn truthy(value: &serde_json::Value) -> bool {
     }
 }
 
-fn default_dcp_size() -> i64 {
-    1
-}
-
 /// PUT /route payload (`CommonKVManager.register_to_bootstrap`).
 #[derive(Deserialize)]
 struct Route {
@@ -234,8 +230,7 @@ struct Route {
     attn_cp_rank: i64,
     attn_dp_size: i64,
     attn_dp_rank: i64,
-    #[serde(default = "default_dcp_size")]
-    dcp_size: i64,
+    attn_dcp_size: i64,
     pp_size: i64,
     pp_rank: i64,
     system_dp_size: i64,
@@ -277,8 +272,8 @@ struct Route {
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
-    if body.dcp_size <= 0 || body.attn_tp_size % body.dcp_size != 0 {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid prefill dcp_size");
+    if body.attn_dcp_size <= 0 || body.attn_tp_size % body.attn_dcp_size != 0 {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid prefill attn_dcp_size");
     }
     // `system_dp_size == 1` → attention-dp topology; else system-dp topology.
     let dp_size = if body.system_dp_size == 1 {
@@ -316,7 +311,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .state_wire_by_stage
             .get(&body.pp_rank)
             .is_some_and(|wire| *wire != body.state_wire);
-        dcp_mismatch = topo.dcp_size.is_some_and(|size| size != body.dcp_size);
+        dcp_mismatch = topo
+            .attn_dcp_size
+            .is_some_and(|size| size != body.attn_dcp_size);
         watermark_mismatch =
             topo.registered_count > 0 && topo.watermark_policy != body.watermark_policy;
         aux_item_lens_mismatch =
@@ -346,7 +343,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.attn_cp_size.get_or_insert(body.attn_cp_size);
         topo.dp_size.get_or_insert(dp_size);
         topo.pp_size.get_or_insert(body.pp_size);
-        topo.dcp_size.get_or_insert(body.dcp_size);
+        topo.attn_dcp_size.get_or_insert(body.attn_dcp_size);
         topo.page_size.get_or_insert(body.page_size);
         if topo.kv_cache_dtype.is_none() {
             topo.kv_cache_dtype = body.kv_cache_dtype.clone();
@@ -412,7 +409,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     if dcp_mismatch {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "Inconsistent prefill dcp_size across ranks",
+            "Inconsistent prefill attn_dcp_size across ranks",
         );
     }
     if aux_item_lens_mismatch {
@@ -474,7 +471,7 @@ async fn route_get(
             attn_cp_size: topo.attn_cp_size.unwrap(),
             dp_size: topo.dp_size.unwrap(),
             pp_size: topo.pp_size.unwrap(),
-            dcp_size: topo.dcp_size.unwrap_or(1),
+            attn_dcp_size: topo.attn_dcp_size.unwrap(),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
             transfer_backend: topo.transfer_backend.clone(),
@@ -631,6 +628,7 @@ mod tests {
             "attn_tp_size": 1, "attn_tp_rank": 0,
             "attn_cp_size": 1, "attn_cp_rank": 0,
             "attn_dp_size": 1, "attn_dp_rank": 0,
+            "attn_dcp_size": 1,
             "pp_size": 1, "pp_rank": 0,
             "system_dp_size": 1, "system_dp_rank": 0,
             "rank_ip": "10.0.0.1", "rank_port": 17000,
@@ -734,7 +732,7 @@ mod tests {
             info,
             serde_json::json!({
                 "attn_tp_size": 1, "attn_cp_size": 1, "dp_size": 1, "pp_size": 1,
-                "dcp_size": 1,
+                "attn_dcp_size": 1,
                 "page_size": 64, "kv_cache_dtype": "auto",
                 "transfer_backend": "mooncake",
                 "header_vers": [0], "transport_vers": [[0, 0]],
@@ -788,17 +786,17 @@ mod tests {
     }
 
     #[test]
-    fn dcp_size_must_match_before_publishing_a_rank() {
+    fn attn_dcp_size_must_match_before_publishing_a_rank() {
         let (_rt, addr) = start_on_free_port();
-        let mut body = put_route(serde_json::json!({"attn_tp_size": 2, "dcp_size": 2}));
+        let mut body = put_route(serde_json::json!({"attn_tp_size": 2, "attn_dcp_size": 2}));
         assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
         body["attn_tp_rank"] = 1.into();
-        body["dcp_size"] = 1.into();
+        body["attn_dcp_size"] = 1.into();
         assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 400);
         assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
-        body["dcp_size"] = 2.into();
+        body["attn_dcp_size"] = 2.into();
         assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
-        assert_eq!(sentinel_info(addr)["dcp_size"], 2);
+        assert_eq!(sentinel_info(addr)["attn_dcp_size"], 2);
     }
 
     #[test]

@@ -62,6 +62,7 @@ def prefill_info(spec_kv_layout, **extra):
     info = PrefillServerInfo(
         attn_tp_size=1,
         attn_cp_size=1,
+        attn_dcp_size=1,
         dp_size=1,
         pp_size=1,
         page_size=PAGE,
@@ -178,6 +179,7 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             attn_tp_size=1,
             attn_tp_rank=0,
             attn_cp_size=1,
+            attn_dcp_size=1,
             attn_cp_rank=0,
             attn_dp_size=1,
             attn_dp_rank=0,
@@ -210,18 +212,22 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
                 self.assertEqual(payload.get("spec_kv_layout"), expected)
                 self.assertEqual("spec_kv_layout" in payload, expected is not None)
 
+    def test_registration_requires_attn_dcp_size(self):
+        self.row.pop("attn_dcp_size")
+        self.assertEqual(register(bootstrap_server(), self.row).status, 400)
+
     def test_rejected_dcp_rank_cannot_publish_its_draft_layout(self):
         server = bootstrap_server()
-        row = dict(self.row, attn_tp_size=2, pp_size=1, dcp_size=2)
+        row = dict(self.row, attn_tp_size=2, pp_size=1, attn_dcp_size=2)
         self.assertEqual(register(server, row).status, 200)
         rejected = register(
-            server, row, attn_tp_rank=1, dcp_size=1, spec_kv_layout=DSPARK
+            server, row, attn_tp_rank=1, attn_dcp_size=1, spec_kv_layout=DSPARK
         )
         self.assertEqual(rejected.status, 400)
         self.assertEqual(register(server, row, attn_tp_rank=1).status, 200)
         status, payload = route(server)
         self.assertEqual(status, 200)
-        self.assertEqual(payload["dcp_size"], 2)
+        self.assertEqual(payload["attn_dcp_size"], 2)
         self.assertNotIn("spec_kv_layout", payload)
 
     def test_a_retried_registration_counts_once(self):

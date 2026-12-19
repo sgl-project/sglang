@@ -74,7 +74,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         topology_by_registry = {}
         for put_call in mock_put.call_args_list:
             payload = put_call.kwargs["json"]
-            self.assertEqual(payload["dcp_size"], 2)
+            self.assertEqual(payload["attn_dcp_size"], 2)
             topology_by_registry.setdefault(put_call.args[0], {})[
                 (payload["attn_dp_rank"], payload["attn_tp_rank"])
             ] = (payload["rank_ip"], payload["rank_port"])

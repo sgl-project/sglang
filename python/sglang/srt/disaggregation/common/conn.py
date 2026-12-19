@@ -190,12 +190,12 @@ class PrefillServerInfo:
     # Topology fields (fetched from bootstrap server)
     attn_tp_size: int
     attn_cp_size: int
+    attn_dcp_size: int
     dp_size: int
     pp_size: int
     page_size: Optional[int]
     kv_cache_dtype: Optional[str]
     follow_bootstrap_room: bool
-    dcp_size: int = 1
     enable_dsa_cache_layer_split: bool = False
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
@@ -238,9 +238,9 @@ class PrefillServerInfo:
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
         self.attn_cp_size = int(self.attn_cp_size)
+        self.attn_dcp_size = int(self.attn_dcp_size)
         self.dp_size = int(self.dp_size)
         self.pp_size = int(self.pp_size)
-        self.dcp_size = int(self.dcp_size)
         self.page_size = int(self.page_size) if self.page_size is not None else None
         self.kv_cache_dtype = (
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
@@ -2260,25 +2260,25 @@ class CommonKVManager(BaseKVManager):
                     f"state types {[st.value for st in block_scale_states]}."
                 )
 
-        if self.dcp_size > 1 or info.dcp_size != 1:
+        if self.dcp_size > 1 or info.attn_dcp_size != 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
                 raise RuntimeError("PD DCP requires an MLA or hybrid-MLA KV pool.")
-            if info.dcp_size > self.dcp_size and self.decode_enable_radix_cache:
+            if info.attn_dcp_size > self.dcp_size and self.decode_enable_radix_cache:
                 raise RuntimeError(
                     "PD DCP fan-in requires disabling decode radix cache: a decode "
                     "prefix may end inside a prefill page."
                 )
-            needs_relayout = info.dcp_size != self.dcp_size or (
+            needs_relayout = info.attn_dcp_size != self.dcp_size or (
                 self.is_hybrid_mla_backend and info.attn_tp_size != self.attn_tp_size
             )
             if (
-                info.dcp_size > 1
+                info.attn_dcp_size > 1
                 and needs_relayout
                 and not self.supports_prefill_dcp_relayout
             ):
                 raise RuntimeError(
                     f"{type(self).__name__} does not support PD DCP relayout from "
-                    f"prefill DCP-{info.dcp_size} to decode DCP-{self.dcp_size}"
+                    f"prefill DCP-{info.attn_dcp_size} to decode DCP-{self.dcp_size}"
                 )
             if info.attn_cp_size != 1:
                 raise RuntimeError(
@@ -2299,17 +2299,17 @@ class CommonKVManager(BaseKVManager):
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
         info.dcp_mapping = None
-        if self.dcp_size > 1 or info.dcp_size != 1:
+        if self.dcp_size > 1 or info.attn_dcp_size != 1:
             topology = DcpTopology(
                 info.attn_tp_size,
-                info.dcp_size,
+                info.attn_dcp_size,
                 self.attn_tp_size,
                 self.dcp_size,
                 self.is_hybrid_mla_backend or bool(self.kv_args.draft_kv_head_num),
             )
             topology.validate()
             # Unsharded prefill uses the existing contiguous TP groups.
-            if info.dcp_size > 1:
+            if info.attn_dcp_size > 1:
                 info.dcp_mapping = topology.decode_mapping(
                     self.kv_args.engine_rank % self.attn_tp_size
                 )
@@ -2469,7 +2469,7 @@ class CommonKVManager(BaseKVManager):
             "attn_cp_rank": attn_cp[1],
             "attn_dp_size": self.attn_dp_size,
             "attn_dp_rank": self.attn_dp_rank,
-            "dcp_size": self.dcp_size,
+            "attn_dcp_size": self.dcp_size,
             "pp_size": self.pp_size,
             "pp_rank": self.pp_rank,
             "system_dp_size": self.system_dp_size,
@@ -4121,8 +4121,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.pp_size = None
         self.attn_tp_size = None
         self.attn_cp_size = None
+        self.attn_dcp_size = None
         self.dp_size = None
-        self.dcp_size = 1
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
         self.transfer_backend: Optional[str] = None
@@ -4215,6 +4215,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         attn_tp_rank = data["attn_tp_rank"]
         attn_cp_size = data["attn_cp_size"]
         attn_cp_rank = data["attn_cp_rank"]
+        attn_dcp_size = data.get("attn_dcp_size")
         attn_dp_size = data["attn_dp_size"]
         attn_dp_rank = data["attn_dp_rank"]
         pp_size = data["pp_size"]
@@ -4236,6 +4237,16 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
 
+        if (
+            type(attn_dcp_size) is not int
+            or attn_dcp_size <= 0
+            or attn_tp_size % attn_dcp_size
+        ):
+            return web.Response(text="Invalid prefill attn_dcp_size", status=400)
+        if self.attn_dcp_size is not None and self.attn_dcp_size != attn_dcp_size:
+            return web.Response(
+                text="Inconsistent prefill attn_dcp_size across ranks", status=400
+            )
         if self._registered_count and (
             self.transfer_backend,
             self.header_vers,
@@ -4282,15 +4293,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="PD state entries differ across the ranks of one pipeline stage",
                 status=400,
             )
-        rank_dcp_size = int(data.get("dcp_size", 1))
-        if rank_dcp_size <= 0 or attn_tp_size % rank_dcp_size:
-            return web.Response(text="Invalid prefill dcp_size", status=400)
-        if self._registered_count and self.dcp_size != rank_dcp_size:
-            return web.Response(
-                text="Inconsistent prefill dcp_size across ranks", status=400
-            )
 
-        self.dcp_size = rank_dcp_size
         self.transfer_backend = transfer_backend
         self.header_vers = header_vers
         self.transport_vers = transport_vers
@@ -4307,6 +4310,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
         if self.attn_cp_size is None:
             self.attn_cp_size = attn_cp_size
+
+        if self.attn_dcp_size is None:
+            self.attn_dcp_size = attn_dcp_size
 
         if self.dp_size is None:
             self.dp_size = attn_dp_size if system_dp_size == 1 else system_dp_size
@@ -4399,9 +4405,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             info = PrefillServerInfo(
                 attn_tp_size=self.attn_tp_size,
                 attn_cp_size=self.attn_cp_size,
+                attn_dcp_size=self.attn_dcp_size,
                 dp_size=self.dp_size,
                 pp_size=self.pp_size,
-                dcp_size=self.dcp_size,
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
                 transfer_backend=self.transfer_backend,

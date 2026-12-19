@@ -947,6 +947,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 "attn_tp_size": 2,
                 "attn_tp_rank": tp_rank,
                 "attn_cp_size": 1,
+                "attn_dcp_size": 1,
                 "attn_cp_rank": 0,
                 "attn_dp_size": 1,
                 "attn_dp_rank": 0,
@@ -1034,6 +1035,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 "prefill:8998": PrefillServerInfo(
                     attn_tp_size=1,
                     attn_cp_size=1,
+                    attn_dcp_size=1,
                     dp_size=1,
                     pp_size=1,
                     page_size=4,
@@ -1349,8 +1351,8 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
+            attn_dcp_size=1,
             pp_size=1,
-            dcp_size=1,
             enable_kv_cache_sharding=True,
         )
         decode._resolve_rank_mapping(info)
@@ -1577,8 +1579,8 @@ class TestAuxRowSingleWriter(unittest.TestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=prefill_cp,
+            attn_dcp_size=1,
             pp_size=1,
-            dcp_size=1,
             enable_kv_cache_sharding=sharded,
             enable_dsa_cache_layer_split=False,
         )
@@ -2292,8 +2294,8 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
+            attn_dcp_size=1,
             pp_size=1,
-            dcp_size=1,
             enable_kv_cache_sharding=False,
         )
         decode._resolve_rank_mapping(info)
