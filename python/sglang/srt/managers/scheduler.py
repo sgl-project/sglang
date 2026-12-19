@@ -372,6 +372,10 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.managers.scheduler_components.wave_prefill import (
+    WavePrefillController,
+    WavePrefillPlan,
+)
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
     SchedulerWeightUpdaterManager,
@@ -1630,6 +1634,13 @@ class Scheduler(
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
+        self.wave_prefill = WavePrefillController(
+            wave_prefill_size=get_schedule().wave_prefill_size,
+            wave_ttft_budget_ms=get_schedule().wave_ttft_budget_ms,
+            chunked_prefill_size=self.chunked_prefill_size,
+            page_size=self.page_size,
+            gpu_id=getattr(self, "gpu_id", 0),
+        )
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
@@ -4897,6 +4908,9 @@ class Scheduler(
     @property
     def chunked_req(self) -> Optional[Req]:
         """The request between two chunks of its prefill, or None."""
+        wp = getattr(self, "wave_prefill", None)
+        if wp is not None and wp.has_staged:
+            return wp.active_chunked_req(self.chunked_reqs)
         return next(iter(self.chunked_reqs), None)
 
     def stash_chunked_request(self, req: Req):
@@ -4920,6 +4934,19 @@ class Scheduler(
         its logprob offset is still accounted).
         Mirrors ``handle_bootstrap_failure``.
         """
+        wp = getattr(self, "wave_prefill", None)
+        if wp is not None:
+            for wreq, abort_reason in wp.pop_ready_aborts(self.chunked_reqs):
+                sent_reason = wreq.discard_output_reason or abort_reason
+                reason = sent_reason or FINISH_ABORT("Aborted")
+                prepare_abort(wreq, reason.message, reason.status_code)
+                wreq.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+                wreq.clear_requested_finish()
+                self.request_retirer.abort(
+                    wreq, finished_reason=sent_reason and reason.to_json()
+                )
+                logger.debug(f"Abort wave-staged prefill request. {wreq.rid=}")
+
         req = self._pending_chunked_abort_req
         if req is None or req.pp_linker_verdict_pending:
             # A held chunk still owns the forward rows its verdict reports on.
@@ -5392,12 +5419,22 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        wp = getattr(self, "wave_prefill", None)
+        if wp is not None:
+            wp.prune_staged(self.chunked_reqs)
+        has_wave_work = wp is not None and wp.has_staged
+
         if (
-            running_batch.batch_is_full or len(self.waiting_queue) == 0
-        ) and self.chunked_req is None:
+            (running_batch.batch_is_full or len(self.waiting_queue) == 0)
+            and self.chunked_req is None
+            and not has_wave_work
+        ):
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
+        # Wave Prefill State C: hold new prefills while an active wave is decoding.
+        if wp is not None and wp.should_hold_prefill(running_bs, self.chunked_req):
+            return None, running_batch
         # Skipped during a chunked prefill: that pass must proceed regardless.
         if (
             self.min_free_slots_delayer is not None
@@ -5504,10 +5541,53 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        wave_plan = (
+            wp.plan(
+                running_bs=running_bs,
+                chunked_reqs=self.chunked_reqs,
+                waiting_queue=self.waiting_queue,
+                tree_cache=self.tree_cache,
+                avail_kv=self.token_to_kv_pool_allocator.available_size(),
+            )
+            if wp is not None
+            else WavePrefillPlan()
+        )
+        wave_launch_reqs = wave_plan.launch_reqs
+        wave_body_mode = wave_plan.body_mode
+        wave_tail_reserve = wave_plan.tail_reserve
+
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
-        if resumed_req is not None:
+        resumed_reqs_set: Set[Req] = set()
+        if wave_launch_reqs:
+            remaining_staged: List[Req] = []
+            for idx, sreq in enumerate(wave_launch_reqs):
+                sreq.init_next_round_input()
+                chunk_tokens = adder.chunk_budget(sreq)
+                if adder.chunked_req_waits or chunk_tokens <= 0:
+                    remaining_staged.extend(wave_launch_reqs[idx:])
+                    break
+                resumed_reqs_set.add(sreq)
+                if (
+                    adder.add_chunked_req(
+                        sreq, chunk_tokens, self.truncation_align_size
+                    )
+                    is None
+                ):
+                    move([sreq], self.prefill_launched_reqs)
+                else:
+                    if adder.chunked_req_waits:
+                        remaining_staged.extend(wave_launch_reqs[idx:])
+                    else:
+                        # Ran a partial tail chunk; keep sreq as active chunked_req
+                        # and hold the remaining staged requests for the next pass.
+                        remaining_staged.extend(wave_launch_reqs[idx + 1 :])
+                    break
+            if remaining_staged and wp is not None:
+                wp.restore_unlaunched(remaining_staged)
+        elif resumed_req is not None:
             resumed_req.init_next_round_input()
+            resumed_reqs_set.add(resumed_req)
             chunk_tokens = adder.chunk_budget(resumed_req)
             if adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
@@ -5517,6 +5597,12 @@ class Scheduler(
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
                 )
+            if wave_body_mode:
+                cur_rem = (
+                    len(resumed_req.full_untruncated_fill_ids) - resumed_req.prefix_len
+                )
+                if cur_rem > wave_tail_reserve:
+                    chunk_tokens = min(chunk_tokens, cur_rem - wave_tail_reserve)
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size
@@ -5579,6 +5665,10 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        if wave_launch_reqs or (wave_body_mode and resumed_req is not None):
+            candidates = []
+        elif wave_body_mode and len(candidates) > 0:
+            candidates = [candidates[0]]
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
@@ -5696,6 +5786,15 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
             prev_can_run_len = len(adder.can_run_list)
+            if (
+                wave_body_mode
+                and resumed_req is None
+                and adder.rem_chunk_tokens is not None
+                and req.extend_input_len > wave_tail_reserve
+            ):
+                adder.rem_chunk_tokens = min(
+                    adder.rem_chunk_tokens, req.extend_input_len - wave_tail_reserve
+                )
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -5768,7 +5867,7 @@ class Scheduler(
             for req in can_run_list:
                 retries.cancel(req.rid)
         # Every other request of the batch comes from the waiting queue.
-        admitted = [req for req in can_run_list if req is not resumed_req]
+        admitted = [req for req in can_run_list if req not in resumed_reqs_set]
         self.invariant_checker.check_admitted(admitted)
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
@@ -7513,15 +7612,15 @@ class Scheduler(
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
-                if recv_req.rid != chunked_req.rid:
-                    # Matched by prefix only: the reason belongs to another
-                    # request, so keep whatever this one already recorded.
-                    return
-                reason = recv_req.finished_reason
-                self._pending_chunked_abort_reason = reason and FINISH_ABORT(
-                    message=reason.get("message"),
-                    status_code=reason.get("status_code"),
-                )
+                if recv_req.rid == chunked_req.rid:
+                    reason = recv_req.finished_reason
+                    self._pending_chunked_abort_reason = reason and FINISH_ABORT(
+                        message=reason.get("message"),
+                        status_code=reason.get("status_code"),
+                    )
+        wp = getattr(self, "wave_prefill", None)
+        if wp is not None:
+            wp.queue_aborts(recv_req)
 
     def abort_request(self, recv_req: AbortReq):
         # Encoder waiters were already aborted in arrival order by
@@ -7623,6 +7722,10 @@ class Scheduler(
             and self.disaggregation_mode != DisaggregationMode.PREFILL
         ):
             retract_reqs.append(self.chunked_req)
+
+        wp = getattr(self, "wave_prefill", None)
+        if wp is not None and self.disaggregation_mode != DisaggregationMode.PREFILL:
+            retract_reqs.extend(wp.take_staged_for_retract())
 
         if self.hisparse_coordinator is not None:
             # Only a running loop moves a staged request on;
