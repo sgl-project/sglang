@@ -524,6 +524,7 @@ def _glm4v_uses_mrope(hf_config) -> bool:
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
+    input_ids_modalities = frozenset({Modality.IMAGE})
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
     generates_input_ids_from_raw_prompt = True
