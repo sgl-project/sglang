@@ -143,19 +143,22 @@ class WatchdogRaw:
             )
 
     def _watchdog_once(self):
-        watchdog_last_counter = 0
+        watchdog_last_counter = None
         watchdog_last_time = time.perf_counter()
+        was_active = False
 
         while True:
             current = time.perf_counter()
             if self.is_active():
                 current_counter = self.get_counter()
-                if watchdog_last_counter == current_counter:
-                    if current > watchdog_last_time + self.watchdog_timeout:
-                        break
-                else:
+                if not was_active or watchdog_last_counter != current_counter:
                     watchdog_last_counter = current_counter
                     watchdog_last_time = current
+                elif current > watchdog_last_time + self.watchdog_timeout:
+                    break
+                was_active = True
+            else:
+                was_active = False
             time.sleep(self.watchdog_timeout / 2)
 
         if self.dump_info is not None and (info_msg := self.dump_info()):
