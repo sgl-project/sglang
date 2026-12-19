@@ -11,7 +11,8 @@ without this wrapper.
 
 The covered HF classes share Qwen2-VL's patch layout and differ in geometry:
 Qwen2-VL (Qwen2-VL through Qwen3.6), GLM-4.1V/4.5V, GLM-4.6V, and GLM-5-Next,
-which also zero-pads the resized image to its aligned canvas.
+which also zero-pads the resized image to its aligned canvas. PaddleOCR-VL
+keeps its patches in row-major (NaViT) order as ``[N, C, patch, patch]``.
 """
 
 import copy
@@ -31,6 +32,9 @@ from transformers.image_utils import PILImageResampling, pil_torch_interpolation
 from transformers.models.glm4v import image_processing_glm4v as glm4v
 from transformers.models.glm5_next import image_processing_glm5_next as glm5_next
 from transformers.models.glm46v import image_processing_glm46v as glm46v
+from transformers.models.paddleocr_vl import (
+    image_processing_paddleocr_vl as paddleocr_vl,
+)
 from transformers.models.qwen2_vl import image_processing_qwen2_vl as qwen2_vl
 
 from sglang.kernels import get_kernel
@@ -121,6 +125,17 @@ def _qwen2_vl_canvas(height: int, width: int, kwargs: dict) -> _Canvas:
     return _Canvas(height=height, width=width)
 
 
+def _paddleocr_vl_canvas(height: int, width: int, kwargs: dict) -> _Canvas:
+    height, width = paddleocr_vl.smart_resize(
+        height,
+        width,
+        factor=kwargs["patch_size"] * kwargs["merge_size"],
+        min_pixels=kwargs["size"].shortest_edge,
+        max_pixels=kwargs["size"].longest_edge,
+    )
+    return _Canvas(height=height, width=width)
+
+
 def _glm4v_canvas(smart_resize) -> Callable[[int, int, dict], _Canvas]:
     """GLM-4.1V and GLM-4.6V budget one temporal patch; each module has its own copy."""
 
@@ -175,9 +190,12 @@ def _resize_on_gpu(
     images: list[torch.Tensor],
     kwargs: dict,
     canvas_of: Callable[[int, int, dict], _Canvas],
+    navit: bool = False,
 ) -> BatchFeature:
     patch_size = kwargs["patch_size"]
-    patches = (patch_size, kwargs["merge_size"], kwargs["temporal_patch_size"])
+    # NaViT order is Qwen2-VL's layout without the merge-window grouping.
+    merge_size = 1 if navit else kwargs["merge_size"]
+    patches = (patch_size, merge_size, kwargs["temporal_patch_size"])
     lut = _normalization_table(image_processor, kwargs)
     canvases = [canvas_of(*image.shape[-2:], kwargs) for image in images]
     sizes = [
@@ -205,6 +223,8 @@ def _resize_on_gpu(
             out=pixel_values[start : start + count],
         )
         start += count
+    if navit:
+        pixel_values = pixel_values.view(-1, 3 * patches[2], patch_size, patch_size)
     grid = [[1, height // patch_size, width // patch_size] for height, width in sizes]
     return BatchFeature(
         data={
@@ -224,6 +244,7 @@ def _preprocess(
     hf_preprocess,
     canvas_of: Callable[[int, int, dict], _Canvas],
     reads_size: bool,
+    navit: bool = False,
 ) -> BatchFeature:
     if args or not images or any(not image.is_cuda for image in images):
         return hf_preprocess(images, *args, **kwargs)
@@ -231,7 +252,7 @@ def _preprocess(
     if reason is not None:
         _warn_inexact_fallback(reason)
         return hf_preprocess(images, **kwargs)
-    return _resize_on_gpu(image_processor, images, kwargs, canvas_of)
+    return _resize_on_gpu(image_processor, images, kwargs, canvas_of, navit=navit)
 
 
 class ExactGpuQwen2VLImageProcessor(qwen2_vl.Qwen2VLImageProcessor):
@@ -295,11 +316,28 @@ class ExactGpuGlm5NextImageProcessor(glm5_next.Glm5NextImageProcessor):
         )
 
 
+class ExactGpuPaddleOCRVLImageProcessor(paddleocr_vl.PaddleOCRVLImageProcessor):
+    """PaddleOCRVLImageProcessor whose CUDA results equal its CPU results."""
+
+    def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
+        return _preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            hf_preprocess=super()._preprocess,
+            canvas_of=_paddleocr_vl_canvas,
+            reads_size=True,
+            navit=True,
+        )
+
+
 _EXACT_CLASSES = {
     qwen2_vl.Qwen2VLImageProcessor: ExactGpuQwen2VLImageProcessor,
     glm4v.Glm4vImageProcessor: ExactGpuGlm4vImageProcessor,
     glm46v.Glm46VImageProcessor: ExactGpuGlm46VImageProcessor,
     glm5_next.Glm5NextImageProcessor: ExactGpuGlm5NextImageProcessor,
+    paddleocr_vl.PaddleOCRVLImageProcessor: ExactGpuPaddleOCRVLImageProcessor,
 }
 
 
