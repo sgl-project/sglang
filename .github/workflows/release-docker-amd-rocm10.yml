@@ -130,11 +130,11 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Push to lmsysorg/sglang-rocm
+      - name: Push to lmsysorg/sglang-rocm-nightly
         if: env.PUSH_IMAGES == 'true'
         run: |
-          docker tag "rocm/sgl-dev:${IMAGE_TAG}" "lmsysorg/sglang-rocm:${IMAGE_TAG}"
-          docker push "lmsysorg/sglang-rocm:${IMAGE_TAG}"
+          docker tag "rocm/sgl-dev:${IMAGE_TAG}" "lmsysorg/sglang-rocm-nightly:${IMAGE_TAG}"
+          docker push "lmsysorg/sglang-rocm-nightly:${IMAGE_TAG}"
 
   publish-gfx1250-rocm101:
     if: github.repository == 'sgl-project/sglang' && (github.event_name != 'workflow_dispatch' || inputs.job_select == 'all' || inputs.job_select == 'publish-gfx1250-rocm101')
@@ -209,11 +209,11 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Push to lmsysorg/sglang-rocm
+      - name: Push to lmsysorg/sglang-rocm-nightly
         if: env.PUSH_IMAGES == 'true'
         run: |
-          docker tag "rocm/sgl-dev:${IMAGE_TAG}" "lmsysorg/sglang-rocm:${IMAGE_TAG}"
-          docker push "lmsysorg/sglang-rocm:${IMAGE_TAG}"
+          docker tag "rocm/sgl-dev:${IMAGE_TAG}" "lmsysorg/sglang-rocm-nightly:${IMAGE_TAG}"
+          docker push "lmsysorg/sglang-rocm-nightly:${IMAGE_TAG}"
 
   # gfx1250 (MI45x) runs on the same schedule as the pair above but stays a
   # separate job: no MI450 runner pool consumes the image, so a bring-up build
@@ -290,8 +290,8 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Push to lmsysorg/sglang-rocm
+      - name: Push to lmsysorg/sglang-rocm-nightly
         if: env.PUSH_IMAGES == 'true'
         run: |
-          docker tag "rocm/sgl-dev:${IMAGE_TAG}" "lmsysorg/sglang-rocm:${IMAGE_TAG}"
-          docker push "lmsysorg/sglang-rocm:${IMAGE_TAG}"
+          docker tag "rocm/sgl-dev:${IMAGE_TAG}" "lmsysorg/sglang-rocm-nightly:${IMAGE_TAG}"
+          docker push "lmsysorg/sglang-rocm-nightly:${IMAGE_TAG}"
