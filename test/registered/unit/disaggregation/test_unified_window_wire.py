@@ -13,6 +13,7 @@ import torch
 
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
@@ -210,7 +211,7 @@ class TestStaticLabelEntries(CustomTestCase):
                 kind=kind,
                 labels=torch.zeros(slots, CANARY_SLOT_BYTES, dtype=torch.uint8),
                 real_kv_sources=(),
-                id_translation=None,
+                addresses=AddressSource.for_slots(slots),
                 kv_token_id_vs_position_offset=offset,
             )
             for kind, slots, offset in (

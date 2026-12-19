@@ -135,11 +135,11 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                     )
                     if window:
                         self.assertIs(
-                            band.id_translation.table, pool.full_to_swa_index_mapping
+                            band.addresses.mapping, pool.full_to_swa_index_mapping
                         )
-                        self.assertEqual(band.id_translation.unit_tokens, 1)
+                        self.assertEqual(band.addresses.map_unit, 1)
                     else:
-                        self.assertIsNone(band.id_translation)
+                        self.assertIsNone(band.addresses.mapping)
                 self.assertEqual(
                     storage.carriage(),
                     CanaryCarriage(pd=True, retraction=name in _RETRACTION_CARRIED),
@@ -167,7 +167,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         new = torch.tensor([21, 22], device=self.device)
         mapping = pool.full_to_swa_index_mapping
         mapping[old] = torch.tensor([4, 5], device=self.device)
-        self.assertEqual(window.resolve_rows(old).tolist(), [4, 5])
+        self.assertEqual(window.addresses.resolve(old).tolist(), [4, 5])
         full.labels[1].fill_(11)
         full.labels[2].fill_(12)
         window.labels[4].fill_(14)

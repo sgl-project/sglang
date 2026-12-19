@@ -6,7 +6,6 @@ from typing import Any, Callable, Iterator, Optional
 import torch
 
 from sglang.kernels.ops.kv_canary import consts
-from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
 from sglang.kernels.ops.kv_canary.plan_ref import (
     launch_canary_plan_kernels_torch_reference,
 )
@@ -30,6 +29,9 @@ from sglang.test.kernels.kv_canary._canary_helpers import (
     assert_canary_state_equal,
     make_log_pair,
 )
+from sglang.test.kernels.kv_canary._constants import ANY_LABEL_ROWS
+from sglang.test.kernels.kv_canary._fixtures import make_out_cache_loc
+from sglang.test.kernels.kv_canary.explicit_plan import launch_canary_plan_kernels
 
 _DEVICE = torch.device("cuda")
 
@@ -53,9 +55,9 @@ def _run_both_plan(
     req_to_verify_expected_tokens: Optional[torch.Tensor] = None,
     req_to_verify_expected_tokens_valid_lens: Optional[torch.Tensor] = None,
     kv_token_id_vs_position_offset: int = 0,
+    num_label_rows: int = ANY_LABEL_ROWS,
 ) -> None:
     _ = extras
-    verify_capacity = int(triton_verify.verify_slot_indices.shape[0])
     # Default lens to "no tighter bound than pool width" so existing kernel tests that
     # only care about gather wiring keep their old semantics without each call site
     # explicitly building a per-req lens tensor.
@@ -69,34 +71,36 @@ def _run_both_plan(
             dtype=torch.int64,
             device=req_pool_indices.device,
         )
-    launch_canary_plan_kernels(
-        verify_plan_out=triton_verify,
-        write_plan_out=triton_write,
+    out_cache_loc = make_out_cache_loc(
         req_pool_indices=req_pool_indices,
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
-        swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
-        verify_capacity=verify_capacity,
-        req_to_verify_expected_tokens=req_to_verify_expected_tokens,
-        req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
-        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
-    launch_canary_plan_kernels_torch_reference(
-        verify_plan_out=ref_verify,
-        write_plan_out=ref_write,
-        req_pool_indices=req_pool_indices,
-        prefix_lens=prefix_lens,
-        extend_seq_lens=extend_seq_lens,
-        req_to_token=req_to_token,
-        swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
-        verify_capacity=int(ref_verify.verify_slot_indices.shape[0]),
-        req_to_verify_expected_tokens=req_to_verify_expected_tokens,
-        req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
-        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
-    )
+    triton_rows = torch.full_like(out_cache_loc, -7)
+    ref_rows = torch.full_like(out_cache_loc, -7)
+    for runner, verify_plan, write_plan, rows in (
+        (launch_canary_plan_kernels, triton_verify, triton_write, triton_rows),
+        (launch_canary_plan_kernels_torch_reference, ref_verify, ref_write, ref_rows),
+    ):
+        runner(
+            verify_plan_out=verify_plan,
+            write_plan_out=write_plan,
+            req_pool_indices=req_pool_indices,
+            prefix_lens=prefix_lens,
+            extend_seq_lens=extend_seq_lens,
+            req_to_token=req_to_token,
+            out_cache_loc=out_cache_loc,
+            write_rows_out=rows,
+            swa_window_size=swa_window_size,
+            id_table=full_to_swa_index_mapping,
+            id_table_unit=1,
+            num_label_rows=num_label_rows,
+            verify_capacity=int(verify_plan.verify_slot_indices.shape[0]),
+            req_to_verify_expected_tokens=req_to_verify_expected_tokens,
+            req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
+            kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+        )
     torch.cuda.synchronize()
 
     if assert_equal:
@@ -108,6 +112,8 @@ def _run_both_plan(
             active_verify_entries=active_verify_entries,
             active_write_reqs=active_write_reqs,
         )
+        total_write = int(triton_write.write_offsets[int(req_pool_indices.shape[0])])
+        assert torch.equal(triton_rows[:total_write], ref_rows[:total_write])
 
 
 def _assert_plans_byte_equal(
@@ -531,6 +537,7 @@ def run_plan_diff(
     req_to_verify_expected_tokens: Optional[torch.Tensor] = None,
     req_to_verify_expected_tokens_valid_lens: Optional[torch.Tensor] = None,
     kv_token_id_vs_position_offset: int = 0,
+    num_label_rows: int = ANY_LABEL_ROWS,
 ) -> None:
     """Thin wrapper around ``_run_both_plan`` that unpacks ``((triton_v, triton_w), (ref_v, ref_w))``
     plan pairs to drop the per-call-site ``triton_verify=.../triton_write=.../ref_verify=...`` block.
@@ -554,4 +561,5 @@ def run_plan_diff(
         req_to_verify_expected_tokens=req_to_verify_expected_tokens,
         req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+        num_label_rows=num_label_rows,
     )

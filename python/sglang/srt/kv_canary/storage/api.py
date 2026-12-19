@@ -13,9 +13,8 @@ from typing import Optional, Protocol
 import msgspec
 import torch
 
-from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
-from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource
 
 
 class PoolKind(IntEnum):
@@ -26,27 +25,12 @@ class PoolKind(IntEnum):
     SWA = 1
 
 
-class IdTranslation(msgspec.Struct, frozen=True, kw_only=True):
-    """How a band reads a request-table id: its label row is
-    ``table[id // unit_tokens] * unit_tokens + id % unit_tokens``. An id past
-    the table, or whose entry is <= 0, has none: entry 0 is the padding row, a
-    window's evicted rows, a page map's sink.
-
-    ``table``: int64. A static window's full-to-window slot table has
-    ``unit_tokens`` 1; a page map has the page size.
-    """
-
-    table: torch.Tensor
-    unit_tokens: int = 1
-
-
 class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     """One chain of labels over one sub-pool's slots.
 
     ``labels``: one label row per slot, ``[slots, CANARY_SLOT_BYTES]`` uint8.
     ``real_kv_sources``: the KV bytes each label's fingerprint covers; empty
-    for none. ``id_translation``: how request-table ids reach the label rows,
-    for a window band; None when they index the labels directly.
+    for none. The addresses describe this sub-pool's physical coordinates.
     ``kv_token_id_vs_position_offset``: 0 for the target's chain; 1 for an
     EAGLE draft runner's, whose slot ``p`` holds the token at ``p + 1``.
     ``sub_pool``: the sub-pool whose slots the band labels, by the name a
@@ -57,19 +41,9 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     kind: PoolKind
     labels: torch.Tensor
     real_kv_sources: tuple[RealKvSource, ...]
-    id_translation: Optional[IdTranslation]
+    addresses: AddressSource
     kv_token_id_vs_position_offset: int
     sub_pool: Optional[str] = None
-
-    def resolve_rows(self, ids: torch.Tensor) -> torch.Tensor:
-        """Return a label row for each request-table ID, or ``UNBOUND_ROW``."""
-        translation = self.id_translation
-        return resolve_rows(
-            ids,
-            id_table=None if translation is None else translation.table,
-            id_table_unit=1 if translation is None else translation.unit_tokens,
-            num_label_rows=num_label_rows(self.labels),
-        )
 
 
 class CanaryCarriage(msgspec.Struct, frozen=True, kw_only=True):

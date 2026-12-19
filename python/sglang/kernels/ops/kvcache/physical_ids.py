@@ -19,6 +19,9 @@ class AddressError(IntEnum):
     STORE = 7
 
 
+# The verifier treats a zero reason byte as "no address error".
+assert all(0 < reason.value <= 0xFF for reason in AddressError)
+
 PENDING = -1
 COMPLETE = 2**63 - 1
 

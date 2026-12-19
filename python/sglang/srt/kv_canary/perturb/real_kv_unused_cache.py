@@ -127,7 +127,7 @@ def _pick_sweep_slot_for_group(
         unlocked_only=True,
         swa_resident_only=group.kind is PoolKind.SWA,
     )
-    rows = group.resolve_rows(walk_result.slot_indices.to(group.labels.device))
+    rows = group.addresses.resolve(walk_result.slot_indices.to(group.labels.device))
     slots = [row for row in rows.tolist() if row != UNBOUND_ROW]
     if not slots:
         return None

@@ -114,7 +114,7 @@ def _draw_random_verify_inputs(rng: random.Random) -> VerifyFuzzInputs:
 
     # Inject prev_slot == TOKEN_TO_KV_SLOT_PADDING into ~15% of entries so the differential
     # harness exercises the chain-check-skip branch (added for SWA-evicted ancestor handling).
-    # Done AFTER stamp_clean_chain so the stored prev_hash on those slots is still chain-clean;
+    # Done AFTER stamp_clean_chain so the stored prefix_hash on those slots is still chain-clean;
     # the kernel must rely on prev_slot==padding (not on stored hash) to decide whether to skip.
     for i in range(plan_size):
         if rng.random() < 0.15:

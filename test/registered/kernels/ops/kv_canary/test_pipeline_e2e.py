@@ -6,12 +6,12 @@ import pytest
 import torch
 
 from sglang.kernels.ops.kv_canary import consts
-from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
 from sglang.kernels.ops.kv_canary.plan_ref import (
     launch_canary_plan_kernels_torch_reference,
 )
 from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
+    ForwardChecks,
     RealKvSource,
     VerifyOrWriteContext,
     VerifyPlan,
@@ -24,6 +24,7 @@ from sglang.kernels.ops.kv_canary.write import WritePlan, launch_canary_write_ke
 from sglang.kernels.ops.kv_canary.write_ref import (
     launch_canary_write_kernel_torch_reference,
 )
+from sglang.kernels.ops.kvcache.physical_ids import AddressError, AddressSource
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.kv_canary._canary_helpers import (
     FakeViolationLog,
@@ -34,11 +35,13 @@ from sglang.test.kernels.kv_canary._canary_helpers import (
     stamp_clean_chain,
     write_slot_fields,
 )
+from sglang.test.kernels.kv_canary._constants import ANY_LABEL_ROWS
 from sglang.test.kernels.kv_canary._fixtures import (
     clone_real_kv_sources,
     empty_extras,
     make_req_to_token,
 )
+from sglang.test.kernels.kv_canary.explicit_plan import launch_canary_plan_kernels
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -97,6 +100,8 @@ def _run_pipeline(
         if real
         else launch_canary_plan_kernels_torch_reference
     )
+    # The write kernel below takes ``out_cache_loc`` as the rows themselves, as
+    # these cases give them; the plan's own resolution of the new rows is unused.
     plan_fn(
         verify_plan_out=plan_v,
         write_plan_out=plan_w,
@@ -104,8 +109,12 @@ def _run_pipeline(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
+        id_table=full_to_swa_index_mapping,
+        id_table_unit=1,
+        num_label_rows=ANY_LABEL_ROWS,
         verify_capacity=verify_capacity,
         req_to_verify_expected_tokens=req_to_verify_expected_tokens,
         req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
@@ -582,7 +591,7 @@ def test_pipeline_negative_slot_swa_out_of_window() -> None:
 
 
 def test_pipeline_ring_overflow_via_real_plan() -> None:
-    """Verify detects >capacity violations when prev_hash is pre-corrupted; write_index byte-equal, ring relaxed."""
+    """Verify detects >capacity violations when prefix_hash is pre-corrupted; write_index byte-equal, ring relaxed."""
     max_seq_len = 16
     max_reqs = 4
     req_to_token = _linear_r2t(max_reqs=max_reqs, max_seq_len=max_seq_len)
@@ -595,7 +604,7 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
 
     num_slots = max_reqs * max_seq_len
 
-    # Step 1: pre-pollute canary_buf slots [0..n_slots) with wrong prev_hash so verify fires n_slots violations.
+    # Step 1: pre-pollute canary_buf slots [0..n_slots) with wrong prefix_hash so verify fires n_slots violations.
     buf_real = make_canary_buf(num_slots=num_slots, device=_DEVICE)
     buf_ref = make_canary_buf(num_slots=num_slots, device=_DEVICE)
     for slot_idx in range(n_slots):
@@ -606,7 +615,7 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
                 slot_idx=full_slot,
                 token=slot_idx + 1,
                 position=slot_idx,
-                prev_hash=0x1234_DEAD_BEEF_0000 + slot_idx,
+                prefix_hash=0x1234_DEAD_BEEF_0000 + slot_idx,
                 real_kv_hash=0,
             )
 
@@ -626,8 +635,12 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=0,
-        full_to_swa_index_mapping=None,
+        id_table=None,
+        id_table_unit=1,
+        num_label_rows=ANY_LABEL_ROWS,
         verify_capacity=int(plan_v_real.verify_slot_indices.shape[0]),
         req_to_verify_expected_tokens=None,
         req_to_verify_expected_tokens_valid_lens=None,
@@ -640,8 +653,12 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=0,
-        full_to_swa_index_mapping=None,
+        id_table=None,
+        id_table_unit=1,
+        num_label_rows=ANY_LABEL_ROWS,
         verify_capacity=int(plan_v_ref.verify_slot_indices.shape[0]),
         req_to_verify_expected_tokens=None,
         req_to_verify_expected_tokens_valid_lens=None,
@@ -700,7 +717,7 @@ def test_pipeline_kernel_kind_propagates(kernel_kind: CanaryLaunchTag) -> None:
         slot_idx=1 * max_seq_len,
         token=7,
         position=99,
-        prev_hash=0,
+        prefix_hash=0,
         real_kv_hash=0,
     )
 
@@ -837,7 +854,367 @@ def test_pipeline_eagle_offset_plus_1_byte_equal() -> None:
     assert int(log_ref.write_index[0].item()) == 0
 
 
-if __name__ == "__main__":
-    import sys
+# A synthetic band: each 320-byte page holds 4 label rows of 32 bytes from byte
+# 192, as the normative layer-major example of the type address does, and
+# request-table ids are virtual, translated through a page map.
+_SYN_PAGE = 4
+_SYN_PAGE_BYTES = 320
+_SYN_LABEL_REGION = 192
+_SYN_NUM_PAGES = 8
 
-    sys.exit(pytest.main([__file__, "-v"]))
+
+def _plan_with_attention(
+    verify, write, plan, table, active, stores, limit, *, mapping=None, window=0
+):
+    """Simulate the model's dense token table, then run the real binder."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
+    from sglang.srt.kv_canary.runner.kernel_launcher import invoke_plan
+    from sglang.srt.kv_canary.storage.api import PoolKind
+
+    tokens = table.index_select(0, plan.req_pool_indices).long()
+    if mapping is not None:
+        pages = torch.div(tokens, _SYN_PAGE, rounding_mode="floor")
+        physical = mapping[pages.clamp(0, mapping.numel() - 1)]
+        tokens = physical * _SYN_PAGE + tokens % _SYN_PAGE
+    group = SimpleNamespace(
+        sub_pool=None,
+        kind=PoolKind.SWA if window else PoolKind.FULL,
+        addresses=AddressSource.for_slots(limit, mapping, _SYN_PAGE),
+    )
+    checks = invoke_plan(
+        plan_input=plan,
+        verify_plan=verify,
+        write_plan=write,
+        write_rows=stores,
+        group=group,
+        num_label_rows=limit,
+        req_to_token=table,
+        out_cache_loc=active,
+        swa_window_size=window,
+        reader=None,
+        binding=ReadBinding.table(tokens, 1),
+    )
+    assert checks.verify_slot_indices.data_ptr() == tokens.data_ptr()
+    return checks
+
+
+def test_missing_address_pass_cannot_stamp_previous_rows() -> None:
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.kvcache import checked_read
+    from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
+
+    workspace = ForwardWorkspace.allocate(
+        num_bands=1,
+        verify_capacity=4,
+        write_req_capacity=2,
+        write_entry_capacity=2,
+        device=_DEVICE,
+    )
+    plan = workspace.plan_input
+    plan.req_pool_indices.copy_(_t([1, 2]))
+    plan.prefix_lens.zero_()
+    plan.extend_seq_lens.fill_(1)
+    table = _t([0, 1, 2]).view(3, 1)
+    write = workspace.write_plans[0]
+
+    def bind():
+        _plan_with_attention(
+            workspace.verify_plans[0],
+            write,
+            plan,
+            table,
+            plan.req_pool_indices,
+            workspace.write_rows[0],
+            3,
+        )
+
+    bind()
+    # Skip the device launch while keeping the host wrapper and its result.
+    for missing in ("bind_physical_stores", "_checked_read"):
+        assert write.write_offsets.tolist() == [0, 1, 2]
+        plan.req_pool_indices.copy_(plan.req_pool_indices.flip(0))
+        with patch.object(checked_read, missing):
+            bind()
+        assert write.write_offsets.tolist() == [0, 0, 0]
+        bind()
+        assert write.write_offsets.tolist() == [0, 1, 2]
+        assert workspace.write_rows[0].tolist() == plan.req_pool_indices.tolist()
+
+
+class _PagedBand:
+    def __init__(self) -> None:
+        self.pages = torch.zeros(
+            _SYN_NUM_PAGES, _SYN_PAGE_BYTES, dtype=torch.uint8, device=_DEVICE
+        )
+        self.labels = self.pages[
+            :, _SYN_LABEL_REGION : _SYN_LABEL_REGION + _SYN_PAGE * 32
+        ].unflatten(1, (_SYN_PAGE, 32))
+        # Virtual page v lives in physical page page_map[v]; page 0 is the sink.
+        self.page_map = torch.zeros(_SYN_NUM_PAGES, dtype=torch.int64, device=_DEVICE)
+        self.log = FakeViolationLog.allocate(device=_DEVICE)
+
+    def forward(
+        self,
+        *,
+        req_to_token: torch.Tensor,
+        req_pool_indices: list[int],
+        prefix_lens: list[int],
+        extend_seq_lens: list[int],
+        input_ids: list[int],
+        positions: list[int],
+        out_cache_loc: list[int],
+        swa_window_size: int = 0,
+        history: list[int] | None = None,
+        shift: int = 0,
+        recycle: bool = False,
+    ) -> None:
+        """One forward of the canary core: resolve, then the head and the tail."""
+        lanes = len(req_pool_indices)
+        verify_plan = ForwardChecks.allocate(
+            capacity=64,
+            lanes=lanes,
+            history=_t(history or []),
+            history_offsets=_t([0] + [len(history or [])] * lanes),
+            token_shift=shift,
+        )
+        write_plan = WritePlan.allocate(write_req_capacity=4, device=_DEVICE)
+        out_cache_loc_t = _t(out_cache_loc)
+        rows = torch.empty_like(out_cache_loc_t)
+        from sglang.srt.kv_canary.plan_input import PlanInput
+
+        plan = PlanInput(
+            req_pool_indices=_t(req_pool_indices),
+            prefix_lens=_t(prefix_lens),
+            extend_seq_lens=_t(extend_seq_lens),
+            history_offsets=verify_plan.history_offsets,
+        )
+        verify_plan = _plan_with_attention(
+            verify_plan,
+            write_plan,
+            plan,
+            req_to_token,
+            out_cache_loc_t,
+            rows,
+            _SYN_NUM_PAGES * _SYN_PAGE,
+            mapping=self.page_map,
+            window=swa_window_size,
+        )
+        if recycle:
+            req_to_token.zero_()
+            self.page_map.zero_()
+        for seal in (False, True):
+            context = VerifyOrWriteContext(
+                canary_buf=self.labels,
+                kernel_kind=CanaryLaunchTag.TAIL_FULL
+                if seal
+                else CanaryLaunchTag.HEAD_FULL,
+                violation_ring=self.log.ring,
+                violation_write_index=self.log.write_index,
+                slot_run_counter=self.log.slot_run_counter,
+                kernel_run_counter=self.log.kernel_run_counter,
+                enable_chain_position_assert=self.log.enable_chain_position_assert,
+                real_kv_sources=(),
+                real_kv_hash_mode=consts.RealKvHashMode.NONE,
+            )
+            launch_canary_verify_kernel(
+                context=context,
+                plan=verify_plan,
+                check_verify_expected_token=history is not None,
+                check_fingerprint=seal,
+            )
+            launch_canary_write_kernel(
+                context=context,
+                plan=write_plan,
+                input_ids=_t(input_ids),
+                positions=_t(positions),
+                out_cache_loc=rows,
+                enable_write_input_assert=False,
+                expected_input_tokens=None,
+                expected_input_positions=None,
+                seal=seal,
+            )
+        torch.cuda.synchronize()
+
+    def fail_reasons(self) -> set[consts.FailReason]:
+        n = int(self.log.write_index[0].item())
+        bits = self.log.ring[:n, consts.VIOLATION_FIELD_FAIL_REASON_BITS].tolist()
+        return {reason for b in bits for reason in consts.FailReason if b & reason}
+
+    def label_position(self, row: int) -> int:
+        page, slot = divmod(row, _SYN_PAGE)
+        start = _SYN_LABEL_REGION + slot * 32 + 8 * consts.CANARY_FIELD_POSITION
+        return int(self.pages[page, start : start + 8].view(torch.int64).item())
+
+
+def _prefill_six(band: _PagedBand) -> torch.Tensor:
+    """Request row 1 prefills positions 0..5: virtual pages 1 and 2 (ids 4..11),
+    held in physical pages 3 and 5."""
+    band.page_map[1] = 3
+    band.page_map[2] = 5
+    req_to_token = torch.zeros(4, 16, dtype=torch.int32, device=_DEVICE)
+    req_to_token[1, :8] = torch.arange(4, 12, dtype=torch.int32, device=_DEVICE)
+    band.forward(
+        req_to_token=req_to_token,
+        req_pool_indices=[1],
+        prefix_lens=[0],
+        extend_seq_lens=[6],
+        input_ids=[11, 12, 13, 14, 15, 16],
+        positions=[0, 1, 2, 3, 4, 5],
+        out_cache_loc=[4, 5, 6, 7, 8, 9],
+    )
+    return req_to_token
+
+
+def _decode_position_six(
+    band: _PagedBand, req_to_token: torch.Tensor, **kwargs: Any
+) -> None:
+    """Position 6: virtual id 10, physical row 22; a padded lane rides along."""
+    band.forward(
+        req_to_token=req_to_token,
+        req_pool_indices=[1, 0],
+        prefix_lens=[6, 0],
+        extend_seq_lens=[1, 0],
+        input_ids=[17, 0],
+        positions=[6, 0],
+        out_cache_loc=[10, 0],
+        **kwargs,
+    )
+
+
+def test_paged_translated_band_runs_clean() -> None:
+    """Rows reached through a page map, in label rows strided inside larger pages:
+    each label lands at its translated row and nothing else in the page moves."""
+    band = _PagedBand()
+    req_to_token = _prefill_six(band)
+    _decode_position_six(band, req_to_token)
+
+    assert band.fail_reasons() == set()
+    for position, row in ((0, 12), (3, 15), (4, 20), (5, 21), (6, 22)):
+        assert band.label_position(row) == position
+    outside = torch.cat(
+        [band.pages[:, :_SYN_LABEL_REGION], band.pages[:, _SYN_LABEL_REGION + 128 :]],
+        dim=1,
+    )
+    assert not outside.any()
+
+
+@pytest.mark.parametrize("shift", [0, 1])
+def test_borrowed_addresses_survive_reuse_and_check_wide_history(shift: int) -> None:
+    for wrong in (False, True):
+        band = _PagedBand()
+        table = _prefill_six(band)
+        # Position 4 has the right low 32 bits in both cases. The final
+        # position is deliberately unknown and must not cross the lane end.
+        history = [0] * shift + [11, 12, 13, 14, 15 + (2**40 if wrong else 0)]
+        _decode_position_six(band, table, history=history, shift=shift, recycle=True)
+        assert band.fail_reasons() == (
+            {consts.FailReason.VERIFY_TOKEN_MISMATCH} if wrong else set()
+        )
+
+
+def test_corrupted_non_leading_table_entry_is_reported() -> None:
+    """Every position is gathered and translated on its own: a request-table entry
+    in the middle of a page that points at another valid row is reported."""
+    band = _PagedBand()
+    req_to_token = _prefill_six(band)
+    req_to_token[1, 2] = 5
+    _decode_position_six(band, req_to_token)
+
+    assert consts.FailReason.VERIFY_POSITION_MISMATCH in band.fail_reasons()
+
+
+def test_unbound_required_page_is_reported() -> None:
+    """A prefix page with no mapping is a violation, never the sink: its rows,
+    the seed of the new row and the new row itself are reported unbound."""
+    band = _PagedBand()
+    req_to_token = _prefill_six(band)
+    band.page_map[2] = 0
+    _decode_position_six(band, req_to_token)
+
+    assert {
+        consts.FailReason.VERIFY_ROW_UNBOUND,
+        consts.FailReason.WRITE_ROW_UNBOUND,
+    } <= band.fail_reasons()
+    # The sink page holds no label.
+    assert not band.labels[0].any()
+
+
+def test_address_reasons_belong_to_the_reported_position() -> None:
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
+
+    band = _PagedBand()
+    table = _prefill_six(band)
+    band.page_map[2] = 0
+    bind = ReadBinding.table
+
+    def corrupt(ids, page, *args, **kwargs):
+        ids[0, 2] = ids[0, 1]
+        return bind(ids, page, *args, **kwargs)
+
+    with patch.object(ReadBinding, "table", corrupt):
+        _decode_position_six(band, table, recycle=True)
+
+    rows = band.log.ring[: int(band.log.write_index.item())]
+    for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.TAIL_FULL):
+        reads = rows[
+            (rows[:, consts.VIOLATION_FIELD_KERNEL_KIND] == int(tag))
+            & (
+                rows[:, consts.VIOLATION_FIELD_FAIL_REASON_BITS]
+                == int(consts.FailReason.VERIFY_ROW_UNBOUND)
+            )
+        ]
+        assert sorted(
+            zip(
+                reads[:, consts.VIOLATION_FIELD_POSITION].tolist(),
+                reads[:, consts.VIOLATION_FIELD_STORED_CHAIN_HASH].tolist(),
+            )
+        ) == [
+            (2, AddressError.PROJECTION),
+            (4, AddressError.UNBOUND),
+            (5, AddressError.UNBOUND),
+        ]
+
+
+def test_bad_page_counts_each_failure_and_bounds_position_details() -> None:
+    band = _PagedBand()
+    table = _prefill_six(band)
+    # Lose four cached slots in one lane while retaining the write seed.
+    band.page_map[1] = 0
+    _decode_position_six(band, table, recycle=True)
+    count = int(band.log.write_index.item())
+    assert count == 8  # four bad references on both HEAD and TAIL
+    rows = band.log.ring[:count]
+    assert band.fail_reasons() == {consts.FailReason.VERIFY_ROW_UNBOUND}
+    for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.TAIL_FULL):
+        positions = rows[
+            rows[:, consts.VIOLATION_FIELD_KERNEL_KIND] == int(tag),
+            consts.VIOLATION_FIELD_POSITION,
+        ]
+        assert sorted(positions.tolist()) == [-1, 0, 1, 2]
+        reasons = rows[
+            rows[:, consts.VIOLATION_FIELD_KERNEL_KIND] == int(tag),
+            consts.VIOLATION_FIELD_STORED_CHAIN_HASH,
+        ]
+        assert sorted(zip(positions.tolist(), reasons.tolist())) == [
+            (-1, 0),
+            (0, AddressError.UNBOUND),
+            (1, AddressError.UNBOUND),
+            (2, AddressError.UNBOUND),
+        ]
+
+
+def test_padded_lane_and_evicted_window_predecessor_stay_quiet() -> None:
+    """A window keeps positions 4 and 5; the page before it is evicted. The first
+    kept row is checked without its chain link, and the padded lane adds nothing."""
+    band = _PagedBand()
+    req_to_token = _prefill_six(band)
+    band.page_map[1] = 0
+    _decode_position_six(band, req_to_token, swa_window_size=2)
+
+    assert band.fail_reasons() == set()
+    assert band.label_position(22) == 6

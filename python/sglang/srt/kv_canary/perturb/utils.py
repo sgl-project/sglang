@@ -176,9 +176,9 @@ def flip_first_byte_in_source(
         return None
 
     physical_slot = slot_idx
-    if not slot_is_physical and group.id_translation is not None:
+    if not slot_is_physical and group.addresses.mapping is not None:
         physical_slot = int(
-            group.resolve_rows(
+            group.addresses.resolve(
                 torch.tensor([slot_idx], dtype=torch.int64, device=group.labels.device)
             ).item()
         )

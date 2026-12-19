@@ -143,9 +143,9 @@ SGL_DEVICE uint64_t compute_slot_hash(const LabelRows& rows, int64_t source_slot
   }
   const int64_t token = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldToken);
   const int64_t position = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldPosition);
-  const int64_t prev_hash = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldPrevHash);
+  const int64_t prefix_hash = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldPrefixHash);
   return splitmix64_mix3(
-      static_cast<uint64_t>(prev_hash), static_cast<uint64_t>(token), static_cast<uint64_t>(position));
+      static_cast<uint64_t>(prefix_hash), static_cast<uint64_t>(token), static_cast<uint64_t>(position));
 }
 
 }  // namespace canary

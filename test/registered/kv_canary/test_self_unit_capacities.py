@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import ForwardChecks
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
@@ -63,13 +63,20 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     per_forward_write_req_capacity=requests,
                     per_forward_write_entry_capacity=entries,
                 )
-                verify = VerifyPlan.allocate(verify_capacity=3 * slots, device=device)
+                verify = ForwardChecks.allocate(
+                    capacity=3 * slots,
+                    lanes=requests,
+                    history=torch.empty(0, dtype=torch.int64),
+                    history_offsets=torch.zeros(requests + 1, dtype=torch.int64),
+                    token_shift=0,
+                )
                 write = WritePlan.allocate(write_req_capacity=requests, device=device)
                 expected = ExpectedInputs.allocate(capacity=entries, device=device)
                 plan = PlanInput.allocate(bs_capacity=requests, device=device)
                 group_tensors = (
-                    verify.verify_slot_indices,
-                    verify.verify_expected_tokens,
+                    verify.address_lanes,
+                    verify.offsets,
+                    torch.empty(entries, dtype=torch.int64),
                     verify.verify_expected_positions,
                     verify.verify_prev_slot_indices,
                     verify.verify_num_valid,
@@ -84,7 +91,8 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     plan.req_pool_indices,
                     plan.prefix_lens,
                     plan.extend_seq_lens,
-                    plan.req_to_verify_expected_tokens_valid_lens,
+                    plan.history_offsets,
+                    torch.empty(requests, dtype=torch.int64),
                 )
                 actual_bytes = groups * sum(t.nbytes for t in group_tensors) + sum(
                     t.nbytes for t in shared_tensors

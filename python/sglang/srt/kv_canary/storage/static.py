@@ -8,6 +8,7 @@ import logging
 import torch
 
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
@@ -19,7 +20,6 @@ from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_label_copy
 from sglang.srt.kv_canary.storage.api import (
     CanaryBand,
     CanaryCarriage,
-    IdTranslation,
     PoolKind,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -177,8 +177,10 @@ def _band(
         kind=PoolKind.SWA if window else PoolKind.FULL,
         labels=alloc_canary_buf(num_slots=num_slots, device=device),
         real_kv_sources=sources,
-        id_translation=(
-            IdTranslation(table=pool.full_to_swa_index_mapping) if window else None
+        addresses=AddressSource.for_static(
+            num_slots,
+            view.page_size,
+            swa_map=pool.full_to_swa_index_mapping if window else None,
         ),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
         sub_pool=sub_pool,
@@ -399,6 +401,10 @@ def _dsv4_window_band(
             num_slots=int(window.size + window.global_page_size), device=device
         ),
         real_kv_sources=(),
-        id_translation=IdTranslation(table=pool.full_to_swa_index_mapping),
+        addresses=AddressSource.for_static(
+            int(window.size + window.global_page_size),
+            window.global_page_size,
+            swa_map=pool.full_to_swa_index_mapping,
+        ),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )

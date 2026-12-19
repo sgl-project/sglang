@@ -11,8 +11,8 @@ from sglang.srt.kv_canary import endpoint as endpoint_module
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
-from sglang.srt.kv_canary.runner import kernel_launcher as kernel_launcher_module
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.single_forward_manager import manager as manager_module
 from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
@@ -84,7 +84,19 @@ def make_manager(
         group = make_band(device=device)
     if req_pool is None:
         req_pool = make_req_to_token_pool(device=device, max_reqs=4, max_seq_len=8)
+
+    class FixtureAttention:
+        runner_ids = None
+
+        def read_binding(self, batch, *, window=False):
+            from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
+
+            # Stand in for attention's per-forward token table.
+            ids = req_pool.req_to_token.index_select(0, batch.req_pool_indices.long())
+            return ReadBinding.table(ids, 1)
+
     return CanaryManager(
+        binding_provider=FixtureAttention,
         config=config,
         perturb_config=perturb_config,
         bands=(group,),
@@ -106,9 +118,9 @@ class CanaryManagerTestCase(CustomTestCase):
         # Stub plan/verify/write kernels so CPU runs don't need CUDA JIT.
         self._patchers = [
             patch.object(
-                kernel_launcher_module,
-                "launch_canary_plan_kernels",
-                lambda **kwargs: None,
+                manager_module,
+                "invoke_plan",
+                lambda **kwargs: kwargs["verify_plan"],
             ),
             patch.object(
                 endpoint_module, "launch_canary_verify_kernel", lambda **kwargs: None

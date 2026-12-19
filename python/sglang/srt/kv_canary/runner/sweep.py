@@ -66,9 +66,7 @@ class SweepOrchestrator:
             verify_plan = build_verify_plan_radix_sweep(
                 radix_cache=self._radix_cache,
                 swa_window_size=window,
-                full_to_swa_index_mapping=(
-                    group.id_translation.table if group.id_translation else None
-                ),
+                full_to_swa_index_mapping=group.addresses.mapping,
             )
             launch_endpoints_sweep(
                 endpoints=self._endpoints,

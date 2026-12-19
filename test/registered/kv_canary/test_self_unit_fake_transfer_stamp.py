@@ -29,12 +29,13 @@ from sglang.kernels.ops.kv_canary.verify import (
     RealKvSource,
     VerifyPlan,
 )
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.runner import canary_manager as canary_manager_module
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
-from sglang.srt.kv_canary.storage.api import CanaryBand, IdTranslation, PoolKind
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -78,7 +79,7 @@ _KV_BYTES = 16
 _CHAIN_FIELDS = [
     consts.CANARY_FIELD_TOKEN,
     consts.CANARY_FIELD_POSITION,
-    consts.CANARY_FIELD_PREV_HASH,
+    consts.CANARY_FIELD_PREFIX_HASH,
 ]
 
 
@@ -137,7 +138,7 @@ class _FakeTransferStampCases:
                 num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=self.device
             ),
             real_kv_sources=sources,
-            id_translation=None if table is None else IdTranslation(table=table),
+            addresses=AddressSource.for_slots(num_slots, table),
             kv_token_id_vs_position_offset=0,
             sub_pool=sub_pool,
         )

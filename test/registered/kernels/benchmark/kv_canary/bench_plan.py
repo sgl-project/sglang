@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Optional, Tuple
 
 import torch
@@ -12,9 +13,12 @@ from sglang.kernels.jit.benchmark.utils import (
     get_benchmark_range,
     run_benchmark,
 )
-from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import ForwardChecks
 from sglang.kernels.ops.kv_canary.write import WritePlan
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource, ReadBinding
+from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.runner.kernel_launcher import invoke_plan
+from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.kv_canary.bench_cases import (
     POOL_AXIS,
@@ -159,7 +163,15 @@ def _build_plan_inputs(
         raise ValueError(f"kv-canary bench: bs_padded={bs_padded} must be >= bs={bs}")
     write_req_capacity = max(1, effective_bs)
 
-    verify_plan = VerifyPlan.allocate(verify_capacity=verify_capacity, device=device)
+    verify_plan = ForwardChecks.allocate(
+        capacity=verify_capacity,
+        lanes=write_req_capacity,
+        history=torch.empty(0, device=device, dtype=torch.int64),
+        history_offsets=torch.zeros(
+            write_req_capacity + 1, device=device, dtype=torch.int64
+        ),
+        token_shift=0,
+    )
     write_plan = WritePlan.allocate(
         write_req_capacity=write_req_capacity, device=device
     )
@@ -184,7 +196,7 @@ def _build_plan_inputs(
         col_idx = torch.arange(max_seq_len, dtype=torch.int32, device=device).unsqueeze(
             0
         )
-        req_to_token[1 : bs + 1] = (row_idx - 1) * max_seq_len + col_idx
+        req_to_token[1 : bs + 1] = (row_idx - 1) * max_seq_len + col_idx + 1
 
     if swa_window_size > 0:
         full_pool_size = effective_bs * max_seq_len + 1
@@ -195,6 +207,9 @@ def _build_plan_inputs(
     else:
         full_to_swa = None
 
+    # Each request's new rows follow its prefix in its request-table row.
+    num_new = int(extend_seq_lens.sum().item())
+    out_cache_loc = torch.arange(num_new, dtype=torch.int64, device=device) + 1
     return dict(
         verify_plan_out=verify_plan,
         write_plan_out=write_plan,
@@ -202,27 +217,42 @@ def _build_plan_inputs(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa,
-        verify_capacity=int(verify_plan.verify_slot_indices.shape[0]),
+        id_table=full_to_swa,
+        num_label_rows=int(req_to_token.max().item()) + num_new + 2,
+        binding=ReadBinding.table(req_to_token[1:].clone(), 1),
     )
 
 
 def _make_plan_callable(inputs: dict):
+    table = inputs["id_table"]
+    band = SimpleNamespace(
+        kind=PoolKind.SWA if table is not None else PoolKind.FULL,
+        sub_pool=None,
+        addresses=AddressSource.for_slots(inputs["num_label_rows"], table),
+    )
+    plan = PlanInput(
+        req_pool_indices=inputs["req_pool_indices"],
+        prefix_lens=inputs["prefix_lens"],
+        extend_seq_lens=inputs["extend_seq_lens"],
+        history_offsets=inputs["verify_plan_out"].history_offsets,
+    )
+
     def fn() -> None:
-        launch_canary_plan_kernels(
-            verify_plan_out=inputs["verify_plan_out"],
-            write_plan_out=inputs["write_plan_out"],
-            req_pool_indices=inputs["req_pool_indices"],
-            prefix_lens=inputs["prefix_lens"],
-            extend_seq_lens=inputs["extend_seq_lens"],
+        invoke_plan(
+            plan_input=plan,
+            verify_plan=inputs["verify_plan_out"],
+            write_plan=inputs["write_plan_out"],
+            write_rows=inputs["write_rows_out"],
+            group=band,
+            num_label_rows=inputs["num_label_rows"],
             req_to_token=inputs["req_to_token"],
+            out_cache_loc=inputs["out_cache_loc"],
             swa_window_size=inputs["swa_window_size"],
-            full_to_swa_index_mapping=inputs["full_to_swa_index_mapping"],
-            verify_capacity=inputs["verify_capacity"],
-            req_to_verify_expected_tokens=None,
-            req_to_verify_expected_tokens_valid_lens=None,
-            kv_token_id_vs_position_offset=0,
+            reader=None,
+            binding=inputs["binding"],
         )
 
     return fn

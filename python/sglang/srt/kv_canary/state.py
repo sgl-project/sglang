@@ -77,21 +77,14 @@ class CanaryDeviceState:
         enable_chain_position_assert: int32 [1] device flag gating the write kernel's chain-step
             write_position assert. allocate() defaults to 1; CanaryManager zeros it during
             __init__ for the warmup window and mark_init_finished() flips it back to 1.
-        req_to_verify_expected_tokens: Optional int32 device tensor shape
-            ``[req_to_token_alloc_size, req_to_token_row_width]``. Mirrors ReqToTokenPool layout;
-            ``pool[req_idx, p]`` = source-of-truth token at logical position ``p`` for the
-            req in slot ``req_idx``. Allocated only when
-            ``CanaryConfig.enable_verify_token_assert`` is True. The plan-side entries
-            kernel gathers from this pool (via ``kv_token_id_vs_position_offset`` per buffer
-            group) into ``VerifyPlan.verify_expected_tokens``; the verify kernel then
-            compares against each canary slot's stored token.
+        history: Optional flat, graph-stable int64 staging for exact diagnostics.
     """
 
     violation_log: ViolationLog
     kernel_run_counters: torch.Tensor
     slot_run_counters: torch.Tensor
     enable_chain_position_assert: torch.Tensor
-    req_to_verify_expected_tokens: Optional[torch.Tensor]
+    history: Optional[torch.Tensor]
 
     @classmethod
     def allocate(
@@ -119,17 +112,17 @@ class CanaryDeviceState:
                     "kv-canary: CanaryDeviceState.allocate requires req_to_token_alloc_size "
                     "and req_to_token_row_width when CanaryConfig.enable_verify_token_assert is on"
                 )
-            req_to_verify_expected_tokens = torch.empty(
-                (req_to_token_alloc_size, req_to_token_row_width),
-                dtype=torch.int32,
+            history = torch.empty(
+                req_to_token_alloc_size * req_to_token_row_width,
+                dtype=torch.int64,
                 device=device,
             )
         else:
-            req_to_verify_expected_tokens = None
+            history = None
         return cls(
             violation_log=violation_log,
             kernel_run_counters=kernel_run_counters,
             slot_run_counters=slot_run_counters,
             enable_chain_position_assert=enable_chain_position_assert,
-            req_to_verify_expected_tokens=req_to_verify_expected_tokens,
+            history=history,
         )

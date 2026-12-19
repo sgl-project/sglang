@@ -92,8 +92,8 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
         self.assertEqual(set(groups.keys()), {PoolKind.FULL, PoolKind.SWA})
         self.assertEqual(groups[PoolKind.FULL].labels.shape[0], 16)
         self.assertEqual(groups[PoolKind.SWA].labels.shape[0], 8)
-        self.assertIsNotNone(groups[PoolKind.SWA].id_translation)
-        self.assertIsNone(groups[PoolKind.FULL].id_translation)
+        self.assertIsNotNone(groups[PoolKind.SWA].addresses.mapping)
+        self.assertIsNone(groups[PoolKind.FULL].addresses.mapping)
 
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):

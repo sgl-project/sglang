@@ -6,7 +6,8 @@ import torch
 
 from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
 from sglang.kernels.ops.kv_canary.label_rows import LABEL_BYTES
-from sglang.srt.kv_canary.storage.api import CanaryBand, IdTranslation, PoolKind
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,19 +41,17 @@ class TestBandRows(CustomTestCase):
         ]
         for name, table, unit, ids, expected in cases:
             with self.subTest(mapping=name):
-                translation = None
-                if table is not None:
-                    translation = IdTranslation(
-                        table=torch.tensor(table, dtype=torch.int64), unit_tokens=unit
-                    )
+                mapping = (
+                    None if table is None else torch.tensor(table, dtype=torch.int64)
+                )
                 band = CanaryBand(
                     kind=PoolKind.FULL if table is None else PoolKind.SWA,
                     labels=torch.empty(10, LABEL_BYTES, dtype=torch.uint8),
                     real_kv_sources=(),
-                    id_translation=translation,
+                    addresses=AddressSource.for_slots(10, mapping, unit),
                     kv_token_id_vs_position_offset=0,
                 )
-                rows = band.resolve_rows(torch.tensor(ids, dtype=torch.int32))
+                rows = band.addresses.resolve(torch.tensor(ids, dtype=torch.int32))
                 torch.testing.assert_close(
                     rows, torch.tensor(expected, dtype=torch.int64)
                 )

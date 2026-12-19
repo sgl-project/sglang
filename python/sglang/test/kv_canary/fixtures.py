@@ -9,8 +9,9 @@ import torch
 
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, RealKvSource
+from sglang.kernels.ops.kvcache.physical_ids import AddressSource
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
-from sglang.srt.kv_canary.storage.api import CanaryBand, IdTranslation, PoolKind
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
@@ -313,11 +314,7 @@ def make_band(
             num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device
         ),
         real_kv_sources=real_kv_sources,
-        id_translation=(
-            None
-            if id_table is None
-            else IdTranslation(table=id_table, unit_tokens=id_table_unit)
-        ),
+        addresses=AddressSource.for_slots(num_slots, id_table, id_table_unit),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
 
