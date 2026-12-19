@@ -384,12 +384,23 @@ fn convert_items(items: Vec<Value>, messages: &mut Vec<Value>) -> Result<(), Str
                 let call_id = obj
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("input[{i}] ({typ}) is missing `call_id`"))?;
-                let output = match obj.get("output") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(v @ Value::Array(_)) => content_text(v, i)?,
-                    None | Some(Value::Null) => String::new(),
-                    Some(other) => other.to_string(),
+                    .ok_or_else(|| format!("input[{i}] ({typ}) is missing `call_id`"))?
+                    .to_owned();
+                let output = match obj.remove("output") {
+                    Some(Value::String(s)) => Value::String(s),
+                    Some(Value::Array(parts))
+                        if parts.iter().any(|p| {
+                            matches!(
+                                p.get("type").and_then(Value::as_str),
+                                Some("input_image" | "image_url")
+                            )
+                        }) =>
+                    {
+                        merge_adjacent_text_parts(convert_content(Value::Array(parts), i)?)
+                    }
+                    Some(v @ Value::Array(_)) => Value::String(content_text(&v, i)?),
+                    None | Some(Value::Null) => Value::String(String::new()),
+                    Some(other) => Value::String(other.to_string()),
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -531,7 +542,7 @@ fn reasoning_text(
     }
 }
 
-/// Content as plain text, for assistant turns and tool outputs.
+/// Content as plain text, for assistant turns and text-only tool outputs.
 fn content_text(content: &Value, i: usize) -> Result<String, String> {
     match content {
         Value::String(s) => Ok(s.clone()),
@@ -561,7 +572,7 @@ fn content_text(content: &Value, i: usize) -> Result<String, String> {
     }
 }
 
-/// User / system / developer content → chat content.
+/// User / system / developer / multimodal tool-output content → chat content.
 fn convert_content(content: Value, i: usize) -> Result<Value, String> {
     let parts = match content {
         Value::String(_) => return Ok(content),
@@ -589,12 +600,19 @@ fn convert_content(content: Value, i: usize) -> Result<Value, String> {
                         "input[{i}]: `input_image.file_id` is not supported; pass `image_url`"
                     ));
                 }
-                let url = url_field(part.remove("image_url"))
+                let mut image_url = image_url_object(part.remove("image_url"))
                     .ok_or_else(|| format!("input[{i}]: `input_image` is missing `image_url`"))?;
-                let mut image_url = Map::new();
-                image_url.insert("url".into(), Value::String(url));
-                if let Some(d) = part.remove("detail").filter(|v| !v.is_null()) {
-                    image_url.insert("detail".into(), d);
+                for key in [
+                    "detail",
+                    "min_dynamic_patch",
+                    "max_dynamic_patch",
+                    "max_long_side_pixel",
+                ] {
+                    if image_url.get(key).is_none_or(Value::is_null) {
+                        if let Some(val) = part.remove(key).filter(|v| !v.is_null()) {
+                            image_url.insert(key.into(), val);
+                        }
+                    }
                 }
                 json!({"type": "image_url", "image_url": image_url})
             }
@@ -615,13 +633,39 @@ fn convert_content(content: Value, i: usize) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-fn url_field(v: Option<Value>) -> Option<String> {
+/// Merge adjacent `{"type": "text", ...}` parts with `""`, keeping media
+/// boundaries (matches Python `_tool_output_for_chat`).
+fn merge_adjacent_text_parts(content: Value) -> Value {
+    let Value::Array(parts) = content else {
+        return content;
+    };
+    let mut merged: Vec<Value> = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(Value::String(prev)) = merged
+                .last_mut()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|p| p.get_mut("text"))
+            {
+                if let Some(next) = part.get("text").and_then(Value::as_str) {
+                    prev.push_str(next);
+                }
+                continue;
+            }
+        }
+        merged.push(part);
+    }
+    Value::Array(merged)
+}
+
+fn image_url_object(v: Option<Value>) -> Option<Map<String, Value>> {
     match v? {
-        Value::String(s) => Some(s),
-        Value::Object(mut o) => match o.remove("url")? {
-            Value::String(s) => Some(s),
-            _ => None,
-        },
+        Value::String(s) => {
+            let mut o = Map::new();
+            o.insert("url".into(), Value::String(s));
+            Some(o)
+        }
+        Value::Object(o) if o.get("url").is_some_and(Value::is_string) => Some(o),
         _ => None,
     }
 }
@@ -1160,6 +1204,160 @@ mod tests {
             json!([
                 {"type": "text", "text": "what"},
                 {"type": "image_url", "image_url": {"url": "https://x/a.png", "detail": "low"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_output_preserves_images_and_flattens_text_only_arrays() {
+        for typ in ["function_call_output", "custom_tool_call_output"] {
+            let c = chat(json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "c1", "name": "snap", "arguments": "{}"},
+                {
+                    "type": typ,
+                    "call_id": "c1",
+                    "output": [
+                        {"type": "input_text", "text": "captured"},
+                        {"type": "input_image", "image_url": "https://x/screen.png", "detail": "low"},
+                    ],
+                },
+            ]}));
+            assert_eq!(
+                c["messages"][1],
+                json!({
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {"type": "image_url", "image_url": {"url": "https://x/screen.png", "detail": "low"}},
+                    ],
+                }),
+                "typ={typ}"
+            );
+        }
+
+        let image_only = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c1b", "name": "snap", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c1b",
+                "output": [
+                    {"type": "input_image", "image_url": "https://x/only.png"},
+                ],
+            },
+        ]}));
+        assert_eq!(
+            image_only["messages"][1]["content"],
+            json!([{"type": "image_url", "image_url": {"url": "https://x/only.png"}}])
+        );
+
+        let image_url_part = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c1c", "name": "snap", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c1c",
+                "output": [
+                    {"type": "image_url", "image_url": {"url": "https://x/raw.png"}},
+                ],
+            },
+        ]}));
+        assert_eq!(
+            image_url_part["messages"][1]["content"],
+            json!([{"type": "image_url", "image_url": {"url": "https://x/raw.png"}}])
+        );
+
+        let text_only = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c2", "name": "echo", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c2",
+                "output": [
+                    {"type": "input_text", "text": "hello "},
+                    {"type": "input_text", "text": "world"},
+                ],
+            },
+        ]}));
+        assert_eq!(text_only["messages"][1]["content"], "hello world");
+
+        let err = to_chat(
+            json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "c3", "name": "snap", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "c3",
+                    "output": [{"type": "input_image", "file_id": "file_123"}],
+                },
+            ]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("file_id"), "{err}");
+
+        let merged_text = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c4", "name": "snap", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c4",
+                "output": [
+                    {"type": "input_text", "text": "hello "},
+                    {"type": "input_text", "text": "world"},
+                    {"type": "input_image", "image_url": "https://x/a.png"},
+                    {"type": "input_text", "text": "after "},
+                    {"type": "input_text", "text": "image"},
+                ],
+            },
+        ]}));
+        assert_eq!(
+            merged_text["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "hello world"},
+                {"type": "image_url", "image_url": {"url": "https://x/a.png"}},
+                {"type": "text", "text": "after image"},
+            ])
+        );
+
+        let image_opts = chat(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c5", "name": "snap", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "c5",
+                "output": [
+                    {
+                        "type": "input_image",
+                        "image_url": "https://x/a.png",
+                        "max_long_side_pixel": 448,
+                        "min_dynamic_patch": 1,
+                        "max_dynamic_patch": 6,
+                    },
+                    {
+                        "type": "input_image",
+                        "image_url": {"url": "https://x/b.png", "max_long_side_pixel": 512},
+                        "max_long_side_pixel": 1024,
+                        "detail": "high",
+                    },
+                ],
+            },
+        ]}));
+        assert_eq!(
+            image_opts["messages"][1]["content"],
+            json!([
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "https://x/a.png",
+                        "max_long_side_pixel": 448,
+                        "min_dynamic_patch": 1,
+                        "max_dynamic_patch": 6,
+                    },
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "https://x/b.png",
+                        "max_long_side_pixel": 512,
+                        "detail": "high",
+                    },
+                },
             ])
         );
     }
