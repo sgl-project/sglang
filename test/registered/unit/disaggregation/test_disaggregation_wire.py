@@ -1149,6 +1149,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 aux_item_lens=src_lens,
                 kv_cache_dtype_str="auto",
                 kv_layout=None,
+                model_identity=None,
                 kv_item_lens=[],
                 state_item_lens=[],
                 system_dp_rank=0,
@@ -5275,7 +5276,11 @@ def _construct_common_kv_manager(
     kv_args = SimpleNamespace(
         kv_cache_dtype_str="bfloat16",
         kv_layout=None,
+<<<<<<< ours
         watermark_policy=None,
+=======
+        model_identity=None,
+>>>>>>> theirs
         kv_item_lens=[],
         state_item_lens=[],
         state_types=[],
