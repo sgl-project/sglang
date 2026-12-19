@@ -113,6 +113,34 @@ def _apply_gfx1250_triton_fp8(
     return output.view(*x.shape[:-1], weight.shape[1])
 
 
+def _hold_like_online_fp8(layer: Module) -> None:
+    """Hold a loaded rowwise FP8 layer as the online path holds one it quantized.
+
+    That is what ``Fp8LinearMethod.process_weights_after_loading`` leaves after
+    ``per_token_group_quant_fp8`` on a CUTLASS GPU: plain parameters, the
+    ``[K, N]`` view of the ``[N, K]`` weight, and the per-row float32 scale as
+    ``[1, N]`` (a rowwise checkpoint stores it as ``[N]``; the values are the same).
+    """
+    weight, weight_scale = layer.weight.data, layer.weight_scale.data
+    if (
+        weight.dtype != torch.float8_e4m3fn
+        or weight.dim() != 2
+        or weight_scale.dtype != torch.float32
+        or tuple(weight_scale.shape) != (weight.shape[0],)
+    ):
+        raise ValueError(
+            f"{getattr(layer, 'prefix', 'FP8 layer')}: expected a float8_e4m3fn "
+            f"[N, K] weight and a float32 [N] scale, got {weight.dtype} "
+            f"{list(weight.shape)} and {weight_scale.dtype} {list(weight_scale.shape)}"
+        )
+    layer.weight = Parameter(weight.t(), requires_grad=False)
+    # [N, 1] as per_token_group_quant_fp8 returns it, then the online path's own
+    # transpose: the same [1, N] tensor, strides included.
+    layer.weight_scale = Parameter(
+        weight_scale.view(-1, 1).t().contiguous(), requires_grad=False
+    )
+
+
 def validate_fp8_block_device(device):
     """Serialized e4m3fn block GEMM requires NVIDIA SM89+ tensor cores."""
     device = torch.device(device)
@@ -388,7 +416,10 @@ class Fp8LinearMethod(LinearMethodBase):
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
             # its column-major transposed view.
-            layer.weight.data = layer.weight.data.t()
+            if getattr(self.quant_config, "online_fp8_layout", False):
+                _hold_like_online_fp8(layer)
+            else:
+                layer.weight.data = layer.weight.data.t()
             return
 
         if self.block_quant:
