@@ -97,6 +97,27 @@ class TestFilterSafetensorsFilesByWeightName(CustomTestCase):
 
 
 class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
+    def test_shards_are_relative_to_a_nested_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = _touch(folder, "llm/model-00001.safetensors")
+            second = _touch(folder, "llm/model-00002.safetensors")
+            extra = _touch(folder, "llm/unused.safetensors")
+            _write_index(
+                os.path.join(folder, "llm"),
+                {
+                    "lm_head.weight": os.path.basename(first),
+                    "model.norm.weight": os.path.basename(second),
+                },
+            )
+
+            selected = filter_duplicate_safetensors_files(
+                [first, second, extra],
+                folder,
+                os.path.join("llm", INDEX_NAME),
+                allow_patterns=["llm/*.safetensors"],
+            )
+            self.assertEqual(selected, [first, second])
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.folder = self._tmp.name

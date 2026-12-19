@@ -23,7 +23,6 @@ attributes the shared multimodal code expects.
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from transformers import LlamaConfig, PretrainedConfig, SiglipVisionConfig
@@ -32,6 +31,7 @@ from transformers import LlamaConfig, PretrainedConfig, SiglipVisionConfig
 class VILAConfig(PretrainedConfig):
     model_type = "llava_llama"
     _auto_class = "AutoConfig"
+    sub_configs = {"text_config": LlamaConfig, "vision_config": SiglipVisionConfig}
 
     def __init__(
         self,
@@ -42,11 +42,9 @@ class VILAConfig(PretrainedConfig):
         text_config: dict[str, Any] | None = None,
         vision_config: dict[str, Any] | None = None,
         mm_vision_select_layer: int = -2,
-        mm_vision_select_feature: str = "cls_patch",
         mm_projector_type: str = "mlp_downsample",
         image_aspect_ratio: str = "resize",
-        image_token_index: int = -200,
-        mm_vision_tower: str | None = None,
+        image_token_index: int | None = None,
         **kwargs,
     ) -> None:
         llm = llm_cfg or text_config or {}
@@ -58,23 +56,14 @@ class VILAConfig(PretrainedConfig):
             SiglipVisionConfig(**vision) if isinstance(vision, dict) else vision
         )
 
-        # Flattened attributes consumed by sglang.srt.models.llava.
         self.hidden_size = self.text_config.hidden_size
+        self.vocab_size = self.text_config.vocab_size
         self.mm_hidden_size = self.vision_config.hidden_size
         self.mm_vision_select_layer = mm_vision_select_layer
-        self.mm_vision_select_feature = mm_vision_select_feature
         self.mm_projector_type = projector.get("mm_projector_type", mm_projector_type)
         self.image_aspect_ratio = image_aspect_ratio
-        self.image_token_index = image_token_index
-
-        # VILA stores the SigLIP tower inside the checkpoint directory. The
-        # config itself has no path, so derive it from the model location.
-        model_path = kwargs.get("_name_or_path") or ""
-        # VILA checkpoints keep the SigLIP tower in a local `vision_tower/`
-        # directory, referenced by vision_tower_cfg._name_or_path.
-        local_vision_path = vision.get("_name_or_path") if isinstance(vision, dict) else None
-        self.mm_vision_tower = mm_vision_tower or local_vision_path or os.path.join(
-            model_path, "vision_tower"
+        self.image_token_index = (
+            self.vocab_size if image_token_index is None else image_token_index
         )
 
         super().__init__(**kwargs)

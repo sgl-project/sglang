@@ -401,6 +401,50 @@ def _get_processor(
             revision=revision,
             **kwargs,
         )
+    if config.model_type == "llava_llama":
+        from transformers import LlavaProcessor
+
+        checkpoint = Path(
+            download_from_hf(
+                model_name or tokenizer_name,
+                allow_patterns=[
+                    "llm/*.json",
+                    "llm/*.model",
+                    "llm/*.jinja",
+                    "vision_tower/preprocessor_config.json",
+                ],
+                revision=revision,
+            )
+        )
+        tokenizer = get_tokenizer(
+            str(checkpoint / "llm")
+            if model_name is None or model_name == tokenizer_name
+            else tokenizer_name,
+            tokenizer_mode=tokenizer_mode,
+            trust_remote_code=trust_remote_code,
+            tokenizer_revision=revision,
+            tokenizer_backend=tokenizer_backend,
+        )
+        tokenizer.add_special_tokens(
+            {"extra_special_tokens": ["<image>"]},
+            replace_extra_special_tokens=False,
+        )
+        if tokenizer.convert_tokens_to_ids("<image>") != config.image_token_index:
+            raise ValueError("VILA tokenizer does not match the image token index")
+        image_processor = AutoImageProcessor.from_pretrained(
+            checkpoint / "vision_tower",
+            **(
+                {"backend": image_processor_backend}
+                if image_processor_backend != "auto"
+                else {}
+            ),
+        )
+        return LlavaProcessor(
+            image_processor=image_processor,
+            tokenizer=tokenizer,
+            patch_size=config.vision_config.patch_size,
+            vision_feature_select_strategy="full",
+        )
     if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
         return get_tokenizer(
             tokenizer_name, trust_remote_code=trust_remote_code, revision=revision

@@ -216,6 +216,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         InklingVisionConfig,
         InklingMMConfig,
         MiniMaxM3VLConfig,
+        VILAConfig,
         Xing4_0Config,
         XllmConfig,
     ]

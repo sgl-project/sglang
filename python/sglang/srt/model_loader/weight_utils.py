@@ -1006,9 +1006,14 @@ def filter_duplicate_safetensors_files(
     # to identify weights that we should use.
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
+    weight_folder = (
+        hf_folder
+        if os.path.isabs(index_file)
+        else os.path.join(hf_folder, os.path.dirname(index_file))
+    )
     weight_files_in_index = set()
     for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+        weight_files_in_index.add(os.path.join(weight_folder, weight_map[weight_name]))
     # Fail fast if the index references shard files that are not on disk (e.g. an
     # incomplete or interrupted download). For subfolder-scoped loads, only
     # validate the indexed shards that match the requested source patterns.
