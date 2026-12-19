@@ -573,6 +573,35 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     if kimi_k31:
         return _kimi_k31_kv_cache_dtype(view)
+    if view.kv_cache_dtype == "mxfp4_ds_mla":
+        # Preserve the explicit GLM-5.3 mxfp4 dtype through the early DSA pass. The
+        # full capability policy runs after model/backend resolution and still
+        # checks graph lanes, target/draft pairing, layout and runtime features.
+        from sglang.srt.arg_groups.mxfp4_glm_policy import _mxfp4_gpu_architecture
+
+        if (
+            hf_config.architectures[0]
+            not in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN")
+            or _mxfp4_gpu_architecture() != "gfx950"
+            or bool(getattr(hf_config, "learnable_sink", False))
+            or view.dsa_prefill_backend != "mxfp4_ds_mla"
+            or view.dsa_decode_backend != "mxfp4_ds_mla"
+        ):
+            raise ValueError(
+                "--kv-cache-dtype mxfp4_ds_mla requires GLM-5.3 on gfx950 with "
+                "--dsa-prefill-backend mxfp4_ds_mla and "
+                "--dsa-decode-backend mxfp4_ds_mla, and no learnable "
+                "attention sinks."
+            )
+        return {}
+    if "mxfp4_ds_mla" in (
+        view.dsa_prefill_backend,
+        view.dsa_decode_backend,
+    ):
+        raise ValueError(
+            "The mxfp4_ds_mla DSA backend requires --kv-cache-dtype mxfp4_ds_mla; "
+            f"got kv_cache_dtype={view.kv_cache_dtype!r}."
+        )
 
     import torch
 
@@ -999,6 +1028,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
+        "GlmMoeDsaForCausalLMNextN",
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",

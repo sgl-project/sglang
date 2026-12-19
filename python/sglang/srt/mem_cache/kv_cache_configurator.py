@@ -4613,6 +4613,14 @@ def calculate_mla_kv_cache_dim(
     if not is_dsa_model:
         return kv_cache_dim
 
+    if (
+        _is_hip
+        and kv_cache_dtype == torch.uint8
+        and get_model().kv_cache_dtype == "mxfp4_ds_mla"
+    ):
+        # 256 B packed E2M1 NoPE + 16 B E8M0 scales + 128 B BF16 RoPE.
+        return 400
+
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the
     # inactive role may legitimately have a different default backend.

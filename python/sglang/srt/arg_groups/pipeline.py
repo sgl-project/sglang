@@ -131,6 +131,12 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
+    from sglang.srt.arg_groups.mxfp4_glm_policy import (
+        handle_mxfp4_kv_cache_compatibility,
+        handle_pre_model_mxfp4_compatibility,
+    )
+
+    run_hook(handle_pre_model_mxfp4_compatibility, server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
@@ -403,6 +409,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_page_major_kv_layout, server_args)
 
     run_hook(handle_unified_memory_pool, server_args)
+    run_hook(handle_mxfp4_kv_cache_compatibility, server_args)
 
     from sglang.srt.arg_groups.dllm_hook import handle_dllm_inference
 

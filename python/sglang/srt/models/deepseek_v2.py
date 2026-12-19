@@ -2873,6 +2873,12 @@ class DeepseekV2AttentionMLA(
                 )
                 return hidden_states, None, forward_batch, None
 
+        if _is_hip and self.kv_cache_dtype == "mxfp4_ds_mla":
+            from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
+                maybe_warm_glm53_mxfp4_absorb,
+            )
+
+            maybe_warm_glm53_mxfp4_absorb(self, positions)
         attn_forward_method = self.dispatch_attn_forward_method(forward_batch)
         if attn_forward_method == AttnForwardMethod.MHA:
             inner_state = self.forward_normal_prepare(
