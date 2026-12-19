@@ -202,14 +202,19 @@ class KimiK3ChatEncodingAdapter:
                 request.response_format.model_dump(exclude_unset=True, by_alias=True),
             )
 
-        request_tools = (
-            [
-                tool.model_dump(exclude_unset=True, by_alias=True)
-                for tool in request.tools
-            ]
-            if request.tools
+        # ``_template_tools`` names the subset the prompt renders while the
+        # rest of ``request.tools`` only drives parsing, as a web-search
+        # wrap-up turn does for the built-in tools it has to swallow.
+        rendered_names = (
+            {tool["function"]["name"] for tool in request._template_tools}
+            if request._template_tools is not None
             else None
         )
+        request_tools = [
+            tool.model_dump(exclude_unset=True, by_alias=True)
+            for tool in request.tools or []
+            if rendered_names is None or tool.function.name in rendered_names
+        ] or None
         prompt_ids = self._tokenizer.apply_chat_template(
             messages,
             tokenize=True,

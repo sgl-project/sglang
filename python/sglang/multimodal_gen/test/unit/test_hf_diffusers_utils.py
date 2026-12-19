@@ -439,7 +439,7 @@ def test_pipeline_load_repairs_only_its_requested_cached_subfolder(
     monkeypatch.setattr(hf_diffusers_utils, "snapshot_download", snapshot_download)
     pipeline = SimpleNamespace(
         model_path="org/repo",
-        default_model_subfolder="Ref2VA",
+        resolve_model_subfolder=lambda server_args, model_path: "Ref2VA",
         server_args=SimpleNamespace(model_subfolder=None, revision="a" * 40),
     )
 

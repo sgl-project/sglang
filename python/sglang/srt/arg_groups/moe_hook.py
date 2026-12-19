@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.moe_model_registry import (
+    model_deepep_v2_prefill_dispatch_breaks_graph,
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
 )
@@ -35,7 +36,11 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
-from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
+from sglang.srt.utils.device import (
+    get_device_sm,
+    is_gfx1250_supported,
+    is_sm100_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +52,22 @@ def _flashinfer_a2a_topology_is_supported(
     ep_size: int,
     attn_dp_size: int,
     attn_dp_enabled: bool,
+    attn_cp_size: int,
     enable_layernorm_sp: bool,
 ) -> bool:
     """Return whether FlashInfer A2A has a rank-uniform source geometry.
 
-    The ordinary path obtains that geometry from DP attention. Muse prefill
-    sequence parallelism instead assigns one uniform sequence shard to every
-    TP/EP rank, so its dedicated dispatch/combine lifecycle can safely use the
-    same TP4/EP4 or TP8/EP8 process group without enabling DP attention.
+    The ordinary path obtains that geometry from DP attention. With attention
+    TP > 1 inside DP attention, each EP source sends
+    ``ceil(max DP group tokens / attn_tp_size)`` rows, which is rank-uniform as
+    well; attention CP would add sources the dispatcher does not count. Muse
+    prefill sequence parallelism instead assigns one uniform sequence shard to
+    every TP/EP rank, so its dedicated dispatch/combine lifecycle can safely use
+    the same TP4/EP4 or TP8/EP8 process group without enabling DP attention.
     """
     if attn_dp_enabled and attn_dp_size == tp_size:
+        return True
+    if attn_dp_size > 1 and attn_cp_size == 1:
         return True
     return (
         architecture == "MuseSparkForConditionalGeneration"
@@ -108,15 +119,29 @@ def handle_moe_kernel_config(server_args: Any):
     if view.moe_runner_backend == "flashinfer_cutedsl":
         # modelopt_mixed with non-NVFP4 MoE layers is rejected at load time.
         assert (
-            view.quantization in ["modelopt_fp4", "modelopt_mixed", "nvfp4_online"]
+            view.quantization
+            in [
+                "modelopt_fp4",
+                "modelopt_mixed",
+                "nvfp4_online",
+                "mxfp8",
+                "minimax_m3_nvfp4",
+            ]
             or model_config_of(server_args).nvfp4_moe_meta is not None
         ), (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', or hybrid NVFP4 models."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
         )
-        assert view.ep_size in [
-            1,
-            cfg.tp_size,
-        ], "The expert parallel size must be 1 or the same as the tensor parallel size"
+        if view.moe_a2a_backend == "none":
+            # The standard runner uses both the local expert range and the
+            # per-partition intermediate size for tensor-sharded experts.
+            assert view.ep_size > 0 and cfg.tp_size % view.ep_size == 0, (
+                f"flashinfer_cutedsl requires --ep-size ({view.ep_size}) to be "
+                f"a positive divisor of --tp-size ({cfg.tp_size})."
+            )
+        else:
+            assert view.ep_size in (1, cfg.tp_size), (
+                "The expert parallel size must be 1 or the same as the tensor parallel size"
+            )
         assert view.moe_a2a_backend in [
             "none",
             "deepep",
@@ -134,6 +159,18 @@ def handle_moe_kernel_config(server_args: Any):
                 "flashinfer_cutedsl per-token NVFP4 activation requires "
                 "moe_a2a_backend='none' or 'flashinfer_nvlink_one_sided'."
             )
+        if view.quantization == "minimax_m3_nvfp4":
+            if view.moe_a2a_backend != "deepep":
+                raise ValueError(
+                    "MiniMax-M3 NVFP4 on flashinfer_cutedsl requires "
+                    "--moe-a2a-backend deepep."
+                )
+            if cfg.deepep_dispatcher_output_dtype not in ("auto", "nvfp4"):
+                raise ValueError(
+                    "MiniMax-M3 NVFP4 on flashinfer_cutedsl dispatches per-token "
+                    "NVFP4 activations; --deepep-dispatcher-output-dtype must be "
+                    "auto or nvfp4."
+                )
 
     if view.moe_runner_backend in ["flashinfer_trtllm", "experimental_sgl_trtllm"]:
         assert view.quantization in [
@@ -161,6 +198,18 @@ def handle_moe_kernel_config(server_args: Any):
         ], (
             f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
         )
+
+    if view.moe_runner_backend == "flashinfer_prims_ts":
+        architectures = (
+            getattr(model_config_of(server_args).hf_config, "architectures", None) or []
+        )
+        if "ErgoForCausalLM" not in architectures:
+            raise ValueError(
+                "flashinfer_prims_ts returns unweighted permuted routes "
+                "(no_combine=True) and requires a model with a route "
+                "finalizer (ErgoForCausalLM); "
+                f"got architectures={list(architectures)!r}."
+            )
 
     # The runner-driven shared-experts fusion disables moved to the
     # pipeline (arg_groups/overrides.py: _moe_runner_fusion_disable),
@@ -261,6 +310,19 @@ def validate_flashinfer_megamoe_envs() -> None:
             "SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK="
             f"{decode_tokens} must be below "
             f"SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK={max_tokens}."
+        )
+
+
+def validate_flashinfer_megamoe_w4a4(server_args: Any) -> None:
+    if not model_config_of(server_args).is_fp4_experts:
+        raise ValueError(
+            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
+            "needs an FP4-expert (MXFP4) checkpoint."
+        )
+    if get_device_sm() != 107:
+        raise ValueError(
+            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
+            "needs an SM107 GPU: FlashInfer's MXFP4 x MXFP4 MegaMoE is SM107-only."
         )
 
 
@@ -457,6 +519,8 @@ def handle_a2a_moe(server_args: Any):
         if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
             import torch
 
+            if get_device_sm() == 107:
+                raise ValueError("FlashInfer MegaMOE NVFP4 W4A16 requires Blackwell.")
             if model_config_of(server_args).dtype != torch.bfloat16:
                 raise ValueError(
                     "FlashInfer MegaMOE NVFP4 W4A16 requires --dtype bfloat16."
@@ -488,6 +552,8 @@ def handle_a2a_moe(server_args: Any):
                 "FlashInfer MegaMOE currently requires an SM100-family "
                 "CUDA device, or an SM120 device with an FP4-expert checkpoint."
             )
+        if cfg.enable_w4a4_mxfp4_megamoe:
+            validate_flashinfer_megamoe_w4a4(server_args)
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None
             or cfg.speculative_moe_a2a_backend in (None, "none")
@@ -581,18 +647,24 @@ def handle_a2a_moe(server_args: Any):
                 "--moe-a2a-backend deepep_v2."
             )
         if cfg.deepep_v2_mode == "direct" and cfg.nnodes > 1:
-            raise ValueError(
-                "--deepep-v2-mode direct is NVLink-only and cannot run across "
-                f"nodes (nnodes={cfg.nnodes}); pass --deepep-v2-mode hybrid."
+            # Nodes of one NVLink rack (e.g. NVL72) share an NVLink domain, which
+            # cannot be told from here; other topologies need hybrid mode.
+            logger.warning(
+                "--deepep-v2-mode direct is NVLink-only: all %d nodes must share "
+                "one NVLink domain, otherwise pass --deepep-v2-mode hybrid.",
+                cfg.nnodes,
             )
-        # Prefill reads host counts and is not graph-capturable.
-        declare_resolution(
-            server_args,
-            "_handle_a2a_moe",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-            ),
-        )
+        # Host receive counts require an eager break between captured segments.
+        if not _deepep_v2_prefill_graph_enabled(
+            cfg, model_config_of(server_args).hf_config
+        ):
+            declare_resolution(
+                server_args,
+                "_handle_a2a_moe",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
         logger.warning(
             f"DeepEP v2 MoE is enabled. The expert parallel size is adjusted to be the same as the tensor parallel size[{cfg.tp_size}]."
         )
@@ -622,11 +694,12 @@ def handle_a2a_moe(server_args: Any):
             ep_size=view.ep_size,
             attn_dp_size=cfg.attn_dp_size,
             attn_dp_enabled=attn_dp_enabled_of(cfg),
+            attn_cp_size=view.attn_cp_size,
             enable_layernorm_sp=view.enable_layernorm_sp,
         ), (
-            "Flashinfer MoE A2A requires --attn-dp-size equal to --tp-size, "
-            "except for Muse Spark TP4/EP4 or TP8/EP8 prefill "
-            "sequence parallelism."
+            "Flashinfer MoE A2A requires DP attention (--attn-dp-size > 1) "
+            "without attention CP, except for Muse Spark TP4/EP4 or TP8/EP8 "
+            "prefill sequence parallelism."
         )
         if cfg.deepep_mode != "auto":
             logger.warning("--deepep-mode is ignored for Flashinfer MoE A2A")
@@ -815,15 +888,57 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     return {}
 
 
+def _deepep_v2_prefill_graph_enabled(cfg: Any, hf_config: Any) -> bool:
+    cg_config = cfg.cuda_graph_config
+    return (
+        cg_config is not None
+        and cg_config.prefill.backend == Backend.BREAKABLE
+        and model_deepep_v2_prefill_dispatch_breaks_graph(hf_config)
+    )
+
+
+def _prefill_graph_dispatch_tokens(
+    view: Any, model_config: Any, prefill_cfg: Any
+) -> int:
+    """Largest prefill graph bucket that survives cuda_graph_setup's pool/context filter."""
+    max_capture_tokens: int | None = None
+    context_length = getattr(model_config, "context_len", None) or view.context_length
+    if (
+        view.max_running_requests is not None
+        and context_length is not None
+        and context_length > 0
+    ):
+        max_capture_requests = max(1, view.max_running_requests // view.attn_dp_size)
+        max_capture_tokens = max_capture_requests * context_length
+    if prefill_cfg.bs is not None:
+        if max_capture_tokens is not None:
+            return max(
+                (n for n in prefill_cfg.bs if n <= max_capture_tokens),
+                default=0,
+            )
+        return max(prefill_cfg.bs, default=0)
+    max_bs = prefill_cfg.max_bs or 0
+    if max_capture_tokens is not None:
+        return min(max_bs, max_capture_tokens)
+    return max_bs
+
+
 def required_deepep_v2_prefill_tokens_per_rank(server_args: Any) -> int:
     """Largest prefill dispatch on one rank, after topology and model sharding."""
     view = resolved_view(server_args)
+    model_config = model_config_of(server_args)
+    hf_config = model_config.hf_config
     ceiling = max_prefill_buffer_tokens(server_args) or (view.max_prefill_tokens or 0)
+    if _deepep_v2_prefill_graph_enabled(view, hf_config):
+        prefill_graph_tokens = _prefill_graph_dispatch_tokens(
+            view, model_config, view.cuda_graph_config.prefill
+        )
+        ceiling = max(ceiling, prefill_graph_tokens)
     # A per-DP chunk is scattered across tp_size // attn_dp_size ranks before
     # dispatch, so that is the per-EP-rank divisor (pure TP scatters across all).
     scatter_ranks = max(1, view.tp_size // view.attn_dp_size)
     return model_deepep_v2_prefill_dispatch_tokens(
-        hf_config=model_config_of(server_args).hf_config,
+        hf_config=hf_config,
         cfg=view,
         ceiling=ceiling,
         default_tokens=-(-ceiling // scatter_ranks),
@@ -841,7 +956,11 @@ def _decode_graph_dispatch_tokens_per_rank(server_args: Any) -> tuple[int, int]:
         or cg_config.decode.backend == Backend.DISABLED
     ):
         return 0, 1
-    graph_bs = cg_config.decode.max_bs or 0
+    graph_bs = (
+        max(cg_config.decode.bs)
+        if cg_config.decode.bs
+        else (cg_config.decode.max_bs or 0)
+    )
     if view.max_running_requests is not None:
         per_rank_pool_bs = max(1, view.max_running_requests // view.attn_dp_size)
         graph_bs = min(graph_bs, per_rank_pool_bs)
@@ -868,7 +987,7 @@ def validate_deepep_v2_dispatch_token_budget(server_args: Any) -> None:
                 "SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
                 f"required={prefill_tokens}, capacity={capacity}. Raise the "
                 "environment value or lower --chunked-prefill-size/"
-                "--max-prefill-tokens."
+                "--max-prefill-tokens/--cuda-graph-max-bs-prefill."
             )
 
     graph_bs, tokens_per_req = _decode_graph_dispatch_tokens_per_rank(server_args)
