@@ -438,6 +438,74 @@ class TestPromptSegments(_EncodeCase):
         fallback.assert_called_once()
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
 
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_segments_preserve_literal_specials_and_cached_turns(self):
+        tokenizer = _fastokens_tokenizer()
+        reference = _tokenizer(_post_processor_adds_bos)
+        self._no_min_chars()
+        kwargs = {"add_special_tokens": False}
+        first = ["<|user|>", "中文 <think> literal </think> " * 200, "<|assistant|>"]
+        more = first + ["answer", "<|user|>", "hello <|assistant|> world"]
+        with unittest.mock.patch.object(
+            ppe, "split_prompt", side_effect=AssertionError("rescanned a text run")
+        ):
+            for segments in (first, more):
+                expected = reference.encode("".join(segments), **kwargs)
+                self.assertEqual(
+                    ppe.encode_prompt_segments(tokenizer, segments, kwargs), expected
+                )
+                # A warm turn must be served entirely from the cache.
+                with unittest.mock.patch.object(
+                    ppe._SegmentEncoder,
+                    "_encode",
+                    side_effect=AssertionError("cache miss"),
+                ):
+                    self.assertEqual(
+                        ppe.encode_prompt_segments(tokenizer, segments, kwargs),
+                        expected,
+                    )
+
+        self.assertEqual(
+            ppe.encode_prompt_segments(tokenizer, first),
+            reference.encode("".join(first)),
+        )
+
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_vocabulary_growth_invalidates_cached_runs_and_cuts(self):
+        """A new token can replace cached text or span a former cut point."""
+        tokenizer = _fastokens_tokenizer()
+        kwargs = {"add_special_tokens": False}
+        segments = ["<|user|>", "fresh_token", "<|assistant|>", "x", "<think>"]
+        before = ppe.encode_prompt_segments(tokenizer, segments, kwargs)
+        tokenizer._tokenizer.add_special_tokens(["fresh_token", "x<think>"])
+        expected = tokenizer.encode("".join(segments), **kwargs)
+        self.assertNotEqual(before, expected)
+        self._assert_segments_match_encode(tokenizer, segments, (kwargs,))
+
+        # A replacement backend can have the same size with different ids.
+        replacement = _fastokens_tokenizer()._tokenizer
+        replacement.add_special_tokens(["x<think>", "fresh_token"])
+        tokenizer._tokenizer = replacement
+        self.assertNotEqual(expected, tokenizer.encode("".join(segments), **kwargs))
+        self._assert_segments_match_encode(tokenizer, segments, (kwargs,))
+
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_segments_respect_live_backend_settings(self):
+        tokenizer = _fastokens_tokenizer()
+        backend = tokenizer._tokenizer
+        kwargs = {"add_special_tokens": False}
+        segments = ["<|user|>", "hello world " * 100, "<|assistant|>"]
+        backend.enable_truncation(8)
+        backend.enable_padding(length=16)
+        self.assertIsNotNone(ppe._segment_encoder_for(tokenizer))
+        self._assert_falls_back(tokenizer, segments, kwargs)
+        backend.no_truncation()
+        backend.no_padding()
+        self.assertEqual(
+            ppe.encode_prompt_segments(tokenizer, segments, kwargs),
+            _tokenizer(_post_processor_adds_bos).encode("".join(segments), **kwargs),
+        )
+
     def test_the_cache_keeps_to_its_token_budget(self):
         with (
             unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_TOKENS", 40),
