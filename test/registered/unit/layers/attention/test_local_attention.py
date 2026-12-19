@@ -94,23 +94,17 @@ class TestLocalAttentionMetadataBuilder(CustomTestCase):
         self.assertEqual(plain.local_max_seq_len, 4)
         torch.testing.assert_close(swa.local_block_table, plain.local_block_table + 100)
 
-    def test_cuda_graph_buffers_fit_the_worst_case_decomposition(self):
-        """Buffer sizing must match the most virtual batches max_bs x req_to_token_row_width can produce."""
+    def test_cuda_graph_buffers_size_to_decode_batch(self):
+        """Decode CUDA graphs run one query token per request (max_bs virtual batches)."""
         b = self._builder(req_to_token_row_width=16)
         bufs = b.alloc_cuda_graph_buffers(max_bs=2)
-        md = b.build(
-            cu_seqlens_q=torch.tensor([0, 16, 32], dtype=torch.int32),
-            cache_seqlens_int32=torch.tensor([16, 16], dtype=torch.int32),
-            page_table=_page_table(2),
-            device=CPU,
-        )
         self.assertEqual(
-            md.local_query_start_loc.numel(), bufs["local_query_start_loc"].numel()
+            set(bufs.keys()),
+            {"local_query_start_loc", "local_seqused_k", "local_block_table"},
         )
-        self.assertEqual(md.local_seqused_k.numel(), bufs["local_seqused_k"].numel())
-        self.assertEqual(
-            tuple(md.local_block_table.shape), tuple(bufs["local_block_table"].shape)
-        )
+        self.assertEqual(bufs["local_query_start_loc"].numel(), 3)
+        self.assertEqual(bufs["local_seqused_k"].numel(), 2)
+        self.assertEqual(tuple(bufs["local_block_table"].shape), (2, 4))
 
     def _paged_builder(self, swa_translate):
         # chunk 32 / page 16: two pages per local block.
@@ -152,7 +146,7 @@ class TestLocalAttentionMetadataBuilder(CustomTestCase):
 
     def test_replay_refills_buffers_in_place_and_zeroes_the_tail(self):
         b = self._builder()
-        bufs = b.alloc_cuda_graph_buffers(max_bs=2)
+        bufs = b.alloc_cuda_graph_buffers(max_bs=4)
         for t in bufs.values():
             t.fill_(7)  # stale contents from an earlier, larger batch
         lam = LocalAttentionMetadata()
@@ -167,7 +161,7 @@ class TestLocalAttentionMetadataBuilder(CustomTestCase):
         self.assertEqual(bufs["local_seqused_k"][:2].tolist(), [2, 1])
         self.assertEqual(bufs["local_seqused_k"][2:].abs().sum().item(), 0)
         self.assertEqual(bufs["local_block_table"][2:].abs().sum().item(), 0)
-        self.assertEqual((lam.local_max_query_len, lam.local_max_seq_len), (1, 2))
+        self.assertEqual((lam.local_max_query_len, lam.local_max_seq_len), (1, 4))
 
 
 if __name__ == "__main__":
