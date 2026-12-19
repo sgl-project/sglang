@@ -5107,7 +5107,7 @@ pub mod kv_events_client {
     use tonic::codegen::http::Uri;
     use tonic::codegen::*;
     /// The scheduler's KV cache events (kv_events.proto), with the sequence
-    /// numbers of its ZMQ publisher.
+    /// numbers of its ZMQ publisher, and a snapshot of its cache state.
     #[derive(Debug, Clone)]
     pub struct KvEventsClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -5220,6 +5220,31 @@ pub mod kv_events_client {
             ));
             self.inner.server_streaming(req, path, codec).await
         }
+        /// The scheduler's cache state as BlockStored events, then `end`; a stream
+        /// without `end` is incomplete. To follow the cache, subscribe first and drop
+        /// the batches below `end.next_sequence_number`.
+        ///
+        /// FAILED_PRECONDITION: no KV events, no snapshot_endpoint, or the snapshot failed.
+        /// UNAVAILABLE: the publisher is busy or did not answer (retry), or the
+        /// server is shutting down.
+        pub async fn get_kv_snapshot(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetKvSnapshotRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::GetKvSnapshotResponse>>,
+            tonic::Status,
+        > {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path =
+                http::uri::PathAndQuery::from_static("/sglang.api.v1.KvEvents/GetKvSnapshot");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("sglang.api.v1.KvEvents", "GetKvSnapshot"));
+            self.inner.server_streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -5257,9 +5282,25 @@ pub mod kv_events_server {
             &self,
             request: tonic::Request<super::SubscribeKvEventsRequest>,
         ) -> std::result::Result<tonic::Response<Self::SubscribeKvEventsStream>, tonic::Status>;
+        /// Server streaming response type for the GetKvSnapshot method.
+        type GetKvSnapshotStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::GetKvSnapshotResponse, tonic::Status>,
+            > + std::marker::Send
+            + 'static;
+        /// The scheduler's cache state as BlockStored events, then `end`; a stream
+        /// without `end` is incomplete. To follow the cache, subscribe first and drop
+        /// the batches below `end.next_sequence_number`.
+        ///
+        /// FAILED_PRECONDITION: no KV events, no snapshot_endpoint, or the snapshot failed.
+        /// UNAVAILABLE: the publisher is busy or did not answer (retry), or the
+        /// server is shutting down.
+        async fn get_kv_snapshot(
+            &self,
+            request: tonic::Request<super::GetKvSnapshotRequest>,
+        ) -> std::result::Result<tonic::Response<Self::GetKvSnapshotStream>, tonic::Status>;
     }
     /// The scheduler's KV cache events (kv_events.proto), with the sequence
-    /// numbers of its ZMQ publisher.
+    /// numbers of its ZMQ publisher, and a snapshot of its cache state.
     #[derive(Debug)]
     pub struct KvEventsServer<T> {
         inner: Arc<T>,
@@ -5362,6 +5403,50 @@ pub mod kv_events_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = SubscribeKvEventsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sglang.api.v1.KvEvents/GetKvSnapshot" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetKvSnapshotSvc<T: KvEvents>(pub Arc<T>);
+                    impl<T: KvEvents>
+                        tonic::server::ServerStreamingService<super::GetKvSnapshotRequest>
+                        for GetKvSnapshotSvc<T>
+                    {
+                        type Response = super::GetKvSnapshotResponse;
+                        type ResponseStream = T::GetKvSnapshotStream;
+                        type Future =
+                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetKvSnapshotRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as KvEvents>::get_kv_snapshot(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetKvSnapshotSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

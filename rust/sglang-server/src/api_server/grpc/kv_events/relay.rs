@@ -105,7 +105,10 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
 
 /// The decode walks every token id of the batch: a large one runs off the API
 /// runtime, which serves requests.
-async fn decode(sequence_number: u64, payload: Bytes) -> Result<pb::KvEventBatch, String> {
+pub(super) async fn decode(
+    sequence_number: u64,
+    payload: Bytes,
+) -> Result<pb::KvEventBatch, String> {
     if payload.len() < INLINE_DECODE_BYTES {
         return decode_batch(sequence_number, &payload).map_err(|error| error.to_string());
     }

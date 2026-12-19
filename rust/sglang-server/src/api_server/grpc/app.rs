@@ -55,6 +55,7 @@ pub(crate) async fn serve(
     listener: std::net::TcpListener,
     service: GrpcService,
     kv_event_relay: Option<KvEventRelay>,
+    kv_snapshot_endpoint: Option<String>,
     core: CoreHandle,
     shutdown: flume::Receiver<()>,
 ) {
@@ -72,9 +73,13 @@ pub(crate) async fn serve(
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);
     let (stop_kv_events, kv_events_stopped) = tokio::sync::watch::channel(false);
-    let kv_events = KvEventsServer::new(KvEventsService::new(kv_event_relay, kv_events_stopped))
-        .max_decoding_message_size(max_message_size)
-        .max_encoding_message_size(max_message_size);
+    let kv_events = KvEventsServer::new(KvEventsService::new(
+        kv_event_relay,
+        kv_snapshot_endpoint,
+        kv_events_stopped,
+    ))
+    .max_decoding_message_size(max_message_size)
+    .max_encoding_message_size(max_message_size);
     let serve = tonic::transport::Server::builder()
         .add_service(service)
         .add_service(kv_events)

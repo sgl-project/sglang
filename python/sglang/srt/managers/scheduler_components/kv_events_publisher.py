@@ -195,7 +195,13 @@ class SchedulerKvEventsPublisher:
         endpoint = self.kv_event_publisher.local_relay_endpoint()
         if endpoint is None:
             return None
-        return {"endpoint": endpoint, "block_size": block_size}
+        relay = {"endpoint": endpoint, "block_size": block_size}
+        # The publisher reports its snapshot endpoint only when it serves one.
+        source = self.kv_event_publisher.describe_local_source(block_size)
+        snapshot_endpoint = (source or {}).get("snapshot_endpoint")
+        if snapshot_endpoint is not None:
+            relay["snapshot_endpoint"] = snapshot_endpoint
+        return relay
 
     def publish_kv_events(self):
         if not self.enable_kv_cache_events:
