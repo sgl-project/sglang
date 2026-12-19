@@ -3,7 +3,6 @@
 
 import json
 import logging
-import pickle
 import threading
 import time
 from collections import deque
@@ -42,8 +41,9 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     is_transfer_message,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    RequestUnpickler,
-    request_pickle_globals,
+    decode_single,
+    encode_message,
+    request_types,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import init_metrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
@@ -187,7 +187,7 @@ class DiffusionServer:
         image_encoder_result_endpoint: str | None = None,
         sampling_params_cls: type = SamplingParams,
     ):
-        self._request_pickle_globals = request_pickle_globals(sampling_params_cls)
+        self._request_types = request_types(sampling_params_cls)
         split_encoding = bool(
             prompt_encoder_work_endpoints or image_encoder_work_endpoints
         )
@@ -553,17 +553,17 @@ class DiffusionServer:
         payload = parts[-1]
 
         try:
-            req = RequestUnpickler(payload, self._request_pickle_globals).load_single()
+            req = decode_single(payload, self._request_types)
             if not isinstance(req, Req):
                 # preserve the lightweight ping response
                 frontend.send_multipart(
-                    [client_identity, b"", pickle.dumps({"status": "ignored"})],
+                    [client_identity, b"", encode_message({"status": "ignored"})],
                     zmq.NOBLOCK,
                 )
                 return
             if req.request_id is None:
                 req.request_id = f"ds-{time.monotonic_ns()}"
-                payload = pickle.dumps([req])
+                payload = encode_message([req])
             request_id = req.request_id
             if not isinstance(request_id, str) or not request_id:
                 raise ValueError("request_id must be a nonempty string")
@@ -574,7 +574,11 @@ class DiffusionServer:
             # the same ID or leaving a REQ socket waiting forever
             try:
                 frontend.send_multipart(
-                    [client_identity, b"", pickle.dumps(OutputBatch(error=str(error)))],
+                    [
+                        client_identity,
+                        b"",
+                        encode_message(OutputBatch(error=str(error))),
+                    ],
                     zmq.NOBLOCK,
                 )
             except zmq.ZMQError:
@@ -608,7 +612,7 @@ class DiffusionServer:
             # HTTP uploads belong to the head's filesystem, not the GPU workers'.
             try:
                 req.image_path = inline_local_image_paths(req.image_path)
-                payload = pickle.dumps([req])
+                payload = encode_message([req])
             except OSError as error:
                 self._complete_with_error(
                     request_id, f"Cannot read reference image: {error}"
@@ -857,7 +861,7 @@ class DiffusionServer:
         with self._lock:
             identity = self._pending.pop(request.client_request_id, None)
         if identity is not None:
-            self._frontend.send_multipart([identity, b"", pickle.dumps(result)])
+            self._frontend.send_multipart([identity, b"", encode_message(result)])
         try:
             self._tracker.transition(
                 request.client_request_id, RequestState.DENOISING_DONE
@@ -915,7 +919,7 @@ class DiffusionServer:
 
         try:
             self._frontend.send_multipart(
-                [client_identity, b"", pickle.dumps(output_batch)]
+                [client_identity, b"", encode_message(output_batch)]
             )
         except zmq.ZMQError as e:
             logger.error(
@@ -1019,7 +1023,7 @@ class DiffusionServer:
         error_batch = OutputBatch(error=error_msg)
         try:
             self._frontend.send_multipart(
-                [client_identity, b"", pickle.dumps(error_batch)]
+                [client_identity, b"", encode_message(error_batch)]
             )
         except zmq.ZMQError as e:
             logger.error(
@@ -1474,7 +1478,7 @@ class DiffusionServer:
 
         try:
             self._frontend.send_multipart(
-                [client_identity, b"", pickle.dumps(output_batch)]
+                [client_identity, b"", encode_message(output_batch)]
             )
         except zmq.ZMQError as e:
             logger.error(

@@ -17,6 +17,14 @@ class ViduS3SamplingParams(SamplingParams):
     reference_timeline: str | list[dict] | None = None
 
     @classmethod
+    def request_extra_types(cls) -> tuple[type, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (
+            PromptSegment,
+        )
+
+        return (PromptSegment,)
+
+    @classmethod
     def video_request_extra_fields(cls):
         return frozenset({"audio_path", "reference_images", "reference_timeline"})
 

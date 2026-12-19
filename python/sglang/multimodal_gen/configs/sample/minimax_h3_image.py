@@ -2,7 +2,7 @@
 """H3 image request: references (image_path) select edit, none select t2i."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
     MINIMAX_H3_CANONICAL_REQUEST_EXTRA_KEY,
     MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY,
+    MiniMaxH3ResolvedPlan,
     minimax_h3_resolve_plan,
 )
 
@@ -32,6 +33,7 @@ class MiniMaxH3ImageSamplingParams(SamplingParams):
     minimax_h3/image_canvas.py).
     """
 
+    request_extra_types: ClassVar[tuple[type, ...]] = (MiniMaxH3ResolvedPlan,)
     data_type: DataType = DataType.IMAGE
     prompt: str | None = None
     negative_prompt: str | None = None

@@ -50,6 +50,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.srt.multimodal.media_budget import MAX_DECODED_BYTES, check_decoded_bytes
+from sglang.srt.utils.media_collectives import gather_values
 
 MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32
@@ -604,7 +605,7 @@ def _write_reference_video_to_fd(command: list[str], output_fd: int) -> int:
 
 def _all_gather_group_objects(group: Any, value: Any) -> list[Any]:
     values = [None] * group.world_size
-    torch.distributed.all_gather_object(
+    gather_values(
         values,
         value,
         group=group.cpu_group,

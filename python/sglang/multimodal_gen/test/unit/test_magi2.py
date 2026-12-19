@@ -1343,6 +1343,16 @@ class TestTextEncoderSourceRank(unittest.TestCase):
 
 
 class TestLoaderPrecision(unittest.TestCase):
+    def test_training_checkpoint_does_not_retry_unsafe_load(self):
+        with mock.patch.object(
+            torch, "load", side_effect=AttributeError("optimizer")
+        ) as load:
+            with self.assertRaises(AttributeError):
+                magi2_loader._torch_load("checkpoint.ckpt")
+        load.assert_called_once_with(
+            "checkpoint.ckpt", map_location="cpu", weights_only=True
+        )
+
     _LOADER_CLASSES = {
         "transformer": Magi2PreviewDiTLoader,
         "transformer_2": Magi2RefinerDiTLoader,

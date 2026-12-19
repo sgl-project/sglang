@@ -25,6 +25,8 @@ class ActionSamplingParams:
     """Sampling parameters for policies that generate continuous actions."""
 
     supports_action_sessions: ClassVar[bool] = False
+    # Model-owned records that may appear in Req.extra on the worker wire.
+    request_extra_types: ClassVar[tuple[type, ...]] = ()
     data_type: DataType = DataType.ACTION
     task_type: ModelTaskType = ModelTaskType.VLA_ACTION
     request_id: str | None = field(default=None, metadata={"batch_sig_exclude": True})
