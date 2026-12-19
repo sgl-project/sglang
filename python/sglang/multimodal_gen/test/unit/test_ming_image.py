@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import get_context
     "checkpoint,config_cls,sampling_cls",
     [
         ("0.1-Design", MingImagePipelineConfig, MingImageSamplingParams),
+        ("0.2-Design", MingImagePipelineConfig, MingImageSamplingParams),
         (
             "0.1-Design-Layer",
             MingImageLayerPipelineConfig,
