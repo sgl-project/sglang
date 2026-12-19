@@ -633,6 +633,8 @@ def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> No
     global _fused_all_reduce_lease
     if _fused_all_reduce_lease is not None:
         return
+    if not ar_fusion.fused_push_plane_allowed():
+        return
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
         WorkspaceRequest,
@@ -660,10 +662,16 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
     fused collective family.
 
     The deferred-finalize handle type carries its own numeric contract (every
-    producer folds the routed scaling; no consumer rescales)."""
+    producer folds the routed scaling; no consumer rescales).
+
+    The lease is checked first because this runs per boundary per forward: a run
+    that never registered the plane is already answered, and the run-mode reads
+    stay off that path."""
     global _fused_all_reduce_registered
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
+        return False
+    if not ar_fusion.fused_push_plane_allowed():
         return False
     if not _fused_all_reduce_registered:
         ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)
