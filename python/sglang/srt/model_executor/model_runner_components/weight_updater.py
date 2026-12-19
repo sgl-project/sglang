@@ -21,6 +21,7 @@ from typing import (
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -280,6 +281,7 @@ class WeightUpdater:
                 DefaultModelLoader.postprocess_weights(model, target_device)
             else:
                 active_loader.load_weights_and_postprocess(model, iter, target_device)
+            self._refresh_npu_conv_weights(model)
             if weight_name_filter is None:
                 model._weights_invalid_error = None
             return model
@@ -313,6 +315,7 @@ class WeightUpdater:
                     if isinstance(rollback_loader, ShardedStateLoader):
                         _discard_pending_weight_halves(model)
                         rollback_loader.reload_weights(model, self.model_config)
+                        self._refresh_npu_conv_weights(model)
                         model._weights_invalid_error = None
                     elif isinstance(rollback_loader, DefaultModelLoader):
                         model_load_weights(
@@ -434,8 +437,20 @@ class WeightUpdater:
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         err = _unpaired_weight_halves_error(model)
         if err is None:
+            # Tensor and distributed refits may load multiple buckets per session.
+            self._refresh_npu_conv_weights(model)
             model._weights_invalid_error = None
         return err
+
+    def _refresh_npu_conv_weights(self, model: torch.nn.Module) -> None:
+        if self.device != "npu":
+            return
+        for module in model.modules():
+            attn = getattr(module, "attn", None)
+            if isinstance(attn, RadixLinearAttention):
+                conv1d = getattr(module, "conv1d", None)
+                if conv1d is not None:
+                    attn.refresh_conv_weights(conv1d.weight)
 
     @_in_weight_scope
     def load_weights_from_distributed(
@@ -578,6 +593,7 @@ class WeightUpdater:
             if error is not None:
                 logger.error(error)
             elif loaded:
+                self._refresh_npu_conv_weights(model)
                 model._weights_invalid_error = None
             return True, "IPC weight update completed successfully"
         except ImportError as e:

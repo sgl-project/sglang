@@ -80,11 +80,25 @@ class RadixLinearAttention(nn.Module):
         self.lower_bound = lower_bound
 
     def refresh_conv_weights(self, weight: torch.Tensor) -> None:
-        """Rebuild the cached convolution view after replacing its parameter."""
+        """Rebind the convolution view and refresh any NPU kernel copy."""
         if weight.dim() == 3 and weight.size(1) == 1:
             self.conv_weights = weight.view(weight.size(0), weight.size(2))
         else:
             self.conv_weights = weight.squeeze() if weight.dim() > 2 else weight
+
+        cached = getattr(self, "_conv_weights_t", None)
+        if cached is not None:
+            with torch.inference_mode():
+                transposed = self.conv_weights.transpose(0, 1)
+                if (
+                    cached.shape != transposed.shape
+                    or cached.device != transposed.device
+                ):
+                    raise ValueError(
+                        "An online update must preserve convolution weight shape and device"
+                    )
+                # Captured NPU graphs still read this buffer by address.
+                cached.copy_(transposed)
 
     def forward(
         self,
