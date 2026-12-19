@@ -67,9 +67,10 @@ def _cu_seqlens(lengths):
     )
 
 
-def _forward_fa3(backend, q_nope, q_rope, kv, page_table, lengths, num_splits):
-    backend.num_splits = num_splits
-    return backend._forward_fa3(
+def _forward_fa3(q_nope, q_rope, kv, page_table, lengths, num_splits):
+    return DeepseekSparseAttnBackend._forward_fa3(
+        dsa_index_kpool=1,
+        num_splits=num_splits,
         q_nope=q_nope,
         q_rope=q_rope,
         kv_cache=kv,
@@ -107,8 +108,6 @@ class TestFa3DcpMerge(CustomTestCase):
             raise unittest.SkipTest("CUDA is required")
         if torch.cuda.get_device_capability(0)[0] != 9:
             raise unittest.SkipTest("The GLM-5 DCP Hopper path requires SM90")
-        cls.backend = object.__new__(DeepseekSparseAttnBackend)
-        cls.backend.dsa_index_kpool = 1
 
     def test_fa3_partials_merge_into_full_attention(self):
         generator = torch.Generator().manual_seed(0)
@@ -132,7 +131,6 @@ class TestFa3DcpMerge(CustomTestCase):
         for num_splits in (0, 1):
             with self.subTest(num_splits=num_splits):
                 baseline, baseline_lse = _forward_fa3(
-                    self.backend,
                     q_nope,
                     q_rope,
                     kv,
@@ -157,7 +155,6 @@ class TestFa3DcpMerge(CustomTestCase):
                     )
                     self.assertEqual(local_lengths.cpu().tolist(), _LOCAL_LENGTHS[rank])
                     output, lse = _forward_fa3(
-                        self.backend,
                         q_nope,
                         q_rope,
                         kv[rank::_DCP_SIZE].contiguous(),

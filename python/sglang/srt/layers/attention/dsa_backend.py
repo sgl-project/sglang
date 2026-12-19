@@ -3391,6 +3391,8 @@ class DeepseekSparseAttnBackend(
                 metadata, topk_lengths, dcp_partial
             )
             return self._forward_fa3(
+                dsa_index_kpool=self.dsa_index_kpool,
+                num_splits=self.num_splits,
                 q_rope=q_rope,
                 kv_cache=kv_cache,
                 v_head_dim=layer.v_head_dim,
@@ -3647,6 +3649,8 @@ class DeepseekSparseAttnBackend(
                 metadata, topk_lengths, dcp_partial
             )
             return self._forward_fa3(
+                dsa_index_kpool=self.dsa_index_kpool,
+                num_splits=self.num_splits,
                 q_rope=q_rope,
                 kv_cache=kv_cache,
                 v_head_dim=layer.v_head_dim,
@@ -3706,8 +3710,11 @@ class DeepseekSparseAttnBackend(
             compute_cu_seqlens(topk_lengths),
         )
 
+    @staticmethod
     def _forward_fa3(
-        self,
+        *,
+        dsa_index_kpool: int,
+        num_splits: int,
         q_rope: torch.Tensor,
         kv_cache: torch.Tensor,
         v_head_dim: int,
@@ -3754,7 +3761,7 @@ class DeepseekSparseAttnBackend(
         else:
             k_rope_cache = k_rope_cache.view(num_blocks, page_size, 1, qk_rope_dim)
         c_kv_cache = c_kv_cache.view(num_blocks, page_size, 1, v_head_dim)
-        if self.dsa_index_kpool > 1:
+        if dsa_index_kpool > 1:
             page_table = page_table.clamp(min=0)
         result = flash_attn_with_kvcache(
             q=None if only_qv else q_rope,
@@ -3771,7 +3778,7 @@ class DeepseekSparseAttnBackend(
             causal=True,
             softcap=logit_cap,
             return_softmax_lse=return_lse,
-            num_splits=self.num_splits,
+            num_splits=num_splits,
         )
         if not return_lse:
             return result

@@ -1879,9 +1879,25 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertEqual(resolved["dsa_prefill_backend"], "fa3")
             self.assertEqual(resolved["dsa_decode_backend"], "fa3")
 
-            args.dsa_prefill_backend = "flashmla_sparse"
-            with self.assertRaisesRegex(ValueError, "requires fa3"):
-                _dsa_dcp_overrides(args, hf_config)
+            for field, value, error in (
+                ("dsa_prefill_backend", "flashmla_sparse", "requires fa3"),
+                ("dsa_decode_backend", "trtllm", "requires fa3"),
+                ("kv_cache_dtype", "fp8_e4m3", "bfloat16"),
+                ("page_size", 128, "page-size 64"),
+                ("enable_mixed_chunk", True, "mixed-chunk"),
+                ("speculative_draft_model_path", "other", "embedded NextN"),
+            ):
+                with (
+                    self.subTest(field=field),
+                    patch.object(args, field, value),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    _dsa_dcp_overrides(args, hf_config)
+
+        with override_platform(is_sm90=False, is_npu=False, is_hip=False):
+            resolved = _dsa_dcp_overrides(args, hf_config)
+            self.assertEqual(resolved["dsa_prefill_backend"], "trtllm")
+            self.assertEqual(resolved["dsa_decode_backend"], "trtllm")
 
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(
