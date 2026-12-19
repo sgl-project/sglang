@@ -308,6 +308,9 @@ from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightStep,
     InflightSteps,
 )
+from sglang.srt.managers.scheduler_components.interactive_slot_guard import (
+    InteractiveSlotGuard,
+)
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
 )
@@ -584,6 +587,9 @@ class Scheduler(
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    # Opt-in running-slot guard for interactive requests; None when disabled or
+    # on legacy stub schedulers constructed without __init__.
+    interactive_slot_guard: Optional[InteractiveSlotGuard] = None
 
     def __init__(
         self,
@@ -1613,6 +1619,18 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        reserved_slots = get_schedule().interactive_reserved_running_slots
+        if reserved_slots > 0:
+            per_rank_reserved = max(1, reserved_slots // get_parallel().attn_dp_size)
+            self.interactive_slot_guard: Optional[InteractiveSlotGuard] = (
+                InteractiveSlotGuard(
+                    reserved_slots=per_rank_reserved,
+                    max_uncached_tokens=get_schedule().interactive_slot_max_uncached_tokens,
+                    max_new_tokens=get_schedule().interactive_slot_max_new_tokens,
+                )
+            )
+        else:
+            self.interactive_slot_guard = None
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -5581,6 +5599,8 @@ class Scheduler(
         )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
+        interactive_guard = getattr(self, "interactive_slot_guard", None)
+        admission_cap = self.get_admission_cap() if interactive_guard is not None else 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5627,6 +5647,17 @@ class Scheduler(
                     req, self.request_retirer
                 ):
                     break
+
+            in_reserved_zone = (
+                interactive_guard is not None
+                and interactive_guard.in_reserved_zone(
+                    running_bs + len(counted_reqs), admission_cap
+                )
+            )
+            if in_reserved_zone and interactive_guard.can_never_qualify(req):
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
 
             if (
                 self.enable_hicache_storage
@@ -5695,6 +5726,14 @@ class Scheduler(
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
+            if in_reserved_zone and not interactive_guard.is_interactive(req):
+                if has_mamba_state:
+                    self._drop_unadmitted_match(
+                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                    )
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
             prev_can_run_len = len(adder.can_run_list)
             res = adder.add_one_req(
                 req,
