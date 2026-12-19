@@ -90,7 +90,12 @@ def decode_clip(
     budget = ByteBudget(MAX_DECODED_BYTES)
     frames: list[torch.Tensor] = []
     seen = 0
-    with av.open(str(path), mode="r") as container:
+    # Open untrusted local paths as a Python binary stream with
+    # protocol_whitelist="data" so FFmpeg demuxers cannot resolve secondary paths.
+    with (
+        open(path, "rb") as source,
+        av.open(source, mode="r", options={"protocol_whitelist": "data"}) as container,
+    ):
         stream = container.streams.video[0]
         source_fps = float(stream.average_rate or stream.base_rate or 0.0)
         if source_fps <= 0:
@@ -140,7 +145,12 @@ def extract_source_audio(
     budget = ByteBudget(MAX_DECODED_BYTES)
     chunks: list[np.ndarray] = []
     produced = 0
-    with av.open(str(path), mode="r") as container:
+    # Open untrusted local paths as a Python binary stream with
+    # protocol_whitelist="data" so FFmpeg demuxers cannot resolve secondary paths.
+    with (
+        open(path, "rb") as source,
+        av.open(source, mode="r", options={"protocol_whitelist": "data"}) as container,
+    ):
         if not container.streams.audio:
             return None
         resampler = av.AudioResampler(format="fltp", layout="mono", rate=sample_rate)
