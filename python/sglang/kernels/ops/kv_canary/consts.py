@@ -15,6 +15,9 @@ REQ_POOL_IDX_PADDING: Final[int] = 0
 # instead of treating unfilled entries as real KV slots.
 TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 
+# An ID with no valid label row in this band. Never use it as a tensor index.
+UNBOUND_ROW: Final[int] = -2
+
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1
@@ -45,10 +48,12 @@ class FailReason(IntFlag):
 
 MAX_REAL_KV_SOURCES: Final[int] = 4
 
-REAL_KV_SOURCE_FIELDS_PER_ENTRY: Final[int] = 3
+REAL_KV_SOURCE_FIELDS_PER_ENTRY: Final[int] = 5
 REAL_KV_SOURCE_FIELD_PAGE_SIZE: Final[int] = 0
-REAL_KV_SOURCE_FIELD_NUM_BYTES_PER_TOKEN: Final[int] = 1
-REAL_KV_SOURCE_FIELD_READ_BYTES: Final[int] = 2
+REAL_KV_SOURCE_FIELD_TOKEN_STRIDE_BYTES: Final[int] = 1
+REAL_KV_SOURCE_FIELD_READ_BYTES_PER_SEGMENT: Final[int] = 2
+REAL_KV_SOURCE_FIELD_NUM_SEGMENTS: Final[int] = 3
+REAL_KV_SOURCE_FIELD_SEGMENT_STRIDE_BYTES: Final[int] = 4
 
 
 class RealKvHashMode(IntEnum):

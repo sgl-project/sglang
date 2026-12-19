@@ -32,27 +32,27 @@ def alloc_canary_buf(
     return torch.zeros(num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device)
 
 
-def _clip_read_bytes_aligned(*, requested: int, num_bytes_per_token: int) -> int:
+def _clip_read_bytes_aligned(*, requested: int, token_stride_bytes: int) -> int:
     """Validate and clip read_bytes for the CUDA fold kernel's 128-bit aligned loads.
 
-    Normalizes sentinels (``sys.maxsize`` -> ``num_bytes_per_token``, ``0`` -> ``0``) and
+    Normalizes sentinels (``sys.maxsize`` -> ``token_stride_bytes``, ``0`` -> ``0``) and
     rejects negative / unaligned / oversized requests.
     """
-    if num_bytes_per_token <= 0 or num_bytes_per_token % _REAL_KV_READ_ALIGN != 0:
+    if token_stride_bytes <= 0 or token_stride_bytes % _REAL_KV_READ_ALIGN != 0:
         raise ValueError(
-            "kv-canary: num_bytes_per_token must be a positive multiple of "
-            f"{_REAL_KV_READ_ALIGN}, got {num_bytes_per_token}"
+            "kv-canary: token_stride_bytes must be a positive multiple of "
+            f"{_REAL_KV_READ_ALIGN}, got {token_stride_bytes}"
         )
     if requested == 0:
         return 0
     if requested == sys.maxsize:
-        return num_bytes_per_token
+        return token_stride_bytes
     if requested < 0:
         raise ValueError(f"kv-canary: read_bytes must be non-negative, got {requested}")
-    if requested > num_bytes_per_token:
+    if requested > token_stride_bytes:
         raise ValueError(
-            "kv-canary: read_bytes must be <= num_bytes_per_token "
-            f"({num_bytes_per_token}), got {requested}"
+            "kv-canary: read_bytes must be <= token_stride_bytes "
+            f"({token_stride_bytes}), got {requested}"
         )
     if requested % _REAL_KV_READ_ALIGN != 0:
         raise ValueError(
@@ -62,26 +62,47 @@ def _clip_read_bytes_aligned(*, requested: int, num_bytes_per_token: int) -> int
     return requested
 
 
+def make_paged_source(
+    *,
+    buffer: torch.Tensor,
+    page_size: int,
+    token_stride_bytes: int,
+    read_bytes: int,
+    num_segments: int = 1,
+    segment_stride_bytes: int = 0,
+) -> Tuple[RealKvSource, ...]:
+    """A source over ``buffer``, whose leading dim holds one page of
+    ``page_size`` slots each (see :class:`RealKvSource`); none when nothing is
+    read. ``read_bytes`` is clipped to a segment."""
+    num_pages = int(buffer.shape[0])
+    if num_pages == 0 or read_bytes == 0:
+        return ()
+    return (
+        RealKvSource(
+            # A view of the pool's bytes, never a copy.
+            tensor=buffer.view(torch.uint8).view(num_pages, -1),
+            page_size=page_size,
+            token_stride_bytes=token_stride_bytes,
+            read_bytes_per_segment=_clip_read_bytes_aligned(
+                requested=read_bytes, token_stride_bytes=token_stride_bytes
+            ),
+            num_segments=num_segments,
+            segment_stride_bytes=segment_stride_bytes,
+        ),
+    )
+
+
 def make_row_source(
     *,
     layer_buffer: torch.Tensor,
     read_bytes: int,
 ) -> Tuple[RealKvSource, ...]:
-    num_slots = int(layer_buffer.shape[0])
-    if num_slots == 0 or read_bytes == 0:
+    """A source over a buffer with one row per slot."""
+    if int(layer_buffer.shape[0]) == 0:
         return ()
-    flat = layer_buffer.view(torch.uint8).view(num_slots, -1)
-    num_bytes_per_token = int(flat.shape[1])
-    clipped = _clip_read_bytes_aligned(
-        requested=read_bytes, num_bytes_per_token=num_bytes_per_token
-    )
-    if clipped == 0:
-        return ()
-    return (
-        RealKvSource(
-            tensor=flat,
-            page_size=1,
-            num_bytes_per_token=num_bytes_per_token,
-            read_bytes=clipped,
-        ),
+    return make_paged_source(
+        buffer=layer_buffer,
+        page_size=1,
+        token_stride_bytes=layer_buffer[0].nbytes,
+        read_bytes=read_bytes,
     )
