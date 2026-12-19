@@ -203,8 +203,7 @@ def _gdn_verify_backend(
     platform: LinearAttnPlatformFacts,
 ) -> LinearAttnKernelBackend:
     """Resolve verify to a FlashInfer kernel that can run, else Triton."""
-    # An explicit triton holds even with FlashInfer decode: SM90 FlashInfer
-    # verify needs an fp32 SSM state.
+    # An explicit choice holds even with FlashInfer decode.
     if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
         return verify
     if (decode.is_flashinfer() or prefill.is_flashinfer()) and (
