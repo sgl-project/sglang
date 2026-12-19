@@ -59,9 +59,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
             uses_own_vocab_modules=own_vocab,
         )
         if config_state != "absent":
-            draft_model._glm_dspark_quarot_config = (
-                object() if config_state == "active" else None
-            )
+            draft_model.use_draft_embedding_for_anchor = config_state == "active"
         target_model = SimpleNamespace(
             get_input_embeddings=Mock(return_value=target_embedding)
         )
@@ -93,6 +91,25 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
         else:
             target_model.get_input_embeddings.assert_called_once_with()
 
+    def test_anchor_embedding_selection(self):
+        for state, own_vocab in (
+            ("absent", False),
+            ("absent", True),  # V4
+            ("active", True),  # GLM and MiniMax QuaRot
+            ("inactive", False),
+        ):
+            for anchor in (True, False):
+                with self.subTest(
+                    state=state,
+                    own_vocab=own_vocab,
+                    anchor=anchor,
+                ):
+                    self._check_selection(
+                        config_state=state,
+                        sample_from_anchor=anchor,
+                        own_vocab=own_vocab,
+                    )
+
     def test_external_and_in_model_embedding_reach_the_same_layer_input(self):
         for embed_in_graph in (False, True):
             with (
@@ -108,7 +125,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 model.embed_tokens = nn.Embedding(8, 4)
                 with torch.no_grad():
                     model.embed_tokens.weight.copy_(torch.arange(32).reshape(8, 4))
-                model._glm_dspark_quarot_config = object()
+                model._dspark_quarot_config = object()
                 capture = _CaptureLayer()
                 model.layers = nn.ModuleList([capture])
                 forwarded = []

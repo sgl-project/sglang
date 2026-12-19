@@ -18,6 +18,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUSwigluDeepEPKernel,
     NPUSwigluMxfp8Quant,
     NPUSwigluOAI,
+    NPUSwigluOAIMxfp8Quant,
     NPUSwigluQuant,
     NPUSwigluStepAndMul,
     NPUSwigluWithLimit,
@@ -257,6 +258,52 @@ class TestSwigluMxfp8Quant(CustomTestCase):
         self.assertEqual(kwargs["quant_mode"], 2)
         self.assertEqual(kwargs["group_list_type"], 0)
         self.assertEqual(kwargs["clamp_value"], 7.0)
+
+
+class TestSwigluOAIMxfp8Quant(CustomTestCase):
+    def _activation(self, kernel):
+        torch_npu = types.ModuleType("torch_npu")
+        torch_npu.npu_swiglu_mx_quant = kernel
+        with patch.dict(sys.modules, {"torch_npu": torch_npu}):
+            return NPUSwigluOAIMxfp8Quant(alpha=1.702, beta=1.0, limit=7.0)
+
+    def test_forwards_oai_contract_and_reshapes_scale(self):
+        kernel = MagicMock(return_value=(torch.zeros(5, 64), torch.zeros(5, 2)))
+        activation = self._activation(kernel)
+        hidden_states = torch.zeros(5, 128)
+        counts = torch.tensor([1, 2])
+
+        out, scale = activation._apply_activation(hidden_states, counts, 1)
+
+        self.assertEqual(out.shape, (5, 64))
+        self.assertEqual(scale.shape, (5, 1, 2))
+        args, kwargs = kernel.call_args
+        self.assertIs(args[0], hidden_states)
+        self.assertIs(kwargs["group_index"], counts)
+        self.assertEqual(int(kwargs["group_index"].sum()), 3)
+        self.assertEqual(kwargs["group_mode"], 0)
+        self.assertTrue(kwargs["activate_left"])
+        self.assertEqual(kwargs["swiglu_mode"], 2)
+        self.assertEqual(kwargs["clamp_limit"], 7.0)
+        self.assertEqual(kwargs["glu_alpha"], 1.702)
+        self.assertEqual(kwargs["glu_bias"], 1.0)
+        self.assertEqual(kwargs["dst_type"], torch.float8_e4m3fn)
+
+    def test_converts_cumulative_group_list_to_counts(self):
+        kernel = MagicMock(return_value=(torch.zeros(3, 64), torch.zeros(3, 1, 2)))
+        activation = self._activation(kernel)
+        activation._apply_activation(torch.zeros(3, 128), torch.tensor([1, 3]), 0)
+        self.assertTrue(
+            torch.equal(kernel.call_args.kwargs["group_index"], torch.tensor([1, 2]))
+        )
+
+    def test_rejects_invalid_group_list_and_scale_shape(self):
+        kernel = MagicMock(return_value=(torch.zeros(2, 64), torch.zeros(2, 3)))
+        activation = self._activation(kernel)
+        with self.assertRaises(ValueError):
+            activation._apply_activation(torch.zeros(2, 128), torch.tensor([2]), 2)
+        with self.assertRaises(RuntimeError):
+            activation._apply_activation(torch.zeros(2, 128), torch.tensor([2]), 1)
 
 
 class TestAllGatherWrapper(CustomTestCase):

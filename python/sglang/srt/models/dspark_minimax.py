@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from itertools import chain
 from types import SimpleNamespace
 
 import torch
@@ -275,6 +276,16 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         return ks, vs
 
     def load_weights(self, weights):
+        quarot = self._dspark_quarot_config
+        if quarot is not None:
+            from sglang.srt.hardware_backend.npu.dspark_quarot import (
+                fold_dspark_fc,
+                minimax_draft_vocab,
+            )
+
+            weights = chain(
+                weights, minimax_draft_vocab(quarot, self.config.vocab_size)
+            )
         self._mxfp8_ctx_kv_cache = False
         # The fused write bundle snapshots stacked weights and k-norm multipliers.
         self._fused_kv_write_cache = None
@@ -310,6 +321,11 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             loader = getattr(param, "weight_loader", default_weight_loader)
             if shard is None:
                 loader(param, weight)
+                if quarot is not None and name == "fc.weight":
+                    # ColumnParallelLinear has selected this rank's output rows.
+                    # Fold only those rows, always after loading a fresh FC.
+                    local_fc = param.detach()
+                    local_fc.copy_(fold_dspark_fc(local_fc.cpu(), quarot))
             else:
                 loader(param, weight, shard)
                 loaded_shards.setdefault(name, set()).add(shard)
