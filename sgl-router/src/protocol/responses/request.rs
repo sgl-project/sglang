@@ -120,6 +120,8 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
     let mut messages = Vec::new();
     match req.get("instructions") {
         None | Some(Value::Null) => {}
+        // The engine adds no system turn for an empty string either.
+        Some(Value::String(s)) if s.is_empty() => {}
         Some(Value::String(s)) => messages.push(json!({"role": "system", "content": s})),
         Some(_) => return Err("`instructions` must be a string".into()),
     }
@@ -933,6 +935,33 @@ mod tests {
 
     fn chat(req: Value) -> Value {
         to_chat(req, false).expect("converts").chat
+    }
+
+    /// The engine skips an empty `instructions` (`if request.instructions:`), so
+    /// the router must not render an empty system turn in its place.
+    #[test]
+    fn empty_instructions_add_no_system_message() {
+        for inline_system in [false, true] {
+            let c = to_chat(
+                json!({"model": "m", "input": "hi", "instructions": ""}),
+                inline_system,
+            )
+            .expect("converts")
+            .chat;
+            assert_eq!(
+                c["messages"],
+                json!([{"role": "user", "content": "hi"}]),
+                "inline_system={inline_system}"
+            );
+        }
+        let c = chat(json!({"model": "m", "instructions": "", "input": [
+            {"role": "developer", "content": "D"},
+            {"role": "user", "content": "hi"},
+        ]}));
+        assert_eq!(
+            c["messages"][0],
+            json!({"role": "system", "content": "Developer instructions:\nD"})
+        );
     }
 
     #[test]
