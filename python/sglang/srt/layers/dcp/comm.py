@@ -39,6 +39,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
@@ -145,6 +146,35 @@ def cp_lse_ag_out_rs_mla_npu(
     batch_size, total_heads, head_dim = cp_attn_out.shape
     world_size = cp_group.world_size
     local_heads = total_heads // world_size
+    if (
+        envs.SGLANG_NPU_BITPACK_LSE.get()
+        and cp_attn_out.dtype == torch.bfloat16
+        and batch_size >= envs.SGLANG_NPU_BITPACK_LSE_MIN_BS.get()
+    ):
+        # Bit-pack exact FP32 LSE (4 bytes = 2 BF16 slots) onto BF16 attention output:
+        # single BF16 all_to_all_single (~50% smaller wire, zero FP32 cast on attn_out,
+        # zero post-comm permute, 0-bit LSE precision loss).
+        lse_bits = cp_attn_lse.float().contiguous().unsqueeze(-1).view(torch.bfloat16)
+        packed = torch.cat([cp_attn_out, lse_bits], dim=-1)
+        packed = (
+            packed.view(batch_size, world_size, local_heads, head_dim + 2)
+            .permute(1, 0, 2, 3)
+            .contiguous()
+        )
+        gathered = torch.empty_like(packed)
+        cp_group.all_to_all_single(gathered, packed)
+        del packed
+        out_flat, lse_flat_bits = torch.split(
+            gathered.view(world_size, batch_size * local_heads, head_dim + 2),
+            [head_dim, 2],
+            dim=-1,
+        )
+        out_flat = out_flat.contiguous()
+        lse_flat = lse_flat_bits.contiguous().view(torch.float32).squeeze(-1)
+        del gathered
+        merged, _ = attention_update(lse_flat.unbind(0), out_flat.unbind(0), 0)
+        return merged.view(batch_size, local_heads, head_dim)
+
     packed = torch.cat([cp_attn_out.float(), cp_attn_lse.float().unsqueeze(-1)], dim=-1)
     packed = packed.permute(1, 2, 0).contiguous()
     gathered = torch.empty_like(packed)

@@ -570,6 +570,100 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         self.assertEqual(got.shape, (2, 2, 3))
         self.assertEqual(got.dtype, out.dtype)
 
+    def test_lse_merge_bitpack_preserves_exact_fp32_lse_and_halves_wire(self):
+        from sglang.srt.environ import envs
+
+        class _ChunkRotateGroup:
+            """Simulates real all_to_all_single splitting dim 0 into world_size equal chunks."""
+
+            def __init__(self, world_size: int):
+                self.world_size = world_size
+                self.calls = []
+
+            def all_to_all_single(self, output, input_tensor):
+                self.calls.append(
+                    (output.shape, input_tensor.shape, input_tensor.dtype)
+                )
+                chunks = torch.chunk(input_tensor, self.world_size, dim=0)
+                output.copy_(torch.cat(chunks[1:] + chunks[:1], dim=0))
+
+        for world_size in (2, 4):
+            batch_size, local_heads, head_dim = 64, 4, 16
+            total_heads = world_size * local_heads
+            torch.manual_seed(world_size)
+            out = torch.randn(batch_size, total_heads, head_dim, dtype=torch.bfloat16)
+            lse = torch.randn(batch_size, total_heads, dtype=torch.float32) * 10.0 - 3.5
+
+            captured = {}
+
+            def make_capture(tag):
+                def _fake_update(lses, outputs, _zero):
+                    captured[tag] = (
+                        torch.stack(list(lses), dim=0),
+                        torch.stack(list(outputs), dim=0),
+                    )
+                    return outputs[0], lses[0]
+
+                return _fake_update
+
+            g_ref = _ChunkRotateGroup(world_size=world_size)
+            with (
+                envs.SGLANG_NPU_BITPACK_LSE.override(False),
+                patch(
+                    "sglang.srt.layers.dcp.comm.attention_update",
+                    make_capture("ref"),
+                    create=True,
+                ),
+            ):
+                ref_got = cp_lse_ag_out_rs_mla_npu(out, lse, g_ref)
+
+            g_bp = _ChunkRotateGroup(world_size=world_size)
+            with (
+                envs.SGLANG_NPU_BITPACK_LSE.override(True),
+                envs.SGLANG_NPU_BITPACK_LSE_MIN_BS.override(64),
+                patch(
+                    "sglang.srt.layers.dcp.comm.attention_update",
+                    make_capture("bp"),
+                    create=True,
+                ),
+            ):
+                bp_got = cp_lse_ag_out_rs_mla_npu(out, lse, g_bp)
+
+            # Wire payload must be BF16 with width head_dim + 2 (~50% wire volume)
+            _, bp_shape, bp_dtype = g_bp.calls[0]
+            self.assertEqual(
+                bp_shape, (world_size, batch_size, local_heads, head_dim + 2)
+            )
+            self.assertEqual(bp_dtype, torch.bfloat16)
+            self.assertEqual(captured["bp"][1].dtype, torch.bfloat16)
+            self.assertEqual(captured["bp"][0].dtype, torch.float32)
+            # 0-bit exact LSE preservation & exact BF16 output equivalence
+            self.assertTrue(torch.equal(captured["bp"][0], captured["ref"][0]))
+            self.assertTrue(
+                torch.equal(captured["bp"][1], captured["ref"][1].to(torch.bfloat16))
+            )
+            self.assertTrue(torch.equal(bp_got, ref_got))
+
+    def test_lse_merge_bitpack_falls_back_below_min_bs_or_non_bf16(self):
+        from sglang.srt.environ import envs
+
+        group = _FakeGroup(world_size=2)
+        out = torch.randn(4, 4, 8, dtype=torch.bfloat16)
+        lse = torch.zeros(4, 4, dtype=torch.float32)
+        with (
+            envs.SGLANG_NPU_BITPACK_LSE.override(True),
+            envs.SGLANG_NPU_BITPACK_LSE_MIN_BS.override(64),
+            patch(
+                "sglang.srt.layers.dcp.comm.attention_update",
+                lambda lses, outs, _: (outs[0], lses[0]),
+                create=True,
+            ),
+        ):
+            got = cp_lse_ag_out_rs_mla_npu(out, lse, group)
+        # Fell back to upstream permute(1, 2, 0) shape (total_heads, head_dim + 1, batch_size)
+        self.assertEqual(group.calls[0][1], (4, 9, 4))
+        self.assertEqual(got.shape, (4, 2, 8))
+
 
 if __name__ == "__main__":
     unittest.main()
