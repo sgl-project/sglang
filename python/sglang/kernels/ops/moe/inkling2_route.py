@@ -34,6 +34,8 @@ def _route_topk(
     TOPK_POW2: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RENORM: tl.constexpr,
+    Counts=None,
+    COUNT: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
@@ -43,6 +45,12 @@ def _route_topk(
         P, Bias, Logits, Ids, Weights, GlobalScale, route_scale, M,
         tl.program_id(0), N, GROUPS, HAS_BIAS, TOPK, TOPK_POW2, BLOCK_N, RENORM,
     )  # fmt: skip
+    if COUNT:
+        # routed rows per expert, for Inkling-2's dynamic expert placement (inkling2_eplb)
+        tl.debug_barrier()
+        slots = tl.arange(0, TOPK_POW2)
+        ids = tl.load(Ids + tl.program_id(0) * TOPK + slots, slots < TOPK, other=0)
+        tl.atomic_add(Counts + ids, 1, mask=slots < TOPK, sem="relaxed")
 
 
 @triton.jit
@@ -73,7 +81,10 @@ def _topk_row(
     selection = tl.div_rn(1.0, 1.0 + libdevice.exp(-logits))
     if HAS_BIAS:
         selection = selection + tl.load(Bias + cols, mask, other=0)
-    selection = tl.where(mask, selection, float("-inf"))
+    # A negative NaN (inf - inf) keys below the -inf padding columns; as -inf, the row picks
+    # experts 0-7 (ties go to the lowest column), never an id >= N. Bit test: x == x missed it.
+    is_nan = (selection.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+    selection = tl.where(mask & ~is_nan, selection, float("-inf"))
     keys = fpval_to_key(selection.to(tl.uint32, bitcast=True)).to(tl.uint64) << 16
     keys = keys | (BLOCK_N - cols).to(tl.uint64)
     top = tl.sort(
@@ -116,10 +127,11 @@ def _logsigmoid_renorm8(logits, slots):
     return libdevice.exp(log_probs - (max_log_probs + libdevice.log(total)))
 
 
-def route_topk(partials, bias, topk, route_scale=None, global_scale=None):
+def route_topk(partials, bias, topk, route_scale=None, global_scale=None, counts=None):
     """Sum the router's split-K partials in group order, then sigmoid, bias, and
     stable top-k. With route_scale (top-8 only), also return the
-    renorm_topk_logits_scaled weights."""
+    renorm_topk_logits_scaled weights. counts (int32, one per expert) gains 1 per
+    routed row."""
     groups, m, n = partials.shape
     logits = torch.empty((m, n), device=partials.device, dtype=torch.float32)
     ids = torch.empty((m, topk), device=partials.device, dtype=torch.int32)
@@ -147,6 +159,8 @@ def route_topk(partials, bias, topk, route_scale=None, global_scale=None):
             triton.next_power_of_2(topk),
             triton.next_power_of_2(n),
             fuse_renorm,
+            counts,
+            counts is not None,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if PDL else {}),
         )
