@@ -290,6 +290,11 @@ class PrefillBudget:
         (`has_capacity`) and a state slot is left (`state_slots_exhausted`)."""
         return self.has_capacity() and not self.state_slots_exhausted()
 
+    def has_other_memory_holders(self, req) -> bool:
+        """Whether work other than ``req`` holds or is releasing memory
+        (in-flight forwards, host transfers, or non-parked rows)."""
+        return False
+
     def state_slots_fit(self, state_slots: int) -> bool:
         if not self.has_state_slots:
             return True
@@ -880,6 +885,14 @@ class ChainPrefillBudget(PrefillBudget):
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
         return kv_storage_of(None, self.allocator).others_hold_rows(req)
+
+    def has_other_memory_holders(self, req) -> bool:
+        steps = self.allocator.forward_steps
+        if steps is not None and steps.in_flight():
+            return True
+        if self.tree_cache.transfers_in_flight():
+            return True
+        return self._others_hold_memory(req)
 
     def _waiting_frees_memory(self) -> bool:
         """Whether memory comes back to a request that waits: admitted work, a

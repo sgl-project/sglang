@@ -274,6 +274,7 @@ class PrefillAdder:
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
+        self._num_mixed_decode_tokens = num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
@@ -1036,14 +1037,15 @@ class PrefillAdder:
         """The next chunk's length and the limit admission chose for it; None
         when it finds no room this pass. Past the first memory check it
         negotiates the prefill delayer."""
+        kv_limited = False
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
-            _rem_tokens = self.memory_budget.available_chunk_tokens(
-                self.chunk_budget(req)
-            )
+            chunk_budget = self.chunk_budget(req)
+            _rem_tokens = self.memory_budget.available_chunk_tokens(chunk_budget)
             if _rem_tokens is None:
                 return None
+            kv_limited = _rem_tokens < chunk_budget
             if self.kv_shard_granule:
                 # Align the absolute boundary to keep pages within one scratch region.
                 prefix_len = req.prefix_len
@@ -1069,11 +1071,25 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
+        align = (
+            truncation_align_size
+            if truncation_align_size is not None and truncation_align_size > 1
+            else 1
+        )
+        cut_align = math.lcm(self.mamba_chunk_grid, align)
+
         limit = chunk_tokens
         if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
             # A cut below the grid waits: the room kept for shorter
             # requests must leave the continuation one grid unit.
             limit = max(limit, self.mamba_chunk_grid)
+        if align > 1 and self.dllm_config is None:
+            # Keep at least one alignment unit so planner capping does not
+            # floor a truncated continuation to zero and stall the pass.
+            min_align = align if self.windows_retire_behind_checkpoints else cut_align
+            if self.kv_shard_granule:
+                min_align = math.lcm(min_align, self.kv_shard_granule)
+            limit = max(limit, min_align)
         _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -1081,26 +1097,69 @@ class PrefillAdder:
             req,
             prefix_len=req.prefix_len,
             chunk_limit=_rem_tokens,
-            cut_alignment=math.lcm(self.mamba_chunk_grid, truncation_align_size or 1),
+            cut_alignment=cut_align,
         )
         _rem_tokens = self.grid_continuation_limit(
             branch_cut or _rem_tokens, cand_extend_input_len
         )
+        pre_fit_rem = _rem_tokens
         _rem_tokens = self.memory_budget.fit_chunk(
             req,
             state_slots=self._state_slots_for_req(req),
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
-            chunk_limit=_rem_tokens,
+            chunk_limit=pre_fit_rem,
             # A chunk cut short of the prompt lands on the cut grid.
-            chunk_align=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
+            chunk_align=cut_align if cut_align > 1 else None,
         )
+        if (
+            _rem_tokens is None
+            and self.dllm_config is None
+            and branch_cut is None
+            and align > 1
+            and self.mamba_chunk_grid <= 1
+            and not self._has_memory_work_to_wait_for(req)
+        ):
+            # Solo continuation with less than one alignment unit of free KV:
+            # fall back to page-granule fitting instead of deadlocking.
+            _rem_tokens = self.memory_budget.fit_chunk(
+                req,
+                state_slots=self._state_slots_for_req(req),
+                extend_input_len=cand_extend_input_len,
+                max_new_tokens=self._swa_new_tokens(req),
+                chunk_limit=pre_fit_rem,
+                chunk_align=None,
+            )
         if _rem_tokens is None:
             return None
+        kv_limited = kv_limited or (_rem_tokens < pre_fit_rem)
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        if (
+            self.dllm_config is None
+            and branch_cut is None
+            and truncated
+            and align > 1
+            and new_len > 0
+        ):
+            floored = self._floor_to_continuation_alignment(
+                new_len,
+                prefix_len=req.prefix_len,
+                cut_align=cut_align,
+                kv_shard_granule=self.kv_shard_granule,
+            )
+            if floored > 0:
+                new_len = floored
+            elif self._num_mixed_decode_tokens > 0 or (
+                kv_limited and self._has_memory_work_to_wait_for(req)
+            ):
+                # Mixed decode rows or in-flight KV holders consume the missing
+                # alignment headroom; wait rather than emit an unaligned cut.
+                return None
+            # Otherwise waiting cannot free chunk/KV headroom; take new_len to
+            # make forward progress instead of stalling.
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
@@ -1126,6 +1185,39 @@ class PrefillAdder:
         ):
             return None
         return new_len, _rem_tokens
+
+    @staticmethod
+    def _floor_to_continuation_alignment(
+        new_len: int,
+        *,
+        prefix_len: int,
+        cut_align: int,
+        kv_shard_granule: int,
+    ) -> int:
+        """Largest positive length <= ``new_len`` that is a multiple of
+        ``cut_align`` and, when ``kv_shard_granule > 0``, lands
+        ``prefix_len + length`` on ``kv_shard_granule``; 0 if none exists."""
+        if kv_shard_granule <= 0:
+            return new_len // cut_align * cut_align
+        d = math.gcd(cut_align, kv_shard_granule)
+        if (-prefix_len) % d != 0:
+            return 0
+        m = kv_shard_granule // d
+        step = m * cut_align
+        k0 = (((-prefix_len) // d) * pow(cut_align // d, -1, m)) % m
+        base = k0 * cut_align if k0 > 0 else step
+        if base > new_len:
+            return 0
+        return base + ((new_len - base) // step) * step
+
+    def _has_memory_work_to_wait_for(self, req: Req) -> bool:
+        """Whether in-flight work can free KV memory on a later pass."""
+        return (
+            bool(self._running_reqs())
+            or bool(self.counted_reqs)
+            or self.kv_awaiting_transfer
+            or self.memory_budget.has_other_memory_holders(req)
+        )
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):

@@ -540,6 +540,372 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertIn(req, adder.can_run_list)
                     self.assertEqual(req.extend_len, expected)
 
+    def test_continuation_respects_truncation_align_under_mixed_chunk(self):
+        """A truncated continuation aligns to truncation_align_size when no
+        Mamba branch cut applies, and commits its unfinished tail when alignment
+        leaves chunk budget for another request."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=32)]
+        for align, expected_len in ((256, 256), (4, 508), (None, 511)):
+            with self.subTest(truncation_align_size=align):
+                req = self.create_mock_req("long", priority=0, max_new_tokens=16)
+                req.full_untruncated_fill_ids = list(range(1500))
+                req.prefix_len = 256
+                adder = self.create_adder(
+                    self.create_running_batch(running),
+                    page_size=16,
+                    rem_chunk_tokens=512,
+                    num_mixed_decode_tokens=1,
+                )
+                self.assertIs(
+                    adder.add_chunked_req(req, adder.chunk_budget(req), align), req
+                )
+                self.assertEqual(req.extend_len, expected_len)
+                if align is not None:
+                    self.assertEqual(req.extend_len % align, 0)
+                    self.assertEqual(req.extend_end % align, 0)
+
+        # Alignment flooring from 511 -> 256 leaves 255 chunk tokens; committing
+        # the unfinished tail prevents a later waiting request from overcommitting KV.
+        self.mock_token_allocator.available_size.return_value = 1400
+        req = self.create_mock_req("long-commit", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(1500))
+        req.prefix_len = 256
+        adder = self.create_adder(
+            self.create_running_batch(running),
+            page_size=16,
+            rem_chunk_tokens=512,
+            num_mixed_decode_tokens=1,
+        )
+        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req), 256), req)
+        self.assertEqual(req.extend_len, 256)
+        self.assertGreater(adder.rem_chunk_tokens, 0)
+        waiting = self.create_mock_req("waiter", priority=0, max_new_tokens=16)
+        waiting.full_untruncated_fill_ids = list(range(128))
+        result = adder.add_one_req(
+            waiting, has_chunked_req=True, truncation_align_size=256
+        )
+        self.assertIs(result, AddReqResult.NO_TOKEN)
+        self.assertEqual(adder.can_run_list, [req])
+
+    def test_continuation_respects_truncation_align_with_planner_limit(self):
+        """Planner next_chunk_tokens under shortest-prefill-first and uniboost
+        never emits an unaligned continuation cut or stalls when the raw cap is
+        shorter than truncation_align_size; 0-token skips still leave the pass open."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        for policy in ("shortest-prefill-first", "uniboost"):
+            planner = SchedulePlanner(
+                policy=policy,
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=False,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+            )
+            for num_short in (1, 5):
+                with self.subTest(policy=policy, num_short=num_short):
+                    long_req = self.create_shared_req("long")
+                    long_req.origin_input_ids = long_req.full_untruncated_fill_ids = (
+                        list(range(4096))
+                    )
+                    long_req.prefix_len = 512
+                    waiting = []
+                    for i in range(num_short):
+                        short = self.create_shared_req(f"short-{i}")
+                        short.origin_input_ids = short.full_untruncated_fill_ids = list(
+                            range(100)
+                        )
+                        short.num_matched_prefix_tokens = 0
+                        waiting.append(short)
+                    adder = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=16,
+                        rem_chunk_tokens=512,
+                    )
+                    chunk_tokens = planner.next_chunk_tokens(
+                        long_req,
+                        waiting,
+                        adder.chunk_budget(long_req),
+                        adder.page_size,
+                        processed_tokens=0,
+                    )
+                    self.assertGreater(chunk_tokens, 0)
+                    self.assertLess(chunk_tokens, adder.rem_chunk_tokens)
+                    self.assertIs(
+                        adder.add_chunked_req(long_req, chunk_tokens, 256), long_req
+                    )
+                    self.assertEqual(long_req.extend_len, 256)
+                    self.assertEqual(long_req.extend_end, 768)
+                    # Shorter waiting request still fits in the remaining 256 tokens.
+                    adder.add_one_req(
+                        waiting[0], has_chunked_req=True, truncation_align_size=256
+                    )
+                    self.assertEqual(adder.can_run_list, [long_req, waiting[0]])
+
+        # A 0-token planner skip still bypasses continuation fitting cleanly even
+        # when truncation_align_size > 1, holding its rest for later candidates.
+        skipped = self.create_shared_req("skipped")
+        skipped.origin_input_ids = skipped.full_untruncated_fill_ids = list(range(4096))
+        skipped.prefix_len = 512
+        waiter = self.create_shared_req("waiter")
+        waiter.origin_input_ids = waiter.full_untruncated_fill_ids = list(range(128))
+        skip_adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=16,
+            rem_chunk_tokens=512,
+        )
+        self.assertIs(skip_adder.add_chunked_req(skipped, 0, 256), skipped)
+        self.assertFalse(skip_adder.chunked_req_waits)
+        self.assertEqual(skipped.extend_end, skipped.prefix_len)
+        self.assertEqual(skip_adder.counted_reqs, [skipped])
+        skip_adder.add_one_req(waiter, has_chunked_req=True, truncation_align_size=256)
+        self.assertEqual(skip_adder.can_run_list, [waiter])
+
+    def test_continuation_waits_or_progresses_when_budget_below_truncation_align(self):
+        """When rem_chunk_tokens < truncation_align_size, a continuation waits
+        if running/mixed work will free headroom, and otherwise makes progress
+        when solo instead of deadlocking."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=32)]
+
+        req = self.create_mock_req("wait", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(1024))
+        req.prefix_len = 256
+        waiting_adder = self.create_adder(
+            self.create_running_batch(running),
+            page_size=16,
+            rem_chunk_tokens=256,
+            num_mixed_decode_tokens=1,
+        )
+        budget = waiting_adder.memory_budget
+        before = (budget.total_offset, budget.current_offset)
+        self.assertIs(
+            waiting_adder.add_chunked_req(req, waiting_adder.chunk_budget(req), 256),
+            req,
+        )
+        self.assertEqual(waiting_adder.can_run_list, [])
+        self.assertTrue(waiting_adder.chunked_req_waits)
+        self.assertIsNone(req.extend_end)
+        self.assertEqual((budget.total_offset, budget.current_offset), before)
+
+        # Once running decode finishes, the full 256-token budget runs aligned.
+        next_adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=16,
+            rem_chunk_tokens=256,
+            num_mixed_decode_tokens=0,
+        )
+        self.assertIs(
+            next_adder.add_chunked_req(req, next_adder.chunk_budget(req), 256), req
+        )
+        self.assertEqual(next_adder.can_run_list, [req])
+        self.assertEqual(req.extend_len, 256)
+
+        # Solo uncontended budget shorter than align still makes progress.
+        solo_req = self.create_mock_req("solo", priority=0, max_new_tokens=16)
+        solo_req.full_untruncated_fill_ids = list(range(1024))
+        solo_req.prefix_len = 256
+        solo_adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=16,
+            rem_chunk_tokens=128,
+            num_mixed_decode_tokens=0,
+        )
+        self.assertIs(
+            solo_adder.add_chunked_req(
+                solo_req, solo_adder.chunk_budget(solo_req), 256
+            ),
+            solo_req,
+        )
+        self.assertEqual(solo_adder.can_run_list, [solo_req])
+        self.assertEqual(solo_req.extend_len, 128)
+
+    def test_continuation_does_not_split_final_chunk_with_truncation_align(self):
+        """A continuation whose remaining prompt fits the pass finishes unsplit
+        even when its remaining length is not a multiple of truncation_align_size."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=32)]
+        for remaining in (132, 300):
+            with self.subTest(remaining=remaining):
+                req = self.create_mock_req("final", priority=0, max_new_tokens=16)
+                req.full_untruncated_fill_ids = list(range(768 + remaining))
+                req.prefix_len = 768
+                adder = self.create_adder(
+                    self.create_running_batch(running),
+                    page_size=16,
+                    rem_chunk_tokens=512,
+                    num_mixed_decode_tokens=1,
+                )
+                self.assertIsNone(
+                    adder.add_chunked_req(req, adder.chunk_budget(req), 256)
+                )
+                self.assertEqual(req.extend_len, remaining)
+                self.assertEqual(req.extend_end, 768 + remaining)
+
+    def test_continuation_solo_chain_budget_makes_progress_below_truncation_align(self):
+        """On ChainPrefillBudget with less free KV than lcm(page_size, align),
+        a solo continuation falls back to page-granule fitting instead of
+        deadlocking, while a contended continuation still waits."""
+        page_size = 16
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        self.mock_tree_cache.sliding_window_size = 32
+        self.mock_tree_cache.window_retain_size.side_effect = lambda component: 32
+        self.mock_tree_cache.logical_page_size = page_size
+        for has_running in (False, True):
+            with self.subTest(has_running=has_running):
+                allocator = build_test_unified_pools(
+                    device="cpu",
+                    kv_cache_dtype=torch.float16,
+                    head_num=1,
+                    head_dim=8,
+                    v_head_dim=8,
+                    swa_head_num=1,
+                    swa_head_dim=8,
+                    swa_v_head_dim=8,
+                    page_size=page_size,
+                    start_layer=0,
+                    end_layer=2,
+                    swa_attention_layer_ids=[1],
+                    full_attention_layer_ids=[0],
+                    full_max_total_num_tokens=128,
+                    swa_max_total_num_tokens=128,
+                    enable_memory_saver=False,
+                    need_sort=False,
+                    lazy_compaction=True,
+                ).token_to_kv_pool_allocator
+                self.mock_tree_cache.token_to_kv_pool_allocator = allocator
+                # Leave 128 total free tokens (< truncation_align_size=256).
+                cap = largest_take(allocator)
+                if cap > 128:
+                    self.assertIsNotNone(allocator.alloc(cap - 128))
+                if has_running:
+                    self.assertIsNotNone(kv_storage_of(None, allocator).take_rows(1))
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=page_size,
+                    rem_chunk_tokens=512,
+                    token_to_kv_pool_allocator=allocator,
+                )
+                req = self.create_shared_req("solo-chain")
+                req.full_untruncated_fill_ids = list(range(600))
+                req.prefix_len = 0
+                self.assertIs(
+                    adder.add_chunked_req(req, adder.chunk_budget(req), 256), req
+                )
+                if has_running:
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertTrue(adder.chunked_req_waits)
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertGreater(req.extend_len, 0)
+                    self.assertEqual(req.extend_len % page_size, 0)
+
+    def test_continuation_preserves_kv_shard_granule_with_truncation_align(self):
+        """Under page-interleaved KV sharding, truncation_align_size flooring
+        never breaks kv_shard_granule page boundaries."""
+        # kv_shard_granule=64, truncation_align_size=96 -> lcm(64, 96) = 192.
+        for prefix_len, chunk_tokens, expected_len in (
+            # 150 floors to 128 for kv_shard_granule; 128 < 192 keeps 128
+            # (extend_end=192, aligned to 64) rather than 96 (extend_end=160).
+            (64, 150, 128),
+            # 256 fits lcm(64, 96)=192 -> both % 96 == 0 and extend_end % 64 == 0.
+            (64, 256, 192),
+            # Non-granule prefix_len=32: 32 + 96 = 128 (% 64 == 0) and 96 % 96 == 0.
+            (32, 160, 96),
+        ):
+            with self.subTest(prefix_len=prefix_len, chunk_tokens=chunk_tokens):
+                spec = PageShardSpec(
+                    shard_rank=0,
+                    shard_size=2,
+                    page_size=64,
+                    max_prefix_tokens=512,
+                    chunk_tokens=chunk_tokens,
+                )
+                adder = self.create_sharded_adder(shard_spec=spec, allocator_size=4096)
+                req = self.create_sharded_req(
+                    "sharded-align", prefix_len=prefix_len, extend_len=1024
+                )
+                self.assertIs(
+                    adder.add_chunked_req(req, adder.chunk_budget(req), 96), req
+                )
+                self.assertEqual(req.extend_len, expected_len)
+                self.assertEqual(req.extend_end % 64, 0)
+
+    def test_continuation_non_mixed_chunk_below_align_advances_with_running(self):
+        """In non-mixed-chunk mode with plenty of KV, a chunk budget shorter
+        than truncation_align_size advances instead of stalling on running
+        decodes; when KV pressure trims the chunk below align, it waits."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=32)]
+
+        # Plenty of KV, non-mixed chunk budget=128 < align=256: waiting frees
+        # nothing, so advance with 128.
+        self.mock_token_allocator.available_size.return_value = 32768
+        req = self.create_mock_req("non-mixed", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(1024))
+        req.prefix_len = 256
+        adder = self.create_adder(
+            self.create_running_batch(running),
+            page_size=16,
+            rem_chunk_tokens=128,
+            num_mixed_decode_tokens=0,
+        )
+        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req), 256), req)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_len, 128)
+
+        # KV pressure trims available chunk from 512 down to 128 < align=256
+        # while a running decode holds KV: wait for KV to free.
+        self.mock_token_allocator.available_size.return_value = 160
+        req_kv = self.create_mock_req("kv-wait", priority=0, max_new_tokens=16)
+        req_kv.full_untruncated_fill_ids = list(range(1024))
+        req_kv.prefix_len = 256
+        kv_adder = self.create_adder(
+            self.create_running_batch(running),
+            page_size=16,
+            rem_chunk_tokens=512,
+            num_mixed_decode_tokens=0,
+        )
+        self.assertIs(
+            kv_adder.add_chunked_req(req_kv, kv_adder.chunk_budget(req_kv), 256),
+            req_kv,
+        )
+        self.assertEqual(kv_adder.can_run_list, [])
+        self.assertTrue(kv_adder.chunked_req_waits)
+
+    def test_continuation_windows_retire_preserves_planner_limit_guard(self):
+        """When windows_retire_behind_checkpoints is True, truncation_align_size
+        does not force mamba_chunk_grid into chunk_tokens."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=16,
+            rem_chunk_tokens=512,
+        )
+        adder.mamba_chunk_grid = 128
+        adder.windows_retire_behind_checkpoints = True
+        adder.strict_chunk_grid = True
+        req = self.create_mock_req("win-retire", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(1024))
+        req.prefix_len = 0
+        # grid_continuation_limit rounds 32 up to min(128, remaining)=128 only
+        # via its own rule, whereas chunk_tokens clamping uses align=16
+        # rather than overriding the windows_retire_behind_checkpoints guard.
+        self.assertIs(adder.add_chunked_req(req, 32, 16), req)
+        self.assertEqual(req.extend_len, 128)
+
     def test_mamba_branch_keeps_bidir_prompt_whole(self):
         """A branch inside an indivisible prompt must not block its admission."""
         self.mock_token_allocator.available_size.return_value = 8192
