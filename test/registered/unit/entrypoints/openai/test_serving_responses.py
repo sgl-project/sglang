@@ -1745,6 +1745,7 @@ def _browsing_serving(browser, *turns, stream=False):
     serving.use_harmony = True
     serving.supports_browsing = True
     serving.tool_server = _FakeToolServer(browser)
+    serving.tokenizer_manager.preferred_sampling_params = None
     remaining = list(turns)
 
     async def generate_request(adapted_request, raw_request=None):
@@ -1843,6 +1844,7 @@ def test_harmony_continuation_spends_only_the_remaining_output_budget():
     browser = _FakeBrowserTool()
     call = _browser_call_ids("browser.search", {"query": "sglang"})
     serving = _browsing_serving(browser, call, call)
+    serving.tokenizer_manager.preferred_sampling_params = {"min_new_tokens": len(call)}
     request = _browse_request(max_output_tokens=2 * len(call))
 
     response = asyncio.run(serving.create_responses(request))
@@ -1851,6 +1853,7 @@ def test_harmony_continuation_spends_only_the_remaining_output_budget():
     assert response.incomplete_details == {"reason": "max_output_tokens"}
     continuation = serving.tokenizer_manager.generate_request.call_args.args[0]
     assert continuation.sampling_params["max_new_tokens"] == len(call)
+    assert continuation.sampling_params["min_new_tokens"] == 0
     assert response.output[-1].status == "failed"
     assert browser.calls == ["browser.search"]
 
@@ -1990,7 +1993,8 @@ def test_serial_web_search_retry_completes(response_serving, stream):
     search = AsyncMock(return_value={"results": []})
     serving.web_search_backend = Mock(search=search)
     call = '<tool_call>\n{"name":"web_search","arguments":{"query":"%s"}}\n</tool_call>'
-    turns = iter([call % "a" + "\n" + call % "b", call % "b", "done"])
+    # Three calls exceed the request budget of two, but only one runs this turn.
+    turns = iter(["\n".join(call % q for q in "abc"), call % "b", "done"])
 
     async def generate(*args, **kwargs):
         yield engine_chunk(next(turns), finish=True)

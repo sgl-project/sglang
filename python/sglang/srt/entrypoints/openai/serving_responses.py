@@ -4148,9 +4148,20 @@ class OpenAIServingResponses(OpenAIServingChat):
             remaining = context.remaining_output_tokens
             if remaining is not None:
                 room = min(room, remaining)
+            # Override even a spent floor, or the tokenizer manager reapplies it.
+            preferred = self.tokenizer_manager.preferred_sampling_params or {}
+            minimum = (
+                sampling_params.get("min_new_tokens", preferred.get("min_new_tokens"))
+                or 0
+            )
+            remaining_min = max(0, minimum - context.num_output_tokens)
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
-                sampling_params={**sampling_params, "max_new_tokens": room},
+                sampling_params={
+                    **sampling_params,
+                    "max_new_tokens": room,
+                    "min_new_tokens": min(room, remaining_min),
+                },
                 stream=adapted_request.stream,
                 rid=request_id,
                 session_id=adapted_request.session_id,
@@ -4469,7 +4480,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             for item, execution in zip(pending, executions):
                 status = "failed" if execution.error else "completed"
                 yield item.model_copy(update={"status": status})
-            state.refused_call = state.refused_call or len(web_calls) > headroom
+            if len(web_calls) > headroom and budget.exhausted(config):
+                state.refused_call = True
             content, reasoning = _replayed_turn_text(visible)
             append_web_tool_turn(
                 messages,
