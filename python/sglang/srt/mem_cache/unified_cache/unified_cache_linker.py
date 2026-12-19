@@ -264,6 +264,15 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    def prefetch_request(
+        self, request: CacheRequestHandle, transfers: list[PoolTransfer]
+    ) -> Future[bool] | None:
+        """Submit local reads for a request."""
+        return self.prefetch(transfers)
+
+    def finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
+        """Finish the request's device writes before the cache publishes its slots."""
+
     def select_prefetch_path(
         self,
         result: PrefetchLookupResult,
@@ -1084,7 +1093,6 @@ class UnifiedCacheLinkerWrapper:
         restorable: PrefetchLookupResult,
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
-        submit_fn = self.cache_linker.prefetch if submit is None else submit
         end = state.device_hit_len + pages * self.cache.page_size
         state.key = state.key[:end]
         try:
@@ -1103,8 +1111,11 @@ class UnifiedCacheLinkerWrapper:
                         break
                     state.component_transfers.append((component, transfer))
                 if len(state.component_transfers) == len(self._components):
-                    state.load_future = submit_fn(
-                        [transfer for _, transfer in state.component_transfers]
+                    transfers = [transfer for _, transfer in state.component_transfers]
+                    state.load_future = (
+                        self.cache_linker.prefetch_request(request, transfers)
+                        if submit is None
+                        else submit(transfers)
                     )
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
@@ -1140,6 +1151,7 @@ class UnifiedCacheLinkerWrapper:
             outcome = "published" if publish else (state.stop_reason or "failed")
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
+            self.cache_linker.finish_prefetch(request, publish=publish)
             if not publish:
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
