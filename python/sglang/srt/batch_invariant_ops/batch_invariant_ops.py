@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
@@ -630,6 +631,7 @@ def _log_softmax_kernel(
     output_row_stride: tl.constexpr,
     n_cols: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_FP64: tl.constexpr = False,
 ):
     """
     Compute log_softmax along the last dimension of a 2D tensor.
@@ -642,14 +644,20 @@ def _log_softmax_kernel(
     row_start_ptr = input_ptr + row_idx * input_row_stride
     output_row_start_ptr = output_ptr + row_idx * output_row_stride
 
-    # Step 1: Find maximum value in the row for numerical stability
-    # Load first block to infer dtype and initialize max_val with correct type
+    # Step 1: Find maximum value in the row for numerical stability.
+    # Accumulate in at least fp32 so sub-fp32 inputs never truncate the reduction.
+    # Track NaNs explicitly in a vector mask (one block reduction after the loop)
+    # because tl.max/tl.maximum default to PropagateNan.NONE and would otherwise
+    # drop NaN on [NaN, -inf] rows.
     col_idx_init = tl.arange(0, BLOCK_SIZE)
     mask_init = col_idx_init < n_cols
     vals_init = tl.load(
         row_start_ptr + col_idx_init, mask=mask_init, other=-float("inf")
     )
+    if not USE_FP64:
+        vals_init = vals_init.to(tl.float32)
     max_val = tl.max(vals_init)
+    nan_mask = vals_init != vals_init
 
     # Continue with remaining blocks
     for col_offset in range(BLOCK_SIZE, n_cols, BLOCK_SIZE):
@@ -658,13 +666,20 @@ def _log_softmax_kernel(
 
         # Load values
         vals = tl.load(row_start_ptr + col_idx, mask=mask, other=-float("inf"))
+        if not USE_FP64:
+            vals = vals.to(tl.float32)
 
-        # Update maximum
+        # Update maximum and NaN tracker
         max_val = tl.max(tl.maximum(vals, max_val))
+        nan_mask = nan_mask | (vals != vals)
 
-    # Step 2: Compute sum of exp(x - max_val)
-    # Initialize sum_exp with correct dtype by using tl.sum on a zero vector
-    sum_exp = tl.sum(tl.zeros([1], dtype=max_val.dtype))
+    has_nan = tl.max(nan_mask.to(tl.int32)) != 0
+
+    # Step 2: Compute sum of exp(x - max_val) in fp32 (or fp64 for float64 inputs).
+    # Guard all-(-inf) rows so (-inf) - (-inf) does not produce NaN, while letting
+    # rows containing NaN keep propagating NaN.
+    valid_max = (max_val != -float("inf")) | has_nan
+    sum_exp = tl.sum(tl.zeros([1], dtype=tl.float64 if USE_FP64 else tl.float32))
 
     for col_offset in range(0, n_cols, BLOCK_SIZE):
         col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
@@ -672,13 +687,16 @@ def _log_softmax_kernel(
 
         # Load values
         vals = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0)
+        if not USE_FP64:
+            vals = vals.to(tl.float32)
 
         # Compute exp(x - max_val) and accumulate
-        exp_vals = tl.exp(vals - max_val)
+        shifted = tl.where(valid_max, vals - max_val, -float("inf"))
+        exp_vals = libdevice.exp(shifted) if USE_FP64 else tl.exp(shifted)
         sum_exp += tl.sum(tl.where(mask, exp_vals, 0.0))
 
     # Compute log(sum_exp)
-    log_sum_exp = tl.log(sum_exp)
+    log_sum_exp = libdevice.log(sum_exp) if USE_FP64 else tl.log(sum_exp)
 
     # Step 3: Compute final log_softmax values: x - max_val - log_sum_exp
     for col_offset in range(0, n_cols, BLOCK_SIZE):
@@ -687,39 +705,68 @@ def _log_softmax_kernel(
 
         # Load values
         vals = tl.load(row_start_ptr + col_idx, mask=mask)
+        if not USE_FP64:
+            vals = vals.to(tl.float32)
 
         # Compute log_softmax
-        output = vals - max_val - log_sum_exp
+        output = tl.where(valid_max, vals - max_val - log_sum_exp, -float("inf"))
 
         # Store results
         tl.store(output_row_start_ptr + col_idx, output, mask=mask)
 
 
-def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
+def log_softmax(
+    input: torch.Tensor,
+    dim: int = -1,
+    *,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
     """
     Compute log_softmax using Triton kernel.
+
+    Sub-FP32 inputs (BF16/FP16) are promoted to FP32 before launching the
+    kernel so Triton uses the same FP32 reduction layout and FP32 accumulation
+    as a trainer's ``log_softmax(logits.float())``; the result is cast back to
+    ``dtype or input.dtype`` only when that target dtype is not FP32.
 
     Args:
         input: Input tensor
         dim: Dimension along which to compute log_softmax (only -1 or last dim supported)
+        dtype: Optional output dtype (e.g. ``torch.float32`` for ``half_to_float``)
 
     Returns:
         Tensor with log_softmax applied along the specified dimension
     """
+    out_dtype = dtype or input.dtype
+    original_shape = input.shape
+    if input.ndim == 0:
+        if dim not in (-1, 0):
+            raise ValueError(
+                "This implementation only supports log_softmax along the last dimension"
+            )
+        return torch.zeros((), dtype=out_dtype, device=input.device)
     if dim != -1 and dim != input.ndim - 1:
         raise ValueError(
             "This implementation only supports log_softmax along the last dimension"
         )
 
-    # Flatten all dimensions except the last one
-    original_shape = input.shape
+    if input.numel() == 0:
+        return torch.empty(original_shape, dtype=out_dtype, device=input.device)
+
+    compute_dtype = (
+        torch.float32 if input.dtype in (torch.float16, torch.bfloat16) else input.dtype
+    )
+    # Flatten all dimensions except the last one. Upcasting sub-FP32 tensors
+    # before launch keeps Triton's FP32 elements-per-thread reduction order.
     input_2d = input.reshape(-1, input.shape[-1])
+    if input_2d.dtype != compute_dtype:
+        input_2d = input_2d.to(compute_dtype)
     input_2d = input_2d.contiguous()
 
     n_rows, n_cols = input_2d.shape
 
     # Allocate output tensor
-    output = torch.empty_like(input_2d)
+    output = torch.empty((n_rows, n_cols), dtype=compute_dtype, device=input_2d.device)
 
     # Choose block size based on the number of columns
     BLOCK_SIZE = 1024
@@ -733,9 +780,13 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
         output.stride(0),
         n_cols,
         BLOCK_SIZE=BLOCK_SIZE,
+        USE_FP64=compute_dtype == torch.float64,
     )
     # Reshape output back to original shape
-    return output.reshape(original_shape)
+    output = output.reshape(original_shape)
+    if out_dtype != output.dtype:
+        output = output.to(out_dtype)
+    return output
 
 
 _MEAN_MAX_PROGRAMS = 1 << 20
@@ -900,7 +951,8 @@ def addmm_batch_invariant(bias, a, b):
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
-    assert not _half_to_float, "not implemented"
+    if _half_to_float:
+        return log_softmax(input, dim=dim, dtype=torch.float32)
     return log_softmax(input, dim=dim)
 
 
