@@ -532,6 +532,151 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
 
+class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
+    """--kv-cache-dtype-skip-layers: FP8 full rows beside BF16 sliding-window rows."""
+
+    ROW = 4 * (64 + 64)  # KV elements per token per layer
+    FULL_LAYERS = 4
+    SWA_LAYERS = 12
+    AVAILABLE = 100_000_000
+
+    def _pool_sizes(
+        self,
+        skip_layers,
+        draft_swa_layers=0,
+        draft_full_layers=0,
+        draft_model_config=None,
+    ):
+        import torch
+
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(self.FULL_LAYERS)),
+            swa_attention_layer_ids=list(
+                range(self.FULL_LAYERS, self.FULL_LAYERS + self.SWA_LAYERS)
+            ),
+            swa_num_kv_heads=4,
+            swa_full_tokens_ratio=0.5,
+        )
+        if draft_swa_layers or draft_full_layers:
+            mr.spec_algorithm.is_eagle.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.spec_aux_config.eagle_draft_num_layers = (
+                draft_swa_layers + draft_full_layers
+            )
+            mr.spec_aux_config.eagle_draft_swa_num_layers = draft_swa_layers
+            mr.spec_aux_config.draft_model_config = draft_model_config
+        mr.kv_cache_dtype = torch.float8_e4m3fn
+        mr.model_dtype = torch.bfloat16
+        _publish_config(self, kv_cache_dtype_skip_layers=skip_layers)
+        with (
+            mock_cpu_env(),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
+            ),
+        ):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            return cfg.calculate_pool_sizes(self.AVAILABLE, page_size=1)
+
+    def _used(self, config, swa_element_size):
+        return (
+            config.full_max_total_num_tokens * self.ROW * self.FULL_LAYERS
+            + config.swa_max_total_num_tokens
+            * self.ROW
+            * swa_element_size
+            * self.SWA_LAYERS
+        )
+
+    def test_swa_rows_priced_at_the_model_dtype(self):
+        config = self._pool_sizes(["sliding_window"])
+
+        used = self._used(config, swa_element_size=2)
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_draft_swa_rows_priced_at_the_cache_dtype(self):
+        """The flag covers the target only: draft sliding-window rows stay FP8."""
+        draft_layers = 2
+        config = self._pool_sizes(["sliding_window"], draft_swa_layers=draft_layers)
+
+        used = (
+            self._used(config, swa_element_size=2)
+            + config.swa_max_total_num_tokens * self.ROW * draft_layers
+        )
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_draft_rows_priced_at_the_draft_kv_dtype(self):
+        """--speculative-draft-kv-cache-dtype sizes the draft's full and
+        sliding-window rows, with the flag set or not."""
+        import torch
+
+        for skip_layers, swa_element_size in ((None, 1), (["sliding_window"], 2)):
+            with self.subTest(skip_layers=skip_layers):
+                with patch(
+                    "sglang.srt.model_executor.pool_configurator."
+                    "_eagle_draft_kv_cache_dtype",
+                    return_value=torch.bfloat16,
+                ):
+                    config = self._pool_sizes(
+                        skip_layers, draft_swa_layers=2, draft_full_layers=1
+                    )
+
+                used = (
+                    self._used(config, swa_element_size=swa_element_size)
+                    + config.swa_max_total_num_tokens * self.ROW * 2 * 2
+                    + config.full_max_total_num_tokens * self.ROW * 2 * 1
+                )
+                self.assertLessEqual(used, self.AVAILABLE)
+                self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_draft_rows_priced_at_the_draft_head_geometry(self):
+        """A draft with its own checkpoint and twice the KV heads costs twice
+        the bytes per row."""
+        draft_model_config = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            get_num_kv_heads=lambda tp_size: 8,
+            get_swa_num_kv_heads=lambda tp_size: 8,
+            head_dim=64,
+            v_head_dim=64,
+            swa_head_dim=64,
+            swa_v_head_dim=64,
+        )
+        config = self._pool_sizes(
+            None,
+            draft_swa_layers=2,
+            draft_full_layers=1,
+            draft_model_config=draft_model_config,
+        )
+
+        used = (
+            self._used(config, swa_element_size=1)
+            + config.swa_max_total_num_tokens * self.ROW * 2 * 2
+            + config.full_max_total_num_tokens * self.ROW * 2 * 1
+        )
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_capacity_sits_between_all_fp8_and_all_bf16(self):
+        all_fp8 = self._pool_sizes(None)
+        mixed = self._pool_sizes(["sliding_window"])
+
+        self.assertLessEqual(self._used(all_fp8, swa_element_size=1), self.AVAILABLE)
+        self.assertLess(
+            mixed.full_max_total_num_tokens, all_fp8.full_max_total_num_tokens
+        )
+        # All-BF16 holds half of all-FP8's tokens.
+        self.assertGreater(
+            mixed.full_max_total_num_tokens, all_fp8.full_max_total_num_tokens // 2
+        )
+
+
 class TestPerWorkerRequestSplit(CustomTestCase):
     """A --max-running-requests cap below the attention DP size must still leave
     every worker one request slot, not zero."""

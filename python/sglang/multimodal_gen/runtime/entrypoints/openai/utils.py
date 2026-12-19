@@ -666,6 +666,9 @@ def resolve_sampling_params_cls(server_args: Any) -> type[SamplingParams]:
             backend=server_args.backend,
             model_id=server_args.model_id,
             revision=getattr(server_args, "revision", None),
+            transformer_path=(getattr(server_args, "component_paths", None) or {}).get(
+                "transformer"
+            ),
         )
         if model_info is not None:
             sampling_params_cls = model_info.sampling_param_cls
