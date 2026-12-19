@@ -100,6 +100,7 @@ def run_asr_transcription_stream_sync(
         files={"file": ("audio.wav", audio_bytes, "audio/wav")},
         timeout=60.0,
     ) as response:
+        response.raise_for_status()
         for line in response.iter_lines():
             if line.startswith("data: ") and not line.startswith("data: [DONE]"):
                 try:
