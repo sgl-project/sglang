@@ -79,12 +79,19 @@ def wait_share_stream():
         cur_stream.wait_stream(stream)
 
 
-def shared_expert_on_independent_stream(hidden_states, forward_func):
+def shared_expert_on_independent_stream(
+    hidden_states, forward_func, *, record_stream=False
+):
     stream = get_share_stream()
     if stream is None:
         stream = torch.npu.Stream()
         set_share_stream(stream)
-    stream.wait_stream(torch.npu.current_stream())
+    current_stream = torch.npu.current_stream()
+    stream.wait_stream(current_stream)
+    if record_stream:
+        hidden_states.record_stream(stream)
     with torch.npu.stream(stream):
         shared_output = forward_func(hidden_states)
-        return shared_output
+    if record_stream:
+        shared_output.record_stream(current_stream)
+    return shared_output
