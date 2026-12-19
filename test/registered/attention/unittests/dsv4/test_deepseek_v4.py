@@ -987,5 +987,185 @@ class TestDSV4SwaOutCacheLocResolution(CustomTestCase):
         self.assertEqual(out.tolist(), [0, 0])
 
 
+class TestDSV4SparsePrefillWorkspaceRelease(CustomTestCase):
+    """Sparse prefill scratch buffers and stale tail/captured metadata must be
+    released on late-layer tail entry, graph replay prep, and eager init."""
+
+    @staticmethod
+    def _make_backend():
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+            DSV4Metadata,
+        )
+        from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+            SparsePrefillKVBuffer,
+        )
+
+        device = torch.device("cpu")
+        backend = object.__new__(DeepseekV4AttnBackend)
+        backend.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(device)
+        backend.sparse_prefill_kv_buffer.get_with_head(8, ("k", "ids", 4))
+        backend.shared_compressed_prefill_workspaces = {
+            r: SparsePrefillKVBuffer(device) for r in (1, 2)
+        }
+        for r, ws in backend.shared_compressed_prefill_workspaces.items():
+            ws.get_with_head(6, ("cp", r, 4))
+        backend._q8kv8_qpad_buf = torch.empty((4, 64, 512), dtype=torch.bfloat16)
+        backend.forward_metadata = DSV4Metadata(
+            core_attn_metadata=SimpleNamespace(request_window_layout=None),
+            indexer_metadata=None,
+            sparse_prefill_cache=object(),
+        )
+        backend.tail_forward_metadata = DSV4Metadata(
+            core_attn_metadata=SimpleNamespace(request_window_layout=None),
+            indexer_metadata=None,
+            late_layer_tail=SimpleNamespace(real_rows_count=None, cp_metadata=None),
+        )
+        backend.prefill_graph_replay_batch = object()
+        backend.token_to_kv_pool = SimpleNamespace(request_window=None)
+        return backend
+
+    @staticmethod
+    def _tail_fb():
+        return SimpleNamespace(
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=None,
+            global_num_token_non_padded=None,
+            num_token_non_padded=None,
+        )
+
+    def _assert_released(self, backend):
+        self.assertIsNone(backend.sparse_prefill_kv_buffer._buffer)
+        self.assertIsNone(backend.sparse_prefill_kv_buffer._head_source)
+        for ws in backend.shared_compressed_prefill_workspaces.values():
+            self.assertIsNone(ws._buffer)
+            self.assertIsNone(ws._head_source)
+        self.assertIsNone(backend._q8kv8_qpad_buf)
+
+    def test_enter_late_layer_tail_releases_prefill_scratch_and_cache(self):
+        backend = self._make_backend()
+        full_meta, tail_meta = backend.forward_metadata, backend.tail_forward_metadata
+        fb = self._tail_fb()
+
+        saved = backend.enter_late_layer_tail(fb)
+        self.assertIs(backend.forward_metadata, tail_meta)
+        self.assertIsNone(full_meta.sparse_prefill_cache)
+        self._assert_released(backend)
+
+        backend.exit_late_layer_tail(saved, fb)
+        self.assertIs(backend.forward_metadata, full_meta)
+        self.assertIsNone(backend.forward_metadata.sparse_prefill_cache)
+
+    def test_init_forward_metadata_out_graph_releases_scratch_and_tail_state(self):
+        from sglang.srt.layers.attention.deepseek_v4_backend import _GraphBucket
+
+        # Normal decode graph replay path
+        backend = self._make_backend()
+        backend.max_kv_len, backend.needs_cpu_seq_lens = 4096, False
+        backend.online_c128_mtp = SimpleNamespace(
+            prepare_forward=mock.Mock(), clear=mock.Mock(), enabled=lambda: False
+        )
+        backend.init_forward_metadata_decode = mock.Mock(return_value="decode_meta")
+        backend.replay_cuda_graph_metadata_from = mock.Mock()
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([16, 16], dtype=torch.int32),
+            out_cache_loc=torch.tensor([0, 1], dtype=torch.int64),
+        )
+        backend.init_forward_metadata_out_graph(fb)
+        self._assert_released(backend)
+        self.assertIsNone(backend.tail_forward_metadata)
+        self.assertIsNone(backend.prefill_graph_replay_batch)
+
+        # Early-return TARGET_VERIFY branch (verify_bs == 0)
+        backend = self._make_backend()
+        backend.max_kv_len, backend.needs_cpu_seq_lens = 4096, False
+        backend.is_dspark_draft, backend.speculative_num_draft_tokens = False, 2
+        backend.online_c128_mtp = SimpleNamespace(
+            clear=mock.Mock(), enabled=lambda: True
+        )
+        backend._resolve_verify_layout = mock.Mock(return_value=None)
+        backend._target_verify_graph_key = mock.Mock(return_value=(2, 4))
+        captured_meta = object()
+        backend.cuda_graph_metadata_of_bucket_and_bs = {
+            _GraphBucket.TARGET_VERIFY: {2: captured_meta}
+        }
+        verify_fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=2,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([16, 16], dtype=torch.int32),
+            out_cache_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            spec_info=SimpleNamespace(draft_token=[], draft_token_num=2),
+        )
+        backend.init_forward_metadata_out_graph(verify_fb)
+        self._assert_released(backend)
+        self.assertIsNone(backend.tail_forward_metadata)
+        self.assertIsNone(backend.prefill_graph_replay_batch)
+        self.assertIs(backend.forward_metadata, captured_meta)
+
+    def test_init_forward_metadata_releases_scratch_and_clears_stale_mtp_idle(self):
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        backend = self._make_backend()
+        backend.forward_metadata.q_pad_buffer = torch.zeros(
+            (4, 64, 512), dtype=torch.bfloat16
+        )
+        backend.forward_metadata.q_pad_captured = True
+        backend.mtp_enabled = True
+        backend.online_c128_mtp = SimpleNamespace(clear=mock.Mock())
+
+        backend.init_forward_metadata(
+            SimpleNamespace(forward_mode=ForwardMode.IDLE, spec_info=None)
+        )
+        self._assert_released(backend)
+        self.assertIsNone(backend.forward_metadata)
+        self.assertIsNone(backend.tail_forward_metadata)
+        self.assertIsNone(backend.prefill_graph_replay_batch)
+        backend.online_c128_mtp.clear.assert_called_once_with()
+
+        # DP-padded IDLE batch exceeding prior captured bucket rows must not raise.
+        q_pad = MQALayer._zero_padded_q(
+            SimpleNamespace(head_dim=512),
+            torch.empty((8, 64, 512), dtype=torch.bfloat16),
+            64,
+            backend,
+        )
+        self.assertEqual(tuple(q_pad.shape), (8, 64, 512))
+
+    def test_release_workspaces_is_noop_during_cuda_graph_capture(self):
+        from sglang.srt.layers.attention import deepseek_v4_backend
+
+        backend = self._make_backend()
+        orig_buf = backend.sparse_prefill_kv_buffer._buffer
+        orig_head = backend.sparse_prefill_kv_buffer._head_source
+        orig_cp = {
+            r: (ws._buffer, ws._head_source)
+            for r, ws in backend.shared_compressed_prefill_workspaces.items()
+        }
+        orig_qpad = backend._q8kv8_qpad_buf
+        orig_cache = backend.forward_metadata.sparse_prefill_cache
+        full_meta = backend.forward_metadata
+
+        with (
+            mock.patch.object(deepseek_v4_backend, "_is_cuda", True),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ),
+        ):
+            backend._release_sparse_prefill_workspaces()
+            backend.enter_late_layer_tail(self._tail_fb())
+
+        self.assertIs(backend.sparse_prefill_kv_buffer._buffer, orig_buf)
+        self.assertEqual(backend.sparse_prefill_kv_buffer._head_source, orig_head)
+        for r, ws in backend.shared_compressed_prefill_workspaces.items():
+            self.assertIs(ws._buffer, orig_cp[r][0])
+            self.assertEqual(ws._head_source, orig_cp[r][1])
+        self.assertIs(backend._q8kv8_qpad_buf, orig_qpad)
+        self.assertIs(full_meta.sparse_prefill_cache, orig_cache)
+
+
 if __name__ == "__main__":
     unittest.main()

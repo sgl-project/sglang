@@ -1349,6 +1349,13 @@ class DeepseekV4AttnBackend(
     needs_cpu_seq_lens: bool = False
     trtllm_attn: bool = False
     mega_attn: bool = False
+    tail_forward_metadata: Optional[DSV4Metadata] = None
+    prefill_graph_replay_batch: Optional[ForwardBatch] = None
+    sparse_prefill_kv_buffer: Optional[SparsePrefillKVBuffer] = None
+    shared_compressed_prefill_workspaces: Optional[Dict[int, SparsePrefillKVBuffer]] = (
+        None
+    )
+    _q8kv8_qpad_buf: Optional[torch.Tensor] = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Breakable-graph verify rereads shared state across segments.
@@ -2242,11 +2249,27 @@ class DeepseekV4AttnBackend(
             )
         self.tail_source_kv_layer_id = layer.layer_id
 
+    def _release_sparse_prefill_workspaces(self) -> None:
+        if _is_cuda and torch.cuda.is_current_stream_capturing():
+            return
+        if self.sparse_prefill_kv_buffer is not None:
+            self.sparse_prefill_kv_buffer._buffer = None
+            self.sparse_prefill_kv_buffer.forget_head()
+        if self.shared_compressed_prefill_workspaces:
+            for workspace in self.shared_compressed_prefill_workspaces.values():
+                workspace._buffer = None
+                workspace.forget_head()
+        self._q8kv8_qpad_buf = None
+
     def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
         """Switch the late layers onto the tail; the return value goes back to
         exit_late_layer_tail."""
         tail_metadata = self.tail_forward_metadata
         assert tail_metadata is not None, "no tail metadata for this forward"
+        if not (_is_cuda and torch.cuda.is_current_stream_capturing()):
+            if isinstance(self.forward_metadata, DSV4Metadata):
+                self.forward_metadata.sparse_prefill_cache = None
+            self._release_sparse_prefill_workspaces()
         saved = (
             self.forward_metadata,
             forward_batch.attn_cp_metadata,
@@ -2815,6 +2838,9 @@ class DeepseekV4AttnBackend(
         in_capture: bool = False,
     ) -> None:
         bucket = _GraphBucket.of(forward_batch.forward_mode)
+        self._release_sparse_prefill_workspaces()
+        self.tail_forward_metadata = None
+        self.prefill_graph_replay_batch = None
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens = forward_batch.seq_lens
@@ -3023,6 +3049,10 @@ class DeepseekV4AttnBackend(
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        self._release_sparse_prefill_workspaces()
+        self.forward_metadata = None
+        self.tail_forward_metadata = None
+        self.prefill_graph_replay_batch = None
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
         if self.mtp_enabled and logical_forward_mode.is_idle():
             self.online_c128_mtp.clear()
@@ -3481,6 +3511,7 @@ class DeepseekV4AttnBackend(
         *,
         static_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
+        self._release_sparse_prefill_workspaces()
         # The padded static batch still carries live seq/extend lens, so the
         # online c128 prefill plan stays batch-specific.
         metadata_batch = (
