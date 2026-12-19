@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool
+    SGLANG_H3_LASER_SP8_PAD_HEADS: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str
@@ -333,6 +334,7 @@ _register_number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS", int, 64)
 # (TF32 off) before the bf16 store. Not bit-comparable to resident
 # adaln_proj weights; keep off until an e2e trajectory gate clears it.
 _register_bool("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32")
+_register_bool("SGLANG_H3_LASER_SP8_PAD_HEADS")
 # MiniMax-H3 image: quantize and LANCZOS-resize the decoded canvas on the
 # GPU (byte-identical to Pillow, verified once per geometry at first use,
 # with a Pillow fallback on any difference). Set 0 to always use Pillow.
