@@ -129,10 +129,53 @@ class TestLeaseRefresh(CustomTestCase):
             worker.submit(["a", "b"])
             worker.submit(["a", "c"])
             worker.submit(["a", "c"])
+            worker._queue.join()
             worker.reset()
             worker.submit(["c"])
-            worker.reset()
+            worker._queue.join()
         self.assertEqual(renewed, [["a", "b"], ["c"], ["a"], ["c"]])
+
+    def test_reset_discards_backlog_and_waits_for_active_renewal(self):
+        started, release, joining = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        renewed = []
+
+        def renew(pages):
+            if pages == ["active"]:
+                started.set()
+                release.wait(10)
+            renewed.append(pages)
+
+        worker = LeaseRefresher(120, renew)
+        self.addCleanup(worker.close)
+        self.addCleanup(release.set)
+        worker.submit(["active"])
+        self.assertTrue(started.wait(3))
+        worker.submit(["pending"])
+        join = worker._queue.join
+
+        def wait_for_active():
+            joining.set()
+            join()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with patch.object(worker._queue, "join", wait_for_active):
+                reset = pool.submit(worker.reset)
+                try:
+                    self.assertTrue(joining.wait(3))
+                    self.assertTrue(worker._queue.empty())
+                    self.assertFalse(reset.done())
+                finally:
+                    release.set()
+                reset.result(timeout=3)
+
+        self.assertEqual(renewed, [["active"]])
+        worker.submit(["active", "pending"])
+        worker._queue.join()
+        self.assertEqual(renewed, [["active"], ["active", "pending"]])
 
     def test_full_queue_drops_work_without_starting_its_cooldown(self):
         blocked, release = threading.Event(), threading.Event()
@@ -156,7 +199,7 @@ class TestLeaseRefresh(CustomTestCase):
         worker._queue.join()
         self.assertNotIn("dropped", result)
         worker.submit(["dropped"])
-        worker.reset()
+        worker._queue.join()
         self.assertEqual(result[-1], "dropped")
 
     def test_store_error_does_not_stop_renewal(self):
@@ -172,7 +215,7 @@ class TestLeaseRefresh(CustomTestCase):
         with self.assertLogs(level="WARNING"):
             worker.submit(["lost"])
             worker.submit(["alive"])
-            worker.reset()
+            worker._queue.join()
         self.assertEqual(result, ["alive"])
 
     def test_only_full_components_use_tagged_object_keys(self):
