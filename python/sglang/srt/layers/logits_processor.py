@@ -154,6 +154,7 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
+VERIFY_DFLASH_GREEDY = "dflash_greedy"
 VERIFY_LOGITS_VARIANTS = (VERIFY_VOCAB_SHARDS, VERIFY_FULL_LOGITS)
 
 _GFX1250_LMHEAD = None
@@ -816,7 +817,8 @@ class LogitsProcessor(nn.Module):
             # A runner capturing both formats names the one it is recording.
             return (
                 forward_batch.forward_mode.is_target_verify()
-                and get_capture_logits_variant() == VERIFY_VOCAB_SHARDS
+                and get_capture_logits_variant()
+                in (VERIFY_VOCAB_SHARDS, VERIFY_DFLASH_GREEDY)
             )
         return self.verify_uses_vocab_shards(forward_batch)
 

@@ -18,6 +18,74 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=19, suite="base-a-test-cpu")
 
 
+def test_greedy_graph_selection_across_verify_steps():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.layers.logits_processor import (
+        VERIFY_DFLASH_GREEDY,
+        VERIFY_FULL_LOGITS,
+        VERIFY_VOCAB_SHARDS,
+    )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+    from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
+
+    class Worker:
+        _selector_sample = None
+        _can_skip_verify_logits = worker_mod.DFlashWorkerV2._can_skip_verify_logits
+        _verify_epilogue = DFlashVerifyEpilogue(
+            max_bs=4, block_size=3, device="cpu", logits_processor=None
+        )
+
+    worker = Worker()
+    runner = SimpleNamespace(
+        _dflash_epilogue=worker._verify_epilogue, _verify_logits_processor=None
+    )
+    facts = SimpleNamespace(all_greedy=True, edits_logits=False)
+    batch = SimpleNamespace(
+        batch_size=4,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=SimpleNamespace(),
+        sampling_info=SimpleNamespace(facts=facts, sampling_mask_batch_indices=None),
+        return_logprob=False,
+    )
+
+    def select(layout=None, padded=False):
+        batch.spec_info.fold_greedy_accept = (
+            worker_mod.DFlashWorkerV2._can_fold_greedy_accept(
+                worker, SimpleNamespace(batch=batch), layout
+            )
+        )
+        return DecodeCudaGraphRunner._resolve_logits_variant(
+            runner, batch, padded=padded
+        )
+
+    assert select() == VERIFY_DFLASH_GREEDY
+    facts.all_greedy = False
+    assert select() is None
+    processor = SimpleNamespace(verify_uses_vocab_shards=lambda _: False)
+    with patch.object(runner, "_verify_logits_processor", processor):
+        assert select() == VERIFY_FULL_LOGITS
+        assert select(padded=True) == VERIFY_VOCAB_SHARDS
+        facts.all_greedy = True
+        assert select() == VERIFY_FULL_LOGITS
+    assert select(padded=True) == VERIFY_DFLASH_GREEDY
+    assert select(layout=object()) is None
+    for obj, field, value in (
+        (facts, "edits_logits", True),
+        (batch, "return_logprob", True),
+        (batch.sampling_info, "sampling_mask_batch_indices", [0]),
+        (worker, "_selector_sample", object()),
+        (worker, "_verify_epilogue", None),
+        (batch, "forward_mode", ForwardMode.IDLE),
+    ):
+        with patch.object(obj, field, value):
+            assert select() is None, field
+
+
 def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
     worker = types.SimpleNamespace(
         _selector_sample=None,
@@ -301,6 +369,7 @@ def test_compact_is_refused_on_a_target_backend_without_ragged_verify(monkeypatc
             _hosts_draft=True,
             draft_parallel_layout=None,
             draft_kv_ring=None,
+            _maybe_build_verify_epilogue=lambda: None,
             model_runner=types.SimpleNamespace(
                 model_config=None,
                 attn_backend=types.SimpleNamespace(
