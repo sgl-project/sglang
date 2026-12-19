@@ -159,7 +159,7 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
-    AbortReq,
+    AbortRequestHttpInput,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
     CheckpointReqOutput,
@@ -1797,9 +1797,30 @@ async def configure_logging(
 
 
 @app.post("/abort_request")
-async def abort_request(obj: Annotated[AbortReq, Body()], request: Request):
+async def abort_request(
+    obj: Annotated[AbortRequestHttpInput, Body()], request: Request
+):
     """Abort a request."""
     try:
+        if obj.wait_for_retirement:
+            if obj.abort_all:
+                raise ValueError(
+                    "Retirement receipts require one exact rid, not abort_all"
+                )
+            result = await _global_state.tokenizer_manager.abort_request_and_wait(
+                rid=obj.rid,
+                cancellation_id=obj.cancellation_id,
+                timeout_seconds=obj.timeout_seconds,
+            )
+            return ORJSONResponse(
+                result,
+                status_code={
+                    "retired": 200,
+                    "pending": 202,
+                    "unknown": 409,
+                    "unsupported": 422,
+                }[result["status"]],
+            )
         _global_state.tokenizer_manager.abort_request(
             rid=obj.rid, abort_all=obj.abort_all
         )

@@ -13,6 +13,7 @@ mod hicache;
 mod info;
 mod multimodal;
 mod parsers;
+mod retirement;
 #[cfg(test)]
 mod test_utils;
 mod tokenize;
