@@ -952,6 +952,28 @@ class Envs:
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
 
     # ===================================================================
+    # PD role switch
+    # ===================================================================
+    # With --enable-pd-role-switch: the engine keeps what it needs for the other
+    # role (a decode engine builds its prefix tree, speculative decoding does not
+    # refuse the switch). See disaggregation/role_shape.py.
+    SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE = EnvBool(False)
+    # JSON, the launch arguments in which the two roles' MoE shapes differ:
+    # {"prefill": {"ep_size": ..., "moe_a2a_backend": ..., "moe_dense_tp_size": ...},
+    # "decode": {...}}. Two different entries: the shape changes with the role.
+    SGLANG_PD_ROLE_SWITCH_SHAPES = EnvStr("")
+    # "m2n:<directory>": the other shape's bytes are resharded in place, and the
+    # directory keeps each shape's checksums.
+    SGLANG_PD_ROLE_SWITCH_WEIGHTS = EnvStr("")
+    # "host": the ranks exchange over host memory from the start.
+    SGLANG_PD_ROLE_SWITCH_M2N_LINK = EnvStr("")
+    # No checksum comparison after a reshard (no engine was launched in the other
+    # shape, so nothing wrote its checksum).
+    SGLANG_PD_ROLE_SWITCH_WEIGHTS_UNCHECKED = EnvBool(False)
+    # Goes into the checksum keys; unset: the served model name.
+    SGLANG_PD_ROLE_SWITCH_WEIGHTS_VERSION = EnvStr("")
+
+    # ===================================================================
     # Distributed and model-parallel runtime
     # ===================================================================
     SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS = EnvBool(False)

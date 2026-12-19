@@ -79,6 +79,25 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+## Runtime Role Switch Extensions
+
+With `--enable-pd-role-switch`, `POST /pd_role_switch` changes an idle engine's role between prefill and decode. The opt-in extensions below, each off by default, widen what such an engine may be. They are set with environment variables, listed under [PD Role Switch](../references/environment_variables#pd-role-switch).
+
+- **Same shape, both roles ready** (`SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1`). The engine keeps what it needs for the other role: a decode engine builds its prefix tree, which stays out of use until it is a prefill engine, and an engine with speculative decoding may switch. Such a decode engine is configured as one with the radix cache on: its KV pools are sized for it, each request also reserves its decode tokens in the sliding-window pools, and requests that need `--disable-radix-cache` (`input_embeds`, `score_extraction_token_id`) are refused. Only the unified radix tree is kept this way: with another prefix cache (a pure sliding-window model, FlexKV, a backend registered by name) the decode engine builds no tree, as without the variable.
+- **Two MoE shapes** (also `SGLANG_PD_ROLE_SWITCH_SHAPES` and `SGLANG_PD_ROLE_SWITCH_WEIGHTS`). The prefill and decode roles may run different expert-parallel layouts, for example EP on prefill and TP on decode. A switch then runs in phases on every rank (prepare, stage, commit, or abort after a failed stage): the MoE weights are resharded in place between the engine's GPUs, checked against the checksum an engine launched in that shape wrote, and only then is the role changed. A failed stage is rolled back and leaves the engine in its old role. `target_shape` in the request lets a prefill engine take either shape.
+
+`SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1` alone, or with two equal entries in `SGLANG_PD_ROLE_SWITCH_SHAPES`, gives the first extension only: no weights move and the switch stays the single step described above. While a two-shape switch is between its stage and its commit or abort, the engine holds the generation requests it receives and runs them afterwards.
+
+**Supported scope of two MoE shapes.** An engine outside it refuses to start and says why.
+
+- **Model**: DeepSeek V4, the only model whose decoder layers keep the arguments their MoE was built with.
+- **Platform and backend**: ROCm, with the all-to-all backends the model runs with there. A CUDA engine refuses to start: there the V4 decoder layers declare their MoE row transport once, for the all-to-all backend of the launch, and `megamoe` (DeepGEMM) keeps a second, recomputed copy of the weight scales. A switch redoes neither. Other platforms are untested.
+- **Shapes**: EP-N on one role and TP-N on the other, N being the ranks of one MoE DP group. Other pairs need process groups the engine does not build.
+- **Launch checks**: those of `megamoe` (two-batch overlap, single-batch overlap, platform) are also run for the shape the engine was not launched in. Every other launch check sees the launched shape only, the `megamoe` token budget among them.
+- **Front end**: Python. The Rust front end (`SGLANG_RUST_SERVER=1`) does not forward the phases on `/pd_role_switch`.
+
+**Decode CUDA graphs.** With `SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1`, with one shape or two, an engine launched without decode CUDA graphs captures them at a switch to decode only when the request gives `decode_cuda_graph_memory_gb`. The free GPU memory is then checked against it before anything is torn down or moved. Without it the engine decodes without graphs.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.

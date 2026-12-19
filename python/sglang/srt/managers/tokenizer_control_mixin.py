@@ -1045,6 +1045,19 @@ class TokenizerControlMixin:
                 new_role=obj.new_role,
                 safe_to_restore=True,
             )
+        from sglang.srt.disaggregation import role_shape
+
+        if role_shape.dual():
+
+            def switched():
+                self.record_config_updates(
+                    "tokenizer.pd_role_switch", disaggregation_mode=obj.new_role
+                )
+                self.disaggregation_mode = DisaggregationMode(obj.new_role)
+
+            return await role_shape.drive(
+                self.pd_role_switch_communicator, obj, switched
+            )
         # The caller must drain ingress and serialize role-switch requests.
         # Check every DP worker before allowing any of them to tear down.
         if get_parallel().num_dp_ranks > 1:

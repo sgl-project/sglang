@@ -2713,6 +2713,14 @@ class PdRoleSwitchReqInput(BaseReq, kw_only=True):
     decode_cuda_graph_memory_gb: Optional[float] = None
     # Internal preflight across DP workers; does not change roles.
     prepare_only: bool = False
+    # Dual-shape switch (disaggregation/role_shape.py): the phase the tokenizer process asks of a DP worker
+    # ("stage", "commit", "abort").
+    phase: Optional[str] = None
+    # The shape to take with the role ("prefill" or "decode": that role's); none: the new role's own. A prefill
+    # engine may take either, a decode engine only its own.
+    target_shape: Optional[str] = None
+    # Dual-shape switch: the number the tokenizer process gives each of its requests; the reply carries it back.
+    seq: Optional[int] = None
 
 
 class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
@@ -2721,6 +2729,12 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     old_role: str = ""
     new_role: str = ""
     safe_to_restore: bool = False
+    # Dual-shape switch: the shape in force after the call, seconds per step (the slowest DP worker's), and
+    # whether a failed overwrite was undone in place (then: same role and shape as before, still healthy).
+    shape: str = ""
+    steps: Optional[Dict[str, float]] = None
+    rolled_back: bool = False
+    seq: Optional[int] = None
 
 
 class AbortReq(BaseReq, kw_only=True):

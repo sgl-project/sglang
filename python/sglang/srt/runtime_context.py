@@ -1727,6 +1727,40 @@ def install_model_execution_configs(
     bag._set("execution_configs", MappingProxyType(dict(table)))
 
 
+def replace_model_execution_configs(
+    table: Mapping[ModelRole, ModelExecutionConfig],
+) -> None:
+    """Put another per-role execution table in place of the installed one.
+
+    For one caller: an engine that keeps both PD roles' MoE shape and changes
+    shape with its role (``disaggregation/role_shape.py``, on with
+    SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1 and two shapes). A model's all-to-all
+    backend belongs to the shape there, so its entry changes at a role switch.
+    Refused for anyone else, for the reason ``install_model_execution_configs``
+    installs once: a scope entered before the replacement keeps the old
+    entry's values. That caller holds the engine idle, has every layer built
+    under both tables, and re-enters the one scope held open across calls
+    (``Scheduler._served_model_scope``); a runner selects its entry anew for
+    every forward.
+    """
+    from types import MappingProxyType
+
+    from sglang.srt.disaggregation import role_shape
+
+    if not role_shape.dual():
+        raise RuntimeError(
+            "model execution configs are replaced only on an engine that keeps "
+            "two MoE shapes (SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1)"
+        )
+    bag = _CONTEXT.config_bag("model")
+    if set(table) != set(bag.execution_configs):
+        raise ValueError(
+            "the replacement must have an entry for each installed role: "
+            f"{sorted(r.value for r in bag.execution_configs)}"
+        )
+    bag._set("execution_configs", MappingProxyType(dict(table)))
+
+
 def model_execution_configs_installed() -> bool:
     """Whether this process installed its models' execution configs. Once it
     has, a per-model value is read only inside a model scope."""

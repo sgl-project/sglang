@@ -3379,7 +3379,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             else None
         )
-        self.mlp = deepseek_v2.DeepseekV2MoE(
+        mlp_kwargs = dict(
             config=config,
             quant_config=moe_quant_config_override or quant_config,
             prefix=add_prefix("mlp", prefix),
@@ -3392,6 +3392,12 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False),
         )
+        self.mlp = deepseek_v2.DeepseekV2MoE(**mlp_kwargs)
+        # disaggregation/role_shape.py builds this layer's MoE once more in the other role's shape (the draft's
+        # layers too: a draft in the target's layout reads the shape in force, so its experts must be in it).
+        from sglang.srt.disaggregation import role_shape
+
+        self._rsw_mlp_kwargs = mlp_kwargs if role_shape.enabled() else None
 
         if _use_aiter:
             # V4.1 runs its FP4 routed experts on MXFP8 activations

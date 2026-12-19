@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import os
 from typing import TYPE_CHECKING, Any
@@ -144,12 +145,24 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
             logger.warning("EXPERIMENTAL: Radix cache is enabled for decode server")
         else:
+            # A dual-shape engine is a prefill engine later (disaggregation/role_shape.py): it builds the prefix
+            # tree now, and with it the external linker to the pool every engine shares, so that it has both
+            # after the switch. While its role is decode the tree is out of use (UnifiedRadixCache.disable).
+            keeps_tree = (
+                cfg.enable_pd_role_switch
+                and envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.get()
+            )
             declare_resolution(
                 server_args,
                 "handle_pd_disaggregation",
-                disable_radix_cache=True,
+                disable_radix_cache=not keeps_tree,
             )
-            logger.warning("Radix cache is disabled for decode server")
+            logger.warning(
+                "Radix cache is %s for decode server",
+                "built, out of use until a switch to prefill"
+                if keeps_tree
+                else "disabled",
+            )
 
         # Default the number of *extra* decode req_to_token slots reserved for
         # in-transfer (being-received-from-prefill) requests, on top of the
@@ -199,9 +212,15 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         if cfg.enable_pd_role_switch:
             view = resolved_view(server_args)
             unsupported = []
-            if view.ep_size > 1:
+            # disaggregation/role_shape.py keeps both roles' MoE shape and swaps them at the switch
+            from sglang.srt.disaggregation import role_shape
+
+            # two shapes: role_shape.py swaps the MoE shape with the role. One shape: only what does not depend on
+            # the shape is lifted (speculative decoding).
+            dual_shape, keeps_draft = role_shape.dual(), role_shape.enabled()
+            if view.ep_size > 1 and not dual_shape:
                 unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
-            if view.moe_a2a_backend != "none":
+            if view.moe_a2a_backend != "none" and not dual_shape:
                 unsupported.append(
                     f"MoE all-to-all (--moe-a2a-backend {view.moe_a2a_backend})"
                 )
@@ -216,7 +235,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 unsupported.append(
                     f"decode context parallelism (--dcp-size {view.dcp_size})"
                 )
-            if view.speculative_algorithm is not None:
+            if view.speculative_algorithm is not None and not keeps_draft:
                 unsupported.append(
                     "speculative decoding "
                     f"(--speculative-algorithm {view.speculative_algorithm})"
@@ -228,6 +247,24 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     + ", ".join(unsupported)
                     + ". Remove these options or drop --enable-pd-role-switch."
                 )
+            if dual_shape:
+                # A launch check that asks for the all-to-all backend sees the launch's: megamoe's is asked about
+                # the other role's shape here.
+                from sglang.srt.arg_groups.mega_moe_hook import check_mega_moe_compat
+
+                other = copy.copy(server_args)
+                other._resolved_overrides = [
+                    *(getattr(server_args, "_resolved_overrides", None) or ()),
+                    (
+                        "handle_pd_disaggregation",
+                        role_shape.shapes()[
+                            "decode"
+                            if cfg.disaggregation_mode == "prefill"
+                            else "prefill"
+                        ],
+                    ),
+                ]
+                check_mega_moe_compat(other)
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:
