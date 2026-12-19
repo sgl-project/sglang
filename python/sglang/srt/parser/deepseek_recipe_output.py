@@ -81,6 +81,7 @@ class DeepSeekRecipeOutputParser:
         stream_reasoning: bool = True,
         stop: Sequence[str] = (),
         callable_names: Optional[frozenset[str]] = None,
+        parallel_tool_calls: bool = True,
     ):
         recipe = load_deepseek_recipe()
         options = recipe.ParsingOptions(
@@ -109,6 +110,8 @@ class DeepSeekRecipeOutputParser:
         self._stop_hold_chars = max(map(len, stop), default=1) - 1
         self._pending_ids: list[int] = []
         self._callable_names = callable_names
+        self._parallel_tool_calls = parallel_tool_calls
+        self._first_reported_call: Optional[int] = None
         # recipe's index of each call so far, mapped to the index it is reported
         # at; None for a dropped call.
         self._call_indices: dict[int, Optional[int]] = {}
@@ -237,10 +240,21 @@ class DeepSeekRecipeOutputParser:
     def _reported_call(
         self, call: RecipeToolCallDelta
     ) -> Optional[RecipeToolCallDelta]:
-        """`call` at the index it is reported at; None when it belongs to a call
-        outside `callable_names`."""
-        if self._callable_names is None:
-            return call
+        """Filter calls by name and by the request's parallel-call policy."""
+        if self._callable_names is not None:
+            call = self._named_call(call)
+            if call is None:
+                return None
+        if not self._parallel_tool_calls:
+            if self._first_reported_call is None:
+                self._first_reported_call = call.index
+            if self._first_reported_call != call.index:
+                return None
+        return call
+
+    def _named_call(self, call: RecipeToolCallDelta) -> Optional[RecipeToolCallDelta]:
+        """Drop unlisted names and report the remaining calls at contiguous indices."""
+        assert self._callable_names is not None
         if call.name is not None:
             index = None
             if call.name in self._callable_names:
