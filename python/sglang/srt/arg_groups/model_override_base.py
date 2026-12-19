@@ -228,7 +228,7 @@ def has_routed_experts(model_config: Any) -> bool:
         if getattr(config, "use_moe", None) is False:
             return False
     # A single expert routes nothing, so the bar is "more than one" rather than
-    # "present": `models/hunyuan.py:57-64` already answers this question that
+    # "present": `models/hunyuan.py:60-67` already answers this question that
     # way for both spellings, and a dense HunYuan config ships `num_experts: [1,
     # 1]`.
     for config in (text_config, model_config.hf_config):
