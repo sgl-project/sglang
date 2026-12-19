@@ -9,6 +9,9 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.scheduler_components.prefill_work_budget import (
+    PrefillWorkBudget,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -244,6 +247,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        decode_aware_prefill_depth_tokens: int = 0,
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
@@ -293,6 +297,29 @@ class PrefillAdder:
 
         if self.has_chunk_budget:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        has_active_decode = False
+        if decode_aware_prefill_depth_tokens > 0 and running_batch is not None:
+            is_empty = (
+                running_batch.is_empty()
+                if hasattr(running_batch, "is_empty")
+                else not getattr(running_batch, "reqs", ())
+            )
+            has_active_decode = not is_empty and not getattr(
+                running_batch, "is_prefill_only", False
+            )
+        self.prefill_work_budget: Optional[PrefillWorkBudget] = (
+            PrefillWorkBudget(
+                chunk_budget_tokens=self.rem_chunk_tokens,
+                depth_tokens=decode_aware_prefill_depth_tokens,
+            )
+            if (
+                has_active_decode
+                and self.dllm_config is None
+                and self.has_chunk_budget
+                and self.rem_chunk_tokens > 0
+            )
+            else None
+        )
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -617,8 +644,73 @@ class PrefillAdder:
         else:
             if self.has_chunk_budget and self.rem_chunk_tokens <= 0:
                 return AddReqResult.OTHER
+            if (
+                self.prefill_work_budget is not None
+                and self.prefill_work_budget.exhausted
+            ):
+                return AddReqResult.OTHER
 
         return AddReqResult.CONTINUE
+
+    def _min_work_budget_step(self, truncation_align_size: Optional[int] = None) -> int:
+        return math.lcm(
+            max(1, self.logical_page_size),
+            max(1, self.mamba_chunk_grid),
+            max(1, self.kv_shard_granule),
+            max(1, truncation_align_size or 1),
+        )
+
+    def _work_budget_extend_cap(
+        self,
+        *,
+        prefix_len: int,
+        replay_len: int,
+        remaining: int,
+        truncation_align_size: Optional[int] = None,
+    ) -> Optional[int]:
+        if self.prefill_work_budget is None:
+            return None
+        return self.prefill_work_budget.max_extend_tokens(
+            prefix_len=prefix_len,
+            replay_len=replay_len,
+            remaining=remaining,
+            min_step=self._min_work_budget_step(truncation_align_size),
+            allow_progress_floor=not self.can_run_list,
+        )
+
+    def _continuation_work_limit(
+        self,
+        req: Req,
+        chunk_tokens: int,
+        truncation_align_size: Optional[int] = None,
+    ) -> Optional[int]:
+        """Decode-aware work cap for a continuing chunked request.
+
+        Bounds the candidate to ``min(remaining_work, chunk_tokens * D)`` so a
+        planner-capped continuation preserves reserved work for shallow waiters.
+        """
+        if self.prefill_work_budget is None:
+            return None
+        remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if remaining <= 0:
+            return None
+        planner_work = chunk_tokens * self.prefill_work_budget.depth_tokens
+        work_cap = self.prefill_work_budget.max_extend_tokens(
+            prefix_len=req.prefix_len,
+            replay_len=0,
+            remaining=remaining,
+            min_step=self._min_work_budget_step(truncation_align_size),
+            allow_progress_floor=True,
+            work_limit=min(self.prefill_work_budget.remaining_work, planner_work),
+        )
+        # Keep truncated continuation boundaries page-aligned (and shard-aligned)
+        # so a work-budget cut never splits across a KV page.
+        align = max(self.logical_page_size, self.kv_shard_granule)
+        if work_cap < chunk_tokens and work_cap < remaining and align > 1:
+            floored = (req.prefix_len + work_cap) // align * align - req.prefix_len
+            if floored > 0:
+                work_cap = floored
+        return work_cap
 
     def _update_prefill_budget(
         self,
@@ -692,6 +784,12 @@ class PrefillAdder:
             self.rem_dllm_tokens -= compute_charge
         elif self.has_chunk_budget:
             self.rem_chunk_tokens -= compute_charge
+            if self.prefill_work_budget is not None:
+                logical_depth = prefix_len if cached_tokens is None else cached_tokens
+                self.prefill_work_budget.consume(
+                    prefix_len=logical_depth,
+                    compute_tokens=raw_extend_input_len + replay_len,
+                )
 
         # reprocessed_log_* is a subset of log_*; metrics_reporter subtracts it
         # when computing the first-attempt prefix cache hit rate.
@@ -1070,9 +1168,16 @@ class PrefillAdder:
             )
 
         limit = chunk_tokens
+        work_limit = self._continuation_work_limit(
+            req, chunk_tokens, truncation_align_size
+        )
+        if work_limit is not None:
+            limit = min(limit, work_limit)
         if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
             # A cut below the grid waits: the room kept for shorter
-            # requests must leave the continuation one grid unit.
+            # requests must leave the continuation one grid unit (which may
+            # deliberately raise a work-capped limit by up to one grid unit
+            # for forward progress).
             limit = max(limit, self.mamba_chunk_grid)
         _rem_tokens = min(_rem_tokens, limit)
 
@@ -1545,6 +1650,20 @@ class PrefillAdder:
             chunk_limit -= replay_len
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
+        work_cap = self._work_budget_extend_cap(
+            prefix_len=prefix_len,
+            replay_len=replay_len,
+            remaining=extend_len,
+            truncation_align_size=truncation_align_size,
+        )
+        if work_cap is not None:
+            if work_cap <= 0:
+                return AddReqResult.OTHER
+            effective_work_cap = (
+                max(work_cap, chunk_fit_tokens) if extend_len <= work_cap else work_cap
+            )
+            if chunk_limit is not None:
+                chunk_limit = min(chunk_limit, effective_work_cap)
         has_chunked_req = has_chunked_req or self.new_chunked_req is not None
         branch_cut = None
         if not has_chunked_req:
