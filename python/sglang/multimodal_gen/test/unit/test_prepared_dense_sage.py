@@ -58,6 +58,7 @@ def test_sage_ssa_dense_compute_selection(
             compute_mode=mode,
             quantize_before_a2a=quantize,
             dense_compute_mode=dense_mode,
+            prepared_backend="nccl",
         ),
         layer_idx=layer,
         num_heads=8,

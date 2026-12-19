@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-GPU acceptance for NCCL prepared Sage QKV and CAKE pre/post fusion.
+"""Multi-GPU acceptance for prepared Sage QKV and CAKE pre/post fusion.
 
 Run with FlashInfer containing #4924, #4951 and the SM120 tail/count fixes:
   torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py
@@ -8,11 +8,13 @@ This compares fused and unfused glue with the same quantized-operand router;
 it does not establish quality equivalence to BF16 routing or full H3 inference.
 """
 
+import argparse
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from msgspec.structs import replace
 
 
 @torch.inference_mode()
@@ -31,6 +33,9 @@ def main():
         SubBlockSparseSchedule,
     )
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--backend", choices=("nccl", "pcie"), default="nccl")
+    args = parser.parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl")
@@ -45,6 +50,7 @@ def main():
         min_seq_len=0,
         compute_mode="sage_fp8",
         quantize_before_a2a=True,
+        prepared_backend=args.backend,
     )
     impl = SimpleNamespace(
         schedule=schedule,
@@ -88,52 +94,74 @@ def main():
                 with patch.dict(
                     os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "0"}
                 ):
+                    impl.schedule = replace(schedule, prepared_backend="nccl")
                     reference = adapter.prepared_subblock_sage_attention_forward(
                         q, k, v, **kwargs
                     ).clone()
-                transport = sage_ulysses._get_transport(dist.group.WORLD, q, used)
-                received = transport.encoded
-                assert received.used_sequence == used
+                impl.schedule = schedule
+                transport = sage_ulysses._get_transport(
+                    dist.group.WORLD, q, used, args.backend
+                )
                 with patch.dict(
                     os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "1"}
                 ):
                     actual = adapter.prepared_subblock_sage_attention_forward(
                         q, k, v, **kwargs
                     )
+                    assert actual is not None and actual.shape == q.shape
+                    snapshot = actual.clone()
+                    received = transport.encoded
+                    assert received.used_sequence == used
+                    # Exercise reuse through the real attention entrypoint,
+                    # rather than issuing an extra standalone QKV exchange.
+                    repeated = adapter.prepared_subblock_sage_attention_forward(
+                        q, k, v, **kwargs
+                    )
                 assert (
-                    sage_ulysses._get_transport(dist.group.WORLD, q, used) is transport
+                    sage_ulysses._get_transport(dist.group.WORLD, q, used, args.backend)
+                    is transport
                 )
                 assert transport.encoded is received
-                assert len(sage_ulysses._TRANSPORTS) == 1
-                assert actual is not None and actual.shape == q.shape
-                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                assert len(sage_ulysses._TRANSPORTS) == (
+                    1 if args.backend == "nccl" else 2
+                )
+                assert repeated.data_ptr() == actual.data_ptr()
+                torch.testing.assert_close(snapshot, reference, rtol=0, atol=0)
+                torch.testing.assert_close(repeated, reference, rtol=0, atol=0)
                 assert torch.isfinite(actual).all()
                 if rank == world - 1 and total > used:
                     assert not actual[-(total - used) :].count_nonzero().item()
-                retained.append((actual, reference))
+                retained.append((snapshot, reference))
                 if len(retained) == 1:
                     # Exercise FlashInfer's collective preparation failure,
                     # then let the next geometry prove the group can retry.
                     try:
-                        sage_ulysses._get_transport(dist.group.WORLD, q, total + 1)
+                        sage_ulysses._get_transport(
+                            dist.group.WORLD, q, total + 1, args.backend
+                        )
                     except (ValueError, RuntimeError) as error:
                         assert "used_sequence" in str(error), str(error)
                     else:
                         raise AssertionError("invalid live prefix was accepted")
-                    assert not sage_ulysses._TRANSPORTS and transport.comm is None
+                    assert (
+                        dist.group.WORLD,
+                        q.device,
+                        args.backend,
+                    ) not in sage_ulysses._TRANSPORTS
+                    assert transport.comm is None
                 del received, transport
             dist.barrier()
             if rank == 0:
                 print(
-                    f"PASS world={world} used={used}: fused/unfused output exact; current workspace reused",
+                    f"PASS world={world} used={used}: fused/unfused output exact; repeated attention buffers reused",
                     flush=True,
                 )
-        # Replacing a workspace must not invalidate already returned tensors.
+        # Only caller-owned snapshots may outlive buffer reuse or replacement.
         for actual, reference in retained:
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
         torch.testing.assert_close(retained[0][0], retained[-1][0], rtol=0, atol=0)
         if rank == 0:
-            print("PASS geometry turnover and retained output lifetimes", flush=True)
+            print("PASS geometry turnover and caller-owned snapshots", flush=True)
     finally:
         sage_ulysses.shutdown_prepared_sage_ulysses()
         dist.destroy_process_group()
