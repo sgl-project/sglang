@@ -344,7 +344,9 @@ def init_npu_backend():
 
         def configure_internal_format():
             if not is_ascend_950():
-                torch_npu.npu.config.allow_internal_format = True
+                torch_npu.npu.config.allow_internal_format = (
+                    envs.SGLANG_NPU_ALLOW_INTERNAL_FORMAT.get()
+                )
 
         # The SoC query initializes NPU state; defer it until device selection.
         torch_npu.npu._lazy_call(configure_internal_format)
