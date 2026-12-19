@@ -24,7 +24,7 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 docker pull lmsysorg/sglang:hy4
 ```
 
-For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker) and use the `hy4` tag; the command generator below supplies the `sglang serve` command. Run its **Python** output inside that container, or its **Docker** output directly on the host. The **Docker** output passes `HF_TOKEN`; set it in **⚙ Env** before copying.
+For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker) and use the `hy4` tag; the command generator below supplies the `sglang serve` command. Run its **Python** output inside that container, or its **Docker** output directly on the host. The **Docker** output passes `HF_TOKEN`; set it in **Env** before copying.
 
 </Tab>
 

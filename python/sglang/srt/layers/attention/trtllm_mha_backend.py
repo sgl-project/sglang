@@ -63,7 +63,11 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    MHATokenToKVPool,
+    window_write_locs,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -801,13 +805,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return model_output
         return output.to(self.q_data_type)
 
-    @staticmethod
-    def _kernel_page_size(model_runner: ModelRunner) -> int:
+    def _kernel_page_size(self, model_runner: ModelRunner) -> int:
         """Kernel page size: a page over 128 tokens is read as 64-token pages."""
         page_size = model_runner.page_size
         if page_size <= 128:
             return page_size
         assert page_size % 64 == 0, f"{page_size=} is not a multiple of 64"
+        if model_runner.is_draft_worker:
+            pool = model_runner.token_to_kv_pool
+            if self.is_nvfp4_kvcache or not isinstance(pool, MHATokenToKVPool):
+                raise ValueError(
+                    "trtllm_mha needs a plain, non-NVFP4 MHA KV cache to read "
+                    f"{page_size}-token draft pages as 64-token pages."
+                )
         if model_runner.runner_ids.is_translating:
             raise ValueError(
                 f"trtllm_mha cannot read {page_size}-token pages from a unified "
@@ -862,6 +872,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
         if not ring.paged or self._swa_kv_pool is not None:
             raise ValueError("trtllm_mha reads only a paged ring on a plain MHA pool.")
+        if ring.sink_rows != self.page_size:
+            raise ValueError(
+                "trtllm_mha requires the draft KV ring and kernel to use the same "
+                "page size. Disable the DFlash draft KV ring for split draft pages."
+            )
         self._draft_kv_ring = ring
         self._ring_page_cols = (
             torch.arange(self.max_num_pages, device=self.device) % ring.pages_per_req

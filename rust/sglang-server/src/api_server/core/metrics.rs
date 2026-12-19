@@ -1549,6 +1549,8 @@ mod tests {
                 message: None,
                 status_code: None,
                 err_type: None,
+                error_frame: None,
+                extra: Default::default(),
             },
         ))));
         let mut aborted = metrics.start_request(&request(true, None), Instant::now());
