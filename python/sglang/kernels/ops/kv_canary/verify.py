@@ -8,7 +8,10 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
-from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary._dispatch import (
+    use_tensor_fallback,
+    use_torch_reference,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -335,11 +338,16 @@ def launch_canary_verify_kernel(
         )
 
     if use_torch_reference(canary_buf.device):
-        from sglang.kernels.ops.kv_canary.verify_ref import (
-            launch_canary_verify_kernel_torch_reference,
-        )
+        if use_tensor_fallback(canary_buf.device):
+            from sglang.kernels.ops.kv_canary._tensor_fallback import (
+                launch_canary_verify_kernel_tensor_fallback as launch,
+            )
+        else:
+            from sglang.kernels.ops.kv_canary.verify_ref import (
+                launch_canary_verify_kernel_torch_reference as launch,
+            )
 
-        launch_canary_verify_kernel_torch_reference(
+        launch(
             context=context,
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
