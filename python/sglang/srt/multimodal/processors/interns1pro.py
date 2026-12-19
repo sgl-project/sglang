@@ -60,14 +60,12 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
 
         video_metadata = None
         if base_output.videos:
-            videos_processed = [
-                await preprocess_video(
-                    video,
-                    video_config=self.video_config,
-                    retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
-                )
-                for video in base_output.videos
-            ]
+            videos_processed = await preprocess_video(
+                base_output.videos,
+                self.io_executor,
+                video_config=self.video_config,
+                retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+            )
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         preprocess_time = time.perf_counter()
