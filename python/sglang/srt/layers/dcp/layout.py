@@ -76,6 +76,7 @@ def _fast_triton_remap_dcp_sparse_indices(
     )
     return torch.sort(out_fp32, dim=-1, descending=True).values.to(topk_indices.dtype)
 
+
 # NOTE(yhyang201): under DCP, Kimi-K3.1 shards the DSA index-K cache by token like
 # the MLA KV instead of replicating it; the indexer merges per-rank top-k exactly.
 _dsa_shards_index_k = False
