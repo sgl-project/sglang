@@ -421,9 +421,54 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         # Sum of peaks drops from 22 to 21 but P95 rises from 14/21 to 10/14.
         self.assertIsNone(plan([[0, 9, 5, 2, 5, 0], [0, 7, 1, 3, 3, 0]]))
 
+    def test_static_swap_replaces_two_pairs_with_a_three_rank_cycle(self):
+        from sglang.srt.eplb import expert_location as el
+
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0]])
+        counts = torch.tensor(
+            [
+                [10, 3, 8, 7, 4, 5, 2, 11, 1, 2, 0, 3],
+                [9, 2, 4, 7, 5, 1, 6, 9, 8, 7, 2, 5],
+            ],
+            dtype=torch.int32,
+        )[:, None]
+        sources = torch.zeros(4, 1, 12, dtype=torch.long)
+        sources[0, :, :-1] = counts[:, :, :-1].sum(0)
+        sources[3, :, -1] = counts[:, :, -1].sum(0)
+        # A local-only primary plan triggers the single-row retry. Swapping
+        # (2, 4) and (7, 9) yields peaks 20 and 21. The cycle yields 16 and 18.
+        target = current.clone()
+        target[0, [1, 2]] = target[0, [2, 1]]
+        inverse = torch.full((1, 11, 2), -1)
+        inverse[0, :, 0] = target[0, :-1].argsort()
+        inverse[0, 0, 1] = 11
+        with (
+            patch.object(el, "_prefer_same_node_experts", return_value=False),
+            patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+        ):
+            plan = plan_migration(
+                RecordedWindow(counts, sources),
+                current,
+                PlanningSpec(12, 3, None, 1, EplbAlgorithm.deepseek, "static"),
+                4,
+                (0,),
+                num_logical_experts=11,
+            )
+        row = plan.physical_to_logical[0]
+        self.assertEqual(row.tolist(), [0, 1, 9, 3, 4, 5, 6, 2, 8, 7, 10, 0])
+        self.assertEqual(plan.logical_to_physical[0, 0].tolist(), [0, 11])
+        self.assertTrue(
+            torch.equal(plan.logical_to_physical[0, :, 0], row[:-1].argsort())
+        )
+        self.assertTrue(
+            torch.equal(
+                row[plan.static_dispatch[0]], torch.arange(11)[:, None].expand(11, 4)
+            )
+        )
+
     def test_static_peak_handles_missing_ranks_and_split_slots(self):
         from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
-            _static_rank_peak_bound,
+            static_rank_load_bound,
         )
 
         # Slot zero is shared between destinations 1 and 3. Destination 2
@@ -431,14 +476,16 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         slots = torch.tensor([[2, 3, 0], [7, 1, 0]], dtype=torch.int32).numpy()
         destinations = torch.tensor([[1, 3, 2], [3, 3, 2]]).numpy()
         sources = torch.tensor([[3, 4, 0], [6, 0, 0]]).numpy()
-        peak = _static_rank_peak_bound(slots, destinations, sources, 4)
+        peak = static_rank_load_bound(slots, destinations, sources, 4)
         self.assertEqual(peak.tolist(), [5, 7])
+        loads = static_rank_load_bound(slots, destinations, sources, 4, per_rank=True)
+        self.assertEqual(loads.tolist(), [[0, 2, 0, 5], [0, 3, 0, 7]])
         sources.fill(0)
-        self.assertFalse(_static_rank_peak_bound(slots, destinations, sources, 4).any())
+        self.assertFalse(static_rank_load_bound(slots, destinations, sources, 4).any())
 
     def test_static_peak_keeps_wide_window_and_rank_totals(self):
         from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
-            _static_rank_peak_bound,
+            static_rank_load_bound,
         )
 
         # Both sources send both slots to rank 1. Each individual count fits
@@ -447,7 +494,7 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         slots = torch.full((2, 2), count, dtype=torch.int32).numpy()
         destinations = torch.ones((2, 2), dtype=torch.int64).numpy()
         sources = torch.full((2, 2), count, dtype=torch.int64).numpy()
-        peak = _static_rank_peak_bound(slots, destinations, sources, 2)
+        peak = static_rank_load_bound(slots, destinations, sources, 2)
         self.assertEqual(peak.tolist(), [2 * count, 2 * count])
 
 

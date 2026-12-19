@@ -13,7 +13,9 @@ from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
     MIN_RANK_LOAD_SAVING,
     RankLoads,
     estimate_migration_gain,
+    peak_gain,
     score_dispatch_migration,
+    static_rank_load_bound,
     window_p95_index,
 )
 
@@ -718,6 +720,62 @@ def _try_static_swaps(rejected, current, sources, local, physical, logical):
     return retries
 
 
+def _score_static_swaps(
+    current, target, inverse, picks, slots, sources, observed, local
+):
+    """Keep the best admissible exchange within the paired swap's row budget."""
+    from scipy.optimize import linear_sum_assignment
+
+    ranks = len(current) // local
+    destinations = picks[current].T // local
+    bound = static_rank_load_bound(slots, destinations, sources, ranks, per_rank=True)
+    best = peak_gain(observed.peak, bound.max(1), observed.total, ranks)
+    # Only refine a passing exchange with one send and receive on every rank.
+    changed = np.flatnonzero(current != target)
+    if not best or ranks <= 2 or len(changed) != ranks:
+        return best
+
+    # Undo the disjoint pairs in the load bound. Replica dispatch stays fixed,
+    # so each alternative only changes the contributions of its singletons.
+    # Each pair is its own inverse. The old owner of the incoming expert
+    # is also the destination of this rank's outgoing expert.
+    incoming = inverse[current[changed], 0]
+    bound += slots[:, changed].astype(np.int64) - slots[:, incoming]
+    mass = slots.sum(0).reshape(ranks, local)
+    load = mass.sum(1)
+    steps = slots.reshape(len(slots), ranks, local).sum(2)
+    single = (np.bincount(current)[current] == 1).reshape(ranks, local)
+    excess = np.maximum(load - load.mean(), 0)
+    # Moving the hottest singleton can overshoot a small imbalance. Also
+    # try the singleton closest to each rank's excess over the mean.
+    hottest = np.where(single, mass, -1).argmax(1)
+    closest = np.where(single, np.abs(mass - excess[:, None]), np.inf).argmin(1)
+    winner = None
+    rank_ids = np.arange(ranks)
+    for offsets in (hottest, closest):
+        offered = rank_ids * local + offsets
+        counts = slots[:, offered].astype(np.int64)
+        # In the sum of squared loads, only the cross term between remaining
+        # and incoming traffic depends on the assignment.
+        _, take = linear_sum_assignment((steps - counts).T @ counts.astype(np.float64))
+        if np.array_equal(take, rank_ids):
+            continue
+        peak = (bound - counts + counts[:, take]).max(1)
+        gain = peak_gain(observed.peak, peak, observed.total, ranks)
+        if gain > best:
+            best = gain
+            winner = offered, take
+    if winner is not None:
+        offered, take = winner
+        # Restore both sides of the original pairs before installing the cycle.
+        target[:] = current
+        target[offered] = current[offered[take]]
+        update = np.union1d(changed, offered)
+        inverse[target[update], 0] = update
+        picks[target[update]] = update[:, None]
+    return best
+
+
 def _match_resident_singletons(current, inverse, counts, local):
     """Match migrating singletons to similarly loaded slots on their own rank.
 
@@ -880,7 +938,16 @@ def _admit_dispatch_layers(
                 ep_rank=None,
             )
             for row in retries:
-                gain = score(row, physical[row], logical[row], static_dispatch[row])
+                gain = _score_static_swaps(
+                    current_layout[row],
+                    physical[row].numpy(),
+                    logical[row].numpy(),
+                    static_dispatch[row].numpy(),
+                    physical_counts[:, row],
+                    layer_counts(window.source_totals, row),
+                    observed.select(row),
+                    spec.local_experts,
+                )
                 if gain:
                     gains[row] = gain
     return gains, static_dispatch
