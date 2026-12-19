@@ -883,6 +883,227 @@ class TestPrefillAdder(CustomTestCase):
                 running = req("running", 1000, True)
                 self.assertEqual(admits(1003, running, candidate, 1.0), admitted)
 
+    def test_ignore_eos_paged_projection_prevents_step1_oom(self):
+        """With page_size > 1, DecodeProjection must reserve full pages for
+        decode growth so concurrent ignore_eos requests do not OOM on decode
+        step 1."""
+        from array import array
+
+        from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        page_size = 64
+        for pool_size, should_admit in ((384, False), (640, True)):
+            with self.subTest(pool_size=pool_size):
+                kv_pool = MHATokenToKVPool(
+                    size=pool_size,
+                    page_size=page_size,
+                    dtype=torch.float16,
+                    head_num=1,
+                    head_dim=8,
+                    layer_num=1,
+                    device="cpu",
+                    enable_memory_saver=False,
+                )
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=pool_size,
+                    page_size=page_size,
+                    dtype=torch.float16,
+                    device="cpu",
+                    kvcache=kv_pool,
+                    need_sort=False,
+                )
+                allocator.use_triton_kernels = False
+                req_pool = ReqToTokenPool(
+                    size=16, row_width=1024, device="cpu", enable_memory_saver=False
+                )
+                tree_cache = RadixCache(
+                    CacheInitParams(
+                        disable=False,
+                        req_to_token_pool=req_pool,
+                        token_to_kv_pool_allocator=allocator,
+                        page_size=page_size,
+                    )
+                )
+                running_reqs = []
+                last_locs = []
+                for idx, (prompt_len, max_new) in enumerate(
+                    ((64, 2), (64, 17), (64, 69))
+                ):
+                    r = Req(
+                        rid=f"run_{idx}",
+                        origin_input_text="",
+                        origin_input_ids=array(
+                            "q", range((idx + 1) * 1000, (idx + 1) * 1000 + prompt_len)
+                        ),
+                        sampling_params=SamplingParams(
+                            max_new_tokens=max_new, ignore_eos=True
+                        ),
+                    )
+                    slot = req_pool.alloc([r])[0]
+                    locs = allocator.alloc_extend(
+                        prefix_lens=torch.tensor([0], dtype=torch.int64),
+                        prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                        seq_lens=torch.tensor([prompt_len], dtype=torch.int64),
+                        seq_lens_cpu=torch.tensor([prompt_len], dtype=torch.int64),
+                        last_loc=torch.tensor([-1], dtype=torch.int64),
+                        extend_num_tokens=prompt_len,
+                    )
+                    self.assertIsNotNone(locs)
+                    req_pool.req_to_token[slot, :prompt_len] = locs
+                    r.kv.req_pool_idx = slot
+                    r.kv.set_row_len(prompt_len)
+                    r.last_node = tree_cache.root_node
+                    r.lock = tree_cache.lock(tree_cache.root_node)
+                    running_reqs.append(r)
+                    last_locs.append(int(locs[-1]))
+
+                cand = Req(
+                    rid="cand",
+                    origin_input_text="",
+                    origin_input_ids=array("q", range(4000, 4063)),
+                    sampling_params=SamplingParams(max_new_tokens=100, ignore_eos=True),
+                )
+                cand.init_next_round_input(tree_cache)
+                adder = PrefillAdder(
+                    page_size=page_size,
+                    tree_cache=tree_cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=self.create_running_batch(running_reqs),
+                    new_token_ratio=1.0,
+                    rem_input_tokens=4096,
+                    rem_chunk_tokens=2048,
+                )
+                result = adder.add_one_req(
+                    cand, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(cand in adder.can_run_list, should_admit)
+                if not should_admit:
+                    self.assertIs(result, AddReqResult.NO_TOKEN)
+                else:
+                    cand_locs = allocator.alloc_extend(
+                        prefix_lens=torch.tensor([0], dtype=torch.int64),
+                        prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                        seq_lens=torch.tensor([63], dtype=torch.int64),
+                        seq_lens_cpu=torch.tensor([63], dtype=torch.int64),
+                        last_loc=torch.tensor([-1], dtype=torch.int64),
+                        extend_num_tokens=63,
+                    )
+                    self.assertIsNotNone(cand_locs)
+                    last_locs.append(int(cand_locs[-1]))
+                    step1 = allocator.alloc_decode(
+                        seq_lens=torch.tensor([65, 65, 65, 64], dtype=torch.int64),
+                        seq_lens_cpu=torch.tensor([65, 65, 65, 64], dtype=torch.int64),
+                        last_loc=torch.tensor(last_locs, dtype=torch.int64),
+                    )
+                    self.assertIsNotNone(step1)
+
+    def test_ignore_eos_lone_request_within_memory_clip_never_livelocks(self):
+        """A lone ignore_eos request whose max_new_tokens passes
+        max_new_tokens_for_memory must be admitted on an empty paged pool and
+        finish all decode steps without OOM."""
+        from array import array
+
+        from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        page_size = 64
+        pool_size = 640
+        for prompt_len in (1, 63, 64, 65):
+            kv_pool = MHATokenToKVPool(
+                size=pool_size,
+                page_size=page_size,
+                dtype=torch.float16,
+                head_num=1,
+                head_dim=8,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+            allocator = PagedTokenToKVPoolAllocator(
+                size=pool_size,
+                page_size=page_size,
+                dtype=torch.float16,
+                device="cpu",
+                kvcache=kv_pool,
+                need_sort=False,
+            )
+            allocator.use_triton_kernels = False
+            clip_max = allocator.max_new_tokens_for_memory(
+                prompt_len,
+                1000,
+                token_capacity=pool_size,
+                sliding_window_size=None,
+                chunk_size=None,
+                prefill_retire_lag=0,
+                eviction_interval=0,
+            )
+            self.assertGreater(clip_max, 0)
+            for max_new in (1, clip_max - 11, clip_max - 1, clip_max):
+                if max_new < 1:
+                    continue
+                with self.subTest(prompt_len=prompt_len, max_new=max_new):
+                    allocator.clear()
+                    req_pool = ReqToTokenPool(
+                        size=8, row_width=1024, device="cpu", enable_memory_saver=False
+                    )
+                    tree_cache = RadixCache(
+                        CacheInitParams(
+                            disable=False,
+                            req_to_token_pool=req_pool,
+                            token_to_kv_pool_allocator=allocator,
+                            page_size=page_size,
+                        )
+                    )
+                    req = Req(
+                        rid="lone",
+                        origin_input_text="",
+                        origin_input_ids=array("q", range(prompt_len)),
+                        sampling_params=SamplingParams(
+                            max_new_tokens=max_new, ignore_eos=True
+                        ),
+                    )
+                    req.init_next_round_input(tree_cache)
+                    adder = PrefillAdder(
+                        page_size=page_size,
+                        tree_cache=tree_cache,
+                        token_to_kv_pool_allocator=allocator,
+                        running_batch=self.create_running_batch(),
+                        new_token_ratio=1.0,
+                        rem_input_tokens=4096,
+                        rem_chunk_tokens=2048,
+                    )
+                    result = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertIs(result, AddReqResult.CONTINUE)
+
+                    # Execute the real prefill + all max_new - 1 decode writes.
+                    locs = allocator.alloc_extend(
+                        prefix_lens=torch.tensor([0], dtype=torch.int64),
+                        prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                        seq_lens=torch.tensor([prompt_len], dtype=torch.int64),
+                        seq_lens_cpu=torch.tensor([prompt_len], dtype=torch.int64),
+                        last_loc=torch.tensor([-1], dtype=torch.int64),
+                        extend_num_tokens=prompt_len,
+                    )
+                    self.assertIsNotNone(locs)
+                    last_loc = int(locs[-1])
+                    for step in range(1, max_new):
+                        seq_len = prompt_len + step
+                        dec = allocator.alloc_decode(
+                            seq_lens=torch.tensor([seq_len], dtype=torch.int64),
+                            seq_lens_cpu=torch.tensor([seq_len], dtype=torch.int64),
+                            last_loc=torch.tensor([last_loc], dtype=torch.int64),
+                        )
+                        self.assertIsNotNone(dec)
+                        last_loc = int(dec[0])
+
     def create_sharded_adder(
         self,
         *,

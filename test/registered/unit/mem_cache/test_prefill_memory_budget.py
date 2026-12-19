@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.prefill_budget import (
     DecodeProjection,
     DecodingRequest,
     PrefillBudget,
+    paged_decode_growth,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -902,6 +903,160 @@ class TestDecodeProjection(unittest.TestCase):
                     )
                 )
         self.assertGreater(bound_admits, 100)
+
+    def test_paged_projection_accounts_for_page_boundary_growth(self):
+        """Under page_size > 1, running requests reserve full decode pages
+        while newly admitted requests credit the spare page already charged in
+        paged_input / current_offset."""
+        requests = [
+            DecodingRequest(2, 64),
+            DecodingRequest(17, 64),
+            DecodingRequest(69, 64),
+            DecodingRequest(100, 63, is_admitted=True),
+        ]
+        proj_paged = DecodeProjection(
+            requests, paged_input=128, reserve_tokens=1, page_size=64
+        )
+        # At t=2, the 3 running requests each need 1 decode page (64 + 1 = 65);
+        # the newly admitted request's first decode page is covered by
+        # paged_input's spare page (0 + 1 = 1), totaling 196.
+        self.assertEqual(proj_paged.peak_tokens(), 196)
+
+        # A newly admitted request whose decode KV writes fit within its prepaid
+        # spare page (d <= page_size, i.e., max_new_tokens <= page_size + 1)
+        # adds only the reserve token; crossing into a second decode page adds
+        # one page.
+        for max_new, expected_peak in (
+            (1, 1),
+            (2, 1),
+            (65, 1),
+            (66, 65),
+            (500, 449),
+            (511, 449),
+        ):
+            with self.subTest(max_new=max_new):
+                single = DecodeProjection(
+                    [DecodingRequest(max_new, 64, is_admitted=True)],
+                    paged_input=128,
+                    reserve_tokens=1,
+                    page_size=64,
+                )
+                self.assertEqual(single.peak_tokens(), expected_peak)
+
+    def test_future_fits_charges_state_slot_cost_with_decode_projection(self):
+        """PrefillBudget._future_fits enforces state_slots * state_slot_cost
+        both with and without a DecodeProjection."""
+        budget = PrefillBudget(
+            SimpleNamespace(state=None, page_size=16, available_size=lambda: 1000),
+            SimpleNamespace(supports_mamba=lambda: False, evictable_size=lambda: 0),
+        )
+        budget.state_slot_cost = 900
+        proj = DecodeProjection(
+            [DecodingRequest(1, 16, is_admitted=True)],
+            paged_input=128,
+            reserve_tokens=1,
+            page_size=16,
+        )
+        self.assertFalse(
+            budget._future_fits(total_tokens=128, state_slots=1, decode_projection=None)
+        )
+        self.assertFalse(
+            budget._future_fits(total_tokens=128, state_slots=1, decode_projection=proj)
+        )
+        budget.state_slot_cost = 500
+        self.assertTrue(
+            budget._future_fits(total_tokens=128, state_slots=1, decode_projection=proj)
+        )
+
+    def test_paged_at_once_bound_dominates_projection(self):
+        """Across paged pools and newly admitted flags (including ties and
+        fractional tokens_left), the O(N) peak_tokens() matches the direct
+        per-request sum and the at-once bound never underestimates peak_tokens()."""
+        rng = random.Random(7)
+        nodes = (("a", 128), ("b", 64), ("c", 16))
+        for trial in range(2000):
+            page_size = rng.choice((1, 2, 4, 16, 64))
+            use_float = trial >= 1500
+            requests = [
+                DecodingRequest(
+                    (
+                        rng.choice(
+                            (0.5, 1.0, 1.5, page_size, page_size + 0.5, page_size + 1.0)
+                        )
+                        + rng.uniform(0, 2)
+                        if use_float
+                        else rng.choice((1, 2, 17, 65, 66, 200)) - rng.randint(0, 5)
+                    ),
+                    rng.randint(0, 256),
+                    tuple(rng.sample(nodes, rng.randint(0, 3))),
+                    is_admitted=rng.choice((False, True)),
+                )
+                for _ in range(rng.randint(0, 8))
+            ]
+            upfront = rng.choice((0, rng.randint(0, 200)))
+            headroom = rng.choice((1.0, 1.25))
+            decode_tokens = upfront + sum(
+                paged_decode_growth(
+                    r.tokens_left,
+                    tokens_left=r.tokens_left,
+                    reserve_tokens=1,
+                    page_size=page_size,
+                    is_admitted=r.is_admitted,
+                )
+                for r in requests
+                if r.tokens_left > 0
+            )
+            bound = DecodeProjection.at_once(
+                decode_tokens,
+                paged_input=0,
+                reserve_tokens=1,
+                headroom=headroom,
+                page_size=page_size,
+            )
+            proj = DecodeProjection(
+                requests,
+                paged_input=0,
+                reserve_tokens=1,
+                upfront_tokens=upfront,
+                headroom=headroom,
+                page_size=page_size,
+            )
+            # Direct O(N^2) reference for mathematical equivalence.
+            finishes = sorted(
+                (r for r in requests if r.tokens_left > 0),
+                key=lambda r: r.tokens_left,
+            )
+            held = {
+                node
+                for r in requests
+                if r.tokens_left <= 0
+                for node, _ in r.prefix_path
+            }
+            last_user = {}
+            for i, r in enumerate(finishes):
+                for node, tokens in r.prefix_path:
+                    if node not in held:
+                        last_user[node] = (i, tokens)
+            released = [0] * len(finishes)
+            for i, tokens in last_user.values():
+                released[i] += tokens
+            ref_peak, ref_freed = 0, 0
+            for i, r in enumerate(finishes):
+                growth = sum(
+                    paged_decode_growth(
+                        r.tokens_left,
+                        tokens_left=active.tokens_left,
+                        reserve_tokens=1,
+                        page_size=page_size,
+                        is_admitted=active.is_admitted,
+                    )
+                    for active in finishes[i:]
+                )
+                ref_peak = max(ref_peak, growth - ref_freed)
+                ref_freed += r.private_tokens + released[i]
+            expected_peak = headroom * (upfront + ref_peak)
+            self.assertEqual(proj.peak_tokens(), expected_peak)
+            self.assertGreaterEqual(bound.peak_tokens(), proj.peak_tokens())
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):

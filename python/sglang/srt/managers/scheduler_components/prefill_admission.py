@@ -67,7 +67,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_budget import (
+    DecodeProjection,
+    DecodingRequest,
+    paged_decode_growth,
+)
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -1149,28 +1153,30 @@ class PrefillAdder:
         # Paths are read fresh for each candidate: an earlier candidate's
         # match may have split a node on a running path.
         return DecodeProjection(
-            requests=self._decoding_requests([*running, *admitted]),
+            requests=self._decoding_requests(running, admitted),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             upfront_tokens=self._estimated_tokens(running, running=True)
             + self._estimated_tokens(admitted, running=False),
             headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
         )
 
     def _decode_bound(self, req: Req) -> DecodeProjection:
         if self._running_decode_tokens is None:
             running = self._running_reqs()
             self._running_decode_tokens = self._exact_tokens(
-                running
+                running, running=True
             ) + self._estimated_tokens(running, running=True)
         admitted = [*self.counted_reqs, req]
         return DecodeProjection.at_once(
             self._running_decode_tokens
-            + self._exact_tokens(admitted)
+            + self._exact_tokens(admitted, running=False)
             + self._estimated_tokens(admitted, running=False),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
+            page_size=self.memory_budget.page_size,
         )
 
     def _paged_input(self, req: Req) -> int:
@@ -1213,11 +1219,21 @@ class PrefillAdder:
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
 
-    def _exact_tokens(self, reqs: List[Req]) -> float:
+    def _exact_tokens(self, reqs: List[Req], *, running: bool = True) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
-        reserve of each."""
-        tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
-        return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
+        reserve and page rounding of each."""
+        page_size = self.memory_budget.page_size
+        return sum(
+            paged_decode_growth(
+                t,
+                tokens_left=t,
+                reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+                page_size=page_size,
+                is_admitted=not running,
+            )
+            for r in reqs
+            if self._exact_length(r) and (t := self._tokens_left(r)) > 0
+        )
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
         """What the other ``reqs`` may decode, as the total budget charges
@@ -1232,9 +1248,13 @@ class PrefillAdder:
             if not self._exact_length(r)
         )
 
-    def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
+    def _decoding_requests(
+        self, running: List[Req], admitted: List[Req]
+    ) -> List[DecodingRequest]:
         """Only input prefixes are shared: the tree prefix is the lock's path;
         the rest of the prompt and the output are the request's own."""
+        reqs = [*running, *admitted]
+        num_running = len(running)
         shares_prefixes = self.tree_cache.supports_prefix_sharing()
         paths = (
             self.tree_cache.path_token_lens([r.last_node for r in reqs])
@@ -1242,7 +1262,7 @@ class PrefillAdder:
             else [()] * len(reqs)
         )
         requests = []
-        for r, path in zip(reqs, paths, strict=True):
+        for idx, (r, path) in enumerate(zip(reqs, paths, strict=True)):
             # With sharing, the tree owns [0, cache_protected_len); a prefix the
             # lock path does not show (a session's) is held by its owner.
             tree_tokens = (
@@ -1257,6 +1277,7 @@ class PrefillAdder:
                     + len(r.output_ids)
                     - tree_tokens,
                     prefix_path=path,
+                    is_admitted=idx >= num_running,
                 )
             )
         return requests
