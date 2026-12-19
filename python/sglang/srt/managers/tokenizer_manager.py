@@ -1782,11 +1782,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 "Encoder embedding not available, "
                                 "falling back to local mm processing"
                             )
-                        mm_inputs = await self.mm_processor.process_mm_data_async(
-                            image_data=obj.image_data,
-                            audio_data=obj.audio_data,
-                            input_text=mm_processor_input,
-                            request_obj=obj,
+                        mm_inputs = await self._process_mm_data_locally(
+                            obj, mm_processor_input
                         )
                 elif (
                     get_disagg().language_only
@@ -1799,11 +1796,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     _reject_local_mm_without_encoder(
                         mm_needs_remote_encoder=self.mm_needs_remote_encoder
                     )
-                    mm_inputs = await self.mm_processor.process_mm_data_async(
-                        image_data=obj.image_data,
-                        audio_data=obj.audio_data,
-                        input_text=mm_processor_input,
-                        request_obj=obj,
+                    mm_inputs = await self._process_mm_data_locally(
+                        obj, mm_processor_input
                     )
 
                 if mm_inputs and mm_inputs.input_ids is not None:
@@ -1844,6 +1838,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
+
+    async def _process_mm_data_locally(self, obj, prompt):
+        mm_inputs = await self.mm_processor.process_mm_data_async(
+            image_data=obj.image_data,
+            audio_data=obj.audio_data,
+            input_text=prompt,
+            request_obj=obj,
+        )
+        if has_valid_data(obj.audio_data) and (
+            mm_inputs is None or not any(item.is_audio() for item in mm_inputs.mm_items)
+        ):
+            if mm_inputs is not None:
+                self._cancel_cuda_ipc_leases((mm_inputs,), best_effort=True)
+            raise ValueError(
+                f"Audio inputs are not supported by {self.served_model_name}"
+            )
+        return mm_inputs
 
     async def _prepare_mm_features_for_dispatch(
         self,
@@ -3029,17 +3040,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _cancel_cuda_ipc_features(self, tokenized_objs) -> None:
         """Return the CUDA IPC feature slices preprocessing published for
         requests that are never dispatched: no scheduler acknowledges them."""
+        self._cancel_cuda_ipc_leases(
+            unwrap_object_fields_from_pickle(obj.mm_inputs)
+            for obj in tokenized_objs
+            if obj.mm_inputs is not None
+        )
+
+    def _cancel_cuda_ipc_leases(self, mm_inputs_batch, *, best_effort=False) -> None:
         pool = getattr(self.mm_processor, "cudaipc_mmfeature_pool", None)
         if pool is None:
             return
         seen = set()
-        for tokenized_obj in tokenized_objs:
-            if tokenized_obj.mm_inputs is None:
-                continue
-            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
+        for mm_inputs in mm_inputs_batch:
             for item in mm_inputs.mm_items:
                 for tensor in (item.feature, item.precomputed_embeddings):
-                    if isinstance(tensor, CudaIpcTensorTransportProxy):
+                    if not isinstance(tensor, CudaIpcTensorTransportProxy):
+                        continue
+                    try:
                         lease_key = (
                             tuple(tensor.proxy_state["ipc_extra"]["pool_handle"]),
                             tensor.ready_byte_offset,
@@ -3049,10 +3066,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         if lease_key in seen:
                             continue
                         seen.add(lease_key)
-                        try:
-                            pool.cancel_proxy(tensor)
-                        except InactivePoolLeaseError:
-                            continue
+                        pool.cancel_proxy(tensor)
+                    except InactivePoolLeaseError:
+                        continue
+                    except Exception:
+                        if not best_effort:
+                            raise
+                        logger.exception(
+                            "Failed to cancel CUDA IPC lease on audio rejection"
+                        )
 
     def _validate_routed_dp_rank(self, obj) -> None:
         """Check an explicit DP pin against the width that is live right now."""
