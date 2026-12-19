@@ -188,6 +188,68 @@ class TestGraniteToolCallDetector(CustomTestCase):
                     arguments = json.loads("".join(c.parameters for c in calls))
                     self.assertEqual(arguments, {"value": expected})
 
+    def test_streaming_ignores_tool_tags_outside_tool_call_and_flushes_suffix(self):
+        """Tool tags outside <tool_call> stay plain text and trailing prefixes flush on finish."""
+        cases = [
+            "Use </function> to close a block",
+            "See <function=get_weather> in docs",
+            "See <parameter=foo> in docs. Rest of the answer.",
+            "Stray </tool_call> in prose",
+            "Check if x <tool",
+        ]
+        for text in cases:
+            for chunk_size in (1, 5, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    parser = FunctionCallParser(self.tools, "granite_toolcall_parser")
+                    text_parts = []
+                    calls = []
+                    for offset in range(0, len(text), chunk_size):
+                        chunk_text, chunk_calls = parser.parse_stream_chunk(
+                            text[offset : offset + chunk_size]
+                        )
+                        if chunk_text:
+                            text_parts.append(chunk_text)
+                        calls.extend(chunk_calls)
+                    end_text, end_calls = parser.parse_stream_end()
+                    if end_text:
+                        text_parts.append(end_text)
+                    calls.extend(end_calls)
+                    self.assertEqual("".join(text_parts), text)
+                    self.assertEqual(calls, [])
+
+        text = (
+            "<tool_call><function=get_weather>"
+            "<parameter=city>Paris</parameter>"
+            "</function></tool_call>Then </function> ends it."
+        )
+        for chunk_size in (1, 7, len(text)):
+            with self.subTest(trailing=True, chunk_size=chunk_size):
+                parser = FunctionCallParser(self.tools, "granite_toolcall_parser")
+                text_parts = []
+                calls = []
+                for offset in range(0, len(text), chunk_size):
+                    chunk_text, chunk_calls = parser.parse_stream_chunk(
+                        text[offset : offset + chunk_size]
+                    )
+                    if chunk_text:
+                        text_parts.append(chunk_text)
+                    calls.extend(chunk_calls)
+                end_text, end_calls = parser.parse_stream_end()
+                if end_text:
+                    text_parts.append(end_text)
+                calls.extend(end_calls)
+                self.assertEqual("".join(text_parts), "Then </function> ends it.")
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in calls)),
+                    {"city": "Paris"},
+                )
+
+        truncated = "<tool_call><function=get_weather><parameter=city>Par"
+        parser = FunctionCallParser(self.tools, "granite_toolcall_parser")
+        chunk_text, _ = parser.parse_stream_chunk(truncated)
+        end_text, _ = parser.parse_stream_end()
+        self.assertEqual(chunk_text + end_text, "")
+
 
 if __name__ == "__main__":
     import unittest
