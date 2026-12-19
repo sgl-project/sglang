@@ -1100,6 +1100,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_call_constraint=(
                 processed_messages.tool_call_constraint if processed_messages else None
             ),
+            tool_call_constraint_covers_answer=(
+                processed_messages is not None
+                and processed_messages.tool_call_constraint_covers_answer
+            ),
         )
         if processed_messages is not None:
             set_request_reasoning_end_token_ids(
@@ -1284,7 +1288,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             chat_request,
             is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
+            answer_json_schema=request._json_schema_from_text_format(request.text),
         )
+        request._answer_or_tools_constrained = chat_request._answer_or_tools_constrained
         # ``_process_messages`` merges server defaults into the temporary Chat
         # request before rendering. Response parsing happens later from the
         # original request, so carry over the exact template kwargs that selected
@@ -1776,6 +1782,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                answer_or_tools=request._answer_or_tools_constrained,
+                strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
@@ -1791,6 +1799,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     raise
                 except Exception as e:
                     logger.error("Tool call parsing error: %s", e)
+            elif request._answer_or_tools_constrained and should_try_native:
+                content = parser.strip_answer_outer_markers(content)
 
         if (
             content
@@ -3307,6 +3317,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                answer_or_tools=request._answer_or_tools_constrained,
+                strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
         reasoning_parser_obj: Optional[ReasoningParser] = None
         if token_stream is None and self.reasoning_parser:
