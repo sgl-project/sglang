@@ -258,11 +258,15 @@ def _get_sm_count(device: torch.device) -> int:
     return props.multi_processor_count
 
 
-def calc_rows_per_block(M: int, device: torch.device) -> int:
+def _rows_per_block_is_fixed() -> bool:
     # Use a constant value when the row count must not affect kernel numerics.
-    if is_batch_invariant_mode_enabled() or check_cuda_graph_backend(
+    return is_batch_invariant_mode_enabled() or check_cuda_graph_backend(
         Phase.PREFILL, Backend.TC_PIECEWISE
-    ):
+    )
+
+
+def calc_rows_per_block(M: int, device: torch.device) -> int:
+    if _rows_per_block_is_fixed():
         return MAX_ROWS_PER_BLOCK
     sm_count = _get_sm_count(device)
     rows_per_block = next_power_of_2(cdiv(M, 2 * sm_count))
@@ -354,37 +358,68 @@ def _layer_norm_fwd(
         if x.device.type == "xpu" and torch.compiler.is_compiling()
         else device_context(x.device)
     )
+    args = (
+        x,
+        out,
+        weight,
+        bias,
+        z,
+        mean,
+        rstd,
+        x.stride(0),
+        out.stride(0),
+        z.stride(0) if z is not None and not z_is_3d else 0,
+        z.stride(0) if z_is_3d else 0,
+        z.stride(1) if z_is_3d else 0,
+        M,
+        group_size,
+        eps,
+    )
+    kwargs = {
+        "BLOCK_N": BLOCK_N,
+        "ROWS_PER_BLOCK": rows_per_block,
+        "HAS_BIAS": bias is not None,
+        "HAS_Z": z is not None,
+        "Z_IS_3D": z_is_3d,
+        "Z_HEADS": z.shape[1] if z_is_3d else 1,
+        "NORM_BEFORE_GATE": norm_before_gate,
+        "IS_RMS_NORM": is_rms_norm,
+        "num_warps": num_warps,
+        "ACTIVATION": activation,
+        **pdl_kwargs,
+        **quant,
+    }
     with device_ctx:
-        _layer_norm_fwd_1pass_kernel[grid](
-            x,
-            out,
-            weight,
-            bias,
-            z,
-            mean,
-            rstd,
-            x.stride(0),
-            out.stride(0),
-            z.stride(0) if z is not None and not z_is_3d else 0,
-            z.stride(0) if z_is_3d else 0,
-            z.stride(1) if z_is_3d else 0,
-            M,
-            group_size,
-            eps,
-            BLOCK_N=BLOCK_N,
-            ROWS_PER_BLOCK=rows_per_block,
-            HAS_BIAS=bias is not None,
-            HAS_Z=z is not None,
-            Z_IS_3D=z_is_3d,
-            Z_HEADS=z.shape[1] if z_is_3d else 1,
-            NORM_BEFORE_GATE=norm_before_gate,
-            IS_RMS_NORM=is_rms_norm,
-            num_warps=num_warps,
-            ACTIVATION=activation,
-            **pdl_kwargs,
-            **quant,
-        )
+        kernel = _layer_norm_fwd_1pass_kernel[grid](*args, **kwargs)
+        if (
+            not torch.compiler.is_compiling()
+            and not quant_heads
+            and kernel not in _kernels_with_every_level
+        ):
+            _compile_every_level(kernel, args, kwargs)
     return ((q, s) if quant_heads else out), mean, rstd
+
+
+# Compiled variants of _layer_norm_fwd_1pass_kernel whose ROWS_PER_BLOCK levels
+# are all compiled and loaded.
+_kernels_with_every_level = set()
+
+
+def _compile_every_level(kernel, args, kwargs):
+    # ROWS_PER_BLOCK follows the row count, so e.g. a long prefill after the short
+    # warm-up prefill would compile and load another level while serving.
+    _kernels_with_every_level.add(kernel)
+    if _rows_per_block_is_fixed():
+        return
+    level = 1
+    while level <= MAX_ROWS_PER_BLOCK:
+        compiled = _layer_norm_fwd_1pass_kernel.warmup(
+            *args, grid=(1,), **{**kwargs, "ROWS_PER_BLOCK": level}
+        )
+        if compiled is not None:  # None under TRITON_INTERPRET or a jit_cache_hook
+            compiled._init_handles()
+        _kernels_with_every_level.add(compiled)
+        level *= 2
 
 
 if _is_npu:
