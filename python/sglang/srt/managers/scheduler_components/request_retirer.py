@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
 from sglang.srt.managers.utils import make_abort_req
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
-    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
@@ -121,6 +121,24 @@ class RequestRetirer:
         """Free a retracted request's memory without a checkpoint and reset it
         for re-admission; return whether it can resume. Also evicts tree cache
         for `evict_for_req_count` requests' next decode steps."""
+        self._prepare_retraction(req)
+        action = self._retraction_action(req, offload_kv=offload_kv)
+        self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
+        if action is RetractionAction.RESTART_GENERATION:
+            req.discard_unsent_output()
+        req.reset_for_retract()
+        return action is not RetractionAction.ABORT
+
+    def retract_to_abort(
+        self, req: Req, *, reason: FINISH_ABORT, evict_for_req_count: int
+    ) -> None:
+        # The caller sends the abort after filtering the batch. No backup is needed.
+        req.request_finish(reason)
+        self._prepare_retraction(req)
+        self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
+        req.reset_for_retract()
+
+    def _prepare_retraction(self, req: Req) -> None:
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.
@@ -134,29 +152,32 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
-        # PD decode backs the KV up to host to restore it without recompute; a caller
-        # that will rebootstrap passes offload_kv=False to skip the copy.
-        if get_disagg().disaggregation_mode != "decode":
-            resumable = req.resumable_by_reprefill
-        elif offload_kv:
+    def _retraction_action(self, req: Req, *, offload_kv: bool) -> RetractionAction:
+        disagg = get_disagg()
+        if disagg.disaggregation_mode != "decode":
+            return req.reprefill_action()
+
+        # Both snapshot restore and rebootstrap need the last output as the
+        # pending decode input. A pause skips the copy and can only rebootstrap.
+        if offload_kv:
             resumable = backup_kv_cache(
                 req,
                 self.tree_cache,
                 self.tree_cache.req_to_token_pool,
                 self.tree_cache.token_to_kv_pool_allocator,
-                get_disagg().disaggregation_decode_retraction_backup,
+                disagg.disaggregation_decode_retraction_backup,
             )
         else:
             resumable = req.resumable_by_rebootstrap
+        return RetractionAction.KEEP_OUTPUT if resumable else RetractionAction.ABORT
+
+    def _release_for_retraction(self, req: Req, *, evict_for_req_count: int) -> None:
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
-
-        req.reset_for_retract()
-        return resumable
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
         """Abort a retracted request that will not be requeued. Not finished in place:

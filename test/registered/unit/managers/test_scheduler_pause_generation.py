@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 from weakref import WeakKeyDictionary
 
+import numpy as np
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -13,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.beam_search.batch_tail import append_beam_tail
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
@@ -34,6 +36,9 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightSteps,
 )
+from sglang.srt.managers.scheduler_components.logprob_result_processor import (
+    SchedulerLogprobResultProcessor,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -50,6 +55,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils.weight_versions import record_weight_version_events
 from sglang.test.scheduler_test_utils import (
     idle_sampling_params_pool,
 )
@@ -448,6 +454,120 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(list(scheduler.waiting_queue), [unstaged])
         self.assertEqual(list(held), [running, staged])
 
+    def test_embedded_decode_keeps_snapshot_length_and_pending_token(self):
+        """Restoring an embedded prompt needs every saved KV row and the next input."""
+        get_context().override(
+            "test",
+            disaggregation_mode="decode",
+            disaggregation_decode_retraction_backup="cpu_tensor",
+        )
+        retirer = _retirer()
+        tree = retirer.tree_cache
+        tree.supports_prefix_sharing.return_value = False
+        pool = tree.req_to_token_pool
+        pool.req_to_token = torch.arange(16).view(2, 8)
+        allocator = tree.token_to_kv_pool_allocator
+        allocator.state = None
+        allocator.cpu_retraction_draft_pools = ()
+        allocator.cpu_retraction_draft_owns_state = ()
+        allocator.get_cpu_copy.side_effect = lambda indices, **kw: indices.clone()
+        for sent in (0, 1):
+            with self.subTest(sent=sent):
+                req = self._make_req("decode")
+                req.input_embeds = [[0.0]] * 3
+                req.output_ids.extend([7, 8, 9])
+                req.send_token_offset = sent
+                record_weight_version_events([req], "v1")
+                req.ignored_stop_token_len = 2
+                req.kv.req_pool_idx = 0
+                with patch(
+                    "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+                    side_effect=lambda r, *args, **kwargs: setattr(
+                        r.kv, "req_pool_idx", None
+                    ),
+                ):
+                    self.assertTrue(
+                        retirer.retract(req, evict_for_req_count=0, offload_kv=True)
+                    )
+                req.kv.req_pool_idx = 1
+                req.load_kv_cache(pool, allocator)
+                saved, restored = allocator.load_cpu_copy.call_args.args
+                self.assertEqual(saved.tolist(), list(range(5)))
+                self.assertEqual(restored.tolist(), list(range(8, 13)))
+                self.assertEqual(list(req.output_ids), [7, 8, 9])
+                self.assertEqual(req.send_token_offset, sent)
+                self.assertEqual(req.weight_version_events[0].num_output_tokens, 3)
+                self.assertEqual(req.ignored_stop_token_len, 2)
+                self.assertIsNone(req.kv.retraction_backup)
+
+    def test_embedded_restart_drops_the_discarded_samples_logprobs(self):
+        """A fresh generation must never return logprobs from before retraction."""
+        req = Req(
+            "restart",
+            "",
+            array("q", [1, 2, 3]),
+            SamplingParams(),
+            input_embeds=[[0.0]] * 3,
+            return_logprob=True,
+            return_sampling_mask=True,
+            top_logprobs_num=1,
+            token_ids_logprob=[5],
+        )
+        req.init_next_round_input()
+        req.logprob.input_token_logprobs_idx = [1, 2, 3]
+        for token in (11, 21, 22):
+            req.output_ids.append(token)
+            SchedulerLogprobResultProcessor.append_output_token_logprobs(
+                req,
+                token,
+                -token / 100,
+                top_logprobs_idx=[[token]],
+                top_logprobs_val=[[-token / 100]],
+                token_ids_logprobs_idx=[[5]],
+                token_ids_logprobs_val=[[-token / 10]],
+            )
+            req.sampling_mask_rows.append(
+                np.array([token], dtype=np.int32),
+                np.array([-token / 100], dtype=np.float32),
+            )
+            if token == 11:
+                req.ignored_stop_token_len = 1
+                record_weight_version_events([req], "v1")
+                self.assertEqual(
+                    retract_all(reqs=[req], request_retirer=_retirer()), []
+                )
+                req.init_next_round_input()
+        self.assertEqual(list(req.output_ids), [21, 22])
+        self.assertEqual(req.sampling_mask_rows.view().token_ids.tolist(), [21, 22])
+        self.assertEqual(req.weight_version_events, [])
+        self.assertIsNone(req.ignored_stop_token_len)
+        self.assertEqual(req.logprob.output_token_logprobs_idx, [21, 22])
+        self.assertEqual(req.logprob.output_token_logprobs_val, [-0.21, -0.22])
+        self.assertEqual(req.logprob.output_top_logprobs_idx, [[21], [22]])
+        self.assertEqual(req.logprob.output_top_logprobs_val, [[-0.21], [-0.22]])
+        self.assertEqual(req.logprob.output_token_ids_logprobs_idx, [[5], [5]])
+        self.assertEqual(req.logprob.output_token_ids_logprobs_val, [[-2.1], [-2.2]])
+        self.assertEqual(req.logprob.input_token_logprobs_idx, [1, 2, 3])
+
+    def test_embedded_restart_rewinds_reasoning_on_each_attempt(self):
+        """A long discarded prefix cannot seed the next attempt's grammar or stop counter."""
+        req = Req("reason", "", array("q", [1]), SamplingParams(), input_embeds=[[0.0]])
+        req.grammar = ReasonerGrammarObject(grammar=None, think_end_ids=[8, 9])
+        req.grammar.maybe_init_reasoning(True)
+        for _ in range(2):
+            req.init_next_round_input()
+            tokens = [7] * 201 + [8]
+            req.output_ids.extend(tokens)
+            for token in tokens:
+                req.grammar.accept_token(token)
+            req.update_reasoning_tokens(tokens, [8, 9])
+            self.assertEqual(retract_all(reqs=[req], request_retirer=_retirer()), [])
+            self.assertIsNone(req.grammar.current_token)
+            self.assertEqual(req.grammar.tokens_in_think, 0)
+            self.assertEqual(req.reasoning_tokens, 0)
+        req.update_reasoning_tokens([9, 7], [8, 9])
+        self.assertEqual(req.reasoning_tokens, 2)
+
     def test_retract_aborts_requests_the_recompute_cannot_rebuild(self):
         for decode in (False, True):
             with self.subTest(decode=decode):
@@ -467,6 +587,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                     retirer.abort_retracted(req, reason=req.to_finish)
 
                 self.assertEqual(reqs_to_abort, [sent, unsent] if decode else [sent])
+                self.assertEqual(list(plain.output_ids), [7])
+                self.assertEqual(list(sent.output_ids), [7])
+                self.assertEqual(list(unsent.output_ids), [7] if decode else [])
                 aborted = [c.args[1] for c in retirer.send_abort_output.call_args_list]
                 # An aborted request drops its cache-side state like a queued one.
                 finished = [c.args[0] for c in retirer.tree_cache.finish.call_args_list]
