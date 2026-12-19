@@ -168,6 +168,37 @@ def test_experts_with_no_rows_are_skipped(masked):
     )
 
 
+def test_silu_and_mul_masked_post_per_tensor_quant_per_expert_scale():
+    """Per-expert static scales [E] (including non-contiguous) must index by expert_id."""
+    from sglang.kernels.ops.moe.ep_moe_kernels import (
+        silu_and_mul_masked_post_per_tensor_quant_fwd,
+    )
+
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("Triton float8_e4m3fn requires SM89+")
+
+    num_experts, max_tokens, inner_dim = 4, 8, 256
+    torch.manual_seed(0)
+    x = torch.randn((num_experts, max_tokens, 2 * inner_dim), dtype=torch.bfloat16, device=dev)
+    masked_m = torch.tensor([8, 6, 4, 2], dtype=torch.int32, device=dev)
+    scales_full = torch.tensor([0.5, 99.0, 2.0, 99.0, 4.0, 99.0, 8.0, 99.0], dtype=torch.float32, device=dev)
+    per_expert_scale = scales_full[::2]  # non-contiguous stride=2, shape [E]
+    singleton_scale = torch.tensor([2.0], dtype=torch.float32, device=dev)
+
+    finfo = torch.finfo(FP8)
+    gate, up = x[..., :inner_dim].float(), x[..., inner_dim:].float()
+    act = gate * torch.sigmoid(gate) * up
+
+    for scale in (per_expert_scale, per_expert_scale.contiguous(), singleton_scale):
+        out = torch.zeros((num_experts, max_tokens, inner_dim), dtype=FP8, device=dev)
+        silu_and_mul_masked_post_per_tensor_quant_fwd(x, out, masked_m, scale)
+        for e in range(num_experts):
+            m = masked_m[e].item()
+            s_e = scale[0].item() if scale.numel() == 1 else scale[e].item()
+            ref = (act[e, :m] / s_e).clamp(-finfo.max, finfo.max).to(FP8)
+            torch.testing.assert_close(out[e, :m].float(), ref.float(), rtol=0.125, atol=0.125)
+
+
 if __name__ == "__main__":
     import sys
 
