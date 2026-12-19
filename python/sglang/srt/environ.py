@@ -1909,6 +1909,9 @@ class Envs:
     # SM103a (GB300) fast JIT MegaGate for decode batches (M<=192, N=384, K=5120, top_k in {6,8}).
     SGLANG_OPT_SM103_FAST_MEGA_GATE = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # SM103 (GB300) FP8xFP4 MegaMoE tuning: expected_m-based BLOCK_M=96 tier and
+    # SIMT dispatch pull for BLOCK_M<=128 (respects explicit DG_MEGA_MOE_* overrides).
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING = EnvBool(True)
 
     # ===================================================================
     # Top-k kernels

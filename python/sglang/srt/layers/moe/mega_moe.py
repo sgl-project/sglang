@@ -53,6 +53,122 @@ _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _device_sm = get_device_sm()
 
+_MEGA_MOE_TILES_ENV = "DG_MEGA_MOE_TILES"
+_MEGA_MOE_SIMT_PULL_ENV = "DG_MEGA_MOE_SIMT_PULL"
+# Topology-invariant SM103 FP8xFP4 tile override covering expected_m in (24, 56.5]
+# where DeepGEMM v0.3.0 stays on BLOCK_M=64 and spills skewed experts into extra blocks.
+_MEGA_MOE_SM103_BM96_MIN_EXPECTED_M = 24.0
+_MEGA_MOE_SM103_BM96_MAX_EXPECTED_M = 56.5
+_MEGA_MOE_SM103_BM96_TILES = "2,96,16,16,128,2"
+_MEGA_MOE_SM103_SIMT_PULL_MAX_BLOCK_M = 128
+_MEGA_MOE_SM103_SIMT_PULL_MAX_HIDDEN = 8192
+
+
+def _mega_moe_sm103_tuning_active(buf) -> bool:
+    return (
+        _device_sm == 103
+        and buf.mma_type == "fp8xfp4"
+        and envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING.get()
+    )
+
+
+def _mega_moe_sm103_tiles_override(
+    buf,
+    num_tokens: int,
+    global_num_tokens: Optional[int],
+) -> Optional[str]:
+    if not _mega_moe_sm103_tuning_active(buf):
+        return None
+    if buf.num_experts <= 0:
+        return None
+    world_size = buf.group.size()
+    if world_size <= 0:
+        return None
+    total_tokens = (
+        global_num_tokens
+        if global_num_tokens is not None
+        else max(num_tokens, 1) * world_size
+    )
+    expected_m = (total_tokens * buf.num_topk) / buf.num_experts
+    if (
+        _MEGA_MOE_SM103_BM96_MIN_EXPECTED_M
+        < expected_m
+        <= _MEGA_MOE_SM103_BM96_MAX_EXPECTED_M
+    ):
+        return _MEGA_MOE_SM103_BM96_TILES
+    return None
+
+
+@contextmanager
+def _mega_moe_sm103_tiles_scope(
+    buf,
+    num_tokens: int,
+    global_num_tokens: Optional[int],
+):
+    # Explicit user DG_MEGA_MOE_TILES (or an outer scope) always wins.
+    if os.environ.get(_MEGA_MOE_TILES_ENV):
+        yield
+        return
+    tiles = _mega_moe_sm103_tiles_override(buf, num_tokens, global_num_tokens)
+    if tiles is None:
+        yield
+        return
+    prev = os.environ.get(_MEGA_MOE_TILES_ENV)
+    os.environ[_MEGA_MOE_TILES_ENV] = tiles
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(_MEGA_MOE_TILES_ENV, None)
+        else:
+            os.environ[_MEGA_MOE_TILES_ENV] = prev
+
+
+@contextmanager
+def _mega_moe_sm103_simt_pull_scope(
+    buf,
+    hidden_size: int,
+    block_m: int,
+):
+    if (
+        not _mega_moe_sm103_tuning_active(buf)
+        or os.environ.get(_MEGA_MOE_SIMT_PULL_ENV)
+        or block_m <= 0
+        or block_m > _MEGA_MOE_SM103_SIMT_PULL_MAX_BLOCK_M
+        or hidden_size <= 0
+        or hidden_size > _MEGA_MOE_SM103_SIMT_PULL_MAX_HIDDEN
+        or hidden_size % 512 != 0
+    ):
+        yield
+        return
+    prev = os.environ.get(_MEGA_MOE_SIMT_PULL_ENV)
+    os.environ[_MEGA_MOE_SIMT_PULL_ENV] = "1"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(_MEGA_MOE_SIMT_PULL_ENV, None)
+        else:
+            os.environ[_MEGA_MOE_SIMT_PULL_ENV] = prev
+
+
+def _get_mega_moe_block_m(
+    deep_gemm,
+    buf,
+    num_tokens: int,
+    global_num_tokens: Optional[int],
+) -> int:
+    with _mega_moe_sm103_tiles_scope(buf, num_tokens, global_num_tokens):
+        return deep_gemm.get_block_m_for_mega_moe(
+            num_ranks=buf.group.size(),
+            num_experts=buf.num_experts,
+            num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
+            num_tokens=num_tokens,
+            num_topk=buf.num_topk,
+            mma_type=buf.mma_type,
+            global_num_tokens=global_num_tokens,
+        )
+
 
 def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
     # DeepGEMM MegaMoE has no ROCm kernels: megamoe on ROCm is aiter MegaMoEv2.
@@ -514,14 +630,11 @@ def mega_moe_input_target(
     routed_sf = buf.x_sf[:num_tokens]
     if not routed_sf.is_contiguous():
         return None
-    shared_block_m = deep_gemm.get_block_m_for_mega_moe(
-        num_ranks=buf.group.size(),
-        num_experts=buf.num_experts,
-        num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
-        num_tokens=num_tokens,
-        num_topk=buf.num_topk,
-        mma_type=buf.mma_type,
-        global_num_tokens=_mega_moe_global_tokens_hint(buf),
+    shared_block_m = _get_mega_moe_block_m(
+        deep_gemm,
+        buf,
+        num_tokens,
+        _mega_moe_global_tokens_hint(buf),
     )
     return MegaMoeInput(
         buf,
@@ -804,16 +917,12 @@ def run_mega_routed_experts(
     else:
         shared_block_m = 0
         if shared_l1_weights is not None:
-            shared_block_m = deep_gemm.get_block_m_for_mega_moe(
-                num_ranks=buf.group.size(),
-                num_experts=buf.num_experts,
-                # DeepGEMM rounds the requested capacity up for its buffer.
-                num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
-                # Match the non-null output allocation passed to DeepGEMM.
-                num_tokens=max(num_tokens, 1),
-                num_topk=buf.num_topk,
-                mma_type=buf.mma_type,
-                global_num_tokens=global_num_tokens,
+            # Match the non-null output allocation passed to DeepGEMM.
+            shared_block_m = _get_mega_moe_block_m(
+                deep_gemm,
+                buf,
+                max(num_tokens, 1),
+                global_num_tokens,
             )
         if not (
             routing_in_buffer
@@ -851,12 +960,34 @@ def run_mega_routed_experts(
 
     # Allocate at least one row so y has a non-null CUDA data_ptr;
     # the DeepGEMM tvm-ffi binding rejects nullptr in convert_to_torch_tensor().
+    dispatch_num_tokens = max(num_tokens, 1)
     y = torch.empty(
-        (max(num_tokens, 1), hidden_size),
+        (dispatch_num_tokens, hidden_size),
         dtype=output_dtype,
         device=hidden_states.device,
     )
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms):
+    resolved_block_m = 0
+    if (
+        _mega_moe_sm103_tuning_active(buf)
+        and not os.environ.get(_MEGA_MOE_SIMT_PULL_ENV)
+        and 0 < hidden_size <= _MEGA_MOE_SM103_SIMT_PULL_MAX_HIDDEN
+        and hidden_size % 512 == 0
+    ):
+        resolved_block_m = (
+            shared_block_m
+            if (mma_type not in ("nvfp4xnvfp4", "mxf4xmxf4") and shared_block_m > 0)
+            else _get_mega_moe_block_m(
+                deep_gemm,
+                buf,
+                dispatch_num_tokens,
+                global_num_tokens,
+            )
+        )
+    with (
+        _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms),
+        _mega_moe_sm103_tiles_scope(buf, dispatch_num_tokens, global_num_tokens),
+        _mega_moe_sm103_simt_pull_scope(buf, hidden_size, resolved_block_m),
+    ):
         deep_gemm.fp8_fp4_mega_moe(
             y,
             experts.mega_l1_weights,

@@ -738,6 +738,213 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 self.assertEqual(mega_moe.mega_moe_uses_fp8_combine(), expected)
         mega_moe.mega_moe_uses_fp8_combine.cache_clear()
 
+    def test_sm103_tuning_expected_m_tile_boundaries_and_simt_pull(self):
+        import os
+
+        def make_buf(world: int, num_experts: int, num_topk: int, mma_type: str = "fp8xfp4"):
+            return SimpleNamespace(
+                group=SimpleNamespace(size=lambda: world),
+                num_experts=num_experts,
+                num_max_tokens_per_rank=1024,
+                num_topk=num_topk,
+                mma_type=mma_type,
+                x=torch.empty((1024, 5120), dtype=torch.float8_e4m3fn),
+                x_sf=torch.empty((1024, 40), dtype=torch.int32),
+                topk_idx=torch.empty((1024, num_topk), dtype=torch.int32),
+                topk_weights=torch.empty((1024, num_topk), dtype=torch.float32),
+                shared_l1_acts_sf=torch.empty((1024, 40), dtype=torch.int32),
+            )
+
+        # (world, num_experts, top_k, num_tokens, global_num_tokens, expected_tiles, mock_bm, expected_simt)
+        cases = [
+            # DEP4 target (E=384, k=6): M=288 (exp=18) -> default BM=64 + SIMT=1
+            (4, 384, 6, 288, None, None, 64, "1"),
+            # DEP4 target boundary exp=24.0 (M=384) -> strictly >24, stays default
+            (4, 384, 6, 384, None, None, 64, "1"),
+            # DEP4 target M=768 (exp=48.0) -> BM=96 + SIMT=1
+            (4, 384, 6, 768, None, "2,96,16,16,128,2", 96, "1"),
+            # DEP4 target M=960 (exp=60.0) -> default BM=128 + SIMT=1
+            (4, 384, 6, 960, None, None, 128, "1"),
+            # DEP4 draft (E=128, k=3): M=288 (exp=27.0) -> BM=96 + SIMT=1
+            (4, 128, 3, 288, None, "2,96,16,16,128,2", 96, "1"),
+            # DEP16 (E=384, k=6): M=192 (exp=48.0) -> BM=96 + SIMT=1
+            (16, 384, 6, 192, None, "2,96,16,16,128,2", 96, "1"),
+            # DEP16 M=768 (exp=192.0) -> default BM=240, SIMT not set
+            (16, 384, 6, 768, None, None, 240, None),
+            # DEP32 (E=384, k=6): M=96 (exp=48.0) -> BM=96 + SIMT=1
+            (32, 384, 6, 96, None, "2,96,16,16,128,2", 96, "1"),
+            # Collective global_num_tokens on idle rank (num_tokens=0, global=3072 -> exp=48)
+            (4, 384, 6, 0, 3072, "2,96,16,16,128,2", 96, "1"),
+        ]
+
+        experts = SimpleNamespace(
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            w13_weight=torch.empty((1,), dtype=torch.int8),
+            mega_l1_weights=(torch.empty(1), torch.empty(1)),
+            mega_l2_weights=(torch.empty(1), torch.empty(1)),
+        )
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("DG_MEGA_MOE_TILES", "DG_MEGA_MOE_SIMT_PULL")
+        }
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(mega_moe, "_device_sm", 103),
+            patch.object(
+                mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING,
+                "get",
+                return_value=True,
+            ),
+            patch.object(mega_moe, "mega_moe_pre_dispatch", MagicMock()),
+        ):
+            for world, num_e, topk, num_tok, global_tok, exp_tiles, mock_bm, exp_simt in cases:
+                buf = make_buf(world, num_e, topk)
+                seen_bm_tiles = []
+                seen_call_env = []
+
+                def fake_get_bm(**kwargs):
+                    seen_bm_tiles.append(os.environ.get("DG_MEGA_MOE_TILES"))
+                    return mock_bm
+
+                def fake_mega_moe(*args, **kwargs):
+                    seen_call_env.append(
+                        (
+                            os.environ.get("DG_MEGA_MOE_TILES"),
+                            os.environ.get("DG_MEGA_MOE_SIMT_PULL"),
+                        )
+                    )
+
+                self.deep_gemm.get_block_m_for_mega_moe = MagicMock(side_effect=fake_get_bm)
+                self.deep_gemm.fp8_fp4_mega_moe = MagicMock(side_effect=fake_mega_moe)
+
+                with patch.object(
+                    mega_moe, "_mega_moe_global_tokens_hint", return_value=global_tok
+                ):
+                    mega_moe.run_mega_routed_experts(
+                        experts,
+                        torch.zeros((num_tok, 5120), dtype=torch.bfloat16),
+                        torch.zeros((num_tok, topk), dtype=torch.int32) if num_tok > 0 else None,
+                        torch.ones((num_tok, topk), dtype=torch.float32) if num_tok > 0 else None,
+                        hidden_size=5120,
+                        intermediate_size=2304,
+                        top_k=topk,
+                        num_tokens=num_tok,
+                        num_shared_experts=1,
+                        shared_l1_weights=(torch.empty(1), torch.empty(1)),
+                        shared_l2_weights=(torch.empty(1), torch.empty(1)),
+                        buf=buf,
+                    )
+
+                self.assertEqual(seen_bm_tiles, [exp_tiles])
+                self.assertEqual(seen_call_env, [(exp_tiles, exp_simt)])
+                self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)
+                self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
+    def test_sm103_tuning_respects_overrides_guards_and_exception_cleanup(self):
+        import os
+
+        buf = SimpleNamespace(
+            group=SimpleNamespace(size=lambda: 4),
+            num_experts=384,
+            num_max_tokens_per_rank=1024,
+            num_topk=6,
+            mma_type="fp8xfp4",
+        )
+        # Explicit user env vars always win.
+        with (
+            patch.dict(
+                os.environ,
+                {"DG_MEGA_MOE_TILES": "2,128,32,32,128,2", "DG_MEGA_MOE_SIMT_PULL": "0"},
+                clear=False,
+            ),
+            patch.object(mega_moe, "_device_sm", 103),
+            patch.object(
+                mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING,
+                "get",
+                return_value=True,
+            ),
+        ):
+            with (
+                mega_moe._mega_moe_sm103_tiles_scope(buf, 768, None),
+                mega_moe._mega_moe_sm103_simt_pull_scope(buf, 5120, 96),
+            ):
+                self.assertEqual(os.environ.get("DG_MEGA_MOE_TILES"), "2,128,32,32,128,2")
+                self.assertEqual(os.environ.get("DG_MEGA_MOE_SIMT_PULL"), "0")
+
+        # Non-SM103, disabled env var, non-fp8xfp4, and invalid hidden stay untouched.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("DG_MEGA_MOE_TILES", "DG_MEGA_MOE_SIMT_PULL")
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            with patch.object(mega_moe, "_device_sm", 100):
+                with (
+                    mega_moe._mega_moe_sm103_tiles_scope(buf, 768, None),
+                    mega_moe._mega_moe_sm103_simt_pull_scope(buf, 5120, 96),
+                ):
+                    self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)
+                    self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
+            with (
+                patch.object(mega_moe, "_device_sm", 103),
+                patch.object(
+                    mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING,
+                    "get",
+                    return_value=False,
+                ),
+            ):
+                with (
+                    mega_moe._mega_moe_sm103_tiles_scope(buf, 768, None),
+                    mega_moe._mega_moe_sm103_simt_pull_scope(buf, 5120, 96),
+                ):
+                    self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)
+                    self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
+            nvfp4_buf = SimpleNamespace(
+                group=SimpleNamespace(size=lambda: 4),
+                num_experts=384,
+                num_max_tokens_per_rank=1024,
+                num_topk=6,
+                mma_type="nvfp4xnvfp4",
+            )
+            with (
+                patch.object(mega_moe, "_device_sm", 103),
+                patch.object(
+                    mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING,
+                    "get",
+                    return_value=True,
+                ),
+            ):
+                with (
+                    mega_moe._mega_moe_sm103_tiles_scope(nvfp4_buf, 768, None),
+                    mega_moe._mega_moe_sm103_simt_pull_scope(nvfp4_buf, 5120, 96),
+                ):
+                    self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)
+                    self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
+                # Invalid hidden size (>8192 or not %512) skips SIMT pull.
+                with mega_moe._mega_moe_sm103_simt_pull_scope(buf, 128, 64):
+                    self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+                with mega_moe._mega_moe_sm103_simt_pull_scope(buf, 8704, 64):
+                    self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
+                # Exception restores os.environ cleanly.
+                with self.assertRaises(RuntimeError):
+                    with (
+                        mega_moe._mega_moe_sm103_tiles_scope(buf, 768, None),
+                        mega_moe._mega_moe_sm103_simt_pull_scope(buf, 5120, 96),
+                    ):
+                        self.assertEqual(os.environ.get("DG_MEGA_MOE_TILES"), "2,96,16,16,128,2")
+                        self.assertEqual(os.environ.get("DG_MEGA_MOE_SIMT_PULL"), "1")
+                        raise RuntimeError("boom")
+                self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)
+                self.assertNotIn("DG_MEGA_MOE_SIMT_PULL", os.environ)
+
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):
             return mega_moe._get_mega_moe_symm_buffer(
