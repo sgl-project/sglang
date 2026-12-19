@@ -632,6 +632,7 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
         for filters, expected in (
             ({"top_p": 0.8}, {0, 1}),
             ({"min_p": 0.2}, {0, 1}),
+            ({"top_p": 0.8, "min_p": 0.05}, {0, 1}),
             ({"top_p": 0.8, "min_p": 0.5}, {0}),
         ):
             with self.subTest(filters=filters):
