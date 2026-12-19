@@ -27,18 +27,19 @@ class InternlmDetector(BaseFormatDetector):
 
     Format Structure:
     ```
-    text<|action_start|> <|plugin|>
+    text<|action_start|><|plugin|>
     {json}<|action_end|>
     ```
 
     Examples:
     ```
-    What's the weather like?<|action_start|> <|plugin|>
+    What's the weather like?<|action_start|><|plugin|>
     {"name": "get_weather", "parameters": {"location": "Tokyo"}}<|action_end|>
     ```
 
     Key Components:
-    - Tool Call Start: `<|action_start|> <|plugin|>`
+    - Tool Call Start: `<|action_start|><|plugin|>`, optionally with whitespace
+      between the two tokens
     - Tool Call End: `<|action_end|>`
     - Arguments: JSON object with `name` and `parameters`/`arguments`
     - Supports multiple sequential tool calls in both streaming and non-streaming modes
@@ -47,13 +48,22 @@ class InternlmDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
-        self.bot_token = "<|action_start|> <|plugin|>"
+        self.bot_token = "<|action_start|><|plugin|>"
         self.eot_token = "<|action_end|>"
+        # Some detokenizers put a space between the two special tokens.
+        self.bot_token_regex = re.compile(r"<\|action_start\|>\s*<\|plugin\|>")
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains an InternLM format tool call."""
-        has_call = self.bot_token in text
-        return has_call
+        return self.bot_token_regex.search(text) is not None
+
+    def _ends_with_partial_bot_token(self, text: str) -> bool:
+        """Check if text ends with a prefix of either form of the start marker."""
+        action_start, plugin = "<|action_start|>", "<|plugin|>"
+        idx = text.rfind(action_start)
+        if idx != -1 and plugin.startswith(text[idx + len(action_start) :].lstrip()):
+            return True
+        return self._ends_with_partial_token(text, action_start) > 0
 
     def get_arguments(self, obj):
         """Extract arguments from object, supporting both 'parameters' and 'arguments' keys."""
@@ -67,7 +77,7 @@ class InternlmDetector(BaseFormatDetector):
         """
         One-time parsing: Detects and parses tool calls in the provided text.
         Supports multiple tool calls in the format:
-        <|action_start|> <|plugin|>\n{JSON}<|action_end|>
+        <|action_start|><|plugin|>\n{JSON}<|action_end|>
 
         :param text: The complete text to parse.
         :param tools: List of available tools.
@@ -75,17 +85,17 @@ class InternlmDetector(BaseFormatDetector):
         """
 
         # Find the first occurrence of tool call marker to extract normal text
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
+        match = self.bot_token_regex.search(text)
+        normal_text = text[: match.start()].strip() if match else text
 
-        if self.bot_token not in text:
+        if not match:
             logger.warning("[InternLM Tool Call] No tool call markers found in text")
             return StreamingParseResult(normal_text=normal_text, calls=[])
 
         # Use regex to find all tool call blocks
         # Pattern matches: {self.bot_token}{...}{self.eot_token}
         tool_call_pattern = (
-            rf"{re.escape(self.bot_token)}\s*(.*?){re.escape(self.eot_token)}"
+            rf"{self.bot_token_regex.pattern}\s*(.*?){re.escape(self.eot_token)}"
         )
         matches = re.findall(tool_call_pattern, text, re.DOTALL)
 
@@ -161,11 +171,11 @@ class InternlmDetector(BaseFormatDetector):
         current_text = self._buffer
 
         # Check if we don't have a tool call start marker
-        start = current_text.find(self.bot_token)
-        if start == -1:
+        match = self.bot_token_regex.search(current_text)
+        if not match:
             # No tool call marker found
             # Check if buffer could be partial start of bot_token
-            if self._ends_with_partial_token(current_text, self.bot_token):
+            if self._ends_with_partial_bot_token(current_text):
                 # Might be partial start token, keep buffering
                 return StreamingParseResult()
 
@@ -222,9 +232,9 @@ class InternlmDetector(BaseFormatDetector):
 
         # We have bot_token but no eot_token yet - handle partial tool call streaming
         # Extract normal text before the tool call
-        normal_text = current_text[:start]
+        normal_text = current_text[: match.start()]
         # Keep the tool call part in buffer
-        self._buffer = current_text[start:]
+        self._buffer = current_text[match.start() :]
         return StreamingParseResult(normal_text=normal_text)
 
     def structure_info(self) -> _GetInfoFunc:
@@ -232,14 +242,12 @@ class InternlmDetector(BaseFormatDetector):
         Return structure information for constrained generation.
 
         For InternLM format, the structure is:
-        - begin: <|action_start|> <|plugin|>\n
+        - begin: <|action_start|><|plugin|>\n
         - end: <|action_end|>
         - trigger: the begin token
         """
         return lambda name: StructureInfo(
-            begin='<|action_start|> <|plugin|>\n{"name": "'
-            + name
-            + '", "parameters": ',
+            begin='<|action_start|><|plugin|>\n{"name": "' + name + '", "parameters": ',
             end="}<|action_end|>",
-            trigger="<|action_start|> <|plugin|>",
+            trigger="<|action_start|><|plugin|>",
         )
