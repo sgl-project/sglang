@@ -1298,7 +1298,7 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
         for target, count in HookRegistry.hook_counts().items()
         if count > before.get(target, 0)
     )
-    # apply_hooks() skips a patched target, so these hooks would silently not run
+    # apply_hooks() skips a patched target and only logs one it fails to patch
     _refuse(
         [
             f"{target} was patched at plugin load, before {spec.name} hooked it"
@@ -1307,6 +1307,15 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
         ]
     )
     HookRegistry.apply_hooks()
+    applied = HookRegistry.applied_targets()
+    _refuse(
+        [
+            f"{spec.name}'s hooks on {target} did not apply; see 'Failed to apply "
+            "hooks' above"
+            for target in targets
+            if target not in applied
+        ]
+    )
     logger.info(
         "NVIDIA megakernel: %s hooks %d targets before the model is built",
         spec.name,

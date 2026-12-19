@@ -247,11 +247,17 @@ def _register_hooks():
 
 HOOKED = replace(SPEC, register_hooks=_register_hooks)
 UNHOOKED = SPEC
+MISSING_TARGET = replace(
+    SPEC,
+    register_hooks=lambda: HookRegistry.register(
+        f"{MODULE}.Layer.renamed", lambda result, *a, **k: result
+    ),
+)
 
 
 class TestMegakernelHooks(CustomTestCase):
     """A spec's hooks on SGLang's code are registered and applied only with the flag,
-    before the model is built."""
+    before the model is built, and never silently left unapplied."""
 
     def setUp(self):
         module = types.ModuleType(MODULE)
@@ -324,6 +330,10 @@ class TestMegakernelHooks(CustomTestCase):
         HookRegistry.apply_hooks()
         with self.assertRaisesRegex(ValueError, "patched at plugin load"):
             self.install()
+
+    def test_a_hook_that_does_not_apply_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "Layer.renamed did not apply"):
+            self.install(spec="MISSING_TARGET")
 
 
 if __name__ == "__main__":

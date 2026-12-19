@@ -666,7 +666,8 @@ class MuseSpark1xAttention(nn.Module):
         )
         if attn_out is not None:
             return self.output_projection(attn_out)
-        # rows is passed only when set, so a hook may take the first three arguments.
+        # Only the Hopper prefill tail sets rows;
+        # every other call keeps the three-argument form plugin hooks take.
         if rows is None:
             output = self.gated_attention(positions, qkv, forward_batch)
         else:

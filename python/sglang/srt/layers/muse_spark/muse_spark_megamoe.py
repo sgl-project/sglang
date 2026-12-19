@@ -12,8 +12,15 @@ import contextlib
 import functools
 import logging
 import os
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import (
+        MuseSpark1xBf16Experts,
+    )
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 
 logger = logging.getLogger(__name__)
 
@@ -145,10 +152,11 @@ def bind_megamoe_shared_weights(layer, mma_type) -> None:
 
 
 @torch.no_grad()
-def rebind_megamoe_shared_weights(layer) -> None:
+def rebind_megamoe_shared_weights(
+    layer: MuseSpark1xFp4Experts | MuseSpark1xBf16Experts,
+) -> None:
     """Re-alias the MegaMoE weight views after the expert storage moved."""
-    # Only bind_megamoe_shared_weights sets this; layers without MegaMoE lack it.
-    if not getattr(layer, "_megamoe_weights_built", False):
+    if not layer._megamoe_weights_built:
         return
     layer._megamoe_weights_built = False
     bind_megamoe_shared_weights(layer, layer._megamoe_mma_type)

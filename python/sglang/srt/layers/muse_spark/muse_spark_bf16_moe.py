@@ -79,6 +79,17 @@ class TrtllmExpertWindow(msgspec.Struct, frozen=True, kw_only=True):
     local_expert_offset: int
     num_local_experts: int
 
+    def __post_init__(self):
+        # The kernel checks every weight dim except the expert one.
+        rows = min(self.gate_up_proj.shape[0], self.down_proj.shape[0])
+        if rows < self.num_local_experts:
+            raise ValueError(
+                f"An expert window of {self.num_local_experts} experts needs at "
+                f"least that many rows, got gate_up_proj "
+                f"{tuple(self.gate_up_proj.shape)} and down_proj "
+                f"{tuple(self.down_proj.shape)}"
+            )
+
 
 @triton.jit
 def _rows_kernel(
@@ -258,6 +269,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         self._triton_runner_config = None
         self._triton_interleaved = False
         self._direct_weight_update_error = None
+        self._megamoe_weights_built = False
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
