@@ -178,6 +178,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
+    _sim_step_raw = None
+    _sim_seed_buf = None
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
@@ -438,12 +440,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
         )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
-        # The step's simulated correct-draft count, read by the eager and graph accepts.
-        self._simulated_num_correct_drafts = (
-            torch.zeros((1,), dtype=torch.int64, device=self.device)
-            if self._simulate_acc_len > 0
-            else None
-        )
+        # The step's simulated correct-draft count and bonus seed packed contiguously
+        # so a single async H2D copy updates both.
+        if self._simulate_acc_len > 0:
+            self._sim_step_raw: Optional[torch.Tensor] = torch.zeros(
+                (4,), dtype=torch.int32, device=self.device
+            )
+            self._simulated_num_correct_drafts: Optional[torch.Tensor] = (
+                self._sim_step_raw[:2].view(torch.int64)
+            )
+            self._sim_seed_buf: Optional[torch.Tensor] = self._sim_step_raw[2:3]
+        else:
+            self._sim_step_raw = None
+            self._simulated_num_correct_drafts = None
+            self._sim_seed_buf = None
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._sharded_accept = (
@@ -514,6 +524,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 device=self.device,
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+                sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 post_fold=(
                     static_epilogue_supported
@@ -570,6 +581,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            sim_step_raw=self._sim_step_raw,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
             split_accept_group=self._split_accept_group,
