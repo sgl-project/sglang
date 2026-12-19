@@ -15,6 +15,9 @@ ENV = {
     "DEEPEP_HCCL_BUFFSIZE",
     "HCCL_BUFFSIZE",
     "DEEP_USE_MODE",
+    "HCCL_INTRA_PCIE_ENABLE",
+    "HCCL_INTRA_ROCE_ENABLE",
+    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK",
     "DEEPEP_NORMAL_LONG_SEQ_ROUND",
     "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS",
     "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ",
@@ -28,14 +31,20 @@ def clean_environment(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def size(mode="normal", chunk=8192, max_prefill=32768, hidden=4096, topk=8):
+def size(
+    mode="normal", chunk=8192, max_prefill=32768, hidden=4096, topk=8, redundant=0
+):
     with (
         patch.object(deepep_hccl, "max_prefill_buffer_tokens", return_value=chunk),
         patch.object(
             deepep_hccl,
             "get_exec",
             return_value=SimpleNamespace(
-                moe=SimpleNamespace(moe_a2a_backend="deepep", deepep_mode=mode)
+                moe=SimpleNamespace(
+                    moe_a2a_backend="deepep",
+                    deepep_mode=mode,
+                    ep_num_redundant_experts=redundant,
+                )
             ),
         ),
         patch.object(
@@ -53,7 +62,7 @@ def size(mode="normal", chunk=8192, max_prefill=32768, hidden=4096, topk=8):
             "model_config_of",
             return_value=SimpleNamespace(
                 hf_text_config=SimpleNamespace(
-                    hidden_size=hidden, num_experts_per_tok=topk
+                    hidden_size=hidden, num_experts_per_tok=topk, n_routed_experts=128
                 )
             ),
         ),
@@ -61,15 +70,34 @@ def size(mode="normal", chunk=8192, max_prefill=32768, hidden=4096, topk=8):
         return deepep_hccl.get_deepep_hccl_buffer_size(None)
 
 
-@pytest.mark.parametrize("mode", ["normal", "auto"])
+@pytest.mark.parametrize("mode", ["normal", "auto", "low_latency"])
 def test_explicit_override_and_no_process_mutation(monkeypatch, mode):
     # 2 * (106 MiB + 8192 * 3 * 4096 * 8) + 20 MiB = 1768 MiB, aligned to 32 MiB.
-    assert size(mode=mode) == 1792
+    assert size(mode=mode) == (320 if mode == "low_latency" else 1792)
     assert "DEEPEP_HCCL_BUFFSIZE" not in os.environ
     for name in ("DEEPEP_HCCL_BUFFSIZE", "HCCL_BUFFSIZE"):
         with monkeypatch.context() as scoped:
             scoped.setenv(name, "256")
             assert size(mode=mode) is None
+
+
+def test_low_latency_uses_dispatch_capacity_and_ignores_normal_streaming(monkeypatch):
+    monkeypatch.setenv("DEEPEP_NORMAL_LONG_SEQ_ROUND", "invalid")
+    monkeypatch.setenv("SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "256")
+    # 128 physical experts and eight return rows need 576 MiB plus state.
+    assert size(mode="low_latency", chunk=32768) == 608
+    assert size(mode="low_latency", redundant=8) == 640
+    monkeypatch.setenv("HCCL_INTRA_PCIE_ENABLE", "1")
+    monkeypatch.setenv("HCCL_INTRA_ROCE_ENABLE", "0")
+    assert size(mode="low_latency") == 1088
+
+
+def test_auto_covers_larger_decode_window(monkeypatch):
+    assert size(mode="auto", chunk=32) == 320
+    monkeypatch.setenv("SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "0")
+    with pytest.raises(ValueError, match="NUM_MAX_DISPATCH"):
+        size(mode="auto")
+    assert size(mode="normal", chunk=32) == 256
 
 
 def test_token_bound_is_per_round_only_when_both_modes_stream(monkeypatch):
