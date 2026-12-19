@@ -3,7 +3,7 @@
 check and (2) set finished_len so the emitted output is trimmed at the stop, not
 leaking tokens accepted after it. Drives the real `Req.update_finish_state` with
 a fake tokenizer; pure CPU. Each test guards a distinct branch of
-`_locate_str_stop_finished_len` / `_check_str_based_finish`."""
+`_check_str_based_finish`."""
 
 import unittest
 from array import array
@@ -11,6 +11,7 @@ from array import array
 from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -28,6 +29,7 @@ ID_TO_TEXT = {
     63: ".",
     70: "X",
     71: "Y",
+    72: "YX",
 }
 
 # "STOP" (index 3) sits 6 tokens back: outside the old (stop_str_max_len + 1)
@@ -41,6 +43,17 @@ class _FakeTokenizer:
 
     def decode(self, ids):
         return "".join(ID_TO_TEXT[int(i)] for i in ids)
+
+
+class _ByteTokenizer(_FakeTokenizer):
+    def decode(self, ids):
+        token_bytes = {
+            80: b"\xe4\xb8",
+            81: b"\xad",
+            82: b"!",
+            83: b"\xef\xbf\xbd",
+        }
+        return b"".join(token_bytes[int(i)] for i in ids).decode("utf-8", "replace")
 
 
 class _MockTokenizerForNormalize:
@@ -66,11 +79,71 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
     return req
 
 
-class TestStopStrSpeculative(unittest.TestCase):
-    # --- _locate_str_stop_finished_len: loop match / fallback / empty loop / span ---
+class TestStopStrSpeculative(CustomTestCase):
+    def test_incomplete_utf8_does_not_match_replacement_character(self):
+        """A temporary replacement character must not hide a later stop."""
+        for ids in ([80, 81, 82], [80, 81, 82, 83]):
+            with self.subTest(ids=ids):
+                req = _make_req(ids, stop=["\ufffd", "!"])
+                req.tokenizer = _ByteTokenizer()
+                req.update_finish_state(new_accepted_len=len(ids))
+                self.assertEqual(req.finished_reason.matched, "!")
+                self.assertEqual(req.finished_len, 3)
+
+    def test_real_replacement_character_still_matches(self):
+        req = _make_req([83, 82], stop=["\ufffd", "!"])
+        req.tokenizer = _ByteTokenizer()
+        req.update_finish_state(new_accepted_len=2)
+        self.assertEqual(req.finished_reason.matched, "\ufffd")
+        self.assertEqual(req.finished_len, 1)
+
+    def test_stop_miss_does_not_decode_prefixes(self):
+        class CountingTokenizer(_FakeTokenizer):
+            def __init__(self):
+                self.decode_count = 0
+
+            def decode(self, ids):
+                self.decode_count += 1
+                return super().decode(ids)
+
+        req = _make_req([10, 11, 12, 20, 21, 22], stop=["STOP"])
+        req.tokenizer = CountingTokenizer()
+        req.update_finish_state(new_accepted_len=6)
+        self.assertFalse(req.finished())
+        self.assertEqual(req.tokenizer.decode_count, 1)
+
+    def test_multiple_stop_strings_use_first_accepted_match(self):
+        """A later configured stop must not hide an earlier stop in a spec chunk."""
+        for stops in (["X", "Y"], ["Y", "X"]):
+            with self.subTest(stops=stops):
+                req = _make_req([71, 10, 70, 11], stop=stops)
+                req.update_finish_state(new_accepted_len=4)
+                self.assertEqual(req.finished_reason.matched, "Y")
+                self.assertEqual(req.finished_len, 1)
+                self.assertEqual(list(req.output_ids_through_stop), [71])
+
+    def test_multiple_stop_strings_in_one_token(self):
+        """Within one token the leftmost stop wins, regardless of list order."""
+        req = _make_req([72], stop=["X", "Y"])
+        req.update_finish_state()
+        self.assertEqual(req.finished_reason.matched, "Y")
+        self.assertEqual(req.finished_len, 1)
+
+    def test_stop_first_completed_across_tokens(self):
+        """A later-starting stop may complete before an overlapping longer stop."""
+        req = _make_req([70, 71, 10, 11], stop=["XYk", "Y"])
+        req.update_finish_state(new_accepted_len=4)
+        self.assertEqual(req.finished_reason.matched, "Y")
+        self.assertEqual(req.finished_len, 2)
+
+    def test_multiple_stops_with_match_spanning_steps(self):
+        """A stop spanning the previous and current steps beats a later stop."""
+        req = _make_req([70, 71, 10, 11], stop=["k", "XY"])
+        req.update_finish_state(new_accepted_len=3)
+        self.assertEqual(req.finished_reason.matched, "XY")
+        self.assertEqual(req.finished_len, 2)
+
     def test_stop_str_midchunk(self):
-        # Loop match: "STOP" (index 3) finishes; finished_len lands just past it,
-        # so the 5 trailing tokens are dropped.
         req = _make_req(MIDCHUNK, stop=["STOP"])
         req.update_finish_state(new_accepted_len=6)
         self.assertTrue(req.finished())
@@ -90,16 +163,12 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_len, 3)
 
     def test_stop_str_at_chunk_end_uses_full_len(self):
-        # Stop is the last token -> loop never matches before the full window ->
-        # fallback returns len(output_ids).
         req = _make_req([10, 11, 12, 20, 21, STOP_ID], stop=["STOP"])
         req.update_finish_state(new_accepted_len=6)
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_len, 6)
 
     def test_stop_str_non_spec_single_token(self):
-        # new_accepted_len == 1: locate's range is empty -> fallback (non-spec
-        # path preserved, no extra decode).
         req = _make_req([10, 11, STOP_ID], stop=["STOP"])
         req.update_finish_state(new_accepted_len=1)
         self.assertTrue(req.finished())
@@ -134,7 +203,7 @@ class TestStopStrSpeculative(unittest.TestCase):
     def test_stop_regex_end_anchored_midchunk(self):
         """An end-anchored stop_regex that matches only after a token accepted
         mid-step ("a." in "a.b") must still finish the request."""
-        req = _make_req([60, 61, 62], stop_regex=[r"[.!?]\s*$"])
+        req = _make_req([60, 61, 62], stop=["X"], stop_regex=[r"[.!?]\s*$"])
         req.update_finish_state(new_accepted_len=3)
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
