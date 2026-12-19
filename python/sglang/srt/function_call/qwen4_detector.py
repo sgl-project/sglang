@@ -828,6 +828,10 @@ class _CallScanner:
         # Pieces of the block being read; None outside a block.
         self._parts: Optional[list[str]] = None
         self._name_line: Optional[str] = None
+        # Whether the body resumes at the start of the buffer, where the closing
+        # lines are only a line of their own if the last settled character ends
+        # one.
+        self._body_starts_line = False
 
     @staticmethod
     def _function_name_start(data: str, start: int) -> Optional[int]:
@@ -848,6 +852,29 @@ class _CallScanner:
             if data.endswith(TOOL_CALL_OPEN[:size]):
                 return size
         return 0
+
+    def _closes_the_call(self, data: str, start: int) -> bool:
+        """Whether the closing lines found at ``start`` are on a line of their own.
+
+        Markers count only on their own line, so the same markers inside a value
+        stay part of the value.
+        """
+        if start > 0:
+            return data[start - 1] == "\n"
+        # The body resumes at the start of the buffer: the character before it is
+        # the one that was settled last.
+        return self._body_starts_line
+
+    def _call_end(self, data: str, pos: int) -> Optional[re.Match]:
+        """The closing lines of the call being read, or None."""
+        start = pos
+        while True:
+            match = _CALL_END_RE.search(data, start)
+            if match is None:
+                return None
+            if self._closes_the_call(data, match.start()):
+                return match
+            start = match.start() + 1
 
     def feed(self, text: str) -> list[Union[str, _Block]]:
         events: list[Union[str, _Block]] = []
@@ -887,12 +914,16 @@ class _CallScanner:
                 self._parts.append(data[pos:newline])
                 self._name_line = "".join(self._parts)
                 self._parts = []
+                self._body_starts_line = True
                 pos = newline + 1
-            call_end = _CALL_END_RE.search(data, pos)
+            call_end = self._call_end(data, pos)
             if call_end is None:
                 # The end of the body may be the start of the closing lines.
                 settled = max(pos, len(data) - _CALL_END_OVERLAP)
-                self._parts.append(data[pos:settled])
+                body = data[pos:settled]
+                if body:
+                    self._parts.append(body)
+                    self._body_starts_line = body.endswith("\n")
                 self._held = data[settled:]
                 return events
             self._parts.append(data[pos : call_end.start()])
