@@ -930,16 +930,16 @@ class Req(ReqDllmMixin):
         return kv
 
     def owned_kv_len(self) -> int:
-        # Report only the prompt prefix so thinking + answer fall into the
-        # overallocated range and are reclaimed by release_kv_cache. #22373.
-        if get_serving().strip_thinking_cache and self.reasoning_tokens > 0:
-            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
-        # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
-        # KV decode computed for output tokens (e.g. written by a verify step with
-        # its own quantization scales) is freed as overallocated, so a later turn
-        # gets prefill's KV for those tokens, as without the decode radix cache.
-        if get_disagg().disaggregation_decode_radix_cache_prompt_only:
-            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+        # Keep only the prompt prefix (never shrinking below tree-protected KV)
+        # so thinking tokens (#22373) and decode-computed PD output KV (which may
+        # use different verify-step scales) are reclaimed by release_kv_cache.
+        if (
+            get_serving().strip_thinking_cache and self.reasoning_tokens > 0
+        ) or get_disagg().disaggregation_decode_radix_cache_prompt_only:
+            return min(
+                self.kv.kv_committed_len,
+                max(len(self.origin_input_ids), self.kv.cache_protected_len),
+            )
         if self.finished_len is None:
             return self.kv.kv_committed_len
         # A verify step commits a whole accepted chunk, so output_ids can run

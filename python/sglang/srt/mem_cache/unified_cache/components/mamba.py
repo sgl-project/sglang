@@ -1054,11 +1054,12 @@ class MambaComponent(TreeComponent):
         if self.cache.enable_mamba_extra_buffer:
             cache_len = req.kv.mamba_last_track_seqlen
         else:
-            cache_len = (
-                (req.kv.kv_committed_len if is_finished else req.extend_end)
-                if req.bidir_prefix_len >= 0
-                else token_ids_len
-            )
+            if req.bidir_prefix_len >= 0:
+                cache_len = req.kv.kv_committed_len if is_finished else req.extend_end
+            elif not is_finished:
+                cache_len = max(req.extend_end, token_ids_len)
+            else:
+                cache_len = token_ids_len
             # ReplaySSM (no_buffer): `temporal[slot]` lags the live state by the
             # slot's unflushed ring depth (`write_pos`), so on request finish cap
             # the donate to the last flush boundary (where temporal is current)
@@ -1107,7 +1108,7 @@ class MambaComponent(TreeComponent):
         else:
             if cache_len is None:
                 return 0
-            if req.bidir_prefix_len >= 0 and cache_len > token_ids_len:
+            if cache_len > token_ids_len:
                 insert_params.mamba_checkpoint_deferred = True
                 return 0
             if self._defers_checkpoint(req, token_ids_len, cache_len):
