@@ -128,8 +128,8 @@
 use crate::config::PolicyKind;
 use crate::proxy::sse::{StreamEnd, StreamEndReason};
 use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod mm_prefetch;
@@ -470,22 +470,6 @@ impl PolicySelectionFailureReason {
     }
 }
 
-/// Active-load kind label — separates the two axes of per-worker load.
-#[derive(Debug, Clone, Copy)]
-pub enum RouterInflightLoadKind {
-    PrefillTokens,
-    DecodeBlocks,
-}
-
-impl RouterInflightLoadKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::PrefillTokens => "prefill_tokens",
-            Self::DecodeBlocks => "decode_blocks",
-        }
-    }
-}
-
 /// The shared metrics registry, held on `AppContext`. Cheap to clone — all
 /// internal state is `Arc`/`Atomic`/`Mutex`-protected.
 #[derive(Debug, Default)]
@@ -506,7 +490,6 @@ pub struct MetricsRegistry {
     ttft_seconds: Mutex<HashMap<String, Histogram>>,
     stream_outcome_total: Mutex<HashMap<StreamOutcomeKey, Arc<AtomicU64>>>,
     worker_closed_connections_total: Mutex<HashMap<ClosedConnectionKey, Arc<AtomicU64>>>,
-    router_inflight_load: Mutex<HashMap<RouterInflightLoadKey, Arc<AtomicI64>>>,
     stale_requests_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     decode_affinity_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     sticky_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
@@ -591,8 +574,7 @@ impl ClosedConnectionAction {
 }
 
 /// Per-worker state sampled from the [`crate::workers::WorkerRegistry`] at
-/// scrape time and rendered as the `sgl_router_workers` /
-/// `sgl_router_worker_*` gauge families. Built by the `/metrics` route from
+/// scrape time and rendered as the worker gauge families. Built by the `/metrics` route from
 /// the live registry on every scrape — see [`MetricsRegistry::render_with_workers`].
 #[derive(Debug, Clone)]
 pub struct WorkerSnapshot {
@@ -605,12 +587,8 @@ pub struct WorkerSnapshot {
     pub cb_state: u8,
     /// In-flight request count for this worker (`Worker::router_inflight_load`).
     pub inflight: i64,
-}
-
-#[derive(Debug, Hash, Eq, PartialEq, Clone)]
-struct RouterInflightLoadKey {
-    worker_url: String,
-    kind: &'static str,
+    /// Active prefill tokens and decode blocks, when tracked for this worker.
+    pub active_load: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
@@ -823,27 +801,6 @@ impl MetricsRegistry {
             .clone();
         drop(guard);
         counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Set `sgl_router_active_load` for the given worker + kind. Replaces the
-    /// previous value (gauge semantics).
-    pub fn set_router_inflight_load(
-        &self,
-        worker_url: &str,
-        kind: RouterInflightLoadKind,
-        value: i64,
-    ) {
-        let key = RouterInflightLoadKey {
-            worker_url: worker_url.to_owned(),
-            kind: kind.as_str(),
-        };
-        let mut guard = self.router_inflight_load.lock();
-        let gauge = guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(AtomicI64::new(0)))
-            .clone();
-        drop(guard);
-        gauge.store(value, Ordering::Relaxed);
     }
 
     /// Bump `sgl_router_worker_closed_connections_total{worker_url,action}`.
@@ -1239,26 +1196,28 @@ impl MetricsRegistry {
         }
         drop(guard);
 
-        // router_inflight_load gauge
+        // Sample the current workers so finished work from a retired worker
+        // cannot overwrite the gauge for a replacement using the same URL.
         out.push_str(
             "# HELP sgl_router_active_load Per-worker active load (prefill_tokens or decode_blocks).\n",
         );
         out.push_str("# TYPE sgl_router_active_load gauge\n");
-        let guard = self.router_inflight_load.lock();
-        let mut entries: Vec<(&RouterInflightLoadKey, i64)> = guard
-            .iter()
-            .map(|(k, v)| (k, v.load(Ordering::Relaxed)))
-            .collect();
-        entries.sort_by(|a, b| (&a.0.worker_url, a.0.kind).cmp(&(&b.0.worker_url, b.0.kind)));
-        for (key, value) in entries {
-            out.push_str(&format!(
-                "sgl_router_active_load{{worker_url=\"{}\",kind=\"{}\"}} {}\n",
-                escape_label(&key.worker_url),
-                key.kind,
-                value,
-            ));
+        let mut load_by_url = BTreeMap::<&str, (usize, usize)>::new();
+        for worker in workers {
+            if let Some((prefill, decode)) = worker.active_load {
+                let total = load_by_url.entry(&worker.worker_url).or_default();
+                total.0 = total.0.saturating_add(prefill);
+                total.1 = total.1.saturating_add(decode);
+            }
         }
-        drop(guard);
+        for (url, (prefill, decode)) in load_by_url {
+            let url = escape_label(url);
+            for (kind, value) in [("decode_blocks", decode), ("prefill_tokens", prefill)] {
+                out.push_str(&format!(
+                    "sgl_router_active_load{{worker_url=\"{url}\",kind=\"{kind}\"}} {value}\n",
+                ));
+            }
+        }
 
         // Worker gauges — sampled from the live registry snapshot passed in,
         // not stored. Rendering from the snapshot (rather than a pushed map)
@@ -1970,6 +1929,7 @@ mod tests {
                 healthy: true,
                 cb_state: 0,
                 inflight: 5,
+                active_load: Some((120, 2)),
             },
             WorkerSnapshot {
                 worker_url: "http://d0:30000".into(),
@@ -1977,6 +1937,7 @@ mod tests {
                 healthy: false,
                 cb_state: 1,
                 inflight: 0,
+                active_load: None,
             },
         ];
         let out = reg.render_with_workers(&workers);
@@ -1996,6 +1957,38 @@ mod tests {
         );
         assert!(
             out.contains(r#"sgl_router_worker_inflight_requests{worker_url="http://d0:30000"} 0"#)
+        );
+        assert!(out.contains(
+            r#"sgl_router_active_load{worker_url="http://p0:30000",kind="prefill_tokens"} 120"#
+        ));
+        assert!(out.contains(
+            r#"sgl_router_active_load{worker_url="http://p0:30000",kind="decode_blocks"} 2"#
+        ));
+        assert!(!out.contains(r#"sgl_router_active_load{worker_url="http://d0:30000""#));
+    }
+
+    #[test]
+    fn active_load_groups_live_workers_at_one_url() {
+        let metrics = MetricsRegistry::new();
+        let worker = |prefill, decode| WorkerSnapshot {
+            worker_url: "http://shared:30000".into(),
+            mode: "plain",
+            healthy: true,
+            cb_state: 0,
+            inflight: 1,
+            active_load: Some((prefill, decode)),
+        };
+        let output = metrics.render_with_workers(&[worker(10, 1), worker(20, 2)]);
+        let active_load: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("sgl_router_active_load{"))
+            .collect();
+        assert_eq!(
+            active_load,
+            [
+                r#"sgl_router_active_load{worker_url="http://shared:30000",kind="decode_blocks"} 3"#,
+                r#"sgl_router_active_load{worker_url="http://shared:30000",kind="prefill_tokens"} 30"#,
+            ]
         );
     }
 
@@ -2030,21 +2023,6 @@ mod tests {
             out.contains(r#"sgl_router_worker_requests_total{worker_url="http://worker-a:30000",model_id="tiny",mode="prefill",outcome="success"} 2"#),
             "render did not include the expected counter line; got:\n{out}",
         );
-    }
-
-    #[test]
-    fn set_active_load_gauge_overwrites() {
-        let reg = MetricsRegistry::new();
-        reg.set_router_inflight_load("http://w:30000", RouterInflightLoadKind::PrefillTokens, 100);
-        reg.set_router_inflight_load("http://w:30000", RouterInflightLoadKind::PrefillTokens, 250);
-        let out = reg.render();
-        assert!(out.contains(
-            r#"sgl_router_active_load{worker_url="http://w:30000",kind="prefill_tokens"} 250"#,
-        ));
-        // First write must NOT appear.
-        assert!(!out.contains(
-            r#"sgl_router_active_load{worker_url="http://w:30000",kind="prefill_tokens"} 100"#,
-        ));
     }
 
     #[test]

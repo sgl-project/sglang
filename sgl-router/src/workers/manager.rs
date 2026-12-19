@@ -1495,7 +1495,7 @@ mod tests {
 
         // Mint a guard to force the active-load registry to create a
         // per-worker counters slot for this id.
-        let _g = router_inflight_load.register(id.clone(), "test://", 10, 1);
+        let _g = router_inflight_load.register(id.clone(), 10, 1);
         assert!(router_inflight_load.is_known(&id));
 
         // Now drive the Removed event and assert the counters slot is
