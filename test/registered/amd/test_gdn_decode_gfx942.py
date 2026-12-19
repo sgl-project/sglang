@@ -63,7 +63,7 @@ class TestGdnDecodeGfx942(CustomTestCase):
         return handled, (o_ref, s_ref), (o_new, s_new), state
 
     def test_bits(self):
-        for lo, hi, *_ in self.g.KERNELS:
+        for lo, hi, *_ in self.g.HIP_KERNELS + self.g.KERNELS:
             for B in sorted({lo, (lo + hi) // 2, hi}):
                 handled, ref, new, before = self.run_both(B, B)
                 self.assertTrue(handled, f"B={B}")
@@ -76,7 +76,7 @@ class TestGdnDecodeGfx942(CustomTestCase):
                 )
 
     def test_slot_pitch(self):
-        # slot pitch larger than one state: t2 kernels take it, bv8 falls back
+        # slot pitch larger than one state: HIP and t2 kernels take it, bv8 falls back
         for B in (8, 32, 64, 128):
             mixed, a, b, A_log, dt_bias, state, idx = self.inputs(B, 100 + B)
             pool = torch.zeros(state.shape[0], HV * D * D + 16 * D, device="cuda")
@@ -100,19 +100,17 @@ class TestGdnDecodeGfx942(CustomTestCase):
             handled = self.g.try_packed_decode(
                 mixed, a, b, A_log, dt_bias, D**-0.5, view, o_new, idx
             )
-            self.assertEqual(handled, B > 16, f"B={B}")
+            hip = any(e[0] <= B <= e[1] for e in self.g.HIP_KERNELS)
+            self.assertEqual(handled, hip or B > 16, f"B={B}")
             if handled:
                 torch.testing.assert_close(o_new, o_ref, rtol=0, atol=0)
                 torch.testing.assert_close(view, s_ref, rtol=0, atol=0)
 
     def test_fallback(self):
-        for B in (1, 3, 257):
-            self.assertFalse(self.run_both(B, B)[0], f"B={B}")
-        # a with a token stride the code objects were not built for
+        self.assertFalse(self.run_both(257, 257)[0], "B=257")
+        # a with a token stride the Triton code objects were not built for
+        self.assertFalse(self.run_both(64, 64, a_stride=2 * HV)[0], "a stride 16")
         for B in (8, 64):
-            self.assertFalse(
-                self.run_both(B, B, a_stride=2 * HV)[0], f"B={B} a stride 16"
-            )
             self.assertFalse(
                 self.run_both(B, B, dt_dtype=torch.float32)[0], f"B={B} fp32 dt_bias"
             )

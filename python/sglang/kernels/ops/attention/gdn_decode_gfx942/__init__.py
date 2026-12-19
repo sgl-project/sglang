@@ -1,4 +1,4 @@
-"""Prebuilt gfx942 kernels: Qwen3.5 GDN packed decode, bit-identical to fla, B 4-256."""
+"""Prebuilt gfx942 kernels: Qwen3.5 GDN packed decode, bit-identical to fla, B 1-256."""
 
 import ctypes
 import logging
@@ -13,6 +13,13 @@ from sglang.srt.utils import is_gfx942_supported
 _DIR = os.path.dirname(os.path.abspath(__file__))
 H, HV, D = 2, 8, 128
 QKV_DIM = (2 * H + HV) * D
+HIP_KERNELS = (
+    (1, 3, "gdn_c1_f000_x24", 1),
+    (5, 12, "gdn_c2_f000_x152", 2),
+    (13, 16, "gdn_c2_f000_x24", 2),
+)
+HIP_CO = "gdn_decode_gfx942_hip.co"
+HIP_WAVES = 4
 # (min B, max B, code object, symbol, grid y, dynamic LDS bytes)
 KERNELS = (
     (
@@ -44,6 +51,17 @@ class ArgsBv8(ctypes.Structure):
         ("scratch0", ctypes.c_void_p),
         ("scratch1", ctypes.c_void_p),
     ]
+
+
+class ArgsHip(ctypes.Structure):
+    _fields_ = (
+        [
+            (n, ctypes.c_void_p)
+            for n in ("mixed_qkv", "a", "b", "A_log", "dt_bias", "o", "h0", "indices")
+        ]
+        + [("s_h0", ctypes.c_int64), ("scale", ctypes.c_float)]
+        + [(n, ctypes.c_int32) for n in ("s_qkv", "s_a", "s_b", "batch", "waves")]
+    )
 
 
 class ArgsT2(ctypes.Structure):
@@ -87,7 +105,8 @@ def try_packed_decode(
     mixed_qkv, a, b, A_log, dt_bias, scale, initial_state, out, ssm_state_indices
 ):
     B = mixed_qkv.shape[0]
-    entry = next((e for e in KERNELS if e[0] <= B <= e[1]), None)
+    hip = next((e for e in HIP_KERNELS if e[0] <= B <= e[1]), None)
+    entry = hip or next((e for e in KERNELS if e[0] <= B <= e[1]), None)
     s_h = initial_state.stride(0) if initial_state.dim() == 4 else 0
     if not (
         entry is not None
@@ -116,6 +135,35 @@ def try_packed_decode(
     ):
         return False
     strides = (mixed_qkv.stride(0), a.stride(0), b.stride(0), s_h, s_h)
+    if hip is not None:
+        if mixed_qkv.stride(0) % 4 or s_h % 4:
+            return False
+        fn = _kernel((0, 0, HIP_CO, hip[2]))
+        if fn is None:
+            return False
+        args = ArgsHip(
+            mixed_qkv.data_ptr(),
+            a.data_ptr(),
+            b.data_ptr(),
+            A_log.data_ptr(),
+            dt_bias.data_ptr(),
+            out.data_ptr(),
+            initial_state.data_ptr(),
+            ssm_state_indices.data_ptr(),
+            s_h,
+            float(scale),
+            *strides[:3],
+            B,
+            HIP_WAVES,
+        )
+        waves = B * HV * D // (2 * hip[3])
+        fn.launch(
+            -(-waves // HIP_WAVES),
+            args,
+            torch.cuda.current_stream().cuda_stream,
+            block=64 * HIP_WAVES,
+        )
+        return True
     if entry[0] == 4:
         if strides != _BUILT_STRIDES:
             return False
