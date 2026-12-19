@@ -1591,6 +1591,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         is_mixed: bool = False,
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
+        mm_inputs=None,
         has_bidir_blocks: bool = False,
     ) -> bool:
         """Rank-local replay eligibility: the single source of truth for
@@ -1603,7 +1604,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if getattr(
             self, "enable_cp_bcg_capture", False
         ) and not self.prefill_cp_bcg_input.allows_replay(
-            batch_size, num_tokens, prefix_lens, contains_mm_inputs
+            batch_size,
+            num_tokens,
+            prefix_lens,
+            contains_mm_inputs,
+            model_runner=getattr(self, "model_runner", None),
+            mm_inputs=mm_inputs,
         ):
             return False
         if contains_mm_inputs and (
@@ -1731,6 +1737,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,
             contains_mm_inputs=forward_batch.contains_mm_inputs(),
+            mm_inputs=getattr(forward_batch, "mm_inputs", None),
             lora_ineligible=self.enable_lora
             and not (
                 self._capture_lora
@@ -2261,6 +2268,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         bs = forward_batch.batch_size
         self.raw_bs = bs
 
+        cp_live_inputs = {}
+        if self.enable_cp_bcg_capture and forward_batch.contains_mm_inputs():
+            cp_live_inputs = self.prefill_cp_bcg_input.prepare_live_inputs(
+                self.model_runner, forward_batch
+            )
+
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=bs,
@@ -2509,6 +2522,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch,
                 static_num_tokens=static_num_tokens,
                 capture=False,
+                **cp_live_inputs,
             )
             metadata_forward_batch = static_forward_batch
             self._zero_stale_cp_pp_proxy_rows(

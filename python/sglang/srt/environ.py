@@ -2668,6 +2668,7 @@ class Envs:
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
+    SGLANG_ENABLE_DSA_CP_KV_OVERLAP = EnvBool(True)
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)

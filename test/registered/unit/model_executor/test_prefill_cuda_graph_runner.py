@@ -9,7 +9,11 @@ import torch
 
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
+from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
+from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.mm_utils import prepare_mm_inputs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler_components.dp_attn import (
     _local_prefill_cuda_graph_vote,
@@ -34,7 +38,7 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
     BreakableCudaGraphBackend,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -559,6 +563,182 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             backend.calls,
             [(first, True), (second, True), (second, False)],
         )
+
+    def test_cp_multimodal_replay_keeps_global_mtp_embeddings(self):
+        """Run real multimodal composition and CP sharding over a CPU bucket."""
+        runner = _load_batch_runner(SimpleNamespace())
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner.enable_cp_bcg_capture = runner._is_breakable_backend = True
+        runner._qwen_bcg_hc_sidechannel = runner._qwen_bcg_mtp_draft = False
+        runner.max_num_tokens = 4
+        runner.buffers = SimpleNamespace(pp_proxy_tensors=None)
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        cp = runner.prefill_cp_bcg_input = InterleaveCPBCGInput(
+            input_embeds=torch.zeros(2, 2),
+            positions=torch.zeros(2, dtype=torch.int64),
+            bucket_local_tokens={4: 2},
+        )
+        cp.input_ids_global = torch.zeros(4, dtype=torch.int64)
+        cp.moe_local_token_count = torch.zeros((), dtype=torch.int32)
+        pointer = cp.input_embeds.data_ptr()
+
+        def fill(batch, **_kwargs):
+            for name, slot in runner.buffer_registry.slots.items():
+                slot.buffer.zero_()
+                slot.buffer[:3].copy_(getattr(batch, name))
+
+        runner.buffer_registry.fill_from = fill
+        embedding = torch.nn.Embedding(8, 2)
+        model = SimpleNamespace(
+            is_mrope_enabled=False,
+            get_input_embeddings=lambda: embedding,
+            get_image_feature=lambda _: None,
+            get_video_feature=lambda _: None,
+        )
+        mr = runner.model_runner
+        mr.model = model
+        mr.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"]
+            )
+        )
+        mr.is_draft_worker = False
+        mr.pp_group = SimpleNamespace(is_first_rank=True)
+
+        def prepare_inputs(batch):
+            embeds = prepare_mm_inputs(
+                batch.input_ids, batch, model, {}, multimodal_model=model
+            )
+            return embeds, batch.positions, {}
+
+        def encode(*, embedding_items, placeholder_tensor, input_ids, **_kwargs):
+            mask = torch.isin(input_ids, placeholder_tensor).unsqueeze(-1)
+            return embedding_items[0].feature, mask, input_ids
+
+        model.prepare_cp_inputs = MagicMock(side_effect=prepare_inputs)
+        with (
+            get_context().override_server_args(
+                model_path="dummy",
+                tp_size=2,
+                attn_cp_size=2,
+                enable_prefill_cp=True,
+                enable_cp_tp_group_sharing=True,
+                cp_strategy="interleave",
+            ),
+            patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=2)),
+            patch("sglang.srt.managers.mm_utils.get_embedding_and_mask", encode),
+            patch(
+                "sglang.srt.runtime_context.process_model_config",
+                return_value=mr.model_config,
+            ),
+        ):
+            for rank in range(2):
+                retained = []
+                for modality, value in (
+                    (Modality.IMAGE, 100),
+                    (Modality.IMAGE, 200),
+                    (Modality.VIDEO, 300),
+                    (None, 0),
+                ):
+                    batch = _three_token_extend(
+                        runner,
+                        extend_num_tokens=3,
+                        spec_algorithm=SimpleNamespace(is_eagle=lambda: True),
+                    )
+                    expected = embedding(batch.input_ids).detach()
+                    if modality is not None:
+                        batch.input_ids[:2] = 1000
+                        expected[:2] = value
+                        item = MultimodalDataItem(
+                            modality=modality,
+                            pad_value=1000,
+                            offsets=[(5, 6)],
+                            feature=torch.full((2, 2), float(value)),
+                        )
+                        batch.mm_inputs = [MultimodalInputs(mm_items=[item])]
+                    with (
+                        self.subTest(rank=rank, modality=modality, value=value),
+                        get_parallel().override(attn_cp_rank=rank, tp_rank=rank),
+                    ):
+                        model.prepare_cp_inputs.reset_mock()
+                        scheduled = SimpleNamespace(
+                            forward_mode=batch.forward_mode,
+                            batch_size=lambda: batch.batch_size,
+                            input_embeds=None,
+                            replace_embeds=None,
+                            prefix_lens=batch.extend_prefix_lens_cpu,
+                            return_logprob=False,
+                            multimodal_inputs=batch.mm_inputs,
+                            has_bidir_reqs=False,
+                        )
+                        self.assertTrue(
+                            _local_prefill_cuda_graph_vote(
+                                local_batch=scheduled,
+                                num_tokens=3,
+                                prefill_graph_runner=runner,
+                                coordinated_prefill=True,
+                                breakable_prefill=True,
+                                spec_algorithm=None,
+                                model_config=None,
+                            )
+                        )
+                        self.assertTrue(runner.can_run_graph(batch))
+                        model.prepare_cp_inputs.assert_not_called()
+                        static, _ = runner.load_batch(batch)
+                        live = len(expected[rank::2])
+                        self.assertEqual(static.input_embeds.data_ptr(), pointer)
+                        torch.testing.assert_close(
+                            static.input_embeds[:live], expected[rank::2]
+                        )
+                        torch.testing.assert_close(
+                            cp.positions[:live], batch.positions[rank::2]
+                        )
+                        torch.testing.assert_close(
+                            static.positions[:3], batch.positions
+                        )
+                        torch.testing.assert_close(
+                            static.input_ids[:3], batch.input_ids
+                        )
+                        self.assertEqual(
+                            torch.count_nonzero(static.input_embeds[live:]).item(), 0
+                        )
+                        self.assertIsNone(batch.mm_inputs)
+                        if modality is not None:
+                            model.prepare_cp_inputs.assert_called_once_with(batch)
+                            retained.append((batch.mm_input_embeds, expected))
+                        else:
+                            model.prepare_cp_inputs.assert_not_called()
+                        for full, original in retained:
+                            torch.testing.assert_close(full, original)
+
+    def test_cp_multimodal_replay_gate(self):
+        cp = InterleaveCPBCGInput(torch.empty(2, 2), torch.empty(2))
+        for arch, draft, mrope, modality, expected in (
+            ("Glm5NextForConditionalGeneration", False, False, Modality.IMAGE, True),
+            ("Glm5NextForConditionalGeneration", False, False, Modality.AUDIO, False),
+            ("Glm5NextForConditionalGeneration", True, False, Modality.IMAGE, False),
+            ("Glm5NextForConditionalGeneration", False, True, Modality.IMAGE, False),
+            ("KimiK31ForConditionalGeneration", False, False, Modality.IMAGE, False),
+        ):
+            model = SimpleNamespace(
+                is_mrope_enabled=mrope, prepare_cp_inputs=MagicMock()
+            )
+            runner = SimpleNamespace(
+                model=model,
+                is_draft_worker=draft,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[arch])
+                ),
+            )
+            mm = MultimodalInputs(mm_items=[MultimodalDataItem(modality=modality)])
+            self.assertEqual(
+                cp.allows_replay(
+                    2, 4, [0, 0], True, model_runner=runner, mm_inputs=[None, mm]
+                ),
+                expected,
+            )
+            model.prepare_cp_inputs.assert_not_called()
 
     def test_fa4_multimodal_batch_cannot_replay_text_only_full_graph(self):
         """FA4 multimodal prefill must fall back before full graph replay.

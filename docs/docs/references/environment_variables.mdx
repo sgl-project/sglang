@@ -137,6 +137,7 @@ SGLang supports various environment variables that can be used to configure its 
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_ENABLE_DSA_CP_KV_OVERLAP` | Overlap the attention KV all-gather with the DSA indexer during CUDA interleaved CP prefill. Set to `false` on all ranks before launch to run them serially. | `true` |
 | `SGLANG_DSA_FUSE_TOPK` | Fuse the operation of picking topk logits and picking topk indices from page table. | `true` |
 | `SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC` | Use deterministic FlashInfer topk kernels when either `--dsa-topk-backend=flashinfer` or `--speculative-dsa-topk-backend=flashinfer`. | `false` |
 | `SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK` | Tie-break mode for FlashInfer DSA topk when either `--dsa-topk-backend=flashinfer` or `--speculative-dsa-topk-backend=flashinfer`: unset disables explicit tie-breaking, `small` prefers the smaller candidate index for equal scores, and `large` prefers the larger candidate index for equal scores. It fixes which tied candidates are selected, not the order FlashInfer returns them in; set `SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC=1` as well for repeatable top-k output. | `unset` |

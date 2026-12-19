@@ -28,8 +28,11 @@ from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
+    get_device,
     get_exec,
     get_flags,
+    get_lora,
+    get_parallel,
 )
 from sglang.srt.utils import ceil_align
 
@@ -73,6 +76,38 @@ def freeze_gc(enable_cudagraph_gc: bool):
                 gc.freeze()
 
 
+def _glm_cp_decode_uses_replicated_rows(model_runner: ModelRunner) -> bool:
+    """Shared CP/TP splits GLM-5 Next rows only during prefill.
+
+    Decode, target verify and native MTP draft steps replicate token rows
+    across CP ranks even without the DSA decode weight dispatch.
+    """
+    parallel = get_parallel()
+    if not (
+        parallel.enable_cp_tp_group_sharing
+        and parallel.enable_prefill_cp
+        and parallel.cp_strategy == "interleave"
+        and parallel.tp_size == parallel.attn_cp_size > 1
+        and parallel.attn_tp_size == 1
+        and parallel.attn_dp_size == 1
+        and parallel.attn_dcp_size == 1
+        and parallel.pp_size == 1
+        and not parallel.enable_layernorm_sp
+        and not get_exec().overlap.enable_two_batch_overlap
+        and not get_exec().comm.enable_quant_communications
+        and not get_lora().enable_lora
+        and get_device().device == "cuda"
+    ):
+        return False
+    return bool(
+        set(model_runner.model_config.hf_config.architectures or ())
+        & {
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        }
+    )
+
+
 def get_batch_sizes_to_capture(
     model_runner: ModelRunner,
     captured_req_width: int = 1,
@@ -102,6 +137,8 @@ def get_batch_sizes_to_capture(
             is_deepseek_dsa(hf_config)
             and getattr(hf_config, "q_lora_rank", None) is not None
         )
+    if not decode_uses_tp_rows:
+        decode_uses_tp_rows = _glm_cp_decode_uses_replicated_rows(model_runner)
     mul_base = get_cuda_graph_batch_size_alignment(
         gathered_buffer_required=gathered_buffer_required,
         include_cp_alignment=not decode_uses_tp_rows,
