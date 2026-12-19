@@ -689,8 +689,16 @@ def _compute_logical_to_all_physical_map(
     # Replace by the physical expert on local GPU or node if possible. Skipped
     # without an a2a backend, where all EP ranks must agree on the pick: this
     # collapse is per-rank, and the full candidate list is what lets the dispatch
-    # spread a hot expert over its replicas. See ExpertLocationDispatchInfo.
-    if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
+    # spread a hot expert over its replicas. Skipped for LP dispatch for the
+    # same reason: the solver splits a hot expert's traffic across ALL its
+    # replicas, and a rank holding a local copy would pin every token to it,
+    # zeroing the LP's cross-replica split (only ranks without a local copy
+    # would honor it). See ExpertLocationDispatchInfo.
+    if (
+        moe_ep_rank is not None
+        and get_exec().moe.moe_a2a_backend != "none"
+        and get_exec().moe.ep_dispatch_algorithm != "lp"
+    ):
         num_local_gpu_physical_experts = num_physical_experts // ep_size
         prefer_same_node = _prefer_same_node_experts()
         num_gpus_per_node = (
