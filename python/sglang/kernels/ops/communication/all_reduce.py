@@ -231,7 +231,10 @@ SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 @cache_once
 def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
-    wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
+    wrappers = [
+        ("all_reduce", f"AllReduceKernel<{args}>::run"),
+        ("all_reduce_slot", f"AllReduceKernel<{args}>::run_slot"),
+    ]
     flags = []
     if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
         "gfx1250"
@@ -268,6 +271,17 @@ def custom_all_reduce(
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)
+
+
+def custom_all_reduce_slot(
+    comm: Communicator,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    group: int,
+) -> torch.Tensor:
+    module = get_all_reduce_module(input.dtype, comm.world_size)
+    module.all_reduce_slot(comm, input, output, group)
+    return output
 
 
 @cache_once

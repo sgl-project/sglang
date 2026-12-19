@@ -778,6 +778,61 @@ def _dp_gather_via_all_reduce(
         global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
 
 
+_DP_SLOT_COMM_MAX_ROWS = 512
+_dp_slot_comm_cache: dict = {}
+
+
+def clear_dp_slot_comm_cache() -> None:
+    _dp_slot_comm_cache.clear()
+
+
+def _get_dp_slot_comm(hidden_size: int):
+    parallel = get_parallel()
+    tp_group = parallel.tp_group
+    device_group = tp_group.device_group
+    if device_group is None:
+        return None
+    key = (id(device_group), hidden_size)
+    if key in _dp_slot_comm_cache:
+        return _dp_slot_comm_cache[key]
+    if (
+        tp_group.world_size <= 1
+        or (tp_group.world_size & (tp_group.world_size - 1)) != 0
+        or is_cpu()
+        or is_hip()
+        or is_xpu()
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    if parallel.nnodes > 1:
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+            is_one_nvlink_clique,
+        )
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        if not all(
+            in_the_same_node_as(tp_group.cpu_group, source_rank=0)
+        ) and not is_one_nvlink_clique(
+            tp_group.cpu_group,
+            torch.device("cuda", torch.cuda.current_device()),
+        ):
+            _dp_slot_comm_cache[key] = None
+            return None
+    from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+        MultimemDPSlotComm,
+    )
+
+    comm = MultimemDPSlotComm.try_create(
+        device_group,
+        tp_group.rank_in_group,
+        _DP_SLOT_COMM_MAX_ROWS,
+        hidden_size,
+    )
+    _dp_slot_comm_cache[key] = comm
+    return comm
+
+
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
@@ -785,8 +840,30 @@ def _dp_gather_via_all_gather(
     is_partial: bool,
 ):
     use_world = world_dp_gather_enabled()
+    parallel = get_parallel()
 
-    if get_parallel().attn_tp_size == 1:
+    if (
+        not is_partial
+        and not use_world
+        and parallel.attn_cp_size == 1
+        and parallel.tp_size == parallel.attn_dp_size * parallel.attn_tp_size
+        and parallel.tp_rank // parallel.attn_tp_size == parallel.attn_dp_rank
+        and local_tokens.ndim == 2
+        and global_tokens.ndim == 2
+        and local_tokens.dtype == torch.bfloat16
+        and global_tokens.dtype == torch.bfloat16
+        and 0 < global_tokens.shape[0] <= _DP_SLOT_COMM_MAX_ROWS
+        and global_tokens.shape[0] == local_tokens.shape[0] * parallel.attn_dp_size
+        and global_tokens.shape[1] == local_tokens.shape[1]
+    ):
+        slot_comm = _get_dp_slot_comm(local_tokens.shape[1])
+        if slot_comm is not None and slot_comm.fits(
+            global_tokens.shape[0], global_tokens.shape[1], parallel.attn_dp_size
+        ):
+            slot_comm.gather_into(global_tokens, local_tokens, parallel.attn_dp_size)
+            return
+
+    if parallel.attn_tp_size == 1:
         if use_world:
             all_gather_single(
                 global_tokens,
@@ -1307,6 +1384,19 @@ def can_use_dp_reduce_scatter() -> bool:
 def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
     _note_dp_gather_in_prefill_graph()
     parallel = get_parallel()
+    if (
+        parallel.attn_cp_size == 1
+        and not is_dp_gatherv_active()
+        and not world_dp_gather_enabled()
+        and parallel.tp_size == parallel.attn_dp_size * parallel.attn_tp_size
+        and parallel.tp_rank // parallel.attn_tp_size == parallel.attn_dp_rank
+    ):
+        comm = parallel.tp_group.ca_comm
+        if isinstance(comm, CustomAllReduceV2) and comm.can_all_reduce_slot(
+            input, parallel.attn_tp_size, output=output
+        ):
+            comm.all_reduce_slot(input, parallel.attn_tp_size, output=output)
+            return
     if parallel.attn_cp_size > 1 and input.shape[0] % parallel.tp_size:
         # MAX_LEN padding aligns each DP slot to attention TP, not CP x TP.
         # Small decode batches cannot be equally split over the full TP group.

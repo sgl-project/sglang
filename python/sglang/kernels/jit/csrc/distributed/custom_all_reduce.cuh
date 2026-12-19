@@ -68,6 +68,16 @@ struct AllReducePushParams {
 };
 
 template <uint32_t kWorldSize>
+struct AllReduceSlotPushParams {
+  const void* __restrict__ input;
+  void* __restrict__ output;
+  uint32_t num_vecs;
+  uint32_t rank;
+  uint32_t group;
+  PushWorkSpace<kWorldSize> ws;
+};
+
+template <uint32_t kWorldSize>
 struct AllReducePullParams {
   void* __restrict__ output;
   uint32_t num_vecs;
@@ -430,6 +440,119 @@ inline bool is_gfx1250() {
 }
 #endif
 
+template <typename Lamport, typename V>
+SGL_DEVICE void restore_slot_pos_zero(V& vec) {
+  const auto words = reinterpret_cast<typename Lamport::Packed*>(vec.data());
+#pragma unroll
+  for (uint32_t k = 0; k < Lamport::kNumPacked; ++k) {
+    if (words[k] == Lamport::kNegZero) words[k] = 0;
+  }
+}
+
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void
+all_reduce_2shot_push_slot_kernel(const __grid_constant__ AllReduceSlotPushParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  constexpr uint32_t kFan = kWorldSize - 1;
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  const auto r = params.rank;
+  const auto group = params.group;
+  const auto my_slot = r / group;
+  const auto num_vecs = params.num_vecs;
+  const auto chunk_vecs = num_vecs / kWorldSize;
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto num_warps = num_threads / kWarpThreads;
+  const auto warp_in_block = threadIdx.x / kWarpThreads;
+  const auto lane_id = threadIdx.x % kWarpThreads;
+  const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
+  const auto global_tid = global_warp_id * kWarpThreads + lane_id;
+
+  const auto peer = (r + 1 + global_warp_id % kFan) % kWorldSize;
+  const auto group_warps = num_warps / kFan + (global_warp_id % kFan < num_warps % kFan ? 1 : 0);
+  const auto group_tid = (global_warp_id / kFan) * kWarpThreads + lane_id;
+  const auto group_stride = group_warps * kWarpThreads;
+
+  PDLWaitPrimary<kUsePDL>();
+  const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+
+  {
+    const auto push_ptr = epoch.slot_ptr(/*dst=*/peer, /*src=*/r);
+    for (auto j = group_tid; j < chunk_vecs; j += group_stride) {
+      vec_t vec;
+      vec.load(params.input, peer * chunk_vecs + j);
+      Lamport::clear_pos_zero(vec.data());
+      ptx::st_relaxed_16B(vec, push_ptr, j);
+    }
+  }
+
+  vec_t pos_zero_vec;
+  Lamport::fill_pos_zero(pos_zero_vec.data());
+
+  void* poll_ptrs[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    poll_ptrs[i] = epoch.slot_ptr(/*dst=*/r, /*src=*/i);
+  }
+
+  const auto my_out = (r % group) * chunk_vecs;
+  for (auto j = global_tid; j < chunk_vecs; j += num_threads) {
+    const auto vid = r * chunk_vecs + j;
+    vec_t vec[kWorldSize];
+    vec_t local_vec;
+    local_vec.load(params.input, vid);
+    do {
+      bool has_zero = false;
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != r) ptx::ld_relaxed_16B(vec[i], poll_ptrs[i], j);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+      }
+      if (!has_zero) break;
+    } while (true);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i == r) vec[i] = local_vec;
+    }
+    vec_t out_vec = reduce_vec(vec);
+    Lamport::clear_pos_zero(out_vec.data());
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != r && i / group == my_slot) {
+        ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+      }
+    }
+    restore_slot_pos_zero<Lamport>(out_vec);
+    out_vec.store(params.output, my_out + j);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != r) ptx::st_global_16B(pos_zero_vec, poll_ptrs[i], j);
+    }
+  }
+
+  if (peer / group == my_slot) {
+    const auto poll_ptr = epoch.slot_ptr(/*dst=*/r, /*src=*/peer);
+    const auto peer_out = (peer % group) * chunk_vecs;
+    for (auto j = group_tid; j < chunk_vecs; j += group_stride) {
+      vec_t vec;
+      do {
+        ptx::ld_relaxed_16B(vec, poll_ptr, chunk_vecs + j);
+      } while (Lamport::has_pos_zero(vec.data()));
+      restore_slot_pos_zero<Lamport>(vec);
+      vec.store(params.output, peer_out + j);
+      ptx::st_global_16B(pos_zero_vec, poll_ptr, chunk_vecs + j);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  epoch.commit();
+}
+
 template <typename T, uint32_t kWorldSize, bool kUsePDL>
 struct AllReduceKernel {
  private:
@@ -440,6 +563,43 @@ struct AllReduceKernel {
   using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
 
  public:
+  static void run_slot(
+      const CommunicatorRef comm_ref,
+      const Tensor in,
+      const TensorView out,
+      const int64_t group) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    CHECK_HOST(group > 0 && kWorldSize % group == 0) << group;
+    CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
+    CHECK_HOST(out.IsContiguous() && is_type<T>(out.dtype()) && out.device().device_type == kDLGPU);
+    CHECK_HOST(out.data_ptr() != in.data_ptr());
+    const auto num_slots = kWorldSize / static_cast<uint32_t>(group);
+    const auto num_elems_int64 = in.numel();
+    CHECK_HOST(num_elems_int64 > 0 && out.numel() * num_slots == num_elems_int64) << out.numel();
+    const auto num_elems = static_cast<uint32_t>(num_elems_int64);
+    CHECK_HOST(static_cast<int64_t>(num_elems) == num_elems_int64) << num_elems_int64;
+    const auto nbytes = static_cast<int64_t>(num_elems_int64 * sizeof(T));
+    CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % (16 * kWorldSize) == 0);
+    CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+    const auto num_vecs = static_cast<uint32_t>(num_elems / (16 / sizeof(T)));
+    const auto stream = LaunchKernel::resolve_device(in.device());
+    const auto& push = comm.get_push_obj();
+    const auto chunk_vecs = num_vecs / kWorldSize;
+    const auto params = AllReduceSlotPushParams<kWorldSize>{
+        .input = in.data_ptr(),
+        .output = out.data_ptr(),
+        .num_vecs = num_vecs,
+        .rank = push.rank,
+        .group = static_cast<uint32_t>(group),
+        .ws = push.get_workspace<kWorldSize>(int64_t{2} * chunk_vecs * 16),
+    };
+    auto block_size = choose_block_size(num_vecs);
+    block_size = std::max(block_size, 32u * div_ceil(kWorldSize - 1, push.default_blocks));
+    LaunchKernel(push.default_blocks, block_size, stream)
+        .enable_pdl(kUsePDL)(all_reduce_2shot_push_slot_kernel<T, kWorldSize, kUsePDL>, params);
+  }
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,
