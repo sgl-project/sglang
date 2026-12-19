@@ -114,13 +114,14 @@ __global__ void fusedQKNormRopeKernel(
   using vec_T = device::AlignedVector<bf16_t, numElemsPerThread>;
 
   // Compute flat offset of this warp's head in qkv
-  int offsetWarp;
+  int64_t offsetWarp;
   if (isQ) {
-    offsetWarp = tokenIdx * num_heads * head_dim + headIdx * head_dim;
+    offsetWarp = static_cast<int64_t>(tokenIdx) * num_heads * head_dim + static_cast<int64_t>(headIdx) * head_dim;
   } else {
-    offsetWarp = tokenIdx * num_heads * head_dim + num_heads_q * head_dim + headIdx * head_dim;
+    offsetWarp = static_cast<int64_t>(tokenIdx) * num_heads * head_dim +
+                 static_cast<int64_t>(num_heads_q + headIdx) * head_dim;
   }
-  int offsetThread = offsetWarp + laneId * numElemsPerThread;
+  int64_t offsetThread = offsetWarp + laneId * numElemsPerThread;
 
   // -------------------------------------------------------------------
   // Load and compute sum-of-squares for RMSNorm
@@ -316,8 +317,8 @@ void fused_qk_norm_rope(
   constexpr int blockSize = 256;
   int warpsPerBlock = blockSize / 32;
   int totalQKHeads = num_heads_q + num_heads_k;
-  int totalWarps = num_tokens * totalQKHeads;
-  int gridSize = div_ceil(totalWarps, warpsPerBlock);
+  int64_t totalWarps = static_cast<int64_t>(num_tokens) * totalQKHeads;
+  int gridSize = static_cast<int>(div_ceil(totalWarps, static_cast<int64_t>(warpsPerBlock)));
 
   auto* qkv_ptr = reinterpret_cast<__nv_bfloat16*>(qkv.data_ptr());
   auto const* qw_ptr = reinterpret_cast<__nv_bfloat16 const*>(q_weight.data_ptr());
