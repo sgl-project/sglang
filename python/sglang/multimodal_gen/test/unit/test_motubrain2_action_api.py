@@ -1472,7 +1472,8 @@ class NativeOutputValidityTest(unittest.TestCase):
                     sys.modules,
                     {
                         "sglang.multimodal_gen.apps.webui": SimpleNamespace(
-                            run_sgl_diffusion_webui=Mock()
+                            require_gradio_json_redirect=Mock(),
+                            run_sgl_diffusion_webui=Mock(),
                         )
                     },
                 ),
@@ -1504,6 +1505,10 @@ class NativeOutputValidityTest(unittest.TestCase):
                 ),
                 patch(
                     "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+                    return_value=80,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
                     return_value=80,
                 ),
             ):

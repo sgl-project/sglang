@@ -25,6 +25,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler as scheduler_module  # noqa: E402
+from sglang.srt.managers import tokenizer_manager as tokenizer_module  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.observability import request_dump as crash_dump_module  # noqa: E402
@@ -53,6 +54,16 @@ def _load_script(*path: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_incident_tool():
+    return _load_script(
+        ".agents",
+        "skills",
+        "sglang-prod-incident-triage",
+        "scripts",
+        "incident_artifact_tool.py",
+    )
 
 
 def _request(rid: str) -> GenerateReqInput:
@@ -119,6 +130,37 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         # refuses --ssl-keyfile-password at resolution, so pin the mode against
         # an inherited SGLANG_RUST_SERVER=1.
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
+
+    def test_cuda_coredump_only_runs_on_cuda(self):
+        for is_cuda, enable_pyspy, expected_waits in (
+            (False, False, []),
+            (False, True, [5]),
+            (True, False, [5, 60]),
+        ):
+            tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
+            with (
+                self.subTest(is_cuda=is_cuda, enable_pyspy=enable_pyspy),
+                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
+                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
+                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(enable_pyspy),
+                patch.object(
+                    tokenizer_module.current_platform, "is_cuda", return_value=is_cuda
+                ),
+                patch.object(
+                    tokenizer_module, "collect_scheduler_processes", return_value=[123]
+                ),
+                patch.object(
+                    tokenizer_module, "trigger_cuda_user_coredump"
+                ) as coredump,
+                patch.object(tokenizer_module, "pyspy_dump_schedulers") as pyspy,
+                patch.object(tokenizer_module.time, "sleep") as sleep,
+            ):
+                TokenizerManager.dump_requests_before_crash(tm)
+                self.assertEqual(coredump.call_count, int(is_cuda))
+                self.assertEqual(pyspy.call_count, int(enable_pyspy))
+                self.assertEqual(
+                    [call.args[0] for call in sleep.call_args_list], expected_waits
+                )
 
     def test_secrets_redacted_whatever_the_writer_passes(self):
         """`write_crash_dump` redacts on its own, so the dump carries no
@@ -291,17 +333,20 @@ class TestRustServerCrashDump(CustomTestCase):
                 self._dump(server, folder, argv=_SECRET_ARGV)
             _assert_secrets_redacted(self, *_load_only_dump(folder))
 
+    def test_incident_reader_rejects_unregistered_metadata(self):
+        """An unknown object inside a valid dump must not be reconstructed."""
+        triage = _load_incident_tool()
+        with tempfile.TemporaryDirectory() as folder:
+            path = triage.Path(folder) / "dump.pkl"
+            path.write_bytes(pickle.dumps({"requests": [], "metadata": object()}))
+            with self.assertRaisesRegex(RuntimeError, "Blocked unsafe global"):
+                triage.load_dump_payload(path)
+
     def test_dump_loads_with_the_readers(self):
         """`safe_pickle_load`, the replay script and the incident triage tool
         all read the file."""
         replay = _load_script("scripts", "playground", "replay_request_dump.py")
-        triage = _load_script(
-            ".agents",
-            "skills",
-            "sglang-prod-incident-triage",
-            "scripts",
-            "incident_artifact_tool.py",
-        )
+        triage = _load_incident_tool()
         with tempfile.TemporaryDirectory() as folder:
             self._dump(_rust_server(_SNAPSHOT), folder)
             path, _ = _load_only_dump(folder)
