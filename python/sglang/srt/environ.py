@@ -1014,6 +1014,8 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # ROCm: select hipHostMalloc for pinned default pools without changing HSA policy.
+    SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE = EnvBool(False)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)

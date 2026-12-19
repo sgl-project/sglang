@@ -22,7 +22,7 @@ from sglang.srt.mem_cache.storage.mmap import (
     tensor_uses_hugepage,
 )
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import hugepage_size_requested
-from sglang.srt.runtime_context import get_memory
+from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.utils import is_hip
 
 logger = logging.getLogger(__name__)
@@ -34,10 +34,11 @@ _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
 
 
 class HostTensorAllocator:
-    def __init__(self):
+    def __init__(self, *, allow_hicache_hip_host_malloc: bool = False):
         """Initialize the HostTensorAllocator."""
         self.dtype = None
         self.dims = None
+        self.allow_hicache_hip_host_malloc = allow_hicache_hip_host_malloc
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
@@ -140,7 +141,15 @@ def _get_allocator_class_from_storage(
     return HostTensorAllocator
 
 
+def _hicache_enabled() -> bool:
+    return (
+        get_context().is_config_namespace_published("memory")
+        and get_memory().enable_hierarchical_cache
+    )
+
+
 def get_allocator_from_storage(allocator_type):
+    allow_hip_malloc = _hicache_enabled()
     if allocator_type == "mooncake":
         try:
             return _get_allocator_class_from_storage(allocator_type)()
@@ -150,7 +159,7 @@ def get_allocator_from_storage(allocator_type):
                 "Please upgrade Mooncake by 'pip install mooncake-transfer-engine --upgrade'. "
                 "Fallback to use default allocator."
             )
-            return HostTensorAllocator()
+            return HostTensorAllocator(allow_hicache_hip_host_malloc=allow_hip_malloc)
     if allocator_type == "mori":
         try:
             return _get_allocator_class_from_storage(allocator_type)()
@@ -160,7 +169,7 @@ def get_allocator_from_storage(allocator_type):
                 "Falling back to torch.empty-based allocator.",
                 exc,
             )
-            return HostTensorAllocator()
+            return HostTensorAllocator(allow_hicache_hip_host_malloc=allow_hip_malloc)
     if allocator_type == "tensorcast":
         try:
             from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
@@ -172,8 +181,11 @@ def get_allocator_from_storage(allocator_type):
             logger.warning(
                 "TensorCast's tensor allocator requires tensorcast >= 0.1.1. Please install TensorCast by 'pip install tensorcast' or build from source by following https://tensorcast.ai/development/build-from-source/. Fallback to use default allocator"
             )
-            return HostTensorAllocator()
-    return _get_allocator_class_from_storage(allocator_type)()
+            return HostTensorAllocator(allow_hicache_hip_host_malloc=allow_hip_malloc)
+    allocator_cls = _get_allocator_class_from_storage(allocator_type)
+    if allocator_cls is HostTensorAllocator:
+        return HostTensorAllocator(allow_hicache_hip_host_malloc=allow_hip_malloc)
+    return allocator_cls()
 
 
 def get_allocator_type() -> str:
@@ -459,12 +471,17 @@ def _hip_host_malloc(nbytes: int) -> int:
     # hipHostMallocDefault, the flags torch's pinned allocator uses.
     rc = lib.hipHostMalloc(ctypes.byref(ptr), nbytes, 0)
     if rc != 0:
+        gtt_hint = (
+            " These host pools are GTT memory, which all ranks on a node share up to "
+            "/sys/class/drm/card*/device/mem_info_gtt_total."
+            if os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+            else ""
+        )
         raise RuntimeError(
             f"hipHostMalloc of {nbytes / 1e9:.2f} GB for a HiCache host pool failed "
-            f"(rc={rc}, {lib.hipGetErrorString(rc).decode()}). With "
-            "HSA_USERPTR_FOR_PAGED_MEM=0 host pools are GTT memory, which all ranks "
-            "on a node share up to /sys/class/drm/card*/device/mem_info_gtt_total. "
-            "Reduce --hicache-size or unset HSA_USERPTR_FOR_PAGED_MEM."
+            f"(rc={rc}, {lib.hipGetErrorString(rc).decode()}).{gtt_hint} "
+            "Reduce --hicache-size, or unset SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE "
+            "and HSA_USERPTR_FOR_PAGED_MEM."
         )
     return ptr.value
 
@@ -477,9 +494,14 @@ def _hip_host_free(ptr: int) -> None:
 
 @lru_cache(maxsize=1)
 def _log_hip_owned_host_pool() -> None:
+    backing = (
+        "hipHostMalloc (GTT)"
+        if os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        else "hipHostMalloc"
+    )
     logger.info(
-        "HSA_USERPTR_FOR_PAGED_MEM=0: allocating HiCache host pools with "
-        "hipHostMalloc (GTT) instead of hipHostRegister (USERPTR)."
+        "Allocating HiCache host pools with %s instead of hipHostRegister.",
+        backing,
     )
     if envs.SGLANG_HUGEPAGE_SIZE.get():
         logger.warning(
@@ -501,12 +523,28 @@ def hip_host_memory_is_gtt(
     )
 
 
+def hip_host_memory_uses_hip_host_malloc(
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
+) -> bool:
+    allocator_cls = allocator if isinstance(allocator, type) else type(allocator)
+    if not _is_hip or allocator_cls is not HostTensorAllocator:
+        return False
+    if os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0":
+        return True
+    allow_switch = (
+        _hicache_enabled()
+        if isinstance(allocator, type)
+        else allocator.allow_hicache_hip_host_malloc
+    )
+    return allow_switch and envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.get()
+
+
 def _uses_hip_owned_host_memory(
     pin_memory: bool, allocator: HostTensorAllocator
 ) -> bool:
     # hipHostRegister memory is USERPTR even with HSA_USERPTR_FOR_PAGED_MEM=0; any page
     # migration in it stalls every GPU queue while KFD revalidates. GTT never migrates.
-    return pin_memory and hip_host_memory_is_gtt(allocator)
+    return pin_memory and hip_host_memory_uses_hip_host_malloc(allocator)
 
 
 def alloc_owned_host_tensor(
