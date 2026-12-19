@@ -315,6 +315,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_LOG_FORWARD_ITERS` | Log each forward iteration. | `false` |
 | `SGLANG_LOG_MS` | Log per-step timing in milliseconds. | `false` |
 | `SGLANG_LOG_REQUEST_EXCEEDED_MS` | Log requests whose processing time exceeds this many milliseconds. `-1` disables. | `-1` |
+| `SGLANG_CRASH_DUMP_MAX_BYTES` | Bytes the Rust server's crash dump keeps of requests finished in its five-minute window, oldest dropped first. `0` keeps the whole window. | `268435456` |
 | `SGLANG_LOG_SCHEDULER_STATUS_TARGET` | Target (e.g. a file path) for periodic scheduler-status logging. | `""` |
 | `SGLANG_LOG_SCHEDULER_STATUS_INTERVAL` | Interval (seconds) between scheduler-status log lines. | `60.0` |
 
