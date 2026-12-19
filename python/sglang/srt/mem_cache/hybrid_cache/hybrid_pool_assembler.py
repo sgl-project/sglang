@@ -178,6 +178,7 @@ def build_kv_host_pool(
         use_mla=use_mla,
         draft_layer_num=len(mtp_draft_device_pools),
         override_kv_cache_dim=override_kv_cache_dim,
+        buffer_info=host_input,
     )
     kwargs = {}
     if geometry.page_unified_layout is not None:
@@ -2068,7 +2069,7 @@ def _build_mha_mla_host_pool(
         device_capacity_tokens=_device_capacity_tokens(pool),
         start_layer=pool.start_layer,
         end_layer=pool.end_layer,
-        target_layer_num=pool.layer_num,
+        target_layer_num=len(buffer_info.layer_indices),
         override_kv_cache_dim=pool.kv_cache_dim,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
