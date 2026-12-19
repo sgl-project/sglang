@@ -269,6 +269,27 @@ class TargetVerifyExecutor:
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
+        if (
+            _is_npu
+            and self._target_is_dsv41
+            and layout is None
+            and simulate_bonus_sampling_info is None
+            and self._simulated_num_correct_drafts is None
+            and sampling_info.facts.all_greedy
+            and self.gamma + 1 == self.verify_num_draft_tokens
+            and verify_ids_2d.shape == (bs, self.verify_num_draft_tokens)
+            and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_GREEDY)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.greedy_verify import (
+                try_greedy_verify,
+            )
+
+            accepted = try_greedy_verify(
+                verify_ids_2d, target_logits, draft_tokens, prefix_lens
+            )
+            if accepted is not None:
+                return accepted
+
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
             target_logits=target_logits,
