@@ -84,6 +84,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -562,6 +563,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # `config.hidden_size`, so let it declare that width.
         input_embeds_hidden_size = self._input_embeds_hidden_size()
         input_embeds_dtype = self._input_embeds_dtype()
+        uses_kv_cache = not isinstance(
+            model_runner.token_to_kv_pool_allocator, NoKVPrefillCapacity
+        )
+        cache_loc_dtype = self._cache_loc_dtype() if uses_kv_cache else None
         need_input_embeds = (
             self.is_multimodal and self.model_runner.pp_group.is_first_rank
         ) or self._use_draft_input_embeds
@@ -569,7 +574,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             device=self.device,
             max_bs=self.max_bs,
             max_num_tokens=self.max_num_tokens,
-            cache_loc_dtype=self._cache_loc_dtype(),
+            cache_loc_dtype=cache_loc_dtype,
             is_multimodal=self.is_multimodal,
             hidden_size=input_embeds_hidden_size,
             dtype=self.model_runner.dtype,
@@ -599,7 +604,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             device=self.device,
             max_bs=self.max_bs,
             max_num_token=self.max_num_tokens,
-            cache_loc_dtype=self._cache_loc_dtype(),
+            cache_loc_dtype=cache_loc_dtype,
             is_multimodal=self.is_multimodal,
             hidden_size=input_embeds_hidden_size,
             embed_dtype=input_embeds_dtype,
@@ -701,6 +706,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # chunked-prefix topology; backend capability is validated separately.
         self._capture_chunked_prefix = (
             self._is_full_backend
+            and uses_kv_cache
             and not get_schedule().disable_chunked_prefix_cache
             and self.dllm_attention is None
         )
@@ -1897,7 +1903,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 next_token_logits_buffer=self._next_token_logits_buffer(bs),
                 orig_seq_lens=shape_inputs["orig_seq_lens"],
                 seq_lens_cpu=torch.tensor(capture_seq_lens, device="cpu"),
-                out_cache_loc=_slot("out_cache_loc"),
+                out_cache_loc=(
+                    _slot("out_cache_loc")
+                    if registry.has_slot("out_cache_loc")
+                    else None
+                ),
                 seq_lens_sum=num_tokens,
                 mamba_track_indices=(
                     _slot("mamba_track_indices")
@@ -2317,7 +2327,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             _slot("input_embeds") if registry.has_slot("input_embeds") else None
         )
         positions = _slot("positions")
-        out_cache_loc = _slot("out_cache_loc")
+        out_cache_loc = (
+            _slot("out_cache_loc") if registry.has_slot("out_cache_loc") else None
+        )
         mrope_positions = (
             _slot("mrope_positions")
             if registry.has_slot("mrope_positions")

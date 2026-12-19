@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
@@ -49,6 +50,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        prefill_capacity: Optional[NoKVPrefillCapacity] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -57,6 +59,7 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.prefill_capacity = prefill_capacity
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -114,8 +117,7 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
-        if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        self._release_request_memory(req, checkpoint=checkpoint)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
         """Free a retracted request's memory without a checkpoint and reset it
@@ -149,14 +151,37 @@ class RequestRetirer:
         else:
             resumable = req.resumable_by_rebootstrap
         # TODO (csy): for preempted requests, we may want to insert into the tree
-        if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self._release_request_memory(req, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
 
         req.reset_for_retract()
         return resumable
+
+    def _release_request_memory(self, req: Req, *, checkpoint: bool) -> None:
+        if self.prefill_capacity is not None:
+            self._release_prefill_row(req)
+        elif req.kv.holds_kv or req.kv.holds_mamba:
+            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+    def _release_prefill_row(self, req: Req) -> None:
+        if self.prefill_capacity.release_request(req):
+            self.tree_cache.unlock(req.lock)
+            req.lock = None
+
+    def release_completed_prefill_capacity(self, reqs: Sequence[Req]) -> None:
+        # An abort can leave a launched request's row reserved until the result fence.
+        for req in reqs:
+            self._release_prefill_row(req)
+
+    def rollback_prefill_capacity(self, reqs: Sequence[Req]) -> None:
+        if self.prefill_capacity is not None:
+            for req in reqs:
+                self.sampling_params_pool.release(req)
+                self.prefill_capacity.release_request(req)
+                self.tree_cache.unlock(req.lock)
+                req.lock = None
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
         """Abort a retracted request that will not be requeued. Not finished in place:

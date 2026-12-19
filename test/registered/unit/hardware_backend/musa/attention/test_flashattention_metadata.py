@@ -345,6 +345,7 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
 
         self.assertIs(result, expected)
         backend.token_to_kv_pool.set_kv_buffer.assert_not_called()
+        backend.token_to_kv_pool.get_kv_buffer.assert_not_called()
         backend.flash_attn_varlen_func.assert_called_once()
         backend.flash_attn_with_kvcache.assert_not_called()
         self.assertFalse(backend.flash_attn_varlen_func.call_args.kwargs["causal"])
