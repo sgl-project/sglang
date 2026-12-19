@@ -406,6 +406,62 @@ def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
     return attn_tp_size
 
 
+def handle_kda_tp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.kda_tp_size
+    if not cfg.enable_kda_tp:
+        if size is not None:
+            raise ValueError("--kda-tp-size requires --enable-kda-tp.")
+        return
+    if cfg.disaggregation_mode != "decode":
+        raise ValueError(
+            "--enable-kda-tp runs on the PD decode role only (--disaggregation-mode "
+            f"decode; got {cfg.disaggregation_mode!r})."
+        )
+    if (
+        cfg.attn_dp_size != cfg.tp_size
+        or resolved_view(server_args).attn_cp_size != 1
+        or cfg.dcp_size != 1
+    ):
+        raise ValueError(
+            "--enable-kda-tp requires attention DP == TP and CP and DCP sizes of 1."
+        )
+    if cfg.device != "npu" or cfg.pp_size != 1:
+        raise ValueError("--enable-kda-tp requires Ascend NPU and PP size 1.")
+    if cfg.speculative_algorithm is not None or (
+        cfg.cuda_graph_config is not None
+        and cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+    ):
+        raise ValueError("--enable-kda-tp requires eager decode without speculation.")
+    if (
+        cfg.disaggregation_decode_enable_radix_cache
+        or cfg.enable_linear_replayssm
+        or cfg.enable_hierarchical_cache
+        or cfg.enable_unified_memory
+    ):
+        raise ValueError(
+            "--enable-kda-tp requires static state slots without PD decode radix cache, HiCache or ReplaySSM."
+        )
+    if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+        raise ValueError(
+            "--enable-kda-tp needs scheduler DP synchronization for state imports."
+        )
+
+    from sglang.srt.configs.model_config import is_kimi_k3
+
+    hf_config = model_config_of(server_args).hf_config
+    if not is_kimi_k3(hf_config):
+        raise ValueError("--enable-kda-tp requires Kimi-K3.")
+    size = cfg.tp_size if size is None else size
+    text = getattr(hf_config, "text_config", hf_config)
+    heads = text.linear_attn_config["num_heads"]
+    if size < 2 or cfg.tp_size % size or heads % size:
+        raise ValueError(
+            f"KDA TP size {size} must be at least 2 and divide both TP size "
+            f"{cfg.tp_size} and the KDA head count {heads}."
+        )
+
+
 def handle_decode_context_parallelism(server_args: Any):
     run_post_process_pass(server_args, _dcp_comm_backend_default)
     cfg = resolving_view(server_args)

@@ -273,6 +273,16 @@ class Parallel(msgspec.Struct):
         bool,
         "Shard dense MLP weights across the attention TP group under DP attention.",
     ] = False
+    enable_kda_tp: A[
+        bool,
+        "Shard Kimi-K3 KDA weights and state on Ascend PD decode in eager mode. "
+        "Requires attention DP == TP and attention TP 1.",
+    ] = False
+    kda_tp_size: A[
+        Optional[int],
+        "Number of adjacent TP ranks per KDA group on NPU. Defaults to the full "
+        "TP group. Must divide both TP size and the KDA head count.",
+    ] = None
     dense_dwdp_size: A[
         Optional[int],
         "DWDP group size for the dense weights (attention projections, shared "
@@ -473,6 +483,7 @@ class Parallel(msgspec.Struct):
     )
     world_group = Derived(doc="The WORLD group.")
     tp_group = Derived(doc="The tensor-parallel group.")
+    kda_tp_group = Derived(doc="The local KDA tensor-parallel subgroup.")
     pp_group = Derived(doc="The pipeline group.")
     moe_ep_group = Derived(doc="The expert-parallel group.")
     moe_dp_group = Derived(doc="The MoE data-parallel group.")

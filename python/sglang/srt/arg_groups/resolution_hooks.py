@@ -89,6 +89,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_shared_experts_tp",
         "handle_dense_dwdp",
         "handle_shared_experts_dwdp",
+        "handle_kda_tp",
         "handle_elastic_ep",
         "validate_experimental_sgl_marlin",
         "handle_speculative_decoding",
