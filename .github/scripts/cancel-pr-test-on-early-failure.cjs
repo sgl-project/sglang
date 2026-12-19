@@ -14,11 +14,11 @@
 const { resolveCiLabels } = require("./ci-labels.cjs");
 const { findRootCauseFailures } = require("./check-pr-test-health.cjs");
 
-const META_JOB_BASE_NAMES = new Set(["cancel-on-early-failure", "pr-test-finish"]);
+const INDEPENDENT_TEST_JOB_PREFIX = "call-multimodal-gen-tests /";
 
 function isMetaJob(jobName) {
   const baseName = String(jobName || "").split(/[ /]/)[0];
-  return META_JOB_BASE_NAMES.has(baseName);
+  return baseName === "pr-test-finish" || /^cancel-on-.+-failure$/.test(baseName);
 }
 
 async function listLatestJobs(github, owner, repo, runId, core) {
@@ -102,10 +102,13 @@ async function cancelOnEarlyFailure({ github, context, core }) {
       return { cancelled: false, reason: "bypass-fail-fast" };
     }
 
-    // Require an actual failed producer/test/build job (not a standalone
-    // wait-for-jobs API outage or non-blocking pilot/h20/NPU job).
+    // Require an actual failed non-independent producer/test/build job (not a
+    // standalone wait-for-jobs API outage, non-blocking pilot/h20/NPU job, or
+    // peer diffusion test failure whose independent H100/B200 suites should
+    // keep collecting results).
     const rootCauses = findRootCauseFailures(jobs, {
       core,
+      independentTestJobPrefix: INDEPENDENT_TEST_JOB_PREFIX,
       excludeWaitJobs: true,
     });
     if (rootCauses.length === 0) {

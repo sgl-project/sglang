@@ -171,8 +171,8 @@ function findRootCauseFailures(jobs, {
       core.info(`[health-check] Filtered out coverage summary: ${j.name}`);
       return false;
     }
-    // finish and auto-cancel only observe producer results; they are never root causes
-    if (baseName === 'pr-test-finish' || baseName === 'cancel-on-early-failure') {
+    // finish and early-failure cancel observers only observe producer results; they are never root causes
+    if (baseName === 'pr-test-finish' || /^cancel-on-.+-failure$/.test(baseName)) {
       core.info(`[health-check] Filtered out summary/control job: ${j.name}`);
       return false;
     }
