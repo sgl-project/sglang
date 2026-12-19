@@ -1359,8 +1359,8 @@
             "expected_load_ms": 34589.89,
             "stages_ms": {
                 "InputValidationStage": 16.43,
-                "ImageEncodingStage": 602.8,
-                "ImageVAEEncodingStage": 67.95,
+                "ImageEncodingStage": 418.63,
+                "ImageVAEEncodingStage": 287.34,
                 "LatentPreparationStage": 0.17,
                 "TimestepPreparationStage": 9.53,
                 "DenoisingStage": 26686.38,
