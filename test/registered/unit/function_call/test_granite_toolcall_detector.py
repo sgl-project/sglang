@@ -62,6 +62,20 @@ class TestGraniteToolCallDetector(CustomTestCase):
             "1 < 2 then " + _call("noargs", []),
         ]
 
+    def test_number_arguments_preserve_large_integers(self):
+        self.tools[0].function.parameters["properties"]["value"] = {"type": "number"}
+        for detector in (GraniteToolCallDetector, Qwen3CoderDetector):
+            for raw in ("9007199254740993", "-9007199254740993", "1.25", "1e3"):
+                with self.subTest(detector=detector.__name__, raw=raw):
+                    text = _call("get_weather", [("value", raw)])
+                    result = detector().detect_and_parse(text, self.tools)
+                    _, streamed = _assemble(detector(), list(text), self.tools)
+                    for args in (result.calls[0].parameters, streamed[0]["args"]):
+                        actual = json.loads(args)["value"]
+                        expected = json.loads(raw)
+                        self.assertEqual(actual, expected)
+                        self.assertIs(type(actual), type(expected))
+
     def test_non_streaming_matches_qwen3_coder(self):
         for text in self.samples:
             g = GraniteToolCallDetector().detect_and_parse(text, self.tools)

@@ -157,7 +157,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 keep_int = "." not in raw and "e" not in raw.lower()
                 number = float(raw)
                 if keep_int and number.is_integer():
-                    return int(number)
+                    # Parse the original literal to avoid rounding above 2**53.
+                    return int(raw)
                 return number
             except Exception:
                 logger.warning(
