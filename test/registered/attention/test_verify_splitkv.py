@@ -30,11 +30,20 @@ from sglang.kernels.ops.attention.verify_splitkv import (
     can_handle,
     verify_splitkv_fwd,
 )
+from sglang.srt.utils import is_gfx942_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+
+# gfx942 KV caches store fp8 as e4m3fnuz (it has no OCP e4m3 MFMA).
+_FP8_KV = (
+    torch.float8_e4m3fnuz
+    if torch.cuda.is_available() and is_gfx942_supported()
+    else torch.float8_e4m3fn
+)
 
 # Split-KV accumulates the prefix in parallel splits and merges via log-sum-exp;
 # it differs from the single-pass extend kernel only by reduction order. On-GPU
@@ -265,7 +274,33 @@ class TestVerifySplitKV(CustomTestCase):
             head_dim=64,
             v_head_dim=64,
             sinks=self._gpt_oss_sinks(32, prefix_lens),
-            kv_buffer_dtype=torch.float8_e4m3fn,
+            kv_buffer_dtype=_FP8_KV,
+        )
+
+    def test_numerics_head_dim_512(self):
+        # Gemma 4 global-attention layers (head_dim 512, GQA 8): 31B has 32/4
+        # heads, 26B-A4B 16/2. l_ext 4 is the 3-step MTP recipe, 7 the
+        # assistant checkpoints' num_assistant_tokens=6.
+        for h_q, h_kv in ((32, 4), (16, 2)):
+            for l_ext in (4, 7):
+                with self.subTest(h_q=h_q, l_ext=l_ext):
+                    self._run_parity(
+                        [1536, 9000],
+                        l_ext=l_ext,
+                        h_q=h_q,
+                        h_kv=h_kv,
+                        head_dim=512,
+                        v_head_dim=512,
+                    )
+
+    def test_numerics_head_dim_512_fp8_kv(self):
+        self._run_parity(
+            [1536, 9000],
+            h_q=32,
+            h_kv=4,
+            head_dim=512,
+            v_head_dim=512,
+            kv_buffer_dtype=_FP8_KV,
         )
 
     def test_numerics_short_prefix_poisoned_scratch(self):
