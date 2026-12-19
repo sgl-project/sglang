@@ -36,6 +36,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     backend = SimpleNamespace(
         forward_metadata=metadata,
         _trtllm_fused_q=False,
+        _trtllm_prefill_shard_q=False,
         kv_cache_dtype=torch.bfloat16,
         kv_layers=_routed(
             SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
@@ -69,6 +70,33 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
 
 
 class TestDSABackendDPPadding(CustomTestCase):
+    def test_idle_graph_skips_shard_q_planning(self):
+        """Graph padding can give an idle attention group a full extend batch."""
+        backend = _trtllm_backend(
+            None,
+            dsa_index_topk=2048,
+            _trtllm_prefill_shard_q=True,
+            _prims_ts_prefill_shard_q=False,
+            use_mha=False,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=0,
+            seq_lens_cpu=torch.tensor([1024]),
+            spec_info=None,
+        )
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.is_cp_active",
+                return_value=False,
+            ),
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            bounds = DeepseekSparseAttnBackend._prefill_shard_q_bounds(
+                backend, batch, [1024]
+            )
+        self.assertEqual(bounds, {})
+
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
             patch(
