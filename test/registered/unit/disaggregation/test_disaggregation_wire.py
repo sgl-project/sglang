@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common import conn as common_conn
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -39,6 +40,7 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     StagingReq,
     WireAuxData,
+    WireError,
 )
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -3648,6 +3650,84 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             recv, manager._parse_prefill_inbound, handled.append
         )
         self.assertEqual(handled, [AbortNotification(room=2)])
+
+    def test_a_handler_error_stops_the_engine(self):
+        manager = self._manager()
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        inbox = [good, good]
+
+        def recv():
+            if len(inbox) != 2:
+                self.fail("read another message after a fatal handler error")
+            return inbox.pop(0)
+
+        def handle(parsed):
+            raise RuntimeError("handler failed")
+
+        manager._stopped = False
+        with (
+            patch.object(common_conn, "_stop_engine") as stop,
+            self.assertLogs(common_conn.logger, level="ERROR"),
+        ):
+            manager._serve_control_messages(
+                recv, manager._parse_prefill_inbound, handle
+            )
+        stop.assert_called_once_with()
+        self.assertEqual(len(inbox), 1)
+
+    def test_a_wire_error_in_a_handler_drops_only_that_message(self):
+        manager = self._manager()
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        inbox = [good, good]
+        handled = []
+
+        def recv():
+            if inbox:
+                return inbox.pop(0)
+            manager._stopped = True
+            return None
+
+        def handle(parsed):
+            if not handled:
+                handled.append(None)
+                raise WireError("bad peer state")
+            handled.append(parsed)
+
+        manager._stopped = False
+        with patch.object(common_conn, "_stop_engine") as stop:
+            manager._serve_control_messages(
+                recv, manager._parse_prefill_inbound, handle
+            )
+        stop.assert_not_called()
+        self.assertEqual(handled, [None, AbortNotification(room=2)])
+
+    def test_a_handler_error_during_teardown_does_not_stop_the_engine(self):
+        manager = self._manager()
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        inbox = [good, good]
+
+        def recv():
+            if len(inbox) != 2:
+                self.fail("read another message after teardown")
+            return inbox.pop(0)
+
+        def handle(parsed):
+            manager._stopped = True
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+        manager._stopped = False
+        with patch.object(common_conn, "_stop_engine") as stop:
+            manager._serve_control_messages(
+                recv, manager._parse_prefill_inbound, handle
+            )
+        stop.assert_not_called()
+        self.assertEqual(len(inbox), 1)
 
     def test_tv1_schema_is_frozen(self):
         """Mooncake's Transport Ver 1 (tv1) is on the wire: a field added, moved,

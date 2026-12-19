@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import signal
 import threading
 import time
 from collections import defaultdict
@@ -21,6 +22,7 @@ from typing import (
 import msgspec
 import numpy as np
 import numpy.typing as npt
+import psutil
 import requests
 import torch.distributed as dist
 import zmq
@@ -122,6 +124,11 @@ logger = logging.getLogger(__name__)
 # Connect budget for the retract rebootstrap POST: an unreachable prefill must
 # fail in seconds, not waiting_timeout (urllib3 also applies it to body writes).
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
+
+
+def _stop_engine() -> None:
+    """Signal the launcher the same way as a scheduler exception."""
+    psutil.Process().parent().send_signal(signal.SIGQUIT)
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -1029,6 +1036,17 @@ class CommonKVManager(BaseKVManager):
                 handle(parsed)
             except WireError as e:
                 logger.error("Dropping a PD control message: %s", e)
+            except Exception:
+                if self._stopped:
+                    # Teardown releases resources that an in-flight handler can
+                    # still be using. Don't stop the engine during a role switch.
+                    logger.info("A PD control message handler failed during teardown")
+                    return
+                logger.exception(
+                    "A PD control message handler failed; stopping the engine"
+                )
+                _stop_engine()
+                return
 
     def drop_from_unregistered(self, body) -> None:
         """Drops an hv1 message from a decode rank this prefill has no REGISTER
