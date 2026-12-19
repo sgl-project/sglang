@@ -148,6 +148,17 @@ class BaseTpWorker(ABC):
         runners = self.model_runner_list or [self.model_runner]
         return sum(runner.preloaded_weights_bytes for runner in runners)
 
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            graph_runner
+            for runner in self.model_runner_list or [self.model_runner]
+            for graph_runner in (
+                runner.prefill_cuda_graph_runner,
+                runner.decode_cuda_graph_runner,
+            )
+        ]
+
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
 

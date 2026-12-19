@@ -48,7 +48,7 @@ The uv steps below use a managed Python installation that includes its developme
 
 Docker includes Python, SGLang, and its dependencies; no separate host Python installation is required.
 
-The docker images are available on Docker Hub at [lmsysorg/sglang](https://hub.docker.com/r/lmsysorg/sglang/tags), built from [Dockerfile](https://github.com/sgl-project/sglang/tree/main/docker).
+The docker images are published under the [lmsysorg](https://hub.docker.com/u/lmsysorg) Docker Hub organization, one repository per image family (see [Docker image repositories](#docker-image-repositories)), built from [Dockerfile](https://github.com/sgl-project/sglang/tree/main/docker).
 Use Linux with a supported NVIDIA GPU, a CUDA 13-compatible driver, [Docker Engine](https://docs.docker.com/engine/install/), and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Complete the Toolkit guide's Docker runtime configuration before starting a GPU container.
 
 SGLang images ship a CUDA 13 environment. CUDA 12 images (`-cu12` / `-cu129`) are no longer published; `lmsysorg/sglang:v0.5.19-cu129` is the last CUDA 12 tag.
@@ -66,11 +66,32 @@ docker pull lmsysorg/sglang:latest
 
 The examples use `latest`. To use another image, replace the tag in the pull and run commands:
 
-- Nightly: Built daily from the latest `main`, including changes not yet in a stable release. Choose a tag from the [nightly image list](https://hub.docker.com/r/lmsysorg/sglang/tags?name=nightly).
-- Runtime: A smaller image of the same stable release, with inference dependencies and fewer development utilities. Use the `latest-runtime` tag.
+- Nightly: Built daily from the latest `main`, including changes not yet in a stable release. Use `lmsysorg/sglang-nightly:dev`, or choose a dated tag from the [nightly image list](https://hub.docker.com/r/lmsysorg/sglang-nightly/tags).
+- Runtime: A smaller image of the same stable release, with inference dependencies and fewer development utilities. Use `lmsysorg/sglang-runtime:latest`.
 - AWS EFA: The CUDA 13 images above include the AWS EFA userspace for EFA-enabled EC2 instances. See [AWS EFA](/docs/advanced_features/pd_disaggregation#aws-efa) for the settings that enable it.
 
 For reproducible deployments, use a specific release or dated nightly tag from [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang/tags).
+
+<a id="docker-image-repositories"></a>
+**Docker image repositories**
+
+Each image family has its own repository under `lmsysorg`:
+
+| Repository | Contents | Example tags |
+|---|---|---|
+| [`lmsysorg/sglang`](https://hub.docker.com/r/lmsysorg/sglang/tags) | Stable CUDA releases (amd64 + arm64) and day-0 model images | `latest`, `vX.Y.Z`, `<model>` |
+| [`lmsysorg/sglang-nightly`](https://hub.docker.com/r/lmsysorg/sglang-nightly/tags) | Nightly CUDA builds of `main` | `dev`, `nightly-dev-<date>-<sha>` |
+| [`lmsysorg/sglang-runtime`](https://hub.docker.com/r/lmsysorg/sglang-runtime/tags) | Stable runtime images | `latest`, `vX.Y.Z` |
+| [`lmsysorg/sglang-rocm`](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags) | Stable AMD ROCm releases | `vX.Y.Z-rocm720-mi35x` |
+| [`lmsysorg/sglang-rocm-nightly`](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags) | Nightly AMD ROCm builds | `vX.Y.Z-rocm10-mi35x-<date>` |
+| [`lmsysorg/sglang-xpu`](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags) | Stable Intel XPU releases | `vX.Y.Z` |
+| [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) | Stable Ascend NPU releases | `vX.Y.Z-cann9.2.0-a3` |
+| [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) | Nightly Ascend NPU builds | `main-cann9.2.0-a3` |
+| [`lmsysorg/sglang-cpu`](https://hub.docker.com/r/lmsysorg/sglang-cpu/tags) | Stable CPU releases (Intel Xeon, Arm64) | `vX.Y.Z-xeon`, `vX.Y.Z-arm64` |
+
+<Note>
+This layout starts with **v1.0.1**. Images for versions **earlier than v1.0.1** keep their original paths: every platform's releases stay in `lmsysorg/sglang` with a platform suffix (for example `lmsysorg/sglang:v1.0.0-rocm720-mi35x`, `lmsysorg/sglang:v1.0.0-runtime`, `lmsysorg/sglang:v1.0.0-xpu`, `lmsysorg/sglang:v1.0.0-xeon`, `lmsysorg/sglang:v1.0.0-arm64-cpu`, `lmsysorg/sglang:v1.0.0-cann9.1.0-a3`), and nightly images published before the split stay in `lmsysorg/sglang` (CUDA, NPU) or `lmsysorg/sglang-rocm` (ROCm). Pinned tags in these docs that predate v1.0.1 use those old paths on purpose.
+</Note>
 
 **Start a container**
 
@@ -148,7 +169,7 @@ Some of SGLang's dependencies only publish pre-releases on PyPI, so without `--p
 To pick up the latest features and fixes before the next stable release, install a nightly build. Nightly wheels are built from the latest `main` and published to the SGLang wheel index. Add that index with `--extra-index-url`, and combine `--prerelease=allow` with `--index-strategy unsafe-best-match` so uv considers the nightly (pre-release) version alongside PyPI:
 
 ```bash Command
-uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://docs.sglang.ai/whl/cu130/ sglang
+uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://docs.sglang.io/whl/cu130/ sglang
 ```
 
 </Accordion>

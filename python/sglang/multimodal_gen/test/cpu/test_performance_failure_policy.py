@@ -3,6 +3,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -141,6 +142,8 @@ def test_infrastructure_failure_policy_is_unchanged(output):
 def test_performance_retry_recovers_only_failed_items(
     tmp_path, monkeypatch, with_deadline
 ):
+    monkeypatch.delenv("DIFFUSION_RETRY_DIR", raising=False)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     if with_deadline:
         monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() + 600))
@@ -166,6 +169,8 @@ def test_performance_retry_recovers_only_failed_items(
 
 
 def test_retry_budget_preserves_failure_and_report(tmp_path, monkeypatch, capfd):
+    monkeypatch.delenv("DIFFUSION_RETRY_DIR", raising=False)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() - 1))
     test_file = tmp_path / "test_budget.py"
@@ -200,7 +205,7 @@ def test_retry_estimate_excludes_successful_cases(tmp_path):
 
 
 def test_performance_failure_survives_real_pytest_runner(tmp_path):
-    # share imports across failure scenarios while exercising all seven real attempts
+    # share imports across failure scenarios while exercising all four real attempts
     problems = [
         "regression",
         "missing_baseline",
@@ -295,7 +300,9 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
     )
     report = tmp_path / "junit.xml"
     env = os.environ.copy()
+    env.pop("DIFFUSION_RETRY_DIR", None)
     env.update(
+        RUNNER_TEMP=str(tmp_path),
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         SGLANG_GEN_BASELINE="0",
         SGLANG_GEN_GT="0",
@@ -316,8 +323,8 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert "[performance]" in output, output
-    assert output.count("Starting pytest attempt") == 7, output
-    assert "Max retry exceeded (6)" in output, output
+    assert output.count("Starting pytest attempt") == 4, output
+    assert "Job retry limit reached (3 retries)" in output, output
     for problem in problems:
         retained = (
             0 if problem in {"missing_record", "missing_e2e", "missing_log"} else 1
@@ -326,5 +333,77 @@ def test_performance_failure_survives_real_pytest_runner(tmp_path):
             f"GUARD_CASE={problem} GUARD_REQUESTS=1 "
             f"LORA_CHECKS=0 RETAINED_METRICS={retained}"
         )
-        assert output.count(marker) == 7, output
+        assert output.count(marker) == 4, output
         assert f"'{problem}': 'fail'" in output, output
+
+
+def test_job_retry_budget_shared_across_container_processes(tmp_path):
+    """Separate docker exec processes using DIFFUSION_RETRY_DIR (without
+    GITHUB_ACTIONS or RUNNER_TEMP) share three retries across the whole job."""
+    retry_dir = tmp_path / "container-tmp"  # intentionally absent to test mkdir
+    case_file = tmp_path / "test_group1.py"
+    case_file.write_text(
+        "from pathlib import Path\n"
+        "def test_recovers_on_second_attempt():\n"
+        "    marker = Path(__file__).with_suffix('.seen')\n"
+        "    if not marker.exists():\n"
+        "        marker.touch()\n"
+        "        assert False, '[performance] transient cold load'\n"
+    )
+    standalone_file = tmp_path / "test_group2.py"
+    standalone_file.write_text(
+        "def test_exhausts_remaining_retries():\n"
+        "    assert False, '[performance] persistent regression'\n"
+    )
+    unit_file = tmp_path / "test_group3.py"
+    unit_file.write_text(
+        "def test_runs_initial_pass_with_zero_retries_left():\n"
+        "    assert False, 'TimeoutError: still gets initial pass'\n"
+    )
+
+    # Mirror the AMD docker exec environment: no GITHUB_ACTIONS or RUNNER_TEMP.
+    container_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(
+            ("GITHUB_", "RUNNER_", "SGLANG_DIFFUSION_RETRY", "DIFFUSION_RETRY_")
+        )
+    }
+    container_env.update(
+        DIFFUSION_RETRY_DIR=str(retry_dir),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+    )
+
+    def invoke(target: Path) -> subprocess.CompletedProcess[str]:
+        cmd = (
+            "from sglang.multimodal_gen.test.runner.pytest_runner import run_pytest; "
+            f"code, _, _ = run_pytest([{str(target)!r}]); raise SystemExit(code)"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", cmd],
+            cwd=tmp_path,
+            env=container_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    # Process 1 (e.g., server parametrized cases): 1 retry -> 2 left.
+    first = invoke(case_file)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert first.stdout.count("Starting pytest attempt") == 2, first.stdout
+    assert (retry_dir / "diffusion-retries-left").read_text().strip() == "2"
+
+    # Process 2 (e.g., standalone file): initial pass + remaining 2 retries -> 0 left.
+    second = invoke(standalone_file)
+    assert second.returncode == 1, second.stdout + second.stderr
+    assert second.stdout.count("Starting pytest attempt") == 3, second.stdout
+    assert "Job retry limit reached (3 retries)" in second.stdout, second.stdout
+    assert (retry_dir / "diffusion-retries-left").read_text().strip() == "0"
+
+    # Process 3 (e.g., separate docker exec unit step): initial pass only, 0 retries.
+    third = invoke(unit_file)
+    assert third.returncode == 1, third.stdout + third.stderr
+    assert third.stdout.count("Starting pytest attempt") == 1, third.stdout
+    assert "Job retry limit reached (3 retries)" in third.stdout, third.stdout
+    assert (retry_dir / "diffusion-retries-left").read_text().strip() == "0"

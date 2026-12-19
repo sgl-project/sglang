@@ -13,7 +13,14 @@ from unittest.mock import patch
 
 import psutil
 
-PROCESS_PATH = Path(__file__).parents[2] / "runtime" / "utils" / "process.py"
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+PROCESS_PATH = (
+    Path(__file__).resolve().parents[4]
+    / "python/sglang/multimodal_gen/runtime/utils/process.py"
+)
 SPEC = importlib.util.spec_from_file_location("multimodal_process", PROCESS_PATH)
 assert SPEC is not None and SPEC.loader is not None
 PROCESS = importlib.util.module_from_spec(SPEC)

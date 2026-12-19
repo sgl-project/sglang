@@ -176,6 +176,22 @@ def test_sharded_component_accuracy_launches_all_ranks(monkeypatch, num_gpus):
     ]
 
 
+def test_two_gpu_qwen_graph_runs_only_parallel_variants(monkeypatch):
+    target_dir = Path(__file__).resolve().parents[1] / "server"
+    rel = "../unit/test_qwen3_encoder_graph_cuda.py"
+    targets = []
+
+    def record(files, **kwargs):
+        targets.extend(files)
+        return 0, [], {}
+
+    monkeypatch.setattr(run_suite, "run_pytest", record)
+    run_suite._run_standalone_file("2-gpu", rel, target_dir)
+    assert targets == [
+        f"{target_dir / rel}::test_tensor_parallel_encoder_replays_bitwise_like_eager"
+    ]
+
+
 def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_path):
     """Standalone files used to own a shard, so cases could not block them."""
     standalone_rel = "../single_test_file/test_disagg_server.py"
@@ -216,6 +232,9 @@ def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_
 
 @pytest.fixture
 def log_partition(monkeypatch, tmp_path):
+    monkeypatch.delenv("DIFFUSION_RETRY_DIR", raising=False)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() - 1))
     monkeypatch.setattr(run_suite, "get_case_est_time", lambda case: 1)
@@ -280,8 +299,15 @@ def test_failure_reasons_follow_successful_standalone_output(log_partition, capf
     assert output.count("Retry budget exhausted") == 1
 
 
-def test_final_reasons_exclude_recovered_cases(log_partition, monkeypatch, capfd):
+@pytest.mark.parametrize("in_container", [False, True])
+def test_final_reasons_exclude_recovered_cases(
+    log_partition, monkeypatch, capfd, in_container, tmp_path
+):
     """Recovered retries must not reappear as failures beside a later failing file."""
+    if in_container:
+        monkeypatch.delenv("GITHUB_ACTIONS")
+        monkeypatch.delenv("RUNNER_TEMP")
+        monkeypatch.setenv("DIFFUSION_RETRY_DIR", str(tmp_path))
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() + 600))
     code = log_partition(
         """
@@ -296,12 +322,14 @@ def test_final_reasons_exclude_recovered_cases(log_partition, monkeypatch, capfd
         """,
         """
         def test_standalone():
-            assert False, 'standalone failure reason'
+            assert False, '[performance] standalone failure reason'
         """,
     )
     output = capfd.readouterr().out
     assert code == 1
     assert "Recovered retryable failures on attempt 2" in output
+    # one retry recovered the case, leaving two for the standalone file
+    assert output.count("Starting pytest attempt") == 2 + 3
     tail = output.split("Failed cases and reasons", 1)[1]
     assert "test_generation" not in tail
     assert "test_standalone" in tail

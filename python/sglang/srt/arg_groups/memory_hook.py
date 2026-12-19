@@ -8,6 +8,11 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.arg_utils import with_fallback
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    auto_kv_sizing_candidate,
+    decide_auto_kv_sizing,
+    record_auto_kv_sizing,
+)
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -17,8 +22,6 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import (
     caller_supplied,
     declare_resolution,
-    post_capture_kv_sizing_planned,
-    record_post_capture_kv_sizing_plan,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
@@ -206,7 +209,7 @@ def handle_gpu_memory_settings(server_args: Any):
     if prefill_cuda_graph_config.max_bs is None:
         if (
             not use_mla_backend(server_args)
-            or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
+            or auto_kv_sizing_candidate(server_args).active
         ):
             prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
         else:
@@ -269,15 +272,12 @@ def handle_mem_fraction_static(server_args: Any):
     cfg = resolving_view(server_args)
     gpu_mem = get_device_memory_capacity(cfg.device)
     decode_cuda_graph_config = cfg.cuda_graph_config.decode
-    use_post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
-    record_post_capture_kv_sizing_plan(server_args, use_post_capture_kv_sizing)
+    decision = decide_auto_kv_sizing(server_args)
+    record_auto_kv_sizing(server_args, decision)
+    use_post_capture_kv_sizing = decision.active
 
-    # A model hook's default fraction is tuned for the eager-reserve path;
-    # post-capture sizing replaces it, while a fraction the caller set is kept.
-    if cfg.mem_fraction_static is None or (
-        use_post_capture_kv_sizing
-        and not caller_supplied(server_args, "mem_fraction_static")
-    ):
+    # A model hook's default fraction is tuned for the eager-reserve path.
+    if cfg.mem_fraction_static is None or use_post_capture_kv_sizing:
         model_config = model_config_of(server_args)
         from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
             apply_nemotron_decision_prefill_defaults,
@@ -446,23 +446,30 @@ def reserve_for_deepep_a2a_mb(server_args: Any) -> float:
     return 0.0
 
 
+_VLM_FIXED_RESERVE_MB = 8 * 1024
+
+
 def adjust_mem_fraction_for_vlm(
     mem_fraction_static: float,
     model_config,
     post_capture_kv_sizing: bool,
     gpu_mem,
 ) -> float:
+    fixed_reserve = (
+        mem_fraction_static - _VLM_FIXED_RESERVE_MB / gpu_mem
+        if gpu_mem is not None
+        else mem_fraction_static
+    )
     if post_capture_kv_sizing:
         # Graph and activation memory will be measured after capture, so only
         # reserve a fixed 8 GiB of VLM headroom for image-encoder execution here.
-        return (
-            mem_fraction_static - 8 * 1024 / gpu_mem
-            if gpu_mem is not None
-            else mem_fraction_static
-        )
+        return fixed_reserve
 
     vision_config = getattr(model_config.hf_config, "vision_config", None)
     if vision_config is None:
+        # DeepSeek-V4.1 flattens its vision tower into top-level fields.
+        if getattr(model_config.hf_config, "vision_n_layers", 0) > 0:
+            return fixed_reserve
         return mem_fraction_static
 
     # roughly reduce the mem_fraction_static base on params of Vit

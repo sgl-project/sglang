@@ -74,6 +74,7 @@ class KVArgs:
     kv_layout: Optional[str] = None
     # Target DSA latent row encoding, independent of padding between host pages.
     dsa_kv_format: Optional[str] = None
+    watermark_policy: Optional[str] = None
     host_kv_data_ptrs: Optional[List[int]] = None
     host_kv_data_lens: Optional[List[int]] = None
     host_kv_item_lens: Optional[List[int]] = None

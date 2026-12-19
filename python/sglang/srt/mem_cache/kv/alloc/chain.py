@@ -106,6 +106,26 @@ def _units_key(demands: Mapping[str, int]) -> Tuple[Tuple[str, int], ...]:
     return tuple(sorted(demands.items()))
 
 
+def _own_take_extent(
+    band: Band, take, extent: Optional[Tuple[int, int]]
+) -> Optional[Tuple[int, int]]:
+    """Widen a flushed end's pinned ``extent`` to cover its own post-take
+    frontier (``take``), decided purely from logical state so every rank picks
+    the exact same packed span on both device pack and host flush."""
+    if band.grow_direction == "float" or take is None or take.count() == 0:
+        return extent
+    first, end = band._span_range()
+    if band.grow_direction == "up":
+        keep_end = min(end, take.high_byte // band.entry_bytes_per_page)
+        if extent is not None:
+            keep_end = max(keep_end, extent[1])
+        return (first, keep_end) if keep_end > first else extent
+    keep_first = max(first, take.low_byte // band.entry_bytes_per_page)
+    if extent is not None:
+        keep_first = min(keep_first, extent[0])
+    return (keep_first, end) if keep_first < end else extent
+
+
 def _one_operation(method):
     """Run a chain allocation as one allocator operation over every member
     (`band.py::allocator_operation`): its host reads come before its first
@@ -1084,32 +1104,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
 
-    def prealloc_fits(
-        self,
-        demand: KVDemand,
-        *,
-        evictable: Dict[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Dict[str, int]] = None,
-    ) -> bool:
-        """A decode-node preallocation on the admission rule: its tokens, window
-        tails and state slots priced together. The scheduler's budgets count from
-        zero (`capacity.shares_memory`): each is minus what it holds back for pending
-        work, charged as pending demand, never as a per-side cap, since the sides
-        share bytes."""
-        demand = demand.checked(self.window_pool_names())
-        windows = dict(demand.window_tokens)
-        for name, budget in (window_budget_tokens or {}).items():
-            windows[name] += max(0, -budget)
-        return self.admits(
-            KVDemand(
-                demand.full_tokens + max(0, -full_budget_tokens),
-                windows,
-                demand.state_slots,
-                demand.request_rows,
-            ),
-            evictable=evictable,
-        )
+    def prealloc_fits(self, demand: KVDemand, **budgets) -> bool:
+        raise TypeError("Shared memory requires ChainPrefillBudget.admits")
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;
@@ -1290,7 +1286,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             "sglang.srt.mem_cache.capacity instead"
         )
 
-    admit_preallocation = _asks_the_cache
     create_prefill_budget = _asks_the_cache
     evict_to_free_tokens = _asks_the_cache
     check_decode_capacity = _asks_the_cache
@@ -1718,6 +1713,19 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             # The extend kernel hands new pages out in token order, so the tail is
             # a slice, not a data-dependent filter that would block the host.
             bind = new_virtual_pages[new_virtual_pages.numel() - num_pages :]
+            if (
+                window_tail_pages is None
+                and consumer == Consumer.FORWARD
+                and window.grow_direction != "float"
+                and bind.numel() > 1
+                and (pages is not None or window.grow_direction == "up")
+            ):
+                # A prompt's early tokens are retired by SWA right after prefill
+                # while its tail survives into the radix tree and HiCache D2H
+                # backup. Placing early virtual pages at the frontier-most
+                # physical pages lets SWA retirement vacate the frontier cleanly
+                # without leaving active backup readers blocking peer growth.
+                bind = bind.flip(0)
             if pages is None:
                 if window.place_pages(bind, num_pages, consumer) is None:
                     raise RuntimeError(
@@ -1898,14 +1906,16 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             for band in ends
             if band.sub_pool_name not in flush
         )
+        has_readers = any(band.has_stream_readers() for band in ends)
+        read_readers = has_readers and not op.waited
         pinned = {band.sub_pool_name: PinnedPages() for band in ends}
-        if needs_pinned:
-            if op.waited and any(b.has_network_rows() for b in ends):
+        if needs_pinned or read_readers:
+            if needs_pinned and op.waited and any(b.has_network_rows() for b in ends):
                 # The extents are a host read behind that wait. The bands read
                 # ahead before it, so the host relief reads nothing new.
                 return None
-            pinned = network_pinned_pages(ends)
-            if any(pin.extent for pin in pinned.values()):
+            pinned = network_pinned_pages(ends, include_stream_readers=read_readers)
+            if needs_pinned and any(pin.extent for pin in pinned.values()):
                 no_pinned = PinnedPages(None, ())
                 snapshot = msgspec.structs.replace(
                     snapshot,
@@ -1928,13 +1938,35 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             or not all(bands[name].can_pack_on_device() for name in plan.flush)
         ):
             return None
+        # Clamp each flushed end's packed extent to at least its own post-take
+        # frontier (`plan.takes[name]`): evacuating interior holes that the same
+        # band will immediately re-extend into wastes copies and makes the
+        # band's own acquire stall on any backup reader of those pages.
+        # Decided strictly from shared `plan` + logical pinned extents (alike on
+        # every rank); `reader_ranges` never alters layout and only tightens
+        # rank-local GPU `StreamTransfer` fences inside `Band._move_packed_pages`.
+        pinned = {
+            name: (
+                PinnedPages(
+                    _own_take_extent(bands[name], plan.takes.get(name), pin.extent),
+                    pin.pending,
+                    pin.reader_ranges,
+                )
+                if name in plan.flush
+                else pin
+            )
+            for name, pin in pinned.items()
+        }
         if keep_host_holes:
             # The reservation's demand is known, so its takes can name only
             # the holes their reuse counts cover -- in a float or an end left
             # in place as well as a packed one. Read those bands now, before
             # any pack queues a stream wait.
+            flush_set = set(plan.flush)
             for name, take in plan.takes.items():
-                if take.reuse:
+                if take.reuse or (
+                    name in flush_set and pinned[name].extent is not None
+                ):
                     bands[name]._read_ahead_geometry()
         # Before the first wait, so no pack reads another band ahead.
         op.packed.update(id(bands[name]) for name in plan.flush)
@@ -1984,13 +2016,14 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         bands = {band.sub_pool_name: band for band in self.bands}
         for name in plan.flush:
             band = bands[name]
-            band.flush_for_allocation()
+            keep = _own_take_extent(band, plan.takes.get(name), band.fixed_extent())
+            band.flush_for_allocation(keep_extent=keep)
             low_byte = band._byte_low_frontier()
             high_byte = band._byte_high_frontier()
             live = band.occupied_pages() if band.lazy_compaction else None
             if live is not None:
                 e = band.entry_bytes_per_page
-                pages = band._packed_span(live, band.fixed_extent())
+                pages = band._packed_span(live, keep)
                 packed = (pages[0] * e, pages[1] * e)
                 if (low_byte, high_byte) != packed:
                     raise RuntimeError(

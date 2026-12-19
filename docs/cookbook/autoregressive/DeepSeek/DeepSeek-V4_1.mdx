@@ -43,7 +43,7 @@ docker run --gpus all \
     sglang serve <use args below>
 ```
 
-**AMD GPUs (ROCm)** — AMD uses the daily-updated `lmsysorg/sglang-rocm` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags). We recommend the ROCm 10 version.
+**AMD GPUs (ROCm)** — AMD uses the daily-updated `lmsysorg/sglang-rocm-nightly` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags); the dated tags below predate the repository split and stay in `lmsysorg/sglang-rocm`. We recommend the ROCm 10 version.
 
 ```bash Command
 docker pull lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111
@@ -60,6 +60,76 @@ docker run \
     sglang serve <use args below>
 ```
 
+**Ascend NPUs** — Run the following commands in Bash on a full node with the [Ascend driver](/docs/hardware-platforms/ascend-npus/getting-started/installation) installed. These containers use privileged mode and host networking.
+
+Select your hardware and model in the panel below. Save the generated Python command's environment variables in `ascend.env`, one `KEY=VALUE` per line without trailing backslashes. Replace `<use args below>` with the flags after `python3 -m sglang.launch_server`.
+
+Replace `/path/to/model` with the absolute path to the checkpoint directory on the host. Set the model path under **Env** to `/model` inside the container.
+
+<Tabs>
+  <Tab title="A3 Series">
+
+For Flash-1214, use the ModelSlim W4A8 checkpoint `Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8`.
+
+```bash Command
+docker pull quay.io/ascend/sglang:cann9.2.0-a3-20261214
+
+docker run --runtime=runc \
+    --env-file ./ascend.env \
+    -v /path/to/model:/model \
+    --privileged --network=host --shm-size=16g \
+    --device=/dev/davinci{0..15} \
+    --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+    -v /var/queue_schedule:/var/queue_schedule \
+    -v /etc/ascend_install.info:/etc/ascend_install.info \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /usr/local/dcmi:/usr/local/dcmi \
+    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    quay.io/ascend/sglang:cann9.2.0-a3-20261214 \
+    sglang serve <use args below>
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series (A5)">
+
+For Flash-1214, use the official FP4 checkpoint `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+
+```bash Command
+docker pull quay.io/ascend/sglang:cann9.2.0-950-20261214
+
+docker run --runtime=runc \
+    --env-file ./ascend.env \
+    -v /path/to/model:/model \
+    --privileged --network=host --shm-size=16g \
+    -e ASCEND_USE_FIA=1 \
+    --device=/dev/davinci{0..7} \
+    --device=/dev/ummu --device=/dev/uburma \
+    --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+    -v /var/queue_schedule:/var/queue_schedule \
+    -v /etc/ascend_install.info:/etc/ascend_install.info \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /usr/local/dcmi:/usr/local/dcmi \
+    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    quay.io/ascend/sglang:cann9.2.0-950-20261214 \
+    sglang serve <use args below>
+```
+
+  </Tab>
+</Tabs>
+
+Both images initialize CANN and ATB automatically. If you override the entrypoint with Bash, source them inside the container before launching.
+
+```bash Command
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
+
+Apply host CPU/NUMA tuning if needed.
+
 </Tab>
 
 </Tabs>
@@ -69,12 +139,8 @@ docker run \
 Pick your hardware + recipe to generate the launch command:
 
 - **Low-Latency** — fastest reply for a single user. Pick for chat.
+- **Balanced** — good speed with several users at once. Use for typical multi-user serving.
 - **High-Throughput** — most tokens per second across many users. Best for batch jobs.
-
-For **Flash-1214** on Ascend, select **Balanced** and **Single Node**. The recipes were tested with CANN 9.2.0 B067 on A3 and 950DT. Both use static DSpark and serve `dsv41` on port `8001`.
-
-- **A3 Series (W4A8)** uses TP16 and attention DP16. Point the model path at a prepared ModelSlim checkpoint. The INT8 Engram tables need E8M0 scales and `optional.embedding_storage` in `quant_model_description.json`. Place the indexed shards in the model directory and exclude duplicate Engram tensors from auxiliary shards.
-- **950PR/DT Series (A5)** uses TP8 and attention DP8. Set the model path to the local `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx";
