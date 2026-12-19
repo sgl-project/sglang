@@ -278,6 +278,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "activation.kimi_k3_situ_and_mul",
         "quantization.sail_mxfp4",
         "moe.gemma4_routing",
+        "moe.w4a16_expert_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",
