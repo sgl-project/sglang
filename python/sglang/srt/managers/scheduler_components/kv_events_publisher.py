@@ -147,7 +147,10 @@ class SchedulerKvEventsPublisher:
             get_parallel().dp_rank if get_parallel().dp_rank is not None else 0
         )
 
-        if not self.send_metrics_from_scheduler.closed:
+        if (
+            self.send_metrics_from_scheduler is not None
+            and not self.send_metrics_from_scheduler.closed
+        ):
             # Auxiliary telemetry must not stall the scheduler when the receiver
             # is unavailable or cannot keep up. KV events use a separate publisher.
             try:
