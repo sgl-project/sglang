@@ -17,6 +17,7 @@ from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    qsa_truncation_align,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -2031,6 +2032,91 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNone(result)  # chunk fully admitted, not truncated
         self.assertEqual(delayer.calls, [True])
         self.assertIn(req, adder.can_run_list)
+
+    def _qsa_continuation_cut(
+        self, *, ratio, available, remaining, mamba_grid=None, **adder_kwargs
+    ):
+        """The chunk a continuation gets when the free KV, not the chunk size,
+        limits it; also returns the adder."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.get_kvcache.return_value = SimpleNamespace(
+            qsa_compress_ratio=ratio
+        )
+        adder = self._create_delayer_adder(
+            available_tokens=available,
+            delayer=None,
+            rem_chunk_tokens=16384,
+            **adder_kwargs,
+        )
+        if mamba_grid is not None:
+            adder.mamba_chunk_grid = mamba_grid
+        req = self._create_delayer_req(remaining + 4096, max_new_tokens=1)
+        req.prefix_len = 4096
+        adder.add_chunked_req(req, adder.chunk_budget(req))
+        return adder, req
+
+    def test_qsa_grid_and_mamba_grid_are_applied_together(self):
+        """A cut must land on both grids even when the mamba grid is not a
+        multiple of the ratio: flooring by one after the other would undo the
+        first (177 -> 174 on the mamba grid 6 -> 172 on the ratio 4)."""
+        adder, req = self._qsa_continuation_cut(
+            ratio=4, available=177, remaining=5000, mamba_grid=6
+        )
+        cut = req.extend_end - req.prefix_len
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(cut % 6, 0)
+        self.assertEqual(cut % 4, 0)
+
+    def test_memory_capped_continuation_ends_on_the_qsa_compress_grid(self):
+        """The next chunk's prefix must be a whole number of compress groups,
+        so a continuation cut by the free KV is floored to the ratio."""
+        for ratio, expect_cut in ((1, 171), (4, 168), (8, 168)):
+            with self.subTest(ratio=ratio):
+                adder, req = self._qsa_continuation_cut(
+                    ratio=ratio, available=171, remaining=5000
+                )
+                self.assertEqual(adder.can_run_list, [req])
+                self.assertEqual(req.extend_end - req.prefix_len, expect_cut)
+                self.assertEqual((req.extend_end - 4096) % ratio, 0)
+
+    def test_qsa_grid_does_not_cut_the_finishing_chunk(self):
+        """The chunk that finishes the prompt may end anywhere."""
+        adder, req = self._qsa_continuation_cut(
+            ratio=4, available=100_000, remaining=1001
+        )
+        self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
+        self.assertEqual(req.extend_end - req.prefix_len, 1001)
+
+    def test_qsa_grid_continuation_waits_when_less_than_a_group_fits(self):
+        """Flooring below one compress group leaves no chunk: the request waits
+        this pass (no empty chunk, no budget taken) and runs once memory frees."""
+        adder, req = self._qsa_continuation_cut(ratio=4, available=3, remaining=5000)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(req.extend_end)
+        self.assertTrue(adder.chunked_req_waits)
+        adder, req = self._qsa_continuation_cut(ratio=4, available=200, remaining=5000)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertGreater(req.extend_end - req.prefix_len, 0)
+
+    def test_qsa_ratio_folds_into_truncation_alignment(self):
+        """New-request cuts land on the compress grid too; an existing
+        alignment (and the page size admission also cuts on) is preserved."""
+        for ratio, before, after in (
+            (4, None, 4),
+            (4, 4096, 4096),
+            (4, 48, 48),
+            (8, 12, 24),
+            (1, None, None),
+            (1, 4096, 4096),
+        ):
+            with self.subTest(ratio=ratio, before=before):
+                pool = SimpleNamespace(qsa_compress_ratio=ratio)
+                self.assertEqual(qsa_truncation_align(pool, before), after)
+
+        # A pool without a compress ratio leaves the alignment alone.
+        self.assertIsNone(qsa_truncation_align(SimpleNamespace(), None))
+        self.assertEqual(qsa_truncation_align(SimpleNamespace(), 64), 64)
 
     def _create_delayer_adder(self, *, available_tokens, delayer, **kwargs):
         self.mock_token_allocator.available_size.return_value = available_tokens

@@ -352,6 +352,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
     mamba_prefill_chunk_grid,
+    qsa_truncation_align,
 )
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
@@ -835,6 +836,7 @@ class Scheduler(
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
+        self.init_qsa_truncation_align()
         self.init_mamba_truncation_align()
         self.check_truncation_align_fits_chunk()
 
@@ -2147,6 +2149,11 @@ class Scheduler(
             self.truncation_align_size = math.lcm(
                 self.truncation_align_size, dsa_index_kpool
             )
+
+    def init_qsa_truncation_align(self):
+        self.truncation_align_size = qsa_truncation_align(
+            self.token_to_kv_pool_allocator.get_kvcache(), self.truncation_align_size
+        )
 
     def init_mamba_truncation_align(self):
         """Under DCP a mamba checkpoint may only be donated where the cached

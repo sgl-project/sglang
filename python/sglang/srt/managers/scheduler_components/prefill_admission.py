@@ -165,6 +165,22 @@ class _PrefillAdmission:
     branch_cut: bool = False
 
 
+def qsa_compress_grid(kv_cache) -> int:
+    """Compress ratio of a compressed-QSA pool, 1 for any other pool."""
+    ratio = getattr(kv_cache, "qsa_compress_ratio", 1)
+    return ratio if isinstance(ratio, int) else 1
+
+
+def qsa_truncation_align(kv_cache, current: Optional[int]) -> Optional[int]:
+    """Compressed QSA asserts that every extend's prefix is a whole number of
+    compress groups, so a chunk cut short of its prompt must end on that grid.
+    Use the LCM to preserve any alignment that is already set."""
+    grid = qsa_compress_grid(kv_cache)
+    if grid <= 1:
+        return current
+    return grid if current is None else math.lcm(current, grid)
+
+
 def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
     """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
 
@@ -265,6 +281,9 @@ class PrefillAdder:
         )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
+        # Compressed QSA needs every chunk cut on a whole number of compress
+        # groups (its write plan asserts the prefix is one); 1 = no constraint.
+        self.qsa_cut_grid = qsa_compress_grid(token_to_kv_pool_allocator.get_kvcache())
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.logical_page_size = self.page_size
         if is_cp_sharded_padded():
@@ -1104,6 +1123,18 @@ class PrefillAdder:
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
+        if self.qsa_cut_grid > 1 and new_len < cand_extend_input_len:
+            # A cut inside a QSA compress group would make the next chunk's
+            # prefix off the grid. `fit_chunk` keeps the memory-capped limit as
+            # is, and `floor_chunked_tokens` knows only the mamba grid, so floor
+            # the cut onto both grids at once (flooring by one after the other
+            # could undo the first). When no cut survives that, keep the QSA
+            # grid alone: it is required, the mamba grid only saves donations.
+            cut = min(cand_extend_input_len, _rem_tokens)
+            both = math.lcm(self.mamba_chunk_grid, self.qsa_cut_grid)
+            new_len = cut // both * both or cut // self.qsa_cut_grid * self.qsa_cut_grid
+            if new_len <= 0:
+                return None
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
