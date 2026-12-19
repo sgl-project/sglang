@@ -78,6 +78,14 @@ class BaseFormatDetector(ABC):
             tool.function.name: i for i, tool in enumerate(tools) if tool.function.name
         }
 
+    def _drops_undefined_tool(self, name: str, tools: List[Tool]) -> bool:
+        """Whether a streamed call to `name` is dropped, as parse_base_json drops
+        it in detect_and_parse: `name` is not one of the request's tools and
+        SGLANG_FORWARD_UNKNOWN_TOOLS is off."""
+        if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+            return False
+        return not any(tool.function.name == name for tool in tools)
+
     def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
         if not isinstance(action, list):
