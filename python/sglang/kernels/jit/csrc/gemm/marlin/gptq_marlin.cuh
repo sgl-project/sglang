@@ -482,9 +482,7 @@ exec_config_t determine_exec_config(
   int thread_configs_size = thread_m_blocks > 1 ? sizeof(large_batch_thread_configs) / sizeof(thread_config_t)
                                                 : sizeof(small_batch_thread_configs) / sizeof(thread_config_t);
 
-  for (int i = 0; i < thread_configs_size; i++) {
-    thread_config_t th_config = thread_configs[i];
-
+  auto usable = [&](thread_config_t const& th_config) {
     if (!is_valid_config(
             th_config,
             thread_m_blocks,
@@ -498,27 +496,12 @@ exec_config_t determine_exec_config(
             has_zp,
             is_zp_float,
             max_shared_mem)) {
-      continue;
+      return false;
     }
-
-    int cache_size = get_kernel_cache_size(
-        th_config,
-        thread_m_blocks,
-        prob_m,
-        prob_n,
-        prob_k,
-        num_bits,
-        group_size,
-        has_act_order,
-        is_k_full,
-        has_zp,
-        is_zp_float);
-
     int group_blocks = 0;
     if (!has_act_order) {
       group_blocks = group_size == -1 ? -1 : group_size / 16;
     }
-
     auto kernel = get_marlin_kernel<scalar_t>(
         q_type,
         thread_m_blocks,
@@ -530,14 +513,25 @@ exec_config_t determine_exec_config(
         group_blocks,
         th_config.num_threads,
         is_zp_float);
+    return kernel != MarlinDefault;
+  };
 
-    if (kernel == MarlinDefault) continue;
+#if defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH == 900
+  // One pass of <= 64 rows over few 64x256 column tiles, each block running at most ~48 K steps, is bound
+  // by the split-K reduction; 128x64 tiles spread it over 4x the columns. Thresholds measured on H100 only.
+  int n_tiles = prob_n / 256;
+  if (thread_m_blocks > 1 && prob_m <= thread_m_blocks * 16 && n_tiles < 32 && n_tiles * (prob_k / 64) <= 48 * sms) {
+    thread_config_t narrow{128, 64, 128};
+    if (usable(narrow)) {
+      return {1, narrow};
+    }
+  }
+#endif
 
-    // int m_tiles = div_ceil(prob_m, thread_m_blocks * 16);
-    // int n_tiles = prob_n / th_config.thread_n;
-    // int k_tiles = prob_k / th_config.thread_k;
-
-    return {1, th_config};
+  for (int i = 0; i < thread_configs_size; i++) {
+    if (usable(thread_configs[i])) {
+      return {1, thread_configs[i]};
+    }
   }
 
   return exec_cfg;
