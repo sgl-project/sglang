@@ -14,12 +14,16 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 H, HV, D = 2, 8, 128
 QKV_DIM = (2 * H + HV) * D
 HIP_KERNELS = (
-    (1, 3, "gdn_c1_f000_x24", 1),
-    (5, 12, "gdn_c2_f000_x152", 2),
-    (13, 16, "gdn_c2_f000_x24", 2),
+    (1, 3, "gdn_c1_f000_x24", 1, 4),
+    (5, 9, "gdn_c2_f000_x152", 2, 4),
+    (10, 11, "gdn_c2_f000_x408", 2, 4),
+    (12, 12, "gdnw_c2_x408", 2, 16),
+    (13, 14, "gdn_c2_f000_x24", 2, 4),
+    (15, 15, "gdnw_c4_x24", 4, 16),
+    (16, 16, "gdn_c2_f000_x24", 2, 4),
+    (17, 20, "gdnw_c4_x24", 4, 16),
 )
 HIP_CO = "gdn_decode_gfx942_hip.co"
-HIP_WAVES = 4
 # (min B, max B, code object, symbol, grid y, dynamic LDS bytes)
 KERNELS = (
     (
@@ -154,14 +158,14 @@ def try_packed_decode(
             float(scale),
             *strides[:3],
             B,
-            HIP_WAVES,
+            hip[4],
         )
         waves = B * HV * D // (2 * hip[3])
         fn.launch(
-            -(-waves // HIP_WAVES),
+            -(-waves // hip[4]),
             args,
             torch.cuda.current_stream().cuda_stream,
-            block=64 * HIP_WAVES,
+            block=64 * hip[4],
         )
         return True
     if entry[0] == 4:
