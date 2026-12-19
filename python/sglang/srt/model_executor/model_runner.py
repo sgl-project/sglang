@@ -1807,8 +1807,9 @@ class ModelRunner:
         self.startup_weight_load.start_prefetch()
 
     def finalize_startup_weight_load(self) -> None:
-        """Report readiness only after replacing and validating the sentinels."""
-        assert self.startup_weight_load is not None
+        """If startup weights are pending, commit them and report readiness."""
+        if self.startup_weight_load is None:
+            return
         with sync_after_load(load_group=self.load_group):
             self.startup_weight_load.finalize()
         self.startup_weight_load = None
