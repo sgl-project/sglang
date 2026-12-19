@@ -698,6 +698,9 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # GQA DSpark draft attention on ROCm gfx950 (triton draft backend): run the windowed
+    # verify on the FlyDSL split kernel of vLLM's KIMI_K3_FLYDSL_SWA_GQA backend.
+    SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN = EnvBool(False)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(

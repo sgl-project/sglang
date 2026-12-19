@@ -227,6 +227,13 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+# ROCm gfx950 FlyDSL sliding-window GQA verify attention for GQA DSPARK drafts.
+register_op(
+    "attention.verify_gqa_draft_fwd_flydsl",
+    KernelBackend.FLYDSL,
+    spec.HIP_ONLY,
+    module="dspark_draft_attn_flydsl",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
