@@ -1,4 +1,4 @@
-"""Synthetic chunk profiling must stay within request bounds and release on failure."""
+"""Profile synthetic chunks safely and handle stalls during latency fitting."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,6 +11,82 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class TestChunkSizePredictor(CustomTestCase):
+    def _fit(self, latencies):
+        predictor = module.ChunkSizePredictor()
+        predictor.fit(list(range(len(latencies), 0, -1)), latencies)
+        predictor.set_target_latency(64)
+        return predictor
+
+    def test_slow_short_samples_after_warmup(self):
+        # A new shape can hit a one-off pause well after the first forward.
+        times = [0.01 * n**2 + n + 2 for n in range(128, 0, -1)]
+        clean = self._fit(times)
+        for n in (2, 4, 8, 16):
+            times[-n] += 5000
+        recovered = self._fit(times)
+        self.assertAlmostEqual(recovered.target_latency, clean.target_latency)
+        self.assertAlmostEqual(recovered.linear_coeff_b, 1.0)
+        self.assertAlmostEqual(recovered.quadratic_coeff_a, 0.01)
+
+    def test_slow_middle_sample_would_disable_chunking(self):
+        times = [0.01 * n**2 + n + 2 for n in range(128, 0, -1)]
+        times[-64] += 5000
+        self.assertAlmostEqual(self._fit(times).target_latency, 104.96)
+
+    def test_preserve_valid_fit_and_warmup_skip(self):
+        times = [1e6] + [0.01 * n**2 + n + 2 for n in range(127, 0, -1)]
+        with patch.object(
+            module.np.linalg, "lstsq", wraps=module.np.linalg.lstsq
+        ) as fit:
+            predictor = self._fit(times)
+        self.assertEqual(fit.call_count, 1)
+        self.assertAlmostEqual(predictor.target_latency, 104.96)
+
+    def test_insufficient_inliers_keep_original_fallback(self):
+        # Eight samples after warmup. A second fit would only have seven.
+        predictor = self._fit([1e5, 8, 7, 6, 5, 4, 3, 2, 1000])
+        self.assertEqual(predictor.linear_coeff_b, 0)
+        self.assertGreater(predictor.quadratic_coeff_a, 0)
+
+    def test_preserve_slow_longest_inputs(self):
+        # A slower backend for all long inputs is not a transient short spike.
+        times = [n + 5000 if n >= 120 else n for n in range(128, 0, -1)]
+        times[-1] += 5000  # A separate short stall must not hide the regime.
+        with patch.object(
+            module.np.linalg, "lstsq", wraps=module.np.linalg.lstsq
+        ) as fit:
+            predictor = self._fit(times)
+        self.assertEqual(fit.call_count, 1)
+        self.assertEqual(predictor.linear_coeff_b, 0)
+
+    def test_invalid_retry_keeps_original_fallback(self):
+        times = [300 * n - n**2 for n in range(128, 0, -1)]
+        times[-1] += 1e6
+        predictor = self._fit(times)
+        self.assertEqual(predictor.linear_coeff_b, 0)
+        self.assertGreater(predictor.quadratic_coeff_a, 0)
+
+    def test_failed_refit_keeps_original_fallback(self):
+        times = [n for n in range(128, 0, -1)]
+        times[-1] += 5000
+        solve = module.np.linalg.lstsq
+
+        def fail_retry(X, T, rcond):
+            if len(T) < 127:
+                raise module.np.linalg.LinAlgError("refit failed")
+            return solve(X, T, rcond=rcond)
+
+        with patch.object(module.np.linalg, "lstsq", side_effect=fail_retry) as fit:
+            predictor = self._fit(times)
+        self.assertEqual(fit.call_count, 2)
+        self.assertEqual(predictor.linear_coeff_b, 0)
+
+    def test_concave_profile_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not positive"):
+            self._fit([200 * n - n**2 for n in range(64, 0, -1)])
 
 
 class TestDynamicChunkSizerProfiling(CustomTestCase):

@@ -277,6 +277,28 @@ class ChunkSizePredictor:
         self.target_latency: Optional[float] = None
         self.is_ready = False
 
+    @staticmethod
+    def _retry_slow_samples(X, T, original):
+        """Refit a nonphysical curve if isolated stalls survived warmup."""
+        q1, q3 = np.percentile(T, [25, 75])
+        keep = T <= q3 + 3 * (q3 - q1)  # Tukey's upper outer fence
+        if keep.all() or keep.sum() < 8:
+            return original
+        # Avoid extrapolating across a slow regime at the long end of
+        # the profiling grid, even if a shorter input also stalled.
+        lengths = X[:, 1]
+        if not keep[np.argsort(lengths)[-2:]].any():
+            return original
+
+        try:
+            retry, _, rank, _ = np.linalg.lstsq(X[keep], T[keep], rcond=None)
+        except np.linalg.LinAlgError:
+            return original
+        if rank != 3 or not (retry[0] > 0 and retry[1] >= 0):
+            return original
+        logger.info("[ChunkSizePredictor] Refit without %d slow samples", (~keep).sum())
+        return retry
+
     def fit(self, seq_lens: List[int], latencies: List[float]):
         """Fit quadratic coefficients f(l) = al^2 + bl + c from data points."""
         # Skip the first data point to reduce fitting bias, as the first run is slower without warmup
@@ -293,13 +315,12 @@ class ChunkSizePredictor:
         X = np.column_stack([L * L, L, np.ones_like(L)])  # [l^2, l, 1]
 
         try:
-            coeffs, residuals, rank, s = np.linalg.lstsq(X, T, rcond=None)
-            if len(coeffs) >= 3:
-                fitted_a = float(coeffs[0])  # quadratic coefficient
-                fitted_b = float(coeffs[1])  # linear coefficient
-                fitted_c = float(coeffs[2])  # constant coefficient
-            else:
-                raise ValueError("Failed to fit coefficients: insufficient rank")
+            coeffs = np.linalg.lstsq(X, T, rcond=None)[0]
+            # New shapes can stall after warmup. Retry only before rejecting
+            # the curve or clamping its slope, leaving valid fits untouched.
+            if coeffs[0] <= 0 or coeffs[1] < 0:
+                coeffs = self._retry_slow_samples(X, T, coeffs)
+            fitted_a, fitted_b, fitted_c = map(float, coeffs)
         except np.linalg.LinAlgError as e:
             raise ValueError(f"Failed to fit f(l) = al^2 + bl + c: {e}")
 
