@@ -1458,6 +1458,31 @@ class MambaPool:
         if temporal.numel() == 0:
             return
         num_slots = dst_indices.shape[0]
+        if num_slots == 0:
+            return
+        if (
+            temporal.is_cuda
+            and temporal.is_contiguous()
+            and temporal.ndim >= 3
+            and src_indices.is_cuda
+            and dst_indices.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            L = temporal.shape[0]
+            S = temporal.shape[1]
+            E = temporal.numel() // (L * S)
+            if E % 4096 == 0:
+                t3 = temporal.view(L, S, E)
+                _copy_temporal_slots_triton_kernel[(E // 4096, num_slots, L)](
+                    t3,
+                    src_indices.contiguous(),
+                    dst_indices.contiguous(),
+                    t3.stride(0),
+                    t3.stride(1),
+                    BLOCK=4096,
+                    num_warps=16,
+                )
+                return
         slot_bytes = temporal.element_size() * (temporal.numel() // temporal.shape[1])
         step = max(1, _MAMBA_TEMPORAL_COPY_CHUNK_BYTES // slot_bytes)
         if num_slots <= step:
@@ -7308,3 +7333,23 @@ class UnlimitedOCRV2KVPool(MiniMaxSparseKVPool):
                 )
         if self.index_k_pool is not None:
             self.index_k_pool.move_k_cache(tgt_loc, src_loc)
+
+
+@triton.jit
+def _copy_temporal_slots_triton_kernel(
+    t_ptr,
+    src_ptr,
+    dst_ptr,
+    stride_l,
+    stride_s,
+    BLOCK: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    pid_l = tl.program_id(2)
+    s_idx = tl.load(src_ptr + pid_s).to(tl.int64)
+    d_idx = tl.load(dst_ptr + pid_s).to(tl.int64)
+    offs = pid_b * BLOCK + tl.arange(0, BLOCK)
+    base_l = pid_l.to(tl.int64) * stride_l
+    v = tl.load(t_ptr + base_l + s_idx * stride_s + offs)
+    tl.store(t_ptr + base_l + d_idx * stride_s + offs, v)
