@@ -18,6 +18,7 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -33,6 +34,21 @@ def _denoiser_statistics(logits: torch.Tensor, temperatures: torch.Tensor):
 
 
 _compiled_denoiser_statistics = torch.compile(_denoiser_statistics, dynamic=True)
+# A smaller rank-local batch can make Inductor halve its reduction tile. That
+# changes rounding in the soft signal fed back into the next denoising step.
+_compiled_shard_statistics = torch.compile(
+    _denoiser_statistics, dynamic=True, options={"dynamic_scale_rblock": False}
+)
+
+
+def _shard_statistics(logits, temperatures):
+    # Keep the multi-row reduction even when this rank owns only one canvas.
+    # Split the position dimension, never the vocabulary reduction dimension.
+    n, width, vocab = logits.shape
+    probs, entropy, ids = _compiled_shard_statistics(
+        logits.view(2 * n, width // 2, vocab), temperatures.repeat_interleave(2)
+    )
+    return probs.view_as(logits), entropy.view(n, width), ids.view(n, width)
 
 
 def _use_split_denoiser_statistics(logits, temperatures):
@@ -69,6 +85,91 @@ def _sample_denoiser(probabilities: torch.Tensor, generator: torch.Generator):
 
         return div_argmax(probabilities, noise)
     return (probabilities / noise).argmax(dim=-1)
+
+
+class _CanvasExchange:
+    """Transpose vocabulary shards to whole canvases, then back for the embedding."""
+
+    def __init__(self, states, group):
+        self.group = group
+        owners = [[] for _ in range(group.world_size)]
+        # A generator belongs to one rank for the lifetime of its canvas.
+        fresh = []
+        for i, state in enumerate(states):
+            if "sample_rank" in state:
+                owners[state["sample_rank"]].append(i)
+            else:
+                fresh.append(i)
+        # Assign contiguous runs to avoid two large copies on fresh batches.
+        sizes = list(map(len, owners))
+        for _ in fresh:
+            sizes[sizes.index(min(sizes))] += 1
+        rows = iter(fresh)
+        for rank, part in enumerate(owners):
+            for _ in range(sizes[rank] - len(part)):
+                i = next(rows)
+                states[i]["sample_rank"] = rank
+                part.append(i)
+            part.sort()
+        self.rows = owners[group.rank_in_group]
+        self.counts = sizes
+        self.order = [i for part in owners for i in part]
+        self.undo = sorted(range(len(states)), key=self.order.__getitem__)
+        self.in_order = self.order == list(range(len(states)))
+
+    def gather_logits(self, logits, softcap=None):
+        # [batch, block, local_vocab] -> [owned, block, full_vocab].
+        tp = self.group.world_size
+        _, width, shard = logits.shape
+        k = len(self.rows)
+        packed = (
+            logits if self.in_order else torch.stack([logits[i] for i in self.order])
+        )
+        received = logits.new_empty((tp * k, width, shard))
+        torch.distributed.all_to_all_single(
+            received, packed, [k] * tp, self.counts, group=self.group.device_group
+        )
+        if logits.is_cuda:
+            from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
+
+            out = logits.new_empty((k * width, tp * shard), dtype=torch.float32)
+            if k:
+                gathered_softcap_logits(
+                    received.view(tp, k * width, shard), softcap, out
+                )
+            return out.view(k, width, tp * shard)
+        return (
+            received.view(tp, k, width, shard)
+            .permute(1, 2, 0, 3)
+            .reshape(k, width, tp * shard)
+        )
+
+    def scatter_probs(self, probs, dtype):
+        # Restore the original batch order and the local vocabulary slice
+        # before the unchanged BF16 projection and TP reduction.
+        tp = self.group.world_size
+        k, width, vocab = probs.shape
+        shard = vocab // tp
+        packed = (
+            probs.view(k, width, tp, shard)
+            .permute(2, 0, 1, 3)
+            .to(dtype=dtype, memory_format=torch.contiguous_format, copy=True)
+            .reshape(tp * k, width, shard)
+        )
+        received = packed.new_empty((len(self.order), width, shard))
+        torch.distributed.all_to_all_single(
+            received, packed, self.counts, [k] * tp, group=self.group.device_group
+        )
+        return (
+            received if self.in_order else torch.stack([received[i] for i in self.undo])
+        )
+
+    def replicate(self, values, *, partitioned=True):
+        # Small tensors only. A rank with zero rows still participates.
+        out = values.new_zeros((len(self.order), *values.shape[1:]))
+        for i, row in enumerate(self.rows):
+            out[row].copy_(values[i if partitioned else row])
+        return tensor_model_parallel_all_reduce(out)
 
 
 class Gemma4Renoise(DllmAlgorithm):
@@ -197,6 +298,8 @@ class Gemma4Renoise(DllmAlgorithm):
         self.seed = algorithm_config.get("seed")
         self.vocab_size = None
         self.embed_tokens = None
+        self.softcap = None
+        self.shard_rows = False
         self._temperature_tables = {}
         self._temperature_buffers = {}
         self._zero_signals = {}
@@ -235,6 +338,9 @@ class Gemma4Renoise(DllmAlgorithm):
 
         self.vocab_size = model_runner.model_config.hf_config.text_config.vocab_size
         self.embed_tokens = model_runner.model.get_input_embeddings()
+        processor = getattr(model_runner.model, "logits_processor", None)
+        self.softcap = getattr(processor, "final_logit_softcapping", None)
+        self.shard_rows = getattr(processor, "shard_renoise_rows", False)
         return super().run(model_runner, forward_batch, algo_states)
 
     def _block_start_list(self, forward_batch: ForwardBatch) -> List[int]:
@@ -363,7 +469,8 @@ class Gemma4Renoise(DllmAlgorithm):
             shard = self.embed_tokens.shard_indices
             start, end = shard.org_vocab_start_index, shard.org_vocab_end_index
             # Slice before casting: only materialize this rank's vocabulary.
-            probabilities = probabilities[..., start:end]
+            if probabilities.shape[-1] == self.vocab_size:
+                probabilities = probabilities[..., start:end]
             weight = weight[: end - start]
         probabilities = probabilities.to(weight.dtype)
         soft_embeds = torch.matmul(probabilities, weight)
@@ -374,58 +481,109 @@ class Gemma4Renoise(DllmAlgorithm):
         )
         return soft_embeds * scale
 
-    def step(
-        self,
-        forward_batch: ForwardBatch,
-        full_logits: torch.Tensor,
-        states: List[Any],
-    ) -> List[bool]:
-        logits = full_logits.view(
-            forward_batch.batch_size, self.block_size, self.vocab_size
-        )
-        if all(state["finished"] for state in states):
-            self._write_input_ids(forward_batch, states)
-            return [True] * len(states)
-
+    def _statistics(self, logits, states, batch_size):
+        if not states:
+            # A rank with no local rows still joins the following collectives.
+            empty = logits.new_empty(logits.shape[:2])
+            return logits, empty, empty.long(), None
         temperatures = self._temperatures(logits, states)
-        soft_probabilities = None
-        if logits.is_cuda:
-            probabilities, token_entropies, argmax_tokens, soft_probabilities = (
-                _denoiser_statistics_cuda(
-                    logits,
-                    temperatures,
-                    write_soft=(
-                        self.embed_tokens.weight.dtype == torch.bfloat16
-                        and getattr(self.embed_tokens, "tp_size", 1) == 1
-                    ),
-                )
-            )
-        else:
-            probabilities, token_entropies, argmax_tokens = _denoiser_statistics(
-                logits, temperatures
-            )
+        if not logits.is_cuda:
+            return (*_denoiser_statistics(logits, temperatures), None)
+        if (
+            self.shard_rows
+            and batch_size > 1
+            and self.block_size % 2 == 0
+            and not _use_split_denoiser_statistics(logits, temperatures)
+        ):
+            return (*_shard_statistics(logits, temperatures), None)
+        return _denoiser_statistics_cuda(
+            logits,
+            temperatures,
+            write_soft=(
+                self.embed_tokens.weight.dtype == torch.bfloat16
+                and getattr(self.embed_tokens, "tp_size", 1) == 1
+            ),
+        )
+
+    def _sample_canvas(
+        self, states, token_entropies, probabilities, layout=None, *, partitioned=False
+    ):
         sorted_entropy, indices = torch.sort(token_entropies, dim=-1)
         cumulative_entropy = torch.cumsum(sorted_entropy, dim=-1)
         sorted_selected = cumulative_entropy - sorted_entropy <= self.entropy_bound
         selected = torch.zeros_like(sorted_selected).scatter(
             -1, indices, sorted_selected
         )
-        confident = token_entropies.mean(dim=-1) < self.confidence_threshold
+        # Only the owner advances a request's RNG. After a small-batch gather,
+        # it must still draw exactly once even if the batch changed order.
+        rows = layout.rows if layout is not None else range(len(states))
+        if layout is not None:
+            ids = selected.new_zeros((len(rows), self.block_size), dtype=torch.long)
+        for i, row in enumerate(rows):
+            state = states[row]
+            if state["finished"]:
+                continue
+            index = i if partitioned else row
+            generator = state["generator"]
+            denoiser = _sample_denoiser(probabilities[index], generator)
+            random_canvas = torch.randint(
+                self.vocab_size,
+                (self.block_size,),
+                device=probabilities.device,
+                generator=generator,
+            )
+            sampled = torch.where(selected[index], denoiser, random_canvas)
+            if layout is None:
+                state["current"] = sampled
+            else:
+                ids[i].copy_(sampled)
+        if layout is not None:
+            ids = layout.replicate(ids)
+            for state, row in zip(states, ids.unbind(), strict=True):
+                # Finished rows skipped sampling and have only zeros in ids.
+                if not state["finished"]:
+                    state["current"] = row
+
+    def step(
+        self,
+        forward_batch: ForwardBatch,
+        full_logits: torch.Tensor,
+        states: List[Any],
+    ) -> List[bool]:
+        if all(state["finished"] for state in states):
+            self._write_input_ids(forward_batch, states)
+            return [True] * len(states)
+
+        logits = full_logits.view(len(states), self.block_size, -1)
+        layout = (
+            _CanvasExchange(states, get_parallel().tp_group)
+            if self.shard_rows
+            else None
+        )
+        partitioned = layout is not None and logits.shape[-1] != self.vocab_size
+        local_states = states
+        if partitioned:
+            logits = layout.gather_logits(logits, self.softcap)
+            local_states = [states[i] for i in layout.rows]
+        probabilities, token_entropies, argmax_tokens, soft_probabilities = (
+            self._statistics(logits, local_states, len(states))
+        )
+        self._sample_canvas(
+            states, token_entropies, probabilities, layout, partitioned=partitioned
+        )
+        mean_entropy = token_entropies.mean(dim=-1)
+        if layout is not None:
+            # Keep one authority for each stop decision even after a gather.
+            # A divergent stop would desynchronize subsequent collectives.
+            mean_entropy = layout.replicate(mean_entropy, partitioned=partitioned)
+            argmax_tokens = layout.replicate(argmax_tokens, partitioned=partitioned)
+        confident = mean_entropy < self.confidence_threshold
         finished = []
         active = []
         for index, state in enumerate(states):
             if state["finished"]:
                 continue
             active.append(index)
-            generator = state["generator"]
-            denoiser = _sample_denoiser(probabilities[index], generator)
-            random_canvas = torch.randint(
-                self.vocab_size,
-                (self.block_size,),
-                device=logits.device,
-                generator=generator,
-            )
-            state["current"] = torch.where(selected[index], denoiser, random_canvas)
             argmax = argmax_tokens[index]
             history = state["history"]
             if self.stability_threshold == 0:
@@ -451,13 +609,16 @@ class Gemma4Renoise(DllmAlgorithm):
 
         soft_embeds = None
         if not all(done):
-            soft_embeds = self._soft_embeddings(
-                (
-                    soft_probabilities
-                    if soft_probabilities is not None
-                    else probabilities
-                ).reshape(-1, self.vocab_size)
-            ).view(len(states), self.block_size, -1)
+            if partitioned:
+                soft_probabilities = layout.scatter_probs(
+                    probabilities, self.embed_tokens.weight.dtype
+                )
+            soft = (
+                soft_probabilities if soft_probabilities is not None else probabilities
+            )
+            soft_embeds = self._soft_embeddings(soft.flatten(0, 1)).view(
+                len(states), self.block_size, -1
+            )
         for index in active:
             state = states[index]
             if state["finished"]:
