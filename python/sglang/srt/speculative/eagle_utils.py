@@ -952,8 +952,8 @@ def _tree_accept(
 
     capture_mask = (
         SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE
-        and verify_input.spec_input_type is SpecInputType.EAGLE_VERIFY
         and getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
+        and verify_input.spec_input_type is SpecInputType.EAGLE_VERIFY
     )
     mask_target_probs = None
     # Sample tokens
