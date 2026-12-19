@@ -70,6 +70,7 @@ def build_meta_model(config, device):
     load = LoadConfig(load_format="dummy")
     rope_context = nullcontext()
     device_context = nullcontext()
+    same_node_context = nullcontext()
     if device == "cpu":
         from sglang.srt.configs.update_config import adjust_tp_num_heads_if_necessary
         from sglang.srt.layers.rotary_embedding import factory
@@ -95,6 +96,19 @@ def build_meta_model(config, device):
             return torch.cpu if device is None else native_device_module(device)
 
         device_context = patch.object(torch, "get_device_module", get_device_module)
+    else:
+        # Cross-node CUDA PP folds intra-stage TP to 1 process per stage while
+        # model_parallel_layout overrides tp_group.world_size to the deployment
+        # TP width; short-circuit collective same-node topology probes during
+        # meta construction so layers do not call all_gather across non-existent ranks.
+        from sglang.srt.distributed import parallel_state
+
+        if hasattr(parallel_state, "in_the_same_node_as"):
+            same_node_context = patch.object(
+                parallel_state,
+                "in_the_same_node_as",
+                lambda pg, source_rank: [True] * pg.size(),
+            )
     quant = _get_quantization_config(config, load)
     with (
         set_default_torch_dtype(config.dtype),
@@ -103,6 +117,7 @@ def build_meta_model(config, device):
         rope_context,
         host_table_context,
         device_context,
+        same_node_context,
     ):
         return _initialize_model(config, load, quant)
 

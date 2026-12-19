@@ -3,15 +3,31 @@ from contextvars import ContextVar
 
 import torch
 from torch import nn
+from transformers.cache_utils import DynamicCache
 
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     BaseBreakableCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
+    is_in_breakable_cuda_graph,
 )
 
 generation_graph = ContextVar("sensenova_generation_graph", default=None)
+
+
+def supports_generation_cache(cache, num_layers, image_tokens):
+    return (
+        cache is not None
+        and len(cache.layers) == num_layers
+        and all(
+            getattr(layer, "flash_cache_layout", None) == "BSND"
+            and layer.flash_k_cache is not None
+            and layer.flash_v_cache is not None
+            and layer.flash_total_len == layer.flash_prefix_len + image_tokens
+            for layer in cache.layers
+        )
+    )
 
 
 def write_generation_kv(layer, key, value):
@@ -32,12 +48,33 @@ class _GenerationStack(nn.Module):
     @eager_on_graph(
         output_factory=lambda self, q, k, v, index, scale: torch.empty_like(
             q.transpose(1, 2), memory_format=torch.contiguous_format
-        )
+        ),
+        pass_output=True,
     )
-    def attend(self, q, k, v, index, scale):
+    def attend(self, q, k, v, index, scale, out=None):
+        cache = self.cache.get()
+        if isinstance(cache, tuple):
+            # The two CFG prefixes can have different lengths. Never pad one
+            # to the other or bake either request's cache into a graph.
+            return torch.cat(
+                [
+                    self._attend(
+                        q[i : i + 1],
+                        k[i : i + 1],
+                        v[i : i + 1],
+                        branch.layers[index],
+                        scale,
+                    )
+                    for i, branch in enumerate(cache)
+                ],
+                out=out,
+            )
+        return self._attend(q, k, v, cache.layers[index], scale)
+
+    @staticmethod
+    def _attend(q, k, v, layer, scale):
         from .modeling_qwen3 import _flash_or_sdpa
 
-        layer = self.cache.get().layers[index]
         q, k, v = (tensor.transpose(1, 2).contiguous() for tensor in (q, k, v))
         k, v = write_generation_kv(layer, k, v)
         return _flash_or_sdpa(
@@ -53,7 +90,11 @@ class _GenerationStack(nn.Module):
             input_layout="BSND",
         )
 
-    def forward(self, hidden_states, indexes):
+    def forward(self, hidden_states, indexes, negative_indexes=None):
+        paired_cfg = negative_indexes is not None
+        if paired_cfg:
+            hidden_states = torch.cat((hidden_states, hidden_states))
+            indexes = torch.stack((indexes, negative_indexes))
         for layer in self.model.layers[: self.model.config.num_hidden_layers]:
             hidden_states = layer.forward_gen(
                 hidden_states,
@@ -65,13 +106,62 @@ class _GenerationStack(nn.Module):
                 use_cache=True,
                 update_cache=False,
                 graph_attention=self.attend,
+                paired_cfg=paired_cfg,
             )
         return hidden_states
+
+
+class _Prefix(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, input_ids, indexes, attention_mask):
+        out = self.model(
+            input_ids=input_ids,
+            indexes=indexes,
+            attention_mask=attention_mask,
+            use_cache=True,
+        )
+        if not is_in_breakable_cuda_graph():
+            return out.last_hidden_state, out.past_key_values
+
+        # Let the runner clone the tensors before the next replay. The mutable
+        # request cache and its flash buffers must stay outside the graph.
+        states = tuple(
+            (layer.keys, layer.values) for layer in out.past_key_values.layers
+        )
+        return out.last_hidden_state, states
 
 
 class GenerationGraph(BaseBreakableCudaGraphRunner):
     def __init__(self, model):
         super().__init__(_GenerationStack(model), next(model.parameters()).device)
+        attn = model.layers[0].self_attn
+        self.supports_prefix = not model.has_sliding_layers and all(
+            rope.rope_type in (None, "default")
+            for rope in (attn.rotary_emb, attn.rotary_emb_hw)
+        )
+        self.prefix = BaseBreakableCudaGraphRunner(_Prefix(model), self.device)
+
+    def reset(self, *, disabled_reason=None):
+        self.prefix.reset(disabled_reason=disabled_reason)
+        super().reset(disabled_reason=disabled_reason)
+
+    def prefill(self, input_ids, indexes, attention_mask, warmup):
+        inputs = dict(
+            input_ids=input_ids, indexes=indexes, attention_mask=attention_mask
+        )
+        if warmup:
+            self.prefix.capture(**inputs)
+        hidden, states = self.prefix(**inputs)
+        if isinstance(states, DynamicCache):
+            return states, hidden
+
+        cache = DynamicCache(config=self.transformer.model.config)
+        for i, (key, value) in enumerate(states):
+            cache.update(key, value, i)
+        return cache, hidden
 
     def predict(self, hidden_states, indexes, cache, warmup):
         inputs = dict(hidden_states=hidden_states, indexes=indexes)
@@ -80,5 +170,41 @@ class GenerationGraph(BaseBreakableCudaGraphRunner):
             if warmup:
                 self.capture(**inputs)
             return self(**inputs)
+        finally:
+            self.transformer.cache.reset(token)
+
+    def predict_cfg(self, hidden_states, indexes, negative_indexes, caches, warmup):
+        """Run both guidance branches together only on a warmed high-quality graph."""
+        if (
+            self._disabled_reason is not None
+            or hidden_states.shape[0] != 1
+            or not isinstance(caches, tuple)
+            or len(caches) != 2
+        ):
+            return None
+        if not all(
+            supports_generation_cache(
+                cache, len(self.transformer.model.layers), hidden_states.shape[1]
+            )
+            for cache in caches
+        ):
+            return None
+        # A second position tensor distinguishes this from ordinary B1/B2
+        # generation even when the two prompts have equal lengths.
+        inputs = dict(
+            hidden_states=hidden_states,
+            indexes=indexes,
+            negative_indexes=negative_indexes,
+        )
+        token = self.transformer.cache.set(caches)
+        try:
+            if warmup and not self.capture(**inputs):
+                return None
+            # A miss must use the two original predictions. The base runner
+            # would otherwise execute the paired stack eagerly.
+            entry = self.entries.get(self._signature(inputs))
+            if entry is None:
+                return None
+            return self.replay(entry, inputs).chunk(2)
         finally:
             self.transformer.cache.reset(token)
