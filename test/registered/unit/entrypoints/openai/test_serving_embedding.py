@@ -14,6 +14,7 @@ import uuid
 from unittest.mock import MagicMock, Mock
 
 import jinja2
+import torch
 
 
 # Stub out sgl_kernel (and all submodules) before any sglang import so
@@ -186,6 +187,191 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         self.assertEqual(adapted_request.input_ids, [1, 2, 3, 4, 5])
         # self.assertEqual(adapted_request.rid, "test-id")
         self.assertEqual(processed_request, self.token_ids_req)
+
+    def test_single_embedding_input_uses_one_row_of_overrides(self):
+        """Single inputs and equivalent one-item batches use the same vectors."""
+        for prompt, count in (
+            ([1, 1], 2),
+            ("placeholder", 1),
+            ([MultimodalEmbeddingInput(text="placeholder", image="image")], 1),
+            ([[1, 1]], 2),
+        ):
+            vectors = [[1.0, 0.0], [0.0, 1.0]][:count]
+            with self.subTest(prompt=prompt):
+                request = EmbeddingRequest(
+                    model="test-model",
+                    input=prompt,
+                    embed_override_token_id=1,
+                    embed_overrides=[vectors],
+                )
+                adapted, _ = self.serving_embedding._convert_to_internal_request(
+                    request
+                )
+                adapted.normalize_batch_and_arguments()
+                single = adapted if adapted.is_single else adapted[0]
+                self.assertEqual(len(single.embed_overrides), count)
+                for vector, expected in zip(single.embed_overrides, vectors):
+                    self.assertIsInstance(vector, torch.Tensor)
+                    self.assertEqual(vector.ndim, 1)
+                    self.assertEqual(vector.tolist(), expected)
+
+    def test_single_embedding_preserves_missing_override_row(self):
+        request = EmbeddingRequest(
+            input="placeholder",
+            embed_override_token_id=1,
+            embed_overrides=[None],
+        )
+        adapted, _ = self.serving_embedding._convert_to_internal_request(request)
+        self.assertIsNone(adapted.embed_overrides)
+
+    def test_single_embedding_empty_override_row_means_no_overrides(self):
+        """A single input's empty row [[]] carries zero overrides, not one empty vector.
+
+        None is the only no-override form the tokenizer manager accepts.
+        """
+        for prompt in (
+            [5, 6],
+            "no placeholder",
+            [MultimodalEmbeddingInput(text="no placeholder", image="image")],
+        ):
+            with self.subTest(prompt=prompt):
+                request = EmbeddingRequest(
+                    model="test-model",
+                    input=prompt,
+                    embed_override_token_id=1,
+                    embed_overrides=[[]],
+                )
+                adapted, _ = self.serving_embedding._convert_to_internal_request(
+                    request
+                )
+                adapted.normalize_batch_and_arguments()
+                self.assertTrue(adapted.is_single)
+                self.assertIsNone(adapted.embed_overrides)
+
+    def test_single_embedding_input_rejects_multiple_override_rows(self):
+        """A single input takes one override row, even when the first row is empty."""
+        for overrides in ([[[1.0, 0.0]], [[0.0, 1.0]]], [[], [[1.0, 0.0]]]):
+            with self.subTest(overrides=overrides):
+                request = EmbeddingRequest(
+                    model="test-model",
+                    input=[1, 1],
+                    embed_override_token_id=1,
+                    embed_overrides=overrides,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "exactly one embed_overrides entry, got 2"
+                ):
+                    self.serving_embedding._convert_to_internal_request(request)
+
+    def test_embedding_batch_preserves_missing_override_rows(self):
+        request = EmbeddingRequest(
+            model="test-model",
+            input=[[1], [2]],
+            embed_override_token_id=1,
+            embed_overrides=[[[1.0, 0.0]], None],
+        )
+        adapted, _ = self.serving_embedding._convert_to_internal_request(request)
+        adapted.normalize_batch_and_arguments()
+        self.assertEqual(adapted[0].embed_overrides[0].tolist(), [1.0, 0.0])
+        self.assertIsNone(adapted[1].embed_overrides)
+
+    def _batch_override_rows(self, prompt, overrides):
+        request = EmbeddingRequest(
+            model="test-model",
+            input=prompt,
+            embed_override_token_id=1,
+            embed_overrides=overrides,
+        )
+        adapted, _ = self.serving_embedding._convert_to_internal_request(request)
+        adapted.normalize_batch_and_arguments()
+        self.assertFalse(adapted.is_single)
+        rows = []
+        for i in range(adapted.batch_size):
+            row = adapted[i].embed_overrides
+            for vector in row or []:
+                self.assertIsInstance(vector, torch.Tensor)
+                self.assertEqual(vector.ndim, 1)
+            rows.append(None if row is None else [v.tolist() for v in row])
+        return rows
+
+    def test_one_item_embedding_batch_empty_override_row_means_no_overrides(self):
+        """A one-item batch's empty row [[]] carries zero overrides, not one empty vector."""
+        for prompt in ([[5, 6]], ["no placeholder"]):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self._batch_override_rows(prompt, [[]]), [None])
+
+    def test_embedding_batch_empty_later_row_means_no_overrides(self):
+        """An empty row after a non-empty one gives that input no overrides."""
+        rows = self._batch_override_rows([[1], [6]], [[[1.0, 0.0]], []])
+        self.assertEqual(rows, [[[1.0, 0.0]], None])
+
+    def test_embedding_batch_empty_first_row_keeps_one_row_per_input(self):
+        """An empty first row must not make the batch's rows read as one input's vectors."""
+        for overrides, expected in (
+            ([[], [[1.0, 0.0]]], [None, [[1.0, 0.0]]]),
+            ([[], []], [None, None]),
+        ):
+            with self.subTest(overrides=overrides):
+                rows = self._batch_override_rows([[6], [1]], overrides)
+                self.assertEqual(rows, expected)
+
+    def _assert_overrides_rejected(self, prompt, overrides, message):
+        request = EmbeddingRequest(
+            model="test-model",
+            input=prompt,
+            embed_override_token_id=1,
+            embed_overrides=overrides,
+        )
+        with self.assertRaisesRegex(ValueError, message):
+            self.serving_embedding._convert_to_internal_request(request)
+
+    def test_single_embedding_rejects_empty_override_list(self):
+        """embed_overrides=[] for a single input is a 400 naming the row count."""
+        self._assert_overrides_rejected(
+            [6], [], "A single input requires exactly one embed_overrides entry, got 0"
+        )
+
+    def test_single_embedding_rejects_ragged_override_vectors(self):
+        """Vectors of different lengths in one row are a 400, not a tensor stack error."""
+        self._assert_overrides_rejected(
+            [1, 1],
+            [[[1.0, 0.0], [1.0]]],
+            r"embed_overrides\[0\] vectors must all have the same length",
+        )
+
+    def test_embedding_batch_rejects_surplus_override_rows(self):
+        """A batch with more override rows than inputs is a 400, not silently truncated."""
+        two_mm = [
+            MultimodalEmbeddingInput(text="a", image="image"),
+            MultimodalEmbeddingInput(text="b", image=None),
+        ]
+        for prompt, overrides, count in (
+            ([[1]], [[], [[1.0, 0.0]]], (1, 2)),
+            (["a", "b"], [None, None, None], (2, 3)),
+            ([[1], [6]], [None, None, None], (2, 3)),
+            (two_mm, [None, None, None], (2, 3)),
+        ):
+            with self.subTest(prompt=prompt):
+                self._assert_overrides_rejected(
+                    prompt,
+                    overrides,
+                    rf"one embed_overrides entry per input \({count[0]}\), "
+                    rf"got {count[1]}",
+                )
+
+    def test_embedding_batch_rejects_missing_override_rows(self):
+        """A batch with fewer override rows than inputs is a 400, not an IndexError."""
+        two_mm = [
+            MultimodalEmbeddingInput(text="a", image="image"),
+            MultimodalEmbeddingInput(text="b", image=None),
+        ]
+        for prompt in ([[1], [6]], ["a", "b"], two_mm):
+            with self.subTest(prompt=prompt):
+                self._assert_overrides_rejected(
+                    prompt,
+                    [None],
+                    r"one embed_overrides entry per input \(2\), got 1",
+                )
 
     def test_convert_multimodal_request(self):
         """Test converting multimodal request to internal format."""

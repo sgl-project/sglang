@@ -5,6 +5,7 @@ import struct
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import jinja2
+import torch
 from fastapi import Request
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -16,7 +17,6 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
-from sglang.srt.entrypoints.openai.utils import convert_embeds_to_tensors
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.parser.conversation import generate_embedding_convs
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
@@ -25,6 +25,37 @@ from sglang.srt.utils.json_response import ORJSONResponse
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.parser.template_manager import TemplateManager
+
+
+def _override_row_to_tensors(
+    row: Optional[List[List[float]]],
+) -> Optional[List[torch.Tensor]]:
+    # The tokenizer manager accepts only None for an input with no overrides.
+    if not row:
+        return None
+    return [torch.tensor(vec, dtype=torch.float32) for vec in row]
+
+
+def _check_override_rows(
+    rows: List[Optional[List[List[float]]]], *, num_inputs: int, single_input: bool
+) -> None:
+    # embed_overrides is [num_inputs][num_replacements][hidden_size].
+    if single_input and len(rows) != 1:
+        raise ValueError(
+            "A single input requires exactly one embed_overrides entry, "
+            f"got {len(rows)}"
+        )
+    if len(rows) != num_inputs:
+        raise ValueError(
+            f"Expected one embed_overrides entry per input ({num_inputs}), "
+            f"got {len(rows)}"
+        )
+    for index, row in enumerate(rows):
+        # The tokenizer manager stacks a row before checking its hidden size.
+        if row and len({len(vec) for vec in row}) != 1:
+            raise ValueError(
+                f"embed_overrides[{index}] vectors must all have the same length"
+            )
 
 
 class OpenAIServingEmbedding(OpenAIServingBase):
@@ -166,9 +197,28 @@ class OpenAIServingEmbedding(OpenAIServingBase):
                 "embed_override_token_id requires embed_overrides to be provided"
             )
 
+        input_ids = prompt_kwargs.get("input_ids")
+        single_input = isinstance(prompt_kwargs.get("text"), str) or (
+            isinstance(input_ids, list) and input_ids and isinstance(input_ids[0], int)
+        )
+        if request.embed_overrides is not None:
+            # Count what EmbeddingReqInput splits the batch by: its text or input_ids.
+            batch_prompts = prompt_kwargs.get("text", input_ids)
+            _check_override_rows(
+                request.embed_overrides,
+                num_inputs=1 if single_input else len(batch_prompts),
+                single_input=single_input,
+            )
+
         # Convert float lists to tensors; position resolution is deferred
         # to the tokenizer manager (after tokenization for text inputs).
-        embed_overrides = convert_embeds_to_tensors(request.embed_overrides)
+        embed_overrides = (
+            [_override_row_to_tensors(row) for row in request.embed_overrides]
+            if request.embed_overrides is not None
+            else None
+        )
+        if single_input and embed_overrides is not None:
+            embed_overrides = embed_overrides[0]
 
         adapted_request = EmbeddingReqInput(
             **prompt_kwargs,
