@@ -380,10 +380,16 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                 )
         if self.logit_bias is not None:
             for token_id, bias in self.logit_bias.items():
-                if not 0 <= int(token_id) < vocab_size:
+                # int() alone silently maps fractional keys and booleans to
+                # other token IDs for callers using SamplingParams directly.
+                try:
+                    index = int(token_id) if type(token_id) in (str, int) else -1
+                except ValueError:
+                    index = -1
+                if not 0 <= index < vocab_size:
                     raise ValueError(
-                        f"logit_bias must has keys in [0, {vocab_size - 1}], got "
-                        f"{token_id}."
+                        f"logit_bias keys must be integer token IDs in "
+                        f"[0, {vocab_size - 1}], got {token_id!r}."
                     )
                 if type(bias) not in (int, float):
                     finite = False
