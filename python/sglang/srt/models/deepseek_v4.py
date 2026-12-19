@@ -50,7 +50,11 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+from sglang.srt.configs.deepseek_v4 import (
+    DeepSeekV4Config,
+    has_dsv4_vision,
+    is_dsv4_flash_vision_config,
+)
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -220,6 +224,11 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
+from sglang.srt.models.deepseek_v4_flash_vit import (
+    DeepseekV4FlashVisionAligner,
+    DeepseekV4FlashVisionTower,
+)
+from sglang.srt.layers.attention.dsv4.visible_window import has_visible_window_span
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
@@ -232,6 +241,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_platform,
+    get_schedule,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -981,8 +991,8 @@ bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_i
 
 
 def _engram_image_token_id(config) -> Optional[int]:
-    """The image token Engram hashes as blocked and leaves ungated (V4.1 vision)."""
-    if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
+    """The image token Engram hashes as blocked and leaves ungated (vision)."""
+    if has_dsv4_vision(config):
         return config.image_token_id
     return None
 
@@ -3388,8 +3398,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
             is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
+            vl_correction_bias=has_dsv4_vision(
+                config, respect_language_model_only=True
+            ),
+            is_dsv4_flash_vision=is_dsv4_flash_vision_config(config)
             and not getattr(config, "language_model_only", False),
         )
 
@@ -4202,10 +4214,8 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs hash routing before the late layers"
             )
         # Only vision routing reads token IDs in the late layers.
-        self.late_layer_vl_routing = (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
+        self.late_layer_vl_routing = has_dsv4_vision(
+            config, respect_language_model_only=True
         )
         # The standalone tail graph has no replay buffer for adapter slots.
         self.lora_bounded_replay = (
@@ -4673,6 +4683,7 @@ class DeepseekV4Model(nn.Module):
             and forward_batch.global_forward_mode.is_extend_without_speculative()
             and path_ok
             and self.pp_group.world_size == 1
+            and not forward_batch.dsv4_has_image_tokens
         )
 
     def _forward_layers_tbo(
@@ -5111,26 +5122,54 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
-        if (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        ):
-            if (
-                get_parallel().pp_group.world_size != 1
-                or not _v41_vision_a2a_supported()
-            ):
+        self.is_dsv4_flash_vision = False
+        if has_dsv4_vision(config, respect_language_model_only=True):
+            if get_parallel().pp_group.world_size != 1:
                 raise ValueError(
-                    "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "DeepSeek-V4 vision supports TP/EP/DP and prefill CP without PP"
                 )
-
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
+            if is_dsv4_flash_vision_config(config):
+                if get_parallel().attn_cp_size > 1:
+                    raise ValueError(
+                        "DeepSeek-V4-Flash-Vision-Exp does not support context "
+                        "parallel (attn_cp_size > 1): visible-window attention "
+                        "indices and image masks are not localized across CP shards"
+                    )
+                min_chunk = int(getattr(config, "vision_max_n_token", 0) or 0)
+                if min_chunk > 0:
+                    schedule = get_schedule()
+                    chunked_prefill_size = schedule.chunked_prefill_size
+                    if 0 < chunked_prefill_size < min_chunk:
+                        raise ValueError(
+                            f"chunked_prefill_size={chunked_prefill_size} is smaller "
+                            f"than vision_max_n_token={min_chunk}; image blocks must "
+                            "fit in one prefill chunk. Use --chunked-prefill-size >= "
+                            f"{min_chunk} or -1 to disable chunking."
+                        )
+                    max_prefill_tokens = schedule.max_prefill_tokens
+                    if 0 < max_prefill_tokens < min_chunk:
+                        raise ValueError(
+                            f"max_prefill_tokens={max_prefill_tokens} is smaller "
+                            f"than vision_max_n_token={min_chunk}; image blocks must "
+                            "fit in one prefill batch."
+                        )
+                self.is_dsv4_flash_vision = True
+                self.vision = DeepseekV4FlashVisionTower(config)
+                self.aligner = DeepseekV4FlashVisionAligner(config)
+            else:
+                if not _v41_vision_a2a_supported():
+                    raise ValueError(
+                        "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
+                        "MoE A2A requires CUDA MegaMoE"
+                    )
+                args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            if self.is_dsv4_flash_vision:
+                self.image_pad = nn.Parameter(torch.empty(config.hidden_size))
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5246,6 +5285,8 @@ class DeepseekV4ForCausalLM(
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
+        if self.is_dsv4_flash_vision:
+            return self._get_flash_vision_image_feature(items)
 
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
@@ -5269,6 +5310,41 @@ class DeepseekV4ForCausalLM(
             span[types == 1] = features.to(dtype)
             span[types == 2] = self.image_newline
             span[types == 3] = self.image_end
+            spans.append(span)
+        return spans
+
+    def _get_flash_vision_image_feature(self, items):
+        """DeepSeek-V4-Flash-Vision block assembly (5 sentinel types + perm)."""
+        spans = []
+        device, dtype = self.image_start.device, self.image_start.dtype
+        # Index i of this stack is sentinel type id i; type IMAGE (2) holds
+        # the patch embedding placeholder and is overwritten below.
+        sentinel = torch.stack(
+            [
+                self.image_start,
+                self.image_pad,
+                self.image_pad,
+                self.image_newline,
+                self.image_end,
+            ]
+        )
+        for item in items:
+            item.reconstruct(device.index)
+            data = item.model_specific_data
+            n_vit_h, n_vit_w = int(data["n_vit_h"]), int(data["n_vit_w"])
+            types = torch.tensor(data["types"], dtype=torch.int64, device=device)
+            perm = torch.tensor(data["perm"], dtype=torch.int64, device=device)
+            patches = torch.as_tensor(item.feature, device=device, dtype=dtype)
+            embeds = self.aligner(
+                self.vision(patches, n_vit_h, n_vit_w), n_vit_h, n_vit_w
+            )[perm].to(dtype)
+            span = sentinel[types]
+            image_slots = types == 2
+            assert embeds.size(0) == int(image_slots.sum()), (
+                f"aligner produced {embeds.size(0)} tokens but block has "
+                f"{int(image_slots.sum())} IMAGE slots"
+            )
+            span[image_slots] = embeds
             spans.append(span)
         return spans
 
@@ -5379,11 +5455,32 @@ class DeepseekV4ForCausalLM(
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
+            if self.is_dsv4_flash_vision:
+                has_image = False
+                if (
+                    forward_batch.mm_inputs is not None
+                    and forward_batch.extend_seq_lens_cpu is not None
+                    and forward_batch.extend_prefix_lens_cpu is not None
+                ):
+                    has_image = has_visible_window_span(
+                        forward_batch.mm_inputs,
+                        forward_batch.extend_prefix_lens_cpu,
+                        forward_batch.extend_seq_lens_cpu,
+                    )
+                # Keep the mask None on text-only chunks so hash routing keeps
+                # its fused kernel.
+                forward_batch.dsv4_image_mask = (
+                    input_ids >= MM_PAD_SHIFT_VALUE if has_image else None
+                )
+                forward_batch.dsv4_has_image_tokens = has_image
             # Decode/verify IDs are already vocabulary IDs; remap prompt image
             # hashes for Engram and routing.
             input_ids = input_ids.masked_fill(
                 input_ids >= MM_PAD_SHIFT_VALUE, self.config.image_token_id
             )
+        elif self.is_dsv4_flash_vision:
+            forward_batch.dsv4_image_mask = None
+            forward_batch.dsv4_has_image_tokens = False
 
         return input_ids, input_embeds
 
@@ -5736,8 +5833,12 @@ class DeepseekV4ForCausalLM(
 
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
         skipped_by_group: dict[str, int] = {}
-        # V4 checkpoints must load every compressor / indexer tensor.
-        is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
+        # Vision-bearing checkpoints (V4.1 or V4 Flash Vision) skip vision
+        # tensors when running the language model only.
+        is_dsv41 = (
+            getattr(self.config, "model_type", None) == "deepseek_v41"
+            or is_dsv4_flash_vision_config(self.config)
+        )
 
         def auto_weight_loader(module):
             return getattr(module, "weight_loader", default_weight_loader)
@@ -5795,8 +5896,13 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
-                        ".gate.e_score_correction_bias_vl"
+                    elif (
+                        self.vision is None
+                        and name.endswith(".gate.e_score_correction_bias_vl")
+                        and not any(
+                            key.endswith(".gate.e_score_correction_bias_vl")
+                            for key in params_dict
+                        )
                     ):
                         skip_group = "gate.bias_vl"
                     if skip_group is not None:

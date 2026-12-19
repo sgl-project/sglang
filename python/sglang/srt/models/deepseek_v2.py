@@ -614,9 +614,11 @@ class MoEGate(nn.Module):
         is_hash_moe: bool = False,
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
+        is_dsv4_flash_vision: bool = False,
     ):
         super().__init__()
         self.is_deepseek_v4 = is_deepseek_v4
+        self.is_dsv4_flash_vision = is_dsv4_flash_vision
         self.weight = nn.Parameter(
             torch.empty(
                 (config.n_routed_experts, config.hidden_size),
@@ -627,7 +629,9 @@ class MoEGate(nn.Module):
                 ),
             )
         )
-        if config.topk_method == "noaux_tc" and not is_hash_moe:
+        if config.topk_method == "noaux_tc" and (
+            not is_hash_moe or is_dsv4_flash_vision
+        ):
             correction_bias_dtype = torch.float32
             # GLM-5.2's bias sits at an offset where its spread is only a few bf16 ULPs
             # wide, so bf16 collapses it and reorders top-k routing. HF stores it fp32.
@@ -779,6 +783,7 @@ class DeepseekV2MoE(nn.Module):
         is_nextn: bool = False,
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
+        is_dsv4_flash_vision: bool = False,
         reduce_results: bool = True,
     ):
         super().__init__()
@@ -829,6 +834,7 @@ class DeepseekV2MoE(nn.Module):
         self.routed_quant_stream = routed_quant_stream
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
+        self.is_dsv4_flash_vision = is_dsv4_flash_vision
         self.is_mistral_large_4 = is_mistral_large_4(config)
         # ML4's shared-expert overlap and fused silu+FP8 down are validated on SM100 only.
         self._ml4_sm100_fast_paths = self.is_mistral_large_4 and get_platform().is_sm100
@@ -854,6 +860,7 @@ class DeepseekV2MoE(nn.Module):
             is_hash_moe=self.is_hash,
             is_deepseek_v4=is_deepseek_v4,
             vl_correction_bias=vl_correction_bias,
+            is_dsv4_flash_vision=is_dsv4_flash_vision,
         )
 
         # scaling factor for fused shared experts on AMD-platform.
@@ -1254,8 +1261,15 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
+        image_mask = (
+            forward_batch.dsv4_image_mask
+            if self.is_dsv4_flash_vision and forward_batch is not None
+            else None
+        )
         use_vision_topk = (
-            self.gate.e_score_correction_bias_vl is not None and not self.is_hash
+            self.gate.e_score_correction_bias_vl is not None
+            and not self.is_hash
+            and (not self.is_dsv4_flash_vision or image_mask is not None)
         )
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
@@ -1294,6 +1308,7 @@ class DeepseekV2MoE(nn.Module):
                     input_ids,
                     input_ids_global=input_ids_global,
                     use_vision_topk=use_vision_topk,
+                    image_mask=image_mask,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
                 )
@@ -1305,12 +1320,16 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global=input_ids_global,
                     skip_shared_experts=skip_shared_experts,
                     use_vision_topk=use_vision_topk,
+                    image_mask=image_mask,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
                 )
         else:
             return self.forward_deepep(
-                hidden_states, forward_batch, input_ids_global=input_ids_global
+                hidden_states,
+                forward_batch,
+                input_ids_global=input_ids_global,
+                image_mask=image_mask,
             )
 
     def _forward_routed_prequant(
@@ -1372,6 +1391,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids: Optional[torch.Tensor] = None,
         input_ids_global: Optional[torch.Tensor] = None,
         use_vision_topk: bool = False,
+        image_mask: Optional[torch.Tensor] = None,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
     ) -> Union[torch.Tensor, MoEOutput]:
@@ -1427,6 +1447,9 @@ class DeepseekV2MoE(nn.Module):
                 if getattr(self, "is_hash", False)
                 else {}
             )
+            if self.is_dsv4_flash_vision and self.is_hash and image_mask is not None:
+                topk_kwargs["image_mask"] = image_mask
+                topk_kwargs["bias_vl"] = self.gate.e_score_correction_bias_vl
             if router_logits_partials is not None:
                 topk_kwargs["router_logits_partials"] = router_logits_partials
             if use_vision_topk:
@@ -1434,6 +1457,7 @@ class DeepseekV2MoE(nn.Module):
                     self,
                     router_logits,
                     input_ids_global,
+                    image_mask=image_mask,
                 )
             else:
                 topk_output = self.topk(
@@ -1565,6 +1589,7 @@ class DeepseekV2MoE(nn.Module):
         gemm_output_zero_allocator: BumpAllocator,
         input_ids_global: Optional[torch.Tensor],
         use_vision_topk: bool,
+        image_mask: Optional[torch.Tensor] = None,
     ):
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
@@ -1580,10 +1605,15 @@ class DeepseekV2MoE(nn.Module):
         topk_kwargs = (
             {"input_ids": input_ids_global} if getattr(self, "is_hash", False) else {}
         )
+        if self.is_dsv4_flash_vision and self.is_hash and image_mask is not None:
+            topk_kwargs["image_mask"] = image_mask
+            topk_kwargs["bias_vl"] = self.gate.e_score_correction_bias_vl
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
         if use_vision_topk:
-            return vision_topk(self, router_logits, input_ids_global)
+            return vision_topk(
+                self, router_logits, input_ids_global, image_mask=image_mask
+            )
         return self.topk(hidden_states, router_logits, **topk_kwargs)
 
     def _finalize_normal_output(
@@ -1609,6 +1639,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
         skip_shared_experts: bool = False,
         use_vision_topk: bool = False,
+        image_mask: Optional[torch.Tensor] = None,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
     ) -> Union[torch.Tensor, MoEOutput]:
@@ -1650,6 +1681,7 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     input_ids_global,
                     use_vision_topk,
+                    image_mask=image_mask,
                 )
         else:
             pre_quant_input = None
@@ -1864,6 +1896,7 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
+        image_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
@@ -1898,11 +1931,23 @@ class DeepseekV2MoE(nn.Module):
                 if getattr(self, "is_hash", False)
                 else {}
             )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if self.is_dsv4_flash_vision and self.is_hash and image_mask is not None:
+                topk_kwargs["image_mask"] = image_mask
+                topk_kwargs["bias_vl"] = self.gate.e_score_correction_bias_vl
+            if (
+                self.gate.e_score_correction_bias_vl is not None
+                and not self.is_hash
+                and (not self.is_dsv4_flash_vision or image_mask is not None)
+            ):
+                topk_output = vision_topk(
+                    self, router_logits, input_ids_global, image_mask=image_mask
+                )
+            else:
+                topk_output = self.topk(
+                    hidden_states,
+                    router_logits,
+                    **topk_kwargs,
+                )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
@@ -2359,16 +2404,42 @@ class DeepseekV2MoE(nn.Module):
         topk_kwargs = {}
         if getattr(self, "is_hash", False):
             topk_kwargs["input_ids"] = state.forward_batch.input_ids
+        image_mask = (
+            state.forward_batch.dsv4_image_mask
+            if self.is_dsv4_flash_vision
+            else None
+        )
+        if self.is_dsv4_flash_vision and self.is_hash and image_mask is not None:
+            topk_kwargs["image_mask"] = image_mask
+            topk_kwargs["bias_vl"] = self.gate.e_score_correction_bias_vl
 
         if router_logits is not None:
+            if image_mask is not None and image_mask.shape[0] != router_logits.shape[0]:
+                raise ValueError(
+                    "DeepSeek-V4 image mask rows "
+                    f"{image_mask.shape[0]} != router rows {router_logits.shape[0]}"
+                )
             with get_global_expert_distribution_recorder().with_current_layer(
                 self.layer_id
             ):
-                state.topk_output = self.topk(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    **topk_kwargs,
-                )
+                # Non-hash Flash Vision layers route with per-token bias_vl.
+                if (
+                    self.gate.e_score_correction_bias_vl is not None
+                    and not self.is_hash
+                    and (not self.is_dsv4_flash_vision or image_mask is not None)
+                ):
+                    state.topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        state.forward_batch.input_ids,
+                        image_mask=image_mask,
+                    )
+                else:
+                    state.topk_output = self.topk(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        **topk_kwargs,
+                    )
         else:
             state.topk_output = self.topk.empty_topk_output(
                 hidden_states.device,

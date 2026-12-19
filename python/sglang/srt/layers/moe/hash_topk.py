@@ -143,8 +143,14 @@ class HashTopK(nn.Module):
         return self.waterfill_balancer.expand_topk(topk_output, num_tokens)
 
     def _forward_torch(
-        self, router_logits: torch.Tensor, input_ids: torch.Tensor
+        self,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor,
+        image_mask: Optional[torch.Tensor] = None,
+        bias_vl: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if bias_vl is not None:
+            router_logits = router_logits.float()
         if self.score_func == "softmax":
             scores = router_logits.softmax(dim=-1)
         elif self.score_func == "sigmoid":
@@ -153,6 +159,23 @@ class HashTopK(nn.Module):
             scores = torch.nn.functional.softplus(router_logits).sqrt()
 
         num_token = scores.shape[0]
+        topk_routed = self.tid2eid.shape[1]
+
+        if bias_vl is not None:
+            if image_mask is None:
+                image_mask = torch.zeros(
+                    (num_token,), dtype=torch.bool, device=scores.device
+                )
+            safe_ids = torch.where(
+                image_mask, torch.zeros_like(input_ids), input_ids
+            )
+            routed_ids = self.tid2eid[safe_ids]
+            vl_ids = (scores + bias_vl.float()).topk(topk_routed, dim=-1)[1]
+            routed_ids = torch.where(
+                image_mask.unsqueeze(-1), vl_ids.to(routed_ids.dtype), routed_ids
+            )
+        else:
+            routed_ids = self.tid2eid[input_ids]
 
         topk_ids = torch.zeros(
             (num_token, self.topk), dtype=torch.int32, device=scores.device
@@ -162,7 +185,7 @@ class HashTopK(nn.Module):
         )
 
         if self.num_shared_topk_slots == 1:
-            topk_ids[:, :-1] = self.tid2eid[input_ids]
+            topk_ids[:, :-1] = routed_ids
             topk_weights[:, :-1] = scores.gather(1, topk_ids[:, :-1])
 
             if self.score_func != "softmax":
@@ -183,7 +206,7 @@ class HashTopK(nn.Module):
                 topk_weights[:, :-1].sum(dim=-1) / self.routed_scaling_factor
             )
         else:
-            topk_ids[:, :] = self.tid2eid[input_ids]
+            topk_ids[:, :] = routed_ids
             topk_weights[:, :] = scores.gather(1, topk_ids[:, :])
             if self.score_func != "softmax":
                 topk_weights[:, :] /= (
@@ -232,6 +255,8 @@ class HashTopK(nn.Module):
         input_ids: torch.Tensor,
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+        image_mask: Optional[torch.Tensor] = None,
+        bias_vl: Optional[torch.Tensor] = None,
     ):
         num_token_non_padded, expert_location_dispatch_info = resolve_routing_inputs(
             layer_id=self.layer_id,
@@ -243,7 +268,14 @@ class HashTopK(nn.Module):
             f"{input_ids.shape=} {hidden_states.shape=} {router_logits.shape=}"
         )
 
-        if _is_xpu:
+        if bias_vl is not None:
+            topk_weights, topk_ids = self._forward_torch(
+                router_logits,
+                input_ids,
+                image_mask=image_mask,
+                bias_vl=bias_vl,
+            )
+        elif _is_xpu:
             topk_weights, topk_ids = self._forward_xpu(router_logits, input_ids)
         elif envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get():
             from sglang.kernels.ops.moe.dsv4 import hash_topk

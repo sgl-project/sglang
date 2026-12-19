@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
+from sglang.srt.configs.deepseek_v4 import has_dsv4_vision
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.visible_window import iter_image_spans
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,
@@ -451,6 +453,17 @@ def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
     )
 
 
+def _has_dsv4_image_spans(
+    local_batch: Optional[ScheduleBatch], model_config
+) -> bool:
+    if local_batch is None or not has_dsv4_vision(model_config.hf_config):
+        return False
+    return any(
+        any(iter_image_spans(mm_input))
+        for mm_input in local_batch.multimodal_inputs or ()
+    )
+
+
 def _local_prefill_cuda_graph_vote(
     *,
     local_batch: Optional[ScheduleBatch],
@@ -516,6 +529,11 @@ def _local_prefill_cuda_graph_vote(
         return True
     if not isinstance(prefill_graph_runner, PrefillCudaGraphRunner):
         return False
+    # Visible-window overrides are per-token: DeepSeek-V4 image spans cannot
+    # replay a fixed-shape prefill graph.
+    has_dsv4_image_spans = _has_dsv4_image_spans(local_batch, model_config)
+    if has_dsv4_image_spans:
+        return False
     backend_vote = prefill_graph_runner._backend_vote_prefill_cuda_graph
     if (
         mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
@@ -550,6 +568,7 @@ def _local_prefill_cuda_graph_vote(
         ),
         has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         and _has_bidir_prefill_reqs(local_batch),
+        has_dsv4_image_spans=has_dsv4_image_spans,
     )
 
 

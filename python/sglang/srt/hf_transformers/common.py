@@ -250,6 +250,19 @@ try:
         engram_head_dim = 0
         engram_pad_token_id = 2
         engram_compressed_vocab_size = 0
+        # DeepSeek-V4-Flash-Vision-Exp vision tower (0 keeps text-only V4).
+        vision_n_layers = 0
+        vision_dim = 1024
+        vision_n_heads = 16
+        vision_inter_dim = 2816
+        vision_patch_size = 14
+        vision_rope_theta = 10000.0
+        vision_downsample_ratio = 3
+        vision_max_n_token = 384
+        vision_min_pixels = 147456
+        vision_max_wh_ratio = 8
+        image_token_id = 129264
+        num_hash_layers = 3
 
     _CONFIG_REGISTRY["deepseek_v32"] = _DeepseekV32ConfigAlias
     _CONFIG_REGISTRY["deepseek_v4"] = _DeepseekV4ConfigAlias

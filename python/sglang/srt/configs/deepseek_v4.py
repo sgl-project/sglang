@@ -12,6 +12,24 @@ logger = logging.getLogger(__name__)
 COMPRESS_RATIO_NEXTN_LAYER = 0
 
 
+def is_dsv4_flash_vision_config(config) -> bool:
+    """DeepSeek-V4 (not V4.1) checkpoint with the Flash vision tower enabled."""
+    return (
+        getattr(config, "model_type", None) == "deepseek_v4"
+        and int(getattr(config, "vision_n_layers", 0) or 0) > 0
+    )
+
+
+def has_dsv4_vision(config, respect_language_model_only: bool = False) -> bool:
+    """True for any DeepSeek-V4 family config carrying a vision tower."""
+    if respect_language_model_only and getattr(config, "language_model_only", False):
+        return False
+    model_type = getattr(config, "model_type", None)
+    if model_type not in ("deepseek_v4", "deepseek_v41"):
+        return False
+    return int(getattr(config, "vision_n_layers", 0) or 0) > 0
+
+
 def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
     """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3) or
     unquantized (BF16/F16/F32),
@@ -133,9 +151,9 @@ class DeepSeekV4Config(PretrainedConfig):
     vision_patch_size: int = 14
     vision_rope_theta: float = 10000.0
     vision_downsample_ratio: int = 3
-    vision_max_n_token: int = 1024
-    vision_min_pixels: int = 295936
-    vision_max_wh_ratio: Optional[int] = None
+    vision_max_n_token: int = 384
+    vision_min_pixels: int = 147456
+    vision_max_wh_ratio: Optional[int] = 8
     image_token_id: int = 129264
 
     n_hash_layers: int = 3

@@ -25,6 +25,7 @@ def vision_topk(
     input_ids,
     num_token_non_padded=None,
     expert_location_dispatch_info=None,
+    image_mask=None,
 ):
     bound, dispatch_info = moe.topk.routing_inputs()
     if num_token_non_padded is None:
@@ -43,7 +44,7 @@ def vision_topk(
         correction_bias_vl = torch.zeros_like(correction_bias_vl)
     num_shared_topk_slots = config.num_shared_topk_slots
     use_mega_moe = get_moe_a2a_backend().is_megamoe()
-    if is_cuda():
+    if is_cuda() and image_mask is None:
         from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
 
         # Same admission as _fused_gate_emits_packed_ids: the shared-expert slots
@@ -76,7 +77,7 @@ def vision_topk(
             apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
             num_token_non_padded=num_token_non_padded,
             packed_out=packed_topk,
-            sqrtsoftplus_log1p=True,
+            sqrtsoftplus_log1p=config.sqrtsoftplus_log1p,
         )
         weights, indices = _finish_vision_topk(
             moe,
@@ -91,7 +92,11 @@ def vision_topk(
             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
         return StandardTopKOutput(weights, indices, logits)
     scores = F.softplus(logits.float()).sqrt()
-    if input_ids is None:
+    if image_mask is not None:
+        bias = torch.where(
+            image_mask[:, None], correction_bias_vl, correction_bias
+        )
+    elif input_ids is None:
         bias = correction_bias
     else:
         bias = torch.where(
