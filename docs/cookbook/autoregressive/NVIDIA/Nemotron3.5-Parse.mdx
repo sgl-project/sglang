@@ -7,6 +7,8 @@ use_cases: [ocr]
 capabilities: [vlm, mllm, text-recognition, document-parsing]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=text-recognition">OCR</a><a href="/cookbook/browse/by-modality?tag=document-parsing">Document Parsing</a></div>
+
 ## Overview
 
 [Nemotron 3.5 Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) extracts text and document structure from page images. This recipe sends one page through the chat API, then converts the output into Markdown and JSON blocks with the checkpoint's postprocessing helpers.

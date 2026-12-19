@@ -13,6 +13,10 @@ from typing import Any, Literal, Optional
 
 import msgspec
 
+# Bump whenever snapshot policy or interpretation changes so older snapshots
+# produce a different LoadSpec digest and cleanly miss instead of failing load.
+SNAPSHOT_REVISION = 1
+
 
 class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Everything that decides the weights one rank loads; see build_load_spec.
@@ -55,6 +59,7 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     moe_dp_size: int
     attn_dp_size: int
     attn_cp_size: int
+    attn_dcp_size: int = 1
     moe_cp_size: int
     moe_dense_tp_size: Optional[int]
     enable_dp_lm_head: bool
@@ -85,8 +90,18 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     enable_fp32_lm_head: bool
 
     # Environment: the process that post-processes the weights.
+    platform: str = ""
     device_capability: str
     torch_version: str
+    # sglang and the kernel libraries that repack weights, "name=version;...".
+    code_versions: str = ""
+    snapshot_revision: int = SNAPSHOT_REVISION
+
+    # ROCm-specific preparation. Unquantized MoE weights can be preshuffled
+    # without changing their shape or dtype. Compare the layout before moving
+    # weights, regardless of which transport will serve them.
+    # None for quantized loads and other platforms.
+    rocm_moe_weight_layout: Optional[Literal["aiter_16x16", "row_major"]] = None
 
     def __post_init__(self):
         if not self.checkpoint_id:
@@ -108,19 +123,28 @@ class StorageMeta(msgspec.Struct, frozen=True, kw_only=True):
     """One allocation of the owner's model, moved as raw bytes."""
 
     nbytes: int
-    device: str  # "cuda" or "cpu"
+    device: str  # device kind: "cuda", "xpu", "npu" or "cpu"
+    # The GPU that holds the owner's copy; a reader maps it only from that GPU.
+    device_uuid: Optional[str] = None
+    # A reader may map "shared_ro" storages read-only; it copies "private" ones.
+    sharing: Literal["shared_ro", "private"] = "private"
 
 
 class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     """What an owner published for one rank; each part reads only its own fields."""
 
-    # Minted by the owners' publish vote; equal on every rank of one publish.
+    # Minted by the owners' publish sync; equal on every rank of one publish. It
+    # tells two publishes of the same weights apart and names no format.
     version: str
+    # LoadSpec.digest() of the rank it was published for; a reader checks it.
+    spec_digest: str
     # Filled by load-diff, moved by the transport, digested by the validator.
     storages: dict[str, StorageMeta]
-    # Tensors, changed values and the expert map; only load-diff decodes it.
+    # Tensors, changed values and the expert map; only load-diff decodes it. It
+    # names its own format, which load_diff.check_install verifies before any fetch.
     load_diff: bytes
     # The owner's raw load as the validator described it; only the validator reads it.
+    # It names its own format, which validator.check_format verifies before any fetch.
     attestation: bytes
     # Where the bytes are; only the transport reads it.
     source: dict[str, Any]
