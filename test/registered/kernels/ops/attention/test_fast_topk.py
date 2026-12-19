@@ -39,6 +39,13 @@ def _check_topk_values(score, lengths, indices, topk, row_starts):
         (7, 3000),
         (33, 32768),
         (128, 2050),
+        # decode-sized batches over long contexts, narrow many-row prefill scores,
+        # and rows wide enough for the largest register-resident kernel
+        (4, 16384),
+        (4, 65536),
+        (64, 32768),
+        (600, 4096),
+        (600, 6000),
     ],
 )
 def test_fast_topk_long_rows(topk, batch, length):
@@ -74,6 +81,18 @@ def test_fast_topk_ragged_with_row_starts(topk):
     lengths = torch.minimum(lengths, width - row_starts).to(torch.int32)
     # ensure some rows are longer than k
     lengths[0] = min(width - int(row_starts[0]), topk + 100)
+
+    indices = fast_topk(score, lengths, topk, row_starts=row_starts)
+    _check_topk_values(score, lengths, indices, topk, row_starts)
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_fast_topk_ragged_wide_rows(topk):
+    torch.manual_seed(0)
+    batch, width = 4, 65536 + 512
+    score = torch.randn(batch, width, dtype=torch.float32, device="cuda")
+    row_starts = torch.tensor([0, 7, 300, 512], dtype=torch.int32, device="cuda")
+    lengths = (width - row_starts).to(torch.int32)
 
     indices = fast_topk(score, lengths, topk, row_starts=row_starts)
     _check_topk_values(score, lengths, indices, topk, row_starts)

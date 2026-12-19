@@ -518,6 +518,460 @@ if HAS_TILELANG:
 
         return kernel
 
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            # Every global index below is clamped or proven in range, so the loads
+            # are unconditional and issue together instead of one branch at a time.
+            tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+        }
+    )
+    def _tilelang_qsa_mqa_decode_grouped_gfx95_kernel(
+        heads: int,
+        head_dim: int,
+        page_size: int = 16,
+        min_scored_len: int = 0,
+        threads: int = 256,
+        dtype: str = "bfloat16",
+        groups_per_cta: int = 1,
+    ):
+        # MI355X verify rows: four consecutive rows x four real heads fill one
+        # 16-wide MFMA tile, so a K group shared by the rows is read once. Each group
+        # checks that every row maps each page it needs to the longest row's pool
+        # page; otherwise (rows of different requests) it scores row by row.
+        # Requires batch % 4 == 0 (checked by the caller).
+        GROUP = 64
+        group_rows = 4
+        score_heads = 4
+        assert heads >= score_heads
+        assert GROUP % page_size == 0
+        assert groups_per_cta == 1
+        sub_pages = GROUP // page_size
+        batch = T.dynamic("batch")
+        pages = T.dynamic("pages")
+        max_pages = T.dynamic("max_pages")
+        max_model_len = T.dynamic("max_model_len")
+
+        @T.prim_func
+        def kernel(
+            Q: T.Tensor([batch, 1, heads, head_dim], dtype),  # type: ignore
+            KCache: T.Tensor([pages, page_size, 1, head_dim], dtype),  # type: ignore
+            PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
+            ContextLens: T.Tensor([batch], T.int32),  # type: ignore
+            Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+            Scale: T.float32,
+        ):
+            with T.Kernel(
+                T.ceildiv(batch, group_rows),
+                T.ceildiv(max_pages, sub_pages),
+                threads=threads,
+            ) as (request, group):
+                row_base = request * group_rows
+                q_shared = T.alloc_shared([group_rows, score_heads, head_dim], dtype)
+                q_gemm = T.reshape(q_shared, (group_rows * score_heads, head_dim))
+                k_shared = T.alloc_shared([GROUP, head_dim], dtype)
+                scores = T.alloc_fragment([GROUP, group_rows * score_heads], T.float32)
+                scores_3d = T.reshape(scores, (GROUP, group_rows, score_heads))
+                reduced = T.alloc_fragment([GROUP, group_rows], T.float32)
+                lens = T.alloc_local([group_rows], T.int32)
+                table = T.alloc_local([group_rows, sub_pages], T.int32)
+                pids = T.alloc_local([sub_pages], T.int32)
+                context_len = T.alloc_var(T.int32)
+                shared_pages = T.alloc_var(T.int32)
+                # Independent loads first: the four lengths and the group's page-table
+                # entries of all four rows (column clamped into the table).
+                for qi in T.unroll(group_rows):
+                    lens[qi] = ContextLens[row_base + qi]
+                    for sp in T.unroll(sub_pages):
+                        table[qi, sp] = PageTable[
+                            row_base + qi,
+                            T.min(group * sub_pages + sp, max_pages - 1),
+                        ]
+                context_len = 0
+                for qi in T.unroll(group_rows):
+                    if lens[qi] <= min_scored_len:
+                        lens[qi] = 0
+                    if lens[qi] > context_len:
+                        context_len = lens[qi]
+                        for sp in T.unroll(sub_pages):
+                            pids[sp] = table[qi, sp]
+                if group * GROUP < context_len:
+                    T.copy(
+                        Q[
+                            row_base : row_base + group_rows,
+                            0,
+                            0:score_heads,
+                            0:head_dim,
+                        ],
+                        q_shared,
+                    )
+                    shared_pages = 1
+                    for qi in T.unroll(group_rows):
+                        for sp in T.unroll(sub_pages):
+                            if (group * sub_pages + sp) * page_size < lens[
+                                qi
+                            ] and table[qi, sp] != pids[sp]:
+                                shared_pages = 0
+                    if shared_pages == 1:
+                        # Pages past the context are loaded from a clamped index and
+                        # never written out.
+                        for sp in T.unroll(sub_pages):
+                            T.copy(
+                                KCache[
+                                    T.max(T.min(pids[sp], pages - 1), 0),
+                                    :,
+                                    0,
+                                    :,
+                                ],
+                                k_shared[sp * page_size : (sp + 1) * page_size, :],
+                            )
+                        T.gemm(
+                            k_shared,
+                            q_gemm,
+                            scores,
+                            transpose_B=True,
+                            clear_accum=True,
+                            policy=T.GemmWarpPolicy.FullCol,
+                        )
+                        for token, qi, head in T.Parallel(
+                            GROUP, group_rows, score_heads
+                        ):
+                            scores_3d[token, qi, head] = T.max(
+                                scores_3d[token, qi, head], 0.0
+                            )
+                        T.reduce_sum(scores_3d, reduced, dim=2, clear=True)
+                        for token, qi in T.Parallel(GROUP, group_rows):
+                            position = group * GROUP + token
+                            if position < lens[qi] and position < max_model_len:
+                                Logits[row_base + qi, position] = (
+                                    reduced[token, qi] / Scale
+                                )
+                    else:
+                        for qr in T.serial(group_rows):
+                            if group * GROUP < lens[qr]:
+                                for sp in T.unroll(sub_pages):
+                                    T.copy(
+                                        KCache[
+                                            T.max(T.min(table[qr, sp], pages - 1), 0),
+                                            :,
+                                            0,
+                                            :,
+                                        ],
+                                        k_shared[
+                                            sp * page_size : (sp + 1) * page_size, :
+                                        ],
+                                    )
+                                T.gemm(
+                                    k_shared,
+                                    q_gemm,
+                                    scores,
+                                    transpose_B=True,
+                                    clear_accum=True,
+                                    policy=T.GemmWarpPolicy.FullCol,
+                                )
+                                for token, qi, head in T.Parallel(
+                                    GROUP, group_rows, score_heads
+                                ):
+                                    scores_3d[token, qi, head] = T.max(
+                                        scores_3d[token, qi, head], 0.0
+                                    )
+                                T.reduce_sum(scores_3d, reduced, dim=2, clear=True)
+                                for token, qi in T.Parallel(GROUP, group_rows):
+                                    position = group * GROUP + token
+                                    if (
+                                        qi == qr
+                                        and position < lens[qi]
+                                        and position < max_model_len
+                                    ):
+                                        Logits[row_base + qi, position] = (
+                                            reduced[token, qi] / Scale
+                                        )
+
+        return kernel
+
+    # MI355X verify rows, LDS-free form of the grouped kernel above: each wavefront
+    # scores one 16-key sub-page for four rows x four heads with K and Q loaded from
+    # global memory straight into MFMA operand registers (no shared memory, no
+    # barriers). The head-dim order inside the MFMA chain is a fixed permutation, so
+    # the fp32 sums differ from the LDS kernel only by summation order.
+    _QSA_DIRECT_SRC = r"""
+#include <hip/hip_runtime.h>
+#include <tl_templates/hip/common.h>
+template <int HEADS, int MIN_SCORED>
+__device__ __forceinline__ void qsa_mqa_direct_page(
+    const bfloat16_t* __restrict__ Q, const bfloat16_t* __restrict__ K,
+    const int* __restrict__ PT, const int* __restrict__ Lens,
+    float* __restrict__ Logits, float scale, int max_pages, int pages,
+    int max_model_len, int request, int group) {
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 63;
+  const int sp = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row_base = request * 4;
+  const int col = min(group * 4 + sp, max_pages - 1);
+  int lens[4];
+  int tab[4];
+#pragma unroll
+  for (int qi = 0; qi < 4; ++qi) {
+    lens[qi] = Lens[row_base + qi];
+    tab[qi] = PT[(long)(row_base + qi) * (long)max_pages + col];
+  }
+  int ctx = 0;
+  int pid = 0;
+#pragma unroll
+  for (int qi = 0; qi < 4; ++qi) {
+    if (lens[qi] <= MIN_SCORED) lens[qi] = 0;
+    if (lens[qi] > ctx) { ctx = lens[qi]; pid = tab[qi]; }
+  }
+  const int pos0 = (group * 4 + sp) * 16;
+  if (pos0 >= ctx) return;
+  bool shared = true;
+#pragma unroll
+  for (int qi = 0; qi < 4; ++qi)
+    if (pos0 < lens[qi] && tab[qi] != pid) shared = false;
+  const int t = lane & 15;
+  __shared__ uint4 qsa_lds[4][16 * 17];
+  uint4* wlds = qsa_lds[sp];
+  const int kg = lane >> 4;
+  // Q operand: column t = (row t>>2, head t&3); chunks i*4+kg of 8 elements.
+  const bfloat16_t* qp = Q + ((long)(row_base + (t >> 2)) * HEADS + (t & 3)) * 128 + kg * 8;
+  uint4 qv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) qv[i] = *(const uint4*)(qp + i * 32);
+  const int pos = pos0 + t;
+  const long out_base = (long)row_base * (long)max_model_len + pos;
+#pragma unroll 1
+  for (int qr = 0; qr < 4; ++qr) {
+    int page;
+    if (shared) {
+      page = pid;
+    } else {
+      if (pos0 >= lens[qr]) continue;
+      page = tab[qr];
+    }
+    page = max(min(page, pages - 1), 0);
+    // Coalesced page load (each instruction reads 1 KiB contiguously), then a
+    // wave-private LDS transpose into the MFMA operand layout (no CTA barrier).
+    const uint4* kp = (const uint4*)(K + (long)page * 2048) + lane;
+    uint4 kv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+      u32x4 x = __builtin_nontemporal_load((const u32x4*)(kp + i * 64));
+      kv[i] = make_uint4(x.x, x.y, x.z, x.w);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) wlds[(i * 4 + kg) * 17 + t] = kv[i];
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) kv[i] = wlds[t * 17 + i * 4 + kg];
+    __builtin_amdgcn_wave_barrier();
+    float32x4 acc = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const bfloat16x4_vec* qa = (const bfloat16x4_vec*)&qv[i];
+      const bfloat16x4_vec* ka = (const bfloat16x4_vec*)&kv[i];
+      acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(qa[0], ka[0], acc, 0, 0, 0);
+      acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(qa[1], ka[1], acc, 0, 0, 0);
+    }
+    float r = 0.f;
+#pragma unroll
+    for (int v = 0; v < 4; ++v) r = r + max(acc[v], 0.f);
+    const int qi = kg;
+    if ((shared || qi == qr) && pos < lens[qi] && pos < max_model_len)
+      Logits[out_base + (long)qi * (long)max_model_len] = r / scale;
+    if (shared) break;
+  }
+}
+// P pages per wavefront (more K bytes in flight per wave, fewer CTAs).
+typedef unsigned int qsa_u32x4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ float qsa_mqa_score16(
+    const uint4* __restrict__ qv, uint4* kv, uint4* wlds, int t, int kg) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) wlds[(i * 4 + kg) * 17 + t] = kv[i];
+  __builtin_amdgcn_wave_barrier();
+#pragma unroll
+  for (int i = 0; i < 4; ++i) kv[i] = wlds[t * 17 + i * 4 + kg];
+  __builtin_amdgcn_wave_barrier();
+  float32x4 acc = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const bfloat16x4_vec* qa = (const bfloat16x4_vec*)&qv[i];
+    const bfloat16x4_vec* ka = (const bfloat16x4_vec*)&kv[i];
+    acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(qa[0], ka[0], acc, 0, 0, 0);
+    acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(qa[1], ka[1], acc, 0, 0, 0);
+  }
+  float r = 0.f;
+#pragma unroll
+  for (int v = 0; v < 4; ++v) r = r + max(acc[v], 0.f);
+  return r;
+}
+__device__ __forceinline__ void qsa_mqa_load_page(
+    const bfloat16_t* __restrict__ K, int page, int lane, uint4* kv) {
+  const uint4* kp = (const uint4*)(K + (long)page * 2048) + lane;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    qsa_u32x4 x = __builtin_nontemporal_load((const qsa_u32x4*)(kp + i * 64));
+    kv[i] = make_uint4(x.x, x.y, x.z, x.w);
+  }
+}
+template <int HEADS, int MIN_SCORED, int P>
+__device__ __forceinline__ void qsa_mqa_direct_pages(
+    const bfloat16_t* __restrict__ Q, const bfloat16_t* __restrict__ K,
+    const int* __restrict__ PT, const int* __restrict__ Lens,
+    float* __restrict__ Logits, float scale, int max_pages, int pages,
+    int max_model_len, int request, int group) {
+  const int tid = (int)threadIdx.x;
+  const int lane = tid & 63;
+  const int sp = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row_base = request * 4;
+  int lens[4];
+#pragma unroll
+  for (int qi = 0; qi < 4; ++qi) lens[qi] = Lens[row_base + qi];
+  int tab[P][4];
+#pragma unroll
+  for (int j = 0; j < P; ++j) {
+    const int col = min((group * P + j) * 4 + sp, max_pages - 1);
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi)
+      tab[j][qi] = PT[(long)(row_base + qi) * (long)max_pages + col];
+  }
+  int ctx = 0;
+  int best = 0;
+#pragma unroll
+  for (int qi = 0; qi < 4; ++qi) {
+    if (lens[qi] <= MIN_SCORED) lens[qi] = 0;
+    if (lens[qi] > ctx) { ctx = lens[qi]; best = qi; }
+  }
+  const int posg = (group * P * 4 + sp) * 16;
+  if (posg >= ctx) return;
+  const int t = lane & 15;
+  __shared__ uint4 qsa_lds[4][16 * 17];
+  uint4* wlds = qsa_lds[sp];
+  const int kg = lane >> 4;
+  const bfloat16_t* qp = Q + ((long)(row_base + (t >> 2)) * HEADS + (t & 3)) * 128 + kg * 8;
+  uint4 qv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) qv[i] = *(const uint4*)(qp + i * 32);
+  const int qi = kg;
+  bool all_shared = true;
+  int pid[P];
+#pragma unroll
+  for (int j = 0; j < P; ++j) {
+    const int pos0 = posg + j * 64;
+    int p = tab[j][0];
+#pragma unroll
+    for (int r = 1; r < 4; ++r) p = (r == best) ? tab[j][r] : p;
+    pid[j] = p;
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+      if (pos0 < lens[r] && tab[j][r] != p) all_shared = false;
+  }
+  if (all_shared) {
+    uint4 kv[P][4];
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+      if (posg + j * 64 < ctx)
+        qsa_mqa_load_page(K, max(min(pid[j], pages - 1), 0), lane, kv[j]);
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+      const int pos = posg + j * 64 + t;
+      if (posg + j * 64 >= ctx) break;
+      const float r = qsa_mqa_score16(qv, kv[j], wlds, t, kg);
+      if (pos < lens[qi] && pos < max_model_len)
+        Logits[(long)(row_base + qi) * (long)max_model_len + pos] = r / scale;
+    }
+    return;
+  }
+#pragma unroll
+  for (int j = 0; j < P; ++j) {
+    const int pos0 = posg + j * 64;
+    if (pos0 >= ctx) break;
+    const int pos = pos0 + t;
+    bool shared = true;
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+      if (pos0 < lens[r] && tab[j][r] != pid[j]) shared = false;
+#pragma unroll 1
+    for (int qr = 0; qr < 4; ++qr) {
+      int page;
+      if (shared) {
+        page = pid[j];
+      } else {
+        if (pos0 >= lens[qr]) continue;
+        page = tab[j][qr];
+      }
+      page = max(min(page, pages - 1), 0);
+      uint4 kv[4];
+      qsa_mqa_load_page(K, page, lane, kv);
+      const float r = qsa_mqa_score16(qv, kv, wlds, t, kg);
+      if ((shared || qi == qr) && pos < lens[qi] && pos < max_model_len)
+        Logits[(long)(row_base + qi) * (long)max_model_len + pos] = r / scale;
+      if (shared) break;
+    }
+  }
+}
+"""
+
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+        }
+    )
+    def _tilelang_qsa_mqa_decode_direct_gfx95_kernel(
+        heads: int,
+        head_dim: int,
+        page_size: int = 16,
+        min_scored_len: int = 0,
+        dtype: str = "bfloat16",
+        pages_per_wave: int = 1,
+    ):
+        assert head_dim == 128 and page_size == 16 and heads >= 4
+        sub_pages = 4 * pages_per_wave
+        batch = T.dynamic("batch")
+        pages = T.dynamic("pages")
+        max_pages = T.dynamic("max_pages")
+        max_model_len = T.dynamic("max_model_len")
+        func = (
+            "qsa_mqa_direct_page<%d, %d>" % (heads, min_scored_len)
+            if pages_per_wave == 1
+            else "qsa_mqa_direct_pages<%d, %d, %d>"
+            % (heads, min_scored_len, pages_per_wave)
+        )
+
+        @T.prim_func
+        def kernel(
+            Q: T.Tensor([batch, 1, heads, head_dim], dtype),  # type: ignore
+            KCache: T.Tensor([pages, page_size, 1, head_dim], dtype),  # type: ignore
+            PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
+            ContextLens: T.Tensor([batch], T.int32),  # type: ignore
+            Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+            Scale: T.float32,
+        ):
+            with T.Kernel(
+                T.ceildiv(batch, 4), T.ceildiv(max_pages, sub_pages), threads=256
+            ) as (request, group):
+                T.import_source(_QSA_DIRECT_SRC)
+                T.call_extern(
+                    "handle",
+                    func,
+                    T.address_of(Q[0, 0, 0, 0]),
+                    T.address_of(KCache[0, 0, 0, 0]),
+                    T.address_of(PageTable[0, 0]),
+                    T.address_of(ContextLens[0]),
+                    T.address_of(Logits[0, 0]),
+                    Scale,
+                    max_pages,
+                    pages,
+                    max_model_len,
+                    request,
+                    group,
+                )
+
+        return kernel
+
 
 def tilelang_qsa_mqa_prefill(
     q: torch.Tensor,
@@ -692,6 +1146,24 @@ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
     return _DECODE_CTAS_PER_ROW_LEVELS[-1]
 
 
+_GFX95_GROUPED_THREADS = 256
+
+
+def _gfx95_grouped_groups_per_cta(rows: int) -> int:
+    # Measured on MI355X (graph replay, 4..128 verify rows): one group per CTA over
+    # the page-table-wide grid is fastest or within noise at every row count.
+    return 1
+
+
+def _direct_pages_per_wave(rows: int) -> int:
+    # Measured on MI355X (graph replay, cold cache): two pages per wavefront win
+    # 2-5% from 4 requests up (bandwidth bound) and lose latency on 1-2 requests;
+    # four win from 24 requests up; eight pages per wavefront lose everywhere.
+    if rows >= 96:
+        return 4
+    return 2 if rows >= 16 else 1
+
+
 def tilelang_qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -777,6 +1249,42 @@ def tilelang_qsa_mqa_decode(
         and q.is_cuda
         and torch.cuda.get_device_capability(q.device) == (10, 7)
     )
+    # MI355X verify rows: the rows of a request share one page-table row, so four
+    # rows x four real heads fill one 16-wide MFMA tile and each K group is read
+    # once per request instead of once per row (the 16-head Q is zero past head 4).
+    use_grouped_gfx95 = (
+        bool(gfx95_launch)
+        and rows_per_request == 4
+        and q.shape[0] % 4 == 0
+        and (query_heads if num_query_heads is None else num_query_heads) == 4
+        and kernel_heads >= 4
+    )
+    q_arg = q_kernel.unsqueeze(1).contiguous()
+    k_arg = k_cache.to(scoring_dtype).contiguous()
+    table_arg = page_table.to(device=q.device, dtype=torch.int32).contiguous()
+    lens_arg = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+    scale = float(score_scale or math.sqrt(head_dim))
+    if use_grouped_gfx95 and page_size == 16 and head_dim == 128:
+        _tilelang_qsa_mqa_decode_direct_gfx95_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            min_scored_len=min_scored_len,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            pages_per_wave=_direct_pages_per_wave(q.shape[0]),
+        )(q_arg, k_arg, table_arg, lens_arg, logits, scale)
+        return logits
+    if use_grouped_gfx95:
+        _tilelang_qsa_mqa_decode_grouped_gfx95_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            min_scored_len=min_scored_len,
+            threads=_GFX95_GROUPED_THREADS,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            groups_per_cta=_gfx95_grouped_groups_per_cta(q.shape[0]),
+        )(q_arg, k_arg, table_arg, lens_arg, logits, scale)
+        return logits
     kernel = (
         _tilelang_qsa_mqa_decode_grouped_kernel
         if use_grouped
@@ -797,14 +1305,7 @@ def tilelang_qsa_mqa_decode(
         min_scored_len=min_scored_len,
         dtype=_TILELANG_DTYPES[scoring_dtype],
         **gfx95_launch,
-    )(
-        q_kernel.unsqueeze(1).contiguous(),
-        k_cache.to(scoring_dtype).contiguous(),
-        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
-        logits,
-        float(score_scale or math.sqrt(head_dim)),
-    )
+    )(q_arg, k_arg, table_arg, lens_arg, logits, scale)
     return logits
 
 
