@@ -4736,6 +4736,21 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
 
 class TestEagleDsaSeedTransfer(CustomTestCase):
     @staticmethod
+    def _transfer_queue(buffers):
+        fields = dict.fromkeys(
+            f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
+        )
+        fields["model_config"] = SimpleNamespace(self_opened_think_start_ids=None)
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.scheduler = SimpleNamespace(
+            kv_checksum_computer=None,
+            batch_result_processor=SchedulerBatchResultProcessor(**fields),
+        )
+        queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        queue.metadata_buffers = buffers
+        return queue
+
+    @staticmethod
     def _make_req(
         seed,
         metadata_buffer_index=0,
@@ -4921,19 +4936,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                         sampling_logprobs_mode=mode,
                     )
                 )
-                fields = dict.fromkeys(
-                    f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
-                )
-                fields["model_config"] = SimpleNamespace(
-                    self_opened_think_start_ids=None
-                )
-                queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-                queue.scheduler = SimpleNamespace(
-                    kv_checksum_computer=None,
-                    batch_result_processor=SchedulerBatchResultProcessor(**fields),
-                )
-                queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
-                queue.metadata_buffers = buffers
+                queue = self._transfer_queue(buffers)
                 req = SimpleNamespace(
                     rid="r0",
                     bootstrap_host="127.0.0.1",
@@ -5022,6 +5025,52 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 req.sampling_mask_rows.take().to_lists(support_logprobs=True),
                 ([[5, 1], [6, 2]], [[-0.5, -2.25], [-0.25, -1.75]]),
             )
+
+    def test_rebootstrap_keeps_the_first_handoff_usage(self):
+        """A rebootstrap's prefill recomputes prompt + output and reports its own
+        cache hit; the request keeps the cached_tokens of its first handoff."""
+        buffers = MetadataBuffers(
+            size=2,
+            hidden_size=2,
+            hidden_states_dtype=torch.float32,
+            max_sampling_mask_tokens=4,
+        )
+        queue = self._transfer_queue(buffers)
+        req = SimpleNamespace(
+            rid="r0",
+            bootstrap_host="127.0.0.1",
+            bootstrap_room=9,
+            output_ids=[],
+            require_reasoning=False,
+            return_logprob=False,
+            return_sampling_mask=False,
+            time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+        )
+
+        def handoff(index, cached, is_rebootstrap):
+            prefill_req = self._make_req(None, metadata_buffer_index=index)
+            prefill_req.cached_tokens = cached
+            prefill_req.cached_tokens_device = cached
+            buffers.set_buf(prefill_req)
+            queue._commit_transfer_to_req(
+                DecodeRequest(
+                    req=req,
+                    kv_receiver=SimpleNamespace(clear=lambda: None),
+                    metadata_buffer_index=index,
+                    is_rebootstrap=is_rebootstrap,
+                )
+            )
+
+        handoff(0, cached=64, is_rebootstrap=False)
+        self.assertEqual(req.output_ids, [101])
+        self.assertEqual((req.cached_tokens, req.cached_tokens_device), (64, 64))
+
+        # Retracted after 300 output tokens of a 1000-token prompt; the prefill
+        # radix now holds the whole recomputed sequence. The rebootstrap resumes
+        # from the committed output, so only the usage could change here.
+        handoff(1, cached=1299, is_rebootstrap=True)
+        self.assertEqual(req.output_ids, [101])
+        self.assertEqual((req.cached_tokens, req.cached_tokens_device), (64, 64))
 
     def test_decode_input_requires_valid_seed_for_every_request(self):
         seeds = (
