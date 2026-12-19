@@ -1259,7 +1259,18 @@ class Scheduler(
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
-        if output_items is None and output_path_items is None:
+        # Non-output ranks neither keep tensor outputs nor save files, so an
+        # empty result is expected there; only metadata needs to be split.
+        is_empty_non_output_rank = (
+            output_batch.output is None
+            and output_batch.output_file_paths is None
+            and not self.worker.is_output_rank
+        )
+        if (
+            output_items is None
+            and output_path_items is None
+            and not is_empty_non_output_rank
+        ):
             logger.warning(
                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
             )
