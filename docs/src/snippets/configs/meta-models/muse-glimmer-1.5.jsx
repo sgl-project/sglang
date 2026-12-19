@@ -347,7 +347,12 @@ export const config = {
 
     {
       match: { hw: "b200", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      // Verified on a single B200 from the Docker image
+      // lmsysorg/sglang:dev-muse-glimmer-15 (sglang 871b8b40), both Modality
+      // options: sgl-eval 0.1.3 gsm8k, 200 examples, temperature 1.0, top_p 0.95,
+      // reasoning_effort low -- 0.990 text-only, 0.985 with the vision tower
+      // loaded, 0% errors and 0% truncation on both.
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
