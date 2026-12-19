@@ -437,6 +437,9 @@ class TestCreate(CustomTestCase):
             bias = {"correction_bias": torch.zeros(16)}
             with self.assertRaisesRegex(ValueError, "softmax gates with a correction"):
                 create({}, bias)
+            # DeepSeek-V4.1's gate: sqrtsoftplus through log1p is the same weights.
+            log1p = {**bias, "scoring_func": "sqrtsoftplus", "sqrtsoftplus_log1p": True}
+            self.assertEqual(create(log1p, log1p).layout.moe_layer_ids, (1, 3))
 
     def test_holds_rows_in_the_forcing_dir(self):
         capturer = SimpleNamespace(
