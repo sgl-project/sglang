@@ -293,5 +293,44 @@ class TestResolveCandidateSteps(CustomTestCase):
         self.assertEqual(steps, [1, 3, 5, 7])
 
 
+class TestCostAwareStepSlot(CustomTestCase):
+    def _make_slot(self, initial_steps, **kwargs):
+        cfg = dict(ema_alpha=1.0, warmup_batches=0, update_interval=1, **kwargs)
+        return AdaptiveStepSlot(initial_steps=initial_steps, cfg=cfg)
+
+    def test_cost_aware_step_selection(self):
+        # Identical acceptance, but the wider MoE verify is more expensive
+        # for the second batch size.
+        fast = self._make_slot(1, candidate_steps=[1, 3], step_costs={"1": 1, "3": 1.4})
+        slow = self._make_slot(1, candidate_steps=[1, 3], step_costs={"1": 1, "3": 2.5})
+        self.assertFalse(fast.update([1, 1]))
+        self.assertFalse(fast.update([0, 0]))
+        for _ in range(2):
+            self.assertFalse(fast.update([1, 1]))
+        self.assertTrue(fast.update([1, 1]))
+        self.assertEqual(fast.current_steps, 3)
+        self.assertAlmostEqual(fast.ema_accept_len, 3, places=2)
+        for _ in range(4):
+            self.assertFalse(slow.update([1, 1]))
+        for _ in range(2):
+            self.assertFalse(fast.update([0, 0]))
+        self.assertTrue(fast.update([0, 0]))
+        self.assertEqual(fast.current_steps, 1)
+
+    def test_cost_margin_avoids_small_switches(self):
+        slot = self._make_slot(
+            1, candidate_steps=[1, 3], step_costs={"1": 1, "3": 1.95}
+        )
+        for _ in range(4):
+            self.assertFalse(slot.update([1]))
+
+    def test_invalid_step_costs(self):
+        for costs in ([], {}, {"1": 1}, {"1": 1, "3": -1}, {"1": 1, "3": float("nan")}):
+            with self.assertRaisesRegex(ValueError, "step_costs"):
+                self._make_slot(1, candidate_steps=[1, 3], step_costs=costs)
+        with self.assertRaisesRegex(ValueError, "step_costs"):
+            self._make_slot(1, candidate_steps=[0, 1], step_costs={"0": 1, "1": 2})
+
+
 if __name__ == "__main__":
     unittest.main()
