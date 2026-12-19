@@ -12,6 +12,7 @@ from sglang.kernels.ops.speculative.topk1 import (
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.disaggregation.utils import metadata_buffer_device
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
@@ -33,7 +34,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -136,6 +137,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_musa,
     is_npu,
+    is_pin_memory_available,
     is_sm100_supported,
     is_xpu,
 )
@@ -1692,6 +1694,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+    _async_copy_disagg_draft_to_cpu: bool = False
 
     @property
     def draft_parallel_layout(self):
@@ -1726,6 +1729,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
+        self._async_copy_disagg_draft_to_cpu = (
+            self._should_async_copy_disagg_draft_to_cpu()
+        )
 
         # Only the last PP stage runs the draft; other EAGLEWorkerV2 instances
         # return proxies so scheduler dispatch remains rank-uniform.
@@ -1753,6 +1759,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+    def _should_async_copy_disagg_draft_to_cpu(self) -> bool:
+        return (
+            get_disagg().disaggregation_mode == "prefill"
+            and self.speculative_algorithm.is_eagle()
+            and get_parallel().pp_size == 1
+            and is_pin_memory_available(self.device)
+            and metadata_buffer_device() == "cpu"
+        )
 
     @property
     def last_shared_read_runner(self):
@@ -2018,7 +2033,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
-            return batch_output
+        if self._async_copy_disagg_draft_to_cpu and any(
+            req is not batch.chunked_req for req in batch.reqs
+        ):
+            batch_output.prefill_draft_host = PrefillDraftHostRows.from_draft_input(
+                batch_output.next_draft_input
+            )
+        return batch_output
 
     def _forward_dp_spec_prefill_coordination(
         self, batch, plan, on_publish, pp_proxy_tensors
