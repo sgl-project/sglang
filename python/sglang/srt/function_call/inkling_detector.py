@@ -237,6 +237,9 @@ class InklingDetector(BaseFormatDetector):
 
         return info
 
+    def supports_json_answer_or_tools(self) -> bool:
+        return False
+
     def get_auto_tool_call_structural_tag(
         self,
         tools: Optional[List[Tool]] = None,
