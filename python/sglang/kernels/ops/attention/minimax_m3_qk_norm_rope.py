@@ -12,7 +12,13 @@ from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import (
     Nvfp4Cache,
     nvfp4_f32_to_e2m1,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
+
+# gfx942 microbench (MI325X, MiniMax-M3 128-col/64-rotary head): the per-head cache
+# kernel is faster below ~2560 tokens; the tiled kernel's flat cost only wins on large
+# prefill chunks above it (1.01x at 2560, 1.2x at 3072, 1.6x at 4096, 3.1x at 8192), so
+# decode- and small-prefill-sized batches keep the per-head kernel.
+_GFX942_TILED_MIN_TOKENS = 2560
 
 
 @triton.jit
@@ -1341,10 +1347,12 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     k_inv_scale = None if nvfp4 else _cache_inv_scale(k_scale, k, k_cache)
     v_inv_scale = None if nvfp4 else _cache_inv_scale(v_scale, v, v_cache)
     # The tiled kernel is laid out for the MiniMax-M3 head (128 columns, 64 rotary)
-    # and measured on gfx950; elsewhere the per-head kernel gives the same bits.
-    if not (
-        is_gfx95_supported() and head_dim == 128 and rotary_dim == 64 and is_neox_style
-    ):
+    # and measured on gfx950 and gfx942; elsewhere the per-head kernel gives the same
+    # bits.
+    use_tiled = is_gfx95_supported() or (
+        is_gfx942_supported() and q.shape[0] >= _GFX942_TILED_MIN_TOKENS
+    )
+    if not (use_tiled and head_dim == 128 and rotary_dim == 64 and is_neox_style):
         assert not nvfp4, "the NVFP4 cache store needs the gfx950 tiled kernel"
         assert rotary_dim <= head_dim and rotary_dim % 2 == 0
         block_hd = triton.next_power_of_2(head_dim)
