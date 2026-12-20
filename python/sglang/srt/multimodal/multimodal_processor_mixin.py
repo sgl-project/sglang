@@ -1,8 +1,9 @@
+import asyncio
 import concurrent.futures
 import threading
 import time
-from contextlib import contextmanager
-from typing import Any, List, Optional, Tuple
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, List, Optional, Tuple
 
 import torch
 
@@ -226,6 +227,17 @@ class MultimodalProcessorMixin:
                 self.mm_io_worker_num,
                 io_worker_source,
             )
+        # frame sampling and resizing for one video at a time, off the event loop: a
+        # video already decodes on many decoders in parallel, and a second video
+        # decoding at the same time slows both down
+        self.video_preprocess_executor = MediaThreadPool(
+            max_workers=1,
+            thread_name_prefix="sglang-mm-video",
+            initializer=self._worker_thread_initializer(),
+            prepare_task=self._worker_task_setup(),
+        )
+        # 0 selects `_auto_mm_decode_slots`
+        self.requested_mm_decode_slots = processor_config.mm_decode_slots
         requested_mm_processor_worker_num = processor_config.mm_processor_worker_num
         self.mm_processor_worker_num = (
             requested_mm_processor_worker_num
@@ -271,6 +283,7 @@ class MultimodalProcessorMixin:
     def shutdown(self) -> None:
         """Stop every processor-side executor."""
         self.io_executor.shutdown(wait=False, cancel_futures=True)
+        self.video_preprocess_executor.shutdown(wait=False, cancel_futures=True)
         if self.mm_processor_executor is not None:
             self.mm_processor_executor.shutdown()
 
@@ -278,22 +291,69 @@ class MultimodalProcessorMixin:
         """Worker count when none is requested; serving overrides this."""
         return 1
 
+    def _init_media_decode_slots(self) -> None:
+        """Bound the requests whose decoded media are held at once, decoding or
+        waiting for the processor. A holder drops its decoded media before releasing.
+
+        For processors that decode media off the event loop, once the processor
+        workers and the feature transport are settled.
+        """
+        slots = self.requested_mm_decode_slots or self._auto_mm_decode_slots()
+        logger.info(
+            "Multimodal decode slots: %d (%s).",
+            slots,
+            "--mm-decode-slots" if self.requested_mm_decode_slots else "auto",
+        )
+        self.media_decode_slots = asyncio.Semaphore(slots)
+
+    @asynccontextmanager
+    async def _hold_decode_slot(self, base_output) -> AsyncIterator[None]:
+        """Hold a decode slot while ``base_output``'s videos are decoded and processed.
+
+        The videos are dropped before the slot is released, on cancellation too.
+        """
+        async with self.media_decode_slots:
+            try:
+                yield
+            finally:
+                base_output.videos = None
+
+    def _auto_mm_decode_slots(self) -> int:
+        # One per processor worker. While a worker's GPU temporaries sit in a
+        # pool of their own, one more request can decode beside them.
+        return self.mm_processor_worker_num + int(
+            self._releases_fast_processor_cuda_pool(self._video_processor_device())
+        )
+
+    def _video_processor_device(self) -> Optional[str]:
+        """The device a video request's processor call runs on; serving overrides this."""
+        return None
+
+    def _releases_fast_processor_cuda_pool(self, device: Optional[str]) -> bool:
+        return (
+            device is not None
+            and torch.device(device).type == "cuda"
+            and self._features_go_to_host
+        )
+
     async def _run_mm_processor(self, function, **kwargs):
         # The function always gets a processor: a worker's clone, or the original inline.
         if self.mm_processor_executor is None:
             return function(processor=self._processor, **kwargs)
         return await self.mm_processor_executor.run(function, **kwargs)
 
+    @property
+    def _features_go_to_host(self) -> bool:
+        """Whether preprocessed features move to the host as soon as they are made."""
+        return (
+            not self.keep_mm_features_on_device
+            and not self.precompute_hash_before_cpu_transfer
+        )
+
     @contextmanager
     def _temporary_fast_processor_cuda_pool(self, device: Optional[str]):
         """Keep fast-processor CUDA temporaries in a pool that is freed when idle."""
-        can_release = (
-            device is not None
-            and torch.device(device).type == "cuda"
-            and not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        )
-        if not can_release:
+        if not self._releases_fast_processor_cuda_pool(device):
             yield
             return
 
@@ -316,10 +376,7 @@ class MultimodalProcessorMixin:
                 result[key] = self._cast_pixel_values(result[key])
         # Deferred: the hash is computed on the GPU tensor first, and
         # _precompute_hashes_before_cpu_transfer moves it down afterwards.
-        if (
-            not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        ):
+        if self._features_go_to_host:
             # move feature tensors to cpu
             for feature_name in self.FEATURE_NAMES:
                 if feature_name in result and isinstance(
