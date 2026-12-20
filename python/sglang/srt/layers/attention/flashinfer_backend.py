@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_schedule,
 )
 
 """
@@ -15,10 +16,11 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from typing import TYPE_CHECKING, Callable, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
@@ -28,6 +30,7 @@ from sglang.kernels.ops.attention.utils import (
     assert_buffer_fits,
 )
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
+from sglang.srt.arg_groups.attention_hook import FLASHINFER_POD_SUPPORTED_SMS
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -86,6 +89,7 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._dynamo.config.suppress_errors = True
 
 
+BatchPODWithPagedKVCacheWrapper = None
 if is_flashinfer_available():
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
@@ -94,6 +98,11 @@ if is_flashinfer_available():
         fast_decode_plan,
     )
     from flashinfer.cascade import merge_state
+
+    try:
+        from flashinfer import BatchPODWithPagedKVCacheWrapper
+    except ImportError:
+        BatchPODWithPagedKVCacheWrapper = None
 
     from sglang.kernels.ops.attention.merge_state import merge_state_triton
 
@@ -166,6 +175,131 @@ class DecodeMetadata:
     decode_wrappers: List[BatchDecodeWithPagedKVCacheWrapper]
     # full->SWA translated out_cache_loc (SWA KV-store write target)
     swa_out_cache_loc: Optional[torch.Tensor] = None
+
+
+FLASHINFER_KV_INDICES_PADDING = 256
+# BatchPODWithPagedKVCacheWrapper (csrc/batch_pod.cu): CTA_TILE_Q_D=16 caps
+# decode GQA group size, FA2 supports {64,128,256}, FP8 scales decode only.
+FLASHINFER_POD_MAX_GQA_GROUP_SIZE = 16
+FLASHINFER_POD_SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
+FLASHINFER_POD_SUPPORTED_HEAD_DIMS = frozenset({64, 128, 256})
+
+
+@dataclass
+class PodAttentionMetadata:
+    pod_wrapper: BatchPODWithPagedKVCacheWrapper
+    num_prefill_tokens: int
+    num_decode_tokens: int
+    sm_scale: float
+
+
+def _pod_unsupported_reason(
+    mc,
+    *,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    is_dllm_model: bool = False,
+    uses_dequant_workspace: bool = False,
+) -> Optional[str]:
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+
+    plat, par = get_platform(), get_parallel()
+    if not plat.is_cuda or plat.device_sm not in FLASHINFER_POD_SUPPORTED_SMS:
+        return f"SM{plat.device_sm} (is_cuda={plat.is_cuda}) not supported"
+    if par.attn_dcp_size > 1 or mc.attention_arch != AttentionArch.MHA:
+        return "requires dense MHA/GQA without decode context parallelism"
+    if (
+        mc.is_encoder_decoder
+        or is_dllm_model
+        or mambaish_config(mc) is not None
+        or getattr(mc, "has_attention_sinks", False)
+        or uses_dequant_workspace
+    ):
+        return "unsupported model architecture or KV dequant workspace"
+    if (
+        q_dtype not in FLASHINFER_POD_SUPPORTED_DTYPES
+        or kv_dtype not in FLASHINFER_POD_SUPPORTED_DTYPES
+    ):
+        return f"requires fp16/bf16 Q & KV (got q={q_dtype}, kv={kv_dtype})"
+    n_q = mc.get_max_num_attention_heads() // par.attn_tp_size
+    n_k = mc.get_num_kv_heads(par.attn_tp_size, par.attn_dcp_size)
+    if n_k <= 0 or n_q % n_k != 0 or n_q // n_k > FLASHINFER_POD_MAX_GQA_GROUP_SIZE:
+        return f"heads ({n_q}/{n_k}) exceed POD GQA limit {FLASHINFER_POD_MAX_GQA_GROUP_SIZE}"
+    if (
+        mc.head_dim != mc.v_head_dim
+        or mc.head_dim not in FLASHINFER_POD_SUPPORTED_HEAD_DIMS
+    ):
+        return f"head_dim=({mc.head_dim},{mc.v_head_dim}) unsupported"
+    return None
+
+
+def _resolve_pod_mixed_split(
+    fb: ForwardBatch,
+) -> Optional[Tuple[int, int, int, int]]:
+    if (
+        not fb.forward_mode.is_mixed()
+        or fb.spec_info is not None
+        or fb.encoder_lens is not None
+        or fb.cross_attention_custom_mask is not None
+        or fb.multi_item_delimiter_indices is not None
+        or fb.extend_prefix_lens is None
+        or fb.extend_num_tokens is None
+        or fb.mixed_prefill_reqs is None
+    ):
+        return None
+    bs, bs_p = fb.batch_size, fb.mixed_prefill_reqs
+    if bs <= 1 or bs_p <= 0 or bs_p >= bs:
+        return None
+    bs_d = bs - bs_p
+    tokens_p = fb.extend_num_tokens - bs_d
+    ext = fb.extend_seq_lens_cpu
+    if tokens_p <= 0 or (
+        ext is not None
+        and (
+            len(ext) != bs
+            or any(x != 1 for x in ext[bs_p:])
+            or sum(ext[:bs_p]) != tokens_p
+        )
+    ):
+        return None
+    return bs_p, bs_d, tokens_p, bs_d
+
+
+def _can_run_pod_layer(
+    q: torch.Tensor,
+    layer: RadixAttention,
+    pod_meta: PodAttentionMetadata,
+    updater: FlashInferIndicesUpdaterPodAttention,
+    kv_cache: object,
+) -> bool:
+    if not (isinstance(kv_cache, tuple) and len(kv_cache) == 2):
+        return False
+    k_c, v_c = kv_cache
+    n_q, n_k = layer.tp_q_head_num, layer.tp_k_head_num
+    return (
+        isinstance(k_c, torch.Tensor)
+        and isinstance(v_c, torch.Tensor)
+        and k_c.ndim == v_c.ndim == 3
+        and k_c.dtype == v_c.dtype == updater.data_type
+        and layer.sliding_window_size < 0
+        and layer.logit_cap <= 0
+        and not layer.is_cross_attention
+        and layer.attn_type == AttentionType.DECODER
+        and getattr(layer, "pos_encoding_mode", "NONE") == "NONE"
+        and getattr(layer, "sinks", None) is None
+        and layer.head_dim == layer.v_head_dim == updater.head_dim
+        and n_q == updater.num_qo_heads
+        and n_k == layer.tp_v_head_num == updater.num_kv_heads
+        and n_k > 0
+        and n_q % n_k == 0
+        and n_q // n_k <= FLASHINFER_POD_MAX_GQA_GROUP_SIZE
+        and q.dtype == updater.q_data_type
+        and q.shape[0] == pod_meta.num_prefill_tokens + pod_meta.num_decode_tokens
+        and layer.k_scale_float in (None, 1.0)
+        and layer.v_scale_float in (None, 1.0)
+        and getattr(layer, "q_scale_float", None) in (None, 1.0)
+        and math.isclose(layer.scaling, pod_meta.sm_scale, rel_tol=0.0, abs_tol=1e-12)
+    )
 
 
 @dataclass
@@ -648,8 +782,21 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
         self.indices_updater_decode = FlashInferIndicesUpdaterDecode(model_runner, self)
 
+        self.enable_pod_attention = False
+        self.pod_attention_wrapper = None
+        self.indices_updater_pod_attention = None
+        if (
+            self.__class__ is FlashInferAttnBackend
+            and not self.skip_prefill
+            and get_exec().kernel.enable_flashinfer_pod_attention
+            and get_schedule().enable_mixed_chunk
+        ):
+            self._init_pod_attention(model_runner)
+
         # Other metadata
         self.forward_metadata: Union[PrefillMetadata, DecodeMetadata] = None
+        self.forward_metadata_pod_attention: Optional[PodAttentionMetadata] = None
+        self._pending_fallback_extend = None
 
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}  # For verify
@@ -661,6 +808,33 @@ class FlashInferAttnBackend(AttentionBackend):
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
+
+    def _init_pod_attention(self, model_runner: ModelRunner) -> None:
+        if BatchPODWithPagedKVCacheWrapper is None:
+            logger.warning(
+                "Disabling FlashInfer POD-Attention: BatchPODWithPagedKVCacheWrapper unavailable."
+            )
+            return
+        reason = _pod_unsupported_reason(
+            model_runner.model_config,
+            q_dtype=model_runner.dtype,
+            kv_dtype=self.flashinfer_kv_cache_dtype,
+            is_dllm_model=self.is_dllm_model,
+            uses_dequant_workspace=(
+                self.prefill_uses_dequant_workspace
+                or self.decode_uses_dequant_workspace
+            ),
+        )
+        if reason is not None:
+            logger.warning("Disabling FlashInfer POD-Attention: %s.", reason)
+            return
+        self.enable_pod_attention = True
+        self.pod_attention_wrapper = BatchPODWithPagedKVCacheWrapper(
+            self.workspace_buffer, "NHD"
+        )
+        self.indices_updater_pod_attention = FlashInferIndicesUpdaterPodAttention(
+            model_runner, self
+        )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -917,6 +1091,9 @@ class FlashInferAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        self.forward_metadata_pod_attention = None
+        self._pending_fallback_extend = None
+
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens = forward_batch.seq_lens
@@ -1177,7 +1354,68 @@ class FlashInferAttnBackend(AttentionBackend):
             return None, None
         return layer.k_scale, layer.v_scale
 
+    def _init_extend_forward_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        swa_out_cache_loc: Optional[torch.Tensor],
+    ):
+        prefix_lens = forward_batch.extend_prefix_lens
+
+        # Disable ragged wrapper and ensure prefix handling for multimodal and multi-item scoring
+        if self.is_multimodal or self.enable_mis:
+            # use_ragged = False: Multi-item scoring requires the paged wrapper because:
+            # 1. Ragged wrapper doesn't support the specialized multi-item parameters
+            #    (prefix_len_ptr, token_pos_in_items_ptr, etc.)
+            # 2. Paged wrapper provides better control over attention masking needed
+            #    for respecting item boundaries in multi-item sequences
+            # 3. Custom masking logic conflicts with ragged wrapper's assumptions
+            use_ragged = False
+            extend_no_prefix = False
+        else:
+            use_ragged = (
+                not self.enable_deterministic
+                and not is_in_tc_piecewise_cuda_graph()
+                and not self.use_paged
+            )
+            extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
+
+        # Process multi-item scoring in attention backend instead of ForwardBatch
+        multi_item_params = MultiItemScoringParams()
+        if self.enable_mis:
+            # Use new backend-specific implementation
+            multi_item_params = self._process_multi_item_scoring(forward_batch)
+
+        self._prepare_dequant_workspace_metadata_for_extend(forward_batch, use_ragged)
+
+        self.indices_updater_prefill.update(
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            forward_batch.seq_lens_cpu,
+            forward_batch.seq_lens_sum,
+            prefix_lens,
+            prefill_wrappers=self.prefill_wrappers_paged,
+            use_ragged=use_ragged,
+            encoder_lens=forward_batch.encoder_lens,
+            spec_info=None,
+            fixed_split_size=self.prefill_split_tile_size,
+            multi_item_params=multi_item_params,
+            cross_attention_custom_mask=forward_batch.cross_attention_custom_mask,
+            extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
+            custom_kv_indices=self.dq_page_table,
+            plan=forward_batch.iteration_ids,
+        )
+        self.forward_metadata = PrefillMetadata(
+            self.prefill_wrappers_paged,
+            use_ragged,
+            extend_no_prefix,
+            multi_item_params,
+            swa_out_cache_loc=swa_out_cache_loc,
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self.forward_metadata_pod_attention = None
+        self._pending_fallback_extend = None
+
         if is_cp_active(forward_batch):
             self._init_forward_metadata_cp(forward_batch)
             return
@@ -1187,6 +1425,23 @@ class FlashInferAttnBackend(AttentionBackend):
             swa_out_cache_loc = self.runner_ids.write_ids(
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
+
+        if self.enable_pod_attention and not self.enable_mis:
+            pod_split = _resolve_pod_mixed_split(forward_batch)
+            if pod_split is not None:
+                bs_p, bs_d, tokens_p, tokens_d = pod_split
+                updater = self.indices_updater_pod_attention
+                updater.update(forward_batch, bs_p, bs_d, self.pod_attention_wrapper)
+                self.forward_metadata_pod_attention = PodAttentionMetadata(
+                    pod_wrapper=self.pod_attention_wrapper,
+                    num_prefill_tokens=tokens_p,
+                    num_decode_tokens=tokens_d,
+                    sm_scale=updater.default_sm_scale,
+                )
+                # Defer standard extend planning unless a layer falls back.
+                self.forward_metadata = None
+                self._pending_fallback_extend = (forward_batch, swa_out_cache_loc)
+                return
 
         if forward_batch.forward_mode.is_decode_or_idle():
             self.indices_updater_decode.update(
@@ -1224,60 +1479,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 swa_out_cache_loc=swa_out_cache_loc,
             )
         else:
-            prefix_lens = forward_batch.extend_prefix_lens
-
-            # Disable ragged wrapper and ensure prefix handling for multimodal and multi-item scoring
-            if self.is_multimodal or self.enable_mis:
-                # use_ragged = False: Multi-item scoring requires the paged wrapper because:
-                # 1. Ragged wrapper doesn't support the specialized multi-item parameters
-                #    (prefix_len_ptr, token_pos_in_items_ptr, etc.)
-                # 2. Paged wrapper provides better control over attention masking needed
-                #    for respecting item boundaries in multi-item sequences
-                # 3. Custom masking logic conflicts with ragged wrapper's assumptions
-                use_ragged = False
-                extend_no_prefix = False
-            else:
-                use_ragged = (
-                    not self.enable_deterministic
-                    and not is_in_tc_piecewise_cuda_graph()
-                    and not self.use_paged
-                )
-                extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
-
-            # Process multi-item scoring in attention backend instead of ForwardBatch
-            multi_item_params = MultiItemScoringParams()
-            if self.enable_mis:
-                # Use new backend-specific implementation
-                multi_item_params = self._process_multi_item_scoring(forward_batch)
-
-            self._prepare_dequant_workspace_metadata_for_extend(
-                forward_batch, use_ragged
-            )
-
-            self.indices_updater_prefill.update(
-                forward_batch.req_pool_indices,
-                forward_batch.seq_lens,
-                forward_batch.seq_lens_cpu,
-                forward_batch.seq_lens_sum,
-                prefix_lens,
-                prefill_wrappers=self.prefill_wrappers_paged,
-                use_ragged=use_ragged,
-                encoder_lens=forward_batch.encoder_lens,
-                spec_info=None,
-                fixed_split_size=self.prefill_split_tile_size,
-                multi_item_params=multi_item_params,
-                cross_attention_custom_mask=forward_batch.cross_attention_custom_mask,
-                extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
-                custom_kv_indices=self.dq_page_table,
-                plan=forward_batch.iteration_ids,
-            )
-            self.forward_metadata = PrefillMetadata(
-                self.prefill_wrappers_paged,
-                use_ragged,
-                extend_no_prefix,
-                multi_item_params,
-                swa_out_cache_loc=swa_out_cache_loc,
-            )
+            self._init_extend_forward_metadata(forward_batch, swa_out_cache_loc)
 
     def init_cuda_graph_state(
         self,
@@ -1580,6 +1782,11 @@ class FlashInferAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
     ):
+        if self.forward_metadata is None and self._pending_fallback_extend is not None:
+            fallback_batch, fallback_swa_loc = self._pending_fallback_extend
+            self._pending_fallback_extend = None
+            self._init_extend_forward_metadata(fallback_batch, fallback_swa_loc)
+
         cp_wrapper = self.forward_metadata.cp_wrapper
         if cp_wrapper is not None:
             cp_strategy = get_cp_strategy()
@@ -1830,6 +2037,54 @@ class FlashInferAttnBackend(AttentionBackend):
         )
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+
+    @debug_kernel_api
+    def forward_mixed(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+    ):
+        pod_meta = self.forward_metadata_pod_attention
+        kv_cache = (
+            self.kv_layers.read(layer.layer_id).kv() if pod_meta is not None else None
+        )
+        if pod_meta is None or not _can_run_pod_layer(
+            q,
+            layer,
+            pod_meta,
+            self.indices_updater_pod_attention,
+            kv_cache,
+        ):
+            return self.forward_extend(
+                q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache
+            )
+
+        if k is not None and save_kv_cache:
+            assert v is not None
+            self.kv_layers.layer(layer.layer_id).store(
+                layer,
+                KVWriteLoc.for_layer(forward_batch, layer),
+                k,
+                v,
+                *self._kv_write_scales(layer),
+            )
+
+        n_p = pod_meta.num_prefill_tokens
+        q_3d = (q if q.is_contiguous() else q.contiguous()).view(
+            -1, layer.tp_q_head_num, layer.head_dim
+        )
+        o_p, o_d = pod_meta.pod_wrapper.run(
+            q_3d[:n_p], kv_cache, q_3d[n_p:], kv_cache, causal_p=True
+        )
+        hidden = layer.tp_q_head_num * layer.head_dim
+        return torch.cat(
+            (o_p.reshape(n_p, hidden), o_d.reshape(pod_meta.num_decode_tokens, hidden)),
+            dim=0,
+        )
 
     def _get_wrapper_idx(self, layer: RadixAttention):
         if self.num_wrappers == 1:
@@ -2697,6 +2952,120 @@ class FlashInferIndicesUpdaterPrefill:
             token_pos_in_items_len=token_pos_in_items_len,
             max_item_len_ptr=max_item_len_ptr,
             **paged_plan_kwargs,
+        )
+
+
+def _cumsum_indptr_cpu(lens: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros((len(lens) + 1,), dtype=torch.int32)
+    out[1:] = torch.cumsum(lens, dim=0)
+    return out
+
+
+class FlashInferIndicesUpdaterPodAttention:
+    """Plans FlashInfer ``BatchPODWithPagedKVCacheWrapper`` for mixed batches."""
+
+    def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
+        mc, par = model_runner.model_config, get_parallel()
+        self.num_qo_heads = mc.get_max_num_attention_heads() // par.attn_tp_size
+        self.num_kv_heads = mc.get_num_kv_heads(par.attn_tp_size, par.attn_dcp_size)
+        self.head_dim = mc.head_dim
+        self.data_type = attn_backend.flashinfer_kv_cache_dtype
+        self.q_data_type = model_runner.dtype
+        self.attn_backend = attn_backend
+        q_scalar = getattr(
+            getattr(mc, "hf_text_config", None), "query_pre_attn_scalar", None
+        )
+        self.default_sm_scale = (
+            float(q_scalar) ** -0.5 if q_scalar else float(self.head_dim) ** -0.5
+        )
+        max_bs = get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
+        self._max_bs = max_bs
+        self.full_kv_indptr = torch.zeros(
+            (max_bs + 1,), dtype=torch.int32, device=model_runner.device
+        )
+        # Immutable host patterns avoid GPU->CPU readbacks inside wrapper.plan().
+        self.qo_indptr_d_cpu = torch.arange(max_bs + 1, dtype=torch.int32)
+        self.last_page_len_cpu = torch.ones((max_bs,), dtype=torch.int32)
+
+    def update(
+        self,
+        forward_batch: ForwardBatch,
+        num_prefill_reqs: int,
+        num_decode_reqs: int,
+        pod_wrapper: BatchPODWithPagedKVCacheWrapper,
+    ) -> None:
+        bs = num_prefill_reqs + num_decode_reqs
+        seq_lens = forward_batch.seq_lens
+        req_pool_indices = forward_batch.req_pool_indices
+        assert num_prefill_reqs > 0 and num_decode_reqs > 0
+        assert len(seq_lens) == bs and len(req_pool_indices) == bs
+
+        device = seq_lens.device
+        if bs > self._max_bs:
+            self._max_bs = bs
+            self.full_kv_indptr = torch.zeros(
+                (bs + 1,), dtype=torch.int32, device=device
+            )
+            self.qo_indptr_d_cpu = torch.arange(bs + 1, dtype=torch.int32)
+            self.last_page_len_cpu = torch.ones((bs,), dtype=torch.int32)
+        full_kv_indptr = self.full_kv_indptr[: bs + 1]
+        full_kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
+
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        seq_lens_host = (
+            seq_lens_cpu[:bs]
+            if seq_lens_cpu is not None and len(seq_lens_cpu) >= bs
+            else seq_lens
+        ).to(dtype=torch.int32, device="cpu")
+        kv_indptr_p = _cumsum_indptr_cpu(seq_lens_host[:num_prefill_reqs])
+        kv_indptr_d = _cumsum_indptr_cpu(seq_lens_host[num_prefill_reqs:bs])
+        kv_sum_p = int(kv_indptr_p[-1].item())
+        kv_sum_total = kv_sum_p + int(kv_indptr_d[-1].item())
+
+        ext_cpu = forward_batch.extend_seq_lens_cpu
+        q_lens_p = (
+            torch.tensor(ext_cpu[:num_prefill_reqs], dtype=torch.int32)
+            if ext_cpu is not None and len(ext_cpu) == bs
+            else (
+                seq_lens[:num_prefill_reqs]
+                - forward_batch.extend_prefix_lens[:num_prefill_reqs]
+            ).to(dtype=torch.int32, device="cpu")
+        )
+        qo_indptr_p = _cumsum_indptr_cpu(q_lens_p)
+
+        # Pack full batch once so unified-memory tables stay row-aligned, then slice.
+        full_kv_indices = torch.empty(
+            kv_sum_total + FLASHINFER_KV_INDICES_PADDING,
+            dtype=torch.int32,
+            device=device,
+        )
+        self.attn_backend.runner_ids.pack_read_stream(
+            forward_batch.iteration_ids,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            indptr=full_kv_indptr,
+            out=full_kv_indices,
+            kind=IdSpaceKind.FULL,
+        )
+        pod_wrapper.plan(
+            qo_indptr_p,
+            kv_indptr_p,
+            full_kv_indices[:kv_sum_p],
+            self.last_page_len_cpu[:num_prefill_reqs],
+            self.qo_indptr_d_cpu[: num_decode_reqs + 1],
+            kv_indptr_d,
+            full_kv_indices[kv_sum_p:kv_sum_total],
+            self.last_page_len_cpu[:num_decode_reqs],
+            num_qo_heads=self.num_qo_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            page_size=1,
+            pos_encoding_mode="NONE",
+            window_left=-1,
+            q_data_type=self.q_data_type,
+            kv_data_type=self.data_type,
+            sm_scale=self.default_sm_scale,
+            non_blocking=True,
         )
 
 

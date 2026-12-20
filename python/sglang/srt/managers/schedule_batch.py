@@ -1220,6 +1220,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [1] * running_bs
         )
+        self.decoding_reqs = running_batch.reqs
         self.is_prefill_only = False
 
     def decode_to_extend_prefix_lens(

@@ -821,6 +821,14 @@ class TboForwardBatchPreparer:
                     if "seq_lens_cpu" in output_dict
                     else None
                 ),
+                mixed_prefill_reqs=(
+                    max(
+                        0,
+                        min(batch.mixed_prefill_reqs, end_seq_index) - start_seq_index,
+                    )
+                    if batch.mixed_prefill_reqs is not None
+                    else None
+                ),
                 extend_num_tokens=extend_num_tokens,
                 num_token_non_padded=out_num_token_non_padded,
                 # TODO: handle it when we need TBO + DeepSeek V3.2

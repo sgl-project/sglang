@@ -56,6 +56,72 @@ logger = logging.getLogger(__name__)
 # Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
 XPU_DECODE_MAX_Q_GROUP_SIZE = 16
 
+# FlashInfer BatchPODWithPagedKVCacheWrapper targets FA2 Tensor Core MMA with
+# SM-aware CTA scheduling validated on Ampere (SM80), Ada (SM89), and Hopper (SM90).
+FLASHINFER_POD_SUPPORTED_SMS: frozenset[int] = frozenset({80, 89, 90})
+
+
+def validate_flashinfer_pod_attention_platform(server_args: Any) -> None:
+    """Early model-independent checks for ``--enable-flashinfer-pod-attention``.
+
+    Uses NVML-safe ``get_platform().device_sm`` so CUDA is never initialized
+    before ``fork()``.
+    """
+    cfg = resolving_view(server_args)
+    if not cfg.enable_flashinfer_pod_attention:
+        return
+    if not cfg.enable_mixed_chunk:
+        raise ValueError(
+            "--enable-flashinfer-pod-attention requires --enable-mixed-chunk."
+        )
+    platform = get_platform()
+    if not platform.is_cuda or platform.device_sm not in FLASHINFER_POD_SUPPORTED_SMS:
+        raise ValueError(
+            "--enable-flashinfer-pod-attention requires a CUDA GPU with SM in "
+            f"{sorted(FLASHINFER_POD_SUPPORTED_SMS)} (SM80/SM89/SM90); got "
+            f"is_cuda={platform.is_cuda}, SM{platform.device_sm}."
+        )
+
+
+def validate_flashinfer_pod_attention(server_args: Any) -> None:
+    """Validate final resolved server args for ``--enable-flashinfer-pod-attention``."""
+    cfg = resolving_view(server_args)
+    if not cfg.enable_flashinfer_pod_attention:
+        return
+    # Re-check after downstream hooks (deterministic inference, speculative
+    # decoding, dLLM, etc.) may have disabled enable_mixed_chunk.
+    validate_flashinfer_pod_attention_platform(server_args)
+    if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
+        raise ValueError(
+            "--enable-flashinfer-pod-attention requires chunked prefill to be "
+            "enabled (--chunked-prefill-size > 0)."
+        )
+    if cfg.dcp_size > 1:
+        raise ValueError(
+            "--enable-flashinfer-pod-attention does not support decode context "
+            f"parallelism (--dcp-size={cfg.dcp_size}); requires --dcp-size 1."
+        )
+    prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
+    if prefill_backend != "flashinfer" or decode_backend != "flashinfer":
+        raise ValueError(
+            "--enable-flashinfer-pod-attention requires the flashinfer attention "
+            "backend (--attention-backend flashinfer); got "
+            f"prefill={prefill_backend!r}, decode={decode_backend!r}."
+        )
+    if use_mla_backend(server_args):
+        raise ValueError(
+            "--enable-flashinfer-pod-attention is not supported with MLA models; "
+            "FlashInfer BatchPODWithPagedKVCacheWrapper only supports dense MHA/GQA."
+        )
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+
+    if mambaish_config(model_config_of(server_args)) is not None:
+        raise ValueError(
+            "--enable-flashinfer-pod-attention is not supported with hybrid "
+            "linear-attention models (HybridLinearAttnBackend routes MIXED to "
+            "forward_extend)."
+        )
+
 
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     from sglang.srt.configs.model_config import is_qwen3_5
