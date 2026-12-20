@@ -73,23 +73,57 @@ class BuildRaggedVerifyWindow:
         model_runner,
     ) -> RaggedVerifyWindow:
         if _is_npu:
-            from sgl_kernel_npu.operators.speculative import (
-                build_ragged_verify_window_triton as npu_build_ragged_verify_window_triton,
-            )
+            try:
+                from sgl_kernel_npu.operators.speculative import (
+                    build_ragged_verify_window_triton as npu_build_ragged_verify_window_triton,
+                )
+            except ImportError:
+                npu_build_ragged_verify_window_triton = None
 
             assert layout.verify_lens.shape[0] == bs
-            positions, verify_cache_loc, verify_ids, window_index = (
-                npu_build_ragged_verify_window_triton(
-                    verify_lens=layout.verify_lens,
-                    prefix_lens=batch.seq_lens,
-                    req_pool_indices=batch.req_pool_indices,
-                    req_to_token=model_runner.req_to_token_pool.req_to_token,
-                    draft_block_ids=draft_block_ids,
-                    draft_tokens=draft_tokens,
-                    padded_total=layout.graph_num_tokens,
+            if npu_build_ragged_verify_window_triton is not None:
+                positions, verify_cache_loc, verify_ids, window_index = (
+                    npu_build_ragged_verify_window_triton(
+                        verify_lens=layout.verify_lens,
+                        prefix_lens=batch.seq_lens,
+                        req_pool_indices=batch.req_pool_indices,
+                        req_to_token=model_runner.req_to_token_pool.req_to_token,
+                        draft_block_ids=draft_block_ids,
+                        draft_tokens=draft_tokens,
+                        padded_total=layout.graph_num_tokens,
+                        verify_num_draft_tokens=verify_num_draft_tokens,
+                    )
+                )
+                return RaggedVerifyWindow(
+                    positions=positions,
+                    verify_cache_loc=verify_cache_loc,
+                    verify_ids=verify_ids,
+                    window_index=window_index,
+                )
+            prefix_lens = batch.seq_lens[:bs]
+            positions, safe_req, within, valid, window_index = (
+                _build_compact_positions_and_window_index(
+                    prefix_lens=prefix_lens,
+                    layout=layout,
+                    bs=bs,
+                    device=device,
                     verify_num_draft_tokens=verify_num_draft_tokens,
                 )
             )
+            padded_total = layout.graph_num_tokens
+            req_to_token = model_runner.req_to_token_pool.req_to_token
+            req_slots = batch.req_pool_indices[:bs][safe_req]
+            verify_cache_loc = torch.where(
+                valid,
+                req_to_token[req_slots, positions],
+                torch.zeros(padded_total, dtype=req_to_token.dtype, device=device),
+            )
+            anchors = draft_block_ids[:, 0]
+            drafts = draft_tokens[safe_req, (within - 1).clamp_min(0)]
+            verify_ids = torch.where(within == 0, anchors[safe_req], drafts)
+            verify_ids = torch.where(
+                valid, verify_ids, torch.zeros_like(verify_ids)
+            ).to(torch.int64)
             return RaggedVerifyWindow(
                 positions=positions,
                 verify_cache_loc=verify_cache_loc,
@@ -109,6 +143,33 @@ class BuildRaggedVerifyWindow:
         )
 
 
+def _build_compact_positions_and_window_index(
+    *,
+    prefix_lens: torch.Tensor,
+    layout: RaggedVerifyLayout,
+    bs: int,
+    device: str,
+    verify_num_draft_tokens: int,
+):
+    verify_lens = layout.verify_lens.to(device=device, dtype=torch.int32)
+    padded_total = layout.graph_num_tokens
+    req_id, within, valid = compact_row_index(
+        verify_lens=verify_lens, padded_total=padded_total, device=device
+    )
+    safe_req = req_id.clamp(max=bs - 1)
+    positions = torch.where(
+        valid,
+        prefix_lens.to(torch.int64)[safe_req] + within,
+        torch.zeros_like(within),
+    )
+    window_index = torch.where(
+        valid,
+        safe_req.to(torch.int64) * verify_num_draft_tokens + within,
+        -1,
+    )
+    return positions, safe_req, within, valid, window_index
+
+
 def build_ragged_verify_window(
     *,
     batch: ScheduleBatch,
@@ -123,15 +184,14 @@ def build_ragged_verify_window(
     prefix_lens = batch.seq_lens
     verify_lens = layout.verify_lens.to(device=device, dtype=torch.int32)
     padded_total = layout.graph_num_tokens
-
-    req_id, within, valid = compact_row_index(
-        verify_lens=verify_lens, padded_total=padded_total, device=device
-    )
-    safe_req = req_id.clamp(max=bs - 1)
-    positions = torch.where(
-        valid,
-        prefix_lens.to(torch.int64)[safe_req] + within,
-        torch.zeros_like(within),
+    positions, _safe_req, _within, valid, window_index = (
+        _build_compact_positions_and_window_index(
+            prefix_lens=prefix_lens,
+            layout=layout,
+            bs=bs,
+            device=device,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+        )
     )
     real_cache_loc = assign_extend_cache_locs_func(
         req_pool_indices=batch.req_pool_indices,
@@ -160,9 +220,7 @@ def build_ragged_verify_window(
         positions=positions,
         verify_cache_loc=verify_cache_loc,
         verify_ids=verify_ids,
-        window_index=torch.where(
-            valid, safe_req.to(torch.int64) * verify_num_draft_tokens + within, -1
-        ),
+        window_index=window_index,
     )
 
 
@@ -341,7 +399,7 @@ def compact_row_index(
 class ScatterCompactToStrided:
     @classmethod
     def execute(cls, *args, **kwargs) -> torch.Tensor:
-        if inputs_on_cuda(*args, **kwargs):
+        if inputs_on_cuda(*args, **kwargs) and not _is_npu:
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
 

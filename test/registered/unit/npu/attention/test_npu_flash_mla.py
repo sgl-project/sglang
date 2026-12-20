@@ -341,6 +341,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
     needs_cpu = force_cpu or not (uses_flash_mla or uses_paged_mtp)
     spec = SimpleNamespace(
         is_dspark=lambda: dspark,
+        is_dflash=lambda: False,
         is_ngram=lambda: False,
         is_none=lambda: not dspark,
         is_dflash_family=lambda: dspark,

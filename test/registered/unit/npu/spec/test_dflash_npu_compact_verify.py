@@ -1,0 +1,613 @@
+"""Regression tests for NPU DFlash-2 compact ragged verify, dual-length FIA v2
+NPUGraph replay, adaptive draft width, mirrorless guard, and admission checks."""
+
+from __future__ import annotations
+
+import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_npu
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(est_time=30, suite="extra-a-test-npu")
+
+_IS_NPU = is_npu()
+
+
+class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
+    def test_inherited_capture_without_parent_init(self):
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
+
+        class _MockInheritedRunner(DecodeCudaGraphRunner):
+            def __init__(self):
+                self.capture_bs = [1]
+                self.compile_bs = []
+                self.captured_req_width = 1
+                self.ragged_verify_mode = False
+                self.capture_num_tokens = None
+                self.record_nolora_graph = False
+                self.model_runner = SimpleNamespace(
+                    model=object(), device="cpu", gpu_id=0
+                )
+                self.captured_shapes = []
+
+                class _FakeBackend:
+                    @contextmanager
+                    def prepare_capture_forward(self, *args, **kwargs):
+                        yield lambda: None
+
+                self.backend = _FakeBackend()
+
+            def _capture_lora_variants(self):
+                return (None,)
+
+            def capture_one_shape(
+                self, size, forward, variant_label=None, attention_variant=None
+            ):
+                self.captured_shapes.append((size, variant_label, attention_variant))
+
+        runner = _MockInheritedRunner()
+        self.assertEqual(runner._static_verify_bs, ())
+        self.assertFalse(runner._adaptive_draft_width)
+        with (
+            mock.patch(
+                "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_parallel",
+                return_value=SimpleNamespace(tp_group=None, tp_rank=1),
+            ),
+            mock.patch(
+                "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_available_gpu_memory",
+                return_value=10.0,
+            ),
+        ):
+            runner._capture_one_stream()
+        self.assertEqual(runner.captured_shapes, [(1, None, None)])
+
+    def test_fia_v2_replay_attr_selection_mha_and_mla(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+            NPUCudaGraphBackend,
+        )
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        attn_meta = SimpleNamespace(
+            actual_seq_qlen_cpu_list=[4, 7, 16],
+            seq_lens_cpu_list=[20, 35, 9],
+        )
+        attn_backend = SimpleNamespace(forward_metadata=attn_meta, use_fia=True)
+        runner = SimpleNamespace(
+            attn_backend=attn_backend,
+            model_runner=SimpleNamespace(
+                spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+                ),
+                is_hybrid_swa=False,
+                sliding_window_size=None,
+            ),
+            capture_forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        backend = NPUCudaGraphBackend.__new__(NPUCudaGraphBackend)
+        backend._decode_runner = runner
+        backend._graphs = {"k": object()}
+        backend._outputs = {"k": "ok"}
+
+        captured = {}
+
+        def _fake_replay_with_input_update(
+            shape_key, seq_lens=None, cpu_update_input=None, **kwargs
+        ):
+            captured["shape_key"] = shape_key
+            captured["cpu_update_input"] = cpu_update_input
+            return "replayed"
+
+        backend.replay_with_input_update = _fake_replay_with_input_update
+        backend.get_update_attr_name = lambda: "actual_seq_lengths_kv"
+
+        static_fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        with mock.patch(
+            "sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend.is_deepseek_dsa",
+            return_value=False,
+        ):
+            out = backend.replay("k", static_fb)
+        self.assertEqual(out, "replayed")
+        self.assertEqual(
+            captured["cpu_update_input"],
+            [{"actual_seq_kvlen": [20, 35, 9], "actual_seq_qlen": [4, 7, 16]}],
+        )
+
+        # Hybrid-SWA MHA & sliding draft MHA with ASCEND_USE_FIA=0 -> actual_seq_kvlen.
+        swa_runner = SimpleNamespace(
+            attn_backend=SimpleNamespace(use_fia=False, use_mla=False),
+            model_runner=SimpleNamespace(
+                spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["MuseGlimmerForCausalLM"])
+                ),
+                is_hybrid_swa=True,
+                sliding_window_size=2048,
+            ),
+            capture_forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        swa_backend = NPUCudaGraphBackend.__new__(NPUCudaGraphBackend)
+        swa_backend._decode_runner = swa_runner
+        self.assertEqual(swa_backend._decode_update_attr_name(), "actual_seq_kvlen")
+
+        swa_runner.model_runner.is_hybrid_swa = False
+        self.assertEqual(swa_backend._decode_update_attr_name(), "actual_seq_kvlen")
+
+        # Full-attention MHA MTP with ASCEND_USE_FIA=0 -> actual_seq_lengths_kv.
+        swa_runner.model_runner.sliding_window_size = None
+        self.assertEqual(
+            swa_backend._decode_update_attr_name(), "actual_seq_lengths_kv"
+        )
+
+        # Sliding-window MLA MTP with ASCEND_USE_FIA=0 preserves FIA v1.
+        swa_runner.attn_backend = SimpleNamespace(use_fia=False, use_mla=True)
+        swa_runner.model_runner.sliding_window_size = 2048
+        self.assertEqual(
+            swa_backend._decode_update_attr_name(), "actual_seq_lengths_kv"
+        )
+
+        # Partial decode fixture lacking is_draft_extend_v2 must not raise.
+        swa_runner.attn_backend = SimpleNamespace(use_fia=False, use_mla=False)
+        swa_runner.model_runner.sliding_window_size = None
+        swa_runner.capture_forward_mode = SimpleNamespace(
+            is_target_verify=lambda: False
+        )
+        self.assertEqual(
+            swa_backend._decode_update_attr_name(), "actual_seq_lengths_kv"
+        )
+
+    @unittest.skipUnless(_IS_NPU, "AscendAttnBackend requires torch_npu")
+    def test_mirrorless_guard_retains_cpu_seq_lens_for_ngram_and_dflash_mla(self):
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        cases = [
+            ("dflash_mha", AttentionArch.MHA, SpeculativeAlgorithm.DFLASH),
+            ("ngram_mla", AttentionArch.MLA, SpeculativeAlgorithm.NGRAM),
+            ("dflash_mla", AttentionArch.MLA, SpeculativeAlgorithm.DFLASH),
+        ]
+        masks = SimpleNamespace(
+            mask=None,
+            fia_mask=None,
+            mtp_mask=torch.zeros(8, 8),
+            mixed_chunk_attn_mask=None,
+        )
+        orig_tensor = torch.tensor
+
+        def _cpu_tensor(*args, **kwargs):
+            if kwargs.get("device") == "npu":
+                kwargs["device"] = "cpu"
+            return orig_tensor(*args, **kwargs)
+
+        for label, arch, algo in cases:
+            with self.subTest(case=label):
+                is_mla = arch == AttentionArch.MLA
+                model_config = SimpleNamespace(
+                    attention_arch=arch,
+                    dtype=torch.bfloat16,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    qk_nope_head_dim=128,
+                    num_attention_heads=8,
+                    context_len=512,
+                    hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
+                )
+                runner = SimpleNamespace(
+                    device="cpu",
+                    is_draft_worker=False,
+                    page_size=128,
+                    model_config=model_config,
+                    kv_cache_dtype=torch.bfloat16,
+                    kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+                    req_to_token_pool=SimpleNamespace(
+                        row_width=512, req_to_token=torch.zeros(2, 512)
+                    ),
+                    token_to_kv_pool=object(),
+                    use_mla_backend=is_mla,
+                    spec_algorithm=algo,
+                    is_hybrid_swa=False,
+                    server_args=SimpleNamespace(enable_mixed_chunk=False),
+                )
+                with (
+                    mock.patch.object(mod.torch, "tensor", side_effect=_cpu_tensor),
+                    mock.patch.object(mod, "is_deepseek_dsa", return_value=False),
+                    mock.patch.object(
+                        mod, "get_sparse_kv_offload_mode", return_value=None
+                    ),
+                    mock.patch.object(mod, "AscendAttnMaskBuilder", return_value=masks),
+                    mock.patch.object(
+                        mod.DllmConfig, "from_server_args", return_value=None
+                    ),
+                    mock.patch.object(mod, "get_bool_env_var", return_value=False),
+                    mock.patch.object(
+                        mod,
+                        "get_flags",
+                        return_value=SimpleNamespace(
+                            capture=SimpleNamespace(enable_torch_compile=False)
+                        ),
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "get_spec",
+                        return_value=SimpleNamespace(speculative_num_draft_tokens=8),
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "get_parallel",
+                        return_value=SimpleNamespace(
+                            attn_cp_size=1,
+                            attn_tp_size=1,
+                            attn_dcp_size=1,
+                            attn_dcp_rank=0,
+                            dcp_enabled=False,
+                        ),
+                    ),
+                    mock.patch.object(
+                        mod.envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS,
+                        "get",
+                        return_value=False,
+                    ),
+                    mock.patch.object(
+                        mod.envs.SGLANG_RAGGED_VERIFY_MODE,
+                        "get",
+                        return_value="static",
+                    ),
+                ):
+                    backend = mod.AscendAttnBackend(runner)
+                self.assertTrue(
+                    backend.needs_cpu_seq_lens,
+                    f"{label} must preserve needs_cpu_seq_lens=True with ASCEND_USE_FIA=0",
+                )
+
+    @unittest.skipUnless(_IS_NPU, "AscendAttnBackend requires torch_npu")
+    def test_modelslim_gqa_mxfp8_rejected_from_compact_verify(self):
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["MuseGlimmerForCausalLM"]),
+                attention_arch=AttentionArch.MHA,
+            ),
+            kv_cache_configurator=SimpleNamespace(
+                modelslim_cache_layout=SimpleNamespace(layout="gqa_mxfp8")
+            ),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            is_draft_worker=False,
+        )
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.supports_ragged_verify_graph = False
+        with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
+            backend._init_dspark_ragged_verify(runner)
+        self.assertFalse(backend.dflash_compact_ragged_verify)
+        self.assertFalse(backend.supports_ragged_verify_graph)
+
+    def test_adaptive_draft_width_guards(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+        from sglang.srt.speculative.ragged_verify import npu_adaptive_draft_block_size
+
+        def _make_worker(*, adaptive=True, sampler=object(), runner=None):
+            w = DFlashWorkerV2.__new__(DFlashWorkerV2)
+            w._adaptive_draft_width = adaptive
+            w._draft_sampler = sampler
+            w.draft_kv_ring = None
+            w.draft_model_runner = SimpleNamespace(decode_cuda_graph_runner=runner)
+            return w
+
+        class _FakeDraftRunner:
+            def __init__(
+                self,
+                capture_bs,
+                disable_padding=False,
+                adaptive=True,
+                require_mlp_sync=False,
+            ):
+                self.capture_bs = capture_bs
+                self.max_bs = max(capture_bs)
+                self.disable_padding = disable_padding
+                self._adaptive_draft_width = adaptive
+                self.require_mlp_tp_gather = False
+                self.require_mlp_sync = require_mlp_sync
+
+            def _pad_to_bucket(self, bs, buckets):
+                for b in buckets:
+                    if b >= bs:
+                        return b
+                return buckets[-1]
+
+            def _req_width_for_bs(self, bs):
+                return npu_adaptive_draft_block_size(bs, 16)
+
+        batch_ok = SimpleNamespace(can_run_decode_cuda_graph=True)
+        batch_default_false = SimpleNamespace(can_run_decode_cuda_graph=False)
+
+        w_no_graph = _make_worker(runner=None)
+        self.assertEqual(
+            w_no_graph._resolve_adaptive_draft_block_size(
+                batch=batch_default_false, bs=16, block_size=16
+            ),
+            16,
+        )
+        runner_custom = _FakeDraftRunner([1, 4, 16, 64], require_mlp_sync=False)
+        w_custom = _make_worker(runner=runner_custom)
+        self.assertEqual(
+            w_custom._resolve_adaptive_draft_block_size(
+                batch=batch_default_false, bs=8, block_size=16
+            ),
+            8,
+        )
+        self.assertEqual(
+            w_custom._resolve_adaptive_draft_block_size(
+                batch=batch_default_false, bs=17, block_size=16
+            ),
+            6,
+        )
+        runner_sync = _FakeDraftRunner([1, 4, 16, 64], require_mlp_sync=True)
+        w_sync = _make_worker(runner=runner_sync)
+        self.assertEqual(
+            w_sync._resolve_adaptive_draft_block_size(
+                batch=batch_default_false, bs=16, block_size=16
+            ),
+            16,
+        )
+        self.assertEqual(
+            w_sync._resolve_adaptive_draft_block_size(
+                batch=batch_ok, bs=16, block_size=16
+            ),
+            8,
+        )
+        w_eager_sampler = _make_worker(sampler=None, runner=runner_custom)
+        self.assertEqual(
+            w_eager_sampler._resolve_adaptive_draft_block_size(
+                batch=batch_ok, bs=16, block_size=16
+            ),
+            16,
+        )
+        runner_nopad = _FakeDraftRunner([1, 4, 16, 64], disable_padding=True)
+        w_nopad = _make_worker(runner=runner_nopad)
+        self.assertEqual(
+            w_nopad._resolve_adaptive_draft_block_size(
+                batch=batch_ok, bs=12, block_size=16
+            ),
+            16,
+        )
+        self.assertEqual(
+            w_nopad._resolve_adaptive_draft_block_size(
+                batch=batch_ok, bs=16, block_size=16
+            ),
+            8,
+        )
+        with mock.patch(
+            "sglang.srt.speculative.dflash_worker_v2.SIMULATE_ACC_LEN", 12.0
+        ):
+            self.assertEqual(
+                w_custom._resolve_adaptive_draft_block_size(
+                    batch=batch_ok, bs=64, block_size=16
+                ),
+                16,
+            )
+
+    def test_admission_rejects_nongreedy_for_compact_and_cap_accept(self):
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.speculative.dflash_utils import validate_dflash_request
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        greedy_req = SimpleNamespace(
+            return_hidden_states=False,
+            sampling_params=SamplingParams(temperature=0.0),
+        )
+        nongreedy_req = SimpleNamespace(
+            return_hidden_states=False,
+            sampling_params=SamplingParams(temperature=0.8, top_p=0.9, top_k=40),
+        )
+
+        w_host = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        w_host._hosts_draft = True
+        w_host._verify_planner = object()
+        w_host.selector = object()
+        w_host._selector_sampling_enabled = False
+
+        w_pp_no_draft = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        w_pp_no_draft._hosts_draft = False
+
+        with mock.patch("sglang.srt.speculative.dflash_worker_v2._is_npu", True):
+            for mode, expect_greedy_only in (
+                ("static", False),
+                ("compact", True),
+                ("cap-accept", True),
+            ):
+                with envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
+                    self.assertEqual(
+                        w_host.requires_greedy_sampling, expect_greedy_only
+                    )
+                    self.assertEqual(
+                        w_pp_no_draft.requires_greedy_sampling, expect_greedy_only
+                    )
+                    with mock.patch(
+                        "sglang.srt.speculative.dflash_utils.get_schedule",
+                        return_value=SimpleNamespace(launches_before_result=False),
+                    ):
+                        self.assertIsNone(
+                            validate_dflash_request(
+                                greedy_req,
+                                bound_runtime=False,
+                                greedy_only=w_host.requires_greedy_sampling,
+                            )
+                        )
+                        err = validate_dflash_request(
+                            nongreedy_req,
+                            bound_runtime=False,
+                            greedy_only=w_host.requires_greedy_sampling,
+                        )
+                        if expect_greedy_only:
+                            self.assertIsNotNone(err)
+                            self.assertIn("greedy", err.lower())
+                        else:
+                            self.assertIsNone(err)
+
+    def test_draftless_pp_refresh_weight_copies_safe(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        w_no_draft = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        w_no_draft._hosts_draft = False
+        fn = DFlashWorkerV2.refresh_weight_copies.__wrapped__
+        with mock.patch("sglang.srt.speculative.dflash_worker_v2._is_npu", True):
+            fn(w_no_draft)
+
+    def test_compact_draft_window_exact_prefix_lengths(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        w = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        w.device = "cpu"
+        w.draft_window_size = 64
+        w._draft_compact_page_size = 16
+
+        prefix_lens = torch.tensor([30, 100, 128], dtype=torch.int32)
+        compact_prefix = w._compute_compact_draft_seq_lens(prefix_lens)
+        self.assertEqual(compact_prefix.tolist(), [30, 68, 64])
+        self.assertEqual((compact_prefix + 8).tolist(), [38, 76, 72])
+
+    def test_compact_aux_append_projects_for_both_graph_and_eager(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        fn = DFlashWorkerV2._append_target_hidden_decode_compact.__wrapped__
+        for can_run_graph in (True, False):
+            with self.subTest(can_run_graph=can_run_graph):
+                w = DFlashWorkerV2.__new__(DFlashWorkerV2)
+                projected_calls = []
+                fallback_calls = []
+                loaded_batches = []
+                replayed = []
+
+                class _FakeDraftModel:
+                    fc_tp_columns = (0, 8)
+
+                    def project_target_hidden(self, h):
+                        projected_calls.append(h.shape)
+                        return h[:, :8]
+
+                class _FakeGraph:
+                    def replay(self):
+                        replayed.append(True)
+
+                class _FakeAuxRunner:
+                    def can_run_compact_graph(self, h):
+                        return can_run_graph and h.shape[-1] == 8
+
+                    def load_compact_batch(self, **kw):
+                        loaded_batches.append(kw["target_hidden"].shape)
+                        return _FakeGraph()
+
+                w.draft_model = _FakeDraftModel()
+                w.draft_parallel_layout = SimpleNamespace(
+                    attn_tp_group=None, tp_group=None, pp_group=None
+                )
+                w._aux_graph_runner = _FakeAuxRunner()
+                w._aux_overlap = False
+                w._append_target_hidden_to_draft_kv_by_loc = (
+                    lambda **kw: fallback_calls.append(kw)
+                )
+
+                with mock.patch(
+                    "sglang.srt.speculative.dflash_worker_v2.draft_tp_context",
+                    return_value=mock.MagicMock(
+                        __enter__=lambda s: None, __exit__=lambda *a: False
+                    ),
+                ):
+                    fn(
+                        w,
+                        target_hidden=torch.zeros(4, 16),
+                        cache_loc=torch.arange(4),
+                        positions=torch.arange(4),
+                    )
+                self.assertEqual(projected_calls, [torch.Size([4, 16])])
+                if can_run_graph:
+                    self.assertEqual(loaded_batches, [torch.Size([4, 8])])
+                    self.assertEqual(replayed, [True])
+                    self.assertEqual(fallback_calls, [])
+                else:
+                    self.assertEqual(len(fallback_calls), 1)
+                    self.assertTrue(fallback_calls[0]["projected"])
+                    self.assertEqual(
+                        fallback_calls[0]["target_hidden"].shape, torch.Size([4, 8])
+                    )
+
+    def test_static_verify_env_defaults_and_forced_budget(self):
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            DSparkVerifyPlanner,
+        )
+        from sglang.srt.speculative.ragged_verify import (
+            npu_adaptive_draft_width_enabled,
+            npu_static_verify_max_bs,
+        )
+
+        self.assertEqual(envs.SGLANG_NPU_DFLASH_STATIC_VERIFY_MAX_BS.default, 0)
+        with (
+            mock.patch("sglang.srt.utils.is_npu", return_value=True),
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            envs.SGLANG_NPU_DFLASH_ADAPTIVE_DRAFT_WIDTH.override(False),
+            envs.SGLANG_NPU_DFLASH_STATIC_VERIFY_MAX_BS.override(-5),
+        ):
+            self.assertFalse(npu_adaptive_draft_width_enabled(16))
+            self.assertEqual(npu_static_verify_max_bs(), 0)
+
+        planner = DSparkVerifyPlanner.__new__(DSparkVerifyPlanner)
+        planner._is_verify_all = True
+        planner._budget_planner = SimpleNamespace(forced_budget_frac=0.5)
+        self.assertTrue(planner.has_forced_budget)
+        self.assertFalse(planner.is_verify_all)
+        planner._budget_planner.forced_budget_frac = None
+        self.assertFalse(planner.has_forced_budget)
+        self.assertTrue(planner.is_verify_all)
+
+    @unittest.skipUnless(_IS_NPU, "Requires Ascend NPU")
+    def test_npu_schedule_verify_lens_deterministic_ties(self):
+        from sglang.kernels.ops.speculative.dspark import dspark_schedule as sched
+        from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
+            ScheduleVerifyLensTopk,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            DSparkScheduleConfig,
+        )
+
+        cfg = DSparkScheduleConfig(gamma=8, min_verify_len=1)
+        cases = [
+            torch.full((6, 8), 0.5, dtype=torch.float32),
+            torch.ones((6, 8), dtype=torch.float32),
+            torch.zeros((6, 8), dtype=torch.float32),
+            torch.tensor(
+                [
+                    [0.9, 0.5, 0.5, 0.5, 0.2, 0.2, 0.1, 0.1],
+                    [0.9, 0.5, 0.5, 0.5, 0.2, 0.2, 0.1, 0.1],
+                    [0.8, 0.8, 0.5, 0.5, 0.2, 0.1, 0.1, 0.1],
+                    [0.9, 0.5, 0.5, 0.5, 0.2, 0.2, 0.1, 0.1],
+                ],
+                dtype=torch.float32,
+            ),
+        ]
+        for conf in cases:
+            for budget in (0, 1, 3, 7, 15, 48):
+                ref = sched.schedule_verify_lens_topk(
+                    confidence=conf, budget=budget, cfg=cfg
+                )
+                got = ScheduleVerifyLensTopk.execute(
+                    confidence=conf.to("npu"), budget=budget, cfg=cfg
+                ).cpu()
+                torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    unittest.main()

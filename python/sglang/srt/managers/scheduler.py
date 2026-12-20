@@ -4084,6 +4084,8 @@ class Scheduler(
                 req,
                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                 and self.draft_worker.has_bound_runtime,
+                greedy_only=isinstance(self.draft_worker, BaseSpecWorker)
+                and self.draft_worker.requires_greedy_sampling,
             )
             if error_msg is not None:
                 req.set_finish_with_abort(error_msg)

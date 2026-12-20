@@ -227,14 +227,18 @@ class DSparkVerifyPlanner:
         return self._ragged_verify_mode is RaggedVerifyMode.COMPACT
 
     @property
+    def has_forced_budget(self) -> bool:
+        return (
+            self._budget_planner is not None
+            and self._budget_planner.forced_budget_frac is not None
+        )
+
+    @property
     def is_verify_all(self) -> bool:
         # A pinned budget (the SPS profiler's --fracs cells) is scheduled even
         # without a cost table; the scheduler refuses to pin one under an
         # SGLANG_SIMULATE_ACC_LEN that can run past the trimmed lengths.
-        return self._is_verify_all and (
-            self._budget_planner is None
-            or self._budget_planner.forced_budget_frac is None
-        )
+        return self._is_verify_all and not self.has_forced_budget
 
     @property
     def mode_value(self) -> str:
@@ -447,17 +451,30 @@ class DSparkVerifyPlanner:
         budget: Optional[int],
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
+        max_verify_len: Optional[int] = None,
     ) -> Optional[RaggedVerifyLayout]:
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
         num_reqs = int(req_pool_indices.shape[0])
-        if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and (
-            self.is_verify_all
-            or (
-                dp_tier_num_tokens is None
-                and self._plan_verifies_every_draft(
-                    num_reqs=num_reqs if global_num_reqs is None else global_num_reqs,
-                    budget=budget,
+        effective_max_len = (
+            self.verify_num_draft_tokens
+            if max_verify_len is None
+            else min(int(max_verify_len), self.verify_num_draft_tokens)
+        )
+        narrow_draft = effective_max_len < self.verify_num_draft_tokens
+        if (
+            self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+            and not narrow_draft
+            and (
+                self.is_verify_all
+                or (
+                    dp_tier_num_tokens is None
+                    and self._plan_verifies_every_draft(
+                        num_reqs=num_reqs
+                        if global_num_reqs is None
+                        else global_num_reqs,
+                        budget=budget,
+                    )
                 )
             )
         ):
@@ -485,7 +502,9 @@ class DSparkVerifyPlanner:
                 budget=budget,
                 global_num_reqs=global_num_reqs,
                 dp_tier_num_tokens=dp_tier_num_tokens,
+                max_verify_len=effective_max_len,
             ),
+            max_verify_len=effective_max_len if narrow_draft else None,
         )
         if verify_lens is None:
             assert dp_tier_num_tokens is None, (
@@ -496,7 +515,7 @@ class DSparkVerifyPlanner:
                 return uniform_ragged_layout(
                     bs=len(req_pool_indices),
                     device=device,
-                    verify_num_draft_tokens=self.verify_num_draft_tokens,
+                    verify_num_draft_tokens=effective_max_len,
                     ragged_verify_mode=self._ragged_verify_mode,
                     model_runner=self.model_runner,
                     tier_num_reqs=global_num_reqs,
@@ -536,6 +555,7 @@ class DSparkVerifyPlanner:
         budget: Optional[int],
         global_num_reqs: Optional[int],
         dp_tier_num_tokens: Optional[int],
+        max_verify_len: Optional[int] = None,
     ) -> Optional[int]:
         # Flag off (default): returns budget unchanged, so the schedule below is
         # byte-for-byte the original. On: ceils role 1's verify-token total up to the
@@ -556,10 +576,15 @@ class DSparkVerifyPlanner:
         )
         if tier.graph_num_tokens is None:
             return budget
+        cap_width = (
+            self.verify_num_draft_tokens
+            if max_verify_len is None
+            else min(int(max_verify_len), self.verify_num_draft_tokens)
+        )
         return graph_tier_fill_budget(
             graph_num_tokens=tier.graph_num_tokens,
             bs=int(req_pool_indices.shape[0]),
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            verify_num_draft_tokens=cap_width,
             min_verify_len=self._schedule_cfg.min_verify_len,
         )
 
@@ -627,6 +652,7 @@ class DSparkVerifyPlanner:
         device: torch.device,
         confidence: Optional[torch.Tensor],
         budget: Optional[int],
+        max_verify_len: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         if self._budget_planner is None or confidence is None or budget is None:
             return None
@@ -635,6 +661,8 @@ class DSparkVerifyPlanner:
             budget=budget,
             cfg=self._schedule_cfg,
         ).to(device=device, dtype=torch.int32)
+        if max_verify_len is not None and max_verify_len < self.verify_num_draft_tokens:
+            verify_lens = verify_lens.clamp_(max=int(max_verify_len))
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, verify_lens)
 
         if resolve_level() >= InvariantCheckLevel.WARN:

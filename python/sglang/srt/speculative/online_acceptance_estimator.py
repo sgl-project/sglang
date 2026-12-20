@@ -103,7 +103,7 @@ class OnlineAcceptanceEstimator:
         [bs, num_positions, vocab] draft logits each position sampled from.
         ``temperatures``: [bs], non-positive for greedy rows."""
         bs, num_positions, _ = logits.shape
-        assert num_positions == self.num_positions
+        assert num_positions <= self.num_positions
         if features_out is None:
             features_out = torch.empty(
                 (bs, num_positions), dtype=torch.float32, device=logits.device
@@ -114,7 +114,7 @@ class OnlineAcceptanceEstimator:
             logits=logits,
             temperatures=temperatures.reshape(-1).to(torch.float32).contiguous(),
             slope=self.slope,
-            intercepts=self.intercepts,
+            intercepts=self.intercepts[:num_positions],
             features_out=features_out,
             predictions_out=predictions_out,
         )

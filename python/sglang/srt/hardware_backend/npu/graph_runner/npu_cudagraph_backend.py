@@ -132,18 +132,61 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     def _decode_update_attr_name(self):
         runner = self._decode_runner
         architectures = runner.model_runner.model_config.hf_config.architectures or []
-        use_v2 = any(
-            arch
-            in ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM", "Step3p5ForCausalLM")
-            for arch in architectures
-        ) or (
-            envs.SGLANG_NPU_USE_FIAS_V2_BSND.get()
-            and runner.model_runner.spec_algorithm.is_dspark()
-            and runner.capture_forward_mode.is_target_verify()
-            and not getattr(
-                get_mla_dcp_backend(getattr(runner, "attn_backend", None)),
-                "dense_mla_dcp_target",
-                False,
+        attn_backend = getattr(runner, "attn_backend", None)
+        full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+        use_fia = bool(
+            getattr(
+                attn_backend,
+                "use_fia",
+                getattr(full_attn_backend, "use_fia", False),
+            )
+        )
+        is_hybrid_swa = bool(getattr(runner.model_runner, "is_hybrid_swa", False))
+        sliding_window = getattr(runner.model_runner, "sliding_window_size", None)
+        capture_mode = getattr(runner, "capture_forward_mode", None)
+        is_target_verify = bool(
+            capture_mode is not None
+            and hasattr(capture_mode, "is_target_verify")
+            and capture_mode.is_target_verify()
+        )
+        is_draft_extend_v2 = bool(
+            capture_mode is not None
+            and hasattr(capture_mode, "is_draft_extend_v2")
+            and capture_mode.is_draft_extend_v2()
+        )
+        is_mtp_mode = is_target_verify or is_draft_extend_v2
+        if full_attn_backend is not None and hasattr(full_attn_backend, "use_mla"):
+            use_mla = bool(full_attn_backend.use_mla)
+        elif hasattr(runner.model_runner, "use_mla_backend"):
+            use_mla = bool(runner.model_runner.use_mla_backend)
+        else:
+            attn_arch = getattr(
+                runner.model_runner.model_config, "attention_arch", None
+            )
+            use_mla = getattr(attn_arch, "name", None) == "MLA"
+        is_mtp_swa = (
+            sliding_window is not None and sliding_window > -1 and is_mtp_mode
+        )
+        use_v2 = (
+            any(
+                arch
+                in ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM", "Step3p5ForCausalLM")
+                for arch in architectures
+            )
+            or (use_fia and is_hybrid_swa)
+            # Ascend non-MLA forward_mtp selects fused_infer_attention_score_v2
+            # whenever is_hybrid_swa or is_swa_layer holds, independently of
+            # ASCEND_USE_FIA. Ordinary MLA keeps FIA v1 (actual_seq_lengths_kv).
+            or (not use_mla and is_mtp_mode and (is_hybrid_swa or is_mtp_swa))
+            or (
+                envs.SGLANG_NPU_USE_FIAS_V2_BSND.get()
+                and runner.model_runner.spec_algorithm.is_dspark()
+                and is_target_verify
+                and not getattr(
+                    get_mla_dcp_backend(attn_backend),
+                    "dense_mla_dcp_target",
+                    False,
+                )
             )
         )
         return "actual_seq_kvlen" if use_v2 else "actual_seq_lengths_kv"
@@ -251,7 +294,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             else:
                 bs = runner._pad_to_bucket(raw_bs, runner.capture_bs)
             runner.raw_bs = raw_bs
-            runner.raw_num_token = raw_bs * runner.captured_req_width
+            _req_width = runner._req_width_for_bs(bs)
+            runner.raw_num_token = raw_bs * _req_width
             runner.bs = bs
             # Restore the DeepEP dispatch mode recorded at capture time
             # (mirrors load_batch); an interleaved eager extend may have
@@ -262,7 +306,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             # ranks); mirror the capture-side uniform
             # [padded_num_tokens] * num_dp_ranks.
             if runner.require_mlp_tp_gather:
-                _padded_num_tokens = bs * runner.captured_req_width
+                _padded_num_tokens = bs * _req_width
                 runner.buffers.global_num_tokens_gpu.fill_(_padded_num_tokens)
                 runner.buffers.global_num_tokens_for_logprob_gpu.fill_(
                     _padded_num_tokens
@@ -277,9 +321,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                         global_num_token_non_padded=(
                             forward_batch.global_num_token_non_padded_cpu
                         ),
-                        num_tokens_per_dp=bs * runner.captured_req_width,
+                        num_tokens_per_dp=bs * _req_width,
                         sharded=runner.model_runner.attn_tp_sequence_sharded(
-                            bs * runner.captured_req_width
+                            bs * _req_width
                         ),
                     )
                 )
@@ -326,7 +370,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             # for full-pool KV writes in save_kv_cache (replay would
             # otherwise write verify KV to stale capture-time slots).
             if forward_batch.out_cache_loc is not None:
-                _padded_num_token = runner.bs * runner.captured_req_width
+                _padded_num_token = runner.bs * _req_width
                 _n = min(runner.raw_num_token, forward_batch.out_cache_loc.shape[0])
                 runner.buffers.out_cache_loc[:_n].copy_(
                     forward_batch.out_cache_loc[:_n]
@@ -337,9 +381,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 buffers=runner.buffers,
                 bs=runner.bs,
                 raw_bs=runner.raw_bs,
-                num_tokens=runner.bs * runner.captured_req_width,
+                num_tokens=runner.bs * _req_width,
                 global_num_tokens_cpu=runner._global_num_tokens_for_graph(
-                    runner.bs * runner.captured_req_width
+                    runner.bs * _req_width
                 ),
                 seq_len_fill_value=runner.seq_len_fill_value,
                 capture_forward_mode=runner.capture_forward_mode,
@@ -347,7 +391,29 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             )
             runner.attn_backend.init_forward_metadata_out_graph(fb_view)
         # Preserve the legacy NPU pre-planned replay key.
-        runner._replay_graph_key = runner._make_graph_key(runner.bs)
+        _attn_variant = (
+            "static_verify"
+            if (
+                getattr(runner, "_static_verify_bs", None)
+                and getattr(runner, "ragged_verify_mode", False)
+                and getattr(forward_batch, "ragged_verify_layout", None) is None
+            )
+            else None
+        )
+        _base_key = (
+            runner._make_graph_key(runner.bs, attention_variant=_attn_variant)
+            if _attn_variant is not None
+            else runner._make_graph_key(runner.bs)
+        )
+        runner._replay_graph_key = runner._with_logits_variant(
+            _base_key,
+            runner._resolve_logits_variant(
+                forward_batch,
+                padded=runner._replay_pads_rows(
+                    raw_bs=runner.raw_bs, bs=runner.bs, is_ragged=False
+                ),
+            ),
+        )
         return True
 
     @contextmanager
@@ -537,6 +603,28 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     )
                     return self.replay_with_input_update(
                         shape_key, seq_lens=None, cpu_update_input=cpu_update_input
+                    )
+                _attn_meta = getattr(attn_backend, "forward_metadata", None)
+                _ragged_qlen = (
+                    getattr(_attn_meta, "actual_seq_qlen_cpu_list", None)
+                    if (
+                        runner.model_runner.spec_algorithm.is_dflash()
+                        and static_forward_batch.forward_mode.is_target_verify()
+                    )
+                    else None
+                )
+                if _ragged_qlen is not None:
+                    # Compact MHA verify always captures fused_infer_attention_score_v2
+                    # with actual_seq_qlen and actual_seq_kvlen (even without SWA).
+                    return self.replay_with_input_update(
+                        shape_key,
+                        seq_lens=None,
+                        cpu_update_input=[
+                            {
+                                "actual_seq_kvlen": list(_attn_meta.seq_lens_cpu_list),
+                                "actual_seq_qlen": list(_ragged_qlen),
+                            }
+                        ],
                     )
                 return self.replay_with_input_update(
                     shape_key,
