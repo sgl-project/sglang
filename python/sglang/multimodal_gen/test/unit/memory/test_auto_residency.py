@@ -72,7 +72,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     SERVER_WARMUP_VIDEO_STEPS,
     _resolve_auto_residency_warmup_shape,
@@ -4360,7 +4360,7 @@ class TestWarmupFrameAdjustment:
 class TestAutoResidencyWarmupShape:
     def _patch_gate(self, monkeypatch, reason: str | None = None) -> None:
         monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.auto_residency_args_skip_reason",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.auto_residency_args_skip_reason",
             lambda _args: reason,
         )
 
@@ -4480,7 +4480,7 @@ class TestAutoResidencySkipReason:
         return args
 
     def _skip_reason(self, args):
-        from sglang.multimodal_gen.runtime.server_warmup import (
+        from sglang.multimodal_gen.runtime.warmup.server import (
             auto_residency_skip_reason,
         )
 
@@ -4625,7 +4625,7 @@ class TestAutoResidencySkipReason:
             is_arg_explicitly_set=lambda _name: False,
         )
         monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             lambda _args: SamplingParams(
                 width=1280,
                 height=720,

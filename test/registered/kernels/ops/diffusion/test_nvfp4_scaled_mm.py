@@ -22,8 +22,9 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.quantization.modelopt_quant import pad_nvfp4_weight
 from sglang.test.ci.ci_register import register_cuda_ci
 
-# B200-only correctness coverage for diffusion NVFP4 scaled mm.
+# B300 exercises the large projection bias epilogue. B200 checks its fallback.
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=25, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
 
 DEVICE = "cuda"
 DTYPE = torch.bfloat16
@@ -534,6 +535,54 @@ def test_prequantized_input_matches_regular_apply(
     )
 
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not _nvfp4_supported(), reason="NVFP4 GEMM requires Blackwell")
+@pytest.mark.parametrize(
+    "rows,bias_kind",
+    [
+        (4095, "bf16"),
+        (4096, "bf16"),
+        (4097, "bf16"),
+        (4096, "strided"),
+        (4096, "fp32"),
+        (4096, "negative_view"),
+    ],
+)
+@torch.inference_mode()
+def test_wan_prequantized_projection_bias(monkeypatch, rows, bias_kind):
+    from sglang.kernels.ops.diffusion.modulate import conv_bias_epilogue_triton as ops
+
+    n, k = 5120, 128
+    method, layer = _build_layer(*_make_checkpoint_inputs(n, k, seed=101))
+    generator = torch.Generator(device=DEVICE).manual_seed(102)
+    x = torch.randn((rows, k), device=DEVICE, dtype=DTYPE, generator=generator)
+    bias = torch.randn((n, 2), device=DEVICE, dtype=DTYPE, generator=generator)[:, 0]
+    if bias_kind != "strided":
+        bias = bias.contiguous()
+    if bias_kind == "fp32":
+        bias = bias.float()
+    elif bias_kind == "negative_view":
+        bias = torch._neg_view(bias)
+    expected = method.apply(layer, x) + bias
+
+    launches = []
+    launch = ops._channel_bias_epilogue
+
+    def record(x, *args, **kwargs):
+        launches.append(x.shape)
+        return launch(x, *args, **kwargs)
+
+    monkeypatch.setattr(ops, "_channel_bias_epilogue", record)
+    actual = method.apply(layer, x, bias)
+    assert actual.dtype == expected.dtype
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    use_epilogue = (
+        torch.cuda.get_device_capability(x.device) == (10, 3)
+        and rows >= 4096
+        and bias_kind == "bf16"
+    )
+    assert launches == ([(rows, n)] if use_epilogue else [])
 
 
 @_requires_nvfp4_mm()

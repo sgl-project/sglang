@@ -66,13 +66,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.upsampling import (
     LTX2HalveResolutionStage,
 )
-from sglang.multimodal_gen.runtime.server_warmup import (
-    build_client_warmup_reqs,
-    format_warmup_req,
-    should_run_explicit_client_warmup,
-    should_run_synthetic_server_warmup,
-)
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     DEFAULT_PLACEHOLDER_PROMPT,
     SERVER_WARMUP_IMAGE_FALLBACK_RESOLUTION,
     _apply_warmup_sampling_overrides,
@@ -83,6 +77,12 @@ from sglang.multimodal_gen.runtime.warmup_request_builder import (
     should_include_warmup_audio,
     should_include_warmup_image,
     supports_synthetic_warmup,
+)
+from sglang.multimodal_gen.runtime.warmup.server import (
+    build_client_warmup_reqs,
+    format_warmup_req,
+    should_run_explicit_client_warmup,
+    should_run_synthetic_server_warmup,
 )
 from sglang.multimodal_gen.test.server.gpu_cases import ONE_GPU_CASES, TWO_GPU_CASES
 from sglang.multimodal_gen.test.server.testcase_configs import (
@@ -158,7 +158,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             SamplingParams(),
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=defaults,
         ):
             requests = _server_warmup(server_args, ["2048x2048"])
@@ -216,7 +216,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args = _make_bare_scheduler(enable_cfg_parallel=True).server_args
         sampling_defaults = SamplingParams()
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             req = _server_warmup(server_args, ["512x512"])[0]
@@ -226,7 +226,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
     def test_warmup_req_cfg_parallel_fills_missing_negative_prompt(self):
         server_args = _make_bare_scheduler(enable_cfg_parallel=True).server_args
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(negative_prompt=None),
         ):
             req = _server_warmup(server_args, ["512x512"])[0]
@@ -241,7 +241,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         # the fix's kwargs leaked into this branch).
         server_args = _make_bare_scheduler(enable_cfg_parallel=False).server_args
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(),
         ):
             req = _server_warmup(server_args, ["512x512"])[0]
@@ -251,7 +251,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
     def test_server_warmup_keeps_minimum_image_steps_without_compile(self):
         server_args = _make_bare_scheduler(enable_cfg_parallel=False).server_args
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(num_inference_steps=9),
         ):
             req = _server_warmup(server_args, ["512x512"])[0]
@@ -264,7 +264,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             name == "warmup_steps"
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(num_inference_steps=9),
         ):
             req = _server_warmup(server_args, ["512x512"])[0]
@@ -274,7 +274,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args = _make_bare_scheduler(enable_cfg_parallel=False).server_args
         server_args.enable_torch_compile = True
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(num_inference_steps=9),
         ):
             reqs = _server_warmup(server_args, ["512x512", "1024x1024"])
@@ -361,7 +361,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         sampling_defaults = SamplingParams(num_frames=81, num_inference_steps=50)
         with (
             patch(
-                "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+                "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
                 return_value=sampling_defaults,
             ),
             patch(
@@ -396,7 +396,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             num_inference_steps=20,
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None, return_warmup_result=True)
@@ -441,11 +441,11 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         )
         with (
             patch(
-                "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+                "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
                 return_value=sampling_defaults,
             ),
             patch(
-                "sglang.multimodal_gen.runtime.warmup_request_builder.auto_residency_args_skip_reason",
+                "sglang.multimodal_gen.runtime.warmup.request_builder.auto_residency_args_skip_reason",
                 return_value=None,
             ),
         ):
@@ -483,7 +483,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         sampling_defaults = SamplingParams(width=640, height=640)
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -509,7 +509,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             num_inference_steps=50,
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, ["832x480"], return_warmup_result=True)
@@ -540,7 +540,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             supported_resolutions=[(512, 512), (1024, 1024)],
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -561,7 +561,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         sampling_defaults = SamplingParams(width=1024, height=1024)
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -581,7 +581,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         sampling_defaults = SamplingParams(width=1024, height=1024)
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -605,7 +605,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             num_inference_steps=50,
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -853,7 +853,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             ],
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -940,7 +940,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             num_inference_steps=15,
         )
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=sampling_defaults,
         ):
             reqs = _server_warmup(server_args, None)
@@ -1039,7 +1039,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args.pipeline_config.task_type = ModelTaskType.T2I
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(),
         ):
             reqs = _server_warmup(server_args, None)
@@ -1105,10 +1105,10 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         with (
             patch(
-                "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults"
+                "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults"
             ) as get_defaults,
             patch(
-                "sglang.multimodal_gen.runtime.warmup_request_builder._resolve_default_warmup_resolution"
+                "sglang.multimodal_gen.runtime.warmup.request_builder._resolve_default_warmup_resolution"
             ) as resolve_resolution,
         ):
             reqs = _server_warmup(server_args, None)
@@ -1148,11 +1148,11 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         with (
             patch(
-                "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+                "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
                 return_value=SamplingParams(width=512, height=512),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.server_warmup.is_realtime_serving",
+                "sglang.multimodal_gen.runtime.warmup.server.is_realtime_serving",
                 return_value=False,
             ),
         ):
@@ -1175,7 +1175,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args.enable_torch_compile = False
         server_args.enable_breakable_cuda_graph = False
         server_args.pipeline_config = SimpleNamespace(task_type=ModelTaskType.S2V)
-        builder = "sglang.multimodal_gen.runtime.warmup_request_builder"
+        builder = "sglang.multimodal_gen.runtime.warmup.request_builder"
 
         with (
             patch(
@@ -1189,7 +1189,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
             patch(f"{builder}._resolve_warmup_num_frames", return_value=81),
             patch(f"{builder}._resolve_auto_residency_warmup_shape", return_value=None),
             patch(
-                "sglang.multimodal_gen.runtime.server_warmup.is_realtime_serving",
+                "sglang.multimodal_gen.runtime.warmup.server.is_realtime_serving",
                 return_value=False,
             ),
         ):
@@ -1214,7 +1214,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         """Synthetic warmups skip SamplingParams._adjust. Left unresolved, the flag sent S2V's
         SP=2 warmup down time-sharding, which halved the video latent against its pose
         condition and failed every warmup; a real request shards tokens instead."""
-        builder = "sglang.multimodal_gen.runtime.warmup_request_builder"
+        builder = "sglang.multimodal_gen.runtime.warmup.request_builder"
         for pipeline_config, sampling_defaults, expected in (
             (Wan2_2_S2V_14B_Config(), Wan2_2_S2V_14B_SamplingParam(), True),
             (LTX25PipelineConfig(), LTX25SamplingParams(), False),
@@ -1251,7 +1251,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args.pipeline_config.task_type = ModelTaskType.TI2I
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(width=512, height=512),
         ):
             reqs = _server_warmup(
@@ -1268,7 +1268,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args.pipeline_config.task_type = ModelTaskType.TI2I
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(
                 width=512,
                 height=512,
@@ -1294,7 +1294,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         references = ["first.png", "second.png"]
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Flux3ImageSamplingParams(
                 width=512,
                 height=512,
@@ -1317,7 +1317,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args.pipeline_config.task_type = ModelTaskType.I2I
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(width=512, height=512),
         ):
             reqs = _server_warmup(
@@ -1335,7 +1335,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         server_args.pipeline_config.task_type = ModelTaskType.TI2V
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=SamplingParams(width=512, height=512),
         ):
             reqs = _server_warmup(

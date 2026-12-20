@@ -108,4 +108,11 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         capabilities=spec.CUDA_SM100_TO_SM103,
     )
 
+register_op(
+    "speculative.plan_dfly_inputs",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dfly",
+)
+
 __all__ = []

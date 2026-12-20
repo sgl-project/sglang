@@ -1094,6 +1094,19 @@ class ServingChatTestCase(CustomTestCase):
 
     # ------------- conversion tests -------------
 
+    def test_hy4_dfly_preserves_explicit_sampling_policy(self):
+        self.tm.model_config.hf_config.architectures = [
+            "HYV4VLForConditionalGeneration"
+        ]
+        self.chat.default_sampling_params = {"temperature": 0.9, "top_k": -1}
+        with get_context().override_server_args(speculative_algorithm="DFLY"):
+            for opts, expected in [({}, (0, 1)), ({"temperature": 0.9}, (0.9, -1))]:
+                adapted, _ = self.chat._convert_to_internal_request(
+                    _user_request(input_ids=[1], **opts)
+                )
+                params = adapted.sampling_params
+                self.assertEqual((params["temperature"], params["top_k"]), expected)
+
     def test_response_template_prefix_uses_prompt_token_ids(self):
         class ResponseTemplateAlias(ResponseTemplateToolDetector):
             pass
@@ -2900,6 +2913,104 @@ class ServingChatTestCase(CustomTestCase):
             ],
         )
         self.assertEqual(finish_reason["type"], "tool_calls")
+
+    _HY = ":opensource"
+
+    _HY_CALL = (
+        "<tool_calls:opensource><tool_call:opensource>get_weather"
+        "<arg_key:opensource>city</arg_key:opensource>"
+        "<arg_value:opensource>Paris</arg_value:opensource>"
+        "</tool_call:opensource></tool_calls:opensource>"
+    )
+
+    def _use_hunyuan_parsers(self, reasoning_parser="hunyuan"):
+        self.tm.tokenizer.get_vocab.return_value = {
+            f"<{name}{self._HY}>": i
+            for i, name in enumerate(
+                ("tool_calls", "tool_call", "arg_key", "arg_value", "think")
+            )
+        }
+        self.tm._config_overrides.update(
+            tool_call_parser="hunyuan", reasoning_parser=reasoning_parser
+        )
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="hunyuan_effort"
+        )
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+
+    def test_hunyuan_constraint_cache_separates_prompt_thinking_modes(self):
+        self._use_hunyuan_parsers(reasoning_parser=None)
+        call = self._HY_CALL
+        thought = f"Checking.</think{self._HY}>" + call
+        for thinking in (True, False, True):
+            self.tm.tokenizer.decode.return_value = (
+                f"<think{self._HY}>" if thinking else "answer"
+            )
+            req = _user_request(
+                input_ids=[1 if thinking else 2],
+                tools=[_WEATHER_TOOL],
+                tool_choice="required",
+            )
+            kind, tag = self.chat._process_messages(req, False).tool_call_constraint
+            self.assertEqual(kind, "structural_tag")
+            grammar = Grammar.from_structural_tag(tag)
+            self.assertEqual(_is_grammar_accept_string(grammar, thought), thinking)
+            self.assertEqual(_is_grammar_accept_string(grammar, call), not thinking)
+
+    def test_hunyuan_auto_tools_without_tokenizer(self):
+        self.tm.tokenizer = None
+        self.tm._config_overrides.update(
+            tool_call_parser="hunyuan", reasoning_parser=None, skip_tokenizer_init=True
+        )
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+        req = _user_request(input_ids=[1], tools=[_WEATHER_TOOL], tool_choice="auto")
+        result = self.chat._process_messages(req, False)
+        self.assertEqual(result.prompt_ids, [1])
+        self.assertIsNone(result.tool_call_constraint)
+
+    def test_hunyuan_reasoning_stream_finishes_with_tool_calls(self):
+        self._use_hunyuan_parsers()
+        req = _user_request(
+            input_ids=[1],
+            tools=[_WEATHER_TOOL],
+            tool_choice="required",
+            reasoning_effort="high",
+            stream=True,
+        )
+        wire = f"work</think{self._HY}>" + self._HY_CALL
+
+        async def generate():
+            yield {
+                "text": wire,
+                "meta_info": {
+                    "id": "chatcmpl-test",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 5,
+                    "finish_reason": {"type": "stop", "matched": None},
+                },
+                "index": 0,
+            }
+
+        self.tm.generate_request.return_value = generate()
+        chunks = self._parse_chunks(self._run_chat_stream(None, req))
+        choices = [c for chunk in chunks for c in chunk.get("choices", [])]
+        deltas = [c["delta"] for c in choices]
+        self.assertEqual(
+            "".join(d.get("reasoning_content") or "" for d in deltas), "work"
+        )
+        calls = [c for d in deltas for c in (d.get("tool_calls") or [])]
+        self.assertEqual(
+            [c["function"]["name"] for c in calls if c["function"].get("name")],
+            ["get_weather"],
+        )
+        self.assertEqual(
+            json.loads("".join(c["function"].get("arguments") or "" for c in calls)),
+            {"city": "Paris"},
+        )
+        self.assertEqual(
+            [c["finish_reason"] for c in choices if c.get("finish_reason")],
+            ["tool_calls"],
+        )
 
     def test_required_tool_choice_skips_json_fallback_for_native_parser(self):
         """A structural-tag parser owns the output format, so a missing tool
