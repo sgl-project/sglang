@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     parse_hbm_segment_size,
     resolve_hbm_segment_bytes,
 )
+from sglang.srt.mem_cache.unified_cache.linker_hints import restorable_prefixes
 from sglang.srt.observability.metrics_collector import StorageMetrics
 from sglang.srt.runtime_context import get_schedule
 
@@ -102,6 +103,29 @@ def _parse_global_segment_size(value) -> int:
     return int(value)
 
 
+def _parse_local_buffer_size(value: Any) -> int:
+    message = (
+        "Mooncake local_buffer_size must be a non-negative integer in bytes "
+        "or a GB string"
+    )
+    if isinstance(value, bool):
+        raise ValueError(message)
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(message)
+        size = int(value)
+    elif isinstance(value, (int, str)):
+        try:
+            size = _parse_global_segment_size(value)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+    else:
+        raise ValueError(message)
+    if size < 0:
+        raise ValueError(message)
+    return size
+
+
 def _normalize_tenant_id(value) -> str:
     if value is None:
         return DEFAULT_TENANT_ID
@@ -158,6 +182,12 @@ def _resolve_egm_numa_nodes(configured: Optional[str]) -> str:
     return str(node)
 
 
+def _parse_replica_count(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Mooncake {name} must be an integer")
+    return value
+
+
 @dataclass
 class MooncakeStoreConfig:
     local_hostname: str
@@ -171,7 +201,6 @@ class MooncakeStoreConfig:
     standalone_storage: bool
     client_server_address: str
     enable_ssd_offload: bool = False
-    enable_ssd_prefetch: bool = False
     ssd_offload_path: Optional[str] = None
     tenant_id: str = DEFAULT_TENANT_ID
     # TCP and other staged GPU transports need space for in-flight transfers.
@@ -183,9 +212,7 @@ class MooncakeStoreConfig:
     hbm_segment_size: int | str = 0
 
     def __post_init__(self):
-        self.local_buffer_size = int(self.local_buffer_size)
-        if self.local_buffer_size < 0:
-            raise ValueError("local_buffer_size must be non-negative")
+        self.local_buffer_size = _parse_local_buffer_size(self.local_buffer_size)
 
     @staticmethod
     def _resolve_local_hostname(overrides: Optional[dict] = None) -> str:
@@ -267,9 +294,6 @@ class MooncakeStoreConfig:
             client_server_address=config.get(
                 "client_server_address", envs.MOONCAKE_CLIENT.default
             ),
-            enable_ssd_prefetch=config.get(
-                "enable_ssd_prefetch", envs.MOONCAKE_ENABLE_SSD_PREFETCH.get()
-            ),
             enable_ssd_offload=config.get(
                 "enable_ssd_offload", envs.MOONCAKE_ENABLE_SSD_OFFLOAD.default
             ),
@@ -327,7 +351,6 @@ class MooncakeStoreConfig:
             standalone_storage=envs.MOONCAKE_STANDALONE_STORAGE.get(),
             client_server_address=envs.MOONCAKE_CLIENT.get(),
             enable_ssd_offload=envs.MOONCAKE_ENABLE_SSD_OFFLOAD.get(),
-            enable_ssd_prefetch=envs.MOONCAKE_ENABLE_SSD_PREFETCH.get(),
             ssd_offload_path=envs.MOONCAKE_OFFLOAD_FILE_STORAGE_PATH.get(),
             tenant_id=_normalize_tenant_id(envs.MOONCAKE_TENANT_ID.get()),
             hbm_segment_size=parse_hbm_segment_size(
@@ -378,9 +401,6 @@ class MooncakeStoreConfig:
             client_server_address=extra_config.get(
                 "client_server_address", envs.MOONCAKE_CLIENT.default
             ),
-            enable_ssd_prefetch=extra_config.get(
-                "enable_ssd_prefetch", envs.MOONCAKE_ENABLE_SSD_PREFETCH.get()
-            ),
             enable_ssd_offload=extra_config.get(
                 "enable_ssd_offload", envs.MOONCAKE_ENABLE_SSD_OFFLOAD.default
             ),
@@ -430,9 +450,14 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
         config = MooncakeStoreConfig.load_from_env()
         logger.info("Mooncake Configuration loaded from env successfully.")
 
-    # The EGM and HBM keys configure this rank's own segments, so an explicit
-    # value in extra_config applies even when the endpoint comes from a file or env.
+    # The EGM, HBM, and local buffer keys configure this rank's own client/segments,
+    # so an explicit value in extra_config applies even when the endpoint comes
+    # from a file or env.
     if extra_config:
+        if "local_buffer_size" in extra_config:
+            config.local_buffer_size = _parse_local_buffer_size(
+                extra_config["local_buffer_size"]
+            )
         if "enable_egm_store_pool" in extra_config:
             config.enable_egm_store_pool = envs.MOONCAKE_ENABLE_EGM_STORE_POOL.parse(
                 str(extra_config["enable_egm_store_pool"]).strip()
@@ -606,6 +631,11 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    SESSION_BATCH_SIZE = 1024
+    replica_num: int = 1
+    dfs_replica_num: int = 0
+    _use_custom_replica_config: bool = False
+
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -675,6 +705,83 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.config = self._load_config(storage_config)
             self._validate_egm_store_pool(store_cls=MooncakeDistributedStore)
             extra_config = storage_config.extra_config
+            self._configure_hints(extra_config or {})
+            self.replica_num = _parse_replica_count(
+                "replica_num",
+                extra_config.get("replica_num", 1) if extra_config else 1,
+            )
+            self.dfs_replica_num = _parse_replica_count(
+                "dfs_replica_num",
+                extra_config.get("dfs_replica_num", 0) if extra_config else 0,
+            )
+            if self.replica_num < 0:
+                raise ValueError("Mooncake replica_num must be non-negative")
+            if self.dfs_replica_num not in (0, 1):
+                raise ValueError("Mooncake dfs_replica_num must be 0 or 1")
+            if self.replica_num + self.dfs_replica_num == 0:
+                raise ValueError("Mooncake requires at least one memory or DFS replica")
+            if self.dfs_replica_num > 0 and self.config.tenant_id != DEFAULT_TENANT_ID:
+                raise ValueError(
+                    "Mooncake DFS replicas currently require tenant_id='default'"
+                )
+            if self.dfs_replica_num > 0 and not self.config.standalone_storage:
+                if self.config.local_buffer_size <= 0:
+                    raise ValueError(
+                        "Mooncake DFS replicas in embedded mode require a "
+                        "positive local_buffer_size"
+                    )
+                if not self.config.enable_ssd_offload:
+                    raise ValueError(
+                        "Mooncake DFS replicas in embedded mode require "
+                        "enable_ssd_offload=true"
+                    )
+                if os.getenv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR") != (
+                    "distributed_storage_backend"
+                ):
+                    raise ValueError(
+                        "Mooncake DFS replicas in embedded mode require "
+                        "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR="
+                        "distributed_storage_backend"
+                    )
+                if not isinstance(
+                    self.config.ssd_offload_path, str
+                ) or not os.path.isabs(self.config.ssd_offload_path):
+                    raise ValueError(
+                        "Mooncake DFS replicas in embedded mode require an "
+                        "absolute ssd_offload_path"
+                    )
+
+            self._use_custom_replica_config = (
+                self.replica_num != 1 or self.dfs_replica_num != 0
+            )
+            if self._use_custom_replica_config:
+                if self._replicate_config_cls is None:
+                    raise RuntimeError(
+                        "The installed Mooncake package does not expose "
+                        "ReplicateConfig. Please upgrade Mooncake to configure "
+                        "HiCache replicas."
+                    )
+                replicate_config = self._replicate_config_cls()
+                unsupported_fields = [
+                    name
+                    for name, value, default in (
+                        ("replica_num", self.replica_num, 1),
+                        ("dfs_replica_num", self.dfs_replica_num, 0),
+                    )
+                    if value != default and not hasattr(replicate_config, name)
+                ]
+                if unsupported_fields:
+                    raise RuntimeError(
+                        "The installed Mooncake package does not support "
+                        f"ReplicateConfig.{', ReplicateConfig.'.join(unsupported_fields)}. "
+                        "Please upgrade Mooncake to configure HiCache replicas."
+                    )
+                logger.info(
+                    "Using Mooncake replication config: replica_num=%d, "
+                    "dfs_replica_num=%d",
+                    self.replica_num,
+                    self.dfs_replica_num,
+                )
             self.enable_group_semantics = bool(
                 extra_config.get("enable_group_semantics", False)
                 if extra_config
@@ -717,18 +824,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 self.config_prefix = "_".join(config_prefix_parts)
                 logger.info(f"Using Mooncake config prefix: {self.config_prefix}")
 
-            self._storage_prefetch_options = None
-            if self.config.enable_ssd_prefetch and not self.config.standalone_storage:
-                try:
-                    from mooncake.store import ExistOptions
-                except ImportError:
-                    logger.warning(
-                        "Installed Mooncake does not support SSD prefetch hints."
-                    )
-                else:
-                    self._storage_prefetch_options = ExistOptions()
-                    self._storage_prefetch_options.prefetch_to_memory = True
-
             # Check server status
             if self.config.check_server:
                 self.check_server()
@@ -764,13 +859,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self._shared_mooncake_transfer_engine = None
                     logger.debug("Failed to reuse initialized mooncake transfer engine")
 
+                # The dictionary overload for SSD prefetch takes no shared engine.
                 # Only reuse the shared MooncakeTransferEngine when its
                 # configuration matches the one used by MooncakeStore.
                 # PD may already have created an NVLink engine even when
                 # storage opted out of sharing in order to use RDMA.
                 # A TENT engine has no classic engine object for the store to drive.
                 if (
-                    envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+                    not self.enable_ssd_prefetch
+                    and envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
                     and isinstance(
                         self._shared_mooncake_transfer_engine, MooncakeTransferEngine
                     )
@@ -811,13 +908,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                if self._storage_prefetch_options is not None:
+                if self.enable_ssd_prefetch:
                     setup_kwargs["enable_ssd_prefetch"] = True
-                if (
-                    self.config.enable_egm_store_pool
-                    or self._storage_prefetch_options is not None
-                ):
-                    ret_code = self._setup_from_dict(
+                if self.config.enable_egm_store_pool or self.enable_ssd_prefetch:
+                    ret_code = self._setup_with_config(
                         local_hostname=client_hostname,
                         device_name=device_name,
                         global_segment_size=per_rank_global_segment_size,
@@ -942,6 +1036,29 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("An error occurred while loading the configuration: %s", exc)
             raise
 
+    def _configure_hints(self, extra_config: dict) -> None:
+        hints = extra_config.get("session_hints")
+        membership = extra_config.get("session_membership", False)
+        self.session_membership = bool(hints or membership) and hasattr(
+            self.store, "attach_kv_session"
+        )
+        if membership and not self.session_membership:
+            raise ValueError("session_membership requires Mooncake attach_kv_session")
+
+        # A remote receiver delegates promotion to the client holding the SSD.
+        supports_prefetch = "enable_ssd_prefetch" in (self.store.setup.__doc__ or "")
+        self.enable_ssd_prefetch = extra_config.get(
+            "enable_ssd_prefetch",
+            supports_prefetch
+            and bool(hints or (membership and self.config.enable_ssd_offload)),
+        )
+        if self.enable_ssd_prefetch and (
+            not supports_prefetch or self.config.standalone_storage
+        ):
+            raise ValueError(
+                "SSD prefetch requires a Mooncake client with enable_ssd_prefetch support"
+            )
+
     def _validate_egm_store_pool(self, *, store_cls) -> None:
         if not self.config.enable_egm_store_pool:
             return
@@ -961,7 +1078,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Please upgrade Mooncake to 0.3.14 or later."
             )
 
-    def _setup_from_dict(
+    def _setup_with_config(
         self,
         *,
         local_hostname: str,
@@ -969,8 +1086,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         global_segment_size: int,
         setup_kwargs: dict,
     ) -> int:
-        # Only the setup(config) overload accepts the EGM keys; every value is
-        # passed as a string, matching Mooncake's ConfigDict.
+        # Only setup(config) accepts EGM and SSD prefetch keys.
+        # Mooncake's ConfigDict expects string values.
         setup_config = {
             "local_hostname": local_hostname,
             "metadata_server": self.config.metadata_server,
@@ -981,20 +1098,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             "master_server_addr": self.config.master_server_address,
         }
         if self.config.enable_egm_store_pool:
-            setup_config.update(
-                enable_egm_store_pool="true",
-                egm_numa_nodes=_resolve_egm_numa_nodes(self.config.egm_numa_nodes),
+            setup_config["enable_egm_store_pool"] = "true"
+            setup_config["egm_numa_nodes"] = _resolve_egm_numa_nodes(
+                self.config.egm_numa_nodes
             )
-        for key, value in setup_kwargs.items():
-            setup_config[key] = (
-                str(value).lower() if isinstance(value, bool) else str(value)
-            )
-        if self.config.enable_egm_store_pool:
             logger.info(
                 "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
                 "NUMA node(s) %s.",
                 global_segment_size,
                 setup_config["egm_numa_nodes"],
+            )
+        for key, value in setup_kwargs.items():
+            setup_config[key] = (
+                str(value).lower() if isinstance(value, bool) else str(value)
             )
         return self.store.setup(setup_config)
 
@@ -1051,7 +1167,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         retry_delay = 1.0  # seconds
 
         for attempt in range(max_retries):
-            ret = self.store.put(warmup_key, warmup_value)
+            if self._use_custom_replica_config:
+                ret = self.store.put(
+                    warmup_key, warmup_value, self._new_replicate_config()
+                )
+            else:
+                ret = self.store.put(warmup_key, warmup_value)
             if ret == 0:
                 break
             logger.warning(
@@ -1060,6 +1181,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
             time.sleep(retry_delay)
         else:
+            if self._use_custom_replica_config:
+                raise RuntimeError(
+                    f"[TP{self.local_rank}] Warmup put failed after {max_retries} attempts "
+                    f"(replica_num={self.replica_num}, dfs_replica_num={self.dfs_replica_num}); "
+                    "Transfer Engine, required memory segments, or DFS storage might not be ready"
+                )
             raise RuntimeError(
                 f"[TP{self.local_rank}] Warmup put failed after {max_retries} attempts, "
                 "Transfer Engine might not be ready"
@@ -1118,6 +1245,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def _can_use_group_semantics(self) -> bool:
         return self._use_group_semantics
 
+    def _new_replicate_config(
+        self,
+        group_ids: Optional[List[str]] = None,
+        session_ids: Optional[List[str]] = None,
+    ):
+        """Build a request-scoped config without mutating ``self.config``."""
+        replicate_config = self._replicate_config_cls()
+        if self.replica_num != 1:
+            replicate_config.replica_num = self.replica_num
+        if self.dfs_replica_num != 0:
+            replicate_config.dfs_replica_num = self.dfs_replica_num
+        if group_ids is not None:
+            replicate_config.group_ids = list(group_ids)
+        if session_ids is not None:
+            replicate_config.session_ids = list(session_ids)
+        return replicate_config
+
     def _make_group_id(self, logical_key: str) -> str:
         return f"sglang-hicache:{logical_key}"
 
@@ -1135,6 +1279,35 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if group_ids is None:
             return None
         return [group_ids[i] for i in indices]
+
+    def describe_l3_pool(
+        self,
+        name: str,
+        source: str,
+        windows: Mapping[str, int],
+        *,
+        policy: PoolHitPolicy | None = None,
+        writers: Sequence[str | None] = (None,),
+    ) -> dict | None:
+        """Describe a pool using the keys written by the local or supplied ranks."""
+        if policy is None:
+            policy = (
+                PoolHitPolicy.TRAILING_PAGES
+                if source in windows
+                else PoolHitPolicy.ALL_PAGES
+            )
+        transfer = PoolTransfer(name=name)
+        suffixes = []
+        for writer in writers:
+            keys, _ = self._get_hybrid_page_component_keys([""], transfer, writer)
+            suffixes.extend(keys)
+        entry = {"pool": str(name), "suffixes": suffixes, "hit_policy": policy.value}
+        if policy == PoolHitPolicy.TRAILING_PAGES:
+            window = windows.get(source)
+            if window is None or window <= 0:
+                return None
+            entry["trailing_pages"] = window
+        return entry
 
     def describe_l3_object_layout(
         self,
@@ -1206,33 +1379,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if pool_name == PoolName.KV and kv_described:
                 continue
             spec = specs.get(pool_name)
-            policy = (
-                spec.hit_policy
-                if spec is not None
-                else (
-                    PoolHitPolicy.TRAILING_PAGES
-                    if pool_name in trailing_pages
-                    else PoolHitPolicy.ALL_PAGES
+            entry = self.describe_l3_pool(
+                pool_name,
+                spec.indices_from_pool if spec else pool_name,
+                trailing_pages,
+                policy=spec.hit_policy if spec else None,
+            )
+            if entry is None:
+                return disabled_l3_layout(
+                    f"Unknown or non-positive trailing-page window for pool {pool_name}",
+                    backend="mooncake",
+                    page_size=page_size,
                 )
-            )
-            suffixes, _ = self._get_hybrid_page_component_keys(
-                [""], PoolTransfer(name=pool_name)
-            )
-            entry = {
-                "pool": str(pool_name),
-                "suffixes": suffixes,
-                "hit_policy": policy.value,
-            }
-            if policy == PoolHitPolicy.TRAILING_PAGES:
-                source = spec.indices_from_pool if spec is not None else pool_name
-                window = trailing_pages.get(source)
-                if window is None or window <= 0:
-                    return disabled_l3_layout(
-                        f"Unknown or non-positive trailing-page window for pool {pool_name}",
-                        backend="mooncake",
-                        page_size=page_size,
-                    )
-                entry["trailing_pages"] = window
             pools.append(entry)
         draft_pool = self.registered_pools.get(PoolName.DRAFT)
         draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
@@ -1415,8 +1573,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
-        *,
-        exist_options=None,
     ) -> PoolTransferResult:
         probe = probe and self.use_probe_key
         if self.mem_pool_host.kv_buffer is None:
@@ -1448,12 +1604,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             prepared.append((transfer, key_multiplier, start, len(all_component_keys)))
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            all_exists = (
-                self.store.batch_probe_key(all_component_keys)
-                if exist_options is not None and probe and all_component_keys
-                else self._batch_exist_pool_pages(
-                    all_component_keys, prepared, kv_pages, probe
-                )
+            all_exists = self._batch_exist_pool_pages(
+                all_component_keys, prepared, kv_pages, probe
             )
         for transfer, key_multiplier, start, end in prepared:
             if not restorable:
@@ -1469,77 +1621,36 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 ]
             else:
                 page_exists = [False] * kv_pages
-            boundary = 0
-            pool_restorable = []
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = page_exists.index(False)
-                except ValueError:
-                    boundary = kv_pages
-                pool_restorable = list(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
-                # Compressed-block pools (DeepSeek-V4 C128) keep one key per
-                # block. Only endpoints of leading complete blocks are valid
-                # restore boundaries; the query span starts on a block boundary.
-                block = max(1, int(transfer.block_pages))
-                complete = 0
-                for idx in range(block - 1, kv_pages, block):
-                    if not page_exists[idx]:
-                        break
-                    complete += 1
-                boundary = complete * block
-                pool_restorable = list(range(block, boundary + 1, block))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                # A stop point works when the window ending there is complete,
-                # so scan every one instead of stopping at the longest.
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[transfer.name] = boundary
+            pool_restorable = restorable_prefixes(transfer, page_exists)
+            if pool_restorable:
+                hit_count[transfer.name] = pool_restorable[-1]
             pool_restorable_set = set(pool_restorable)
             restorable = [p for p in restorable if p in pool_restorable_set]
 
         final_pages = restorable[-1] if restorable else 0
-        if final_pages and (probe or exist_options is not None):
-            # Promotion follows the actual restore boundary. Candidate windows
-            # at earlier stop points were only needed to determine that boundary.
-            selected = []
-            for transfer, multiplier, start, _ in prepared:
+        if final_pages and probe:
+            window = []
+            for transfer, key_multiplier, start, _ in prepared:
                 if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                     first = max(0, final_pages - len(transfer.keys or ()))
-                elif exist_options is not None:
-                    first = 0
-                else:
-                    continue
-                selected.extend(
-                    all_component_keys[
-                        start + first * multiplier : start + final_pages * multiplier
-                    ]
-                )
-            if selected:
+                    stop = start + final_pages * key_multiplier
+                    window += all_component_keys[start + first * key_multiplier : stop]
+            if window:
                 with self.request_context(
                     **self._request_context_from_extra_info(extra_info)
                 ):
-                    leased = self._batch_exist(selected, exist_options=exist_options)
-                if exist_options is not None and (
-                    len(leased) != len(selected) or any(r != 1 for r in leased)
-                ):
-                    return PoolTransferResult(0, {}, [])
+                    leased = self._batch_exist(window)
                 # Evicted since the probe: look up again, leasing every page.
                 if any(r != 1 for r in leased):
                     return self.batch_exists_v2(
                         keys, pool_transfers, extra_info, probe=False
                     )
         return PoolTransferResult(final_pages, hit_count, restorable)
+
+    def attach_session_keys(self, session_id: str, keys: list[str]) -> int | None:
+        """Count successful associations, or report an incomplete batch reply."""
+        codes = self.store.attach_kv_session(session_id, keys)
+        return codes.count(0) if len(codes) == len(keys) else None
 
     def _batch_io_v2(
         self,
@@ -1629,6 +1740,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+            if session_id and self.session_membership:
+                # Shared hits skip put but still belong to this session.
+                keys = [key for key, code in zip(all_key_strs, io_results) if code == 0]
+                try:
+                    for start in range(0, len(keys), self.SESSION_BATCH_SIZE):
+                        batch = keys[start : start + self.SESSION_BATCH_SIZE]
+                        if self.attach_session_keys(session_id, batch) != len(batch):
+                            logger.warning(
+                                "Incomplete Mooncake KV session registration"
+                            )
+                except Exception:
+                    logger.warning(
+                        "Mooncake KV session registration failed", exc_info=True
+                    )
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
@@ -2157,27 +2282,35 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         group_ids: Optional[List[str]] = None,
         session_ids: Optional[List[str]] = None,
     ) -> List[int]:
-        config = None
+        request_group_ids = None
         if self._can_use_group_semantics() and group_ids is not None:
             if len(group_ids) != len(key_strs):
                 raise ValueError(
                     "Mooncake group_ids length must match key_strs length: "
                     f"{len(group_ids)} != {len(key_strs)}"
                 )
-            config = self._replicate_config_cls()
-            config.group_ids = group_ids
-        if session_ids is not None:
-            config = config or self._replicate_config_cls()
-            config.session_ids = session_ids
+            request_group_ids = group_ids
+
+        replicate_config = None
+        if (
+            self._use_custom_replica_config
+            or request_group_ids is not None
+            or session_ids is not None
+        ):
+            replicate_config = self._new_replicate_config(
+                group_ids=request_group_ids,
+                session_ids=session_ids,
+            )
 
         if self._uses_multi_buffer(buffer_ptrs):
-            config = config or self._replicate_config_cls()
+            if replicate_config is None:
+                replicate_config = self._new_replicate_config()
             return self.store.batch_put_from_multi_buffers(
-                key_strs, buffer_ptrs, buffer_sizes, config
+                key_strs, buffer_ptrs, buffer_sizes, replicate_config
             )
-        elif config is not None:
+        elif replicate_config is not None:
             return self.store.batch_put_from(
-                key_strs, buffer_ptrs, buffer_sizes, config
+                key_strs, buffer_ptrs, buffer_sizes, replicate_config
             )
         else:
             return self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
@@ -2191,12 +2324,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
-    def storage_memory_prefetch_options(self):
-        return self._storage_prefetch_options
-
-    def _batch_exist(self, key_strs: List[str], *, exist_options=None) -> List[int]:
-        if exist_options is not None:
-            return self.store.batch_is_exist(key_strs, options=exist_options)
+    def _batch_exist(self, key_strs: List[str]) -> List[int]:
         return self.store.batch_is_exist(key_strs)
 
     def _batch_exist_pool_pages(

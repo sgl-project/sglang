@@ -31,6 +31,10 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
 )
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    init_diffusion_tracing,
+    trace_req,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
@@ -42,10 +46,6 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
 )
 from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.server_warmup import (
-    run_sync_client_warmup,
-    should_run_explicit_client_warmup,
-)
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
     is_unrecoverable_device_error,
@@ -58,9 +58,9 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     log_batch_completion,
     log_generation_timer,
 )
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import (
-    init_diffusion_tracing,
-    trace_req,
+from sglang.multimodal_gen.runtime.warmup.server import (
+    run_sync_client_warmup,
+    should_run_explicit_client_warmup,
 )
 
 logger = init_logger(__name__)

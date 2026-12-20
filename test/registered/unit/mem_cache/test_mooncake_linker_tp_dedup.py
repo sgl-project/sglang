@@ -1,4 +1,6 @@
 import itertools
+import sys
+import time
 import unittest
 from collections import deque
 from queue import Queue
@@ -9,12 +11,15 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    DevicePoolEntry,
     _build_dsa_device_pool_group,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _storage_sharing,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.unified_cache.linker_hints import StorageHint
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -219,7 +224,139 @@ class TestOffloadAcks(CustomTestCase):
         linker.storage.batch_set_v2.assert_called_once_with([owned], None)
 
 
+class TestStorageHints(CustomTestCase):
+    def linker(self, *, prefetch, membership):
+        layout = {
+            "page_size": 16,
+            "key_prefix": "model_",
+            "pools": [
+                {"pool": "kv", "suffixes": ["_0", "_1"], "trailing_pages": 0},
+                {"pool": "swa", "suffixes": ["_swa"], "trailing_pages": 1},
+            ],
+        }
+        methods = ["batch_probe_key", "batch_is_exist"] if prefetch else []
+        if membership:
+            methods += [
+                "attach_kv_session",
+                "list_kv_session_keys",
+                "pin_kv_session",
+                "unpin_kv_session",
+                "close_kv_session",
+            ]
+        self.client = MagicMock(spec=methods)
+        storage = MooncakeStore.__new__(MooncakeStore)
+        storage.store = self.client
+        storage.config = SimpleNamespace(tenant_id="default")
+        storage.use_probe_key = storage.enable_ssd_prefetch = prefetch
+        storage.session_membership = membership
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.storage = storage
+        linker._hint_layout = layout
+        sdk = SimpleNamespace(ExistOptions=SimpleNamespace)
+        with patch.dict(sys.modules, {"mooncake.store": sdk}):
+            capabilities = linker.hint_capabilities()
+            self.actions = capabilities.actions
+        self.request = {
+            "id": "test",
+            "domain": {"windows": capabilities.windows},
+            "session_id": "s",
+            "pages": ["a" * 64, "b" * 64, "c" * 64],
+            "max_objects": 12,
+            "deadline_ms": time.time_ns() // 1_000_000 + 10000,
+        }
+        return linker
+
+    def test_prefetch_uses_the_last_complete_tp_and_swa_boundary(self):
+        linker = self.linker(prefetch=True, membership=False)
+        self.assertEqual(self.actions, ["prefetch"])
+        self.client.batch_probe_key.side_effect = [[1, 1, 1, 1, 1, 0], [0, 1, 1]]
+        self.client.batch_is_exist.return_value = [1] * 5
+        result = linker.handle_hint(StorageHint(**self.request, action="prefetch"))
+        self.assertEqual(result.submitted, 5)
+        call = self.client.batch_is_exist.call_args
+        first, second, _ = self.request["pages"]
+        self.assertEqual(
+            call.args[0],
+            [f"model_{page}_{rank}" for page in (first, second) for rank in range(2)]
+            + [f"model_{second}_swa"],
+        )
+        self.assertTrue(call.kwargs["options"].prefetch_to_memory)
+
+    def test_missing_first_page_stops_before_probing_other_pools(self):
+        linker = self.linker(prefetch=True, membership=False)
+        self.client.batch_probe_key.return_value = [0, 1, 1, 1, 1, 1]
+        result = linker.handle_hint(StorageHint(**self.request, action="prefetch"))
+        self.assertEqual(result.status, "missing")
+        self.client.batch_probe_key.assert_called_once()
+        self.client.batch_is_exist.assert_not_called()
+
+    def test_budget_preserves_whole_pages_and_attach_skips_probes(self):
+        linker = self.linker(prefetch=True, membership=True)
+        hint = StorageHint(**self.request, action="attach")
+        hint.max_objects = 2
+        self.assertEqual(linker.handle_hint(hint).code, "budget")
+        self.client.attach_kv_session.assert_not_called()
+        hint.max_objects = 8
+        self.client.attach_kv_session.return_value = [0] * 5
+        result = linker.handle_hint(hint)
+        self.assertEqual((result.status, result.submitted), ("partial", 5))
+        self.client.batch_probe_key.assert_not_called()
+        self.client.attach_kv_session.return_value = [0]
+        self.assertEqual(linker.handle_hint(hint).code, "incomplete_reply")
+
+    def test_session_pin_never_substitutes_for_ttl_pin(self):
+        linker = self.linker(prefetch=False, membership=True)
+        self.assertCountEqual(self.actions, ["attach", "session_pin", "unpin", "close"])
+        result = linker.handle_hint(StorageHint(**self.request, action="session_pin"))
+        self.assertEqual(result.status, "completed")
+        self.client.pin_kv_session.assert_called_once_with("s")
+
+    def test_session_prefetch_filters_other_layouts(self):
+        linker = self.linker(prefetch=True, membership=True)
+        key = "model_" + self.request["pages"][0] + "_0"
+        self.client.list_kv_session_keys.side_effect = [
+            SimpleNamespace(keys=["other_" + key], next_cursor="next"),
+            SimpleNamespace(keys=[key, key + "_extra"], next_cursor=""),
+        ]
+        self.client.batch_is_exist.return_value = [1]
+        result = linker.handle_hint(
+            StorageHint(**self.request, action="session_prefetch")
+        )
+        self.assertEqual(result.submitted, 1)
+        self.assertEqual(self.client.batch_is_exist.call_args.args[0], [key])
+
+
 class TestStorageSharing(CustomTestCase):
+    def test_hint_layout_includes_each_writer_once(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.pool_group = SimpleNamespace(rank_replicated=False)
+        linker.page_size = 16
+        linker.pools = {
+            name: MagicMock(
+                spec=DevicePoolEntry,
+                indices_from_pool=name,
+                tp_replicated=name == PoolName.KV,
+                dcp_sharded=False,
+            )
+            for name in (PoolName.KV, PoolName.SWA)
+        }
+        storage = linker.storage = MooncakeStore.__new__(MooncakeStore)
+        storage.registered_pools = linker.pools
+        storage.unified_suffixes = None
+        storage.config_prefix = "model"
+        params = SimpleNamespace(pp_size=2, attn_cp_rank=0, swa_retain_window=17)
+        layout = linker._build_hint_layout(params, 2)
+        self.assertEqual(layout["key_prefix"], "model_")
+        kv, swa = layout["pools"]
+        self.assertEqual(
+            kv["suffixes"], [f"_tpshared_v1_cp0_pp{stage}_k" for stage in range(2)]
+        )
+        self.assertEqual(
+            swa["suffixes"],
+            [f"_tp{rank}_cp0_pp{stage}_swa" for stage in range(2) for rank in range(2)],
+        )
+        self.assertEqual(swa["trailing_pages"], 2)
+
     def test_replicated_pools_share_one_key_and_one_writer(self):
         writers = {}
         for rank in range(8):

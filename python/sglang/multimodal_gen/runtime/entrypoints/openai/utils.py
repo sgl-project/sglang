@@ -23,10 +23,16 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.lora import normalize_request_lora
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    admit_structured_media,
+    record_server_upload,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import save_outputs
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import trace_req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
@@ -42,7 +48,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     log_batch_completion,
     log_generation_timer,
 )
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import trace_req
 from sglang.srt.multimodal.media_budget import charge_media_bytes
 from sglang.srt.multimodal.media_io import (
     approved_media_addresses,
@@ -560,6 +565,33 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
     _reject_remote_model_paths(kwargs)
     _validate_request_lora(kwargs.get("lora"), server_args)
     _validate_remote_media_paths(kwargs)
+    for field in (
+        *_MEDIA_URL_FIELDS,
+        "audio_path",
+        "pose_video_path",
+        "reference_images",
+    ):
+        if field in kwargs:
+            kwargs[field] = admit_media(kwargs[field])
+    conditions = kwargs.get("condition_inputs")
+    if isinstance(conditions, dict):
+        kwargs["condition_inputs"] = {
+            name: admit_media(value)
+            if name in ("camera_path", "intrinsics_path")
+            else value
+            for name, value in conditions.items()
+        }
+    for field, keys in (
+        ("reference_timeline", {"images"}),
+        ("conditions", {"uri"}),
+        (
+            "multiview",
+            {"vision", "control", "vision_path", "control_path", "condition_path"},
+        ),
+        ("lidar", {"control_path", "condition_path"}),
+    ):
+        if field in kwargs:
+            kwargs[field] = admit_structured_media(kwargs[field], keys)
     _validate_diffusers_kwargs(kwargs)
     _validate_request_profiling(kwargs)
     has_explicit_compression = kwargs.get("output_compression") is not None
@@ -633,6 +665,10 @@ def resolve_sampling_params_cls(server_args: Any) -> type[SamplingParams]:
             server_args.model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=getattr(server_args, "revision", None),
+            transformer_path=(getattr(server_args, "component_paths", None) or {}).get(
+                "transformer"
+            ),
         )
         if model_info is not None:
             sampling_params_cls = model_info.sampling_param_cls
@@ -667,7 +703,7 @@ async def save_image_to_path(
     )
     if input_path is None:
         input_path = await _save_upload_to_path(image, target_path)
-    return input_path
+    return record_server_upload(input_path)
 
 
 # Helpers

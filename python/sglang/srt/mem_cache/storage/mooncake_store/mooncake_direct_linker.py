@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
+import re
 import threading
 import time
 from collections.abc import Sequence
@@ -24,11 +27,19 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.unified_cache.linker_hints import (
+    HintCapabilities,
+    HintResult,
+    StorageHint,
+    restorable_prefixes,
+    select_hint_keys,
+)
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    LookupCoverage,
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import (
@@ -43,6 +54,11 @@ device_module = get_device_module()
 DEFAULT_LOAD_LAYER_GROUP = 8
 DEFAULT_LOAD_THREADS = 4
 MAX_RANGES_PER_READ = 4096
+_SESSION_CALLS = {
+    "session_pin": "pin_kv_session",
+    "unpin": "unpin_kv_session",
+    "close": "close_kv_session",
+}
 
 
 def _storage_suffix(
@@ -124,23 +140,7 @@ def _storage_sharing(
     return suffixes, offload_pools, tp_shared
 
 
-def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
-    num_pages = len(page_exists)
-    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-        boundary = page_exists.index(False) if False in page_exists else num_pages
-        return list(range(1, boundary + 1))
-    if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-        window = max(1, len(transfer.keys))
-        return [
-            prefix
-            for prefix in range(1, num_pages + 1)
-            if all(page_exists[max(0, prefix - window) : prefix])
-        ]
-    raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
-
-
 class MooncakeDirectLinker(UnifiedCacheLinker):
-    storage_backend = "mooncake"
     supports_batched_lookup = True
 
     def __init__(
@@ -173,15 +173,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tp_size = torch.distributed.get_world_size(group=tp_group)
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
-        self.storage_hint_owner = self.offload_owner
-        if self.storage_hint_owner:
-            self.storage_hint_page_bytes = {}
-            for pool in self.pools.values():
-                source = pool.indices_from_pool
-                size = sum(n for group in pool.buffer_meta for _, _, n in group)
-                self.storage_hint_page_bytes[source] = (
-                    self.storage_hint_page_bytes.get(source, 0) + size
-                )
         extra_config = deepcopy(extra_config or {})
         self.load_layer_group = max(
             1,
@@ -285,6 +276,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.uniform_attn_keys,
             )
 
+        self._hint_layout = None
+        if extra_config.get("session_hints"):
+            if (
+                params.attn_cp_size > 1
+                or get_parallel().attn_dcp_size > 1
+                or kv_sharded
+            ):
+                raise ValueError("session_hints requires unsharded CP and DCP")
+            if tp_rank == 0 and params.pp_rank == 0:
+                self._hint_layout = self._build_hint_layout(params, tp_size)
         self.register_buffers()
         self.mla_broadcaster = None
         self.tp_group = tp_group
@@ -315,7 +316,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object]
-            | tuple[Future[bool], list[PoolTransfer], object]
+            | tuple[Future[bool], list[PoolTransfer], object, int]
             | None
         ] = Queue()
         self.offload_queue: Queue[
@@ -323,6 +324,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.total_prefetch_tokens = 0
+        self.total_prefetch_busy_us = 0
+        self.total_prefetch_reqs = 0
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
@@ -346,6 +350,192 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+    def _build_hint_layout(self, params, tp_size):
+        """Use the same writer selection and physical keys as offload."""
+        replicated = self.pool_group.rank_replicated
+        writers = {name: [] for name in self.pools}
+        for stage in range(params.pp_size):
+            for rank in range(1 if replicated else tp_size):
+                topology = dict(
+                    rank_replicated=replicated,
+                    tp_rank=rank,
+                    attn_cp_rank=params.attn_cp_rank,
+                    pp_rank=stage,
+                )
+                suffixes, owners, _ = _storage_sharing(
+                    self.pools,
+                    **topology,
+                    tp_size=tp_size,
+                    offload_owner=True,
+                    dcp_size=1,
+                    dcp_rank=0,
+                )
+                default_suffix = _storage_suffix(**topology)
+                for name in owners:
+                    writers[name].append(suffixes.get(name, default_suffix))
+
+        windows = {PoolName.MAMBA: 1}
+        if any(pool.indices_from_pool == PoolName.SWA for pool in self.pools.values()):
+            windows[PoolName.SWA] = math.ceil(params.swa_retain_window / self.page_size)
+        pools = []
+        for name in sorted(writers):
+            entry = self.storage.describe_l3_pool(
+                name, self.pools[name].indices_from_pool, windows, writers=writers[name]
+            )
+            if not entry or not entry["suffixes"]:
+                raise ValueError(f"Invalid session hint layout for pool {name}")
+            # Hint layouts encode ALL_PAGES as a zero window.
+            entry.pop("hit_policy")
+            entry.setdefault("trailing_pages", 0)
+            pools.append(entry)
+        if not pools:
+            raise ValueError("Session hints require storage pools")
+        return dict(
+            page_size=self.page_size,
+            key_prefix=self.storage._tag_keys([""])[0],
+            pools=pools,
+        )
+
+    def hint_capabilities(self) -> HintCapabilities | None:
+        layout = self._hint_layout
+        if layout is None:
+            return None
+        client = self.storage.store
+        actions, tiers = [], {}
+        if self.storage.enable_ssd_prefetch:
+            from mooncake.store import ExistOptions
+
+            self._hint_options = ExistOptions()
+            self._hint_options.prefetch_to_memory = True
+            tiers.update(source="storage_ssd", destination="storage_dram")
+            if getattr(self.storage, "use_probe_key", True) and hasattr(
+                client, "batch_probe_key"
+            ):
+                actions.append("prefetch")
+            if hasattr(client, "list_kv_session_keys"):
+                actions.append("session_prefetch")
+        if self.storage.session_membership:
+            actions.append("attach")
+            if all(hasattr(client, method) for method in _SESSION_CALLS.values()):
+                actions.extend(_SESSION_CALLS)
+                tiers.update(location="storage", protection="eviction_priority")
+        return HintCapabilities(
+            backend="mooncake",
+            tenant=self.storage.config.tenant_id,
+            layout_id=hashlib.sha256(
+                json.dumps(layout, sort_keys=True).encode()
+            ).hexdigest(),
+            page_size=layout["page_size"],
+            windows={pool["pool"]: pool["trailing_pages"] for pool in layout["pools"]},
+            actions=actions,
+            tiers=tiers,
+        )
+
+    def handle_hint(self, hint: StorageHint) -> HintResult:
+        client = self.storage.store
+        try:
+            if method := _SESSION_CALLS.get(hint.action):
+                getattr(client, method)(hint.session_id)
+                return HintResult("completed")
+            if hint.action == "session_prefetch":
+                keys, truncated = self._session_keys(hint)
+            elif hint.action in ("prefetch", "attach"):
+                keys, truncated = self._prefix_keys(hint)
+            else:
+                return HintResult("unsupported")
+        except RuntimeError as error:
+            if str(error) == "SESSION_NOT_FOUND":
+                return HintResult("missing", "session_missing")
+            raise
+        if not keys:
+            if truncated:
+                return HintResult("deferred", "expired" if hint.expired() else "budget")
+            return HintResult("missing")
+
+        attach = hint.action == "attach"
+        submitted = 0
+        batch_size = self.storage.SESSION_BATCH_SIZE
+        for start in range(0, len(keys), batch_size):
+            if hint.expired():
+                return HintResult(
+                    "partial" if start else "deferred", "expired", submitted
+                )
+            batch = keys[start : start + batch_size]
+            if attach:
+                attached = self.storage.attach_session_keys(hint.session_id, batch)
+                if attached is None:
+                    return HintResult("unknown", "incomplete_reply")
+                submitted += attached
+            else:
+                results = client.batch_is_exist(batch, options=self._hint_options)
+                if len(results) != len(batch):
+                    return HintResult("unknown", "incomplete_reply")
+                if any(code not in (0, 1) for code in results):
+                    return HintResult("unknown", "lookup_failed")
+                submitted += results.count(1)
+        # A successful existence probe requests promotion without confirming residency.
+        status = "completed" if attach else "submitted"
+        if not submitted:
+            status = "failed" if attach else "missing"
+        elif truncated or submitted != len(keys):
+            status = "partial"
+        return HintResult(status, submitted=submitted, missing=len(keys) - submitted)
+
+    def _session_keys(self, hint: StorageHint) -> tuple[list[str], bool]:
+        prefix = self._hint_layout["key_prefix"]
+        pools = self._hint_layout["pools"]
+        suffixes = {suffix for pool in pools for suffix in pool["suffixes"]}
+        cursor, remaining = "", hint.max_objects
+        keys = []
+        while remaining > 0:
+            if hint.expired():
+                return [], True
+            page = self.storage.store.list_kv_session_keys(
+                hint.session_id, cursor, min(remaining, self.storage.SESSION_BATCH_SIZE)
+            )
+            remaining -= len(page.keys)
+            for key in page.keys:
+                digest = key[len(prefix) : len(prefix) + 64]
+                if (
+                    key.startswith(prefix)
+                    and re.fullmatch("[0-9a-f]{64}", digest)
+                    and key[len(prefix) + 64 :] in suffixes
+                ):
+                    keys.append(key)
+            if not page.next_cursor:
+                return keys, False
+            if not page.keys or page.next_cursor <= cursor:
+                raise ValueError("Invalid Mooncake session cursor")
+            cursor = page.next_cursor
+        return keys, True
+
+    def _prefix_keys(self, hint: StorageHint) -> tuple[list[str], bool]:
+        prefix = self._hint_layout["key_prefix"]
+        suffixes = {
+            pool["pool"]: pool["suffixes"] for pool in self._hint_layout["pools"]
+        }
+        widths = {name: len(parts) for name, parts in suffixes.items()}
+
+        def build_keys(name, pages):
+            return [
+                prefix + digest + suffix
+                for digest in pages
+                for suffix in suffixes[name]
+            ]
+
+        # Probe every writer without leasing speculative pages. Attach can
+        # register existing keys directly and returns a status for each key.
+        probe = (
+            self.storage.store.batch_probe_key if hint.action == "prefetch" else None
+        )
+        return select_hint_keys(
+            hint,
+            widths,
+            build_keys,
+            probe=probe,
+            batch_size=self.storage.SESSION_BATCH_SIZE,
+        )
 
     def register_buffers(self) -> None:
         seen = set()
@@ -435,7 +625,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     result == 1 for result in exists[start : start + num_pages]
                 ]
                 restorable.intersection_update(
-                    _restorable_prefixes(transfer, page_exists)
+                    restorable_prefixes(transfer, page_exists)
                 )
             results[index] = sorted(restorable)
             self._record_lookup(requests[index][0], results[index])
@@ -456,28 +646,49 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self._record_lookup(rid, restorable)
         return restorable
 
-    def supports_storage_memory_prefetch(self) -> bool:
-        return self.storage.storage_memory_prefetch_options() is not None
-
-    def prefetch_to_storage_memory(
-        self, transfers: list[PoolTransfer]
-    ) -> list[int] | None:
-        options = self.storage.storage_memory_prefetch_options()
-        if options is None:
-            return None
-        expanded = self.pool_group.resolve_transfers(transfers)
-        if not expanded:
-            return []
-        kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
-        result = self.storage.batch_exists_v2(
-            list(kv.keys), expanded, exist_options=options
+    def lookup_coverage(
+        self,
+        transfers: list[PoolTransfer],
+        hashes: list[str],
+        rid: str = "",
+    ) -> LookupCoverage:
+        children = self.pool_group.resolve_transfers(transfers, allow_partial=True)
+        keys, pools = [], []
+        for child in children:
+            object_keys, width = self.storage._get_hybrid_page_component_keys(
+                hashes, child
+            )
+            pools.append((child, len(keys), width))
+            keys.extend(self.storage._tag_keys(object_keys))
+        exists = self.storage._batch_exist(keys) if keys else []
+        prefix_lengths = range(1, len(hashes) + 1)
+        available = set(prefix_lengths) if pools else set()
+        valid_ends = available.copy()
+        for child, offset, width in pools:
+            pages = {
+                page + 1
+                for page in range(len(hashes))
+                if all(
+                    exists[offset + page * width + part] == 1 for part in range(width)
+                )
+            }
+            if child.hit_policy == PoolHitPolicy.ALL_PAGES:
+                available &= pages
+            elif child.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                trailing = len(child.keys)
+                run = 0
+                for page in prefix_lengths:
+                    run = run + 1 if page in pages else 0
+                    if run < min(page, trailing):
+                        valid_ends.discard(page)
+            else:
+                raise ValueError(
+                    f"Unsupported mixed prefetch policy: {child.hit_policy}"
+                )
+        return LookupCoverage(
+            available_pages=sorted(available),
+            valid_end_pages=sorted(available & valid_ends),
         )
-        pages = result.restorable_prefix_pages or []
-        # TP intersects the reported endpoints. Earlier candidates can need
-        # different window keys, which were probed but never promoted.
-        if any(t.hit_policy == PoolHitPolicy.TRAILING_PAGES for t in expanded):
-            return pages[-1:]
-        return pages
 
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]
@@ -510,10 +721,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         if not expanded:
             return None
+        kv_tokens = sum(
+            len(t.keys) * self.page_size for t in transfers if t.name == PoolName.KV
+        )
         self.freeze_gc_once()
         ready = self.record_transfer_ready()
         future = Future()
-        self.load_queue.put((future, expanded, ready))
+        self.load_queue.put((future, expanded, ready, kv_tokens))
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
@@ -642,14 +856,23 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             try:
                 if task is None:
                     return
-                completion, pending, ready = task
+                completion, pending, ready = task[:3]
                 prefetch = isinstance(completion, Future)
                 if prefetch and not completion.set_running_or_notify_cancel():
                     continue
                 try:
                     if prefetch:
                         ready.synchronize()
-                        completion.set_result(self.load_all_layers(pending))
+                        t0 = time.perf_counter()
+                        ok = self.load_all_layers(pending)
+                        kv_tokens = task[3]
+                        if ok and kv_tokens > 0:
+                            self.total_prefetch_tokens += kv_tokens
+                            self.total_prefetch_busy_us += max(
+                                1, int((time.perf_counter() - t0) * 1e6)
+                            )
+                            self.total_prefetch_reqs += 1
+                        completion.set_result(ok)
                     else:
                         self.load_layer_wise(completion, list(pending.values()), ready)
                 except BaseException as error:
@@ -1025,6 +1248,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.layer_done_counter.reset()
 
     def close(self) -> None:
+        super().close()
         self.reset()
         if self.lookup_thread is not None:
             self.lookup_queue.put(None)

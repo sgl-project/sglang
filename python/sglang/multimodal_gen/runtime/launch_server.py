@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.observability.metrics import (
     configure_metrics,
     start_role_metrics_server,
 )
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    init_diffusion_tracing,
+)
 from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.server_args import (
@@ -41,7 +44,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import configure_logger, 
 from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import init_diffusion_tracing
 from sglang.srt.utils.numa_utils import spawn_on_gpu_numa_node
 
 _SCHEDULER_SHUTDOWN_TIMEOUT_MS = 5000
@@ -358,7 +360,8 @@ def launch_pool_disagg_server(
         num_decoders,
     )
 
-    host = server_args.host or "127.0.0.1"
+    # All role processes run on this machine, regardless of the HTTP host.
+    host = "127.0.0.1"
 
     def find_port(start):
         return _find_available_port(start)
@@ -453,7 +456,7 @@ def launch_pool_disagg_server(
         logger.info("All pool role instances ready")
 
         # Start DiffusionServer
-        frontend_endpoint = f"tcp://{host}:{server_args.scheduler_port}"
+        frontend_endpoint = server_args.scheduler_endpoint
 
         diffusion_server = DiffusionServer(
             sampling_params_cls=resolve_sampling_params_cls(server_args),
@@ -650,7 +653,7 @@ def launch_disagg_role(server_args: ServerArgs):
     """Launch a standalone disaggregated role instance (--disagg-role encoder/denoising/decoder).
 
     The instance:
-    1. Binds its work PULL socket on tcp://0.0.0.0:{scheduler_port}
+    1. Binds its work PULL socket on the configured P2P address and scheduler port
     2. Connects its result PUSH socket to the DiffusionServer head node
        (derived from --disagg-server-addr + role offset)
     3. Spawns GPU worker processes for the assigned role.
