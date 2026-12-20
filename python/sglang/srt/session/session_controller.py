@@ -41,10 +41,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
-    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
-    CudaIpcTensorTransportProxy,
 )
-from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -61,62 +58,98 @@ MAX_FORKABLE_TURNS = 1024
 MAX_STREAMING_SESSION_MM_FEATURE_BYTES = 32 * 1024 * 1024
 
 
-def _materialize_proxy_to_host(
-    item, proxy: CudaIpcTensorTransportProxy
-) -> torch.Tensor:
-    device_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
-    consumer_count = item._resolve_transport_consumer_count(proxy, 1)
-    if isinstance(proxy, CudaVmmTensorTransportProxy):
-        tensor = proxy.reconstruct_on_target_device(
-            device_idx,
-            consumer_count=consumer_count,
-            to_host=True,
+_VIEW_COMPACTION_SLACK_BYTES = 64
+
+
+def _compact_oversized_mm_views(
+    mm_items,
+    start_idx: int,
+    *,
+    committed_prefix_len: int,
+    only_from_idx: int,
+) -> None:
+    # fast path: skip historical storage scan when no newly eligible item has
+    # a CPU tensor whose backing storage exceeds its own logical size
+    has_candidate = False
+    for idx in range(max(start_idx, only_from_idx), len(mm_items)):
+        item = mm_items[idx]
+        if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+            continue
+        feat = item.feature
+        if (
+            isinstance(feat, torch.Tensor)
+            and feat.is_cpu
+            and feat.untyped_storage().nbytes() - feat.nbytes
+            > _VIEW_COMPACTION_SLACK_BYTES
+        ):
+            has_candidate = True
+            break
+        emb = item.precomputed_embeddings
+        if (
+            isinstance(emb, torch.Tensor)
+            and emb.is_cpu
+            and emb.untyped_storage().nbytes() - emb.nbytes
+            > _VIEW_COMPACTION_SLACK_BYTES
+        ):
+            has_candidate = True
+            break
+    if not has_candidate:
+        return
+
+    # sum logical bytes of every live CPU tensor per underlying storage so we
+    # only detach narrow views that pin bytes belonging to evicted siblings or
+    # other requests (e.g. packed host offloads)
+    storage_live_nbytes: dict = {}
+    feature_candidates = []
+    embedding_candidates = []
+    for idx in range(start_idx, len(mm_items)):
+        item = mm_items[idx]
+        if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+            continue
+        is_eligible = (
+            idx >= only_from_idx
+            and bool(item.offsets)
+            and max(stop for _, stop in item.offsets) < committed_prefix_len
         )
-        if torch.cuda.is_available():
-            torch.cuda.current_stream(device_idx).synchronize()
-        return tensor
-    if consumer_count == 1:
-        tensor = proxy.reconstruct_on_target_device(device_idx)
-    else:
-        tensor = proxy.reconstruct_on_target_device(
-            device_idx, consumer_count=consumer_count
-        )
-    if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
-        return tensor.to("cpu", copy=True)
-    return tensor
+        feat = item.feature
+        if isinstance(feat, torch.Tensor) and feat.is_cpu:
+            key = (feat.device, feat.untyped_storage().data_ptr())
+            storage_live_nbytes[key] = storage_live_nbytes.get(key, 0) + feat.nbytes
+            if (
+                is_eligible
+                and feat.untyped_storage().nbytes() - feat.nbytes
+                > _VIEW_COMPACTION_SLACK_BYTES
+            ):
+                feature_candidates.append((item, feat, key))
+        emb = item.precomputed_embeddings
+        if isinstance(emb, torch.Tensor) and emb.is_cpu:
+            key = (emb.device, emb.untyped_storage().data_ptr())
+            storage_live_nbytes[key] = storage_live_nbytes.get(key, 0) + emb.nbytes
+            if (
+                is_eligible
+                and emb.untyped_storage().nbytes() - emb.nbytes
+                > _VIEW_COMPACTION_SLACK_BYTES
+            ):
+                embedding_candidates.append((item, emb, key))
 
-
-def _release_committed_pool_leases(item) -> None:
-    # free local pool leases and unconsumed transport proxies on retained
-    # committed items without marking the item evicted, so TP ranks and PP
-    # stages stay aligned strictly on the arrival byte budget
-    if item.get_embedding_pool_lease() is not None:
-        precomputed = item.precomputed_embeddings
-        if isinstance(precomputed, torch.Tensor):
-            # synchronous copy so the pool slot is freed only after bytes leave it
-            item.precomputed_embeddings = precomputed.to("cpu", copy=True)
-        item.keep_device_embedding = False
-        item.clear_embedding_pool_lease()
-
-    retained_proxy = item.model_specific_data.pop(
-        RETAINED_CUDA_IPC_FEATURE_PROXY_KEY, None
-    )
-    if isinstance(retained_proxy, CudaIpcTensorTransportProxy):
+    for item, feat, key in feature_candidates:
+        if (
+            feat.untyped_storage().nbytes() - storage_live_nbytes[key]
+            <= _VIEW_COMPACTION_SLACK_BYTES
+        ):
+            continue
         copy_event = item.model_specific_data.pop(CUDA_IPC_FEATURE_COPY_EVENT_KEY, None)
         if copy_event is not None and not copy_event.query():
             copy_event.synchronize()
-        count = item._resolve_transport_consumer_count(retained_proxy, 1)
-        retained_proxy.release_without_reconstruction(count)
+        item.feature = feat.clone()
 
-    if isinstance(item.feature, CudaIpcTensorTransportProxy):
-        item.feature = _materialize_proxy_to_host(item, item.feature)
-    if isinstance(item.precomputed_embeddings, CudaIpcTensorTransportProxy):
-        item.precomputed_embeddings = _materialize_proxy_to_host(
-            item, item.precomputed_embeddings
-        )
-    for key, value in list(item.model_specific_data.items()):
-        if isinstance(value, CudaIpcTensorTransportProxy):
-            item.model_specific_data[key] = _materialize_proxy_to_host(item, value)
+    for item, emb, key in embedding_candidates:
+        if (
+            emb.untyped_storage().nbytes() - storage_live_nbytes[key]
+            <= _VIEW_COMPACTION_SLACK_BYTES
+        ):
+            continue
+        item.precomputed_embeddings = emb.clone()
 
 
 def _ensure_mm_items_accounted(mm_items, start_idx: int) -> None:
@@ -202,6 +235,9 @@ class Session:
         # feature payload was evicted, plus FIFO scan cursor for O(retained) work
         self._released_mm_before_pos: int = 0
         self._next_unreleased_mm_idx: int = 0
+        self._last_checked_mm_len: int = 0
+        self._last_checked_mm_cap: int = max_retained_mm_feature_bytes
+        self._has_uncommitted_mm_items: bool = False
         self._slot_dropped_after_mm_release: bool = False
 
     def is_timed_out(self) -> bool:
@@ -756,9 +792,9 @@ class Session:
         """Evict committed historical media payloads above this session's byte cap.
 
         Only items strictly before ``committed_prefix_len`` (guaranteed to stay
-        in session-owned KV on the next turn) are eligible. Retained committed
-        items still release local transport proxies and embedding-pool leases
-        into owned host buffers without marking the item evicted.
+        in session-owned KV on the next turn) are eligible. Surviving narrow
+        CPU views that pin evicted siblings or cross-request packed buffers are
+        detached into exact-sized copies so retained memory matches the cap.
         """
         if (
             not self.streaming
@@ -778,6 +814,15 @@ class Session:
             return 0
 
         mm_items = mm_inputs.mm_items
+        if (
+            len(mm_items) == self._last_checked_mm_len
+            and self.max_retained_mm_feature_bytes == self._last_checked_mm_cap
+            and not self._has_uncommitted_mm_items
+        ):
+            return 0
+
+        prev_checked_mm_len = self._last_checked_mm_len
+        prev_has_uncommitted = self._has_uncommitted_mm_items
         released = 0
 
         def _is_released(item) -> bool:
@@ -813,17 +858,28 @@ class Session:
 
             _advance_cursor()
 
-        # release local pool leases / unconsumed transport proxies on retained
-        # committed items so shared pools never fill up while keeping items
-        # under budget forkable and consistent across TP ranks / PP stages
-        for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
-            item = mm_items[idx]
-            if _is_released(item) or not item.offsets:
-                continue
-            item_end = max(stop for _, stop in item.offsets)
-            if item_end >= committed_prefix_len:
-                continue
-            _release_committed_pool_leases(item)
+        # detach surviving CPU narrow views that still pin an evicted sibling
+        # or cross-request packed offload; skip already-inspected items unless
+        # an eviction or newly committed prefix changed storage ownership
+        _compact_oversized_mm_views(
+            mm_items,
+            self._next_unreleased_mm_idx,
+            committed_prefix_len=committed_prefix_len,
+            only_from_idx=(
+                self._next_unreleased_mm_idx
+                if released > 0 or prev_has_uncommitted
+                else prev_checked_mm_len
+            ),
+        )
+
+        self._last_checked_mm_len = len(mm_items)
+        self._last_checked_mm_cap = self.max_retained_mm_feature_bytes
+        self._has_uncommitted_mm_items = any(
+            not _is_released(mm_items[idx])
+            and bool(mm_items[idx].offsets)
+            and max(stop for _, stop in mm_items[idx].offsets) >= committed_prefix_len
+            for idx in range(self._next_unreleased_mm_idx, len(mm_items))
+        )
 
         if self._released_mm_before_pos > mm_inputs.released_mm_before_pos:
             mm_inputs.released_mm_before_pos = self._released_mm_before_pos

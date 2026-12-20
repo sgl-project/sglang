@@ -113,13 +113,32 @@ def is_evictable_model_specific_entry(key: str, value: Any) -> bool:
     return tensor_like_nbytes(value, set()) >= _EVICTABLE_MODEL_SPECIFIC_MIN_BYTES
 
 
+def filter_identity_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
+    """Exclude session-internal accounting keys from multimodal identity hashes."""
+    if any(k in metadata for k in _SESSION_MM_INTERNAL_KEYS):
+        return {k: v for k, v in metadata.items() if k not in _SESSION_MM_INTERNAL_KEYS}
+    return metadata
+
+
+def _logical_tensor_nbytes(value: Any, seen_storages: set) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, torch.Tensor):
+        return int(value.nbytes)
+    if isinstance(value, (list, tuple)):
+        return sum(_logical_tensor_nbytes(elem, seen_storages) for elem in value)
+    return tensor_like_nbytes(value, seen_storages)
+
+
 def mm_item_payload_nbytes(
     item: MultimodalDataItem, seen_storages: Optional[set] = None
 ) -> int:
     if seen_storages is None:
         seen_storages = set()
     total = tensor_like_nbytes(item.feature, seen_storages)
-    total += tensor_like_nbytes(item.precomputed_embeddings, seen_storages)
+    # charge logical embedding bytes so EmbeddingPool views and unpooled
+    # fallback tensors produce identical accounting across TP ranks
+    total += _logical_tensor_nbytes(item.precomputed_embeddings, seen_storages)
     for key, value in item.model_specific_data.items():
         if is_evictable_model_specific_entry(key, value):
             total += tensor_like_nbytes(value, seen_storages)
@@ -342,11 +361,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             resolve_multimodal_item_identity,
         )
 
-        metadata = self.model_specific_data
-        if any(k in metadata for k in _SESSION_MM_INTERNAL_KEYS):
-            metadata = {
-                k: v for k, v in metadata.items() if k not in _SESSION_MM_INTERNAL_KEYS
-            }
+        metadata = filter_identity_metadata(self.model_specific_data)
         return resolve_multimodal_item_identity(
             existing_hash=hash_hint,
             feature=self.feature,

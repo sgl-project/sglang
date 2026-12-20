@@ -21,6 +21,7 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
+    filter_identity_metadata,
     stamp_mm_item_accounting,
 )
 from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
@@ -135,7 +136,7 @@ class ReceiveFeatureBudget:
                         ),
                         modality=item.modality.name,
                         input_format=item.format.name,
-                        metadata=item.model_specific_data,
+                        metadata=filter_identity_metadata(item.model_specific_data),
                         namespace=item.processor_fingerprint,
                     )
                 )
