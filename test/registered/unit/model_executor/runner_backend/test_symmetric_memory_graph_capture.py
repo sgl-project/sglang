@@ -186,6 +186,9 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                     replay_session=contextlib.nullcontext,
                     begin_cuda_graph_capture=mock.Mock(),
                     end_cuda_graph_capture=mock.Mock(),
+                    # A session that ends with no graph calls cleanup().
+                    _graphs={},
+                    cleanup=mock.Mock(),
                 )
                 with contextlib.ExitStack() as stack:
                     routing = stack.enter_context(

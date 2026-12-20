@@ -51,6 +51,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    release_global_graph_memory_pool,
     sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -182,7 +183,9 @@ class FullCudaGraphBackend(BaseGraphBackend):
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
-            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
+            self._pool = get_or_create_global_graph_memory_pool(
+                self._device_module, holder=self
+            )
         set_use_dedicated_symmetric_memory_graph_pool(
             self._use_symmetric_memory_graph_pool
         )
@@ -194,6 +197,9 @@ class FullCudaGraphBackend(BaseGraphBackend):
             set_graph_pool_id(None)
             set_use_dedicated_symmetric_memory_graph_pool(False)
             self._capture_stream = None
+            # A failed first warmup leaves no graph keeping the pool alive.
+            if not self._graphs:
+                self.cleanup()
 
     def capture_one(
         self,
@@ -354,4 +360,5 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._outputs.clear()
         self._capture_inputs.clear()
         self._output_buffer = None
+        release_global_graph_memory_pool(self._pool, holder=self)
         self._pool = None
