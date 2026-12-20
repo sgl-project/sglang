@@ -46,7 +46,20 @@ _FP4_WIRE_QUANTS = frozenset(
 
 
 class MoeCapacityBudget(msgspec.Struct, frozen=True, kw_only=True):
-    """Per-rank MoE token ceiling, buffer footprint, and capacity diagnostics."""
+    """Per-rank MoE token ceiling, buffer footprint, and capacity diagnostics.
+
+    Distinguishes:
+    - ``resident_comm_slab_bytes``: static communication pool allocated at init
+      (independent of current batch size ``M``).
+    - ``active_dispatch_buffer_bytes``: per-batch dispatch/receive buffers live
+      during MoE execution.
+    - ``estimated_activation_workspace_bytes``: tensor-lifetime peak activation
+      workspace for the resolved runner (Triton / DeepGEMM) over the actual
+      number of allocated rows ``runner_input_rows``.
+    - ``estimated_peak_workspace_upper_bound_bytes``: conservative OOM-admission
+      upper bound including worst-case TMA padding, out-of-place outputs,
+      CUDA-graph non-disposal, and caching-allocator headroom.
+    """
 
     a2a_backend: str
     ep_size: int
@@ -55,6 +68,12 @@ class MoeCapacityBudget(msgspec.Struct, frozen=True, kw_only=True):
     estimated_dispatch_buffer_bytes: int
     estimated_activation_workspace_bytes: int
     estimated_total_moe_workspace_bytes: int
+    resident_comm_slab_bytes: int = 0
+    active_dispatch_buffer_bytes: int = 0
+    runner_input_rows: int = 0
+    comm_chunks_per_dispatch: int = 1
+    runner_backend: str = "triton"
+    estimated_peak_workspace_upper_bound_bytes: int = 0
     warnings: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
 
@@ -90,15 +109,180 @@ def _prefill_chunk_ceiling(launch: MoeLaunch) -> int:
     return max(0, ceiling, launch.prefill_cuda_graph_max_bs or 0)
 
 
+def _is_block128_fp8(model_facts: MoeModelFacts) -> bool:
+    return (
+        model_facts.quantization in ("fp8", "w8a8_fp8")
+        and model_facts.fp8_block_shape == (128, 128)
+        and model_facts.hidden_size % _SYMM_EP_FP8_GROUP_SIZE == 0
+    )
+
+
+def _is_any_fp8(model_facts: MoeModelFacts) -> bool:
+    return model_facts.quantization in _FP8_WIRE_QUANTS
+
+
+def _compact_all_tokens(num_assignments: int, num_experts: int, block_e: int = 128) -> int:
+    """Exact mirror of ``deep_gemm._get_compact_all_tokens``."""
+    if num_assignments <= 0:
+        return 0
+    max_nonempty = min(num_assignments, num_experts)
+    return block_e * (max_nonempty + (num_assignments - max_nonempty) // block_e)
+
+
+def _estimate_triton_activation_bytes(
+    *,
+    runner_input_rows: int,
+    model_facts: MoeModelFacts,
+    ep_size: int,
+    moe_tp_size: int,
+    has_pre_quant_a1: bool,
+    block_size_m: int = 64,
+    include_out_buffer: bool = True,
+) -> int:
+    """Tensor-lifetime peak activation workspace for Triton ``_fused_moe_kernel_sequence``.
+
+    Matches ``fused_moe.py`` lines 666-1083:
+    - Stage 1 (GEMM1 -> SwiGLU): ``intermediate_cache1 [total_tokens, gate_up]``
+      overlaps with ``intermediate_cache2 [total_tokens, I]`` (or with temp
+      ``a1_q/a1_scale`` when activations are quantized inside GEMM1).
+    - Stage 2 (GEMM2 -> Combine): ``intermediate_cache1`` is deleted before
+      ``intermediate_cache3 [runner_input_rows, K, H]`` is allocated;
+      ``intermediate_cache2``, optional FP8 ``a2_q/a2_scale``, and
+      ``intermediate_cache3`` are simultaneously live.
+    """
+    if runner_input_rows <= 0:
+        return 0
+    top_k = model_facts.top_k
+    hidden = model_facts.hidden_size
+    dtype_bytes = model_facts.dtype_bytes
+    local_inter = max(1, model_facts.moe_intermediate_size // max(1, moe_tp_size))
+    gate_up = 2 * local_inter if model_facts.is_gated else local_inter
+    e_local = max(
+        1,
+        math.ceil(
+            (model_facts.num_experts + model_facts.num_redundant_experts)
+            / max(1, ep_size)
+        ),
+    )
+
+    raw_slots = runner_input_rows * top_k
+    tma_pad_tokens = min(raw_slots, e_local + 1) * max(0, block_size_m - 1)
+    total_tokens = raw_slots + tma_pad_tokens
+
+    # moe_align_block_size metadata: sorted_token_ids + expert_ids.
+    align_meta = (total_tokens + (e_local + 1) * block_size_m) * 4 + 256
+    out_bytes = runner_input_rows * hidden * dtype_bytes if include_out_buffer else 0
+
+    is_fp8 = _is_any_fp8(model_facts)
+    a1_quant_temp = 0
+    a2_quant_temp = 0
+    if is_fp8:
+        block_k = (
+            model_facts.fp8_block_shape[1]
+            if model_facts.fp8_block_shape is not None
+            else 128
+        )
+        if not has_pre_quant_a1:
+            a1_quant_temp = runner_input_rows * (
+                hidden + math.ceil(hidden / block_k) * 4
+            )
+        a2_quant_temp = total_tokens * (
+            local_inter + math.ceil(local_inter / block_k) * 4
+        )
+
+    cache1 = total_tokens * gate_up * dtype_bytes
+    cache2 = total_tokens * local_inter * dtype_bytes
+    cache3 = raw_slots * hidden * dtype_bytes
+
+    stage1_peak = max(cache1 + a1_quant_temp, cache1 + cache2)
+    stage2_peak = cache2 + a2_quant_temp + cache3
+    return align_meta + out_bytes + max(stage1_peak, stage2_peak)
+
+
+def _estimate_deepgemm_activation_bytes(
+    *,
+    runner_input_rows: int,
+    effective_assignments: int,
+    model_facts: MoeModelFacts,
+    platform_facts: MoePlatformFacts,
+    ep_size: int,
+    moe_tp_size: int,
+    is_cuda_graph: bool,
+    use_masked_layout: bool = False,
+    masked_capacity: int = 0,
+) -> int:
+    """Tensor-lifetime peak activation workspace for DeepGEMM runner.
+
+    Matches ``deep_gemm.py`` lines 171-212 (masked layout) and 1319-1555
+    (compact contiguous layout). Under CUDA graph capture, ``dispose_tensor`` is
+    disabled so input, intermediate, and output buffers overlap simultaneously.
+    """
+    if runner_input_rows <= 0 and not use_masked_layout:
+        return 0
+    hidden = model_facts.hidden_size
+    dtype_bytes = model_facts.dtype_bytes
+    local_inter = max(1, model_facts.moe_intermediate_size // max(1, moe_tp_size))
+    gate_up = 2 * local_inter if model_facts.is_gated else local_inter
+    e_local = max(
+        1,
+        math.ceil(
+            (model_facts.num_experts + model_facts.num_redundant_experts)
+            / max(1, ep_size)
+        ),
+    )
+
+    is_fp8 = _is_any_fp8(model_facts)
+    act_bytes = 1 if is_fp8 else dtype_bytes
+    block_k = (
+        model_facts.fp8_block_shape[1]
+        if model_facts.fp8_block_shape is not None
+        else 128
+    )
+    packed_scales = (
+        model_facts.quantization == "mxfp8" or platform_facts.deepgemm_uses_ue8m0
+    )
+    scale_elem_bytes = 1 if packed_scales else 4
+    in_scale_row = (math.ceil(hidden / block_k) * scale_elem_bytes) if is_fp8 else 0
+    down_scale_row = (
+        (math.ceil(local_inter / block_k) * scale_elem_bytes) if is_fp8 else 0
+    )
+
+    in_row = hidden * act_bytes + in_scale_row
+    gateup_row = gate_up * dtype_bytes
+    down_in_row = local_inter * act_bytes + down_scale_row
+    down_out_row = hidden * dtype_bytes
+
+    if use_masked_layout:
+        padded_m = (max(1, masked_capacity) // 256 + 1) * 256
+        peak_row = in_row + down_in_row + max(gateup_row, down_out_row)
+        return e_local * padded_m * peak_row
+
+    all_tokens = _compact_all_tokens(effective_assignments, e_local, block_e=128)
+    out_bytes = runner_input_rows * hidden * dtype_bytes
+    meta_bytes = (all_tokens + runner_input_rows * model_facts.top_k + e_local) * 4
+    if is_cuda_graph:
+        # Graph capture disables dispose_tensor; packed_input stays live through down GEMM.
+        peak_row = in_row + gateup_row + down_in_row + down_out_row
+    else:
+        peak_row = max(
+            in_row + gateup_row,
+            gateup_row + down_in_row,
+            down_in_row + down_out_row,
+        )
+    return meta_bytes + out_bytes + all_tokens * peak_row
+
+
 def _activation_workspace_bytes(
     routed_slots: int, model_facts: MoeModelFacts, moe_tp_size: int
 ) -> int:
+    """Legacy simple activation workspace helper retained for non-Triton/DeepGEMM backends."""
     if routed_slots <= 0:
         return 0
     local_inter = max(1, model_facts.moe_intermediate_size // max(1, moe_tp_size))
     gate_up = 2 * local_inter if model_facts.is_gated else local_inter
-    elems = gate_up + local_inter + model_facts.hidden_size
-    return routed_slots * elems * model_facts.dtype_bytes
+    # Stage 1: cache1 (gate_up) + cache2 (local_inter); Stage 2: cache2 + cache3 (hidden).
+    peak_elems = max(gate_up + local_inter, local_inter + model_facts.hidden_size)
+    return routed_slots * peak_elems * model_facts.dtype_bytes
 
 
 def _ceil_align(nbytes: int, align: int) -> int:
@@ -139,15 +323,20 @@ def compute_moe_capacity_budget(
     launch: MoeLaunch,
     model_facts: MoeModelFacts,
     platform_facts: MoePlatformFacts,
+    *,
+    runner_backend: str | None = None,
 ) -> MoeCapacityBudget:
     """Compute unified MoE token ceilings and peak workspace memory per rank.
 
-    Models per-rank dispatch budgets matching ``moe_hook.py`` for DeepEP v2,
-    FlashInfer A2A, MoRI, PPLX, and NIXL, the ``O(ep_size)`` AllGather
-    activation expansion of ``StandardDispatcher`` (``none`` with ``ep > 1``),
-    and the ``symm_ep`` symmetric lane (``2 * ep_size * push_slot_bytes``
-    bounded by ``cap = min(max_tokens_per_rank, 256)`` when chunked) plus its
-    ``[ep_size * M, H]`` active-batch recv buffer (``O(ep_size * M * H)``).
+    Accurately models:
+    - Resident communication slabs allocated once at init (independent of ``M``)
+      vs active-batch dispatch/receive tensors.
+    - Communication chunking vs compute chunking (``symm_ep`` chunks NVLink
+      communication at ``cap`` tokens/rank while still assembling a dense
+      ``[ep_size * M, H]`` receive tensor for Triton/DeepGEMM).
+    - Runner-specific tensor-lifetime activation peaks (Triton ``cache1/2/3``
+      with TMA padding and FP8 temp quantization vs DeepGEMM compact/masked
+      buffers and CUDA-graph non-disposal).
     """
     a2a = launch.a2a_backend
     ep = max(1, launch.ep_size)
@@ -160,6 +349,13 @@ def compute_moe_capacity_budget(
         model_facts.dtype_bytes,
     )
     wire_bytes = _wire_element_bytes(model_facts)
+
+    resolved_runner = runner_backend or launch.runner_backend
+    if resolved_runner == "auto":
+        if a2a == "deepep_v2":
+            resolved_runner = "deep_gemm"
+        else:
+            resolved_runner = "triton"
 
     prefill_ceiling = _prefill_chunk_ceiling(launch)
     chunk_tokens = (
@@ -177,16 +373,35 @@ def compute_moe_capacity_budget(
     errors: list[str] = []
     configured = launch.configured_max_dispatch_tokens_per_rank
 
+    resident_slab_bytes = 0
+    active_dispatch_bytes = 0
+    chunk_temp_bytes = 0
+    comm_chunks = 1
+    has_pre_quant_a1 = False
+    use_deepgemm_masked = False
+    masked_capacity = 0
+
     if a2a == "none":
         max_prefill_per_rank = prefill_ceiling
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = ep * max_dispatch_per_rank if ep > 1 else max_dispatch_per_rank
-        dispatch_bytes = active_tokens * hidden * dtype_bytes if ep > 1 else 0
+        # StandardDispatcher AllGathers across DP ranks when DP attention is enabled.
+        # Without DP attention, each rank already holds the global batch (no AllGather).
+        if launch.attn_dp_enabled and attn_dp > 1:
+            runner_input_rows = attn_dp * max_dispatch_per_rank
+            active_dispatch_bytes = runner_input_rows * hidden * dtype_bytes
+        else:
+            runner_input_rows = max_dispatch_per_rank
+            active_dispatch_bytes = 0
+        effective_assignments = runner_input_rows * top_k
     elif a2a == "deepep_v2":
         cap = configured if configured is not None else DEFAULT_DEEPEP_V2_CAPACITY
         max_prefill_per_rank = scattered_prefill
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
+        # DeepEP v2 compresses dispatched rows to local experts only.
+        runner_input_rows = max_dispatch_per_rank
+        effective_assignments = max_dispatch_per_rank * top_k
+        use_deepgemm_masked = launch.disaggregation_mode == "decode"
+        masked_capacity = cap
         if launch.disaggregation_mode != "decode" and max_prefill_per_rank > cap:
             errors.append(
                 "DeepEP v2 per-rank prefill budget exceeds "
@@ -208,7 +423,9 @@ def compute_moe_capacity_budget(
                 f"SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK is at its "
                 f"default ({DEFAULT_DEEPEP_V2_CAPACITY}); prefill workloads often exceed it."
             )
-        dispatch_bytes = _symmetric_slab_bytes(cap, ep, hidden, wire_bytes, dtype_bytes)
+        resident_slab_bytes = _symmetric_slab_bytes(
+            cap, ep, hidden, wire_bytes, dtype_bytes
+        )
     elif a2a == "flashinfer_nvlink_one_sided":
         if launch.disaggregation_mode != "decode" and chunk_tokens <= 0:
             errors.append(
@@ -220,7 +437,8 @@ def compute_moe_capacity_budget(
             else max(chunk_tokens, launch.prefill_cuda_graph_max_bs or 0)
         )
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
+        runner_input_rows = max_dispatch_per_rank
+        effective_assignments = max_dispatch_per_rank * top_k
         cap = (
             configured
             if configured is not None
@@ -231,7 +449,9 @@ def compute_moe_capacity_budget(
                 "FlashInfer MoE A2A per-rank token budget exceeds its workspace: "
                 f"required={max_dispatch_per_rank}, capacity={cap}."
             )
-        dispatch_bytes = _symmetric_slab_bytes(cap, ep, hidden, wire_bytes, dtype_bytes)
+        resident_slab_bytes = _symmetric_slab_bytes(
+            cap, ep, hidden, wire_bytes, dtype_bytes
+        )
     elif a2a == "mori":
         cap = configured if configured is not None else DEFAULT_MORI_CAPACITY
         max_prefill_per_rank = (
@@ -240,20 +460,26 @@ def compute_moe_capacity_budget(
             else (chunk_tokens or prefill_ceiling)
         )
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
+        runner_input_rows = max_dispatch_per_rank
+        effective_assignments = max_dispatch_per_rank * top_k
         if launch.disaggregation_mode != "decode" and chunk_tokens > cap:
             errors.append(
                 "MoRI per-rank dispatch tokens exceed SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
                 f"required={chunk_tokens}, capacity={cap}."
             )
-        dispatch_bytes = _symmetric_slab_bytes(cap, ep, hidden, wire_bytes, dtype_bytes)
+        resident_slab_bytes = _symmetric_slab_bytes(
+            cap, ep, hidden, wire_bytes, dtype_bytes
+        )
     elif a2a == "pplx":
         cap = configured if configured is not None else DEFAULT_PPLX_CAPACITY
         max_prefill_per_rank = (
             0 if launch.disaggregation_mode == "decode" else chunk_tokens
         )
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
+        runner_input_rows = max_dispatch_per_rank
+        effective_assignments = max_dispatch_per_rank * top_k
+        use_deepgemm_masked = True
+        masked_capacity = cap
         if not launch.attn_dp_enabled or launch.attn_dp_size < 2:
             errors.append(
                 "moe_a2a_backend='pplx' requires attention DP (--attn-dp-size >= 2)."
@@ -267,12 +493,15 @@ def compute_moe_capacity_budget(
                 "PPLX per-rank dispatch tokens exceed SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
                 f"required={max_dispatch_per_rank}, capacity={cap}."
             )
-        dispatch_bytes = _symmetric_slab_bytes(cap, ep, hidden, wire_bytes, dtype_bytes)
+        resident_slab_bytes = _symmetric_slab_bytes(
+            cap, ep, hidden, wire_bytes, dtype_bytes
+        )
     elif a2a == "nixl":
         cap = configured if configured is not None else DEFAULT_NIXL_CAPACITY
         max_prefill_per_rank = scattered_prefill
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
+        runner_input_rows = max_dispatch_per_rank
+        effective_assignments = max_dispatch_per_rank * top_k
         if decode_tokens > cap:
             errors.append(
                 "NIXL EP per-rank decode/warmup batch exceeds "
@@ -285,69 +514,93 @@ def compute_moe_capacity_budget(
                 f"SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
                 f"prefill={max_prefill_per_rank}, capacity={cap}."
             )
-        dispatch_bytes = _symmetric_slab_bytes(cap, ep, hidden, wire_bytes, dtype_bytes)
+        resident_slab_bytes = _symmetric_slab_bytes(
+            cap, ep, hidden, wire_bytes, dtype_bytes
+        )
     elif a2a == "symm_ep":
-        # PR #59594 SymmEP allocates:
-        # 1) A double-buffered symmetric lane: 2 * ep_size * push_slot_bytes(symm_ep_cap),
-        #    bounded by cap = min(max_tokens_per_rank, 256) under default chunking
-        #    (or SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK when explicitly configured).
-        # 2) An active-batch recv buffer [ep_size * M, H] = O(ep_size * M * H),
-        #    while local MoE GEMMs operate on the rank's routed share (M * top_k).
+        # PR #59594 SymmEP runtime memory profile:
+        # 1) Resident double-buffered symmetric lane allocated once at init for
+        #    slab_cap = SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK (default 256),
+        #    independent of current batch size M.
+        # 2) Transparent communication chunking in ceil(M / slab_cap) epochs for
+        #    BOTH prefill and decode (including CUDA graph capture, where M and
+        #    slab_cap are static capture-time ints).
+        # 3) Assembled active-batch recv tensor [EP * M, H] passed uncompressed
+        #    into the MoE runner (Triton / DeepGEMM), so the runner allocates
+        #    activation workspaces sized for runner_input_rows = EP * M.
         max_prefill_per_rank = scattered_prefill
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
-        slab_limit = configured if configured is not None else DEFAULT_SYMM_EP_CAPACITY
-        symm_ep_cap = (
-            configured
-            if configured is not None
-            else (
-                min(max_dispatch_per_rank, slab_limit)
-                if max_dispatch_per_rank > 0
-                else slab_limit
-            )
-        )
-        if configured is not None and decode_tokens > configured:
+        slab_cap = configured if configured is not None else DEFAULT_SYMM_EP_CAPACITY
+        if slab_cap <= 0:
             errors.append(
-                f"SymmEP per-rank decode CUDA graph exceeds capacity: "
-                f"required={decode_tokens}, capacity={configured}."
+                "SymmEP SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK must be > 0, "
+                f"got {slab_cap}."
+            )
+            slab_cap = DEFAULT_SYMM_EP_CAPACITY
+        comm_chunks = (
+            max(1, math.ceil(max_dispatch_per_rank / slab_cap))
+            if max_dispatch_per_rank > 0
+            else 1
+        )
+        if decode_tokens > slab_cap:
+            decode_chunks = math.ceil(decode_tokens / slab_cap)
+            warnings.append(
+                f"SymmEP per-rank decode CUDA graph tokens ({decode_tokens}) exceed "
+                f"single-launch slab capacity ({slab_cap}); runtime will transparently "
+                f"chunk across {decode_chunks} static epochs per dispatch/combine. "
+                f"Raise SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK >= {decode_tokens} for "
+                "single-launch decode."
             )
         if ep > 1 and not platform_facts.has_symm_mem:
             warnings.append(
                 "SymmEP NVLink A2A requires CUDA symmetric memory (has_symm_mem=True on SM90+)."
             )
         push_slot_bytes = symm_ep_push_slot_bytes(
-            symm_ep_cap, hidden, top_k, dtype_bytes
+            slab_cap, hidden, top_k, dtype_bytes
         )
-        symm_slab_bytes = 2 * ep * push_slot_bytes
-        recv_tokens = ep * max_dispatch_per_rank
-        is_fp8_b128 = (
-            model_facts.quantization in ("fp8", "w8a8_fp8")
-            and model_facts.fp8_block_shape == (128, 128)
-            and hidden % _SYMM_EP_FP8_GROUP_SIZE == 0
+        resident_slab_bytes = 2 * ep * push_slot_bytes
+        runner_input_rows = ep * max_dispatch_per_rank
+        # Both Triton and DeepGEMM (compact) size their buffers from the full
+        # [EP * M, K] topk_ids tensor without host sync.
+        effective_assignments = runner_input_rows * top_k
+        is_fp8_b128 = _is_block128_fp8(model_facts) and (
+            resolved_runner in ("triton", "triton_splitk_fp8")
+            or (
+                resolved_runner == "deep_gemm"
+                and not platform_facts.deepgemm_uses_ue8m0
+            )
         )
+        has_pre_quant_a1 = is_fp8_b128
         if is_fp8_b128:
-            # recv_x_fp8 ([EP*M, H] FP8) + recv_x_scale ([EP*M, H/128] FP32)
-            # + BF16 runner output placeholder ([EP*M, H] BF16) + routing metadata.
-            recv_bytes = recv_tokens * (
+            # recv_q ([EP*M, H] FP8) + recv_s ([EP*M, H/128] FP32)
+            # + BF16 placeholder ([EP*M, H] BF16) + routing metadata.
+            row_bytes_recv = (
                 hidden * (1 + dtype_bytes)
                 + (hidden // _SYMM_EP_FP8_GROUP_SIZE) * 4
                 + top_k * 8
                 + 1
             )
+            chunk_row_bytes = (
+                hidden + (hidden // _SYMM_EP_FP8_GROUP_SIZE) * 4 + top_k * 8 + 1
+            )
         else:
-            recv_bytes = recv_tokens * (hidden * dtype_bytes + top_k * 8 + 1)
-        dispatch_bytes = symm_slab_bytes + recv_bytes
+            row_bytes_recv = hidden * dtype_bytes + top_k * 8 + 1
+            chunk_row_bytes = row_bytes_recv
+        active_dispatch_bytes = runner_input_rows * row_bytes_recv
+        if max_dispatch_per_rank > slab_cap:
+            chunk_temp_bytes = ep * slab_cap * chunk_row_bytes
     else:
         default_cap = DEFAULT_DEEPEP_CAPACITY if a2a == "deepep" else None
         cap = configured if configured is not None else default_cap
         max_prefill_per_rank = scattered_prefill
         max_dispatch_per_rank = max(max_prefill_per_rank, decode_tokens)
-        active_tokens = max_dispatch_per_rank
+        runner_input_rows = max_dispatch_per_rank
+        effective_assignments = max_dispatch_per_rank * top_k
         if cap is not None and decode_tokens > cap:
             warnings.append(
                 f"A2A backend {a2a!r} decode graph tokens ({decode_tokens}) exceed capacity ({cap})."
             )
-        dispatch_bytes = _symmetric_slab_bytes(
+        resident_slab_bytes = _symmetric_slab_bytes(
             cap if cap is not None else max_dispatch_per_rank,
             ep,
             hidden,
@@ -355,17 +608,85 @@ def compute_moe_capacity_budget(
             dtype_bytes,
         )
 
-    activation_bytes = _activation_workspace_bytes(
-        active_tokens * top_k, model_facts, moe_tp
-    )
-    total_bytes = dispatch_bytes + activation_bytes
+    dispatch_bytes = resident_slab_bytes + active_dispatch_bytes
 
-    if a2a == "none" and ep > 1 and total_bytes >= _STANDARD_EP_WARN_BYTES:
+    if resolved_runner in ("triton", "triton_splitk_fp8"):
+        activation_bytes = _estimate_triton_activation_bytes(
+            runner_input_rows=runner_input_rows,
+            model_facts=model_facts,
+            ep_size=ep,
+            moe_tp_size=moe_tp,
+            has_pre_quant_a1=has_pre_quant_a1,
+            block_size_m=64,
+            include_out_buffer=True,
+        )
+        conservative_act = _estimate_triton_activation_bytes(
+            runner_input_rows=runner_input_rows,
+            model_facts=model_facts,
+            ep_size=ep,
+            moe_tp_size=moe_tp,
+            has_pre_quant_a1=has_pre_quant_a1,
+            block_size_m=128,
+            include_out_buffer=True,
+        )
+    elif resolved_runner == "deep_gemm":
+        activation_bytes = _estimate_deepgemm_activation_bytes(
+            runner_input_rows=runner_input_rows,
+            effective_assignments=effective_assignments,
+            model_facts=model_facts,
+            platform_facts=platform_facts,
+            ep_size=ep,
+            moe_tp_size=moe_tp,
+            is_cuda_graph=launch.enable_cuda_graph,
+            use_masked_layout=use_deepgemm_masked,
+            masked_capacity=masked_capacity,
+        )
+        conservative_act = _estimate_deepgemm_activation_bytes(
+            runner_input_rows=runner_input_rows,
+            effective_assignments=effective_assignments,
+            model_facts=model_facts,
+            platform_facts=platform_facts,
+            ep_size=ep,
+            moe_tp_size=moe_tp,
+            is_cuda_graph=True,
+            use_masked_layout=use_deepgemm_masked,
+            masked_capacity=masked_capacity,
+        )
+    else:
+        activation_bytes = _activation_workspace_bytes(
+            effective_assignments, model_facts, moe_tp
+        )
+        conservative_act = activation_bytes
+
+    total_bytes = dispatch_bytes + max(activation_bytes, chunk_temp_bytes)
+    combine_out_bytes = (
+        max_dispatch_per_rank * hidden * dtype_bytes if a2a == "symm_ep" else 0
+    )
+    # Conservative OOM-admission upper bound: worst-case padding + combine output
+    # + chunk temp + 15% PyTorch caching-allocator block-rounding headroom + 16 MiB
+    # small-batch segment floor when active.
+    raw_upper = (
+        dispatch_bytes
+        + max(conservative_act + combine_out_bytes, chunk_temp_bytes)
+    )
+    upper_bound_bytes = (
+        int(math.ceil(raw_upper * 1.15)) + (16 << 20)
+        if raw_upper > 0
+        else 0
+    )
+
+    if (
+        a2a == "none"
+        and launch.attn_dp_enabled
+        and attn_dp > 1
+        and total_bytes >= _STANDARD_EP_WARN_BYTES
+    ):
         warnings.append(
-            f"StandardDispatcher (moe_a2a_backend='none') with ep_size={ep} performs an "
-            f"O(ep_size) AllGather expanding {max_dispatch_per_rank} tokens/rank to "
-            f"{active_tokens} tokens (~{total_bytes / float(1 << 30):.2f} GiB peak MoE "
-            "workspace/rank). Consider deepep_v2, flashinfer_nvlink_one_sided, or symm_ep."
+            f"StandardDispatcher (moe_a2a_backend='none') with attn_dp_size={attn_dp} "
+            f"and ep_size={ep} performs an O(attn_dp) AllGather expanding "
+            f"{max_dispatch_per_rank} tokens/rank to {runner_input_rows} tokens "
+            f"(~{total_bytes / float(1 << 30):.2f} GiB peak MoE workspace/rank). "
+            "Consider a token-compressing A2A backend such as deepep_v2 or flashinfer_nvlink_one_sided."
         )
 
     return MoeCapacityBudget(
@@ -376,6 +697,12 @@ def compute_moe_capacity_budget(
         estimated_dispatch_buffer_bytes=dispatch_bytes,
         estimated_activation_workspace_bytes=activation_bytes,
         estimated_total_moe_workspace_bytes=total_bytes,
+        resident_comm_slab_bytes=resident_slab_bytes,
+        active_dispatch_buffer_bytes=active_dispatch_bytes,
+        runner_input_rows=runner_input_rows,
+        comm_chunks_per_dispatch=comm_chunks,
+        runner_backend=resolved_runner,
+        estimated_peak_workspace_upper_bound_bytes=upper_bound_bytes,
         warnings=tuple(warnings),
         errors=tuple(errors),
     )

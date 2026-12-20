@@ -508,8 +508,13 @@ def select_moe_execution_plan(
     if not compatible:
         errors.append(f"Weight layout invariant violated: {layout_reason}")
 
+    budget_runner = (
+        prefill_runner
+        if eff_launch.disaggregation_mode != "decode"
+        else base_runner
+    )
     capacity_budget = compute_moe_capacity_budget(
-        eff_launch, model_facts, platform_facts
+        eff_launch, model_facts, platform_facts, runner_backend=budget_runner
     )
     errors.extend(capacity_budget.errors)
     return MoeExecutionPlan(

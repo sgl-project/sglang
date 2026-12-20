@@ -867,17 +867,19 @@ class TestCrossArchitectureExecutionSolver(CustomTestCase):
 
 
 class TestUnifiedCapacityBudget(CustomTestCase):
-    def test_standard_ep8_allgather_explosion_vs_symm_ep_and_deepep_v2(self):
-        # Issue #59528 scenario: Ergo/DSV3-class EP8 prefill graph OOM under StandardDispatcher.
+    def test_standard_dp_ep8_allgather_explosion_vs_symm_ep_and_deepep_v2(self):
+        # Issue #59528 scenario: DP8+EP8 prefill graph AllGather OOM under StandardDispatcher.
         model = _dsv3_fp8_model()
         sm90 = _sm90_platform()
 
-        std_budget = compute_moe_capacity_budget(
+        std_dp8_budget = compute_moe_capacity_budget(
             MoeLaunch(
                 a2a_backend="none",
                 tp_size=8,
                 ep_size=8,
                 moe_tp_size=1,
+                attn_dp_enabled=True,
+                attn_dp_size=8,
                 chunked_prefill_size=4096,
                 prefill_cuda_graph_max_bs=4096,
                 cuda_graph_max_bs=128,
@@ -885,16 +887,39 @@ class TestUnifiedCapacityBudget(CustomTestCase):
             model,
             sm90,
         )
-        self.assertEqual(std_budget.errors, ())
+        self.assertEqual(std_dp8_budget.errors, ())
+        self.assertEqual(std_dp8_budget.runner_input_rows, 8 * 4096)
         self.assertTrue(
-            any("O(ep_size)" in w for w in std_budget.warnings),
-            std_budget.warnings,
+            any("O(attn_dp)" in w for w in std_dp8_budget.warnings),
+            std_dp8_budget.warnings,
         )
-        self.assertGreater(std_budget.estimated_total_moe_workspace_bytes, 1 << 30)
+        self.assertGreater(std_dp8_budget.estimated_total_moe_workspace_bytes, 1 << 30)
 
+        # Non-DP StandardDispatcher does NOT AllGather across EP (no phantom 8x).
+        std_nondp_budget = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="none",
+                tp_size=8,
+                ep_size=8,
+                moe_tp_size=1,
+                attn_dp_enabled=False,
+                chunked_prefill_size=4096,
+                cuda_graph_max_bs=128,
+            ),
+            model,
+            sm90,
+        )
+        self.assertEqual(std_nondp_budget.runner_input_rows, 4096)
+        self.assertEqual(std_nondp_budget.active_dispatch_buffer_bytes, 0)
+
+        # SymmEP with EP=8, M=512/rank (4096 uncompressed rows passed to Triton):
+        # must account for the full [EP*M, K, H] intermediate_cache3 (448 MiB) +
+        # intermediate_cache2 + FP8 temp quant + TMA padding + output buffer,
+        # NOT the old 104 MiB compressed-token underestimate.
         symm_budget = compute_moe_capacity_budget(
             MoeLaunch(
                 a2a_backend="symm_ep",
+                runner_backend="triton",
                 tp_size=8,
                 ep_size=8,
                 moe_tp_size=1,
@@ -907,19 +932,55 @@ class TestUnifiedCapacityBudget(CustomTestCase):
         )
         self.assertEqual(symm_budget.errors, ())
         self.assertEqual(symm_budget.warnings, ())
-        # SymmEP avoids O(ep_size) AllGather + activation blow-up.
-        self.assertLess(
-            symm_budget.estimated_total_moe_workspace_bytes * 8,
-            std_budget.estimated_total_moe_workspace_bytes,
+        self.assertEqual(symm_budget.max_dispatch_tokens_per_rank, 512)
+        self.assertEqual(symm_budget.runner_input_rows, 8 * 512)
+        self.assertEqual(symm_budget.comm_chunks_per_dispatch, 2)
+        # Single Triton intermediate_cache3 = 4096 * 8 * 7168 * 2 = 448 MiB.
+        cache3_only = 4096 * 8 * 7168 * 2
+        self.assertGreater(symm_budget.estimated_activation_workspace_bytes, cache3_only)
+        self.assertGreater(
+            symm_budget.estimated_peak_workspace_upper_bound_bytes,
+            symm_budget.estimated_total_moe_workspace_bytes,
         )
 
+        # Resident SymmEP communication slab is allocated at init for cap=256 and
+        # stays CONSTANT across M=1, 32, 128, 256, 512, 2048!
+        expected_slab_ep4 = (
+            2
+            * 4
+            * symm_ep_push_slot_bytes(
+                DEFAULT_SYMM_EP_CAPACITY,
+                model.hidden_size,
+                model.top_k,
+                model.dtype_bytes,
+            )
+        )
+        for m_rank in (1, 32, 128, 256, 512, 2048):
+            b = compute_moe_capacity_budget(
+                MoeLaunch(
+                    a2a_backend="symm_ep",
+                    runner_backend="triton",
+                    tp_size=4,
+                    ep_size=4,
+                    moe_tp_size=1,
+                    attn_dp_enabled=True,
+                    attn_dp_size=4,
+                    chunked_prefill_size=m_rank,
+                    enable_cuda_graph=False,
+                ),
+                model,
+                sm90,
+            )
+            self.assertEqual(b.resident_comm_slab_bytes, expected_slab_ep4)
+            self.assertEqual(b.runner_input_rows, 4 * m_rank)
+
         # SymmEP dispatch buffer aligns with PR #59594:
-        # 2 * ep * symm_ep_push_slot_bytes(min(M, 256)) + [ep * M, H] recv buffer.
+        # 2 * ep * symm_ep_push_slot_bytes(cap=256) + [ep * M, H] recv buffer.
         expected_slab_ep8 = (
             2
             * 8
             * symm_ep_push_slot_bytes(
-                min(512, DEFAULT_SYMM_EP_CAPACITY),
+                DEFAULT_SYMM_EP_CAPACITY,
                 model.hidden_size,
                 model.top_k,
                 model.dtype_bytes,
@@ -970,7 +1031,7 @@ class TestUnifiedCapacityBudget(CustomTestCase):
             2 * symm_ep4.estimated_dispatch_buffer_bytes,
         )
 
-        # When chunked (M > 256), the symmetric slab stays bounded at cap=256 while
+        # When chunked (M > 256), the resident slab stays bounded at cap=256 while
         # only the active [ep * M, H] recv buffer grows linearly with M.
         symm_ep8_m256 = compute_moe_capacity_budget(
             MoeLaunch(
@@ -1010,28 +1071,82 @@ class TestUnifiedCapacityBudget(CustomTestCase):
         )
         self.assertEqual(delta_512_to_1024, 2 * delta_256_to_512)
 
-        # Explicit configured SymmEP capacity smaller than decode CUDA graph errors.
-        symm_decode_overflow = compute_moe_capacity_budget(
+        # Transparent decode chunking: decode_tokens=512 > configured=256 must NOT
+        # error (matches SymmEPDispatcher chunking); emits a chunking warning instead.
+        symm_decode_chunked = compute_moe_capacity_budget(
             MoeLaunch(
                 a2a_backend="symm_ep",
                 tp_size=4,
                 ep_size=4,
                 moe_tp_size=1,
-                cuda_graph_max_bs=128,
-                configured_max_dispatch_tokens_per_rank=64,
+                cuda_graph_max_bs=512,
+                configured_max_dispatch_tokens_per_rank=256,
                 disaggregation_mode="decode",
             ),
             model,
             sm90,
         )
+        self.assertEqual(symm_decode_chunked.errors, ())
+        self.assertEqual(symm_decode_chunked.comm_chunks_per_dispatch, 2)
         self.assertTrue(
-            any(
-                "required=128" in e and "capacity=64" in e
-                for e in symm_decode_overflow.errors
-            )
+            any("512" in w and "256" in w and "2 static epochs" in w for w in symm_decode_chunked.warnings),
+            symm_decode_chunked.warnings,
         )
 
-        # DeepEP v2 with adequate capacity also stays bounded far below StandardDispatcher.
+        # Invalid capacity <= 0 still produces a hard error.
+        symm_bad_cap = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="symm_ep",
+                tp_size=4,
+                ep_size=4,
+                moe_tp_size=1,
+                configured_max_dispatch_tokens_per_rank=0,
+                disaggregation_mode="decode",
+            ),
+            model,
+            sm90,
+        )
+        self.assertTrue(any("must be > 0" in e for e in symm_bad_cap.errors))
+
+        # DeepGEMM compact vs Triton activation estimates differ and track CUDA graph capture.
+        dg_eager = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="symm_ep",
+                runner_backend="deep_gemm",
+                tp_size=4,
+                ep_size=4,
+                moe_tp_size=1,
+                attn_dp_enabled=True,
+                attn_dp_size=4,
+                chunked_prefill_size=256,
+                enable_cuda_graph=False,
+            ),
+            model,
+            sm90,
+        )
+        dg_graph = compute_moe_capacity_budget(
+            MoeLaunch(
+                a2a_backend="symm_ep",
+                runner_backend="deep_gemm",
+                tp_size=4,
+                ep_size=4,
+                moe_tp_size=1,
+                attn_dp_enabled=True,
+                attn_dp_size=4,
+                chunked_prefill_size=256,
+                enable_cuda_graph=True,
+                cuda_graph_max_bs=256,
+            ),
+            model,
+            sm90,
+        )
+        self.assertGreater(
+            dg_graph.estimated_activation_workspace_bytes,
+            dg_eager.estimated_activation_workspace_bytes,
+        )
+
+        # DeepEP v2 (which truly compresses received tokens) saves O(EP) activation
+        # workspace vs StandardDispatcher DP8 AllGather.
         deepep_v2_budget = compute_moe_capacity_budget(
             MoeLaunch(
                 runner_backend="deep_gemm",
@@ -1039,17 +1154,23 @@ class TestUnifiedCapacityBudget(CustomTestCase):
                 tp_size=8,
                 ep_size=8,
                 moe_tp_size=1,
+                attn_dp_enabled=True,
+                attn_dp_size=8,
                 chunked_prefill_size=4096,
-                configured_max_dispatch_tokens_per_rank=512,
+                configured_max_dispatch_tokens_per_rank=4096,
             ),
             model,
             sm90,
         )
         self.assertEqual(deepep_v2_budget.errors, ())
-        self.assertEqual(deepep_v2_budget.max_prefill_tokens_per_rank, 512)
+        self.assertEqual(deepep_v2_budget.max_prefill_tokens_per_rank, 4096)
         self.assertLess(
-            deepep_v2_budget.estimated_total_moe_workspace_bytes * 8,
-            std_budget.estimated_total_moe_workspace_bytes,
+            deepep_v2_budget.estimated_activation_workspace_bytes * 4,
+            std_dp8_budget.estimated_activation_workspace_bytes,
+        )
+        self.assertLess(
+            deepep_v2_budget.estimated_total_moe_workspace_bytes * 3,
+            std_dp8_budget.estimated_total_moe_workspace_bytes,
         )
 
     def test_deepep_v2_low_default_and_nixl_flashinfer_mori_pplx_budgets(self):
