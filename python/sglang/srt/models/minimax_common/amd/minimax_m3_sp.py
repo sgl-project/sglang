@@ -20,11 +20,13 @@ def _ensure_sp_dbo_query():
     if _SP_DBO_HOOKED or os.getenv("M31_V3_SP_DBO_QUERY", "1") == "0":
         return
     try:
-        from amd_kernels.moe import mxfp4_h6144_i768_e128_top4 as _moe
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        _moe = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
         _q = lambda: getattr(_IN_SP_DBO, "on", False)
         _moe.set_dbo_query(_q)
         if os.getenv("M31_V11_GEMM_DBO_QUERY", "0") != "0":
-            from amd_kernels.gemm.mxfp8_common import gemm as _gemm
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _gemm = _require_amd_op("gemm.common.mxfp8")
             if hasattr(_gemm, "set_dbo_query"):
                 _gemm.set_dbo_query(_q)
         _SP_DBO_HOOKED = True
@@ -40,7 +42,8 @@ def _sp_qkv_spans(n: int, cut: int):
 
 
 def _sp_project_into(codes, scales, weights, out):
-    from amd_kernels.gemm.mxfp8_common import gemm as g
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    g = _require_amd_op("gemm.common.mxfp8")
     w, ws = weights
     m, k = codes.shape
     n = w.shape[0]
@@ -227,7 +230,8 @@ def _gather_k(t, tp):
 
 
 def _pack(layer, tp=None):
-    from amd_kernels.gemm.mxfp8_common import gemm
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gemm = _require_amd_op("gemm.common.mxfp8")
 
     w = layer.weight.detach()
     s = getattr(layer, "weight_scale_inv", None)
@@ -283,7 +287,8 @@ def pack_before_quant(model):
 
 
 def _project(codes, scales, weights):
-    from amd_kernels.gemm.mxfp8_common.gemm import mxfp8_gemm
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    mxfp8_gemm = _require_amd_op("gemm.common.mxfp8").mxfp8_gemm
 
     return mxfp8_gemm(
         codes, scales, *weights, torch.bfloat16, activation_scale_preshuffled=True
@@ -291,7 +296,8 @@ def _project(codes, scales, weights):
 
 
 def _dense(mlp, q, s, between=None):
-    from amd_kernels.gemm.mxfp8_common.gemm import mxfp8_linear
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    mxfp8_linear = _require_amd_op("gemm.common.mxfp8").mxfp8_linear
 
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
         swiglu_no_interleaved_with_alpha_and_limit,
@@ -314,9 +320,12 @@ def _verify_ipc_runtime(tp, device, paired):
     import ctypes
     import os
 
-    from amd_kernels.collectives.pull_collectives_ranks4 import host
-    from amd_kernels.collectives.sdma_push_ranks4 import hsa_runtime as rt
-    from amd_kernels.common import hip_runtime as ops
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    host = _require_amd_op("comm.minimax_m31.int8.pull_collectives_ranks4_host")
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    rt = _require_amd_op("comm.minimax_m31.bf16.sdma_push_ranks4_hsa")
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    ops = _require_amd_op("common.hip_runtime")
 
     def address(symbol):
         return ctypes.cast(symbol, ctypes.c_void_p).value
@@ -360,8 +369,10 @@ class Prefill:
     """Collectively build all IPC pools before the server allocates the KV cache."""
 
     def __init__(self, model, paired):
-        from amd_kernels.collectives import seq_parallel_handoffs_h6144_q2048_ranks4 as lib
-        from amd_kernels.gemm.mxfp8_common.gemm import warmup_mxfp8_gemm_weight
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        lib = _require_amd_op("comm.minimax_m31.int8.seq_parallel_handoffs_h6144_q2048_ranks4")
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        warmup_mxfp8_gemm_weight = _require_amd_op("gemm.common.mxfp8").warmup_mxfp8_gemm_weight
 
         tp = _tp()
         self.lib = lib
@@ -407,7 +418,8 @@ class Prefill:
         ph = lib.SeqParallelHandoffs(*args, MAX_BATCH)
         ph.warm_up(*first._m31_sp_o, moe)
         if self._use_qkv_a2a:
-            from amd_kernels.gemm.mxfp8_common.m31_qkv_peer_slab_4w_v21 import warmup_qkv_peer_slab
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            warmup_qkv_peer_slab = _require_amd_op("gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144").warmup_qkv_peer_slab
             warmup_qkv_peer_slab(device)
         self.single = (ph,)
         self.pair = None

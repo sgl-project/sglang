@@ -45,7 +45,8 @@ def prepare(proj) -> bool:
         or not s.is_contiguous()
     ):
         return False
-    from amd_kernels.gemm.mxfp8_common import gemm
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gemm = _require_amd_op("gemm.common.mxfp8")
 
     if not gemm.preshuffle_mxfp8_weight_(w, s):
         raise ValueError("amd-kernels rejected M3.1 MXFP8 QKV+index weights")
@@ -57,7 +58,8 @@ def prepare(proj) -> bool:
 
 
 def project(proj, x):
-    from amd_kernels.gemm.mxfp8_common import gemm
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gemm = _require_amd_op("gemm.common.mxfp8")
 
     w, s = proj.weight, proj.weight_scale_inv
     if isinstance(x, AkrQkvInput):
@@ -94,7 +96,8 @@ class AkrQkvReadout(NormQuantReadout):
             and isinstance(norm, GemmaRMSNorm)
             and hidden_states.shape[0] > 0
         ):
-            from amd_kernels.norm.gemma_add_rmsnorm_h6144 import add_rmsnorm
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            add_rmsnorm = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144").add_rmsnorm
 
             if add_rmsnorm.add_rmsnorm_ok(hidden_states, residual, norm.weight):
                 q, scales, res = add_rmsnorm.gemma_add_rmsnorm_mxfp8_for(

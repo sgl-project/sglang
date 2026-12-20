@@ -54,7 +54,8 @@ def prepare_lm_head(lm_head) -> None:
         or getattr(lm_head, "bias", None) is not None
     ):
         return
-    from amd_kernels.gemm.bf16_n50016_k6144 import shuffle_weight
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    shuffle_weight = _require_amd_op("gemm.minimax_m31.bf16.n50016_k6144").shuffle_weight
 
     packed = shuffle_weight(weight.detach())
     prev = getattr(lm_head, "_minimax_gfx950_weight", None)

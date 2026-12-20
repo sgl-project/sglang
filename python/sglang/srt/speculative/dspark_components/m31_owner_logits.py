@@ -170,7 +170,8 @@ def _reset_comm_pair(comm) -> None:
     if comm is None:
         return
     import torch.distributed as dist
-    from amd_kernels.collectives.all_to_all_bf16_n50016_ranks4.host import _DevicePointer
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    _DevicePointer = _require_amd_op("comm.minimax_m31.bf16.all_to_all_n50016_ranks4_host")._DevicePointer
 
     torch.cuda.synchronize(comm.device)
     dist.barrier(group=comm.group)
@@ -200,7 +201,8 @@ def setup_comm(worker) -> None:
     max_bs = min(MAX_BS, max(64, int(os.getenv("M31_VERIFY_MAX_BS", "128"))))
     max_rows = max_bs * stride
     max_cap = (max_bs + WORLD - 1) // WORLD
-    from amd_kernels.collectives.all_to_all_bf16_n50016_ranks4 import RowAllToAll
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    RowAllToAll = _require_amd_op("comm.minimax_m31.bf16.all_to_all_n50016_ranks4").RowAllToAll
 
     _COMM = RowAllToAll(rank, group.cpu_group, device, max_rows=max_rows)
     _COMM.warmup()
@@ -210,14 +212,16 @@ def setup_comm(worker) -> None:
         and os.getenv("M31_V6_OWNED_SIM_BONUS", "1") != "0"
     )
     if _PUBLISH_ENABLED:
-        from amd_kernels.gemm.bf16_n50016_k6144.host import warmup_bf16_gemm_n50016_k6144
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        warmup_bf16_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.bf16.n50016_k6144.host").warmup_bf16_gemm_n50016_k6144
 
         warmup_bf16_gemm_n50016_k6144(device, shuffled=True, mode="publish")
         _IDENTITY_IDX = torch.arange(max_rows, dtype=torch.int64, device=device)
         _SENTINEL_BASE = _COMM.pool[: max_rows * WIDTH * 2].view(torch.bfloat16).view(max_rows, WIDTH)
 
     if os.getenv("M31_V15_SAMPLER_GATHER", "1") != "0":
-        from amd_kernels.collectives.all_gather_sampler_i64_c8_ranks4 import SamplerAllGather
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        SamplerAllGather = _require_amd_op("comm.minimax_m31.i64.all_gather_sampler_c8_ranks4").SamplerAllGather
 
         _SAMPLER_GATHER = SamplerAllGather(rank, group.cpu_group, device)
         _SAMPLER_GATHER.warmup()
@@ -301,19 +305,20 @@ def setup_draft_markov(worker) -> None:
     max_bs = _DRAFT_MARKOV_MAX_BS
     max_cap = (max_bs + WORLD - 1) // WORLD
 
-    from amd_kernels.collectives.all_gather_i64_c7_ranks4 import I64C7AllGather
-    from amd_kernels.collectives.all_to_all_bf16_n50016_ranks4 import RowAllToAll
-    from amd_kernels.gemm.bf16_n200064_k256.host import (
-        padded_rows,
-        warmup_bf16_gemm_packed_rows,
-    )
-    from amd_kernels.sampling.gumbel_combine_markov_embed_v200064_r256.host import (
-        warmup_gumbel_combine_markov_embed,
-    )
-    from amd_kernels.sampling.gumbel_partials_bias_bf16_v200064.host import (
-        warmup_gumbel_partials_bias,
-    )
-    from amd_kernels.sampling.gumbel_partials_bias_bf16_v200064.reference import NB
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    I64C7AllGather = _require_amd_op("comm.minimax_m31.i64.all_gather_c7_ranks4").I64C7AllGather
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    RowAllToAll = _require_amd_op("comm.minimax_m31.bf16.all_to_all_n50016_ranks4").RowAllToAll
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    _op_mod = _require_amd_op("gemm.minimax_m31.bf16.n200064_k256.host")
+    padded_rows = _op_mod.padded_rows
+    warmup_bf16_gemm_packed_rows = _op_mod.warmup_bf16_gemm_packed_rows
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_gumbel_combine_markov_embed = _require_amd_op("sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host").warmup_gumbel_combine_markov_embed
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_gumbel_partials_bias = _require_amd_op("sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host").warmup_gumbel_partials_bias
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    NB = _require_amd_op("sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_ref").NB
 
     _DRAFT_A2A = RowAllToAll(rank, group.cpu_group, device, max_rows=max_bs * gamma)
     _DRAFT_GATHER = I64C7AllGather(rank, group.cpu_group, device)
@@ -390,18 +395,17 @@ def run_draft_markov(
     tokens_out: torch.Tensor,
 ) -> torch.Tensor:
     """Graph-capturable TP4 Batch-Sharded Cyclic Markov Draft (0 per-step RCCL collectives!)."""
-    from amd_kernels.gemm.bf16_n200064_k256.host import (
-        bf16_gemm_packed_rows,
-        pack_bf16_rows,
-        padded_rows,
-    )
-    from amd_kernels.gemm.bf16_n50016_k6144 import bf16_gemm_n50016_k6144
-    from amd_kernels.sampling.gumbel_combine_markov_embed_v200064_r256.host import (
-        gumbel_combine_markov_embed_packed,
-    )
-    from amd_kernels.sampling.gumbel_partials_bias_bf16_v200064.host import (
-        gumbel_partials_bias,
-    )
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    _op_mod = _require_amd_op("gemm.minimax_m31.bf16.n200064_k256.host")
+    bf16_gemm_packed_rows = _op_mod.bf16_gemm_packed_rows
+    pack_bf16_rows = _op_mod.pack_bf16_rows
+    padded_rows = _op_mod.padded_rows
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    bf16_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.bf16.n50016_k6144").bf16_gemm_n50016_k6144
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gumbel_combine_markov_embed_packed = _require_amd_op("sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host").gumbel_combine_markov_embed_packed
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gumbel_partials_bias = _require_amd_op("sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host").gumbel_partials_bias
 
     rank = _DRAFT_A2A.rank
     device = model_hidden.device
@@ -502,7 +506,8 @@ def publish_target_lm_head(hidden: torch.Tensor, lm_head, stride: int) -> torch.
         or hidden.numel() * 2 > 0xFFFFFFFF
     ):
         return None
-    from amd_kernels.gemm.bf16_n50016_k6144 import bf16_gemm_n50016_k6144
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    bf16_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.bf16.n50016_k6144").bf16_gemm_n50016_k6144
 
     m = hidden.shape[0]
     bs = m // stride

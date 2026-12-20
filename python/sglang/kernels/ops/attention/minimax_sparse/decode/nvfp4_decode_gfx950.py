@@ -718,7 +718,8 @@ def _o_proj_input(
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int]:
     """FP8 O and its scale for OUT_QUANT ``mode``, with the scale's (head, row) strides."""
     if mode >= 3:
-        from amd_kernels.gemm.mxfp8_common import gemm
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        gemm = _require_amd_op("gemm.common.mxfp8")
 
         codes, scales, tile = gemm.prequant_buffers(batch_size, 6144, 2048, device)
         if not tile:
@@ -785,7 +786,8 @@ def flash_decode_nvfp4_gfx950(
         and q.dtype == torch.bfloat16
         and num_topk_chunks <= 8
     ):
-        from amd_kernels.gemm.mxfp8_common import gemm
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        gemm = _require_amd_op("gemm.common.mxfp8")
 
         quant_mode = 4 if gemm.prequant_code_tile_rows(batch_size, 6144, 2048) else 3
     out_quant_mode = quant_mode if num_topk_chunks == 1 else 0

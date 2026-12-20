@@ -41,9 +41,8 @@ class AmdFp8VerifyIndexer:
     """
 
     def __init__(self, req_to_token, request_ids, seq_lens, draft_rows, max_seqlen):
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
-            score_width,
-        )
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        score_width = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.reference").score_width
 
         self.draft_rows = draft_rows
         self.max_seqlen = max_seqlen
@@ -67,10 +66,10 @@ class AmdFp8VerifyIndexer:
         init_blocks: int,
         local_blocks: int,
     ) -> torch.Tensor:
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.score_decode import (
-            nvfp4_index_score_rows,
-            nvfp4_index_score_top16,
-        )
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        _op_mod = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.score_decode")
+        nvfp4_index_score_rows = _op_mod.nvfp4_index_score_rows
+        nvfp4_index_score_top16 = _op_mod.nvfp4_index_score_top16
 
         pages = _index_pages(cache)
         query = q.to(torch.float8_e4m3fn).contiguous()
@@ -139,7 +138,8 @@ class AmdFp8PrefillIndexer:
         req = torch.searchsorted(self.cu_seqlens[1:], rows, right=True)
         positions = rows + (prefix_lens - self.cu_seqlens[:-1])[req]
         self.num_valid_pages = (positions + 128) // 128
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import score_width
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        score_width = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.reference").score_width
         self.score = (
             torch.empty((1, num_rows, score_width(max_seq_len)), dtype=torch.float32, device=req_to_token.device)
             if num_rows > 0 else None
@@ -148,9 +148,8 @@ class AmdFp8PrefillIndexer:
     def __call__(
         self, q: torch.Tensor, cache: Nvfp4Cache, init_blocks: int, local_blocks: int
     ) -> torch.Tensor:
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.prefill_top16 import (
-            index_prefill_top16,
-        )
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        index_prefill_top16 = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16").index_prefill_top16
 
         _report_fp8_dispatch()
         # Return logical ids for the native sparse attention. Keep the

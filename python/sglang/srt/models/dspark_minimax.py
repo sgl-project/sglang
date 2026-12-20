@@ -198,10 +198,10 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
                     for t in target_hidden
                 )
             ):
-                from amd_kernels.gemm.bf16_concat_linear_n1536_k30720.host import (
-                    MAX_ROWS,
-                    bf16_concat_linear,
-                )
+                from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+                _op_mod = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
+                MAX_ROWS = _op_mod.MAX_ROWS
+                bf16_concat_linear = _op_mod.bf16_concat_linear
                 m = target_hidden[0].shape[0]
                 fc_comm = getattr(self, "_m31_fc_comm", None)
                 if fc_comm is not None and not torch.cuda.is_current_stream_capturing():
@@ -232,10 +232,10 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
             and target_hidden.stride(0) % 8 == 0
             and target_hidden.device == packed.device
         ):
-            from amd_kernels.gemm.bf16_concat_linear_n1536_k30720.host import (
-                MAX_ROWS,
-                bf16_concat_linear,
-            )
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _op_mod = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
+            MAX_ROWS = _op_mod.MAX_ROWS
+            bf16_concat_linear = _op_mod.bf16_concat_linear
             m = target_hidden.shape[0]
             fc_comm = getattr(self, "_m31_fc_comm", None)
             if fc_comm is not None and not torch.cuda.is_current_stream_capturing():
@@ -275,10 +275,10 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
                 and w.dtype == torch.bfloat16
                 and tuple(w.shape) == (1536, 30720)
             ):
-                from amd_kernels.gemm.bf16_concat_linear_n1536_k30720.host import (
-                    pack_weight,
-                    warmup_concat_linear,
-                )
+                from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+                _op_mod = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
+                pack_weight = _op_mod.pack_weight
+                warmup_concat_linear = _op_mod.warmup_concat_linear
                 self._m31_fc_packed = pack_weight(w.detach().contiguous())
                 if os.getenv("M31_V16_SP_LOCAL_FC", "1") != "0":
                     from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
@@ -296,7 +296,8 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
                     from sglang.srt.runtime_context import get_parallel as _gp
                     _p = _gp()
                     if _pn._supported(_p):
-                        from amd_kernels.gemm.bf16_concat_linear_n1536_k30720.comm import ConcatLinearComm
+                        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+                        ConcatLinearComm = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.comm").ConcatLinearComm
                         _tp = _p.tp_group
                         self._m31_fc_comm = ConcatLinearComm(self._m31_fc_packed, _tp.rank_in_group, _tp.cpu_group, max_rows=2048)
                         self._m31_fc_comm.warm_up()

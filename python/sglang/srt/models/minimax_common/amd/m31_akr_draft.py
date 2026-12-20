@@ -94,8 +94,10 @@ def install_fused_runtime(model):
     if getattr(model, "_m31_draft_comm", None) is not None:
         return
     from sglang.srt.models.minimax_common.amd import m31_akr_post_norm as pn
-    from amd_kernels.norm.gemma_add_rmsnorm_h6144 import allreduce_add_rmsnorm as ar
-    from amd_kernels.norm.gemma_add_rmsnorm_h6144.allreduce_add_rmsnorm import host
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    ar = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce")
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    host = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce_host")
 
     p = get_parallel()
     if not pn._supported(p):
@@ -136,10 +138,14 @@ def install_fused_runtime(model):
         logger.warning("Skipping M3.1 draft AKR fusion: %s", errs)
         return
 
-    from amd_kernels.norm.allreduce_gemma_bf16_mxfp8_h6144 import Bf16ArNormComm
-    from amd_kernels.activation.swiglu_oai_mxfp8_i3072 import warmup_swiglu_oai_mxfp8
-    from amd_kernels.gemm.mxfp8_gateup_swiglu_n6144_k6144_i3072 import warmup_mxfp8_gateup_swiglu_bf16
-    from amd_kernels.norm.gemma_rmsnorm_bf16_mxfp8_h6144 import warmup_gemma_rmsnorm_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    Bf16ArNormComm = _require_amd_op("norm.minimax_m31.mxfp8.allreduce_gemma_bf16_h6144").Bf16ArNormComm
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_swiglu_oai_mxfp8 = _require_amd_op("activation.minimax_m31.mxfp8.swiglu_oai_i3072").warmup_swiglu_oai_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").warmup_mxfp8_gateup_swiglu_bf16
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_gemma_rmsnorm_mxfp8 = _require_amd_op("norm.minimax_m31.mxfp8.gemma_rmsnorm_bf16_h6144").warmup_gemma_rmsnorm_mxfp8
 
     comm = Bf16ArNormComm(rank, tp.cpu_group, device)
     w0 = model.layers[0].decoder_layer.input_layernorm.weight.data
@@ -163,7 +169,8 @@ def warmup_vocab_gather_norm(model):
     vg = getattr(embed, "_m31_vocab_gather", None)
     if vg is None or getattr(model, "_m31_vg_norm_warmed", False):
         return
-    from amd_kernels.embedding.vocab_gather_gemma_mxfp8_h6144 import warmup_vocab_gather_gemma_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_vocab_gather_gemma_mxfp8 = _require_amd_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144").warmup_vocab_gather_gemma_mxfp8
     w0 = model.layers[0].decoder_layer.input_layernorm.weight.data
     warmup_vocab_gather_gemma_mxfp8(vg, w0)
     model._m31_vg_norm_warmed = True
@@ -180,11 +187,16 @@ def forward_fused(model, input_ids, positions, forward_batch, input_embeds):
     if torch.compiler.is_compiling() or is_in_breakable_cuda_graph() or get_forward().sp_active:
         return None
 
-    from amd_kernels.gemm.mxfp8_common import gemm as G
-    from amd_kernels.embedding.vocab_gather_gemma_mxfp8_h6144 import vocab_gather_gemma_mxfp8
-    from amd_kernels.norm.gemma_rmsnorm_bf16_mxfp8_h6144 import gemma_rmsnorm_mxfp8
-    from amd_kernels.activation.swiglu_oai_mxfp8_i3072 import swiglu_oai_mxfp8
-    from amd_kernels.gemm.mxfp8_gateup_swiglu_n6144_k6144_i3072 import mxfp8_gateup_swiglu_bf16
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    G = _require_amd_op("gemm.common.mxfp8")
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    vocab_gather_gemma_mxfp8 = _require_amd_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144").vocab_gather_gemma_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gemma_rmsnorm_mxfp8 = _require_amd_op("norm.minimax_m31.mxfp8.gemma_rmsnorm_bf16_h6144").gemma_rmsnorm_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    swiglu_oai_mxfp8 = _require_amd_op("activation.minimax_m31.mxfp8.swiglu_oai_i3072").swiglu_oai_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").mxfp8_gateup_swiglu_bf16
 
     tile_qkv = G.prequant_code_tile_rows(m, 2304, 6144, torch.bfloat16)
     tile_gu = G.prequant_code_tile_rows(m, 6144, 6144, torch.bfloat16)

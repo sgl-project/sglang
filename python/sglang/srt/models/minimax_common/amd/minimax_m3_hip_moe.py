@@ -32,7 +32,8 @@ class MiniMaxM3MoEGfx950(MiniMaxM3MoE):
     def prepare_mxfp4_moe(self):
         """Pack MX weights before AITER transforms the checkpoint tensors."""
         try:
-            from amd_kernels.moe import mxfp4_h6144_i768_e128_top4 as kernels
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            kernels = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
         except ImportError as exc:
             raise ImportError(
                 "SGLANG_MINIMAX_M3_AMD_MOE requires amd-kernels with the "

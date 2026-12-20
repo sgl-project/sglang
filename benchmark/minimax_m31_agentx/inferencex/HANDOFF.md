@@ -7,24 +7,29 @@ packaging built on `sgl-project/sglang` branch `m3.1-amd-agentX`.
 
 - **SGLang runtime (`python/sglang/`)**: MiniMax-M3.1 Quark MXFP4 + native NVFP4 KV/index
   cache, 7-token DSpark block verification (`batch_sharded_verify`), `uniboost` scheduler,
-  `--min-free-slots-delay`, `--prefill-delayer-mode coalesce`, and pure DRAM `write_back`
-  HiCache (`240 GB/rank = 960 GB/server`).
-- **FlyDSL/AKR overlay (`benchmark/minimax_m31_agentx/akr_overlay/amd_kernels/`)**:
-  70 Python/FlyDSL files (**26 brand-new kernels, 11,171 LOC** + **44 modified upstream
-  files**) layered over pinned public `Inferact/amd-kernels@3d62453931fe3958dde4a5c5c08e9f39f48d6c59`,
-  plus `torch._C` `RTLD_NOLOAD` patches to `hip_runtime.py` and `hip_ipc.py` to avoid
-  dual-`libamdhip64.so` clashes. Highlights:
+  `--min-free-slots-delay`, `--prefill-delayer-mode coalesce`, pure DRAM `write_back`
+  HiCache (`240 GB/rank = 960 GB/server`), and the lightweight op plugin contract
+  (`sglang/kernels/plugin_kernels/amd/ops.py`: `register_op` / `find_op` / `require_op`).
+- **FlyDSL op kernels (`sgl-project/sgl-amd-mono` branch `feat/ops-minimax-m31` @ `00b0cb81`)**:
+  All MiniMax-M3.1 FlyDSL op kernels live under
+  `sgl_amd_mono/ops/<family>/minimax_m31/<dtype>/<shape>/` (plus `ops/common/` and
+  `ops/gemm/common/`), pinned in `python/pyproject_other.toml` (`monokernels_hip`) and
+  registered lazily via the existing `sglang.srt.plugins` entry point (`sgl_amd_mono:register_specs`).
+  Zero `sglang`, `aiter`, `amd_kernels`, Triton, Gluon, TLX, or TileLang imports in `ops/`.
+  Highlights:
   - V25b `decode_score_v17` (4-wave `emit_store` removing `s_waitcnt(vmcnt=0)`, scalar
     `cur_ok` skip, `s_sleep(1)`), race-free 2-slot ping-pong fused decode score+top16.
-  - V21b direct peer-slab `[M, 10240]` QKV GEMM + QKV-A2A (`m31_qkv_peer_slab_4w_v21.py`,
-    `m31_a2a_qkv_v21.py`) and deadlock-proof `slots4` (`nwg<=224` stagers-first).
+  - V21b direct peer-slab `[M, 10240]` QKV GEMM + QKV-A2A (`qkv_peer_slab_n10240_k6144`,
+    `pull_collectives_ranks4`) and deadlock-proof `slots4` (`nwg<=224` stagers-first).
   - Fused MXFP4 MoE (`m31_moe_fused_bm32.py` Compact-Pair + P=513), MALL-cached prefill
-    MoE GEMM1, INT8-b32 SDMA reduce-scatter & AllReduce+Add-RMSNorm+MXFP8 quant.
+    MoE GEMM1, INT8-b32 SDMA reduce-scatter & AllReduce+Add-RMSNorm+MXFP8 quant, and
+    `torch._C` (`RTLD_NOLOAD`) HIP runtime/IPC helpers.
 - **Dockerfiles**:
-  - `docker/rocm.Dockerfile`: builds `amd-kernels` + `akr_overlay` automatically on
-    `gfx950*` (`ENABLE_AMD_KERNELS_M31=1`).
+  - `docker/rocm.Dockerfile`: standard upstream Dockerfile (automatically installs the
+    `sgl-amd-mono` commit pinned in `python/pyproject_other.toml` on `gfx950*` — no custom
+    `amd-kernels` clone/overlay needed).
   - `benchmark/minimax_m31_agentx/Dockerfile`: fast (~60 s) thin build on top of
-    `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205`.
+    `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205` installing `sgl-amd-mono@00b0cb81`.
 
 ## 2. Verified 1-Hour (3,600 s) MI355X Single-Node Results
 

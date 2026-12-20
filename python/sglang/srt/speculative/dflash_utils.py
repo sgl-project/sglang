@@ -1342,7 +1342,10 @@ def build_speculative_verify_target_probs(
             and sampling_info.request_filtered_rows is None
             and os.getenv("M31_V1_AKR_TOP_P", "1") != "0"
         ):
-            from amd_kernels.sampling.top_p_mask_f32_v200064 import top_p_mask, top_p_blocker
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")
+            top_p_mask = _op_mod.top_p_mask
+            top_p_blocker = _op_mod.top_p_blocker
             from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
             if top_p_blocker(200064, float("-inf")) is None:
                 scaled = next_token_logits / expanded_temperature
@@ -1429,11 +1432,11 @@ def preallocate_akr_top_p_workspace(max_rows: int, device: torch.device) -> None
     """Warm up AKR top_p_mask (split + >64 rows) and allocate persistent buffers outside graph capture."""
     if torch.version.hip is None or os.getenv("M31_V1_AKR_TOP_P", "1") == "0":
         return
-    from amd_kernels.sampling.top_p_mask_f32_v200064 import (
-        rows_grid,
-        top_p_blocker,
-        warmup_top_p_mask,
-    )
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")
+    rows_grid = _op_mod.rows_grid
+    top_p_blocker = _op_mod.top_p_blocker
+    warmup_top_p_mask = _op_mod.warmup_top_p_mask
     if top_p_blocker(200064, float("-inf")) is not None:
         return
     warmup_top_p_mask(torch.device(device))
@@ -1451,7 +1454,8 @@ def preallocate_akr_top_p_workspace(max_rows: int, device: torch.device) -> None
 
 
 def _get_top_p_buf(n_rows: int, device: torch.device):
-    from amd_kernels.sampling.top_p_mask_f32_v200064 import rows_grid
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    rows_grid = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064").rows_grid
     dev = torch.device(device)
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     key = torch.device("cuda", dev_idx)

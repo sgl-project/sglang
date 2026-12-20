@@ -469,9 +469,8 @@ class MiniMaxM3MLP(nn.Module):
             and not get_forward().sp_active
             and os.getenv("M31_V14_TARGET_SWIGLU_SMALL", "1") != "0"
         ):
-            from amd_kernels.gemm.mxfp8_gateup_swiglu_n6144_k6144_i3072 import (
-                mxfp8_gateup_swiglu_bf16,
-            )
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").mxfp8_gateup_swiglu_bf16
             act = mxfp8_gateup_swiglu_bf16(
                 x[0], x[1], self.gate_up_proj.weight, self.gate_up_proj.weight_scale_inv,
                 x[2], self.swiglu_alpha, 1.0, self.swiglu_limit, form="fp32",
@@ -2495,8 +2494,10 @@ class MiniMaxM3Model(nn.Module):
                     and 1 <= _m <= 2048
                     and getattr(self.layers[0].self_attn._fused_qkv_index, "_m31_akr_mxfp8", False)
                 ):
-                    from amd_kernels.embedding.vocab_gather_gemma_mxfp8_h6144 import vocab_gather_gemma_mxfp8
-                    from amd_kernels.gemm.mxfp8_common import gemm as _v15_gemm
+                    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+                    vocab_gather_gemma_mxfp8 = _require_amd_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144").vocab_gather_gemma_mxfp8
+                    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+                    _v15_gemm = _require_amd_op("gemm.common.mxfp8")
                     from sglang.srt.models.minimax_common.amd.m31_akr_qkv import AkrQkvInput
                     _l0_norm = self.layers[0].input_layernorm
                     _tile = _v15_gemm.prequant_code_tile_rows(_m, 2560, 6144, torch.bfloat16)

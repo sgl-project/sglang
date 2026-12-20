@@ -96,7 +96,8 @@ def _supported(p):
 
 def _verify_hip(host, device):
     """Check both AKR runtime handles before the first peer wait."""
-    from amd_kernels.common import hip_runtime
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    hip_runtime = _require_amd_op("common.hip_runtime")
 
     stream = torch.cuda.Stream(device=device)
     stream.synchronize()
@@ -162,8 +163,10 @@ def install(target):
         logger.warning("Skipping M3.1 AKR post-attention outside the TP4 target recipe")
         return
 
-    from amd_kernels.norm.gemma_add_rmsnorm_h6144 import allreduce_add_rmsnorm as ar
-    from amd_kernels.norm.gemma_add_rmsnorm_h6144.allreduce_add_rmsnorm import host
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    ar = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce")
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    host = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce_host")
 
     tp = p.tp_group
     rank = tp.rank_in_group
@@ -286,9 +289,8 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
     ):
         return None
 
-    from amd_kernels.norm.gemma_add_rmsnorm_h6144.allreduce_add_rmsnorm import (
-        FfnPartial,
-    )
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    FfnPartial = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce").FfnPartial
 
     from .m31_akr_qkv import AkrQkvInput
 
@@ -324,7 +326,8 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
 def _install_vocab_gather(model, rank, cpu_group):
     """Install shared TP4 peer VocabGather on target.model.embed_tokens (reused by draft)."""
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-    from amd_kernels.norm.gemma_add_rmsnorm_h6144.allreduce_add_rmsnorm import host
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    host = _require_amd_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce_host")
 
     embed = getattr(model, "embed_tokens", None)
     err = None
@@ -347,13 +350,15 @@ def _install_vocab_gather(model, rank, cpu_group):
     if any(errs):
         logger.warning("Skipping AKR VocabGather: %s", errs)
         return
-    from amd_kernels.embedding.vocab_gather_h6144 import VocabGather
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    VocabGather = _require_amd_op("embedding.minimax_m31.bf16.vocab_gather_h6144").VocabGather
 
     vg = VocabGather(embed.weight.data, rank, cpu_group)
     vg.warm_up()
     embed._m31_vocab_gather = vg
     if os.getenv("M31_V15_TARGET_VG_NORM", "1") != "0":
-        from amd_kernels.embedding.vocab_gather_gemma_mxfp8_h6144 import warmup_vocab_gather_gemma_mxfp8
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        warmup_vocab_gather_gemma_mxfp8 = _require_amd_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144").warmup_vocab_gather_gemma_mxfp8
         warmup_vocab_gather_gemma_mxfp8(vg, model.layers[0].input_layernorm.weight.data)
         embed._m31_vocab_gather_norm_warmed = True
     logger.info("M31 installed shared AKR VocabGather (+L0 norm) on TP%d", rank)

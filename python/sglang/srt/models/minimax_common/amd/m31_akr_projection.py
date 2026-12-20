@@ -76,13 +76,13 @@ def install_o(attn):
 @functools.cache
 def _warm_target_swiglu(device):
     import os as _v14_os
-    from amd_kernels.activation.swiglu_oai_mxfp8_i3072 import warmup_swiglu_oai_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_swiglu_oai_mxfp8 = _require_amd_op("activation.minimax_m31.mxfp8.swiglu_oai_i3072").warmup_swiglu_oai_mxfp8
 
     warmup_swiglu_oai_mxfp8(device=device, forms=("fp32",))
     if _v14_os.getenv("M31_V14_TARGET_SWIGLU_SMALL", "1") != "0":
-        from amd_kernels.gemm.mxfp8_gateup_swiglu_n6144_k6144_i3072 import (
-            warmup_mxfp8_gateup_swiglu_bf16,
-        )
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        warmup_mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").warmup_mxfp8_gateup_swiglu_bf16
         q16 = torch.zeros((16, 6144), dtype=torch.float8_e4m3fn, device=device)
         s32 = torch.full((32, 192), 127, dtype=torch.uint8, device=device)
         w = torch.zeros((6144, 6144), dtype=torch.float8_e4m3fn, device=device)
@@ -104,8 +104,10 @@ def install_dense(mlp, *, target_swiglu=False):
 
 def target_swiglu(mlp, gate_up):
     """AKR target form computes in FP32 and rounds once to BF16 before MXFP8."""
-    from amd_kernels.activation.swiglu_oai_mxfp8_i3072 import swiglu_oai_mxfp8
-    from amd_kernels.gemm.mxfp8_common import gemm
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    swiglu_oai_mxfp8 = _require_amd_op("activation.minimax_m31.mxfp8.swiglu_oai_i3072").swiglu_oai_mxfp8
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    gemm = _require_amd_op("gemm.common.mxfp8")
 
     if (
         gate_up.ndim != 2
@@ -140,7 +142,8 @@ class AkrProjection(LinearMethodBase):
         if self._packed:
             raise RuntimeError("M3.1 MXFP8 projection already shuffled")
         _check(layer, self.shape)
-        from amd_kernels.gemm.mxfp8_common import gemm
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        gemm = _require_amd_op("gemm.common.mxfp8")
 
         w, s = layer.weight.data, layer.weight_scale_inv.data
         if not gemm.preshuffle_mxfp8_weight_(w, s):
@@ -162,7 +165,8 @@ class AkrProjection(LinearMethodBase):
             or (self.shape == O and getattr(layer, "_m31_mxfp8_decode", False))
             or (self.shape == DOWN and getattr(layer, "_m31_target_swiglu", False))
         ):
-            from amd_kernels.gemm.mxfp8_common import gemm
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            gemm = _require_amd_op("gemm.common.mxfp8")
 
             codes, scales, m = x
             if (
@@ -202,7 +206,8 @@ class AkrProjection(LinearMethodBase):
             raise ValueError(f"M3.1 MXFP8 expected BF16 [M,{self.shape[1]}]")
         if output_tensor is not None and self.shape != O:
             raise ValueError("Only M3.1 O projection supports an output arena")
-        from amd_kernels.gemm.mxfp8_common import gemm
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        gemm = _require_amd_op("gemm.common.mxfp8")
 
         return gemm.mxfp8_linear(
             x, layer.weight, layer.weight_scale_inv, torch.bfloat16, out=output_tensor

@@ -111,7 +111,8 @@ def _report_local_small(bs: int, rank: int):
 
 @functools.cache
 def _adapt_top16_exe():
-    from . import m31_wide_top16
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    m31_wide_top16 = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.wide_top16")
     return m31_wide_top16.compile_top16_v3("adapt_c1_c4_c8")
 
 
@@ -124,16 +125,16 @@ class IndexPool:
     """One collective at backend startup. All calls for this pool are serialized."""
 
     def __init__(self, group, bound, draft_rows):
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.split4.host import (
-            IndexSplit4RankOwned,
-        )
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        IndexSplit4RankOwned = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.split4_host").IndexSplit4RankOwned
 
         if group.world_size != 4 or draft_rows not in (4, 8):
             raise ValueError("AKR decode CP requires TP4 with 4 or 8 linear verify rows")
         import ctypes
         import os
 
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16 import hip_ipc
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        hip_ipc = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.hip_ipc")
 
         # ROCm 10 images can have multiple HIP libraries mapped. Allocation on
         # device zero for every rank can silently route all IPC through one GPU.
@@ -218,9 +219,8 @@ class IndexStep:
         )
 
     def select(self, iq, pages, init_blocks, local_blocks):
-        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.topk import (
-            index_topk_decode_indices,
-        )
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        index_topk_decode_indices = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.topk").index_topk_decode_indices
 
         if (
             os.getenv("M31_SMALL_SCORES", "1") != "0"
@@ -231,10 +231,10 @@ class IndexStep:
             and local_blocks == 1
             and self.extra <= 16
         ):
-            from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.score_decode import (
-                nvfp4_index_score_rows,
-                nvfp4_index_top16_from_scores,
-            )
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _op_mod = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.score_decode")
+            nvfp4_index_score_rows = _op_mod.nvfp4_index_score_rows
+            nvfp4_index_top16_from_scores = _op_mod.nvfp4_index_top16_from_scores
             scores = self._m31_local[: self.rows * self.width].view(1, self.rows, self.width)
             nvfp4_index_score_rows(
                 iq[:, None, :], pages, scores, self.table, self.final, 0, 1,
@@ -264,7 +264,8 @@ class IndexStep:
             and self.width <= 16384
             and self.width % 64 == 0
         ):
-            from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.split4 import host
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            host = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.split4_host")
 
             top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=iq.device)
             _d_ptrs = self.cp.ping_ptrs if _fused_v17 else self.cp.mark_ptrs
@@ -287,7 +288,8 @@ class IndexStep:
             and 0 < self.width <= 16384
             and self.width % 64 == 0
         ):
-            from . import m31_wide_top16
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            m31_wide_top16 = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.wide_top16")
             m31_wide_top16.run_wide_top16(
                 _adapt_top16_exe(), scores, top, self.lengths, self.width, query_len=1
             )

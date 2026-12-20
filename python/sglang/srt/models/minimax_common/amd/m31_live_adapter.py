@@ -5,9 +5,12 @@ import logging
 import os
 
 import torch
-from amd_kernels.gemm.mxfp8_common import gemm
+from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+gemm = _require_amd_op("gemm.common.mxfp8")
 from sglang.srt.environ import envs
-from sglang.srt.models.minimax_common.amd import m31_live_kernel, m31_wr3_kernel
+from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+m31_live_kernel = _require_amd_op("attention.minimax_m31.nvfp4.live_qkv_insert")
+m31_wr3_kernel = _require_amd_op("attention.minimax_m31.nvfp4.wr3_qkv_insert")
 from sglang.srt.models.minimax_common.amd.m31_akr_qkv import AkrQkvInput
 from sglang.srt.models.minimax_common.amd.minimax_m3_hip import (
     MiniMaxM3Nvfp4KVPool, get_forward_context, nvfp4_layer_caches,
