@@ -2746,6 +2746,17 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        if not req.try_restore_grammar():
+            reason = FINISH_ABORT(
+                "Cannot restore grammar for optimistic prefill retry.",
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            self.release_prefill_sender(req, abort_sender=True)
+            self.request_retirer.abort(
+                req, reason=reason, finished_reason=reason.to_json()
+            )
+            return
+
         max_attempts = get_disagg().optimistic_prefill_attempts
         # Publish the computed prefix before releasing it. A write-through cache
         # keeps optimistic KV request-owned only to keep the backup off the

@@ -14,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.beam_search.batch_tail import append_beam_tail
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
@@ -567,6 +568,52 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             self.assertEqual(req.reasoning_tokens, 0)
         req.update_reasoning_tokens([9, 7], [8, 9])
         self.assertEqual(req.reasoning_tokens, 2)
+
+    def test_embedded_restart_aborts_before_release_if_rollback_fails(self):
+        class NoRollbackGrammar(BaseGrammarObject):
+            def accept_token(self, token):
+                self.current_token = token
+
+        class LimitedGrammar(NoRollbackGrammar):
+            def rollback(self, k):
+                if k > 1:
+                    raise ValueError("rollback window exceeded")
+
+        for grammar in (NoRollbackGrammar(), LimitedGrammar()):
+            with self.subTest(grammar=grammar):
+                req = Req(
+                    "retry", "", array("q", [1]), SamplingParams(), input_embeds=[[0.0]]
+                )
+                req.grammar = grammar
+                req.init_next_round_input()
+                for token in (41, 42):
+                    grammar.accept_token(token)
+                    req.output_ids.append(token)
+                req.kv.req_pool_idx = 0
+                retirer = _retirer()
+                events = []
+
+                def release(req, *args, **kwargs):
+                    events.append(list(req.output_ids))
+                    rollback.assert_called_once_with(2)
+                    req.kv.req_pool_idx = None
+
+                with (
+                    patch.object(
+                        grammar, "rollback", wraps=grammar.rollback
+                    ) as rollback,
+                    patch(
+                        "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+                        side_effect=release,
+                    ),
+                ):
+                    aborted = retract_all(reqs=[req], request_retirer=retirer)
+                self.assertEqual(events, [[41, 42]])
+                self.assertEqual(aborted, [req])
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                self.assertTrue(req.is_retracted)
+                retirer.abort_retracted(req, reason=req.to_finish)
+                retirer.send_abort_output.assert_called_once()
 
     def test_retract_aborts_requests_the_recompute_cannot_rebuild(self):
         for decode in (False, True):

@@ -155,7 +155,13 @@ class RequestRetirer:
     def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
         disagg = get_disagg()
         if disagg.disaggregation_mode != "decode":
-            return req.reprefill_action()
+            action = req.reprefill_action()
+            if (
+                action is RetractionAction.RESTART_GENERATION
+                and not req.try_restore_grammar()
+            ):
+                return RetractionAction.ABORT
+            return action
 
         # Both snapshot restore and rebootstrap need the last output as the
         # pending decode input. A pause skips the copy and can only rebootstrap.

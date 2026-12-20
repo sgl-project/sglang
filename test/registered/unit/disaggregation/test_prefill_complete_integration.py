@@ -14,6 +14,7 @@ import torch
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.constrained.outlines_backend import OutlinesGrammar
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -418,20 +419,54 @@ class TestAllocationIntegration(CustomTestCase):
                 self.accepted.append(token)
 
             def rollback(self, k):
+                if k > len(self.accepted):
+                    raise ValueError("cannot roll back reasoning tokens")
                 del self.accepted[-k:]
 
+        for wrapped, prefix in ((False, ()), (True, ()), (True, (7, 99))):
+            with self.subTest(wrapped=wrapped, prefix=prefix):
+                req = Req("retry", "", array("q", [1]), SamplingParams())
+                req.pending_bootstrap = True
+                inner = StatefulGrammar()
+                req.grammar = inner
+                if wrapped:
+                    req.grammar = ReasonerGrammarObject(
+                        grammar=inner, think_end_ids=[99]
+                    )
+                    req.grammar.maybe_init_reasoning(bool(prefix))
+                for token in (42, 43):
+                    req.init_next_round_input()
+                    for sampled in (*prefix, token):
+                        req.grammar.accept_token(sampled)
+                        req.output_ids.append(sampled)
+                    self.assertEqual(inner.accepted, [token])
+                    req.grammar.finished = True
+                    self.assertTrue(req.discard_unsent_output())
+                    self.assertFalse(req.output_ids)
+                    self.assertEqual(inner.accepted, [])
+                    self.assertFalse(req.grammar.finished)
+                    self.assertIsNone(req.grammar.current_token)
+
+    def test_optimistic_retry_aborts_if_grammar_cannot_roll_back(self):
         req = Req("retry", "", array("q", [1]), SamplingParams())
         req.pending_bootstrap = True
-        req.grammar = StatefulGrammar()
-        for token in (42, 43):
-            req.init_next_round_input()
-            req.grammar.accept_token(token)
-            req.grammar.finished = True
-            req.output_ids.append(token)
-            req.discard_unsent_output()
-            self.assertFalse(req.output_ids)
-            self.assertEqual(req.grammar.accepted, [])
-            self.assertFalse(req.grammar.finished)
+        req.grammar = BaseGrammarObject()
+        req.init_next_round_input()
+        req.output_ids.append(42)
+        scheduler = SimpleNamespace(
+            request_retirer=leaving_retirer(),
+            release_prefill_sender=Mock(),
+            waiting_queue=IndexedReqList(ListKind.WAITING),
+        )
+        launched = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        move([req], launched)
+        SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
+            scheduler, req
+        )
+        scheduler.release_prefill_sender.assert_called_once_with(req, abort_sender=True)
+        scheduler.request_retirer.abort.assert_called_once()
+        self.assertFalse(list(launched))
+        self.assertFalse(list(scheduler.waiting_queue))
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(

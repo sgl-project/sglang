@@ -1635,17 +1635,33 @@ class Req(ReqDllmMixin):
         self.output_dsa_topk_indices = None
         self.customized_info: Optional[Dict[str, List[Any]]] = None
 
-    def discard_unsent_output(self) -> None:
-        assert self.send_token_offset == self.send_output_token_logprobs_offset == 0
-        if self._initial_grammar is not None:
-            # Custom matchers may inherit BaseGrammarObject.copy(), which returns self.
-            if self._initial_grammar is self.grammar:
+    def try_restore_grammar(self) -> bool:
+        """Restore the matcher before releasing KV or discarding output history."""
+        saved = self._initial_grammar
+        if saved is None:
+            return True
+        live = self.grammar
+        assert isinstance(live, BaseGrammarObject)
+        if live.shares_matcher_with(saved):
+            # Only the live wrapper knows which tokens reached the inner matcher.
+            try:
                 if self.output_ids:
-                    self._initial_grammar.rollback(len(self.output_ids))
-                self._initial_grammar.finished = False
-            self.grammar = self._initial_grammar
-            self._initial_grammar = None
+                    live.rollback(len(self.output_ids))
+                saved.finished = False
+            except Exception:
+                logger.exception("Cannot roll back grammar for request %s", self.rid)
+                return False
+        self.grammar = saved
+        self._initial_grammar = None
+        return True
+
+    def discard_unsent_output(self) -> bool:
+        assert self.send_token_offset == self.send_output_token_logprobs_offset == 0
+        # Retraction already restored the grammar before releasing the KV row.
+        if self._initial_grammar is not None and not self.try_restore_grammar():
+            return False
         self._init_generation()
+        return True
 
     def reset_for_retract(self) -> None:
         # Increment retraction count before resetting other state. We should not reset this

@@ -229,8 +229,8 @@ def unresumable_abort_message(*, is_bidir: bool = False) -> str:
             "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
         )
     return (
-        "Retracted request aborted: an input_embeds request that has sent output "
-        "cannot be recomputed. Retry later."
+        "Retracted input_embeds request cannot restart after sending output "
+        "or failing to restore its grammar. Retry later."
     )
 
 

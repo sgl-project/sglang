@@ -118,6 +118,10 @@ class BaseGrammarObject:
     def copy(self) -> "BaseGrammarObject":
         return self
 
+    def shares_matcher_with(self, other: "BaseGrammarObject") -> bool:
+        """Whether advancing this grammar also advances the saved matcher."""
+        return self is other
+
     def memory_size_bytes(self) -> Optional[int]:
         """Approximate host memory held by the compiled artifact behind this
         grammar, or None when the backend cannot report it (the cache then
