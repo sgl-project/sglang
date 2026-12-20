@@ -14,128 +14,64 @@ impl Actor {
         }
     }
 
-    fn observe(
-        &mut self,
-        association: Association,
-        worker: &str,
-        domain: &Domain,
-        at: Instant,
-    ) -> Result<()> {
-        let task = association.session.clone();
-        let branch = association.branch_id.clone();
-        let route = (task.clone(), branch.clone());
-        if self
-            .routes
-            .get(&route)
-            .is_some_and(|(_, _, last)| *last > at)
-        {
-            return Err("stale route".into());
-        }
-        self.index.associate(association, &domain.pool)?;
-        self.last_seen.insert(task.clone(), at);
-        if self
-            .transport
-            .select(domain, Hint::Close, worker, &Requirements::default())
-            .is_some()
-        {
-            self.memberships
-                .insert((task.clone(), domain.clone()), worker.into());
-        }
-        let old = self
-            .routes
-            .insert(route, (worker.into(), domain.clone(), at));
-        if old.is_some_and(|(old_url, previous, _)| old_url != worker || previous != *domain) {
+    pub(super) fn routed(&mut self, route: Route) -> Result<()> {
+        let task = route.context.task(&self.config.caller_id);
+        let domain = self.domain(&route.worker)?;
+        let requirements = Requirements::default();
+        let supports = |hint| {
+            self.transport
+                .select(&domain, hint, &route.worker, &requirements)
+                .is_some()
+        };
+        let changed = self
+            .index
+            .associate(&task, &route, &domain, supports(Hint::Close))?;
+        if changed {
             for ((owner, _), intent) in &mut self.operations {
                 if owner != &task {
                     continue;
                 }
                 for job in &mut intent.jobs {
-                    if job.branch.as_ref() == Some(&branch)
-                        && ((job.worker != worker && job.action == Hint::Prefetch)
-                            || job.domain != *domain)
+                    if job.branch.as_ref() == Some(&route.context.branch_id)
+                        && ((job.worker != route.worker && job.action == Hint::Prefetch)
+                            || job.domain != domain)
                     {
                         job.cancel();
                     }
                 }
             }
         }
-        Ok(())
-    }
-
-    pub(super) fn routed(&mut self, route: Route) -> Result<()> {
-        let Route {
-            context,
-            tokens,
-            original_end,
-            salt,
-            worker,
-            observed_at: at,
-            prefetch_end,
-        } = route;
-        let task = context.task(&self.config.caller_id);
-        let domain = self.domain(&worker)?;
-        let request = context.request();
-        self.observe(
-            Association {
-                session: task.clone(),
-                session_revision: context.revision,
-                branch_id: context.branch_id,
-                branch_revision: context.branch_revision,
-                request: request.clone(),
-                compatibility: domain.compatibility(salt),
-                tokens,
-                original_end: original_end as u64,
-            },
-            &worker,
-            &domain,
-            at,
-        )?;
-        let Some(end) = prefetch_end.filter(|_| at.elapsed() < self.ttl()) else {
+        let Some(end) = route
+            .prefetch_end
+            .filter(|_| route.observed_at.elapsed() < self.ttl())
+        else {
             return Ok(());
         };
+        let read = supports(Hint::Prefetch)
+            && self
+                .backoff
+                .get(&domain)
+                .is_none_or(|until| *until <= Instant::now());
+        // A shared hit may need session membership even when there was no put.
+        let attach = supports(Hint::Attach);
+        let request = route.context.request();
+        let fingerprint = digest(
+            &serde_json::to_vec(&(&request.request_id, &request.incarnation, &route.worker))
+                .map_err(|error| ControlError::InvalidPayload(error.to_string()))?,
+        );
         let command = Request {
-            worker_url: Some(worker.clone()),
-            action: Some(Action::Prefetch),
-            target: Some(Selector::Request {
-                request_id: request.request_id.clone(),
-                request_incarnation: request.incarnation.clone(),
-            }),
+            worker_url: Some(route.worker),
+            target: Some(Selector::Request(request)),
             ..Default::default()
         };
-        let fingerprint = digest(
-            &serde_json::to_vec(&(&request.request_id, &request.incarnation, &worker))
-                .map_err(|err| ControlError::InvalidPayload(err.to_string()))?,
-        );
-        if self
-            .backoff
-            .get(&domain)
-            .is_none_or(|until| *until <= Instant::now())
-            && self
-                .transport
-                .select(&domain, Hint::Prefetch, &worker, &command.requirements)
-                .is_some()
-        {
-            self.submit(
-                &(task.clone(), format!("route-{fingerprint}")),
-                &command,
-                fingerprint.clone(),
-                Some(end),
-                None,
-            )?;
-        }
-        // An existing remote page may have been shared without another put.
-        if self
-            .transport
-            .select(&domain, Hint::Attach, &worker, &command.requirements)
-            .is_some()
-        {
-            self.submit(
-                &(task, format!("attach-{fingerprint}")),
-                &command,
-                fingerprint,
-                Some(end),
-                Some(Hint::Attach),
-            )?;
+        for (enabled, label, action) in [
+            (read, "route", Hint::Prefetch),
+            (attach, "attach", Hint::Attach),
+        ] {
+            if enabled {
+                let key = (task.clone(), format!("{label}-{fingerprint}"));
+                self.submit(&key, &command, fingerprint.clone(), action, Some(end))?;
+            }
         }
         Ok(())
     }
@@ -144,31 +80,37 @@ impl Actor {
         self.retired.retain(|_, until| *until > now);
         let idle = Duration::from_millis(self.config.session_idle_ms);
         let expired: Vec<_> = self
-            .last_seen
+            .index
+            .active
             .iter()
-            .filter(|(_, at)| now.duration_since(**at) >= idle)
+            .filter(|(_, session)| now.duration_since(session.last_seen) >= idle)
             .map(|(task, _)| task.clone())
             .collect();
         for task in expired {
             if let Ok(ended) = self.index.finish(&task, MAX_INTEGER, false) {
-                self.end_sessions(&ended);
+                self.end_sessions(ended);
             }
         }
     }
 
-    fn end_sessions(&mut self, ended: &[SessionIdentity]) -> Vec<Value> {
+    fn end_sessions(&mut self, ended: Vec<(SessionIdentity, Memberships)>) -> Value {
+        let (tasks, receivers): (Vec<_>, Vec<_>) = ended.into_iter().unzip();
         let mut intents = Vec::new();
+        let mut live = BTreeSet::new();
         for ((owner, id), intent) in &mut self.operations {
-            if ended.contains(owner) && !intent.settled() {
-                for job in &mut intent.jobs {
-                    job.cancel();
-                }
-                intents.push(json!({"task": owner, "intent_id": id}));
+            if !tasks.contains(owner) || intent.settled() {
+                continue;
             }
+            for job in &mut intent.jobs {
+                if let Some(claim) = job.claim.as_ref().filter(|_| job.live()) {
+                    live.insert((owner.clone(), claim.id.clone()));
+                }
+                job.cancel();
+            }
+            intents.push(json!({"task": owner, "intent_id": id}));
         }
-        self.routes.retain(|(owner, _), _| !ended.contains(owner));
-        for task in ended {
-            self.last_seen.remove(task);
+        let ttl = self.ttl();
+        for (task, memberships) in tasks.iter().zip(receivers) {
             if self.retired.len() >= self.config.limits.max_sessions {
                 if let Some(oldest) = self
                     .retired
@@ -181,21 +123,11 @@ impl Actor {
             }
             self.retired
                 .insert(task.clone(), Instant::now() + self.ttl());
-            let mut jobs = Vec::new();
-            let ttl = self.ttl();
-            self.memberships.retain(|(owner, domain), worker| {
-                if owner != task {
-                    return true;
-                }
-                jobs.push(Job::queued(
-                    worker.clone(),
-                    domain.clone(),
-                    Hint::Close,
-                    ttl,
-                ));
-                false
-            });
-            if !jobs.is_empty() {
+            if !memberships.is_empty() {
+                let jobs = memberships
+                    .into_iter()
+                    .map(|(domain, worker)| Job::queued(worker, domain, Hint::Close, ttl))
+                    .collect();
                 let id = self.next_id();
                 intents.push(json!({"task": task, "intent_id": id}));
                 self.operations.insert(
@@ -209,29 +141,13 @@ impl Actor {
                 );
             }
         }
-        intents
-    }
-
-    fn cleanup_receipt(&mut self, ended: &[SessionIdentity]) -> Value {
-        let mut live = BTreeSet::new();
-        for ((owner, _), intent) in &self.operations {
-            if !ended.contains(owner) {
-                continue;
-            }
-            for job in intent.jobs.iter().filter(|job| job.live()) {
-                if let Some(claim) = &job.claim {
-                    live.insert((owner, &claim.id));
-                }
-            }
-        }
         let claims: Vec<_> = live
             .into_iter()
             .map(|(owner, id)| json!({"task": owner, "claim_id": id}))
             .collect();
-        let intents = self.end_sessions(ended);
         json!({
             "state": "cleanup_requested",
-            "tasks": ended,
+            "tasks": tasks,
             "claims": claims,
             "intents": intents,
             "quiescent": intents.is_empty()
@@ -254,41 +170,41 @@ impl Actor {
             SessionEvent::TaskStarted => {
                 let parent = request.parent.map(|parent| self.identity(parent));
                 self.index.start_session(task.clone(), parent, revision)?;
-                self.last_seen.insert(task.clone(), Instant::now());
                 json!({"state": "active", "lifecycle": "explicit"})
             }
             SessionEvent::RequestObserved => {
                 let tokens = request.input_ids.take().ok_or("input_ids required")?;
-                let worker = request.worker_url.as_deref().ok_or("worker_url required")?;
-                let domain = self.domain(worker)?;
-                self.observe(
-                    Association {
-                        session: task.clone(),
-                        session_revision: revision,
-                        request: request.request_id()?,
+                self.routed(Route {
+                    context: crate::KvContext {
+                        session_id: task.session_id.clone(),
+                        incarnation: task.incarnation.clone(),
+                        revision,
+                        request_id: request.request_id.ok_or("request_id required")?,
+                        request_incarnation: request
+                            .request_incarnation
+                            .ok_or("request_incarnation required")?,
                         branch_id: request.branch_id.ok_or("branch_id required")?,
                         branch_revision: request
                             .branch_revision
                             .ok_or("branch_revision required")?,
-                        original_end: tokens.len() as u64,
-                        tokens,
-                        compatibility: domain.compatibility(request.cache_salt),
                     },
-                    worker,
-                    &domain,
-                    Instant::now(),
-                )?;
+                    original_end: tokens.len(),
+                    tokens,
+                    salt: request.cache_salt,
+                    worker: request.worker_url.ok_or("worker_url required")?,
+                    observed_at: Instant::now(),
+                    prefetch_end: None,
+                })?;
                 json!({"state": "associated"})
             }
             SessionEvent::RequestFinished => {
                 self.index
                     .forget_request(task, &request.request_id()?, revision)?;
-                self.last_seen.insert(task.clone(), Instant::now());
                 json!({"state": "request_unbound", "task_state": "active"})
             }
             SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {
                 let ended = self.index.finish(task, revision, request.cascade)?;
-                self.cleanup_receipt(&ended)
+                self.end_sessions(ended)
             }
             SessionEvent::Prepare
             | SessionEvent::Resume
@@ -298,16 +214,18 @@ impl Actor {
                     return Err("stale lifecycle revision".into());
                 }
                 let hint = match event {
-                    SessionEvent::ToolWait => Some(Hint::SessionPin),
-                    SessionEvent::RequestStarted => Some(Hint::Unpin),
-                    _ => None,
+                    SessionEvent::ToolWait => Hint::SessionPin,
+                    SessionEvent::RequestStarted => Hint::Unpin,
+                    _ if matches!(request.target, Some(Selector::StoredSession)) => {
+                        Hint::SessionPrefetch
+                    }
+                    _ => Hint::Prefetch,
                 };
-                request.action = Some(Action::Prefetch);
-                if hint.is_some() {
+                if matches!(hint, Hint::SessionPin | Hint::Unpin) {
                     request.target = Some(Selector::StoredSession);
                 }
-                let data = self.submit(key, &request, fingerprint, None, hint)?;
-                self.index.advance_revision(task, revision)?;
+                let data = self.submit(key, &request, fingerprint, hint, None)?;
+                self.index.advance(task, revision)?;
                 return Ok(data);
             }
         };
@@ -316,7 +234,7 @@ impl Actor {
                 .events
                 .iter()
                 .min_by_key(|(_, ev)| ev.expires)
-                .map(|(key, _)| key.clone())
+                .map(|(event_key, _)| event_key.clone())
             {
                 self.events.remove(&oldest);
             }

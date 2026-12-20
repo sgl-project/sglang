@@ -19,7 +19,7 @@ impl Actor {
         };
         let mut result = BTreeMap::new();
         for (name, window) in &job.domain.windows {
-            let pages = policy::component_pages(&job.pages, *window);
+            let pages = policy::component_pages(job.pages(), *window);
             let mut deadlines: BTreeMap<_, _> =
                 pages.iter().map(|page| (page, claim.until)).collect();
             for ((owner, _), intent) in &self.operations {
@@ -31,11 +31,12 @@ impl Actor {
                     {
                         continue;
                     }
-                    if let Some(other_claim) = &other.claim {
-                        for page in policy::component_pages(&other.pages, *window) {
-                            if let Some(until) = deadlines.get_mut(page) {
-                                *until = (*until).max(other_claim.until);
-                            }
+                    let Some(other_claim) = &other.claim else {
+                        continue;
+                    };
+                    for page in policy::component_pages(other.pages(), *window) {
+                        if let Some(until) = deadlines.get_mut(page) {
+                            *until = (*until).max(other_claim.until);
                         }
                     }
                 }
@@ -48,49 +49,42 @@ impl Actor {
         result
     }
 
+    fn ready_jobs(&self) -> Vec<(Key, usize)> {
+        // Reads share a concurrency budget. Mutations serialize within each domain.
+        let mut busy = BTreeSet::new();
+        let mut reads = 0;
+        let mut pending = Vec::new();
+        for (key, intent) in &self.operations {
+            for (index, job) in intent.jobs.iter().enumerate() {
+                match job.update.status {
+                    Status::Running if job.action == Hint::Prefetch => reads += 1,
+                    Status::Running => {
+                        busy.insert(&job.domain);
+                    }
+                    Status::Queued => pending.push((intent.sequence, key, index, job)),
+                    _ => {}
+                }
+            }
+        }
+        pending.sort_by_key(|(sequence, ..)| *sequence);
+        let mut ready = Vec::new();
+        for (_, key, index, job) in pending {
+            if job.action == Hint::Prefetch {
+                if reads >= self.config.max_workers {
+                    continue;
+                }
+                reads += 1;
+            } else if !busy.insert(&job.domain) {
+                continue;
+            }
+            ready.push((key.clone(), index));
+        }
+        ready
+    }
+
     pub(super) async fn dispatch(&mut self) {
         self.cleanup();
-        let mut busy = BTreeSet::new();
-        // Prefix reads are independent. Bound the number in flight and
-        // serialize membership changes and deadline updates within each pool.
-        let mut reads = 0;
-        for job in self.operations.values().flat_map(|op| &op.jobs) {
-            if job.update.status == Status::Running {
-                if job.action == Hint::Prefetch {
-                    reads += 1;
-                } else {
-                    busy.insert(job.domain.clone());
-                }
-            }
-        }
-        let mut queue = Vec::new();
-        let mut pending: Vec<_> = self
-            .operations
-            .iter()
-            .filter(|(_, op)| {
-                op.jobs
-                    .iter()
-                    .any(|job| job.update.status == Status::Queued)
-            })
-            .collect();
-        pending.sort_by_key(|(_, op)| op.sequence);
-        for (key, intent) in pending {
-            for (index, job) in intent.jobs.iter().enumerate() {
-                if job.update.status != Status::Queued {
-                    continue;
-                }
-                if job.action == Hint::Prefetch {
-                    if reads >= self.config.max_workers {
-                        continue;
-                    }
-                    reads += 1;
-                } else if !busy.insert(job.domain.clone()) {
-                    continue;
-                }
-                queue.push((key.clone(), index));
-            }
-        }
-        for (key, index) in queue {
+        for (key, index) in self.ready_jobs() {
             let id = self.next_id();
             let intent = &self.operations[&key];
             let job = &intent.jobs[index];
@@ -117,7 +111,7 @@ impl Actor {
                         .as_millis()
                         .min(self.config.rpc_timeout_ms as u128) as u64,
                 max_objects: self.config.max_prefetch_objects,
-                pages: &job.pages,
+                pages: job.pages(),
                 deadlines: self.deadlines(&key, job),
             };
             let result = tokio::time::timeout(
@@ -125,59 +119,59 @@ impl Actor {
                 self.transport.send(peer.clone(), &hint),
             )
             .await;
-            let Some(job) = self
+            let Some(delivered) = self
                 .operations
                 .get_mut(&key)
-                .and_then(|intent| intent.jobs.get_mut(index))
+                .and_then(|current| current.jobs.get_mut(index))
             else {
                 continue;
             };
             if matches!(result, Ok(Ok(()))) {
-                match job.action {
+                match delivered.action {
                     Hint::Prefetch | Hint::SessionPrefetch => self.feedback.prefetch_sent += 1,
                     Hint::Pin | Hint::SessionPin => self.feedback.pin_sent += 1,
                     Hint::Attach => self.feedback.attach_sent += 1,
                     _ => {}
                 }
-                job.sent = Some((peer, id));
-                job.attempts += 1;
-                job.deadline = job
+                delivered.sent = Some((peer, id));
+                delivered.attempts += 1;
+                delivered.deadline = delivered
                     .deadline
                     .min(Instant::now() + Duration::from_millis(self.config.rpc_timeout_ms));
-                job.update.status = Status::Running;
+                delivered.update.status = Status::Running;
             } else {
                 self.feedback.unknown += 1;
-                job.update.status = Status::Unknown;
-                job.update.code = Some("delivery_unconfirmed".into());
+                delivered.update.status = Status::Unknown;
+                delivered.update.code = Some("delivery_unconfirmed".into());
             }
         }
     }
 
     fn cleanup(&mut self) {
         let ttl = self.ttl();
-        for intent in self.operations.values_mut() {
-            for job in &mut intent.jobs {
-                if !job.cancelled
-                    || job.update.status.pending()
-                    || job.update.status == Status::Unknown
-                {
-                    continue;
-                }
-                if job.live() {
-                    if let Some(claim) = job.claim.as_mut() {
-                        claim.until = 0;
-                        claim.revision += 1;
-                        job.update = Update::new(Status::Queued);
-                        job.deadline = Instant::now() + ttl;
-                        job.sent = None;
-                    }
-                } else if job.action == Hint::SessionPin && job.update.status == Status::Completed {
-                    job.action = Hint::Unpin;
-                    job.update = Update::new(Status::Queued);
-                    job.deadline = Instant::now() + ttl;
-                    job.sent = None;
-                }
+        for job in self
+            .operations
+            .values_mut()
+            .flat_map(|intent| &mut intent.jobs)
+        {
+            if !job.cancelled || job.update.status.pending() || job.update.status == Status::Unknown
+            {
+                continue;
             }
+            if job.live() {
+                let Some(claim) = &mut job.claim else {
+                    continue;
+                };
+                claim.until = 0;
+                claim.revision += 1;
+            } else if job.action == Hint::SessionPin && job.update.status == Status::Completed {
+                job.action = Hint::Unpin;
+            } else {
+                continue;
+            }
+            job.update = Update::new(Status::Queued);
+            job.deadline = Instant::now() + ttl;
+            job.sent = None;
         }
     }
 

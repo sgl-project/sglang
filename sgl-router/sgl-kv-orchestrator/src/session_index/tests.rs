@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::{models::storage_pages, protocol::HashScheme};
+use crate::{models::storage_pages, KvContext};
 
 fn index() -> SessionIndex {
     SessionIndex::new(SessionLimits {
@@ -25,30 +25,34 @@ fn task(id: &str) -> SessionIdentity {
     }
 }
 
-fn request(id: &str) -> RequestIdentity {
-    RequestIdentity {
-        request_id: id.into(),
-        incarnation: "i".into(),
+fn route(revision: u64, id: &str, len: usize) -> Route {
+    Route {
+        context: KvContext {
+            session_id: "child".into(),
+            incarnation: "i".into(),
+            revision,
+            branch_id: "main".into(),
+            branch_revision: revision,
+            request_id: id.into(),
+            request_incarnation: "i".into(),
+        },
+        tokens: vec![revision as u32; len],
+        original_end: len,
+        salt: None,
+        worker: "worker".into(),
+        observed_at: Instant::now(),
+        prefetch_end: None,
     }
 }
 
-fn association(revision: u64, branch: &str, id: &str) -> Association {
-    Association {
-        session: task("child"),
-        session_revision: revision,
-        branch_id: branch.into(),
-        branch_revision: revision,
-        request: request(id),
-        tokens: vec![revision as u32; 5],
-        original_end: 5,
-        compatibility: Compatibility {
-            namespace: "w".into(),
-            cache_salt: None,
-            layout_id: "full".into(),
-            page_size: 2,
-            components: vec!["full".into()],
-            hash_scheme: HashScheme::Tokens,
-        },
+fn domain(page_size: u64) -> Domain {
+    Domain {
+        pool: "pool".into(),
+        tenant: "tenant".into(),
+        namespace: "w".into(),
+        layout_id: "full".into(),
+        page_size,
+        windows: BTreeMap::from([("full".into(), 0)]),
     }
 }
 
@@ -61,43 +65,40 @@ fn latest_branch_and_frozen_request_share_bounded_material() {
         branch_id: "main".into(),
         revision: None,
     };
-    let first = Selector::Request {
-        request_id: "r".into(),
-        request_incarnation: "i".into(),
-    };
-    index
-        .associate(association(1, "main", "r"), "pool")
-        .unwrap();
+    let initial = route(1, "r", 5);
+    let first = Selector::Request(initial.context.request());
+    let layout = domain(2);
+    index.associate(&child, &initial, &layout, false).unwrap();
     let frozen = index.select(&child, &branch).unwrap()[0].unwrap();
     assert_eq!(frozen.original_end, 5);
-    assert_eq!(frozen.pages(None).1, 4);
+    assert_eq!(frozen.pages(None).1, 2);
     assert_eq!(index.usage.token_material_bytes, 16);
     index
-        .associate(association(2, "main", "s"), "pool")
+        .associate(&child, &route(2, "s", 5), &layout, false)
         .unwrap();
     for (selector, token) in [(&first, 1), (&branch, 2), (&Selector::Session, 2)] {
         let selected = index.select(&child, selector).unwrap()[0].unwrap();
         assert_eq!(selected.pages(None).0, storage_pages(&[token; 4], 2, None));
     }
-    let mut stale = association(3, "main", "s");
-    stale.branch_revision = 1;
-    assert_eq!(index.associate(stale, "pool"), Err("StaleRevision".into()));
-    let mut large = association(3, "main", "s");
-    large.tokens = vec![0; 8];
-    large.original_end = 8;
-    for change in [
-        large,
-        association(3, "side", "s"),
-        association(3, "main", "t"),
-    ] {
+    let change = |sessions: &mut SessionIndex, input: Route| {
+        sessions.associate(&child, &input, &layout, false)
+    };
+    let mut stale = route(3, "s", 5);
+    stale.context.branch_revision = 1;
+    assert_eq!(change(&mut index, stale), Err("StaleRevision".into()));
+    let mut side = route(3, "s", 5);
+    side.context.branch_id = "side".into();
+    for input in [side, route(3, "s", 8), route(3, "t", 5)] {
         assert!(matches!(
-            index.associate(change, "pool"),
+            change(&mut index, input),
             Err(ControlError::Capacity(_))
         ));
     }
     assert_eq!(index.session_revision(&child), Some(2));
     assert_eq!(index.usage.token_material_bytes, 32);
-    index.forget_request(&child, &request("r"), 3).unwrap();
+    index
+        .forget_request(&child, &initial.context.request(), 3)
+        .unwrap();
     assert_eq!(
         index.select(&child, &first).unwrap_err(),
         ControlError::from("unknown request")
@@ -108,22 +109,26 @@ fn latest_branch_and_frozen_request_share_bounded_material() {
 #[test]
 fn snapshots_share_binary_pages_with_jobs() {
     let mut index = index();
+    index.limits.max_token_material_bytes = 64;
     let child = task("child");
     index.start_session(child.clone(), None, 0).unwrap();
-    let mut input = association(1, "main", "r");
-    input.compatibility.page_size = 16;
-    input.tokens = vec![1; 17];
-    input.original_end = 17;
-    index.associate(input, "pool").unwrap();
+    index
+        .associate(&child, &route(1, "r", 33), &domain(16), false)
+        .unwrap();
     let prefix = index.select(&child, &Selector::Session).unwrap()[0].unwrap();
-    let (pages, end) = prefix.pages(None);
-    assert!(Arc::ptr_eq(&pages, &prefix.pages(Some(16)).0));
-    assert_eq!(end, 16);
-    assert!(prefix.pages(Some(15)).0.is_empty());
-    assert_eq!(index.usage.token_material_bytes, 32);
+    let (pages, count) = prefix.pages(None);
+    let (partial, selected) = prefix.pages(Some(16));
+    assert!(Arc::ptr_eq(&pages, &partial));
+    assert_eq!(selected, 1);
+    let mut other = domain(16);
+    other.tenant = "another".into();
+    assert!(!prefix.compatible(&other));
+    assert_eq!(count, 2);
+    assert_eq!(prefix.pages(Some(15)).1, 0);
+    assert_eq!(index.usage.token_material_bytes, 64);
     index.finish(&child, 2, false).unwrap();
     assert_eq!(index.usage.token_material_bytes, 0);
-    assert_eq!(pages, storage_pages(&[1; 16], 16, None));
+    assert_eq!(pages, storage_pages(&[1; 32], 16, None));
 }
 
 #[test]
@@ -138,15 +143,20 @@ fn finish_reclaims_exactly_the_selected_sessions() {
         let extra = index.start_session(task("extra"), None, 0);
         assert!(matches!(extra, Err(ControlError::Capacity(_))));
         index
-            .associate(association(1, "main", "r"), "pool")
+            .associate(&child, &route(1, "r", 5), &domain(2), true)
             .unwrap();
         let ended = index.finish(&parent, 1, cascade).unwrap();
-        assert_eq!(ended.contains(&child), cascade);
+        assert_eq!(
+            ended
+                .iter()
+                .any(|(id, peers)| id == &child && peers.len() == 1),
+            cascade
+        );
         if !cascade {
             assert_eq!(index.session_revision(&child), Some(1));
             index.finish(&child, 2, false).unwrap();
         }
-        assert_eq!(index.usage(), IndexUsage::default());
+        assert_eq!(index.usage, IndexUsage::default());
     }
 }
 

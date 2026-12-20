@@ -7,11 +7,12 @@
 mod tests;
 
 use crate::{
+    ingress::Route,
     models::{Compatibility, Prefix, SessionIdentity},
-    protocol::{validate_compatibility, Selector, MAX_INTEGER},
+    protocol::{Domain, RequestIdentity, Selector, MAX_INTEGER},
     ControlError,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 type Result<T> = std::result::Result<T, ControlError>;
 
@@ -28,61 +29,55 @@ pub struct SessionLimits {
     pub max_components: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RequestIdentity {
-    pub request_id: String,
-    pub incarnation: String,
-}
-
-struct Branch {
-    prefix: Arc<Prefix>,
+pub(crate) struct Branch {
+    pub prefix: Arc<Prefix>,
     revision: u64,
-}
-
-pub struct Association {
-    pub session: SessionIdentity,
-    pub session_revision: u64,
-    pub branch_id: String,
-    pub branch_revision: u64,
-    pub request: RequestIdentity,
-    pub compatibility: Compatibility,
-    pub tokens: Vec<u32>,
-    pub original_end: u64,
+    pub worker: String,
+    pub at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct IndexUsage {
+pub(crate) struct IndexUsage {
     pub sessions: usize,
     pub branches: usize,
     pub requests: usize,
     pub token_material_bytes: usize,
 }
 
-struct Session {
-    revision: u64,
+pub(crate) type Memberships = BTreeMap<Domain, String>;
+
+pub(crate) struct Session {
+    pub last_seen: Instant,
+    pub memberships: Memberships,
+    pub revision: u64,
     start_revision: u64,
     parent: Option<SessionIdentity>,
     branches: BTreeMap<String, Branch>,
     requests: BTreeMap<RequestIdentity, Arc<Prefix>>,
 }
 
-pub struct SessionIndex {
+impl Session {
+    pub fn route(&self, branch: Option<&str>) -> Option<&Branch> {
+        match branch {
+            Some(id) => self.branches.get(id),
+            None => self.branches.values().max_by_key(|candidate| candidate.at),
+        }
+    }
+}
+
+pub(crate) struct SessionIndex {
     limits: SessionLimits,
-    sessions: BTreeMap<SessionIdentity, Session>,
-    usage: IndexUsage,
+    pub active: BTreeMap<SessionIdentity, Session>,
+    pub usage: IndexUsage,
 }
 
 impl SessionIndex {
     pub fn new(limits: SessionLimits) -> Self {
         Self {
             limits,
-            sessions: BTreeMap::new(),
+            active: BTreeMap::new(),
             usage: IndexUsage::default(),
         }
-    }
-
-    pub fn usage(&self) -> IndexUsage {
-        self.usage
     }
 
     fn check_id(&self, id: &str) -> Result<()> {
@@ -93,7 +88,6 @@ impl SessionIndex {
     }
 
     fn check_compatibility(&self, compatibility: &Compatibility) -> Result<()> {
-        validate_compatibility(compatibility)?;
         for id in [&compatibility.namespace, &compatibility.layout_id]
             .into_iter()
             .chain(&compatibility.components)
@@ -122,8 +116,9 @@ impl SessionIndex {
         for field in [&id.caller_id, &id.session_id, &id.incarnation] {
             self.check_id(field)?;
         }
-        if let Some(session) = self.sessions.get(&id) {
+        if let Some(session) = self.active.get_mut(&id) {
             return if session.parent == parent && session.start_revision == revision {
+                session.last_seen = Instant::now();
                 Ok(())
             } else {
                 Err(ControlError::Conflict("Conflict".into()))
@@ -133,23 +128,25 @@ impl SessionIndex {
             return Err("StaleRevision".into());
         }
         if self
-            .sessions
+            .active
             .keys()
             .any(|session| session.caller_id == id.caller_id && session.session_id == id.session_id)
         {
             return Err(ControlError::Conflict("Conflict".into()));
         }
-        if parent.as_ref().is_some_and(|parent| {
-            parent.caller_id != id.caller_id || !self.sessions.contains_key(parent)
+        if parent.as_ref().is_some_and(|owner| {
+            owner.caller_id != id.caller_id || !self.active.contains_key(owner)
         }) {
             return Err("UnknownParent".into());
         }
-        if self.usage.sessions >= self.limits.max_sessions {
+        if self.active.len() >= self.limits.max_sessions {
             return Err(ControlError::Capacity("sessions capacity".into()));
         }
-        self.sessions.insert(
+        self.active.insert(
             id,
             Session {
+                last_seen: Instant::now(),
+                memberships: BTreeMap::new(),
                 revision,
                 start_revision: revision,
                 parent,
@@ -162,62 +159,61 @@ impl SessionIndex {
     }
 
     pub fn session_revision(&self, task: &SessionIdentity) -> Option<u64> {
-        self.sessions.get(task).map(|session| session.revision)
+        self.active.get(task).map(|session| session.revision)
     }
 
-    fn advance(&mut self, task: &SessionIdentity, revision: u64) -> Result<&mut Session> {
-        let session = self.sessions.get_mut(task).ok_or("task_started required")?;
+    pub fn advance(&mut self, task: &SessionIdentity, revision: u64) -> Result<&mut Session> {
+        let session = self.active.get_mut(task).ok_or("task_started required")?;
         if revision <= session.revision || revision >= MAX_INTEGER {
             return Err("StaleRevision".into());
         }
         session.revision = revision;
+        session.last_seen = Instant::now();
         Ok(session)
     }
 
-    pub fn advance_revision(&mut self, task: &SessionIdentity, revision: u64) -> Result<()> {
-        self.advance(task, revision).map(drop)
-    }
-
-    pub fn associate(&mut self, association: Association, pool: &str) -> Result<()> {
-        let Association {
-            session: task,
-            session_revision,
-            branch_id,
-            branch_revision,
-            request,
-            compatibility,
-            tokens,
-            original_end,
-        } = association;
-        self.check_id(&branch_id)?;
+    /// A route and its prefix become visible together after successful admission.
+    pub fn associate(
+        &mut self,
+        task: &SessionIdentity,
+        route: &Route,
+        domain: &Domain,
+        supports_close: bool,
+    ) -> Result<bool> {
+        let context = &route.context;
+        let request = context.request();
+        self.check_id(&context.branch_id)?;
         self.check_id(&request.request_id)?;
         self.check_id(&request.incarnation)?;
-        self.check_compatibility(&compatibility)?;
-        let session = self
-            .sessions
-            .get_mut(&task)
-            .ok_or("task_started required")?;
-        let branch = session.branches.get(&branch_id);
-        let previous = session.requests.get(&request);
-        let prefix = Arc::new(Prefix::observed(
-            branch_id.clone(),
-            pool,
-            compatibility,
-            &tokens,
-            original_end,
-        )?);
-        if session_revision == session.revision
-            && branch.is_some_and(|current| {
-                current.revision == branch_revision && current.prefix == prefix
-            })
-            && previous == Some(&prefix)
-        {
-            return Ok(());
+        // Domain fields were validated when the receiver registered.
+        let layout = domain.compatibility(route.salt.clone());
+        self.check_compatibility(&layout)?;
+        let session = self.active.get_mut(task).ok_or("task_started required")?;
+        let branch = session.branches.get(&context.branch_id);
+        if branch.is_some_and(|current| current.at > route.observed_at) {
+            return Err("stale route".into());
         }
-        if session_revision <= session.revision
-            || session_revision >= MAX_INTEGER
-            || branch_revision > MAX_INTEGER
-            || branch.is_some_and(|current| branch_revision <= current.revision)
+        let changed = branch.is_some_and(|current| {
+            current.worker != route.worker || !current.prefix.compatible(domain)
+        });
+        let previous = session.requests.get(&request);
+        let observed = Prefix::observed(
+            context.branch_id.clone(),
+            domain,
+            layout,
+            &route.tokens,
+            route.original_end as u64,
+        )?;
+        let replay = context.revision == session.revision
+            && branch.is_some_and(|current| {
+                current.revision == context.branch_revision && *current.prefix == observed
+            })
+            && previous.map(Arc::as_ref) == Some(&observed);
+        if !replay
+            && (context.revision <= session.revision
+                || context.revision >= MAX_INTEGER
+                || context.branch_revision > MAX_INTEGER
+                || branch.is_some_and(|current| context.branch_revision <= current.revision))
         {
             return Err("StaleRevision".into());
         }
@@ -239,21 +235,33 @@ impl SessionIndex {
                 .sum(),
         };
         self.usage.token_material_bytes = (self.usage.token_material_bytes - reclaimed)
-            .checked_add(prefix.bytes())
+            .checked_add(observed.bytes())
             .filter(|bytes| *bytes <= self.limits.max_token_material_bytes)
             .ok_or_else(|| ControlError::Capacity("token material capacity".into()))?;
         self.usage.branches += usize::from(branch.is_none());
         self.usage.requests += usize::from(previous.is_none());
-        session.revision = session_revision;
+        if supports_close {
+            session
+                .memberships
+                .insert(domain.clone(), route.worker.clone());
+        }
+        session.revision = context.revision;
+        session.last_seen = session.last_seen.max(route.observed_at);
+        let prefix = match previous {
+            Some(frozen) if replay => frozen.clone(),
+            _ => Arc::new(observed),
+        };
         session.branches.insert(
-            branch_id,
+            context.branch_id.clone(),
             Branch {
                 prefix: prefix.clone(),
-                revision: branch_revision,
+                revision: context.branch_revision,
+                worker: route.worker.clone(),
+                at: route.observed_at,
             },
         );
         session.requests.insert(request, prefix);
-        Ok(())
+        Ok(changed)
     }
 
     pub fn forget_request(
@@ -278,15 +286,15 @@ impl SessionIndex {
         task: &SessionIdentity,
         revision: u64,
         cascade: bool,
-    ) -> Result<Vec<SessionIdentity>> {
+    ) -> Result<Vec<(SessionIdentity, Memberships)>> {
         let current = self.session_revision(task).ok_or("task_started required")?;
         if revision <= current || revision > MAX_INTEGER {
             return Err("StaleRevision".into());
         }
         let mut ended = Vec::new();
-        let mut pending = vec![task.clone()];
-        while let Some(id) = pending.pop() {
-            let session = self.sessions.remove(&id).ok_or("task_started required")?;
+        let mut pending = std::collections::VecDeque::from([task.clone()]);
+        while let Some(id) = pending.pop_front() {
+            let session = self.active.remove(&id).ok_or("task_started required")?;
             self.usage.sessions -= 1;
             self.usage.branches -= session.branches.len();
             self.usage.requests -= session.requests.len();
@@ -297,15 +305,15 @@ impl SessionIndex {
             {
                 self.usage.token_material_bytes -= prefix.bytes();
             }
-            for (child, active) in &mut self.sessions {
+            for (child, active) in &mut self.active {
                 if active.parent.as_ref() == Some(&id) {
                     active.parent = None;
                     if cascade {
-                        pending.push(child.clone());
+                        pending.push_back(child.clone());
                     }
                 }
             }
-            ended.push(id);
+            ended.push((id, session.memberships));
         }
         Ok(ended)
     }
@@ -315,7 +323,7 @@ impl SessionIndex {
         task: &SessionIdentity,
         selector: &'a Selector,
     ) -> Result<Vec<Option<&'a Prefix>>> {
-        let session = self.sessions.get(task).ok_or("task_started required")?;
+        let session = self.active.get(task).ok_or("task_started required")?;
         let prefix = match selector {
             Selector::StoredSession => return Ok(vec![None]),
             Selector::Session => {
@@ -335,19 +343,10 @@ impl SessionIndex {
                 }
                 &branch.prefix
             }
-            Selector::Request {
-                request_id,
-                request_incarnation,
-            } => {
-                let request = RequestIdentity {
-                    request_id: request_id.clone(),
-                    incarnation: request_incarnation.clone(),
-                };
-                session.requests.get(&request).ok_or("unknown request")?
-            }
+            Selector::Request(request) => session.requests.get(request).ok_or("unknown request")?,
             Selector::Prefix(prefix) => {
                 self.check_compatibility(&prefix.layout)?;
-                prefix
+                prefix.as_ref()
             }
         };
         Ok(vec![Some(prefix)])

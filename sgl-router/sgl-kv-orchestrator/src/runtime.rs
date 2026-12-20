@@ -12,7 +12,7 @@ use crate::{
     models::{PageHash, Prefix, SessionIdentity},
     policy,
     protocol::*,
-    session_index::{Association, RequestIdentity, SessionIndex},
+    session_index::{Memberships, Session, SessionIndex},
     transport::{now_ms, Transport},
     OrchestrationConfig,
 };
@@ -36,7 +36,6 @@ pub(crate) struct Actor {
     config: OrchestrationConfig,
     workers: Box<dyn Fn() -> Vec<String> + Send>,
     index: SessionIndex,
-    routes: BTreeMap<(SessionIdentity, String), (String, Domain, Instant)>,
     operations: BTreeMap<Key, Intent>,
     events: BTreeMap<Key, EventReceipt>,
     transport: Transport,
@@ -45,9 +44,7 @@ pub(crate) struct Actor {
     feedback: Feedback,
     serial: u64,
     instance: String,
-    last_seen: BTreeMap<SessionIdentity, Instant>,
     retired: BTreeMap<SessionIdentity, Instant>,
-    memberships: BTreeMap<(SessionIdentity, Domain), String>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -92,7 +89,8 @@ struct Job {
     worker: String,
     domain: Domain,
     branch: Option<String>,
-    pages: Arc<[PageHash]>,
+    hashes: Arc<[PageHash]>,
+    page_count: usize,
     action: Hint,
     claim: Option<Claim>,
     deadline: Instant,
@@ -118,7 +116,8 @@ impl Job {
             worker,
             domain,
             branch: None,
-            pages: Arc::default(),
+            hashes: Arc::default(),
+            page_count: 0,
             action,
             claim: None,
             deadline: now + ttl,
@@ -128,6 +127,10 @@ impl Job {
             cancelled: false,
             attempts: 0,
         }
+    }
+
+    fn pages(&self) -> &[PageHash] {
+        &self.hashes[..self.page_count]
     }
 
     fn live(&self) -> bool {
@@ -147,7 +150,7 @@ impl Job {
 
     fn matches(&self, other: &Self) -> bool {
         self.domain == other.domain
-            && self.pages == other.pages
+            && self.pages() == other.pages()
             && self
                 .claim
                 .as_ref()
@@ -242,7 +245,7 @@ impl Intent {
     }
 }
 
-fn digest(value: &[u8]) -> String {
+pub(crate) fn digest(value: &[u8]) -> String {
     format!("{:x}", Sha256::digest(value))
 }
 
@@ -261,10 +264,7 @@ impl Actor {
             feedback: Feedback::default(),
             serial: 0,
             instance: uuid::Uuid::new_v4().simple().to_string(),
-            last_seen: BTreeMap::new(),
             retired: BTreeMap::new(),
-            memberships: BTreeMap::new(),
-            routes: BTreeMap::new(),
             operations: BTreeMap::new(),
             events: BTreeMap::new(),
             backoff: BTreeMap::new(),
@@ -278,8 +278,8 @@ impl Actor {
             tokio::select! {
                 message = rx.recv() => match message {
                     None => break,
-                    Some(Message::Api(body, reply)) => {
-                        let _ = reply.send(self.api(body));
+                    Some(Message::Api(request, fingerprint, reply)) => {
+                        let _ = reply.send(self.api(*request, fingerprint));
                     }
                     Some(Message::Routed(route)) => {
                         if let Err(error) = self.routed(*route) {

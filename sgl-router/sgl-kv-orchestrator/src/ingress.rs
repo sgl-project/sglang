@@ -4,8 +4,11 @@
 //! Bounded ingress for Router lifecycle requests and passive routing observations.
 
 use crate::{
-    models::SessionIdentity, protocol::MAX_SCOPE_TOKENS, runtime::Actor,
-    session_index::RequestIdentity, OrchestrationConfig,
+    models::SessionIdentity,
+    policy,
+    protocol::{Request, RequestIdentity, MAX_SCOPE_TOKENS},
+    runtime::{digest, Actor},
+    OrchestrationConfig,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
@@ -68,7 +71,11 @@ impl KvContext {
 }
 
 pub(crate) enum Message {
-    Api(Value, oneshot::Sender<Result<Value, ControlError>>),
+    Api(
+        Box<Request>,
+        String,
+        oneshot::Sender<Result<Value, ControlError>>,
+    ),
     Routed(Box<Route>),
 }
 
@@ -126,12 +133,16 @@ impl Runtime {
     }
 
     pub async fn api(&self, value: Value) -> Result<Value, ControlError> {
+        let fingerprint = digest(value.to_string().as_bytes());
+        let request = serde_json::from_value(value)
+            .map_err(|error| ControlError::InvalidPayload(error.to_string()))?;
+        policy::validate(&request)?;
         let (tx, rx) = oneshot::channel();
         const UNAVAILABLE: ControlError = ControlError::Unavailable(
             "control response unavailable; query with the same message_id",
         );
         self.tx
-            .try_send(Message::Api(value, tx))
+            .try_send(Message::Api(Box::new(request), fingerprint, tx))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => {
                     ControlError::Capacity("orchestration queue full".into())
@@ -148,7 +159,7 @@ impl Runtime {
         )
         .await
         {
-            Ok(Ok(value)) => value,
+            Ok(Ok(reply)) => reply,
             _ => Err(UNAVAILABLE),
         }
     }
@@ -207,11 +218,11 @@ impl Runtime {
         &self,
         context: &KvContext,
         worker: &str,
-        tokens: Option<&[u32]>,
+        input: Option<&[u32]>,
         salt: Option<&str>,
         prefetch_end: Option<usize>,
     ) {
-        let Some(tokens) = tokens else { return };
+        let Some(tokens) = input else { return };
         let Ok(permit) = self.tx.try_reserve() else {
             self.dropped_routes.fetch_add(1, Ordering::Relaxed);
             return;

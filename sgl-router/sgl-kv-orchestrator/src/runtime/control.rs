@@ -41,16 +41,12 @@ impl Actor {
             "owners": owners,
             "feedback": self.feedback,
             "dropped_route_events": self.dropped.load(Ordering::Relaxed),
-            "index": self.index.usage(),
+            "index": self.index.usage,
             "active": self.operations.values().filter(|intent| !intent.settled()).count()
         })
     }
 
-    pub(super) fn api(&mut self, body: Value) -> Result<Value> {
-        let fingerprint = digest(body.to_string().as_bytes());
-        let mut request: Request = serde_json::from_value(body)
-            .map_err(|error| ControlError::InvalidPayload(error.to_string()))?;
-        policy::validate(&request)?;
+    pub(super) fn api(&mut self, mut request: Request, fingerprint: String) -> Result<Value> {
         let kind = request.kind.unwrap_or(ControlKind::Submit);
         if matches!(kind, ControlKind::Capabilities | ControlKind::Feedback) {
             return Ok(self.capabilities());
@@ -66,12 +62,12 @@ impl Actor {
                     .unwrap_or_else(|| "default".into()),
             }),
         };
-        let id = if kind == ControlKind::SessionEvent {
+        let supplied_id = if kind == ControlKind::SessionEvent {
             request.event_id.take()
         } else {
             request.message_id.take()
         };
-        let id = match id {
+        let id = match supplied_id {
             Some(id) if !id.is_empty() && id.len() <= self.config.limits.max_identifier_bytes => id,
             None if simple && matches!(kind, ControlKind::SessionEvent | ControlKind::Submit) => {
                 self.next_id()
@@ -114,17 +110,17 @@ impl Actor {
             request.target.get_or_insert(Selector::StoredSession);
             if create {
                 self.index.start_session(key.0.clone(), None, 0)?;
-                self.last_seen.insert(key.0.clone(), Instant::now());
             }
         }
         let result = if kind == ControlKind::SessionEvent {
             self.event(&key, request, fingerprint)
         } else {
-            self.submit(&key, &request, fingerprint, None, None)
+            request
+                .hint()
+                .and_then(|hint| self.submit(&key, &request, fingerprint, hint, None))
         };
         if create && result.is_err() {
             // A rejected implicit start must not consume a session slot.
-            self.last_seen.remove(&key.0);
             self.index.finish(&key.0, MAX_INTEGER, false)?;
         }
         result
@@ -135,27 +131,16 @@ impl Actor {
         key: &Key,
         request: &Request,
         fingerprint: String,
+        action: Hint,
         end: Option<usize>,
-        override_hint: Option<Hint>,
     ) -> Result<Value> {
         if let Some(known) = self.operations.get(key) {
             return replay(&known.fingerprint, &fingerprint, known.view(&key.1));
         }
         let task = &key.0;
-        let revision = self
-            .index
-            .session_revision(task)
-            .ok_or("task_started required")?;
+        let session = self.index.active.get(task).ok_or("task_started required")?;
         let target = request.target.as_ref().unwrap_or(&Selector::Session);
         let stored = matches!(target, Selector::StoredSession);
-        let action =
-            override_hint.unwrap_or(match (request.action.ok_or("action required")?, stored) {
-                (Action::Prefetch, false) => Hint::Prefetch,
-                (Action::Prefetch, true) => Hint::SessionPrefetch,
-                (Action::Pin, false) => Hint::Pin,
-                (Action::Pin, true) if request.mode == Some(PinMode::Release) => Hint::Unpin,
-                (Action::Pin, true) => Hint::SessionPin,
-            });
         if stored && request.ttl_seconds.is_some() {
             return Err("session protection requires explicit release".into());
         }
@@ -163,7 +148,7 @@ impl Actor {
         let mut intent = Intent {
             sequence: self.serial,
             fingerprint,
-            snapshot_revision: revision,
+            snapshot_revision: session.revision,
             requirements: request.requirements.clone(),
             automatic: end.is_some(),
             ..Intent::default()
@@ -173,25 +158,28 @@ impl Actor {
             .or(request.ttl_ms)
             .unwrap_or(self.config.operation_ttl_ms)
             .min(self.config.operation_ttl_ms);
-        let mut candidates = self.candidate_workers(task, request.worker_url.as_deref(), stored)?;
+        let mut candidates =
+            self.candidate_workers(session, request.worker_url.as_deref(), stored)?;
         for scope in self.index.select(task, target)? {
             let branch = scope.and_then(|prefix| prefix.branch.clone());
-            let pages = if let Some(prefix) = scope {
-                let (pages, controlled_end) = prefix.pages(end);
-                if pages.is_empty() {
+            let (hashes, page_count) = if let Some(prefix) = scope {
+                let (addresses, count) = prefix.pages(end);
+                if count == 0 {
                     continue;
                 }
+                let controlled_end = count as u64 * prefix.layout.page_size;
                 intent.scopes.push(Scope {
                     branch: branch.clone(),
                     original_end: prefix.original_end,
                     controlled_end,
                     end_token: controlled_end,
                 });
-                pages
+                (addresses, count)
             } else {
-                Arc::default()
+                (Arc::default(), 0)
             };
-            let selected = self.select_receiver(task, request, scope, action, &mut candidates)?;
+            let selected =
+                self.select_receiver(session, request, scope, action, &mut candidates)?;
             let Some((worker, domain)) = selected else {
                 intent.gaps.push("no healthy compatible receiver");
                 continue;
@@ -199,13 +187,14 @@ impl Actor {
             if intent
                 .jobs
                 .iter()
-                .any(|job| job.domain == domain && job.pages == pages)
+                .any(|job| job.domain == domain && job.pages() == &hashes[..page_count])
             {
                 continue;
             }
             let mut job = Job::queued(worker, domain, action, Duration::from_millis(timeout));
             job.branch = branch;
-            job.pages = pages;
+            job.hashes = hashes;
+            job.page_count = page_count;
             if action == Hint::Pin {
                 self.plan_claim(task, request, &mut job)?;
             }
@@ -216,14 +205,14 @@ impl Actor {
 
     fn candidate_workers(
         &self,
-        task: &SessionIdentity,
+        session: &Session,
         worker_url: Option<&str>,
         stored: bool,
     ) -> Result<Vec<String>> {
         let mut candidates = (self.workers)();
         if let Some(url) = worker_url {
             candidates.retain(|candidate| candidate == url);
-        } else if stored && !self.routes.keys().any(|(owner, _)| owner == task) {
+        } else if stored && session.route(None).is_none() {
             let domains: BTreeSet<_> = candidates
                 .iter()
                 .filter_map(|worker| self.domain(worker).ok())
@@ -237,32 +226,24 @@ impl Actor {
 
     fn select_receiver(
         &self,
-        task: &SessionIdentity,
+        session: &Session,
         request: &Request,
         scope: Option<&Prefix>,
         action: Hint,
         candidates: &mut [String],
     ) -> Result<Option<(String, Domain)>> {
-        let branch = scope.and_then(|prefix| prefix.branch.as_ref());
-        let route = if let Some(branch) = branch {
-            self.routes.get(&(task.clone(), branch.clone()))
-        } else {
-            self.routes
-                .iter()
-                .filter(|((owner, _), _)| owner == task)
-                .map(|(_, route)| route)
-                .max_by_key(|(_, _, at)| *at)
-        };
-        if let Some((url, _, _)) = route {
-            candidates.sort_by_key(|worker| worker != url);
+        let branch = scope.and_then(|prefix| prefix.branch.as_deref());
+        let route = session.route(branch);
+        if let Some(preferred) = route {
+            candidates.sort_by_key(|worker| worker != &preferred.worker);
         }
         if scope.is_some_and(Prefix::explicit_hashes) && request.worker_url.is_none() {
             return Err("worker_url required for explicit hashes".into());
         }
         Ok(candidates.iter().find_map(|worker| {
             let domain = self.domain(worker).ok()?;
-            if scope.is_some_and(|scope| !scope.compatible(&domain))
-                || route.is_some_and(|(_, prior, _)| prior != &domain)
+            if scope.is_some_and(|prefix| !prefix.compatible(&domain))
+                || route.is_some_and(|prior| !prior.prefix.compatible(&domain))
                 || self
                     .transport
                     .select(&domain, action, worker, &request.requirements)
@@ -342,10 +323,10 @@ impl Actor {
         for ((owner, _), op) in self.operations.iter().chain([(key, &intent)]) {
             for job in &op.jobs {
                 if let Some(claim) = job.claim.as_ref().filter(|_| job.live()) {
-                    claims.insert((owner, &job.domain, &job.pages, &claim.id));
+                    claims.insert((owner, &job.domain, job.pages(), &claim.id));
                 }
-                if allocations.insert(Arc::as_ptr(&job.pages)) {
-                    bytes += size_of_val(&*job.pages);
+                if allocations.insert(Arc::as_ptr(&job.hashes)) {
+                    bytes += size_of_val(&*job.hashes);
                 }
             }
         }
@@ -357,16 +338,22 @@ impl Actor {
         if intent.scopes.is_empty() && intent.jobs.is_empty() && !intent.gaps.is_empty() {
             return Err(ControlError::Unavailable("no compatible session receiver"));
         }
+        let session = self
+            .index
+            .active
+            .get_mut(&key.0)
+            .ok_or("task_started required")?;
+        session.last_seen = Instant::now();
         for job in &intent.jobs {
             if matches!(
                 job.action,
                 Hint::Attach | Hint::SessionPin | Hint::SessionPrefetch | Hint::Unpin
             ) {
-                self.memberships
-                    .insert((key.0.clone(), job.domain.clone()), job.worker.clone());
+                session
+                    .memberships
+                    .insert(job.domain.clone(), job.worker.clone());
             }
         }
-        self.last_seen.insert(key.0.clone(), Instant::now());
         let view = intent.view(&key.1);
         self.operations.insert(key.clone(), intent);
         Ok(view)
@@ -380,5 +367,18 @@ fn replay(previous: &str, next: &str, value: Value) -> Result<Value> {
         Err(ControlError::Conflict(
             "message ID reused with a different payload".into(),
         ))
+    }
+}
+
+impl Request {
+    fn hint(&self) -> Result<Hint> {
+        let stored = matches!(self.target, Some(Selector::StoredSession));
+        Ok(match (self.action.ok_or("action required")?, stored) {
+            (Action::Prefetch, false) => Hint::Prefetch,
+            (Action::Prefetch, true) => Hint::SessionPrefetch,
+            (Action::Pin, false) => Hint::Pin,
+            (Action::Pin, true) if self.mode == Some(PinMode::Release) => Hint::Unpin,
+            (Action::Pin, true) => Hint::SessionPin,
+        })
     }
 }

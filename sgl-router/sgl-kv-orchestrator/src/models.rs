@@ -53,8 +53,12 @@ impl Serialize for PageHash {
 }
 
 /// Mirror RadixKey and storage_namespace_seed(None, salt) in the Engine.
-pub(crate) fn storage_pages(tokens: &[u32], page: usize, salt: Option<&str>) -> Arc<[PageHash]> {
-    let prior = salt.filter(|value| !value.is_empty()).map(|salt| {
+pub(crate) fn storage_pages(
+    tokens: &[u32],
+    page: usize,
+    cache_salt: Option<&str>,
+) -> Arc<[PageHash]> {
+    let prior = cache_salt.filter(|value| !value.is_empty()).map(|salt| {
         Sha256::new()
             .chain_update(b"sglang-cache-namespace-v1\x00\x01")
             .chain_update((salt.len() as u64).to_le_bytes())
@@ -80,14 +84,14 @@ pub(crate) struct Prefix {
     pub branch: Option<String>,
     pub original_end: u64,
     pub layout: Compatibility,
-    pool: Option<String>,
+    domain: Option<Domain>,
     material: Material,
 }
 
 impl Prefix {
     pub fn observed(
         branch: String,
-        pool: &str,
+        domain: &Domain,
         layout: Compatibility,
         tokens: &[u32],
         original_end: u64,
@@ -108,7 +112,7 @@ impl Prefix {
         };
         Ok(Self {
             branch: Some(branch),
-            pool: Some(pool.into()),
+            domain: Some(domain.clone()),
             layout,
             original_end,
             material,
@@ -116,12 +120,15 @@ impl Prefix {
     }
 
     pub fn explicit_hashes(&self) -> bool {
-        self.pool.is_none() && self.layout.hash_scheme == HashScheme::StoragePages
+        self.domain.is_none() && self.layout.hash_scheme == HashScheme::StoragePages
     }
 
     pub fn compatible(&self, domain: &Domain) -> bool {
-        self.pool.as_ref().is_none_or(|pool| pool == &domain.pool)
-            && self.layout.namespace == domain.namespace
+        // Frozen requests remain bound to the original tenant and component windows.
+        if let Some(origin) = &self.domain {
+            return origin == domain;
+        }
+        self.layout.namespace == domain.namespace
             && self.layout.layout_id == domain.layout_id
             && self.layout.page_size == domain.page_size
             && self.layout.components.iter().eq(domain.windows.keys())
@@ -134,7 +141,9 @@ impl Prefix {
         }
     }
 
-    pub fn pages(&self, limit: Option<usize>) -> (Arc<[PageHash]>, u64) {
+    /// Return the backing allocation and the number of pages in this hint.
+    /// A shorter prefetch can share its address buffer with the branch.
+    pub fn pages(&self, limit: Option<usize>) -> (Arc<[PageHash]>, usize) {
         let page = self.layout.page_size as usize;
         let count = limit.unwrap_or(MAX_SCOPE_TOKENS) / page;
         let pages = match &self.material {
@@ -143,11 +152,10 @@ impl Prefix {
                 page,
                 self.layout.cache_salt.as_deref(),
             ),
-            Material::Pages(pages) if count < pages.len() => Arc::from(&pages[..count]),
             Material::Pages(pages) => pages.clone(),
         };
-        let end = (pages.len() * page) as u64;
-        (pages, end)
+        let selected = pages.len().min(count);
+        (pages, selected)
     }
 }
 
@@ -178,7 +186,7 @@ impl TryFrom<PrefixFields> for Prefix {
         };
         Ok(Self {
             branch: None,
-            pool: None,
+            domain: None,
             layout,
             original_end: end,
             material: Material::Pages(material),

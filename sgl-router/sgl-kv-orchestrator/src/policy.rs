@@ -30,8 +30,8 @@ pub(super) fn validate(request: &Request) -> Result<(), ControlError> {
 }
 
 pub(super) fn supports(request: &Requirements, receiver: &Registration) -> bool {
-    let matches = |location: &Option<Location>, tier: &Option<String>| {
-        location.as_ref().is_none_or(|location| {
+    let matches = |requested: &Option<Location>, tier: &Option<String>| {
+        requested.as_ref().is_none_or(|location| {
             tier.as_ref() == Some(&location.tier)
                 && location.engine_id.is_none()
                 && location

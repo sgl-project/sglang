@@ -154,6 +154,13 @@ fn optional_target<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(crate) struct RequestIdentity {
+    pub request_id: String,
+    #[serde(rename = "request_incarnation")]
+    pub incarnation: String,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Selector {
@@ -164,11 +171,8 @@ pub(crate) enum Selector {
         branch_id: String,
         revision: Option<u64>,
     },
-    Request {
-        request_id: String,
-        request_incarnation: String,
-    },
-    Prefix(Prefix),
+    Request(RequestIdentity),
+    Prefix(Box<Prefix>),
 }
 
 #[derive(Deserialize)]
