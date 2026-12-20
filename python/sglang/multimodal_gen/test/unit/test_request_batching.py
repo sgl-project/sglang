@@ -12,7 +12,10 @@ from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
     BatchAdmissionController,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+    OutputBatch,
+    Req,
+)
 
 
 @pytest.mark.parametrize("disaggregated_ar", [False, True])
@@ -86,3 +89,25 @@ def test_mixed_queue_respects_request_and_server_policy(
 
     for expected in dispatches:
         assert dispatch() == expected
+
+
+@pytest.mark.parametrize("is_output_rank", [False, True])
+def test_dynamic_batch_split_without_outputs_fails_only_on_output_rank(
+    is_output_rank,
+):
+    """Non-output ranks get no outputs from a successful batch and must still
+    split it; on the output rank an empty result still fails the split."""
+    scheduler = object.__new__(Scheduler)
+    scheduler.worker = SimpleNamespace(is_output_rank=is_output_rank)
+    reqs = [
+        Req(request_id=f"r{i}", sampling_params=SamplingParams(prompt="p", seed=i))
+        for i in range(2)
+    ]
+
+    outputs = scheduler._split_batched_output(OutputBatch(), reqs)
+
+    if is_output_rank:
+        assert outputs is None
+    else:
+        assert len(outputs) == 2
+        assert all(output.error is None for output in outputs)

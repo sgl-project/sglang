@@ -819,6 +819,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         output_batch = None
         forward_failed = False
+        release_cache = False
         # A closure left behind by an aborted dispatch must not pair with this
         # request's output.
         self._deferred_finalize = None
@@ -1005,9 +1006,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if isinstance(e, IpcPeerTimeoutError):
                 output_batch.fatal_error = str(e)
             self._record_output_peak_memory(output_batch, is_warmup=req.is_warmup)
-            # clean cache if OOM
-            if not current_platform.is_cpu():
-                torch.get_device_module().empty_cache()
+            release_cache = True
         finally:
             layerwise_layer_uses, layerwise_layer_uses_by_stage = (
                 layerwise_usage_tracker.finish_with_stages()
@@ -1028,6 +1027,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     layerwise_layer_uses=layerwise_layer_uses,
                     layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
                 )
+        # clean cache if OOM; the failed forward's tensors are freed only once
+        # the except clause exits
+        if release_cache and not current_platform.is_cpu():
+            gc.collect()
+            torch.get_device_module().empty_cache()
         return output_batch
 
     def _finalize_output_batch(
