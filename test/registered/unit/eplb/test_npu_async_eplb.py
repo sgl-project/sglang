@@ -604,6 +604,17 @@ class TestAsyncEplbMemory(unittest.TestCase):
 
 
 class TestBoundedEplbStaging(unittest.TestCase):
+    def test_direct_install_skips_cycle_construction(self):
+        from sglang.srt.hardware_backend.npu.eplb import bounded
+
+        # Four changes total, but each rank needs just two rows.
+        with patch.object(bounded, "_move_cycles") as cycles:
+            rows = bounded._transitions(
+                list(range(6)), [3, 4, 2, 0, 1, 5], local=3, limit=2
+            )
+            self.assertEqual(list(rows), [])
+            cycles.assert_not_called()
+
     def test_rotating_a_cut_avoids_a_third_install(self):
         from sglang.srt.hardware_backend.npu.eplb.bounded import _transitions
 

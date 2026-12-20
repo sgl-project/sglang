@@ -1,6 +1,7 @@
 """Split a placement into bounded, independently installable expert layouts."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
+from operator import ne
 
 import numpy as np
 import torch
@@ -43,15 +44,20 @@ def _move_cycles(old: list[int], target: list[int]) -> list[list[int]]:
 
 def _transitions(old: list[int], target: list[int], local: int, limit: int):
     """Yield safe intermediate layouts, leaving the exact final row to the caller."""
+    # Unchanged slots need no scratch. If every rank fits, publish the
+    # solver's layout directly without building the move graph.
+    peak = max(
+        sum(map(ne, old[i : i + local], target[i : i + local]))
+        for i in range(0, len(old), local)
+    )
+    if peak <= limit:
+        return
+
     cycles = _move_cycles(old, target)
     steps = _split_cycles(old, target, local, limit, cycles)
-    if 2 * limit < local:
-        # A rank only needs scratch for slots that change. Skip the search
-        # when even the best cut would require more than two installs.
-        moves = Counter(slot // local for path in cycles for slot in path)
-        if max(moves.values(), default=0) > 2 * limit:
-            yield from steps
-            return
+    if peak > 2 * limit:
+        yield from steps
+        return
 
     # A poor cut can require a third install. Rotating a cycle preserves
     # its edges and hence the exact destination layout.
