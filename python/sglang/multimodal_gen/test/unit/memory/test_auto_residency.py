@@ -23,7 +23,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     MAX_LAYERWISE_RESIDENT_TARGETS,
     MIN_VRAM_RESERVE_BYTES,
     PAGEABLE_H2D_COST_MULTIPLIER,
+    AppliedResidencyChange,
     AutoResidencyPlan,
+    AutoResidencyRollbackError,
     DefaultWorkload,
     H2DBandwidth,
     RankResidencyReport,
@@ -32,7 +34,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     _layerwise_pin_targets,
     _layerwise_policy_targets,
     _layerwise_resident_targets,
+    apply_residency_changes,
     collect_residency_targets,
+    commit_residency_changes,
     component_resident_size_bytes,
     component_runtime_weight_bytes,
     current_placement_reserve_shortfall_bytes,
@@ -42,16 +46,21 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
+    format_applied_changes,
     measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
     plan_auto_residency,
     rank_candidates_by_h2d_savings,
     resolve_measured_default_workload,
+    rollback_residency_changes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    HostPinBudget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -63,7 +72,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     SERVER_WARMUP_VIDEO_STEPS,
     _resolve_auto_residency_warmup_shape,
@@ -2744,10 +2753,14 @@ class _FakeLayerwiseManager:
         layers_attr_str: str = "layers",
         event_log: list[str] | None = None,
         event_name: str = "manager",
+        pin_budget: HostPinBudget | None = None,
     ):
         self.enabled = True
         self._configured = True
         self._tensors = tensors
+        self.pin_budget = pin_budget or HostPinBudget(
+            available_bytes=GIB_BYTES, reserve_bytes=0
+        )
         self.layers_attr_str = layers_attr_str
         self.num_layers = max(1, len(tensors))
         self.resident_layers = resident_layers
@@ -2813,14 +2826,28 @@ class _FakeLayerwiseManager:
     def pinned_layer_indices(self):
         return self._pinned_layers
 
-    def set_pinned_layers(self, pinned_layers):
+    def _validated_pin_target(self, pinned_layers):
+        target = {int(idx) for idx in pinned_layers}
+        pinnable = set(self.pinnable_layer_indices())
+        if not target <= pinnable:
+            raise ValueError(
+                f"pinned layer selection contains non-pinnable layers: "
+                f"{sorted(target - pinnable)}"
+            )
+        return target
+
+    def _apply_pin_target(self, target):
         previous = self._pinned_layers
-        target = tuple(sorted(pinned_layers))
-        if target != previous and self._event_log is not None:
-            action = "pin" if target else "unpin"
+        resolved = tuple(sorted(target))
+        if resolved != previous and self._event_log is not None:
+            action = "pin" if resolved else "unpin"
             self._event_log.append(f"{self._event_name}:{action}")
-        self._pinned_layers = target
+        self._pinned_layers = resolved
         return previous
+
+    def set_pinned_layers(self, pinned_layers):
+        with self.pin_budget.transaction():
+            return self._apply_pin_target(self._validated_pin_target(pinned_layers))
 
     def set_resident_layers(self, resident_layers):
         previous, _ = self.set_residency_layout(resident_layers, self.residency_policy)
@@ -3910,6 +3937,485 @@ class TestCandidateRanking:
         ]
 
 
+class _StubResidencyArgs:
+    """Duck-typed stand-in for the ServerArgs hooks that apply and rollback use."""
+
+    def __init__(self, host_pin_budget=None):
+        self.auto_modes: dict[str, str] = {}
+        self._host_pin_budget = host_pin_budget
+
+    def auto_residency_mode(self, component_name):
+        return self.auto_modes.get(component_name)
+
+    def residency_mode(self, component_name):
+        return self.auto_modes.get(component_name, COMPONENT_OFFLOAD)
+
+    def set_auto_residency_mode(self, component_name, mode):
+        self.auto_modes[component_name] = mode
+
+    def clear_auto_residency_mode(self, component_name):
+        self.auto_modes.pop(component_name, None)
+
+    def host_pin_budget(self):
+        return self._host_pin_budget
+
+
+def _apply(args, modules, *changes, rank=None, **plan_fields):
+    plan = AutoResidencyPlan(changes=list(changes), **plan_fields)
+    return apply_residency_changes(
+        plan=plan, modules=modules, server_args=args, rank=rank
+    )
+
+
+def _rollback(args, modules, applied):
+    rollback_residency_changes(applied=applied, modules=modules, server_args=args)
+
+
+def _handoff_managers(monkeypatch):
+    """Two one-layer managers whose pins, loads and pinned-memory flushes share a log."""
+    events: list[str] = []
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.managers.memory_managers."
+        "auto_residency.release_unused_pinned_memory",
+        lambda: events.append("flush"),
+    )
+    # One worker, one pinned-host ledger: the two components share it.
+    budget = HostPinBudget(available_bytes=GIB_BYTES, reserve_bytes=0)
+    source, target = (
+        _manager(1, event_log=events, event_name=name, pin_budget=budget)
+        for name in ("source", "target")
+    )
+    return events, source, target
+
+
+class TestApplyAndRollback:
+    def test_lazy_layerwise_configuration_rolls_back_to_component_offload(self):
+        module = _FakeLazyLayerwiseDit(num_layers=4)
+        args = _StubResidencyArgs()
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=lambda _name: COMPONENT_OFFLOAD,
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
+            layerwise_tuning_of=_tuning(0.0),
+        )
+        target = next(
+            candidate
+            for candidate in _targets_of(candidates, LAYERWISE_OFFLOAD, (2,))
+            if candidate.target_layerwise_pinned_layers == ((0, 1, 2, 3),)
+        )
+
+        applied = _apply(args, {"transformer": module}, target)
+        (manager,) = module.layerwise_offload_managers
+        assert manager.resident_layers == 2
+        assert manager.pinned_layer_indices() == (0, 1, 2, 3)
+        assert args.auto_modes == {"transformer": LAYERWISE_OFFLOAD}
+
+        _rollback(args, {"transformer": module}, applied)
+        assert module.layerwise_offload_managers == []
+        assert args.auto_modes == {}
+        assert module.layers[0].weight.device.type == "cpu"
+        assert manager.load_all_layers_calls == 0
+
+    def test_layerwise_can_become_component_offload_and_rollback(self):
+        module = _FakeLazyLayerwiseDit(num_layers=4)
+        args = _StubResidencyArgs()
+        module.configure_layerwise_offload(args)
+        (manager,) = module.layerwise_offload_managers
+        manager.set_pinned_layers((0,))
+        args.auto_modes["text_encoder"] = LAYERWISE_OFFLOAD
+        candidates = collect_residency_targets(
+            modules={"text_encoder": module},
+            residency_mode_of=lambda _name: LAYERWISE_OFFLOAD,
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=1,
+        )
+        target = _targets_of(candidates, COMPONENT_OFFLOAD)[0]
+
+        applied = _apply(args, {"text_encoder": module}, target)
+        assert module.layerwise_offload_managers == []
+        assert args.auto_modes == {"text_encoder": COMPONENT_OFFLOAD}
+        assert module.layers[0].weight.device.type == "cpu"
+        assert target.target_resident_weight_bytes == 0
+        assert manager.load_all_layers_calls == 0
+
+        # a lazy stage-owned component can leave the name index before rollback
+        _rollback(args, {}, applied)
+        assert args.auto_modes == {"text_encoder": LAYERWISE_OFFLOAD}
+        (restored,) = module.layerwise_offload_managers
+        assert restored.pinned_layer_indices() == (0,)
+
+    def test_component_offload_promotion_materializes_before_validation(self):
+        module, moves = nn.Linear(4, 4), []
+        module.to = lambda device, **_: moves.append(device) or module
+        args = _StubResidencyArgs()
+
+        applied = _apply(
+            args, {"text_encoder": module}, _candidate("text_encoder", weight_gib=1)
+        )
+        assert args.auto_modes == {"text_encoder": RESIDENT}
+        assert moves == [current_platform.get_local_torch_device()]
+        assert [change.component_name for change in applied] == ["text_encoder"]
+
+        _rollback(args, {"text_encoder": module}, applied)
+        assert args.auto_modes == {}
+        assert moves[-1] == "cpu"
+
+    def test_component_resident_can_be_demoted_and_rollback_restores_it(self):
+        module, args = nn.Linear(4, 4), _StubResidencyArgs()
+        args.auto_modes["text_encoder"] = RESIDENT
+        demote = _target(
+            "text_encoder",
+            mode=COMPONENT_OFFLOAD,
+            target=COMPONENT_OFFLOAD,
+            inactive_device_delta_gib=-1,
+        )
+
+        applied = _apply(args, {"text_encoder": module}, demote)
+        assert args.auto_modes == {"text_encoder": COMPONENT_OFFLOAD}
+
+        _rollback(args, {"text_encoder": module}, applied)
+        assert args.auto_modes == {"text_encoder": RESIDENT}
+
+    @pytest.mark.parametrize("commit", [False, True])
+    def test_layerwise_promotion_keeps_host_stores_until_validation(self, commit):
+        manager = _manager(1)
+        manager.set_use_dtype(torch.float16)
+        manager._pinned_layers = (0,)
+        module, args = _FakeLayerwiseDit([manager]), _StubResidencyArgs()
+        promote = _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1)
+
+        applied = _apply(args, {"transformer": module}, promote)
+        # every layer loads in its stored dtype; pins stay until validation decides
+        assert manager.use_dtype is None
+        assert (manager.load_all_layers_calls, manager.remove_hooks_calls) == (1, 1)
+        assert manager.enabled is False
+        assert manager.pinned_layer_indices() == (0,)
+        assert manager.release_host_stores_calls == 0
+
+        if commit:
+            commit_residency_changes(
+                applied=applied, modules={"transformer": module}, server_args=args
+            )
+            assert manager.release_host_stores_calls == 1
+            assert module.layerwise_offload_managers == []
+        else:
+            _rollback(args, {"transformer": module}, applied)
+            assert (manager.enabled, manager.register_hooks_calls) == (True, 1)
+            assert args.auto_modes == {}
+
+    def test_partial_layerwise_promotion_restores_exact_group_counts(self):
+        managers = [_manager(3, resident_layers=1), _manager(2)]
+        module, args = _FakeLayerwiseDit(managers), _StubResidencyArgs()
+
+        applied = _apply(
+            args,
+            {"transformer": module},
+            _target(layers=(2, 2), resident_gib=1, h2d_gib=10),
+        )
+        assert [manager.resident_layers for manager in managers] == [2, 2]
+        assert args.auto_modes == {"transformer": LAYERWISE_OFFLOAD}
+
+        _rollback(args, {"transformer": module}, applied)
+        assert [manager.resident_layers for manager in managers] == [1, 0]
+
+    def test_permanent_layerwise_can_be_demoted_and_rollback_restores_it(self):
+        manager = _manager(2, resident_layers=2)
+        module, args = _FakeLayerwiseDit([manager]), _StubResidencyArgs()
+        module.disable_offload()
+        args.auto_modes["transformer"] = RESIDENT
+
+        applied = _apply(
+            args,
+            {"transformer": module},
+            _target(target=LAYERWISE_OFFLOAD, layers=(1,)),
+        )
+        assert (manager.enabled, manager.resident_layers) == (True, 1)
+        assert args.auto_modes == {"transformer": LAYERWISE_OFFLOAD}
+
+        _rollback(args, {"transformer": module}, applied)
+        assert (manager.enabled, manager.resident_layers) == (False, 2)
+        assert args.auto_modes == {"transformer": RESIDENT}
+
+    def test_partial_layerwise_policy_change_rolls_back_exact_layout(self):
+        manager = _manager(4, resident_layers=2)
+        module, args = _FakeLayerwiseDit([manager]), _StubResidencyArgs()
+        strided = _target(
+            layers=(2,), target_layerwise_residency_policies=(RESIDENCY_POLICY_STRIDED,)
+        )
+
+        applied = _apply(args, {"transformer": module}, strided)
+        assert manager.residency_policy == RESIDENCY_POLICY_STRIDED
+
+        _rollback(args, {"transformer": module}, applied)
+        assert manager.resident_layers == 2
+        assert manager.residency_policy == RESIDENCY_POLICY_LEADING
+
+    def test_finalize_checks_every_group_before_releasing_any_host_store(self):
+        """A module left half-disabled keeps all of its host stores.
+
+        Those stores are what a rollback restores from, so finalizing has to
+        be all-or-nothing: releasing the disabled groups and only then finding
+        an enabled one would leave a module that can neither serve nor roll back.
+        """
+        disabled, enabled = (_manager(2, prefix=name) for name in ("first", "second"))
+        disabled.enabled = False
+        module = _FakeLayerwiseDit([disabled, enabled])
+
+        with pytest.raises(RuntimeError) as raised:
+            module.finalize_resident_layerwise_placement()
+
+        assert disabled.release_host_stores_calls == 0
+        assert module.layerwise_offload_managers == [disabled, enabled]
+        assert "while offload is enabled" in str(raised.value)
+
+    def test_mid_failure_rolls_back_already_applied_promotions(self):
+        manager = _manager(1)
+        args = _StubResidencyArgs()
+        with pytest.raises(RuntimeError, match="missing_component"):
+            _apply(
+                args,
+                {"transformer": _FakeLayerwiseDit([manager])},
+                _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1),
+                _candidate("missing_component", weight_gib=1),
+            )
+        assert args.auto_modes == {}
+        # every target is checked before any placement is touched
+        assert manager.enabled is True
+        assert (manager.load_all_layers_calls, manager.register_hooks_calls) == (0, 0)
+
+    def test_hostpin_handoff_releases_all_components_before_acquiring(
+        self, monkeypatch
+    ):
+        events, source, target = _handoff_managers(monkeypatch)
+        source._pinned_layers = (0,)
+        modules = {
+            "source": _FakeLayerwiseDit([source]),
+            "target": _FakeLayerwiseDit([target]),
+        }
+
+        applied = _apply(
+            _StubResidencyArgs(),
+            modules,
+            _target("target", layers=(0,), pinned=((0,),), pinned_host_delta_bytes=64),
+            _target("source", layers=(0,), pinned=((),), pinned_host_delta_bytes=-64),
+        )
+        assert events == ["source:unpin", "flush", "target:pin"]
+        assert all(change.pinned_host_changed for change in applied)
+
+    def test_hostpin_rollback_releases_new_owner_before_restoring_old_owner(
+        self, monkeypatch
+    ):
+        events, source, target = _handoff_managers(monkeypatch)
+        target._pinned_layers = (0,)
+        modules = {
+            "source": _FakeLayerwiseDit([source]),
+            "target": _FakeLayerwiseDit([target]),
+        }
+        applied = [
+            AppliedResidencyChange(
+                component_name=name,
+                residency_mode=LAYERWISE_OFFLOAD,
+                previous_layerwise_resident_layers=(0,),
+                previous_layerwise_pinned_layers=previous_pins,
+                pinned_host_changed=True,
+            )
+            for name, previous_pins in (("source", ((0,),)), ("target", ((),)))
+        ]
+
+        _rollback(_StubResidencyArgs(), modules, applied)
+        assert events == ["target:unpin", "flush", "source:pin"]
+
+    def test_rollback_unpins_lazy_owner_before_restoring_device_growth(
+        self, monkeypatch
+    ):
+        events, source, target = _handoff_managers(monkeypatch)
+        source._pinned_layers = (0,)
+        lazy = _FakeLazyLayerwiseDit(num_layers=1)
+
+        def configure(*args, **kwargs):
+            lazy.layerwise_offload_managers = [target]
+
+        monkeypatch.setattr(lazy, "configure_layerwise_offload", configure)
+        args = _StubResidencyArgs(source.pin_budget)
+        args.set_auto_residency_mode("target", RESIDENT)
+        modules = {"source": _FakeLayerwiseDit([source]), "target": lazy}
+        applied = _apply(
+            args,
+            modules,
+            _target(
+                "source",
+                layers=(0,),
+                pinned=((),),
+                pinned_host_delta_bytes=-64,
+                device_transition_delta_bytes=64,
+            ),
+            _target(
+                "target",
+                mode=RESIDENT,
+                target=LAYERWISE_OFFLOAD,
+                layers=(0,),
+                pinned=((0,),),
+                pinned_host_delta_bytes=64,
+            ),
+        )
+        assert target.pinned_layer_indices() == (0,)
+        events.clear()
+
+        _rollback(args, modules, applied)
+        assert events[:3] == ["target:unpin", "flush", "source:pin"]
+        assert source.pinned_layer_indices() == (0,)
+        assert lazy.layerwise_offload_managers == []
+        assert args.residency_mode("target") == RESIDENT
+
+    def test_vram_handoff_releases_before_materializing(self, monkeypatch):
+        events, source, target = _handoff_managers(monkeypatch)
+        modules = {
+            "source": _FakeLayerwiseDit([source]),
+            "target": _FakeLayerwiseDit([target]),
+        }
+        modules["source"].disable_offload()
+        events.clear()
+
+        _apply(
+            _StubResidencyArgs(),
+            modules,
+            _target(
+                "target",
+                target=RESIDENT,
+                layers=(1,),
+                device_transition_delta_bytes=64,
+                active_device_delta_bytes=-100,
+            ),
+            _target(
+                "source",
+                target=LAYERWISE_OFFLOAD,
+                layers=(0,),
+                device_transition_delta_bytes=-64,
+                active_device_delta_bytes=100,
+            ),
+        )
+        assert events == ["source:sync", "target:load"]
+
+    def test_vram_rollback_releases_before_restoring_resident_layers(self, monkeypatch):
+        events, _, transformer = _handoff_managers(monkeypatch)
+        text_encoder = nn.Module()
+        text_encoder.to = lambda *_, **__: events.append("text_encoder:release")
+        applied = [
+            AppliedResidencyChange(
+                component_name="text_encoder",
+                residency_mode=COMPONENT_OFFLOAD,
+                applied_device_delta_bytes=10,
+            ),
+            AppliedResidencyChange(
+                component_name="transformer",
+                residency_mode=LAYERWISE_OFFLOAD,
+                previous_layerwise_resident_layers=(1,),
+                previous_layerwise_pinned_layers=((),),
+                previous_layerwise_offload_enabled=False,
+                applied_device_delta_bytes=-10,
+            ),
+        ]
+
+        _rollback(
+            _StubResidencyArgs(),
+            {
+                "text_encoder": text_encoder,
+                "transformer": _FakeLayerwiseDit([transformer]),
+            },
+            applied,
+        )
+        assert events == ["text_encoder:release", "target:load"]
+
+    def test_failed_rollback_raises_rollback_error_with_visible_cause(self):
+        class _BrokenArgs(_StubResidencyArgs):
+            def clear_auto_residency_mode(self, component_name):
+                # str(AssertionError()) is empty; the error must still name it
+                raise AssertionError()
+
+        failing = _manager(1)
+        failing.fail_load = True
+        with pytest.raises(AutoResidencyRollbackError) as error:
+            _apply(
+                _BrokenArgs(),
+                {
+                    "text_encoder": nn.Linear(2, 2),
+                    "transformer": _FakeLayerwiseDit([failing]),
+                },
+                _candidate("text_encoder", weight_gib=1),
+                _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1),
+            )
+        assert "AssertionError" in str(error.value)
+        assert "CUDA out of memory" in str(error.value)
+
+    def test_rollback_keeps_going_past_a_broken_component(self):
+        released: list[str] = []
+
+        class _PartialArgs(_StubResidencyArgs):
+            def clear_auto_residency_mode(self, component_name):
+                if component_name == "vae":
+                    raise RuntimeError("boom")
+                released.append(component_name)
+
+        applied = [
+            AppliedResidencyChange(
+                component_name=name, residency_mode=COMPONENT_OFFLOAD
+            )
+            for name in ("text_encoder", "vae")
+        ]
+        with pytest.raises(RuntimeError, match="vae"):
+            _rollback(_PartialArgs(), {}, applied)
+        # the earlier-applied change is still undone
+        assert released == ["text_encoder"]
+
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_rank_hostpin_quota_is_restored_by_rollback_and_failed_apply(self, fail):
+        budget = HostPinBudget(
+            available_bytes=40 * GIB_BYTES, reserve_bytes=2 * GIB_BYTES
+        )
+        args = _StubResidencyArgs(host_pin_budget=budget)
+        promote = _target(
+            "missing" if fail else "text_encoder",
+            mode=COMPONENT_OFFLOAD,
+            target=RESIDENT,
+            resident_gib=1,
+            h2d_gib=1,
+        )
+        modules = {"text_encoder": nn.Linear(2, 2)}
+        quota = {"rank": 0, "host_pin_target_bytes_by_rank": {0: 12 * GIB_BYTES}}
+
+        if fail:
+            with pytest.raises(RuntimeError, match="is missing"):
+                _apply(args, modules, promote, **quota)
+        else:
+            applied = _apply(args, modules, promote, **quota)
+            assert (budget.available_bytes, budget.reserve_bytes) == (12 * GIB_BYTES, 0)
+            _rollback(args, modules, applied)
+        assert (budget.available_bytes, budget.reserve_bytes) == (
+            40 * GIB_BYTES,
+            2 * GIB_BYTES,
+        )
+        assert budget.planning_capacity_bytes == 38 * GIB_BYTES
+
+
+class TestAppliedChangesLog:
+    def test_reports_runtime_transition_and_kill_switch(self):
+        plan = AutoResidencyPlan(
+            changes=[
+                _candidate("text_encoder", mode=LAYERWISE_OFFLOAD, weight_gib=7),
+                _candidate("vae", weight_gib=1),
+            ]
+        )
+        message = format_applied_changes(plan=plan)
+        assert "text_encoder: layerwise-offload -> resident" in message
+        assert "vae: component-offload -> resident" in message
+        assert "Startup flags may use a different load path" in message
+        assert "--component-residency" not in message
+        assert "SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY=1" in message
+
+
 class TestWarmupFrameAdjustment:
     def _server_args(self, *, bcg: bool = False, num_gpus: int = 1) -> SimpleNamespace:
         return SimpleNamespace(
@@ -3979,7 +4485,7 @@ class TestWarmupFrameAdjustment:
 class TestAutoResidencyWarmupShape:
     def _patch_gate(self, monkeypatch, reason: str | None = None) -> None:
         monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.auto_residency_args_skip_reason",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.auto_residency_args_skip_reason",
             lambda _args: reason,
         )
 
@@ -4099,7 +4605,7 @@ class TestAutoResidencySkipReason:
         return args
 
     def _skip_reason(self, args):
-        from sglang.multimodal_gen.runtime.server_warmup import (
+        from sglang.multimodal_gen.runtime.warmup.server import (
             auto_residency_skip_reason,
         )
 
@@ -4244,7 +4750,7 @@ class TestAutoResidencySkipReason:
             is_arg_explicitly_set=lambda _name: False,
         )
         monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             lambda _args: SamplingParams(
                 width=1280,
                 height=720,

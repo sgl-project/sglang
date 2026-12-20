@@ -401,6 +401,24 @@ _PREFILL_STATIC_FIELDS = (
 )
 
 
+def _stage_engram_history(
+    static: torch.Tensor,
+    sequence_start: torch.Tensor,
+    history: Optional[torch.Tensor],
+    bs: int,
+    req_slots: int,
+) -> None:
+    """Copy a replay's engram history rows (the ids before each request's
+    chunk) into the rows a full graph captured; the padded request slots read a
+    sequence start."""
+    if history is None:
+        raise RuntimeError(
+            "A full prefill graph replay needs the extend batch's engram_history"
+        )
+    static[:bs].copy_(history)
+    static[bs:req_slots].copy_(sequence_start.expand(req_slots - bs, -1))
+
+
 class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     """Prefill-phase CUDA graph runner.
 
@@ -424,6 +442,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # the state each break saw at capture. A graph absent here replays directly.
     _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
     _captured_mha_companion = False
+    # Full graphs of a model with an engram hasher: its staged history rows.
+    _engram_history: Optional[torch.Tensor] = None
     dllm_attention = None
 
     @property
@@ -751,6 +771,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     name: torch.zeros((self.max_bs,), dtype=torch.int64)
                     for name in _PREFILL_STATIC_FIELDS
                 }
+        engram_hasher = model_runner.ngram_embedding_manager.engram_hasher
+        if self._is_full_backend and engram_hasher is not None:
+            # A full graph reads each request's engram history from these rows,
+            # not from the per-batch tensor the scheduler stages.
+            self._engram_sequence_start = torch.tensor(
+                engram_hasher.history_row([]), dtype=torch.int32, device=self.device
+            )
+            self._engram_history = self._engram_sequence_start.repeat(self.max_bs, 1)
 
         server_args = model_runner.server_args
         self.enable_cp_bcg_capture = (
@@ -1687,6 +1715,35 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             route_matches(None, count, bucket_tokens) for count in logical_counts
         )
 
+    def served_replay_batch(self, num_tokens: int, *, replay_graph: bool):
+        """The capture batch at ``num_tokens`` as a served text extend batch.
+
+        A served batch carries token ids only (the capture batch points
+        input_embeds at the runner's static slot, which marks it as not
+        replayable). Under MLP sync it also carries the scheduler's DP verdict:
+        ``replay_graph`` is the min-reduced prefill graph vote, so False gives
+        the step every rank runs eagerly when one rank cannot replay."""
+        forward_batch, _ = self.capture_prepare(num_tokens)
+        forward_batch.input_embeds = None
+        if forward_batch.global_num_tokens_cpu is not None:
+            num_ranks = len(forward_batch.global_num_tokens_cpu)
+            forward_batch.original_global_num_tokens_cpu = list(
+                forward_batch.global_num_tokens_cpu
+            )
+            # Without logprobs a request contributes its last token only.
+            forward_batch.global_num_tokens_for_logprob_cpu = [
+                forward_batch.batch_size
+            ] * num_ranks
+            forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
+                forward_batch.global_num_tokens_for_logprob_cpu,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            forward_batch.is_extend_in_batch = True
+            forward_batch.global_forward_mode = ForwardMode.EXTEND
+            forward_batch.can_run_dp_prefill_cuda_graph = replay_graph
+        return forward_batch
+
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
@@ -1958,6 +2015,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     column_starts=0,
                     req_lens=shape_inputs["extend_seq_lens"],
                 )
+            if self._engram_history is not None:
+                forward_batch.engram_history = self._engram_history[:bs]
             forward_batch = self.model_runner.prepare_dummy_forward_batch(forward_batch)
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
         return forward_batch, self.model_runner.attn_backend
@@ -2512,6 +2571,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 for name in ("mamba_track_mask", "mamba_track_indices"):
                     if registry.has_slot(name):
                         registry.get_slot(name).buffer[bs:r].zero_()
+            if self._engram_history is not None:
+                _stage_engram_history(
+                    self._engram_history,
+                    self._engram_sequence_start,
+                    forward_batch.engram_history,
+                    bs,
+                    self._capture_req_slots,
+                )
 
         # Refresh the static buffer the captured graph reads from.
         if (
