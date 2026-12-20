@@ -552,6 +552,21 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
 class TestEmitDecodeOutput(CustomTestCase):
     """emit_decode_output sends a queued spec result ahead of its retire."""
 
+    def test_ongoing_offload_is_immediate_by_default(self):
+        retire = _DecodeRetire(self)
+        manager = Mock()
+        processor = replace(retire.processor, decode_offload_manager=manager)
+        live = _make_running_req("live", terminate_after=None)
+        with get_context().override_server_args(
+            disaggregation_decode_enable_offload_kvcache=True,
+        ):
+            pending = processor.process_batch_result_decode(
+                _FakeBatch([live]), _make_result(4, [2], [101, 102, 0, 0])
+            )
+        self.assertIsNone(pending)
+        manager.offload_kv_cache.assert_called_once_with(live)
+        manager.finalize_release_on_finish.assert_not_called()
+
     def test_only_ongoing_offload_can_be_deferred(self):
         for emit in (False, True):
             retire = _DecodeRetire(self)
@@ -569,9 +584,8 @@ class TestEmitDecodeOutput(CustomTestCase):
                 result = _make_result(4, [3, 2], [101, 102, 103, 0, 201, 202, 0, 0])
                 if emit:
                     processor.emit_decode_output(result, batch)
-                pending = []
-                processor.process_batch_result_decode(
-                    batch, result, deferred_offloads=pending
+                pending = processor.process_batch_result_decode(
+                    batch, result, defer_incremental_offload=True
                 )
                 manager.offload_kv_cache.assert_called_once_with(finished)
                 manager.finalize_release_on_finish.assert_called_once_with(finished)

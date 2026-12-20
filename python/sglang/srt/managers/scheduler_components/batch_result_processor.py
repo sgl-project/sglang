@@ -1338,8 +1338,8 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
         *,
-        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
-    ):
+        defer_incremental_offload: bool = False,
+    ) -> Optional[List[Tuple[Req, int]]]:
         if result.copy_done is not None:
             result.copy_done.synchronize()
         still_in_batch_rows = self._rows_still_in_batch(batch)
@@ -1390,6 +1390,7 @@ class SchedulerBatchResultProcessor:
         self.token_to_kv_pool_allocator.free_group_begin()
         # Releases of the requests finishing in this step, run after their send.
         release_ops: List[Callable[[], None]] = []
+        deferred_offloads = [] if defer_incremental_offload else None
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1542,6 +1543,7 @@ class SchedulerBatchResultProcessor:
             running_batch=batch,
             num_generated_tokens=num_generated_tokens,
         )
+        return deferred_offloads
 
     def _normalize_decode_outputs(
         self,

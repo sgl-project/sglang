@@ -114,13 +114,15 @@ class TestPDDecodePressure(CustomTestCase):
 
         s.running_reqs = b.reqs
 
-        def process(batch, result, *, deferred_offloads=None):
+        def process(batch, result, *, defer_incremental_offload=False):
+            deferred_offloads = [] if defer_incremental_offload else None
             events.append("process")
             for i, req in enumerate(batch.reqs):
                 req.output_ids.extend(result)
                 req.done = i < finish
                 if deferred_offloads is not None and not req.done:
                     deferred_offloads.append((req, len(req.output_ids)))
+            return deferred_offloads
 
         def retract(*, batch, request_retirer):
             events.append("retract")
@@ -229,7 +231,7 @@ class TestPDDecodePressure(CustomTestCase):
         manager = Mock()
         events, s = self.run_step([False, False], offload=manager)
         self.assertEqual(
-            events, ["process", "poll", "guard", "retract", "launch", "write"]
+            events, ["process", "poll", "guard", "retract", "write", "launch"]
         )
         manager.offload_kv_cache.assert_called_once_with(s.running_batch.reqs[0])
 
@@ -246,7 +248,7 @@ class TestPDDecodePressure(CustomTestCase):
         events, s = self.run_step(
             [False, True], offload=manager, finish=1, prebuilt=True
         )
-        self.assertEqual(events, ["process", "poll", "launch", "write"])
+        self.assertEqual(events, ["process", "poll", "write", "launch"])
         manager.offload_kv_cache.assert_called_once_with(s.running_batch.reqs[0])
         manager.check_offload_progress.assert_called_once()
         manager.require_no_pending_offload.assert_not_called()

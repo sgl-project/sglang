@@ -4246,26 +4246,15 @@ class SchedulerDisaggregationDecodeMixin:
         ) or envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
 
     def _process_previous_decode_step(
-        self: Scheduler, *, deferred_offloads: Optional[List[Tuple[Req, int]]] = None
-    ) -> None:
+        self: Scheduler, *, defer_incremental_offload: bool = False
+    ) -> Optional[List[Tuple[Req, int]]]:
         step = self.inflight_steps.popleft()
         with _decode_span(name="process_result", step=step.batch.forward_iter):
-            self.process_batch_result(
+            return self.process_batch_result(
                 batch=step.batch,
                 result=step.result,
-                deferred_offloads=deferred_offloads,
+                defer_incremental_offload=defer_incremental_offload,
             )
-
-    def _submit_deferred_offloads(
-        self: Scheduler, deferred_offloads: List[Tuple[Req, int]]
-    ) -> None:
-        # The merged batch can include new rows. Only the previous step's
-        # candidates that still own their KV can submit after launch.
-        for req, output_len in deferred_offloads:
-            if req in self.running_reqs:
-                assert len(req.output_ids) == output_len
-                self.decode_offload_manager.offload_kv_cache(req)
-        deferred_offloads.clear()
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
@@ -4292,13 +4281,9 @@ class SchedulerDisaggregationDecodeMixin:
             if self.should_process_last_batch_early(self.last_batch):
                 self._process_previous_decode_step()
 
-            # Keep incremental writes out of the pre-retraction copy drain.
-            deferred_offloads = [] if self.decode_offload_manager is not None else None
             with _decode_span(name="select_batch", step=self.forward_ct + 1):
                 plan = self.get_next_disagg_decode_batch_to_run(
-                    running_batch=self.running_batch,
-                    overlap=True,
-                    deferred_offloads=deferred_offloads,
+                    running_batch=self.running_batch, overlap=True
                 )
                 # Only an old step can be owed. The next push is for this turn.
                 process_after_launch = bool(self.inflight_steps)
@@ -4332,9 +4317,6 @@ class SchedulerDisaggregationDecodeMixin:
                     self._preallocate_new_requests()
                 self._sched_idled = True
 
-            if deferred_offloads:
-                self._submit_deferred_offloads(deferred_offloads)
-
             # Process the last batch
             if process_after_launch:
                 self._process_previous_decode_step()
@@ -4363,11 +4345,7 @@ class SchedulerDisaggregationDecodeMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_decode_batch_to_run(
-        self: Scheduler,
-        running_batch: ScheduleBatch,
-        *,
-        overlap: bool = False,
-        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
+        self: Scheduler, running_batch: ScheduleBatch, *, overlap: bool = False
     ) -> NextBatchPlan:
         """Merge prebuilt requests and select the next decode batch.
 
@@ -4405,7 +4383,9 @@ class SchedulerDisaggregationDecodeMixin:
             if isinstance(ret, DecodePressure):
                 # A live recurrent slot may already have consumed the last
                 # output. Commit the sample before choosing snapshot victims.
+                offload = self.decode_offload_manager
                 processed = False
+                deferred_offloads = None
                 if overlap and self.inflight_steps:
                     backend = get_disagg().disaggregation_decode_retraction_backup
                     strategy = decode_retraction_strategy(
@@ -4413,13 +4393,20 @@ class SchedulerDisaggregationDecodeMixin:
                     )
                     if strategy == "snapshot":
                         assert len(self.inflight_steps) == 1
-                        self._process_previous_decode_step(
-                            deferred_offloads=deferred_offloads
+                        deferred_offloads = self._process_previous_decode_step(
+                            defer_incremental_offload=offload is not None
                         )
                         processed = True
                 ret = self._resolve_decode_pressure(
                     pressure=ret, result_processed=processed
                 )
+                # Submit after the copy drain. New admissions have no result
+                # in the previous step and victims no longer own their KV.
+                if deferred_offloads:
+                    for req, output_len in deferred_offloads:
+                        if req in self.running_reqs:
+                            assert len(req.output_ids) == output_len
+                            offload.offload_kv_cache(req)
             if ret is not None and ret.is_empty():
                 ret = None
 

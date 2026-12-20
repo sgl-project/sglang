@@ -6768,8 +6768,8 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
         *,
-        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
-    ):
+        defer_incremental_offload: bool = False,
+    ) -> Optional[List[Tuple[Req, int]]]:
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
@@ -6789,9 +6789,12 @@ class Scheduler(
             snapshot=snapshot,
         )
 
+        deferred_offloads = None
         if batch.forward_mode.is_decode():
-            self.batch_result_processor.process_batch_result_decode(
-                batch=batch, result=result, deferred_offloads=deferred_offloads
+            deferred_offloads = self.batch_result_processor.process_batch_result_decode(
+                batch=batch,
+                result=result,
+                defer_incremental_offload=defer_incremental_offload,
             )
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
@@ -6826,6 +6829,7 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+        return deferred_offloads
 
     def _prefill_step_end_ts(self, batch: ScheduleBatch) -> float:
         """When a prefill step ends for busy time: now, as its result is processed."""
