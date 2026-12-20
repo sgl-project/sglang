@@ -4171,6 +4171,9 @@ class Scheduler(
                 "speculative decoding; "
                 "disable min_p or speculative decoding."
             )
+            if req.eviction_request is not None:
+                self._reject_bad_request(req, error_msg)
+                return
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)

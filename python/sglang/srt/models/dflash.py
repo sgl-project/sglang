@@ -1590,7 +1590,7 @@ class DFlashDraftModel(nn.Module):
 
     @property
     def target_hidden_width(self) -> int:
-        return int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        return int(self.fc.input_size if self._fc_is_quantized else self.fc.in_features)
 
     def supports_stacked_mla_context_kv(self) -> bool:
         """Whether one GEMM can write every layer's context KV: each layer reads

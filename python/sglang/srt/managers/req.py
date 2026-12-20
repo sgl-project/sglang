@@ -1311,24 +1311,82 @@ class Req(ReqDllmMixin):
             self.sampling_params.stop_regex_max_len + 1,
         )
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        start_idx = self._stop_search_start_idx()
+    def _stop_window_start(
+        self,
+        total_len: int,
+        new_accepted_len: int,
+        start_idx: Optional[int],
+    ) -> Optional[int]:
         if start_idx is None:
-            return 0
-        avail = len(self.output_ids) - start_idx
+            return None
+        avail = total_len - start_idx
         if avail <= 0:
-            return 0
+            return None
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        return min(
+        tail_len = min(
             self._stop_window_max_len() + max(new_accepted_len - 1, 0),
             avail,
         )
+        return total_len - tail_len
 
-    def find_str_stop_accepted_len(self, accepted_tokens: List[int]) -> Optional[int]:
+    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
+        total_len = len(self.output_ids)
+        start = self._stop_window_start(
+            total_len, new_accepted_len, self._stop_search_start_idx()
+        )
+        return 0 if start is None else total_len - start
+
+    def _preview_stop_search_start_idx(
+        self, accepted_tokens: List[int], model_config: Any
+    ) -> Optional[int]:
+        """Preview ``_stop_search_start_idx`` over ``accepted_tokens`` without
+        mutating live reasoning state (so the scheduler advances it once)."""
+        if (
+            not self.sampling_params.ignore_stop_in_reasoning
+            or self._is_reasoning_over
+            or model_config is None
+        ):
+            return self._stop_search_start_idx()
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            update_req_reasoning_tokens,
+        )
+
+        saved = (
+            self._is_reasoning_over,
+            self._reasoning_end_idx,
+            self.reasoning_tokens,
+            self._think_end_matcher,
+            self._think_end_match_len,
+            self._think_implicit_end_matchers,
+            (
+                list(self._think_implicit_end_match_lens)
+                if self._think_implicit_end_match_lens is not None
+                else None
+            ),
+            self._think_start_match_len,
+        )
+        try:
+            update_req_reasoning_tokens(self, accepted_tokens, model_config)
+            return self._stop_search_start_idx()
+        finally:
+            (
+                self._is_reasoning_over,
+                self._reasoning_end_idx,
+                self.reasoning_tokens,
+                self._think_end_matcher,
+                self._think_end_match_len,
+                self._think_implicit_end_matchers,
+                self._think_implicit_end_match_lens,
+                self._think_start_match_len,
+            ) = saved
+
+    def find_str_stop_accepted_len(
+        self, accepted_tokens: List[int], model_config: Any = None
+    ) -> Optional[int]:
         """Return the earliest 1-based prefix length of ``accepted_tokens`` that
-        matches a stop string or regex (including matches spanning ``output_ids``),
-        or None if no match occurs."""
+        matches a stop string or regex using the exact same tail window and
+        reasoning boundary as the scheduler, or None if no match occurs."""
         stop_strs = self.sampling_params.stop_strs
         stop_regex_strs = self.sampling_params.stop_regex_strs
         if (
@@ -1337,23 +1395,30 @@ class Req(ReqDllmMixin):
             or (not stop_strs and not stop_regex_strs)
         ):
             return None
-        start_idx = self._stop_search_start_idx()
-        if start_idx is None:
-            return None
-        avail = max(len(self.output_ids) - start_idx, 0)
-        prefix_len = min(avail, self._stop_window_max_len())
-        prefix_ids = list(self.output_ids[-prefix_len:]) if prefix_len > 0 else []
         accepted_list = list(accepted_tokens)
-        for count in range(1, len(accepted_list) + 1):
-            text = self.tokenizer.decode(prefix_ids + accepted_list[:count])
+        start_idx = self._preview_stop_search_start_idx(accepted_list, model_config)
+        prev_len = len(self.output_ids)
+        new_len = len(accepted_list)
+        total_len = prev_len + new_len
+        start = self._stop_window_start(total_len, new_len, start_idx)
+        if start is None:
+            return None
+        if start < prev_len:
+            token_window = list(self.output_ids[start:]) + accepted_list
+        else:
+            token_window = accepted_list[start - prev_len :]
+        first_count = max(1, len(token_window) - new_len + 1)
+        for token_count in range(first_count, len(token_window) + 1):
+            text = self.tokenizer.decode(token_window[:token_count])
+            accepted_count = (start + token_count) - prev_len
             if stop_strs and any(s in text for s in stop_strs):
-                return count
+                return accepted_count
             if stop_regex_strs:
                 try:
                     if any(re.search(p, text) is not None for p in stop_regex_strs):
-                        return count
+                        return accepted_count
                 except (re.error, RecursionError):
-                    return count
+                    return accepted_count
         return None
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
@@ -1925,6 +1990,7 @@ class Req(ReqDllmMixin):
         self.return_logprob = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
+        self.eviction_request = None
         self.token_indices_to_pool = None
         self.multi_item_delimiter_indices = None
         self.decision_layout = None

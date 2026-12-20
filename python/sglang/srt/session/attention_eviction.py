@@ -57,7 +57,6 @@ class EvictionRequest:
         input_ids: Sequence[int],
         multimodal_inputs: Optional[MultimodalInputs],
     ) -> None:
-        """Reject unresolved or split media before this append can execute."""
         if len(input_ids) != len(self.input_ids):
             raise ValueError("Token padding changed the explicit MRoPE input length.")
         if self.evict_to is None or multimodal_inputs is None:
@@ -66,15 +65,16 @@ class EvictionRequest:
             if not item.offsets:
                 raise ValueError("Eviction requires explicit multimodal token offsets.")
             if any(
-                type(start) is not int
-                or type(end) is not int
-                or not 0 <= start <= end < len(input_ids)
-                for start, end in item.offsets
+                type(s) is not int
+                or type(e) is not int
+                or not 0 <= s <= e < len(input_ids)
+                for s, e in item.offsets
             ):
                 raise ValueError("Multimodal token offsets are outside this request.")
-            retained = all(end < self.evict_to for _, end in item.offsets)
-            evicted = all(start >= self.evict_to for start, _ in item.offsets)
-            if not (retained or evicted):
+            if not (
+                all(e < self.evict_to for _, e in item.offsets)
+                or all(s >= self.evict_to for s, _ in item.offsets)
+            ):
                 raise ValueError("Attention eviction cannot split a multimodal item.")
 
     def validate_positions(
@@ -84,16 +84,14 @@ class EvictionRequest:
         max_new_tokens: int,
         spec_verify_margin: int = 0,
     ) -> None:
-        """Bound prompt, decode, and verify positions to the model's RoPE table."""
         if max_position_embeddings <= 0:
             return
         extra = max_new_tokens + spec_verify_margin if max_new_tokens > 0 else 0
-        max_position = self._next_position - 1 + extra
-        if max_position >= max_position_embeddings:
+        max_pos = self._next_position - 1 + extra
+        if max_pos >= max_position_embeddings:
             raise ValueError(
-                f"Explicit MRoPE positions with max_new_tokens={max_new_tokens} "
-                f"(verify margin {spec_verify_margin}) reach position {max_position}, "
-                f"exceeding RoPE limit {max_position_embeddings - 1}."
+                f"Explicit MRoPE positions reach {max_pos}, exceeding RoPE limit "
+                f"{max_position_embeddings - 1}."
             )
 
 

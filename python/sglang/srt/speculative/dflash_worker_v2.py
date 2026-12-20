@@ -3009,15 +3009,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         if (
             self.corrector is not None
             or self._acceptance_estimator is not None
+            or self._verify_planner is not None
             or not batch.reqs
         ):
             return False
-        # Sampled selector / LiLiCorr drafts supply proposal q rows to verify;
-        # skipping them on backends without target-only sampling would fall back
-        # to greedy argmax.
-        if not batch.sampling_info.facts.all_greedy and (
-            (self.selector is not None and self._selector_sampling_enabled)
-            or self._lilicorr_sampling_enabled
+        # When target-only sampling verification is unavailable (e.g. ROCm),
+        # sampled selector / LiLiCorr drafts supply the proposal q rows that
+        # _accept_block needs so verify does not fall back to greedy argmax.
+        if (
+            not batch.sampling_info.facts.all_greedy
+            and not is_dflash_sampling_verify_available()
+            and (
+                (self.selector is not None and self._selector_sampling_enabled)
+                or self._lilicorr_sampling_enabled
+            )
         ):
             return False
         return all(
@@ -3446,7 +3451,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     @staticmethod
-    def _eviction_clamped_accept_len(req, accepted_tokens: List[int]) -> int:
+    def _eviction_clamped_accept_len(
+        req, accepted_tokens: List[int], model_config=None
+    ) -> int:
         """Cap a verify accept length so recurrent state never advances past req's finish."""
         limit = len(accepted_tokens)
         max_new = req.sampling_params.max_new_tokens
@@ -3459,7 +3466,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 limit = idx + 1
                 break
         if limit > 1:
-            str_stop_len = req.find_str_stop_accepted_len(accepted_tokens[:limit])
+            str_stop_len = req.find_str_stop_accepted_len(
+                accepted_tokens[:limit], model_config=model_config
+            )
             if str_stop_len is not None and str_stop_len < limit:
                 limit = str_stop_len
         if not req.sampling_params.ignore_eos:
@@ -3494,7 +3503,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if orig_len <= 1:
                 continue
             new_len = self._eviction_clamped_accept_len(
-                batch.reqs[i], accept_tokens_cpu[i][:orig_len]
+                batch.reqs[i],
+                accept_tokens_cpu[i][:orig_len],
+                model_config=self.model_config,
             )
             if new_len < orig_len:
                 clamped_lens[i] = new_len

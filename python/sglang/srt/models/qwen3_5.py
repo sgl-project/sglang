@@ -1307,7 +1307,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self._ora_precision = get_row_fp8_precision(config)
         self.hidden_size = config.hidden_size
         self.attn_tp_rank = get_parallel().attn_tp_rank
         self.attn_tp_size = get_parallel().attn_tp_size
@@ -1417,7 +1416,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
-            maybe_enable_silu_fp4_quant_fusion(self.mlp)
         elif _qwen3_5_is_moe(config):
             self.mlp = Qwen2MoeSparseMoeBlock(
                 layer_id=layer_id,
@@ -1849,7 +1847,6 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self._ora_precision = get_row_fp8_precision(config)
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 

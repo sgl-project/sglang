@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+import json
+import struct
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from typing import Any, Optional, Tuple
 
+import safetensors
 import torch
 from torch import nn
 
@@ -104,33 +108,22 @@ def expand_row_scale_weight(
     apply_w8a8_corrections: bool = False,
     name: str = "",
 ) -> torch.Tensor:
-    """Dequantize one per-output-row E4M3 weight back to BF16.
-
-    every nonzero row has maximum E4M3 magnitude 448, so subsequent per-channel
-    FP8 kernels recover the exact E4M3 encoding and row scale after fusion.
-    optional sparse w8a8 tie-rounding patches align W8A8 dynamic quantization
-    with the checkpoint's target rounding.
-    """
+    """Dequantize one per-output-row E4M3 weight back to BF16."""
+    label = name or "<unnamed>"
     if packed.dtype != torch.float8_e4m3fn or packed.ndim != 2:
         raise ValueError(
-            f"Invalid per-row FP8 weight for {name or '<unnamed>'}: "
-            f"expected 2D float8_e4m3fn, got {packed.dtype} {tuple(packed.shape)}"
+            f"Invalid per-row FP8 weight for {label}: {packed.dtype} {tuple(packed.shape)}"
         )
     if scale.ndim != 1 or scale.shape[0] != packed.shape[0]:
         raise ValueError(
-            f"Invalid row_scale for {name or '<unnamed>'}: "
-            f"expected shape ({packed.shape[0]},), got {tuple(scale.shape)}"
+            f"Invalid row_scale for {label}: expected ({packed.shape[0]},), got {tuple(scale.shape)}"
         )
     if (w8a8_indices is None) != (w8a8_values is None):
-        raise ValueError(
-            f"Incomplete w8a8 correction pair for {name or '<unnamed>'}: "
-            "both .w8a8_indices and .w8a8_values are required."
-        )
+        raise ValueError(f"Incomplete w8a8 correction pair for {label}")
     if apply_w8a8_corrections and w8a8_indices is not None and w8a8_values is not None:
         if w8a8_indices.shape != w8a8_values.shape:
             raise ValueError(
-                f"Mismatched w8a8 correction shapes for {name or '<unnamed>'}: "
-                f"{tuple(w8a8_indices.shape)} vs {tuple(w8a8_values.shape)}"
+                f"Mismatched w8a8 correction shapes for {label}: {tuple(w8a8_indices.shape)} vs {tuple(w8a8_values.shape)}"
             )
         packed = packed.clone()
         packed.view(torch.uint8).view(-1)[w8a8_indices.long()] = w8a8_values
@@ -145,29 +138,22 @@ def expand_row_scale_weight(
 
 
 def _emit_row_fp8_projection(
-    prefix: str,
-    entry: dict[str, torch.Tensor],
-    *,
-    apply_w8a8_corrections: bool,
+    prefix: str, entry: dict[str, torch.Tensor], *, apply_w8a8_corrections: bool
 ) -> Optional[Tuple[str, torch.Tensor]]:
     weight_name = f"{prefix}.weight"
-    scale = entry.get("row_scale")
-    packed = entry.get("weight")
-    w8a8_indices = entry.get("w8a8_indices")
-    w8a8_values = entry.get("w8a8_values")
+    scale, packed = entry.get("row_scale"), entry.get("weight")
+    w8a8_indices, w8a8_values = entry.get("w8a8_indices"), entry.get("w8a8_values")
     if scale is None:
         if w8a8_indices is not None or w8a8_values is not None:
             raise ValueError(
                 f"Found w8a8 correction tensors without .row_scale for {prefix!r}"
             )
-        if packed is not None:
-            return weight_name, packed
-        return None
+        return (weight_name, packed) if packed is not None else None
     if packed is None:
         raise ValueError(
             f"Found .row_scale without float8_e4m3fn .weight for {prefix!r}"
         )
-    dense = expand_row_scale_weight(
+    return weight_name, expand_row_scale_weight(
         packed,
         scale,
         w8a8_indices=w8a8_indices,
@@ -175,65 +161,161 @@ def _emit_row_fp8_projection(
         apply_w8a8_corrections=apply_w8a8_corrections,
         name=weight_name,
     )
-    return weight_name, dense
+
+
+_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+
+def _read_safetensors_tensor_nommap(
+    path: str, data_base: int, name: str, meta: Mapping[str, Any]
+) -> torch.Tensor:
+    dtype = _SAFETENSORS_DTYPES.get(meta["dtype"])
+    if dtype is None:
+        with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+            return f.get_tensor(name)
+    start, end = meta["data_offsets"]
+    shape = tuple(meta["shape"])
+    if start == end:
+        return torch.empty(shape, dtype=dtype)
+    with open(path, "rb") as f:
+        f.seek(data_base + start)
+        raw = bytearray(f.read(end - start))
+    return torch.frombuffer(raw, dtype=dtype).reshape(shape)
+
+
+def row_fp8_safetensors_weights_iterator(
+    hf_weights_files: Sequence[str],
+    *,
+    apply_w8a8_corrections: bool = False,
+    disable_mmap: bool = False,
+    drop_cache_fn: Optional[Callable[[str], None]] = None,
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Stream safetensors shards, expanding each .row_scale projection locally."""
+    tensor_index: dict[str, Tuple[str, int, dict[str, Any]]] = {}
+    shard_tensors: list[list[str]] = []
+    for st_file in hf_weights_files:
+        with open(st_file, "rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(hdr_len).decode("utf-8"))
+        data_base = 8 + hdr_len
+        names = sorted(k for k in header if k != "__metadata__")
+        shard_tensors.append(names)
+        for name in names:
+            tensor_index[name] = (st_file, data_base, header[name])
+
+    row_scale_prefixes = {
+        n[: -len(ROW_SCALE_SUFFIX)]
+        for n in tensor_index
+        if n.endswith(ROW_SCALE_SUFFIX)
+    }
+    for n in tensor_index:
+        for suf in (W8A8_INDICES_SUFFIX, W8A8_VALUES_SUFFIX):
+            if n.endswith(suf) and n[: -len(suf)] not in row_scale_prefixes:
+                raise ValueError(
+                    f"Found w8a8 correction tensors without .row_scale for {n[: -len(suf)]!r}"
+                )
+    for prefix in row_scale_prefixes:
+        if f"{prefix}.weight" not in tensor_index:
+            raise ValueError(
+                f"Found .row_scale without float8_e4m3fn .weight for {prefix!r}"
+            )
+
+    open_handles: dict[str, Any] = {}
+    aux_suffixes = (ROW_SCALE_SUFFIX, W8A8_INDICES_SUFFIX, W8A8_VALUES_SUFFIX)
+    with ExitStack() as stack:
+
+        def _read(name: str) -> torch.Tensor:
+            st_file, data_base, meta = tensor_index[name]
+            if disable_mmap:
+                return _read_safetensors_tensor_nommap(st_file, data_base, name, meta)
+            handle = open_handles.get(st_file)
+            if handle is None:
+                handle = stack.enter_context(
+                    safetensors.safe_open(st_file, framework="pt", device="cpu")
+                )
+                open_handles[st_file] = handle
+            return handle.get_tensor(name)
+
+        try:
+            for names in shard_tensors:
+                for name in names:
+                    if name.endswith(aux_suffixes):
+                        continue
+                    prefix = name[: -len(".weight")] if name.endswith(".weight") else ""
+                    if prefix in row_scale_prefixes:
+                        idx_k = f"{prefix}{W8A8_INDICES_SUFFIX}"
+                        val_k = f"{prefix}{W8A8_VALUES_SUFFIX}"
+                        dense = expand_row_scale_weight(
+                            _read(name),
+                            _read(f"{prefix}{ROW_SCALE_SUFFIX}"),
+                            w8a8_indices=(
+                                _read(idx_k)
+                                if apply_w8a8_corrections and idx_k in tensor_index
+                                else None
+                            ),
+                            w8a8_values=(
+                                _read(val_k)
+                                if apply_w8a8_corrections and val_k in tensor_index
+                                else None
+                            ),
+                            apply_w8a8_corrections=apply_w8a8_corrections,
+                            name=name,
+                        )
+                        yield name, dense
+                    else:
+                        yield name, _read(name)
+        finally:
+            open_handles.clear()
+            if drop_cache_fn is not None:
+                for st_file in hf_weights_files:
+                    drop_cache_fn(st_file)
 
 
 def expand_row_scale_weights(
     weights: Iterable[Tuple[str, torch.Tensor]],
     *,
     apply_w8a8_corrections: bool = False,
+    known_tensor_names: Optional[Collection[str]] = None,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
-    """Stream checkpoint weights while expanding per-row FP8 projections.
-
-    Non-FP8 tensors stream immediately without buffering. Per-row FP8 entries
-    are grouped by projection prefix and expanded/released as soon as each
-    projection group completes (both eagerly when all parts arrive and on
-    prefix transitions in sorted shard streams), keeping peak host memory
-    bounded even with ``--weight-loader-disable-mmap``.
-    """
+    """Stream weights while expanding per-row FP8 projections on completion."""
     pending: dict[str, dict[str, torch.Tensor]] = {}
     expanded_prefixes: set[str] = set()
-    active_prefix: Optional[str] = None
-
-    def _is_ready(entry: dict[str, torch.Tensor]) -> bool:
-        if "weight" not in entry or "row_scale" not in entry:
-            return False
-        if not apply_w8a8_corrections:
-            return True
-        return ("w8a8_indices" in entry) == ("w8a8_values" in entry)
+    known_names = set(known_tensor_names) if known_tensor_names is not None else None
+    suffix_fields = (
+        (ROW_SCALE_SUFFIX, "row_scale"),
+        (W8A8_INDICES_SUFFIX, "w8a8_indices"),
+        (W8A8_VALUES_SUFFIX, "w8a8_values"),
+    )
 
     for name, tensor in weights:
-        if name.endswith(ROW_SCALE_SUFFIX):
-            prefix, field = name[: -len(ROW_SCALE_SUFFIX)], "row_scale"
-        elif name.endswith(W8A8_INDICES_SUFFIX):
-            prefix, field = name[: -len(W8A8_INDICES_SUFFIX)], "w8a8_indices"
-        elif name.endswith(W8A8_VALUES_SUFFIX):
-            prefix, field = name[: -len(W8A8_VALUES_SUFFIX)], "w8a8_values"
-        elif name.endswith(".weight") and tensor.dtype == torch.float8_e4m3fn:
-            prefix, field = name[: -len(".weight")], "weight"
-        else:
-            prefix, field = None, None
-
+        prefix, field = None, None
+        for suf, fld in suffix_fields:
+            if name.endswith(suf):
+                prefix, field = name[: -len(suf)], fld
+                break
         if (
-            active_prefix is not None
-            and prefix != active_prefix
-            and active_prefix in pending
-            and _is_ready(pending[active_prefix])
+            field is None
+            and name.endswith(".weight")
+            and tensor.dtype == torch.float8_e4m3fn
         ):
-            entry = pending.pop(active_prefix)
-            expanded_prefixes.add(active_prefix)
-            emitted = _emit_row_fp8_projection(
-                active_prefix, entry, apply_w8a8_corrections=apply_w8a8_corrections
-            )
-            if emitted is not None:
-                yield emitted
-
-        if field is None:
-            active_prefix = None
+            prefix, field = name[: -len(".weight")], "weight"
+        if field is None or prefix is None:
             yield name, tensor
             continue
 
-        assert prefix is not None
         if prefix in expanded_prefixes:
             if not apply_w8a8_corrections and field in ("w8a8_indices", "w8a8_values"):
                 continue
@@ -243,30 +325,34 @@ def expand_row_scale_weights(
 
         entry = pending.setdefault(prefix, {})
         entry[field] = tensor
-        active_prefix = prefix
-
-        eager_complete = (
-            "weight" in entry
-            and "row_scale" in entry
-            and (
-                not apply_w8a8_corrections
-                or ("w8a8_indices" in entry and "w8a8_values" in entry)
+        expects_corr = (
+            False
+            if not apply_w8a8_corrections
+            else None
+            if known_names is None
+            else (
+                f"{prefix}{W8A8_INDICES_SUFFIX}" in known_names
+                or f"{prefix}{W8A8_VALUES_SUFFIX}" in known_names
             )
         )
-        if eager_complete:
-            pending.pop(prefix)
-            expanded_prefixes.add(prefix)
-            active_prefix = None
+        has_corr = "w8a8_indices" in entry and "w8a8_values" in entry
+        if (
+            "weight" in entry
+            and "row_scale" in entry
+            and (expects_corr is False or has_corr)
+        ):
             emitted = _emit_row_fp8_projection(
-                prefix, entry, apply_w8a8_corrections=apply_w8a8_corrections
+                prefix,
+                pending.pop(prefix),
+                apply_w8a8_corrections=apply_w8a8_corrections,
             )
+            expanded_prefixes.add(prefix)
             if emitted is not None:
                 yield emitted
 
     for prefix in list(pending):
-        entry = pending.pop(prefix)
         emitted = _emit_row_fp8_projection(
-            prefix, entry, apply_w8a8_corrections=apply_w8a8_corrections
+            prefix, pending.pop(prefix), apply_w8a8_corrections=apply_w8a8_corrections
         )
         if emitted is not None:
             yield emitted
