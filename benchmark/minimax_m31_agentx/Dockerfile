@@ -14,7 +14,7 @@ ARG BASE_IMAGE="lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205@sha256:84cb806
 FROM ${BASE_IMAGE}
 
 ARG SGL_AMD_MONO_REPO="https://github.com/sgl-project/sgl-amd-mono.git"
-ARG SGL_AMD_MONO_COMMIT="72679dfa10d70c0b04db574ba8f41d4beb6ca857"
+ARG SGL_AMD_MONO_COMMIT="8e6e09d3bcc77a242219193792a015db5ef9ae0a"
 
 # Preserve prebuilt Rust multimodal extension from the base image, then overlay
 # this branch's sglang Python tree.

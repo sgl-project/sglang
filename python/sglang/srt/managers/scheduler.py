@@ -1721,8 +1721,10 @@ class Scheduler(
             or shares_memory(self.token_to_kv_pool_allocator)
         ):
             return
-        if len(cc.ack_load_queue) >= cc.layer_done_counter.num_counters - 1:
-            return
+        # Never branch on rank-local len(cc.ack_load_queue) here: DMA completion
+        # timing differs across TP ranks and causes TP-rank divergence/deadlock.
+        # _pending_preload_consumer_index >= 0 (checked above) already bounds
+        # in-flight preloads to at most one batch deterministically across TP.
 
         running_bs = len(running_batch.reqs)
         needed_slots = 2 if self.chunked_req is not None else 1
@@ -5159,10 +5161,8 @@ class Scheduler(
             or self.enable_lmcache
         ):
             self.tree_cache.check_hicache_events()
-            if self._pending_preload_consumer_index >= 0:
-                cc = getattr(self.tree_cache, "cache_controller", None)
-                if cc is None or len(cc.ack_load_queue) == 0:
-                    self._pending_preload_consumer_index = -1
+            # Keep _pending_preload_consumer_index strictly TP-rank-deterministic:
+            # only clear it synchronously in get_new_batch_prefill when consumed.
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 
