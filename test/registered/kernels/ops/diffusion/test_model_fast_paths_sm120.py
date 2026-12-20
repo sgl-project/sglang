@@ -5,7 +5,7 @@ only, so they run on the RTX 5090 lane; the other model wrappers run on H100.
 """
 
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -199,6 +199,74 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         joy_image._joy_image_mlp(mlp, x, fuse_gelu=True)
         assert fused.call_count == 2
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
+
+
+# -------------------------------------------------------------------------
+# FLUX.2 -- high-quality tiled VAE attention on SM120
+# -------------------------------------------------------------------------
+
+
+@torch.inference_mode()
+def test_flux2_vae_high_attention_enabled_on_sm120(monkeypatch):
+    from diffusers.models.attention_processor import Attention
+
+    from sglang.kernels.ops.diffusion.attention import flux2_vae
+    from sglang.multimodal_gen.configs.models.vaes.flux import Flux2VAEConfig
+    from sglang.multimodal_gen.runtime.models.vaes import flux2_vae_cuda_opt as vae_opt
+    from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_flux2 import (
+        AutoencoderKLFlux2,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+        VaeFastPathGate,
+        register_vae_fast_path_gate,
+        use_vae_fast_path,
+    )
+
+    cfg = Flux2VAEConfig()
+    cfg.update_model_arch(
+        dict(
+            in_channels=3,
+            out_channels=3,
+            down_block_types=("DownEncoderBlock2D",) * 2,
+            up_block_types=("UpDecoderBlock2D",) * 2,
+            block_out_channels=(32, 64),
+            layers_per_block=1,
+            act_fn="silu",
+            latent_channels=4,
+            norm_num_groups=32,
+            sample_size=16,
+            use_quant_conv=True,
+            use_post_quant_conv=True,
+            mid_block_add_attention=True,
+            batch_norm_eps=1e-4,
+            batch_norm_momentum=0.1,
+            patch_size=(2, 2),
+        )
+    )
+    vae = vae_opt.maybe_optimize_flux2_vae(AutoencoderKLFlux2(cfg))
+    (attn,) = [m for m in vae.decoder.modules() if hasattr(m, "_sgl_wide_attention")]
+    assert attn._sgl_wide_attention
+
+    attention = Attention(query_dim=512, heads=1, dim_head=512, bias=True)
+    attention = attention.to(device="cuda", dtype=torch.bfloat16).eval()
+    gate = VaeFastPathGate()
+    attention._sgl_gate = gate
+    attention._sgl_folded_v = None
+    attention._sgl_wide_attention = True
+    register_vae_fast_path_gate(attention, gate)
+    kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
+    monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
+    x = torch.randn(1, 512, 256, 256, device="cuda", dtype=torch.bfloat16)
+    x = x.contiguous(memory_format=torch.channels_last)
+    with use_vae_fast_path(attention, True):
+        reference = vae_opt._attn_fast_forward(attention, x)
+    with use_vae_fast_path(attention, True, high=True):
+        kernel.assert_not_called()
+        actual = vae_opt._attn_fast_forward(attention, x)
+        kernel.assert_called_once()
+        error = (actual.float() - reference.float()).norm() / reference.float().norm()
+        assert error.item() < 0.01
+    assert not gate.high
 
 
 if __name__ == "__main__":

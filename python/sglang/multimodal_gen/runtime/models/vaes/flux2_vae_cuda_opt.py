@@ -19,8 +19,8 @@ the original module path bit-for-bit.
 - attention V/proj fold: softmax rows sum to 1, so
   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
 
-The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
-high mode. BF16 probabilities round differently from SDPA.
+The FLUX.2 decoder also tiles full-context attention at 65536 tokens in high
+mode on SM103 and SM120. BF16 probabilities round differently from SDPA.
 
 Install is all-or-nothing and fail-closed.
 """
@@ -414,9 +414,15 @@ def _decoder_layout_forward(self, *args, **kwargs):
 
 
 def _install_decoder_fast_paths(
-    vae: nn.Module, label: str, *, sm103_decoder: bool = False
+    vae: nn.Module,
+    label: str,
+    *,
+    sm103_decoder: bool = False,
+    wide_attention: bool | None = None,
 ) -> nn.Module:
     """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
+    if wide_attention is None:
+        wide_attention = sm103_decoder
     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
     from diffusers.models.resnet import ResnetBlock2D
     from diffusers.models.upsampling import Upsample2D
@@ -465,7 +471,7 @@ def _install_decoder_fast_paths(
     n_up = _install_fused_upsample(decoder, Upsample2D, gate)
     for m in attn_modules:
         m._sgl_gate = gate
-        m._sgl_wide_attention = sm103_decoder
+        m._sgl_wide_attention = wide_attention
         m._sgl_folded_v = None
         m.forward = MethodType(_attn_fast_forward, m)
     n_norm = _install_norm_silu(
@@ -501,8 +507,12 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
         if _install_norm_silu(vae.encoder, ResnetBlock2D, gate):
             register_vae_fast_path_gate(vae.encoder, gate)
             vae.supports_fast_encode = True
+    arch = current_arch()
     return _install_decoder_fast_paths(
-        vae, "FLUX.2 VAE", sm103_decoder=current_arch().is_sm(10, 3)
+        vae,
+        "FLUX.2 VAE",
+        sm103_decoder=arch.is_sm(10, 3),
+        wide_attention=arch.is_sm(10, 3) or arch.is_sm(12, 0),
     )
 
 
