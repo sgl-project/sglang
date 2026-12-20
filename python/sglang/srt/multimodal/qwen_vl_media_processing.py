@@ -20,6 +20,9 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
+# 32 of 400 720p frames take 1 GiB of GPU memory to resize where all of them take 6 GiB
+_GPU_RESIZE_CHUNK_FRAMES = 32
+
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
 MAX_PIXELS = envs.SGLANG_IMAGE_MAX_PIXELS.get()
@@ -234,22 +237,33 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom, *, defer_cpu_retry=F
 def _resize_frames(
     video, size, retry_on_cpu_after_gpu_oom, frames_per_call=None, **resize_kwargs
 ):
-    """Resize frames, retrying on CPU after a GPU OOM when enabled."""
+    """Resize frames, retrying on CPU after a GPU OOM when enabled.
+
+    On a GPU, a long video resizes a chunk of frames at a time. Frames resize
+    independently, so this returns the same frames with a fraction of the
+    workspace on the GPU the tokenizer shares with the scheduler.
+    """
+
+    def resize(frames):
+        return torchvision.transforms.functional.resize(frames, size, **resize_kwargs)
 
     def run():
-        if frames_per_call is None or frames_per_call >= len(video):
-            return torchvision.transforms.functional.resize(
-                video, size, **resize_kwargs
-            )
-        # Each frame resizes on its own: slices give the same pixels in less memory.
-        return torch.cat(
-            [
-                torchvision.transforms.functional.resize(
-                    video[start : start + frames_per_call], size, **resize_kwargs
-                )
-                for start in range(0, len(video), frames_per_call)
-            ]
-        )
+        chunk_size = frames_per_call
+        if chunk_size is None and video.device.type == "cuda":
+            chunk_size = _GPU_RESIZE_CHUNK_FRAMES
+        if chunk_size is None or video.shape[0] <= chunk_size:
+            return resize(video)
+        chunks = iter(video.split(chunk_size))
+        first = resize(next(chunks))
+        output = first.new_empty((video.shape[0], *first.shape[1:]))
+        offset = first.shape[0]
+        output[:offset].copy_(first)
+        del first
+        for frames in chunks:
+            end = offset + frames.shape[0]
+            output[offset:end].copy_(resize(frames))
+            offset = end
+        return output
 
     def run_on_cpu():
         return torchvision.transforms.functional.resize(
