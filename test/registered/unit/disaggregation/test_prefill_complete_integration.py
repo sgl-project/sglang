@@ -409,6 +409,31 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
 
+    def _retry_scheduler(self):
+        return SimpleNamespace(
+            request_retirer=leaving_retirer(),
+            release_prefill_sender=Mock(),
+            tree_cache=Mock(supports_mamba=Mock(return_value=False)),
+            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
+            waiting_queue=IndexedReqList(ListKind.WAITING),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(
+                queue=IndexedReqList(ListKind.PD_BOOTSTRAP)
+            ),
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            processed_tokens_counter=0,
+            req_to_metadata_buffer_idx_allocator=Mock(),
+        )
+
+    def _retry(self, *, scheduler, req):
+        move([req], scheduler.prefill_launched_reqs)
+        with (
+            patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+            patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
+        ):
+            SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
+                scheduler, req
+            )
+
     def test_optimistic_retry_rolls_back_grammar_without_independent_copy(self):
         class StatefulGrammar(BaseGrammarObject):
             def __init__(self):
@@ -425,6 +450,7 @@ class TestAllocationIntegration(CustomTestCase):
 
         for wrapped, prefix in ((False, ()), (True, ()), (True, (7, 99))):
             with self.subTest(wrapped=wrapped, prefix=prefix):
+                scheduler = self._retry_scheduler()
                 req = Req("retry", "", array("q", [1]), SamplingParams())
                 req.pending_bootstrap = True
                 inner = StatefulGrammar()
@@ -441,7 +467,8 @@ class TestAllocationIntegration(CustomTestCase):
                         req.output_ids.append(sampled)
                     self.assertEqual(inner.accepted, [token])
                     req.grammar.finished = True
-                    self.assertTrue(req.discard_unsent_output())
+                    self._retry(scheduler=scheduler, req=req)
+                    self.assertEqual(list(scheduler.waiting_queue), [req])
                     self.assertFalse(req.output_ids)
                     self.assertEqual(inner.accepted, [])
                     self.assertFalse(req.grammar.finished)
@@ -453,19 +480,11 @@ class TestAllocationIntegration(CustomTestCase):
         req.grammar = BaseGrammarObject()
         req.init_next_round_input()
         req.output_ids.append(42)
-        scheduler = SimpleNamespace(
-            request_retirer=leaving_retirer(),
-            release_prefill_sender=Mock(),
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-        )
-        launched = KeyedReqList(ListKind.PREFILL_LAUNCHED)
-        move([req], launched)
-        SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
-            scheduler, req
-        )
+        scheduler = self._retry_scheduler()
+        self._retry(scheduler=scheduler, req=req)
         scheduler.release_prefill_sender.assert_called_once_with(req, abort_sender=True)
         scheduler.request_retirer.abort.assert_called_once()
-        self.assertFalse(list(launched))
+        self.assertFalse(list(scheduler.prefill_launched_reqs))
         self.assertFalse(list(scheduler.waiting_queue))
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
@@ -491,64 +510,34 @@ class TestAllocationIntegration(CustomTestCase):
         req.storage_prefetch_retry_attempts = 3
         req.storage_prefetch_last_match_len = 8
         req.metadata_buffer_index = 0
-        scheduler = SimpleNamespace(
-            tree_cache=Mock(supports_mamba=Mock(return_value=False)),
-            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-            disagg_prefill_bootstrap_queue=SimpleNamespace(
-                queue=IndexedReqList(ListKind.PD_BOOTSTRAP)
-            ),
-            metrics_reporter=SimpleNamespace(enable_metrics=False),
-            processed_tokens_counter=0,
-            req_to_metadata_buffer_idx_allocator=Mock(),
-        )
+        scheduler = self._retry_scheduler()
         launched = scheduler.prefill_launched_reqs
-        with (
-            patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
-            patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
-        ):
-            move([req], launched)
-            SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
-                scheduler, req
-            )
-            self.assertEqual(list(scheduler.waiting_queue), [req])
-            self.assertEqual(list(launched), [])
-            self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
-            self.assertEqual(req.prefill_attempt_count, 2)
-            self.assertEqual(list(req.output_ids), [])
-            self.assertEqual(req.logprob.output_token_logprobs_idx, [])
-            self.assertEqual(req.cache_request_handle.attempt_id, 1)
-            self.assertEqual(req.grammar.state, 0)
-            self.assertTrue(req.pending_bootstrap)
-            self.assertEqual(req.storage_prefetch_retry_attempts, 0)
-            self.assertEqual(req.storage_prefetch_last_match_len, 16)
-            scheduler.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
+        self._retry(scheduler=scheduler, req=req)
+        self.assertEqual(list(scheduler.waiting_queue), [req])
+        self.assertEqual(list(launched), [])
+        self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
+        self.assertEqual(req.prefill_attempt_count, 2)
+        self.assertEqual(list(req.output_ids), [])
+        self.assertEqual(req.logprob.output_token_logprobs_idx, [])
+        self.assertEqual(req.cache_request_handle.attempt_id, 1)
+        self.assertEqual(req.grammar.state, 0)
+        self.assertTrue(req.pending_bootstrap)
+        self.assertEqual(req.storage_prefetch_retry_attempts, 0)
+        self.assertEqual(req.storage_prefetch_last_match_len, 16)
+        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
 
-            with get_context().override_server_args(
-                disaggregation_decode_allocation_policy="early"
-            ):
-                move([req], launched)
-                SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
-                    scheduler, req
-                )
-            self.assertEqual(list(scheduler.waiting_queue), [])
-            self.assertEqual(list(launched), [])
-            self.assertEqual(
-                list(scheduler.disagg_prefill_bootstrap_queue.queue), [req]
-            )
-            self.assertEqual(req.metadata_buffer_index, -1)
-            scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(
-                0
-            )
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            self._retry(scheduler=scheduler, req=req)
+        self.assertEqual(list(scheduler.waiting_queue), [])
+        self.assertEqual(list(launched), [])
+        self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [req])
+        self.assertEqual(req.metadata_buffer_index, -1)
+        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(0)
 
     def test_requeued_optimistic_request_keeps_multimodal_inputs(self):
-        """A yielded optimistic prefill is retried, so it must keep its media.
-
-        The requeue used to go through the scheduler's abort release, which
-        also drops the request's multimodal inputs. The retry then prefilled
-        image placeholder ids with no image features to embed and crashed in
-        the embedding lookup. The requeue must still finish the cache attempt.
-        """
+        """A retry needs the image features even after the old cache attempt ends."""
         override = get_context().override_server_args(optimistic_prefill_attempts=3)
         override.install()
         self.addCleanup(override.restore)
@@ -559,22 +548,8 @@ class TestAllocationIntegration(CustomTestCase):
         req.kv.cache_protected_len = 16
         req.full_untruncated_fill_ids = list(range(32))
         old_handle = req.cache_request_handle
-        scheduler = SimpleNamespace(
-            tree_cache=Mock(supports_mamba=Mock(return_value=False)),
-            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[]),
-            metrics_reporter=SimpleNamespace(enable_metrics=False),
-            processed_tokens_counter=0,
-        )
-        move([req], scheduler.prefill_launched_reqs)
-        with (
-            patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
-            patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
-        ):
-            SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
-                scheduler, req
-            )
+        scheduler = self._retry_scheduler()
+        self._retry(scheduler=scheduler, req=req)
 
         self.assertEqual(list(scheduler.waiting_queue), [req])
         self.assertIsNotNone(req.multimodal_inputs)

@@ -2032,8 +2032,7 @@ class SchedulerBatchResultProcessor:
         """Commit the PD prefill worker's sampled token to a decode request."""
         req.output_ids.append(token_id)
         self._maybe_update_reasoning_tokens(req, token_id)
-        # PREBUILT may run again after retraction. Only a new handoff
-        # advances the grammar, just like the reasoning and logprob histories.
+        # PREBUILT can replay this handoff after retraction without sampling again.
         if req.grammar is not None:
             try:
                 req.grammar.accept_token(token_id)

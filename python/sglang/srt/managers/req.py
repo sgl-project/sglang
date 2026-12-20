@@ -848,8 +848,7 @@ class Req(ReqDllmMixin):
         )
 
     def reprefill_action(self) -> RetractionAction:
-        # Only the prompt has embedding rows. Replaying generated IDs alongside
-        # them would give the model fewer rows than the scheduled sequence.
+        # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
             return RetractionAction.KEEP_OUTPUT
         if self.send_token_offset or self.send_output_token_logprobs_offset:
@@ -1596,8 +1595,7 @@ class Req(ReqDllmMixin):
             return
 
     def _init_generation(self) -> None:
-        # Append only within a generation. refresh_fill_ids infers the shared
-        # prefix from lengths and cannot detect a same-length rewrite.
+        # refresh_fill_ids relies on append-only output within a generation.
         self.output_ids = array("q")
         # A speculative step may have accepted tokens past the stop position.
         self.finished_len = None
@@ -1605,8 +1603,7 @@ class Req(ReqDllmMixin):
         self.ignored_stop_token_len: Optional[int] = None
         self.weight_version_events: List[WeightVersionEvent] = []
 
-        # Single-source reasoning phase boundary shared by reasoning accounting
-        # and stop-string exemption.
+        # Reasoning counts and stop-string matching share this boundary.
         self._is_reasoning_over = (
             self.initial_reasoning_state == InitialReasoningState.CLOSED
         )

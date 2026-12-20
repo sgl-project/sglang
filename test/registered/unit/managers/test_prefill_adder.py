@@ -11,7 +11,7 @@ from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
-from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -731,19 +731,20 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertGreaterEqual(adder.rem_total_tokens, new_tokens)
 
     def test_preemption_refused_evicts_no_one(self):
-        """No running request is evicted for a request of no higher priority,
-        for one the lower-priority requests cannot make room for, or while the
-        unfinished chunked request waits and the pass admits no one."""
+        """Refused preemption must preserve the running batch and its budget."""
         params = [("run1", 0, 50), ("run2", 1, 75), ("run3", 2, 100)]
         for case, low_values_first, new_priority, new_tokens in (
             ("no lower priority", True, 2, 49),
             ("not enough room", True, 1, 110),
             ("chunk waits", False, 1, 49),
+            ("unreplayable victim", False, 1, 49),
         ):
             with self.subTest(case):
-                adder, _ = self._preemption_adder(
+                adder, running = self._preemption_adder(
                     params, low_values_first=low_values_first
                 )
+                if case == "unreplayable victim":
+                    running[0].reprefill_action.return_value = RetractionAction.ABORT
                 if case == "chunk waits":
                     continuation = self.create_mock_req(
                         "chunk", priority=0, max_new_tokens=1
@@ -763,31 +764,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
                 self.assertEqual(adder.preempt_list, [])
                 self.assertEqual(adder.memory_budget.total_offset, before)
-
-    def test_preemption_skips_embedded_stream_with_published_output(self):
-        """An incoming request cannot claim space from an unreplayable stream."""
-        self.scheduling_order(schedule_low_priority_values_first=False)
-        stream = Req(
-            "stream",
-            "",
-            array("q", [1]),
-            SamplingParams(max_new_tokens=52),
-            input_embeds=[[0.0]],
-            priority=0,
-            stream=True,
-        )
-        stream.output_ids.extend([7, 8])
-        stream.send_token_offset = 1
-        adder = self.create_adder(
-            self.create_running_batch([stream]), rem_chunk_tokens=64
-        )
-        self.mock_token_allocator.full_available_size.return_value = 50
-        self.mock_token_allocator.available_size.return_value = 50
-        new_req = self.create_mock_req("new", priority=1, max_new_tokens=40)
-        before = adder.memory_budget.total_offset
-        self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
-        self.assertEqual(adder.preempt_list, [])
-        self.assertEqual(adder.memory_budget.total_offset, before)
 
     def test_a_request_is_preempted_at_most_once(self):
         """A request preempted earlier in the pass is not preempted again."""

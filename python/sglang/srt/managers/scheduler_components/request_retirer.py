@@ -118,9 +118,7 @@ class RequestRetirer:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
-        """Free a retracted request's memory without a checkpoint and reset it
-        for re-admission; return whether it can resume. Also evicts tree cache
-        for `evict_for_req_count` requests' next decode steps."""
+        """Release the row, make room for pending decode steps and report resumability."""
         self._prepare_retraction(req)
         action = self._prepare_resume(req=req, offload_kv=offload_kv)
         self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
@@ -163,8 +161,7 @@ class RequestRetirer:
                 return RetractionAction.ABORT
             return action
 
-        # Both snapshot restore and rebootstrap need the last output as the
-        # pending decode input. A pause skips the copy and can only rebootstrap.
+        # Both restore paths need the last output as the next decode input.
         if offload_kv:
             resumable = backup_kv_cache(
                 req,
@@ -186,8 +183,7 @@ class RequestRetirer:
         evict_from_tree_cache(self.tree_cache, num_tokens)
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
-        """Abort a retracted request that will not be requeued. Not finished in place:
-        a step launched before the retraction may still carry it and report it again."""
+        """Send the abort without finishing a row that an in-flight step still holds."""
         _leave_owner_list(req)
         record_exit(req, "abort_retracted")
         # retract kept the penalty index for the re-admission.
