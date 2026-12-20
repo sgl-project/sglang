@@ -141,14 +141,14 @@ def _estimate_triton_activation_bytes(
 ) -> int:
     """Tensor-lifetime peak activation workspace for Triton ``_fused_moe_kernel_sequence``.
 
-    Matches ``fused_moe.py`` lines 666-1083:
-    - Stage 1 (GEMM1 -> SwiGLU): ``intermediate_cache1 [total_tokens, gate_up]``
-      overlaps with ``intermediate_cache2 [total_tokens, I]`` (or with temp
-      ``a1_q/a1_scale`` when activations are quantized inside GEMM1).
-    - Stage 2 (GEMM2 -> Combine): ``intermediate_cache1`` is deleted before
-      ``intermediate_cache3 [runner_input_rows, K, H]`` is allocated;
-      ``intermediate_cache2``, optional FP8 ``a2_q/a2_scale``, and
-      ``intermediate_cache3`` are simultaneously live.
+    Matches upstream ``fused_moe.py`` lines 666-1083:
+    - Line 730 aliases ``gemm1_out = intermediate_cache1 = torch.empty(...)`` while
+      line 983 only executes ``del intermediate_cache1``, leaving ``gemm1_out``
+      holding ``intermediate_cache1``'s storage alive through GEMM2!
+    - Therefore at Stage 2 (down GEMM + optional FP8 TMA ``per_token_group_quant``),
+      ``gemm1_out/cache1``, ``intermediate_cache2``, optional ``a2_q/a2_scale``,
+      ``intermediate_cache3 [runner_input_rows, K, H]``, and ``out_hidden_states``
+      are simultaneously live (verified on H20 within <1% of ``max_memory_allocated``).
     """
     if runner_input_rows <= 0:
         return 0
@@ -194,8 +194,9 @@ def _estimate_triton_activation_bytes(
     cache2 = total_tokens * local_inter * dtype_bytes
     cache3 = raw_slots * hidden * dtype_bytes
 
-    stage1_peak = max(cache1 + a1_quant_temp, cache1 + cache2)
-    stage2_peak = cache2 + a2_quant_temp + cache3
+    stage1_peak = cache1 + max(a1_quant_temp, cache2)
+    # ``gemm1_out`` aliases ``cache1`` until ``_fused_moe_kernel_sequence`` returns.
+    stage2_peak = cache1 + cache2 + a2_quant_temp + cache3
     return align_meta + out_bytes + max(stage1_peak, stage2_peak)
 
 
