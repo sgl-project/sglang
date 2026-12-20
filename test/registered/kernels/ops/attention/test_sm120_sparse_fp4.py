@@ -134,3 +134,56 @@ def test_v41_mixed_pages(rows):
     counts.fill_(10)
     graph.replay()
     torch.testing.assert_close(replay, run(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows,width", [(8, 2054), (24, 2051)])
+def test_qsa_speculative_slot_tail(rows, width):
+    """Draft and verify use different final tiles with the same physical KV layout."""
+    from flashinfer.sparse import qsa_sparse_paged_attention
+
+    from sglang.srt.layers.attention.qsa.sparse_attn import flashinfer_fp4_qsa
+
+    if "seq_lens" not in inspect.signature(qsa_sparse_paged_attention).parameters:
+        pytest.skip("FlashInfer with length-masked QSA required")
+
+    q = torch.zeros(rows, 24, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(16, 2, 128, device="cuda", dtype=torch.uint8)
+    # E2M1 codes 2 and 10 decode to +1 and -1. Give the two KV heads
+    # opposite signs so that the reference also checks the 12:1 grouping.
+    v = torch.empty_like(k)
+    v[:, 0].fill_(0x22)
+    v[:, 1].fill_(0xAA)
+    scale = torch.ones(16, 2, 16, device="cuda")
+    scale[::2].fill_(0.5)
+    sf = scale.to(torch.float8_e4m3fn).view(torch.uint8)
+    slots = torch.arange(16, dtype=torch.int32, device="cuda").view(8, 2)
+    req = torch.arange(rows, dtype=torch.int32, device="cuda") % 8
+    lengths = torch.full_like(req, 2)
+    ids = torch.full((rows, width), -1, dtype=torch.int32, device="cuda")
+
+    def run():
+        return flashinfer_fp4_qsa(q, (k, v, (sf, sf)), slots, req, ids, lengths, False)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+
+    expected = torch.ones_like(q)
+    expected[:, 12:] = -1
+    for col in range(2048, width):
+        ids.fill_(-1)
+        ids[:, col] = 1
+        graph.replay()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    # With equal logits, a key in another split changes the weight to 1/2.
+    ids[:, 64] = 0
+    graph.replay()
+    torch.testing.assert_close(actual, expected * 0.75, atol=0, rtol=0)
+    lengths.fill_(1)
+    graph.replay()
+    torch.testing.assert_close(actual, expected * 0.5, atol=0, rtol=0)
+    slots[:, 0] = -1
+    graph.replay()
+    assert not actual.count_nonzero().item()
