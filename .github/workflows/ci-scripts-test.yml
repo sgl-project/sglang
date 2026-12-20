@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "scripts/ci/**"
+      - "python/sglang/multimodal_gen/**/*.py"
+      - "python/sglang/srt/models/**/*.py"
       - ".github/workflows/pr-test.yml"
       - ".github/workflows/pr-test-amd.yml"
       - ".github/workflows/_pr-test-check-changes.yml"
