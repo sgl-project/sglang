@@ -5736,10 +5736,11 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            mm_inputs = getattr(req, "multimodal_inputs", None)
             if (
-                req.multimodal_inputs is not None
-                and req.multimodal_inputs.released_mm_before_pos > 0
-                and req.prefix_len < req.multimodal_inputs.released_mm_before_pos
+                mm_inputs is not None
+                and mm_inputs.released_mm_before_pos > 0
+                and req.prefix_len < mm_inputs.released_mm_before_pos
             ):
                 if has_mamba_state:
                     self._drop_unadmitted_match(
@@ -7430,7 +7431,10 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
-            self.session_controller.on_cache_reset()
+            if (
+                session_controller := getattr(self, "session_controller", None)
+            ) is not None:
+                session_controller.on_cache_reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()

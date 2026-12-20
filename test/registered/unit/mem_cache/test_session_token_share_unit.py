@@ -41,12 +41,9 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
-    SESSION_MM_ACCOUNTED_BYTES_KEY,
-    SESSION_MM_RELEASED_KEY,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
-    filter_identity_metadata,
     stamp_mm_item_accounting,
 )
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
@@ -946,9 +943,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             mm = MultimodalInputs.from_processor_output(
                 MultimodalProcessorOutput(input_ids=list(range(10)), mm_items=[item])
             )
-            self.assertEqual(
-                item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY], 4096
-            )
+            self.assertEqual(item.session_mm_accounted_bytes, 4096)
             session = Session(
                 capacity_of_str_len=0,
                 session_id=f"tp-{int(has_lease)}",
@@ -1018,10 +1013,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
                     MultimodalProcessorOutput(input_ids=list(range(12)), mm_items=items)
                 )
                 self.assertEqual(
-                    [
-                        it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
-                        for it in items
-                    ],
+                    [it.session_mm_accounted_bytes for it in items],
                     [20_480, 20_480],
                 )
                 s = Session(
@@ -1306,13 +1298,13 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         self,
     ):
         # under TP=2 + DP vision, a live non-owner video clip has feature=None
-        # without SESSION_MM_RELEASED_KEY; both ranks must keep live items and
+        # without session_mm_released; both ranks must keep live items and
         # drop only items explicitly marked released
         released_clip = MultimodalDataItem(
             modality=Modality.VIDEO,
             offsets=[(1, 2), (4, 5)],
             feature=None,
-            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+            session_mm_released=True,
         )
         released_clip.set_identity(b"\x10" * 32)
         live_non_owner_clip = MultimodalDataItem(
@@ -1393,7 +1385,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             offsets=[(1, 2)],
             feature=None,
             precomputed_embeddings=None,
-            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+            session_mm_released=True,
         )
         released_img.set_identity(b"\x30" * 32)
         expected = torch.arange(2 * 8, dtype=torch.float32).reshape(2, 8)
@@ -1451,7 +1443,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             modality=Modality.VIDEO,
             offsets=[(2, 3), (5, 6)],
             feature=None,
-            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+            session_mm_released=True,
         )
         released_video.set_identity(b"\x10" * 32)
         live_video = MultimodalDataItem(
@@ -1630,10 +1622,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         proxy_items = _make_packed_items()
         stamp_mm_item_accounting(proxy_items)
         self.assertEqual(
-            [
-                it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
-                for it in proxy_items
-            ],
+            [it.session_mm_accounted_bytes for it in proxy_items],
             [0, 40_960],
         )
 
@@ -1651,10 +1640,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         ]
         stamp_mm_item_accounting(staged_items)
         self.assertEqual(
-            [
-                it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
-                for it in staged_items
-            ],
+            [it.session_mm_accounted_bytes for it in staged_items],
             [0, 40_960],
         )
 
@@ -1667,10 +1653,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         staged_bytes_seen = []
 
         def fake_stage(items):
-            staged_bytes_seen.extend(
-                it.model_specific_data.get(SESSION_MM_ACCOUNTED_BYTES_KEY)
-                for it in items
-            )
+            staged_bytes_seen.extend(it.session_mm_accounted_bytes for it in items)
             buf = torch.zeros(40_960, dtype=torch.uint8)
             for idx, it in enumerate(items):
                 it.feature = buf.narrow(0, idx * 20_480, 20_480)
@@ -1685,10 +1668,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             )
         self.assertEqual(staged_bytes_seen, [0, 40_960])
         self.assertEqual(
-            [
-                it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
-                for it in mm_budget.mm_items
-            ],
+            [it.session_mm_accounted_bytes for it in mm_budget.mm_items],
             [0, 40_960],
         )
 
@@ -1719,12 +1699,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
                 req.finished_reason = FINISH_LENGTH(length=1)
                 s.finish_req(req)
                 self.assertEqual(s.release_committed_mm_features(11), 2)
-                self.assertTrue(
-                    all(
-                        it.model_specific_data.get(SESSION_MM_RELEASED_KEY, False)
-                        for it in items
-                    )
-                )
+                self.assertTrue(all(it.session_mm_released for it in items))
 
     def test_fork_before_released_image_resets_released_mm_before_pos(self):
         session = Session(
@@ -1756,7 +1731,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             modality=Modality.IMAGE,
             offsets=[(14, 17)],
             feature=None,
-            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+            session_mm_released=True,
         )
         released_img.set_identity(b"\x55" * 32)
         req1.extend_image_inputs(
@@ -1813,9 +1788,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         retained = mm.mm_items[0]
         self.assertEqual(retained.feature.dtype, torch.bfloat16)
         self.assertEqual(retained.feature.nbytes, 2048)
-        self.assertEqual(
-            retained.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY], 2048
-        )
+        self.assertEqual(retained.session_mm_accounted_bytes, 2048)
 
     def test_embed_mm_inputs_with_split_filters_active_items_once_per_req(self):
         emb_layer = torch.nn.Embedding(16, 8)
@@ -1891,10 +1864,10 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
     def test_host_staged_unhashed_vmm_item_matches_gpu_identity_after_accounting_stamp(
         self,
     ):
-        # ReceiveFeatureBudget.materialize stamps SESSION_MM_ACCOUNTED_BYTES_KEY
-        # before _stage_on_host hashes unhashed items. Both _stage_on_host and
-        # MultimodalDataItem._input_identity must filter session internal keys
-        # identically so host-staged and GPU ranks derive the same pad_value.
+        # ReceiveFeatureBudget.materialize stamps session_mm_accounted_bytes
+        # before _stage_on_host hashes unhashed items. Because accounting lives
+        # on MultimodalDataItem instead of model_specific_data, both paths hash
+        # identical metadata and derive the same pad_value.
         pixels = torch.arange(256, dtype=torch.float32).reshape(16, 16)
         gpu_item = MultimodalDataItem(
             modality=Modality.VIDEO,
@@ -1910,19 +1883,20 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         )
         stamp_mm_item_accounting([gpu_item])
         stamp_mm_item_accounting([host_item])
-        self.assertIn(SESSION_MM_ACCOUNTED_BYTES_KEY, host_item.model_specific_data)
+        self.assertEqual(host_item.session_mm_accounted_bytes, pixels.nbytes)
+        self.assertEqual(set(host_item.model_specific_data.keys()), {"video_grid_thw"})
 
         # GPU path uses MultimodalDataItem.set_pad_value -> _input_identity
         gpu_item.set_pad_value()
 
-        # Host-staging path uses filter_identity_metadata + resolve_multimodal_item_identity
+        # Host-staging path hashes item.model_specific_data directly
         host_item.set_identity(
             resolve_multimodal_item_identity(
                 feature=host_item.feature,
                 precomputed_embeddings=host_item.precomputed_embeddings,
                 modality=host_item.modality.name,
                 input_format=host_item.format.name,
-                metadata=filter_identity_metadata(host_item.model_specific_data),
+                metadata=host_item.model_specific_data,
                 namespace=host_item.processor_fingerprint,
             )
         )
@@ -1957,7 +1931,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             items.append(it)
         stamp_mm_item_accounting(items)
         self.assertEqual(
-            [it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] for it in items],
+            [it.session_mm_accounted_bytes for it in items],
             [20_480, 20_480],
         )
 
@@ -2001,7 +1975,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             feature=cross_buf.narrow(0, 0, 4096),
             hash=700,
             pad_value=800,
-            model_specific_data={SESSION_MM_ACCOUNTED_BYTES_KEY: 4096},
+            session_mm_accounted_bytes=4096,
         )
         cross_item.set_identity(b"\x79" * 32)
         s2 = Session(

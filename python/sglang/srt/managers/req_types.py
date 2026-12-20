@@ -50,16 +50,6 @@ _MM_WIDE_PAD_TAG = b"sglang-mm-wide-pad-v1"
 # Keep MM_PAD_SHIFT_VALUE + sentinel below 2**63 so it fits an int64 token ID.
 _MM_WIDE_PAD_MASK = (1 << 62) - 1
 
-# internal session eviction keys kept in model_specific_data so they travel
-# across PP relay and stay identical across TP ranks under DP vision encoding
-SESSION_MM_RELEASED_KEY = "_sglang_session_mm_released"
-SESSION_MM_ACCOUNTED_BYTES_KEY = "_sglang_session_mm_accounted_bytes"
-_SESSION_MM_INTERNAL_KEYS = frozenset(
-    (
-        SESSION_MM_RELEASED_KEY,
-        SESSION_MM_ACCOUNTED_BYTES_KEY,
-    )
-)
 _EVICTABLE_MODEL_SPECIFIC_KEYS = frozenset(
     (
         "patch_pixel_values",
@@ -104,20 +94,11 @@ def tensor_like_nbytes(value: Any, seen_storages: set) -> int:
 
 
 def is_evictable_model_specific_entry(key: str, value: Any) -> bool:
-    if key in _SESSION_MM_INTERNAL_KEYS:
-        return False
     if key in _EVICTABLE_MODEL_SPECIFIC_KEYS:
         return True
     if isinstance(value, CudaIpcTensorTransportProxy):
         return True
     return tensor_like_nbytes(value, set()) >= _EVICTABLE_MODEL_SPECIFIC_MIN_BYTES
-
-
-def filter_identity_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
-    """Exclude session-internal accounting keys from multimodal identity hashes."""
-    if any(k in metadata for k in _SESSION_MM_INTERNAL_KEYS):
-        return {k: v for k, v in metadata.items() if k not in _SESSION_MM_INTERNAL_KEYS}
-    return metadata
 
 
 def _logical_tensor_nbytes(value: Any, seen_storages: set) -> int:
@@ -156,9 +137,8 @@ def stamp_mm_item_accounting(items: Sequence[MultimodalDataItem]) -> None:
     """
     seen_storages: set = set()
     for item in reversed(items):
-        data = item.model_specific_data
-        if SESSION_MM_ACCOUNTED_BYTES_KEY not in data:
-            data[SESSION_MM_ACCOUNTED_BYTES_KEY] = mm_item_payload_nbytes(
+        if item.session_mm_accounted_bytes is None:
+            item.session_mm_accounted_bytes = mm_item_payload_nbytes(
                 item, seen_storages
             )
 
@@ -262,6 +242,10 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    # Streaming-session media retention state (kept off model_specific_data so
+    # identity hashing and PD metadata comparisons never see internal fields).
+    session_mm_accounted_bytes: Optional[int] = None
+    session_mm_released: bool = False
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -361,14 +345,13 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             resolve_multimodal_item_identity,
         )
 
-        metadata = filter_identity_metadata(self.model_specific_data)
         return resolve_multimodal_item_identity(
             existing_hash=hash_hint,
             feature=self.feature,
             precomputed_embeddings=self.precomputed_embeddings,
             modality=self.modality.name,
             input_format=self.format.name,
-            metadata=metadata,
+            metadata=self.model_specific_data,
             namespace=self.processor_fingerprint,
         )
 

@@ -33,8 +33,6 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
-    SESSION_MM_ACCOUNTED_BYTES_KEY,
-    SESSION_MM_RELEASED_KEY,
     is_evictable_model_specific_entry,
     stamp_mm_item_accounting,
     tensor_like_nbytes,
@@ -73,7 +71,7 @@ def _compact_oversized_mm_views(
     has_candidate = False
     for idx in range(max(start_idx, only_from_idx), len(mm_items)):
         item = mm_items[idx]
-        if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+        if item.session_mm_released:
             continue
         feat = item.feature
         if (
@@ -104,7 +102,7 @@ def _compact_oversized_mm_views(
     embedding_candidates = []
     for idx in range(start_idx, len(mm_items)):
         item = mm_items[idx]
-        if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+        if item.session_mm_released:
             continue
         is_eligible = (
             idx >= only_from_idx
@@ -156,8 +154,8 @@ def _ensure_mm_items_accounted(mm_items, start_idx: int) -> None:
     unaccounted = [
         mm_items[idx]
         for idx in range(start_idx, len(mm_items))
-        if not mm_items[idx].model_specific_data.get(SESSION_MM_RELEASED_KEY, False)
-        and SESSION_MM_ACCOUNTED_BYTES_KEY not in mm_items[idx].model_specific_data
+        if not mm_items[idx].session_mm_released
+        and mm_items[idx].session_mm_accounted_bytes is None
     ]
     if unaccounted:
         stamp_mm_item_accounting(unaccounted)
@@ -168,9 +166,9 @@ def _mm_items_retained_bytes(mm_items, start_idx: int) -> int:
     total = 0
     for idx in range(start_idx, len(mm_items)):
         item = mm_items[idx]
-        if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+        if item.session_mm_released:
             continue
-        total += int(item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY])
+        total += int(item.session_mm_accounted_bytes)
     return total
 
 
@@ -192,8 +190,8 @@ def _release_mm_item_payload(item) -> None:
         if is_evictable_model_specific_entry(k, v)
     ]:
         item.model_specific_data.pop(key, None)
-    item.model_specific_data[SESSION_MM_RELEASED_KEY] = True
-    item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] = 0
+    item.session_mm_released = True
+    item.session_mm_accounted_bytes = 0
 
 
 class Session:
@@ -641,7 +639,7 @@ class Session:
                 raise ValueError(
                     "A fork cannot share media still held by a transport proxy."
                 )
-            if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+            if item.session_mm_released:
                 raise ValueError(
                     "A fork cannot replay media whose features were released "
                     "from the streaming session."
@@ -827,7 +825,7 @@ class Session:
         released = 0
 
         def _is_released(item) -> bool:
-            return bool(item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False))
+            return item.session_mm_released
 
         def _advance_cursor() -> None:
             while self._next_unreleased_mm_idx < len(mm_items) and _is_released(
@@ -847,9 +845,7 @@ class Session:
                 item_end = max(stop for _, stop in item.offsets)
                 if item_end >= committed_prefix_len:
                     continue
-                item_bytes = int(
-                    item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
-                )
+                item_bytes = int(item.session_mm_accounted_bytes)
                 _release_mm_item_payload(item)
                 self._released_mm_before_pos = max(
                     self._released_mm_before_pos, item_end + 1
@@ -1053,13 +1049,11 @@ class SessionController:
                 # EVS indexes this snapshot with the absolute frame offsets below.
                 new_snapshot = padded_prompt[:]
                 copied.set("pre_chunked_input_ids", new_snapshot)
-                if SESSION_MM_ACCOUNTED_BYTES_KEY in copied.model_specific_data:
+                if copied.session_mm_accounted_bytes is not None:
                     new_bytes = tensor_like_nbytes(new_snapshot, set())
-                    copied.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] = max(
+                    copied.session_mm_accounted_bytes = max(
                         0,
-                        int(copied.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY])
-                        - old_bytes
-                        + new_bytes,
+                        int(copied.session_mm_accounted_bytes) - old_bytes + new_bytes,
                     )
             if copied.offsets:
                 copied.offsets = [

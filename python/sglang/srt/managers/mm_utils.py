@@ -34,8 +34,6 @@ from sglang.srt.managers.mm_schedule import (
     get_embedding_and_mask,
 )
 from sglang.srt.managers.req_types import (
-    SESSION_MM_ACCOUNTED_BYTES_KEY,
-    SESSION_MM_RELEASED_KEY,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
@@ -430,7 +428,7 @@ def _active_mm_items(
         for item in mm_inputs.mm_items
         if item is not None
         and not (
-            item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False)
+            item.session_mm_released
             and item.offsets
             and max(stop for _, stop in item.offsets) < extend_prefix_len
         )
@@ -1932,10 +1930,8 @@ def _strip_mm_features(req):
     item_bytes = [0] * len(items)
     for idx in range(len(items) - 1, -1, -1):
         item = items[idx]
-        if SESSION_MM_ACCOUNTED_BYTES_KEY in item.model_specific_data:
-            item_bytes[idx] = int(
-                item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
-            )
+        if item.session_mm_accounted_bytes is not None:
+            item_bytes[idx] = int(item.session_mm_accounted_bytes)
         else:
             item_bytes[idx] = mm_item_payload_nbytes(item, seen_storages)
     stripped_items = []
@@ -1943,14 +1939,15 @@ def _strip_mm_features(req):
         if item.hash is None:
             stripped_items.append(item)
             continue
-        data = dict(item.model_specific_data)
-        if SESSION_MM_ACCOUNTED_BYTES_KEY not in data:
-            data[SESSION_MM_ACCOUNTED_BYTES_KEY] = item_bytes[idx]
         stripped_items.append(
             msgspec.structs.replace(
                 item,
                 feature=None,
-                model_specific_data=data,
+                session_mm_accounted_bytes=(
+                    item.session_mm_accounted_bytes
+                    if item.session_mm_accounted_bytes is not None
+                    else item_bytes[idx]
+                ),
             )
         )
     stripped_mm_inputs = msgspec.structs.replace(req.mm_inputs, mm_items=stripped_items)
