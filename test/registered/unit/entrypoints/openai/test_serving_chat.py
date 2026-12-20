@@ -3747,6 +3747,23 @@ class ServingChatTestCase(CustomTestCase):
             chunks.append(chunk)
         return chunks
 
+    def test_logprob_bytes_without_serializing_vocab(self):
+        from tokenizers import decoders
+
+        from sglang.srt.entrypoints.openai import utils
+
+        backend = BackendTokenizer(tokenizer_models.WordLevel({"ð": 0}))
+        backend.decoder = decoders.Sequence([decoders.ByteLevel()])
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        self.tm.tokenizer = tokenizer
+        with (
+            patch.dict(utils._BYTE_LEVEL_VERDICTS, clear=True),
+            patch.object(tokenizer.backend_tokenizer, "to_str") as serialize,
+        ):
+            [token] = self.chat._build_token_logprobs_from_raw([(-0.1, 0, "�")], None)
+            serialize.assert_not_called()
+            self.assertEqual(token.bytes, [0xF0])
+
     def test_streaming_top_logprobs_follow_each_token_in_chunk(self):
         """Each token of a multi-token streaming chunk keeps its own alternatives."""
         content = {
