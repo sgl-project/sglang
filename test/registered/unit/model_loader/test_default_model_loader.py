@@ -171,6 +171,81 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             self.assertFalse(resolved[0].use_safetensors)
             self.assertEqual(resolved[0].weight_files, (path,))
 
+    def test_draft_shard_selection_preserves_full_loaded_checkpoint_files(self):
+        """Filtering down to the draft shard must not clobber loaded_checkpoint_files."""
+        with (
+            patch.dict(loader_mod._checkpoint_files, clear=True),
+            patch.object(
+                loader_mod,
+                "get_model",
+                return_value=SimpleNamespace(
+                    weight_loader_disable_mmap=False,
+                    weight_loader_prefetch_checkpoints=False,
+                    weight_loader_prefetch_num_threads=1,
+                    weight_loader_drop_cache_after_load=False,
+                ),
+            ),
+        ):
+            dict(self.loader._get_all_weights(self.config, self.model))
+            recorded = loader_mod.loaded_checkpoint_files(self.folder, None)
+        self.assertEqual(recorded, (self.folder, tuple(sorted(self.files))))
+
+    def test_pinned_upload_handles_unaligned_offsets_and_multiple_shards(self):
+        """Pinned upload reads multi-shard safetensors accurately, including tensors
+        whose byte offset is not aligned to dtype.itemsize."""
+        from sglang.srt.model_loader.pinned_upload import (
+            pinned_upload_safetensors_weights_iterator,
+        )
+
+        # Config validation must allow boolean pinned_upload only on default
+        # safetensors loaders.
+        loader_mod._validate_default_loader_extra_config(
+            extra_config={"pinned_upload": True, "num_threads": 2},
+            load_format=LoadFormat.AUTO,
+        )
+        with self.assertRaises(ValueError):
+            loader_mod._validate_default_loader_extra_config(
+                extra_config={"pinned_upload": "true"},
+                load_format=LoadFormat.AUTO,
+            )
+        with self.assertRaises(ValueError):
+            loader_mod._validate_default_loader_extra_config(
+                extra_config={"pinned_upload": True},
+                load_format=LoadFormat.FASTSAFETENSORS,
+            )
+
+        with tempfile.TemporaryDirectory() as folder:
+            shard1 = os.path.join(folder, "shard-0.safetensors")
+            shard2 = os.path.join(folder, "shard-1.safetensors")
+            expected = {
+                # 1-byte U8 forces a subsequent 4-byte F32 tensor onto an unaligned offset.
+                "a_byte": torch.tensor([7], dtype=torch.uint8),
+                "b_float": torch.tensor(
+                    [[1.5, -2.25], [3.0, 4.5]], dtype=torch.float32
+                ),
+                "c_bf16": torch.tensor([0.5, -1.0, 2.0], dtype=torch.bfloat16),
+                "d_int64": torch.tensor([10, 20], dtype=torch.int64),
+            }
+            safetensors.torch.save_file(
+                {"a_byte": expected["a_byte"], "b_float": expected["b_float"]}, shard1
+            )
+            safetensors.torch.save_file(
+                {"c_bf16": expected["c_bf16"], "d_int64": expected["d_int64"]}, shard2
+            )
+
+            loaded = dict(
+                pinned_upload_safetensors_weights_iterator(
+                    [shard1, shard2],
+                    device=torch.device("cpu"),
+                    num_threads=2,
+                )
+            )
+            self.assertEqual(set(loaded), set(expected))
+            for name, ref in expected.items():
+                self.assertEqual(loaded[name].dtype, ref.dtype)
+                self.assertEqual(loaded[name].shape, ref.shape)
+                torch.testing.assert_close(loaded[name], ref, rtol=0, atol=0)
+
 
 class TestDefaultModelLoader(CustomTestCase):
     def test_auto_excludes_sid_trie_before_selecting_checkpoint_format(self):

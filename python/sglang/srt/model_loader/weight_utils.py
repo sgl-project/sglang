@@ -107,6 +107,28 @@ _ROUTED_EXPERT_KEY_RE = re.compile(
 )
 
 
+_SAFETENSORS_INDEX_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+_ROUTED_EXPERT_DTYPE_CACHE: dict[tuple[str, int, int], Optional[str]] = {}
+
+
+def _load_safetensors_index_weight_map(index_path: str) -> dict[str, str]:
+    """Read and cache a safetensors index's `weight_map` keyed by file stat.
+
+    Large MoE checkpoints have ~15 MB index files (280k+ keys) that are
+    consulted multiple times during startup (dtype probing, duplicate shard
+    filtering, and partial-model shard filtering).
+    """
+    st = os.stat(index_path)
+    cache_key = (index_path, st.st_mtime_ns, st.st_size)
+    cached = _SAFETENSORS_INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    with open(index_path) as f:
+        weight_map = json.load(f).get("weight_map") or {}
+    _SAFETENSORS_INDEX_CACHE[cache_key] = weight_map
+    return weight_map
+
+
 def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
     """Return the safetensors dtype string (e.g. ``F8_E4M3``, ``U8``) of one
     routed-expert weight tensor, or ``None`` if the checkpoint is remote or has
@@ -118,17 +140,21 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
     index_file = os.path.join(model_path, "model.safetensors.index.json")
     target_key = None
     target_shard_path = None
+    dtype_cache_key = None
 
     if os.path.exists(index_file):
-        with open(index_file) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map", {}) or {}
+        st = os.stat(index_file)
+        dtype_cache_key = (model_path, st.st_mtime_ns, st.st_size)
+        if dtype_cache_key in _ROUTED_EXPERT_DTYPE_CACHE:
+            return _ROUTED_EXPERT_DTYPE_CACHE[dtype_cache_key]
+        weight_map = _load_safetensors_index_weight_map(index_file)
         for k, shard in weight_map.items():
             if _ROUTED_EXPERT_KEY_RE.search(k):
                 target_key = k
                 target_shard_path = os.path.join(model_path, shard)
                 break
         if target_key is None:
+            _ROUTED_EXPERT_DTYPE_CACHE[dtype_cache_key] = None
             return None
     else:
         shards = sorted(Path(model_path).glob("*.safetensors"))
@@ -140,16 +166,20 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
         (header_len,) = struct.unpack("<Q", f.read(8))
         header = json.loads(f.read(header_len))
 
+    result = None
     if target_key is not None:
         meta = header.get(target_key)
-        return meta.get("dtype") if meta else None
-
-    for k, meta in header.items():
-        if k == "__metadata__" or not isinstance(meta, dict):
-            continue
-        if _ROUTED_EXPERT_KEY_RE.search(k):
-            return meta.get("dtype")
-    return None
+        result = meta.get("dtype") if meta else None
+    else:
+        for k, meta in header.items():
+            if k == "__metadata__" or not isinstance(meta, dict):
+                continue
+            if _ROUTED_EXPERT_KEY_RE.search(k):
+                result = meta.get("dtype")
+                break
+    if dtype_cache_key is not None:
+        _ROUTED_EXPERT_DTYPE_CACHE[dtype_cache_key] = result
+    return result
 
 
 # Block size for sequential checkpoint prefetch reads (page cache warming).
@@ -983,16 +1013,48 @@ def download_safetensors_index_file_from_hf(
 def filter_safetensors_files_by_weight_name(
     hf_weights_files: List[str],
     is_unused_weight: Optional[Callable[[str], bool]],
+    *,
+    hf_folder: Optional[str] = None,
+    index_file: Optional[str] = None,
 ) -> List[str]:
-    """Keep shards containing at least one weight required by the model."""
+    """Keep shards containing at least one weight required by the model.
+
+    When ``hf_folder`` and ``index_file`` point to an existing safetensors
+    index JSON, indexed shards are resolved directly from its ``weight_map``
+    without opening every shard file. Any shard not listed in the index (or
+    every shard when no index is available) falls back to inspecting the
+    safetensors header directly.
+    """
     if is_unused_weight is None:
         return hf_weights_files
+
+    weight_map: Optional[Dict[str, str]] = None
+    if hf_folder and index_file:
+        index_path = os.path.join(hf_folder, index_file)
+        if os.path.isfile(index_path):
+            weight_map = _load_safetensors_index_weight_map(index_path) or None
+
     kept = []
-    for path in hf_weights_files:
-        with safetensors.safe_open(path, framework="pt") as weights:
-            names = weights.keys()
-            if any(not is_unused_weight(name) for name in names):
-                kept.append(path)
+    if weight_map is not None:
+        listed = set(weight_map.values())
+        needed = {
+            shard for name, shard in weight_map.items() if not is_unused_weight(name)
+        }
+        for path in hf_weights_files:
+            shard = os.path.relpath(path, hf_folder).replace(os.sep, "/")
+            if shard in listed:
+                if shard in needed:
+                    kept.append(path)
+            else:
+                with safetensors.safe_open(path, framework="pt") as weights:
+                    if any(not is_unused_weight(name) for name in weights.keys()):
+                        kept.append(path)
+    else:
+        for path in hf_weights_files:
+            with safetensors.safe_open(path, framework="pt") as weights:
+                names = weights.keys()
+                if any(not is_unused_weight(name) for name in names):
+                    kept.append(path)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
 
@@ -1024,8 +1086,7 @@ def filter_duplicate_safetensors_files(
 
     # Iterate through the weight_map (weight_name: safetensors files)
     # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
+    weight_map = _load_safetensors_index_weight_map(index_file_name)
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))

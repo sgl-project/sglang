@@ -49,6 +49,9 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.model_loader.pinned_upload import (
+    pinned_upload_safetensors_weights_iterator,
+)
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -451,8 +454,14 @@ def _validate_default_loader_extra_config(
         LoadFormat.MISTRAL,
         LoadFormat.FLASH_RL,
     ):
-        # Only the buffered multithreaded safetensors iterator honors it.
-        allowed_keys.add("max_inflight_bytes")
+        # Only the buffered multithreaded / pinned-upload safetensors iterators honor them.
+        allowed_keys.update({"max_inflight_bytes", "pinned_upload"})
+        if "pinned_upload" in extra_config and not isinstance(
+            extra_config["pinned_upload"], bool
+        ):
+            raise ValueError(
+                "pinned_upload in --model-loader-extra-config must be a boolean"
+            )
     if load_format == LoadFormat.FASTSAFETENSORS:
         allowed_keys.add("enable_gds")
         if "enable_gds" in extra_config and not isinstance(
@@ -736,14 +745,29 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _select_safetensors_files(
+        self,
+        source: Source,
+        files: List[str],
+        hf_folder: Optional[str] = None,
+    ) -> List[str]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
             return files
-        return filter_safetensors_files_by_weight_name(
+        selected = filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
+            hf_folder=hf_folder,
+            index_file=source.safetensors_index_file,
         )
+        if len(selected) != len(files):
+            logger.info(
+                "Reading %d of %d checkpoint files: the others hold no tensor "
+                "this model reads.",
+                len(selected),
+                len(files),
+            )
+        return selected
 
     def _get_weights_iterator(
         self,
@@ -772,18 +796,22 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            _checkpoint_files[(source.model_or_path, source.revision)] = (
+                hf_folder,
+                tuple(hf_weights_files),
+            )
             if use_safetensors:
                 hf_weights_files = self._select_safetensors_files(
-                    source=source, files=hf_weights_files
+                    source=source, files=hf_weights_files, hf_folder=hf_folder
                 )
         else:
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
-        _checkpoint_files[(source.model_or_path, source.revision)] = (
-            hf_folder,
-            tuple(hf_weights_files),
-        )
+            _checkpoint_files.setdefault(
+                (source.model_or_path, source.revision),
+                (hf_folder, tuple(hf_weights_files)),
+            )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -842,7 +870,16 @@ class DefaultModelLoader(BaseModelLoader):
                 )
                 use_multithread = False
 
-            if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
+            if extra_config.get("pinned_upload", False):
+                weights_iterator = pinned_upload_safetensors_weights_iterator(
+                    hf_weights_files,
+                    # ModelRunner has already set this process's device (its gpu_id).
+                    device=torch.device("cuda", torch.cuda.current_device()),
+                    num_threads=extra_config.get(
+                        "num_threads", self.DEFAULT_NUM_THREADS
+                    ),
+                )
+            elif self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 enable_gds = extra_config.get("enable_gds", True)
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
@@ -966,7 +1003,7 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             if use_safetensors:
                 weight_files = self._select_safetensors_files(
-                    source=source, files=weight_files
+                    source=source, files=weight_files, hf_folder=hf_folder
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(

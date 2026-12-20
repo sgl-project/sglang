@@ -111,5 +111,41 @@ class TestQwenCheckpointSelection(CustomTestCase):
                 self.assertEqual(draft.is_unused_checkpoint_weight(name), draft_unused)
 
 
+class TestNextNCheckpointSelection(CustomTestCase):
+    def test_nextn_draft_models_filter_decoder_and_shared_head_weights(self):
+        from sglang.srt.models.bailing_moe_nextn import BailingMoeForCausalLMNextN
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+        from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+        from sglang.srt.models.glm4_moe_lite_nextn import Glm4MoeLiteForCausalLMNextN
+        from sglang.srt.models.glm4_moe_nextn import Glm4MoeForCausalLMNextN
+
+        for cls in (
+            BailingMoeForCausalLMNextN,
+            DeepseekV3ForCausalLMNextN,
+            DeepseekV4ForCausalLMNextN,
+            Glm4MoeLiteForCausalLMNextN,
+            Glm4MoeForCausalLMNextN,
+        ):
+            for num_hidden_layers, expected_id in ((61, 61), (1, 0)):
+                draft = _without_weights(cls, num_hidden_layers=num_hidden_layers)
+                for name, expected_unused in (
+                    (f"model.layers.{expected_id}.eh_proj.weight", False),
+                    (f"model.layers.{expected_id}.mlp.experts.0.w1.weight", False),
+                    (f"model.layers.{expected_id}.shared_head.head.weight", True),
+                    (f"model.layers.{expected_id}.embed_tokens.weight", True),
+                    ("model.layers.5.self_attn.q_proj.weight", True),
+                    ("model.embed_tokens.weight", True),
+                    ("lm_head.weight", True),
+                ):
+                    with self.subTest(
+                        model=cls.__name__,
+                        num_hidden_layers=num_hidden_layers,
+                        name=name,
+                    ):
+                        self.assertEqual(
+                            draft.is_unused_checkpoint_weight(name), expected_unused
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

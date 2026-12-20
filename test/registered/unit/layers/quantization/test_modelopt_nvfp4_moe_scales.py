@@ -627,6 +627,118 @@ class TestAlignFp4MoeWeights(CustomTestCase):
         self.assertEqual(p_w13.shape, (num_experts, 2 * 1008, hidden // 2))
         self.assertEqual(p_w2.shape, (num_experts, hidden, 1008 // 2))
 
+    def test_chunked_trtllm_fp4_prepare_matches_per_expert_reference(self):
+        """Chunked weight/scale shuffling across the chunk=32 boundary must match
+        per-expert shuffling bit-for-bit for both gated and non-gated MoE."""
+        import sys
+        import types
+
+        from sglang.srt.layers.quantization.utils import (
+            prepare_static_weights_for_trtllm_fp4_moe,
+        )
+
+        def fake_w3_w1_perm(
+            cache, tensor, epilogue_tile_m, num_elts_per_sf=1, is_gated_act_gemm=True
+        ):
+            rows = tensor.shape[0]
+            return torch.arange(rows - 1, -1, -1, dtype=torch.long)
+
+        def fake_w2_perm(cache, tensor, epilogue_tile_m, num_elts_per_sf=1):
+            rows = tensor.shape[0]
+            return torch.roll(torch.arange(rows, dtype=torch.long), shifts=3)
+
+        def fake_interleave(x: torch.Tensor) -> torch.Tensor:
+            # Deterministic non-trivial transform over each expert's 2-D matrix;
+            # supports both 2-D (per-expert reference) and 3-D (chunked batch).
+            if x.ndim == 2:
+                return x.transpose(0, 1).contiguous().reshape(-1)
+            return x.transpose(1, 2).contiguous().reshape(-1)
+
+        fake_fi = types.ModuleType("flashinfer")
+        fake_fi.nvfp4_block_scale_interleave = fake_interleave
+        fake_fused = types.ModuleType("flashinfer.fused_moe")
+        fake_core = types.ModuleType("flashinfer.fused_moe.core")
+        fake_core._maybe_get_cached_w3_w1_permute_indices = fake_w3_w1_perm
+        fake_core.get_w2_permute_indices_with_cache = fake_w2_perm
+
+        # 35 experts crosses the internal chunk=32 boundary (32 + 3 tail).
+        num_experts, hidden, inter = 35, 32, 16
+        for is_gated in (True, False):
+            with self.subTest(is_gated=is_gated):
+                gemm1_rows = (2 if is_gated else 1) * inter
+                g = torch.Generator().manual_seed(17 if is_gated else 29)
+                w1 = torch.randint(
+                    0,
+                    256,
+                    (num_experts, gemm1_rows, hidden // 2),
+                    generator=g,
+                    dtype=torch.uint8,
+                )
+                w2 = torch.randint(
+                    0,
+                    256,
+                    (num_experts, hidden, inter // 2),
+                    generator=g,
+                    dtype=torch.uint8,
+                )
+                s1 = torch.randint(
+                    0,
+                    256,
+                    (num_experts, gemm1_rows, hidden // 16),
+                    generator=g,
+                    dtype=torch.uint8,
+                )
+                s2 = torch.randint(
+                    0,
+                    256,
+                    (num_experts, hidden, inter // 16),
+                    generator=g,
+                    dtype=torch.uint8,
+                )
+
+                with mock.patch.dict(
+                    sys.modules,
+                    {
+                        "flashinfer": fake_fi,
+                        "flashinfer.fused_moe": fake_fused,
+                        "flashinfer.fused_moe.core": fake_core,
+                    },
+                ):
+                    out_w1, out_s1, out_w2, out_s2 = (
+                        prepare_static_weights_for_trtllm_fp4_moe(
+                            w1,
+                            w2,
+                            s1,
+                            s2,
+                            hidden,
+                            inter,
+                            num_experts,
+                            is_gated=is_gated,
+                        )
+                    )
+
+                w1_perm = fake_w3_w1_perm({}, w1[0], 128, is_gated_act_gemm=is_gated)
+                w1_sf_perm = fake_w3_w1_perm(
+                    {}, s1[0], 128, num_elts_per_sf=16, is_gated_act_gemm=is_gated
+                )
+                w2_perm = fake_w2_perm({}, w2[0], 128)
+                w2_sf_perm = fake_w2_perm({}, s2[0], 128, num_elts_per_sf=16)
+                for i in range(num_experts):
+                    self.assertTrue(torch.equal(out_w1[i], w1[i][w1_perm]))
+                    self.assertTrue(torch.equal(out_w2[i], w2[i][w2_perm]))
+                    self.assertTrue(
+                        torch.equal(
+                            out_s1.view(torch.uint8)[i].reshape(-1),
+                            fake_interleave(s1[i][w1_sf_perm]),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            out_s2.view(torch.uint8)[i].reshape(-1),
+                            fake_interleave(s2[i][w2_sf_perm]),
+                        )
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

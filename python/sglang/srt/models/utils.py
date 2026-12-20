@@ -37,6 +37,21 @@ def npu_draft_quant_config(hf_config, quant_config):
     return quant_config
 
 
+def is_unused_nextn_checkpoint_weight(config, name: str) -> bool:
+    """Return True when ``name`` falls outside a NextN draft model's MTP block.
+
+    NextN ``load_weights(is_nextn=True)`` keeps only
+    ``model.layers.<nextn_layer_id>.*`` and reuses ``embed_tokens`` and
+    ``shared_head.head`` from the target model.
+    """
+    nextn_layer_id = 0 if config.num_hidden_layers == 1 else config.num_hidden_layers
+    return not (
+        name.startswith(f"model.layers.{nextn_layer_id}.")
+        and "shared_head.head" not in name
+        and "embed_tokens" not in name
+    )
+
+
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:
     inv_perm = torch.empty_like(perm)
     inv_perm[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)

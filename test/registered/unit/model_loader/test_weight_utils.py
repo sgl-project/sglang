@@ -95,6 +95,43 @@ class TestFilterSafetensorsFilesByWeightName(CustomTestCase):
                 files,
             )
 
+    def test_index_fast_path_skips_safe_open_for_indexed_shards(self):
+        """Indexed shards are resolved from weight_map without opening their headers;
+        unlisted shards (e.g. auto-added mtp.safetensors) still fall back to safe_open."""
+        with tempfile.TemporaryDirectory() as folder:
+            main_shard = _touch(folder, "main.safetensors")
+            draft_shard = _touch(folder, "draft.safetensors")
+            extra_shard = os.path.join(folder, "mtp.safetensors")
+            safetensors.torch.save_file(
+                {"draft.extra": torch.tensor([3.0])}, extra_shard
+            )
+            _write_index(
+                folder,
+                {
+                    "main.weight": "main.safetensors",
+                    "draft.weight": "draft.safetensors",
+                },
+            )
+            opened = []
+            real_safe_open = weight_utils.safetensors.safe_open
+
+            def tracking_safe_open(path, *args, **kwargs):
+                opened.append(path)
+                return real_safe_open(path, *args, **kwargs)
+
+            with patch.object(
+                weight_utils.safetensors, "safe_open", side_effect=tracking_safe_open
+            ):
+                selected = weight_utils.filter_safetensors_files_by_weight_name(
+                    [main_shard, draft_shard, extra_shard],
+                    lambda name: not name.startswith("draft."),
+                    hf_folder=folder,
+                    index_file=INDEX_NAME,
+                )
+
+            self.assertEqual(selected, [draft_shard, extra_shard])
+            self.assertEqual(opened, [extra_shard])
+
 
 class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def setUp(self):

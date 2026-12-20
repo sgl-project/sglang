@@ -39,7 +39,10 @@ from sglang.srt.models.glm4_moe_lite import (
     Glm4MoeLiteDecoderLayer,
     Glm4MoeLiteForCausalLM,
 )
-from sglang.srt.models.utils import npu_draft_quant_config
+from sglang.srt.models.utils import (
+    is_unused_nextn_checkpoint_weight,
+    npu_draft_quant_config,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
 
@@ -178,6 +181,9 @@ class Glm4MoeLiteForCausalLMNextN(Glm4MoeLiteForCausalLM):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return is_unused_nextn_checkpoint_weight(self.config, name)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)

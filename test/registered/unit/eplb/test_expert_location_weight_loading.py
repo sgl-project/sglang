@@ -315,6 +315,24 @@ class TestExpertLocationWeightLoading(CustomTestCase):
                         moe_wna16._local_expert_ids(layer, expert_id), expected
                     )
 
+    def test_logical_to_all_physical_cache_copies_and_invalidates_on_update(self):
+        """Cached logical->physical lookup returns isolated copies and invalidates on update."""
+        meta = _metadata(SAME_RANK_REPLICAS, ep_size=2, nnodes=1, moe_ep_rank=0)
+        first = meta.logical_to_all_physical(layer_id=0, logical_expert_id=0)
+        self.assertEqual(first, [0, 5])
+        first.append(999)
+        self.assertEqual(
+            meta.logical_to_all_physical(layer_id=0, logical_expert_id=0), [0, 5]
+        )
+
+        # Rotate layer 0 so logical expert 0 moves to different physical slots.
+        updated_layout = [[1, 2, 3, 0, 0, 3]] + SAME_RANK_REPLICAS[1:]
+        other = _metadata(updated_layout, ep_size=2, nnodes=1, moe_ep_rank=0)
+        meta.update(other, update_layer_ids=[0])
+        self.assertEqual(
+            meta.logical_to_all_physical(layer_id=0, logical_expert_id=0), [3, 4]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

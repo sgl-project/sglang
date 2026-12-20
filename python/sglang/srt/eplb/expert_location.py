@@ -93,6 +93,9 @@ class ExpertLocationMetadata:
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
     _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    # layer_id -> physical expert ids per logical expert, built on first use by
+    # logical_to_all_physical; weight loading asks once per expert tensor.
+    _physical_ids_by_logical: dict = field(default_factory=dict, init=False, repr=False)
 
     # -------------------------------- properties ------------------------------------
 
@@ -165,7 +168,8 @@ class ExpertLocationMetadata:
     ):
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
-        physical_to_logical_map = physical_to_logical_map.to(get_device().device)
+        else:
+            physical_to_logical_map = physical_to_logical_map.cpu()
 
         common = ExpertLocationMetadata._init_common(model_config)
 
@@ -195,6 +199,7 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map=logical_to_all_physical_map,
             moe_ep_rank=moe_ep_rank,
             physical_capacity=common["physical_capacity"],
+            device=get_device().device,
         )
 
     @staticmethod
@@ -302,44 +307,62 @@ class ExpertLocationMetadata:
         logical_to_all_physical_map: torch.Tensor,
         physical_capacity: Optional[int] = None,
         moe_ep_rank: Optional[int] = None,
+        *,
+        device: Optional[torch.device] = None,
     ):
+        # Compute the small metadata tensors on CPU and copy once to target_device;
+        # running pad / ne / count_nonzero on CUDA during startup triggers lazy
+        # ATen fatbin loads across every TP rank simultaneously (~7-8 s on 8xB200).
+        target_device = device if device is not None else physical_to_logical_map.device
+        physical_to_logical_map_cpu = physical_to_logical_map.cpu()
+        logical_to_all_physical_map_cpu = logical_to_all_physical_map.cpu()
+        _, num_physical_experts = physical_to_logical_map_cpu.shape
 
-        _, num_physical_experts = physical_to_logical_map.shape
         if physical_capacity is None:
             physical_capacity = num_physical_experts
 
         # Pad the fan-out, not physical_to_logical_map: a -1 there faults the gather.
-        logical_to_all_physical_map_padded = F.pad(
-            logical_to_all_physical_map,
-            (0, physical_capacity - logical_to_all_physical_map.shape[-1]),
+        logical_to_all_physical_map_padded_cpu = F.pad(
+            logical_to_all_physical_map_cpu,
+            (0, physical_capacity - logical_to_all_physical_map_cpu.shape[-1]),
             value=-1,
         )
 
-        logical_to_all_physical_map_num_valid = torch.count_nonzero(
-            logical_to_all_physical_map != -1, dim=-1
+        logical_to_all_physical_map_num_valid_cpu = torch.count_nonzero(
+            logical_to_all_physical_map_cpu != -1, dim=-1
+        )
+
+        dispatch_map = (
+            compute_logical_to_rank_dispatch_physical_map(
+                logical_to_all_physical_map=logical_to_all_physical_map_cpu,
+                ep_size=ep_size,
+                num_physical_experts=num_physical_experts,
+                ep_rank=(
+                    moe_ep_rank
+                    if moe_ep_rank is not None
+                    else torch.distributed.get_rank() % ep_size
+                ),
+            ).to(target_device)
+            if get_exec().moe.ep_dispatch_algorithm == "static"
+            else None
         )
 
         return ExpertLocationMetadata(
-            physical_to_logical_map=physical_to_logical_map,
-            physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
-            logical_to_all_physical_map=logical_to_all_physical_map_padded,
-            logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
-            logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
-            ep_size=ep_size,
-            logical_to_rank_dispatch_physical_map=(
-                compute_logical_to_rank_dispatch_physical_map(
-                    logical_to_all_physical_map=logical_to_all_physical_map,
-                    ep_size=ep_size,
-                    num_physical_experts=num_physical_experts,
-                    ep_rank=(
-                        moe_ep_rank
-                        if moe_ep_rank is not None
-                        else torch.distributed.get_rank() % ep_size
-                    ),
-                )
-                if get_exec().moe.ep_dispatch_algorithm == "static"
-                else None
+            physical_to_logical_map=(
+                physical_to_logical_map
+                if physical_to_logical_map.device == torch.device(target_device)
+                else physical_to_logical_map_cpu.to(target_device)
             ),
+            physical_to_logical_map_cpu=physical_to_logical_map_cpu,
+            logical_to_all_physical_map=logical_to_all_physical_map_padded_cpu.to(
+                target_device
+            ),
+            logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded_cpu,
+            logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid_cpu.to(
+                target_device
+            ),
+            ep_size=ep_size,
+            logical_to_rank_dispatch_physical_map=dispatch_map,
         )
 
     # -------------------------------- mutation ------------------------------------
@@ -373,6 +396,7 @@ class ExpertLocationMetadata:
                 mask_update = mask_update.to(self_field.device, non_blocking=True)
                 self_field[...] = torch.where(mask_update, other_field, self_field)
 
+        self._physical_ids_by_logical.clear()
         self._refresh_mega_gate_maps()
 
     def _refresh_mega_gate_maps(self) -> None:
@@ -467,7 +491,14 @@ class ExpertLocationMetadata:
             )
         # Every replica on every rank: logical_to_all_physical_map may narrow the
         # dispatch candidates to one replica, but the loaders must fill every slot.
-        return (cpu_map[layer_id] == logical_expert_id).nonzero().flatten().tolist()
+        by_logical = self._physical_ids_by_logical.get(layer_id)
+        if by_logical is None:
+            by_logical = [[] for _ in range(self.num_logical_experts)]
+            for physical_id, logical_id in enumerate(cpu_map[layer_id].tolist()):
+                if 0 <= logical_id < self.num_logical_experts:
+                    by_logical[logical_id].append(physical_id)
+            self._physical_ids_by_logical[layer_id] = by_logical
+        return list(by_logical[logical_expert_id])
 
 
 def format_expert_location_layout(
@@ -672,11 +703,11 @@ def _compute_logical_to_all_physical_map(
     ]
 
     # Find out the candidate physical experts for each logical expert on each layer
+    rows = physical_to_logical_map.cpu().tolist()
     for layer_id in range(num_layers):
+        row = rows[layer_id]
         for physical_expert_id in range(num_physical_experts):
-            logical_expert_id = physical_to_logical_map[
-                layer_id, physical_expert_id
-            ].item()
+            logical_expert_id = row[physical_expert_id]
             if not (0 <= logical_expert_id < num_logical_experts):
                 raise IndexError(
                     f"p2l[{layer_id},{physical_expert_id}]={logical_expert_id} "

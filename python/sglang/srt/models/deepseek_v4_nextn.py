@@ -43,6 +43,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.deepseek_v4_names import (
+    remap_weight_name_to_dpsk_hf_format,
+)
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_npu
 from sglang.srt.models.deepseek_v4 import (
@@ -51,6 +54,7 @@ from sglang.srt.models.deepseek_v4 import (
     _DeepSeekV4QuantTargetMapper,
     wo_a_fp8_gemm_enabled,
 )
+from sglang.srt.models.utils import is_unused_nextn_checkpoint_weight
 from sglang.srt.runtime_context import get_context, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -318,6 +322,14 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             forward_batch,
             hidden_states_before_norm=pre_hc_head,
         )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        remapped = remap_weight_name_to_dpsk_hf_format(
+            name,
+            is_nextn=True,
+            num_hidden_layers=self.config.num_hidden_layers,
+        )
+        return is_unused_nextn_checkpoint_weight(self.config, remapped)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
