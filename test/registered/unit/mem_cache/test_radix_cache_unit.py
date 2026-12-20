@@ -23,9 +23,11 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, suite="base-b-test-1-gpu-small-amd")
 
+import gc
 import random
 import unittest
 import unittest.mock
+import weakref
 from array import array
 from types import SimpleNamespace
 
@@ -1312,6 +1314,41 @@ class TestRadixCache(CustomTestCase):
 
         # The cache size should be within reasonable bounds of the actual allocated memory.
         self.assertLess(torch_allocated, cache_size_bytes * 2)
+
+    def test_reset_releases_nodes_under_gc_freeze(self):
+        """reset() must break parent/child cycles under gc.freeze()."""
+        cache = RadixCache.create_simulated(page_size=2)
+        try:
+            gc.collect()
+            gc.freeze()
+
+            # Insert branching multi-depth prefixes after gc.freeze() so old_root
+            # (frozen) <-> child_1 <-> child_2 cycles span the freeze boundary.
+            for seq in ([1, 2, 3, 4], [1, 2, 5, 6], [7, 8, 9, 10]):
+                cache.insert(InsertParams(key=RadixKey(array("q", seq)), value=None))
+
+            refs = []
+            stack = [cache.root_node]
+            while stack:
+                node = stack.pop()
+                refs.append(weakref.ref(node))
+                stack.extend(node.children.values())
+            del node, stack
+            self.assertGreaterEqual(len(refs), 5)
+
+            gc.disable()
+            cache.reset()
+            alive_without_gc = sum(r() is not None for r in refs)
+            gc.enable()
+            gc.collect()
+            alive_after_gc = sum(r() is not None for r in refs)
+
+            self.assertEqual(alive_without_gc, 0)
+            self.assertEqual(alive_after_gc, 0)
+        finally:
+            gc.enable()
+            gc.unfreeze()
+            gc.collect()
 
 
 if __name__ == "__main__":

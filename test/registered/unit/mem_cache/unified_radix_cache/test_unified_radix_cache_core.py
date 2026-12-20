@@ -1,4 +1,6 @@
+import gc
 import unittest
+import weakref
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
@@ -40,6 +42,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import EvictLayer
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedLRUList,
+    UnifiedTreeCore,
     UnifiedTreeNode,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
@@ -2481,6 +2484,73 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                     cache.window_reprefill_tail_tokens(), 128 if bounded_replay else 0
                 )
                 self.assertEqual(self._matched_len(cache, prompt), matched)
+
+
+class TestUnifiedTreeCoreResetGC(CustomTestCase):
+    def test_reset_releases_nodes_and_lrus_under_gc_freeze(self):
+        """reset() must break node and LRU sentinel cycles under gc.freeze()."""
+        cfg = CacheConfig(
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=128,
+        )
+        for enable_session in (False, True):
+            with self.subTest(enable_session_radix_cache=enable_session):
+                cache, allocator, _ = build_fixture(
+                    cfg,
+                    enable_session_radix_cache=enable_session,
+                    tree_core_backend="python",
+                )
+                self.assertIsInstance(cache.tree_core, UnifiedTreeCore)
+                try:
+                    gc.collect()
+                    gc.freeze()
+
+                    for seq in (
+                        list(range(1, 17)),
+                        list(range(1, 9)) + list(range(101, 109)),
+                        list(range(201, 217)),
+                    ):
+                        value = allocator.alloc(len(seq))
+                        self.assertIsNotNone(value)
+                        cache.insert(
+                            InsertParams(
+                                key=RadixKey(array("q", seq)),
+                                value=value[: len(seq)],
+                            )
+                        )
+
+                    def _collect_refs(core: UnifiedTreeCore):
+                        collected = [
+                            weakref.ref(n) for n in core._node_arena.values()
+                        ]
+                        for lru_map in (core.lru_lists, core.host_lru_lists):
+                            for lru in lru_map.values():
+                                for sentinel in (
+                                    lru.head,
+                                    lru.tail,
+                                    lru.mid,
+                                    lru.cursor,
+                                ):
+                                    if sentinel is not None:
+                                        collected.append(weakref.ref(sentinel))
+                        return collected
+
+                    refs = _collect_refs(cache.tree_core)
+                    self.assertGreaterEqual(len(refs), 8)
+
+                    gc.disable()
+                    cache.reset()
+                    alive_without_gc = sum(r() is not None for r in refs)
+                    gc.enable()
+                    gc.collect()
+                    alive_after_gc = sum(r() is not None for r in refs)
+
+                    self.assertEqual(alive_without_gc, 0)
+                    self.assertEqual(alive_after_gc, 0)
+                finally:
+                    gc.enable()
+                    gc.unfreeze()
+                    gc.collect()
 
 
 if __name__ == "__main__":

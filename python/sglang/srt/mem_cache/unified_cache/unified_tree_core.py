@@ -336,6 +336,15 @@ class UnifiedLRUList:
         del self.cache[node.id]
         self._remove_node(node)
 
+    def clear(self) -> None:
+        """Break sentinel links so frozen sentinels cannot pin flushed nodes."""
+        pt = self._pt
+        for sentinel in (self.head, self.tail, self.mid, self.cursor):
+            if sentinel is not None:
+                sentinel.lru_prev[pt] = None
+                sentinel.lru_next[pt] = None
+        self.cache.clear()
+
     def reset_node_mru(self, node: UnifiedTreeNode):
         assert node.id in self.cache
         self._remove_node(node)
@@ -565,6 +574,28 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             if component.is_evict_device_ongoing:
                 component.evict_device_end()
+
+        # Break parent/child and LRU sentinel cycles on the old tree before
+        # dropping references so frozen root/sentinel nodes (after gc.freeze())
+        # cannot pin the flushed tree permanently.
+        for lru_map in (
+            getattr(self, "lru_lists", None),
+            getattr(self, "host_lru_lists", None),
+        ):
+            if lru_map is not None:
+                for lru in lru_map.values():
+                    lru.clear()
+
+        old_arena = getattr(self, "_node_arena", None)
+        if old_arena is not None:
+            for node in old_arena.values():
+                node.children.clear()
+                node.parent = None
+                for i in range(len(node.lru_prev)):
+                    node.lru_prev[i] = None
+                    node.lru_next[i] = None
+            old_arena.clear()
+
         # Internal victims awaiting the controller's backup and finish call.
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
         # Maintains the NodeId -> active tree node mapping.
