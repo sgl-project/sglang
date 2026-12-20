@@ -451,13 +451,21 @@ void hc_mix_stats_sinkhorn_bf16_avx512(
           }
 
           float vals[4][4] = {
-              {_mm512_reduce_add_ps(c00), _mm512_reduce_add_ps(c01), _mm512_reduce_add_ps(c02),
+              {_mm512_reduce_add_ps(c00),
+               _mm512_reduce_add_ps(c01),
+               _mm512_reduce_add_ps(c02),
                _mm512_reduce_add_ps(c03)},
-              {_mm512_reduce_add_ps(c10), _mm512_reduce_add_ps(c11), _mm512_reduce_add_ps(c12),
+              {_mm512_reduce_add_ps(c10),
+               _mm512_reduce_add_ps(c11),
+               _mm512_reduce_add_ps(c12),
                _mm512_reduce_add_ps(c13)},
-              {_mm512_reduce_add_ps(c20), _mm512_reduce_add_ps(c21), _mm512_reduce_add_ps(c22),
+              {_mm512_reduce_add_ps(c20),
+               _mm512_reduce_add_ps(c21),
+               _mm512_reduce_add_ps(c22),
                _mm512_reduce_add_ps(c23)},
-              {_mm512_reduce_add_ps(c30), _mm512_reduce_add_ps(c31), _mm512_reduce_add_ps(c32),
+              {_mm512_reduce_add_ps(c30),
+               _mm512_reduce_add_ps(c31),
+               _mm512_reduce_add_ps(c32),
                _mm512_reduce_add_ps(c33)},
           };
           for (int64_t dt = d; dt < D; ++dt) {
@@ -468,11 +476,13 @@ void hc_mix_stats_sinkhorn_bf16_avx512(
                 static_cast<float>(x3[dt]),
             };
             if (r0 == 0) {
-              for (int i = 0; i < 4; ++i) sum_sq[i] += xv[i] * xv[i];
+              for (int i = 0; i < 4; ++i)
+                sum_sq[i] += xv[i] * xv[i];
             }
             const float fv[4] = {f0[dt], f1[dt], f2[dt], f3[dt]};
             for (int i = 0; i < 4; ++i) {
-              for (int j = 0; j < 4; ++j) vals[i][j] += xv[i] * fv[j];
+              for (int j = 0; j < 4; ++j)
+                vals[i][j] += xv[i] * fv[j];
             }
           }
           for (int i = 0; i < 4; ++i) {
