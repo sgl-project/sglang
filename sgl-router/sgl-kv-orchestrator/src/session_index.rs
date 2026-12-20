@@ -125,27 +125,17 @@ pub struct SessionIndex {
 /// Each page inherits all 32 digest bytes, never the truncated KV event ID.
 pub(crate) fn storage_pages(tokens: &[u32], page: usize, salt: Option<&str>) -> Vec<String> {
     use sha2::{Digest, Sha256};
-    let mut prior = salt.map(|salt| {
+    let prior = salt.filter(|value| !value.is_empty()).map(|salt| {
         Sha256::new()
             .chain_update(b"sglang-cache-namespace-v1\x00\x01")
             .chain_update((salt.len() as u64).to_le_bytes())
             .chain_update(salt.as_bytes())
             .finalize()
+            .into()
     });
-    tokens
-        .chunks_exact(page)
-        .map(|chunk| {
-            let mut hasher = Sha256::new();
-            if let Some(parent) = prior {
-                hasher.update(parent);
-            }
-            for token in chunk {
-                hasher.update(token.to_le_bytes());
-            }
-            let hash = hasher.finalize();
-            prior = Some(hash);
-            format!("{hash:x}")
-        })
+    sgl_kv_indexer::hash::page_digests(tokens, page, prior)
+        .take(tokens.len() / page)
+        .map(|hash| format!("{:x}", sha2::digest::Output::<Sha256>::from(hash)))
         .collect()
 }
 
@@ -523,5 +513,27 @@ impl SessionIndex {
             }
             Selector::StoredSession => Err(IndexError::UnsupportedSelector),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_pages_match_engine_namespace_and_skip_partial_pages() {
+        let tokens: Vec<_> = (0..33).collect();
+        let pages = storage_pages(&tokens, 16, Some("demo"));
+        assert_eq!(
+            serde_json::to_value(pages).unwrap(),
+            serde_json::json!([
+                "9a819ca6708eb9259833a3d634221cd1499249c9ef74705853fbedff92687ce0",
+                "0853ce975b6eecab9efb4604a2c014a5e2a38f3c953dc933549159bcf6fa2b64"
+            ])
+        );
+        assert_eq!(
+            storage_pages(&tokens, 16, Some("")),
+            storage_pages(&tokens, 16, None)
+        );
     }
 }
