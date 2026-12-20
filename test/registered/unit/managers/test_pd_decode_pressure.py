@@ -83,7 +83,7 @@ class TestPDDecodePressure(CustomTestCase):
 
         s.invariant_checker.run.side_effect = end_iteration
         b = s.running_batch = Mock(forward_iter=2)
-        b.reqs = [SimpleNamespace(output_ids=[1], done=False) for _ in range(2)]
+        b.reqs = [SimpleNamespace(rid=i, output_ids=[1], done=False) for i in range(2)]
         b.batch_size.side_effect = lambda: len(b.reqs)
         b.is_empty.side_effect = lambda: not b.reqs
         b.check_decode_mem.side_effect = [True, *capacity]
@@ -110,17 +110,25 @@ class TestPDDecodePressure(CustomTestCase):
             offload.require_no_pending_offload.side_effect = lambda: events.append(
                 "guard"
             )
+            offload.offload_kv_cache.side_effect = lambda req: events.append("write")
 
-        def process(old, tokens):
+        s.running_reqs = b.reqs
+
+        def process(batch, result, *, deferred_offloads=None):
             events.append("process")
-            for i, req in enumerate(old.reqs):
-                req.output_ids.extend(tokens)
+            for i, req in enumerate(batch.reqs):
+                req.output_ids.extend(result)
                 req.done = i < finish
+                if deferred_offloads is not None and not req.done:
+                    deferred_offloads.append((req, len(req.output_ids)))
 
         def retract(*, batch, request_retirer):
             events.append("retract")
             if backend != "none" and not rebootstrap:
                 self.assertEqual(batch.reqs[-1].output_ids, [1, 2, 3])
+            if offload is not None:
+                victim = batch.reqs.pop()
+                s.running_reqs = [r for r in s.running_reqs if r is not victim]
             return [], 0.2, []
 
         s.process_batch_result = process
@@ -218,13 +226,28 @@ class TestPDDecodePressure(CustomTestCase):
         batch.prepare_for_decode.assert_called_once()
 
     def test_offload_guard_before_retract(self):
-        events, _ = self.run_step([False, False], offload=Mock())
-        self.assertEqual(events, ["process", "poll", "guard", "retract", "launch"])
+        manager = Mock()
+        events, s = self.run_step([False, False], offload=manager)
+        self.assertEqual(
+            events, ["process", "poll", "guard", "retract", "launch", "write"]
+        )
+        manager.offload_kv_cache.assert_called_once_with(s.running_batch.reqs[0])
+
+    def test_no_incremental_writes_when_every_request_finishes(self):
+        for idle in (False, True):
+            with self.subTest(idle=idle):
+                manager = Mock()
+                self.run_step([False], offload=manager, finish=2, idle=idle)
+                manager.offload_kv_cache.assert_not_called()
+                manager.require_no_pending_offload.assert_not_called()
 
     def test_offload_release_can_cancel_retraction(self):
         manager = Mock()
-        events, _ = self.run_step([False, True], offload=manager)
-        self.assertEqual(events, ["process", "poll", "launch"])
+        events, s = self.run_step(
+            [False, True], offload=manager, finish=1, prebuilt=True
+        )
+        self.assertEqual(events, ["process", "poll", "launch", "write"])
+        manager.offload_kv_cache.assert_called_once_with(s.running_batch.reqs[0])
         manager.check_offload_progress.assert_called_once()
         manager.require_no_pending_offload.assert_not_called()
 

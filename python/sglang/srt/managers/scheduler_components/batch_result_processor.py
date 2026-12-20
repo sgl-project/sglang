@@ -1337,6 +1337,8 @@ class SchedulerBatchResultProcessor:
         self,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
+        *,
+        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
@@ -1415,6 +1417,7 @@ class SchedulerBatchResultProcessor:
                     logits_output,
                     len(output_ids[i]),
                     output_emitted=True,
+                    deferred_offloads=deferred_offloads,
                 )
                 if req.grammar is not None:
                     req.grammar.finished = req.finished()
@@ -1423,7 +1426,13 @@ class SchedulerBatchResultProcessor:
             if req.beam_group is not None:
                 req.time_stats.set_last_decode_finish_time()
                 self._handle_finish_state_updated_req(
-                    req, batch, result, i, logits_output, release_ops=release_ops
+                    req,
+                    batch,
+                    result,
+                    i,
+                    logits_output,
+                    release_ops=release_ops,
+                    deferred_offloads=deferred_offloads,
                 )
                 continue
 
@@ -1470,6 +1479,7 @@ class SchedulerBatchResultProcessor:
                 logits_output,
                 new_accept_len,
                 release_ops=release_ops,
+                deferred_offloads=deferred_offloads,
             )
 
             if req.return_logprob:
@@ -1809,6 +1819,7 @@ class SchedulerBatchResultProcessor:
         *,
         release_ops: Optional[List[Callable[[], None]]] = None,
         output_emitted: bool = False,
+        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
     ):
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
@@ -1869,7 +1880,11 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            self.decode_offload_manager.offload_kv_cache(req)
+            # A finished row still needs its normal copy before release.
+            if deferred_offloads is None:
+                self.decode_offload_manager.offload_kv_cache(req)
+            else:
+                deferred_offloads.append((req, len(req.output_ids)))
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):

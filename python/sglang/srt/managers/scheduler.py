@@ -6767,6 +6767,8 @@ class Scheduler(
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
+        *,
+        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
     ):
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while
@@ -6788,7 +6790,9 @@ class Scheduler(
         )
 
         if batch.forward_mode.is_decode():
-            self.batch_result_processor.process_batch_result_decode(batch, result)
+            self.batch_result_processor.process_batch_result_decode(
+                batch=batch, result=result, deferred_offloads=deferred_offloads
+            )
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
                 self.process_batch_result_dllm(batch, result)
