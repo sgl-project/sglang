@@ -572,6 +572,7 @@ class Session:
             dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
+            initial_reasoning_state=req.initial_reasoning_state,
             return_hidden_states=req.return_hidden_states,
             return_routed_experts=req.return_routed_experts,
             routed_experts_start_len=req.routed_experts_start_len,

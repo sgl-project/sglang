@@ -727,6 +727,18 @@ class MultimodalProcessorOutput(
                 covered[start : end + 1] = b"\x01" * (end - start + 1)
 
 
+class InitialReasoningState:
+    """Single-source 3-state initial reasoning boundary computed at serving ingress."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    SELF_OPENED = "self_opened"
+    ALL = (CLOSED, OPEN, SELF_OPENED)
+
+
+InitialReasoningStateType: TypeAlias = Literal["closed", "open", "self_opened"]
+
+
 class BaseFinishReason:
     def to_json(self):
         raise NotImplementedError()
@@ -745,27 +757,43 @@ class FINISH_MATCHED_TOKEN(BaseFinishReason):
 
 
 class FINISH_MATCHED_STR(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(self, matched: str, trim_suffix_len: Optional[int] = None):
         super().__init__()
         self.matched = matched
+        self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
-        return {
+        data: Dict[str, Any] = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.trim_suffix_len is not None:
+            data["_trim_suffix_len"] = self.trim_suffix_len
+        return data
 
 
 class FINISHED_MATCHED_REGEX(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(
+        self,
+        matched: str,
+        matched_text: Optional[str] = None,
+        trim_suffix_len: Optional[int] = None,
+    ):
         super().__init__()
         self.matched = matched
+        self.matched_text = matched_text
+        self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
-        return {
+        data: Dict[str, Any] = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.matched_text is not None:
+            data["_trim_str"] = self.matched_text
+        if self.trim_suffix_len is not None:
+            data["_trim_suffix_len"] = self.trim_suffix_len
+        return data
 
 
 class FINISH_LENGTH(BaseFinishReason):

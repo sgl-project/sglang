@@ -1297,7 +1297,7 @@ class TestWarmupModeNormalization(unittest.TestCase):
                 # Resolve native sampling defaults without loading checkpoint
                 # metadata for the synthetic local paths in this unit test.
                 with patch(
-                    "sglang.multimodal_gen.runtime.warmup_request_builder."
+                    "sglang.multimodal_gen.runtime.warmup.request_builder."
                     "get_model_sampling_defaults",
                     return_value=FluxSamplingParams(),
                 ):
@@ -1372,7 +1372,7 @@ class TestWarmupImageIsModelValid(unittest.TestCase):
         import base64
         import struct
 
-        from sglang.multimodal_gen.runtime.server_warmup import (
+        from sglang.multimodal_gen.runtime.warmup.server import (
             MINIMUM_PICTURE_BASE64_FOR_WARMUP,
         )
 
