@@ -421,6 +421,56 @@ class SdmaSeqParallelHandoffs:
         codes, scales = self._codes_gather_slot(rows, between)
         return codes, scales, r
 
+    def _qkv_a2a(self, rows: int, q: torch.Tensor, s: torch.Tensor, w_full: torch.Tensor, ws_full: torch.Tensor, between) -> torch.Tensor:
+        """V21a: Run fused [rows, 10240] QKV-Full MXFP8 GEMM into 4 peer slabs (local slab directly into
+        CODES region, 3 remote slabs into contiguous send buf), then SDMA-push 31.46 MB QKV A2A."""
+        from amd_kernels.gemm.mxfp8_common.m31_qkv_peer_slab_4w_v21 import mxfp8_qkv_full_peer_slab
+
+        block = rows * 2560 * 2
+        reg_ptr = self.t.region(CODES).data_ptr()
+        send = torch.empty((WORLD - 1, rows, 2560), dtype=torch.bfloat16, device=self.device)
+        peers = self._peers()
+        c_ptrs = [0] * WORLD
+        c_ptrs[self.rank] = reg_ptr + self.rank * block
+        items = []
+        for idx, p in enumerate(peers):
+            src_ptr = send.data_ptr() + idx * block
+            c_ptrs[p] = src_ptr
+            items.append((p, src_ptr, self.rank * block, block))
+        plain_grid = os.getenv("M31_V21_PLAIN_GRID", "0") != "0"
+        mxfp8_qkv_full_peer_slab(q, s, w_full, ws_full, c_ptrs, store_nt=True, plain_grid=plain_grid)
+        seq = self.t.push(CODES, items, keep=(send,))
+        between()
+        self.t.wait(CODES, seq)
+        return self._region_view(CODES, 0, (WORLD * rows, 2560), torch.bfloat16)
+
+    def input_gather_qkv(self, x: torch.Tensor, w_full: torch.Tensor, ws_full: torch.Tensor, between=_noop) -> torch.Tensor:
+        rows = x.shape[0]
+        q, s = shard_compute("input", x)
+        return self._qkv_a2a(rows, q, s, w_full, ws_full, between)
+
+    def ffn_norm_qkv_a2a(self, ffn_out, residual, norm_weight, eps, w_full, ws_full, between=_noop):
+        rows = residual.shape[0]
+        q = torch.empty((rows, H), dtype=_FP8, device=self.device)
+        s = torch.empty((_round_up(rows, 32), H // 32), dtype=torch.uint8, device=self.device)
+        if isinstance(ffn_out, tuple):
+            if os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+                stage = self._stage_int8(*ffn_out)
+                srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
+                r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
+            else:
+                stage = self._stage(*ffn_out)
+                srcs = self._reduce_scatter_push(stage, rows, between)
+                r = self._sum_norm_ptrs(srcs, residual, norm_weight, eps, q, s)
+        else:
+            from amd_kernels.norm.gemma_add_rmsnorm_h6144.add_rmsnorm import gemma_add_rmsnorm_mxfp8_row_major
+
+            assert ffn_out.dtype == torch.bfloat16 and ffn_out.is_contiguous() and ffn_out.shape == (WORLD * rows, H)
+            summed = self._sum4(self._reduce_scatter_push(ffn_out, rows, between), rows)
+            _, _, r = gemma_add_rmsnorm_mxfp8_row_major(summed, residual, norm_weight, eps, q_out=q, scale_out=s)
+        projected = self._qkv_a2a(rows, q, s, w_full, ws_full, between)
+        return projected, r
+
     def ffn_reduce_scatter(self, ffn_out, between=_noop) -> torch.Tensor:
         if isinstance(ffn_out, tuple):
             full = self._stage(*ffn_out)

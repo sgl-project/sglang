@@ -36,6 +36,7 @@ its rows range first (``ROWS``; ``amd_kernels.warm_up``). The compute modes run 
 never waits for another.
 """
 
+import os
 import torch
 
 from amd_kernels.warm_up import entry
@@ -201,7 +202,62 @@ class SeqParallelHandoffs:
         self.norm_gather = NormAllGatherComm(rank, cpu_group, device, max_rows=self.rows)
         for c in (self.a2a, self.ag, self.rs, self.norm_gather):
             c.warm_up()
+        self._qkv_seq = 0
+        self._qkv_pools = None
+        self._qkv_pull_k = None
+        if os.getenv("M31_V21_QKV_A2A", "1") != "0":
+            from amd_kernels.collectives.pull_collectives_ranks4.m31_a2a_qkv_v21 import (
+                compile_fence_pull_a2a_3peers,
+            )
+            self._qkv_pools = Pools(rank, WORLD, cpu_group, device, _round_up(self.rows * WORLD * 2560 * 2, 256), sets=1)
+            self._qkv_pull_k = compile_fence_pull_a2a_3peers()
+            # Collective warm-up of V21 3-peer A2A pull
+            dummy = torch.zeros((WORLD, 16), dtype=torch.uint8, device=device)
+            self._qkv_a2a_pull(dummy.data_ptr(), 16)
         torch.accelerator.synchronize()
+
+    def _qkv_a2a_pull(self, dst_ptr: int, block_bytes: int):
+        from amd_kernels.collectives.pull_collectives_ranks4.host import _run_compiled
+        p = self._qkv_pools
+        self._qkv_seq += 1
+        slot_off = ((self._qkv_seq - 1) & 1) * p.slot_bytes
+        _run_compiled(
+            self._qkv_pull_k, dst_ptr, *p.pool_ptrs, *p.flag_ptrs,
+            block_bytes, slot_off, self._qkv_seq, p.rank,
+            torch.cuda.current_stream(self.device),
+        )
+
+    def _qkv_gemm_and_a2a(self, rows: int, q: torch.Tensor, s: torch.Tensor, w_full: torch.Tensor, ws_full: torch.Tensor) -> torch.Tensor:
+        from amd_kernels.gemm.mxfp8_common.m31_qkv_peer_slab_4w_v21 import mxfp8_qkv_full_peer_slab
+        p = self._qkv_pools
+        next_slot_off = (self._qkv_seq & 1) * p.slot_bytes
+        block = rows * 2560 * 2
+        out = torch.empty((WORLD * rows, 2560), dtype=torch.bfloat16, device=self.device)
+        my_pool_slot = p.pool_ptrs[p.rank] + next_slot_off
+        c_ptrs = [
+            out.data_ptr() + p.rank * block if r == p.rank else my_pool_slot + r * block
+            for r in range(WORLD)
+        ]
+        mxfp8_qkv_full_peer_slab(q, s, w_full, ws_full, c_ptrs, store_nt=True, plain_grid=False)
+        self._qkv_a2a_pull(out.data_ptr(), block)
+        return out
+
+    def input_gather_qkv(self, x: torch.Tensor, w_full: torch.Tensor, ws_full: torch.Tensor) -> torch.Tensor:
+        rows = x.shape[0]
+        q, s = shard_compute("input", x)
+        return self._qkv_gemm_and_a2a(rows, q, s, w_full, ws_full)
+
+    def ffn_norm_qkv_a2a(self, ffn_out, residual, norm_weight, eps, w_full, ws_full):
+        rows = residual.shape[0]
+        if isinstance(ffn_out, tuple):
+            q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(*ffn_out, residual, norm_weight, eps)
+        else:
+            from amd_kernels.norm.gemma_add_rmsnorm_h6144.add_rmsnorm import gemma_add_rmsnorm_mxfp8_row_major
+            q, s, r = gemma_add_rmsnorm_mxfp8_row_major(
+                self.rs.reduce_scatter(ffn_out), residual, norm_weight, eps
+            )
+        projected = self._qkv_gemm_and_a2a(rows, q, s, w_full, ws_full)
+        return projected, r
 
     def supports(self, num_tokens: int) -> bool:
         """Whether a ``num_tokens`` call fits the communicators."""

@@ -368,6 +368,7 @@ class Prefill:
         self.rank = tp.rank_in_group
         self.seen = set()
         moe = None
+        self._use_qkv_a2a = os.getenv("M31_V21_QKV_A2A", "1") != "0"
         for layer in model.layers:
             a = layer.self_attn
             proj = a._fused_qkv_index
@@ -376,6 +377,16 @@ class Prefill:
                 and proj.weight.shape == (2560, 6144),
                 "AKR fused QKV and index weights",
             )
+            if self._use_qkv_a2a:
+                w_full = torch.empty((4 * 2560, 6144), dtype=torch.uint8, device=proj.weight.device)
+                dist.all_gather_into_tensor(
+                    w_full, proj.weight.detach().contiguous().view(torch.uint8), group=tp.device_group
+                )
+                s_full = torch.empty((4 * 2560, 192), dtype=torch.uint8, device=proj.weight_scale_inv.device)
+                dist.all_gather_into_tensor(
+                    s_full, proj.weight_scale_inv.detach().contiguous().view(torch.uint8), group=tp.device_group
+                )
+                a._m31_sp_qkv_full = (w_full.view(torch.float8_e4m3fn), s_full)
             if layer.is_layer_sparse:
                 moe = getattr(layer.mlp, "_mxfp4_weights", None)
                 _require(
@@ -395,6 +406,9 @@ class Prefill:
         args = (self.rank, tp.cpu_group, device)
         ph = lib.SeqParallelHandoffs(*args, MAX_BATCH)
         ph.warm_up(*first._m31_sp_o, moe)
+        if self._use_qkv_a2a:
+            from amd_kernels.gemm.mxfp8_common.m31_qkv_peer_slab_4w_v21 import warmup_qkv_peer_slab
+            warmup_qkv_peer_slab(device)
         self.single = (ph,)
         self.pair = None
         self.dual = ()
@@ -501,7 +515,15 @@ class Prefill:
 
             return self.pair.run(run, n_lanes=len(cuts), shift=0)
 
+        use_qkv_a2a = self._use_qkv_a2a and len(cuts) == 1 and os.getenv("M31_V21_QKV_A2A_SINGLE", "1") != "0"
+
         def initial(i, ph, kw):
+            if use_qkv_a2a:
+                return ph.input_gather_qkv(
+                    model.layers[0].input_layernorm(residuals[i]),
+                    *model.layers[0].self_attn._m31_sp_qkv_full,
+                    **kw,
+                )
             pair = ph.input_gather(model.layers[0].input_layernorm(residuals[i]), **kw)
             return emit(i, pair, 0)
 
@@ -510,7 +532,9 @@ class Prefill:
         packed = branch(initial)
         for li, layer in enumerate(model.layers):
             attn = layer.self_attn
-            if direct:
+            if use_qkv_a2a:
+                projected = packed[0][: len(x)]
+            elif direct:
                 projected = arena[: len(x)]
                 arena = None
             else:
@@ -548,6 +572,13 @@ class Prefill:
                 if last:
                     normed, res = model.norm(ph.ffn_reduce_scatter(partial, **kw), res)
                     value = ph.gather(normed, **kw)[: cuts[i].stop - cuts[i].start]
+                elif use_qkv_a2a:
+                    nxt_layer = model.layers[li + 1]
+                    nxt = nxt_layer.input_layernorm
+                    value, res = ph.ffn_norm_qkv_a2a(
+                        partial, res, nxt.weight, nxt.variance_epsilon,
+                        *nxt_layer.self_attn._m31_sp_qkv_full, **kw,
+                    )
                 else:
                     nxt = model.layers[li + 1].input_layernorm
                     q, s, res = ph.ffn_norm_gather(
@@ -566,7 +597,7 @@ class Prefill:
                         tap = ph.gather(_pl, **kw)[: cuts[i].stop - cuts[i].start]
                 elif li + 1 in captures:
                     tap = ph.gather(res, **kw)[: cuts[i].stop - cuts[i].start]
-                if not last:
+                if not last and not use_qkv_a2a:
                     value = emit(i, value, li + 1)
                 return value, tap
 
@@ -628,6 +659,8 @@ class Prefill:
         if 0 in captures and not _use_local_fc:
             aux.capture(x)
 
+        use_qkv_a2a = self._use_qkv_a2a and os.getenv("M31_V21_QKV_A2A_DBO", "1") != "0"
+
         def lane_run(i, switch):
             ph = lanes[i]
             res = residuals[i]
@@ -640,11 +673,23 @@ class Prefill:
             with torch.cuda.device(x.device), torch.cuda.stream(stream), torch.inference_mode():
                 _IN_SP_DBO.on = True
                 try:
-                    pair = ph.input_gather(model.layers[0].input_layernorm(res), **kw)
+                    if use_qkv_a2a:
+                        proj_full = ph.input_gather_qkv(
+                            model.layers[0].input_layernorm(res),
+                            *model.layers[0].self_attn._m31_sp_qkv_full,
+                            **kw,
+                        )
+                        pair = None
+                    else:
+                        pair = ph.input_gather(model.layers[0].input_layernorm(res), **kw)
+                        proj_full = None
                     for li, layer in enumerate(model.layers):
                         attn = layer.self_attn
-                        qkv = attn._fused_qkv_index
-                        projected = _project(*pair, (qkv.weight, qkv.weight_scale_inv))[:n_i]
+                        if use_qkv_a2a:
+                            projected = proj_full[:n_i]
+                        else:
+                            qkv = attn._fused_qkv_index
+                            projected = _project(*pair, (qkv.weight, qkv.weight_scale_inv))[:n_i]
                         prepared = attn.forward_prepare(pos_i, None, fb_i, sp_qkv=projected)
                         if dbo6_attn:
                             switch()
@@ -659,7 +704,7 @@ class Prefill:
                         finally:
                             if send_buf is not None:
                                 m31_batch_packed.clear_pack_out()
-                        del projected, prepared, pair
+                        del projected, prepared, pair, proj_full
                         if send_buf is not None and out_i.dtype == torch.uint8 and out_i.shape == (n_i, 2112):
                             handoff_in = send_buf
                         else:
@@ -689,12 +734,23 @@ class Prefill:
                             normed, res = model.norm(ph.ffn_reduce_scatter(partial, **kw), res)
                             ph.gather(normed, out=hidden_buf[cuts[i]], **kw)
                             value = None
+                            pair = None
+                            proj_full = None
+                        elif use_qkv_a2a:
+                            nxt_layer = model.layers[li + 1]
+                            nxt = nxt_layer.input_layernorm
+                            proj_full, res = ph.ffn_norm_qkv_a2a(
+                                partial, res, nxt.weight, nxt.variance_epsilon,
+                                *nxt_layer.self_attn._m31_sp_qkv_full, **kw,
+                            )
+                            pair = None
                         else:
                             nxt = model.layers[li + 1].input_layernorm
                             q, s, res = ph.ffn_norm_gather(
                                 partial, res, nxt.weight, nxt.variance_epsilon, **kw
                             )
                             pair = (q, s)
+                            proj_full = None
                         if _use_local_fc:
                             if li + 1 in captures:
                                 lane_taps.append(res)
