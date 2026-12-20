@@ -242,6 +242,9 @@ struct RotaryEmbeddingKernel {
               query.size(1) == positions.size(1) && (!key.has_value() || key.value().size(1) == positions.size(1)),
           "query, key and positions must have the same batch_size and seq_len");
     }
+    if (num_tokens == 0) {
+      return;
+    }
 
     // Make sure head_size is valid for query and key
     // hidden_size = num_heads * head_size
@@ -412,6 +415,9 @@ struct BF16RopeScaleStoreKernel {
     RuntimeCheck(
         rotary_dim.unwrap() > 0 && rotary_dim.unwrap() % 2 == 0 && rotary_dim.unwrap() <= head_dim.unwrap(),
         "Invalid rotary dimension");
+    if (tokens.unwrap() == 0) {
+      return;
+    }
     const int query_heads = query_width.unwrap() / head_dim.unwrap();
     const int threads = std::min(query_heads * static_cast<int>(rotary_dim.unwrap()) / 2, 512);
     auto launch = [&]<typename Index>() {
