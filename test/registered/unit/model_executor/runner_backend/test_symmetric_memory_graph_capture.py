@@ -17,6 +17,7 @@ from sglang.srt.model_executor.runner_backend import (
     tc_piecewise_cuda_graph_backend as piecewise,
 )
 from sglang.srt.model_executor.runner_backend_utils import symmetric_memory as symm
+from sglang.srt.runtime_context import get_resources
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -141,7 +142,14 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                                     module, "BreakableCUDAGraph", return_value=object()
                                 )
                             )
+                            # Both captures take the recapture flush flag.
+                            flush = object()
                             stack.enter_context(
+                                get_resources().override(
+                                    graph_pool_had_bcg_cleanup=flush
+                                )
+                            )
+                            capture_cls = stack.enter_context(
                                 mock.patch.object(
                                     module,
                                     "BreakableCUDAGraphCapture",
@@ -160,6 +168,14 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                             else None,
                         )
                     self.assertEqual(events.count("forward"), 4 if prime else 3)
+                    if module is breakable:
+                        self.assertEqual(
+                            [
+                                c.kwargs.get("flush_cache")
+                                for c in capture_cls.call_args_list
+                            ],
+                            [flush] * (2 if prime else 1),
+                        )
                     if prime:
                         expected = (["hook"] if with_hook else []) + [
                             "sync",

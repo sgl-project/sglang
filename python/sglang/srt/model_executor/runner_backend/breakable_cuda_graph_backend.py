@@ -227,6 +227,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                         pool=self._pool,
                         stream=self._capture_stream,
                         segment_capture=self._segment_capture,
+                        # As in _capture_body: the shape's first capture after warmup.
+                        flush_cache=get_resources().graph_pool_had_bcg_cleanup,
                     ),
                 ):
                     captured_fn()
