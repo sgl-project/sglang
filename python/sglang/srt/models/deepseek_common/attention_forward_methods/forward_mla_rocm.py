@@ -252,6 +252,13 @@ def _absorb_weight_bf16(w: torch.Tensor, w_scale) -> torch.Tensor:
     return w.to(torch.bfloat16) * w_scale
 
 
+def _absorb_v_weight_bf16(attn: DeepseekV2AttentionMLA) -> torch.Tensor:
+    """``w_vc`` in bf16: the copy post_load_weights dequantized when it kept one."""
+    if attn.w_vc_bf16 is not None:
+        return attn.w_vc_bf16
+    return _absorb_weight_bf16(attn.w_vc, attn.w_scale)
+
+
 def rocm_absorb_q_bmm(
     attn: DeepseekV2AttentionMLA,
     q_nope: torch.Tensor,
@@ -398,13 +405,13 @@ def rocm_absorb_v_bmm(
             else:
                 torch.bmm(
                     attn_output.to(torch.bfloat16).transpose(0, 1),
-                    _absorb_weight_bf16(attn.w_vc, attn.w_scale),
+                    _absorb_v_weight_bf16(attn),
                     out=_bmm_buf.transpose(0, 1),
                 )
         else:
             attn_bmm_output = torch.bmm(
                 attn_output.to(torch.bfloat16).transpose(0, 1),
-                _absorb_weight_bf16(attn.w_vc, attn.w_scale),
+                _absorb_v_weight_bf16(attn),
             )
 
     if _bmm_buf is not None:

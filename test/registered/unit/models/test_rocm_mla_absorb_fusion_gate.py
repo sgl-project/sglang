@@ -8,6 +8,10 @@ does not implement, and the wrong answer would look like a plausible one.
 
 The gfx95 caller carries one further term, ``not q_replicate_active``, which
 needs a ForwardBatch to evaluate and so is not part of that predicate.
+
+On gfx942 an FP8 ``w_vc`` reaches the V absorb's torch.bmm, which takes bf16.
+``post_load_weights`` dequantizes it once (``w_vc_bf16``); a reload writes into the
+same tensor, which CUDA graphs captured before the reload still read.
 """
 
 import unittest
@@ -18,6 +22,7 @@ import torch
 
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
 )
@@ -240,6 +245,118 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
         for table, expected in ((cos, torch.cos), (sin, torch.sin)):
             self.assertEqual(table.stride(), (rope.rotary_dim, 1))
             torch.testing.assert_close(table[position], expected(position * inv_freq))
+
+
+_HEADS, _NOPE, _V, _RANK = 2, 32, 32, 64
+
+
+def _fp8_kv_b_proj(seed):
+    """kv_b_proj as a per-tensor FP8 checkpoint stores it: e4m3fn, one scale for the
+    layer. post_load_weights turns it into e4m3fnuz where the platform's FP8 is."""
+    rows = _HEADS * (_NOPE + _V)
+    w = torch.randn(rows, _RANK, generator=torch.Generator().manual_seed(seed))
+    scale = w.abs().max() / 448.0
+    return (w / scale).to(torch.float8_e4m3fn), scale.view(1)
+
+
+def _unloaded_attn(weight, weight_scale=None):
+    kv_b_proj = SimpleNamespace(weight=weight, quant_method=None, scheme=None)
+    if weight_scale is not None:
+        kv_b_proj.weight_scale = weight_scale
+    return SimpleNamespace(
+        kv_b_proj=kv_b_proj,
+        o_proj=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
+        num_local_heads=_HEADS,
+        qk_nope_head_dim=_NOPE,
+        v_head_dim=_V,
+        w_kc=None,
+        w_vc=None,
+        w_scale=1.0,
+        w_vc_bf16=None,
+        w_scale_k=None,
+        w_scale_v=None,
+        use_deep_gemm_bmm=False,
+    )
+
+
+def _post_load(attn, gfx942=True, gfx95=False, is_hip=True):
+    model = SimpleNamespace(
+        config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]),
+        model=SimpleNamespace(
+            start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
+        ),
+        quant_config=None,
+    )
+    with mock.patch.multiple(
+        deepseek_weight_loader,
+        _is_gfx942_supported=gfx942,
+        _is_fp8_fnuz=gfx942,  # is_fp8_fnuz() is the gfx94x check
+        _use_aiter_gfx95=gfx95,
+        _is_hip=is_hip,
+    ):
+        deepseek_weight_loader.DeepseekV2WeightLoaderMixin.post_load_weights(model)
+
+
+def _v_absorb(attn, attn_output, *, piecewise):
+    kernel = SimpleNamespace(enable_amd_monokernel=False)
+    with mock.patch.multiple(
+        forward_mla_rocm,
+        _use_aiter_gfx95=False,
+        _use_gfx1250_absorb_bmm=False,
+        is_in_tc_piecewise_cuda_graph=lambda: piecewise,
+        get_exec=lambda: SimpleNamespace(kernel=kernel),
+    ):
+        return forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+
+
+class TestVAbsorbWeight(CustomTestCase):
+    def test_no_copy_where_torch_bmm_does_not_read_one(self):
+        """Only gfx942 keeps one. gfx95 with aiter runs an FP8 batched GEMM, gfx1250
+        its own absorb BMM and CUDA its own absorb, where a copy would only hold
+        memory; a bf16 kv_b_proj is its own bf16 w_vc."""
+        bf16 = (torch.randn(_HEADS * (_NOPE + _V), _RANK).bfloat16(),)
+        for kv_b_proj, platform in (
+            (_fp8_kv_b_proj(0), dict(gfx942=False, gfx95=True)),
+            # gfx1250, or gfx950 without aiter
+            (_fp8_kv_b_proj(0), dict(gfx942=False)),
+            (_fp8_kv_b_proj(0), dict(gfx942=False, is_hip=False)),
+            (bf16, dict()),
+        ):
+            attn = _unloaded_attn(*kv_b_proj)
+            _post_load(attn, **platform)
+            self.assertIsNone(attn.w_vc_bf16, platform)
+
+    def test_reload_rewrites_the_tensor_captured_graphs_read(self):
+        attn = _unloaded_attn(*_fp8_kv_b_proj(0))
+        _post_load(attn)
+        kept, before = attn.w_vc_bf16, attn.w_vc_bf16.clone()
+
+        attn.kv_b_proj.weight, attn.kv_b_proj.weight_scale = _fp8_kv_b_proj(1)
+        _post_load(attn)
+        self.assertIs(attn.w_vc_bf16, kept)
+        self.assertFalse(torch.equal(kept, before))
+        reloaded = forward_mla_rocm._absorb_weight_bf16(attn.w_vc, attn.w_scale)
+        self.assertTrue(torch.equal(kept, reloaded))
+
+    def test_absorb_reads_the_kept_weight_with_the_same_result(self):
+        attn = _unloaded_attn(*_fp8_kv_b_proj(0))
+        _post_load(attn)
+        self.assertEqual(attn.w_vc.dtype, torch.float8_e4m3fnuz)
+        kept = attn.w_vc_bf16
+        attn_output = torch.randn(3, _HEADS, _RANK).bfloat16()
+        for piecewise in (False, True):
+            with self.subTest(piecewise=piecewise):
+                attn.w_vc_bf16 = None
+                per_call = _v_absorb(attn, attn_output, piecewise=piecewise)
+                attn.w_vc_bf16 = kept
+                with mock.patch.object(
+                    forward_mla_rocm,
+                    "_absorb_weight_bf16",
+                    side_effect=AssertionError("dequantized w_vc again"),
+                ):
+                    out = _v_absorb(attn, attn_output, piecewise=piecewise)
+                self.assertEqual(out.shape, (3, _HEADS * _V))
+                self.assertTrue(torch.equal(out, per_call))
 
 
 if __name__ == "__main__":

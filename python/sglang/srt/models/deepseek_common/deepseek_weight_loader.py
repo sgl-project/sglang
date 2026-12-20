@@ -78,10 +78,11 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils import is_gfx942_supported, log_info_on_rank0
 from sglang.srt.utils.aiter import use_aiter_gfx95
 
 _use_aiter_gfx95 = use_aiter_gfx95()
+_is_gfx942_supported = is_gfx942_supported()
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
@@ -997,6 +998,16 @@ class DeepseekV2WeightLoaderMixin:
                     )
                     self_attn.w_vc = (
                         self_attn.w_vc.to(torch.bfloat16) * self_attn.w_scale
+                    )
+                # gfx942 absorbs V with torch.bmm, which needs bf16: keep the
+                # dequantized FP8 w_vc instead of rebuilding it on every call.
+                if (
+                    _is_gfx942_supported
+                    and self_attn.w_vc.dtype == torch.float8_e4m3fnuz
+                ):
+                    self_attn.w_vc_bf16 = bind_or_assign(
+                        self_attn.w_vc_bf16,
+                        self_attn.w_vc.to(torch.bfloat16) * self_attn.w_scale,
                     )
             else:
                 num_tiles_k = self_attn.qk_nope_head_dim // weight_block_size[1]

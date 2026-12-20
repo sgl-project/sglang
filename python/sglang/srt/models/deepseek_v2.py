@@ -2688,6 +2688,9 @@ class DeepseekV2AttentionMLA(
         self.w_kc = None
         self.w_vc = None
         self.w_scale = 1.0
+        # w_vc dequantized to bf16 for the gfx942 torch.bmm V absorb, kept by
+        # post_load_weights for a per-tensor FP8 w_vc there; None otherwise.
+        self.w_vc_bf16 = None
 
         # Full-head Q/absorb weights for --dcp-replicate-q-proj, gathered once
         # pre-CUDA-graph-capture by the model runner; None unless replicate is on.
