@@ -430,6 +430,37 @@ def cp_interleave_input_ids(input_ids: Any, forward_batch):
     return padded_input_ids.view(-1, get_parallel().attn_cp_size).T.flatten()
 
 
+def cp_gather_last_tokens(x: Any, forward_batch) -> Optional[Any]:
+    """``cp_gather_after_forward`` keeping only each request's last token (other
+    rows zero), for a logits step that reads nothing else; None when the strategy
+    cannot (the caller then gathers everything)."""
+    strategy = get_cp_strategy()
+    if (
+        not isinstance(strategy, InterleaveCPStrategy)
+        or forward_batch.extend_seq_lens_cpu is None
+    ):
+        return None
+    last, end = [], 0
+    for n in forward_batch.extend_seq_lens_cpu:
+        end += int(n)
+        last.append(end - 1)
+    items = x if isinstance(x, tuple) else (x,)
+    out = []
+    for item in items:
+        if item is None:
+            out.append(None)
+            continue
+        rows = strategy.gather_token_rows(item, forward_batch, last)
+        if rows is None:
+            return None
+        out.append(rows)
+    if not isinstance(x, tuple):
+        return out[0]
+    if len(out) == 2 and out[1] is None:
+        return out[0]
+    return tuple(out)
+
+
 def cp_gather_after_forward(x: Any, forward_batch, stream: Optional[Any] = None):
     """Gather CP hidden states at the model boundary when this batch is active."""
     assert is_cp_active(forward_batch)

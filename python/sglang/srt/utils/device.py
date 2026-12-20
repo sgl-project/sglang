@@ -644,6 +644,36 @@ def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.
     return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
 
 
+_SEARCHSORTED_MIN_AVG_RUN = 1024
+
+
+def repeat_by_counts(
+    values: torch.Tensor, counts: torch.Tensor, *, output_size: Optional[int] = None
+) -> torch.Tensor:
+    """``torch.repeat_interleave(values, counts, output_size=...)`` along dim 0."""
+    # XPU's tensor-repeats kernel writes each run serially (one request over a
+    # 32K prefill takes ~1.6 ms); a searchsorted over the run ends is
+    # parallel but has a fixed cost of a few more launches, so it only pays off
+    # for long runs (decode-sized runs stay ~6 us faster on repeat_interleave).
+    if values.device.type != "xpu" or counts.numel() == 0:
+        return torch.repeat_interleave(values, counts, output_size=output_size)
+    if output_size is None:
+        output_size = int(counts.sum())
+    if output_size < _SEARCHSORTED_MIN_AVG_RUN * counts.numel():
+        return torch.repeat_interleave(values, counts, output_size=output_size)
+    return _repeat_by_counts_searchsorted(values, counts, output_size=output_size)
+
+
+def _repeat_by_counts_searchsorted(
+    values: torch.Tensor, counts: torch.Tensor, *, output_size: Optional[int]
+) -> torch.Tensor:
+    ends = torch.cumsum(counts.to(torch.int64), 0)
+    if output_size is None:
+        output_size = int(ends[-1]) if ends.numel() else 0
+    rows = torch.arange(output_size, device=values.device, dtype=torch.int64)
+    return values[torch.searchsorted(ends, rows, right=True)]
+
+
 def rows_where(mask: torch.Tensor, count: int) -> torch.Tensor:
     """The indices of the 1-D ``mask``'s True entries, ascending. The caller knows
     their ``count`` on the host, so unlike ``nonzero`` this never syncs."""

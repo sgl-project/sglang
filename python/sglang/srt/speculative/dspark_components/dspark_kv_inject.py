@@ -2,6 +2,7 @@ from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.dispatch import on_triton_device
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -346,7 +347,7 @@ class TargetHiddenKvInjector:
                 final_pos=final_pos,
             )
         elif (
-            cache_loc.is_cuda
+            on_triton_device(cache_loc)
             and cache_loc.is_contiguous()
             and commit_lens is not None
             and cache_loc_2d is not None

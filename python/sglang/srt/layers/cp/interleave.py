@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import get_device_module
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -288,6 +289,39 @@ class InterleaveCPStrategy(ContextParallelStrategy):
     ) -> Any:
         return self._gather_interleaved_tensor(x, forward_batch)
 
+    def gather_token_rows(self, x: Any, forward_batch, token_indices) -> Optional[Any]:
+        """``gather_hidden_states(x)`` with only the rows at ``token_indices``
+        (original token order) filled and every other row zero, or None when the
+        shards are uneven (then the caller gathers everything).
+
+        Equal shards hold token t at row t // cp of rank t % cp: the owning rank
+        writes its rows into a [len(token_indices), ...] buffer and a sum over the
+        CP group replaces the all-gather of the whole sequence."""
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if metadata is None or metadata.gather_index is not None:
+            return None
+        total = int(metadata.total_seq_lens)
+        rows = max(metadata.per_rank_actual_token)
+        if total != self.cp_size * rows or any(
+            int(n) != rows for n in metadata.per_rank_actual_token
+        ):
+            return None
+        picks = [
+            (i, t // self.cp_size)
+            for i, t in enumerate(token_indices)
+            if t % self.cp_size == self.cp_rank
+        ]
+        part = x.new_zeros((len(token_indices), *x.shape[1:]))
+        if picks:
+            dst, src = zip(*picks)
+            part[torch.tensor(dst, device=x.device)] = x[
+                torch.tensor(src, device=x.device)
+            ]
+        part = get_parallel().attn_cp_group.all_reduce(part)
+        out = x.new_zeros((total, *x.shape[1:]))
+        out[torch.tensor(list(token_indices), device=x.device)] = part
+        return out
+
     def _gather_interleaved_tensor(self, x: Any, forward_batch) -> Any:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
         if metadata is None:
@@ -359,7 +393,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def materialize_full_indexer_k_cache(self, key: Any, forward_batch) -> Any:
         return self.gather_kv_cache(
-            key.contiguous(), forward_batch, torch.cuda.current_stream()
+            key.contiguous(), forward_batch, get_device_module().current_stream()
         )
 
     def run_attention(
@@ -382,7 +416,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         # Pack → gather in raw bytes to avoid dtype issues with FP8
         kv = torch.cat((k, k_rope), dim=-1).view(torch.uint8)
         kv = self.gather_kv_cache(
-            kv.contiguous(), forward_batch, torch.cuda.current_stream()
+            kv.contiguous(), forward_batch, get_device_module().current_stream()
         ).view(kv_dtype)
         return kv.split((kv_lora_rank, qk_rope_head_dim), dim=-1)
 
@@ -408,7 +442,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         kv_lora_rank = k_nope.shape[-1]
         latent_cache = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)
         full_latent = self.gather_kv_cache(
-            latent_cache.contiguous(), forward_batch, torch.cuda.current_stream()
+            latent_cache.contiguous(),
+            forward_batch,
+            get_device_module().current_stream(),
         )
         k_nope = full_latent[..., :kv_lora_rank].unsqueeze(1)
         k_rope = full_latent[..., kv_lora_rank:].unsqueeze(1)

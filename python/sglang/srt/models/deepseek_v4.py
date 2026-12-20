@@ -86,6 +86,7 @@ from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
+    cp_gather_last_tokens,
     cp_materialize_global_token_order,
     is_cp_active,
 )
@@ -132,6 +133,13 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     deepgemm_mxfp8_linear_input,
     deepgemm_pair_takes_flashinfer,
     zero_deepgemm_mxfp8_scale_rows,
+)
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
+    rmsnorm_mxfp8 as xpu_rmsnorm_mxfp8,
+)
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
+    takes_xpu_mxfp8_input,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
@@ -243,6 +251,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import get_device_module
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
@@ -258,6 +267,8 @@ class MhcOps(NamedTuple):
     mhc_pre: Optional[Callable[..., Any]]
     mhc_post: Optional[Callable[..., Any]]
     fused_hc_head: Optional[Callable[..., Any]]
+    mhc_pre_delayed: Optional[Callable[..., Any]]
+    mhc_fused_post_pre_delayed: Optional[Callable[..., Any]]
 
 
 @functools.cache
@@ -273,10 +284,12 @@ def get_mhc_ops() -> MhcOps:
     if _is_xpu:
         from sgl_kernel import (
             fused_hc_head,
-            hc_post,
             hc_split_sinkhorn,
             mhc_fused_post_pre,
+            mhc_fused_post_pre_delayed,
+            mhc_post,
             mhc_pre,
+            mhc_pre_delayed,
         )
 
         return MhcOps(
@@ -284,8 +297,10 @@ def get_mhc_ops() -> MhcOps:
             mhc_fused_post_pre=mhc_fused_post_pre,
             npu_hc_pre=None,
             mhc_pre=mhc_pre,
-            mhc_post=hc_post,
+            mhc_post=mhc_post,
             fused_hc_head=fused_hc_head,
+            mhc_pre_delayed=mhc_pre_delayed,
+            mhc_fused_post_pre_delayed=mhc_fused_post_pre_delayed,
         )
 
     from sglang.kernels.ops.layernorm.mhc import (
@@ -301,6 +316,8 @@ def get_mhc_ops() -> MhcOps:
         mhc_pre=None,
         mhc_post=None,
         fused_hc_head=None,
+        mhc_pre_delayed=None,
+        mhc_fused_post_pre_delayed=None,
     )
 
 
@@ -319,6 +336,16 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     block = quant_config.weight_block_size
     return block == [128, 128] or (
         block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled()
+    )
+
+
+def xpu_keeps_mxfp8_wo_a(quant_config: Optional[QuantizationConfig]) -> bool:
+    """XPU: a compressed-tensors checkpoint ships wo_a as fp8_e4m3 + UE8M0 block
+    scales; wo_a keeps them for a per-group scaled_mm instead of dequantizing."""
+    return (
+        _is_xpu
+        and quant_config is not None
+        and quant_config.get_name() == "compressed_tensors"
     )
 
 
@@ -606,6 +633,46 @@ def _apply_wo_a_bf16_matmul(
                 err,
             )
     return torch.einsum("tgd,grd->tgr", o, wo_a)
+
+
+def _apply_wo_a_xpu_mxfp8(
+    o: torch.Tensor,
+    weight: torch.Tensor,
+    scale_t: torch.Tensor,
+    o_lora_rank: int,
+    *,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    head_dim: int,
+    rope_dim: int,
+) -> torch.Tensor:
+    """Inverse RoPE + the MXFP8 wo_a absorb GEMM, one attention group at a time.
+
+    ``o`` [T, G, K] still carries the RoPE'd tails: one Triton launch rotates them
+    back and quantizes every group into contiguous operands."""
+    from sglang.kernels.ops.attention.dsv4.wo_a_xpu import (
+        inv_rope_mxfp8_quantize_grouped,
+    )
+
+    num_tokens, num_groups, hidden_size = o.shape
+    codes, scales = inv_rope_mxfp8_quantize_grouped(
+        o, freqs_cis, positions, head_dim=head_dim, rope_dim=rope_dim
+    )
+    grouped_weight = weight.view(num_groups, o_lora_rank, hidden_size)
+    output = torch.empty(
+        num_tokens, num_groups, o_lora_rank, device=o.device, dtype=torch.bfloat16
+    )
+    for group_index in range(num_groups):
+        # Written in place into the strided group slice; no extra copy kernel.
+        torch._scaled_mm(
+            codes[group_index],
+            grouped_weight[group_index].t(),
+            scales[group_index],
+            scale_t[group_index],
+            out_dtype=torch.bfloat16,
+            out=output[:, group_index, :],
+        )
+    return output
 
 
 def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
@@ -1096,7 +1163,15 @@ class MqaAttentionBase(nn.Module):
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(
             quant_config, wo_a_keeps_quant_config
         )
-        quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a
+        self.use_xpu_mxfp8_wo_a = (
+            not fp8
+            and wo_a_keeps_quant_config is not False
+            and xpu_keeps_mxfp8_wo_a(quant_config)
+        )
+        # XPU without a block-scaled scaled_mm: the MXFP8 scheme keeps a BF16
+        # copy (dequantized_weight) that the BF16 absorb GEMM reads.
+        self.wo_a_reads_dequantized = False
+        quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a or self.use_xpu_mxfp8_wo_a
         if wo_a_keeps_quant_config is None:
             keep_source_quant = (
                 quant_config is not None and quant_config.get_name() == "expert_pack"
@@ -1156,11 +1231,16 @@ class MqaAttentionBase(nn.Module):
             parallel_group="attn_tp",
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
         )
-        if quantize_wo_a:
-            assert hasattr(self.wo_a, "weight_scale_inv"), (
-                "FP8 quant_config must create weight_scale_inv"
-            )
-        if self.use_npu_arch35_mxfp8_wo_a:
+        xpu_bf16_wo_a = self.use_xpu_mxfp8_wo_a and isinstance(
+            self.wo_a.quant_method, UnquantizedLinearMethod
+        )
+        if quantize_wo_a and not xpu_bf16_wo_a:
+            assert hasattr(self.wo_a, "weight_scale_inv") or hasattr(
+                self.wo_a, "weight_scale"
+            ), "wo_a quant_config must create weight_scale_inv or weight_scale"
+        if self.use_xpu_mxfp8_wo_a:
+            self._resolve_xpu_wo_a(bf16=xpu_bf16_wo_a)
+        elif self.use_npu_arch35_mxfp8_wo_a:
             # Read by the NPU Ascend 950 MXFP8 weight processor to batch the
             # weight/scale per attention group for npu_transpose_quant_batchmatmul.
             self.wo_a._dsv4_npu_arch35_mxfp8_wo_a = True
@@ -1231,6 +1311,26 @@ class MqaAttentionBase(nn.Module):
         if _is_hip:
             _hip.init_mqa_layer(self, quant_config)
 
+    def _resolve_xpu_wo_a(self, *, bf16: bool) -> None:
+        """Which XPU absorb GEMM wo_a takes: the per-group MXFP8 scaled_mm, or the
+        BF16 one for a wo_a the checkpoint leaves unquantized or a device without
+        the block-scaled scaled_mm."""
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW8A8MXFp8,
+        )
+
+        if bf16:
+            self.use_xpu_mxfp8_wo_a = False
+            return
+        scheme = self.wo_a.scheme
+        if not isinstance(scheme, CompressedTensorsW8A8MXFp8):
+            raise ValueError(
+                "DeepSeek-V4 wo_a on XPU supports the compressed-tensors MXFP8 "
+                f"scheme or an unquantized wo_a, got {type(scheme).__name__}"
+            )
+        self.use_xpu_mxfp8_wo_a = scheme.use_native
+        self.wo_a_reads_dequantized = not scheme.use_native
+
     # Cached per instance, as `accepts_mxfp8_swizzled_input` caches: the mode
     # and its opt-out are read at the first forward and frozen after.
     @functools.cached_property
@@ -1260,6 +1360,10 @@ class MqaAttentionBase(nn.Module):
         if self.attn_tp_size == 1 or (
             self.is_dsv41 and getattr(attn_backend, "supports_unpadded_dsv41_q", False)
         ):
+            return self.n_local_heads
+
+        # sgl-kernel-xpu's sparse MLA prefill and decode run 8 heads per work-group.
+        if _is_xpu and self.n_local_heads % 8 == 0:
             return self.n_local_heads
 
         if get_platform().is_sm120:
@@ -1301,7 +1405,7 @@ class MqaAttentionBase(nn.Module):
                     meta.q_pad_buffer = buf
                 except (AttributeError, TypeError):
                     pass
-        if meta is not None and torch.cuda.is_current_stream_capturing():
+        if meta is not None and torch.get_device_module().is_current_stream_capturing():
             try:
                 meta.q_pad_captured = True
             except (AttributeError, TypeError):
@@ -1385,6 +1489,16 @@ class MqaAttentionBase(nn.Module):
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
+        if (
+            _is_xpu
+            and q.ndim == 2
+            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+            and q.stride(1) == 1
+            and takes_xpu_mxfp8_input(self.wq_b)
+        ):
+            return xpu_rmsnorm_mxfp8(
+                q, self.q_norm.weight, self.q_norm.variance_epsilon
+            )
         # A LoRA wrapper needs the BF16 input and quantizes inside its base layer.
         method = getattr(self.wq_b, "quant_method", None)
         if (
@@ -1867,6 +1981,11 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
+            if _is_xpu:
+                # One pass on XPU: RoPE the tail and write q_out (in place without q_out).
+                out = q if q_out is None else q_out
+                fused_q_norm_rope(q, out, None, self.freqs_cis, positions)
+                return out
             # TODO: enable zero-copy path to skip the extra no-rope copy overhead
             if (_is_cuda or _is_gfx95_supported) and q_out is not None:
                 fused_q_norm_rope(
@@ -2536,7 +2655,7 @@ class MQALayer(MqaAttentionBase):
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    get_device_module().current_stream(),
                 )
                 attn_backend.store_cache(
                     layer_id=self.layer_id,
@@ -2610,14 +2729,14 @@ class MQALayer(MqaAttentionBase):
                     kv = cp_materialize_global_token_order(
                         kv.contiguous(),
                         forward_batch,
-                        torch.cuda.current_stream(),
+                        get_device_module().current_stream(),
                     )
             elif use_cp and not self.is_dsv41:
                 kv = self._compute_kv_bf16(x_linear, positions, qkv_a=qkv_a)
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    get_device_module().current_stream(),
                 )
                 attn_backend.store_cache(
                     layer_id=self.layer_id,
@@ -2633,7 +2752,7 @@ class MQALayer(MqaAttentionBase):
                 kv = cp_materialize_global_token_order(
                     kv.contiguous(),
                     forward_batch,
-                    torch.cuda.current_stream(),
+                    get_device_module().current_stream(),
                 )
                 tail = attn_backend.forward_metadata.late_layer_tail
                 global_positions = (
@@ -2983,7 +3102,7 @@ class MQALayer(MqaAttentionBase):
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
             kv, k_rope = _materialize_cp_unified_fp8_kv(
-                kv, k_rope, forward_batch, torch.cuda.current_stream()
+                kv, k_rope, forward_batch, get_device_module().current_stream()
             )
 
         if self.use_mega_attention:
@@ -3155,8 +3274,12 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
-                # The fused path folds this in; it must not run twice.
+            elif (
+                inv_rope is None
+                and not (fuse_rope_wo_a or self.use_xpu_mxfp8_wo_a)
+                and not fuse_rope_quant
+            ):
+                # The fused paths fold this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
                     None,
@@ -3192,6 +3315,17 @@ class MQALayer(MqaAttentionBase):
                     perm_x1=(1, 0, 2),
                     perm_x2=(0, 1, 2),
                     perm_y=(1, 0, 2),
+                )
+            elif self.use_xpu_mxfp8_wo_a:
+                o = _apply_wo_a_xpu_mxfp8(
+                    o,
+                    self.wo_a.weight,
+                    self.wo_a_scale_t,
+                    self.o_lora_rank,
+                    freqs_cis=self.freqs_cis,
+                    positions=positions,
+                    head_dim=self.head_dim,
+                    rope_dim=self.qk_rope_head_dim,
                 )
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,
@@ -3236,7 +3370,11 @@ class MQALayer(MqaAttentionBase):
                     recipe=recipe,
                 )
             else:
-                wo_a_weight = getattr(self.wo_a, "weight", None)
+                wo_a_weight = (
+                    self.wo_a.dequantized_weight
+                    if self.wo_a_reads_dequantized
+                    else getattr(self.wo_a, "weight", None)
+                )
                 if wo_a_weight is not None:
                     if (
                         _NPU_BF16_WO_A_GEMM
@@ -5046,6 +5184,36 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
     return quantization_config.get("quant_method") == "quark"
 
 
+def _cp_logits_read_last_tokens_only(forward_batch, *, has_aux: bool) -> bool:
+    """DeepSeek-V4.1 XPU prefill CP whose logits step reads only each request's last token."""
+    from sglang.srt.models.deepseek_common import dsv41_xpu
+
+    return (
+        dsv41_xpu.cp_enabled()
+        and not has_aux
+        and not forward_batch.return_logprob
+        and (
+            forward_batch.capture_hidden_mode is None
+            or not forward_batch.capture_hidden_mode.need_capture()
+        )
+        and forward_batch.spec_info is None
+    )
+
+
+def _cp_gather_last_tokens(hidden_states, forward_batch):
+    """(hidden, pre_hc_head) with only the last token of each request gathered
+    (other rows zero); None when the CP strategy cannot."""
+    hidden, pre_hc_head = hidden_states
+    hidden = cp_gather_last_tokens(hidden, forward_batch)
+    if hidden is None:
+        return None
+    if pre_hc_head is not None:
+        pre_hc_head = cp_gather_last_tokens(pre_hc_head, forward_batch)
+        if pre_hc_head is None:
+            return None
+    return hidden, pre_hc_head
+
+
 def _is_mxfp_checkpoint(config: DeepSeekV4Config) -> bool:
     quant = getattr(config, "quantization_config", None) or {}
     method = quant.get("quant_method")
@@ -5103,11 +5271,21 @@ class DeepseekV4ForCausalLM(
             install_aiter_intree_tune()
             if envs.SGLANG_DSV4_DENSE_MXSCALE.get():
                 set_dense_mxscale(True)
+        if _is_xpu:
+            from sglang.srt.models.deepseek_common import dsv41_xpu
+
+            dsv41_xpu.configure(
+                hf_config=config, enable_prefill_cp=is_dsa_enable_prefill_cp()
+            )
         self.config = config
         self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
+        # Read by the LoRA manager: a quantized wo_a takes no adapter.
+        self.use_xpu_mxfp8_wo_a = not self.wo_a_fp8 and xpu_keeps_mxfp8_wo_a(
+            quant_config
+        )
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
@@ -5431,9 +5609,16 @@ class DeepseekV4ForCausalLM(
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
-            stream = torch.cuda.current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
+            stream = torch.get_device_module().current_stream()
+            last_only = None
+            if tail is None and _cp_logits_read_last_tokens_only(
+                forward_batch, has_aux=aux_hidden_states is not None
+            ):
+                last_only = _cp_gather_last_tokens(hidden_states, forward_batch)
+            hidden_states = (
+                last_only
+                if last_only is not None
+                else cp_gather_after_forward(hidden_states, forward_batch, stream)
             )
             if aux_hidden_states is not None:
                 aux_hidden_states = cp_gather_after_forward(
@@ -5562,9 +5747,36 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
+    def _setup_xpu_mxfp8_wo_a_scales(self, is_nextn: bool) -> None:
+        """Pre-transpose MXFP8 wo_a scales for the per-group XPU GEMM."""
+        if is_nextn:
+            layers = [self.model.decoder]
+        else:
+            layers = [
+                self.model.layers[layer_id]
+                for layer_id in range(self.model.start_layer, self.model.end_layer)
+            ]
+        for layer in layers:
+            attn = layer.self_attn
+            if not attn.use_xpu_mxfp8_wo_a:
+                continue
+            num_groups = attn.n_local_groups
+            o_lora_rank = attn.o_lora_rank
+            hidden_size = attn.wo_a.weight.shape[1]
+            scale = attn.wo_a.weight_scale.data
+            if scale.dtype != torch.float8_e8m0fnu:
+                scale = scale.view(torch.float8_e8m0fnu)
+            attn.wo_a_scale_t = (
+                scale.view(num_groups, o_lora_rank, hidden_size // 32)
+                .transpose(1, 2)
+                .contiguous()
+            )
+
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
+        elif _is_xpu:
+            self._setup_xpu_mxfp8_wo_a_scales(is_nextn)
 
         for module in self.modules():
             if isinstance(module, MQALayer):
@@ -5785,6 +5997,7 @@ class DeepseekV4ForCausalLM(
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
                     )
+                    # Not on XPU: its CT MXFP4 MoE scheme registers w13/w2_weight_packed.
                     if _is_npu:
                         name = name.replace("weight_packed", "weight")
 
@@ -6137,6 +6350,9 @@ def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     assert weight.dtype == torch.float8_e4m3fn, (
         f"expected fp8_e4m3fn, got {weight.dtype}"
     )
+    if scale.dtype == torch.uint8:
+        # compressed-tensors MXFP8 stores the UE8M0 exponents as raw bytes.
+        scale = scale.view(torch.float8_e8m0fnu)
     assert scale.dtype in (
         torch.float8_e8m0fnu,
         torch.float32,
@@ -6270,6 +6486,9 @@ def _prepare_deepseek_v4_weights(
 
     if quant_config is not None and quant_config.get_name() == "expert_pack":
         logger.info("Keep Expert Pack GGUF weights on the streaming load path")
+        return weights
+    if xpu_keeps_mxfp8_wo_a(quant_config):
+        logger.info("Keep the MXFP8 wo_a weights on the streaming load path")
         return weights
     if quant_config is not None and quant_config.get_name() == "quark":
         weights = _rename_quark_fp8_block_scales(weights)

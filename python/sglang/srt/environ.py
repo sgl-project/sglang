@@ -2375,6 +2375,7 @@ class Envs:
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
     # FlashMLA's 2026.09.30 kernels) or "auto" (v41 on SM100, v4 elsewhere).
+    # Unset on XPU with DeepSeek-V4.1: auto (v41_new when the build reads it).
     SGLANG_DSV4_KV_LAYOUT = EnvStr("v4")
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
@@ -2447,8 +2448,8 @@ class Envs:
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
     # bf16 logits vary with the tile's row count, so picks near the selection
-    # floor can differ there.
-    SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
+    # floor can differ there. Unset: on for DeepSeek-V4.1 on XPU, off elsewhere.
+    SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(None)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.

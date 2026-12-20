@@ -49,7 +49,10 @@ from sglang.srt.arg_groups.engram_config import (
     cols_per_rank,
 )
 from sglang.srt.configs.model_config import _quant_config_to_dict
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
 )
@@ -81,6 +84,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -89,6 +93,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils.device import repeat_by_counts
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +125,12 @@ def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
     exps = raw.to(torch.int32)
     # E == 0 is 2**-127, a subnormal, not what zero exponent bits bitcast to.
     return (exps << 23).view(torch.float32).masked_fill(exps == 0, 2.0**-127)
+
+
+def _gather_gate_kernels(t: torch.Tensor) -> bool:
+    """Where the device-table gather and the gate run their Triton kernels: also
+    on XPU. The hash kernels stay behind _cuda_kernels."""
+    return _cuda_kernels(t) or t.is_xpu
 
 
 def _is_prime(n: int) -> bool:
@@ -436,7 +447,7 @@ class EngramHasher(nn.Module):
             lens = forward_batch.extend_seq_lens.to(torch.int64)
             starts = forward_batch.extend_start_loc.to(torch.int64)
             lens_cpu = forward_batch.extend_seq_lens_cpu
-            row = torch.repeat_interleave(
+            row = repeat_by_counts(
                 torch.arange(bs, device=device),
                 lens,
                 # The host total skips the device sum's sync.
@@ -1442,6 +1453,13 @@ class EngramEmbedding(nn.Module):
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
         self.rows = row_end - self.row_start
+        # The hash columns whose rows this rank holds, when shard_range split on
+        # column boundaries; None for the equal-row split.
+        self.column_shard: Optional[tuple[int, int]] = None
+        n_cols = len(column_bounds) - 1
+        if n_cols % self.tp_size == 0:
+            per_rank = n_cols // self.tp_size
+            self.column_shard = (tp_rank * per_rank, (tp_rank + 1) * per_rank)
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
@@ -1643,6 +1661,8 @@ class EngramEmbedding(nn.Module):
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
             start = parallel.attn_cp_rank * local_rows
+            if self._cp_column_a2a(all_indices):
+                return self._cp_column_lookup(all_indices, local_rows)
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
@@ -1683,10 +1703,66 @@ class EngramEmbedding(nn.Module):
         per-rank host shards zero unowned rows and the all-reduce reassembles."""
         if indices.shape[0] == 0:
             return self.new_rows(indices)
+        if self._gathers_columns(indices):
+            return self._column_lookup(indices)
         values = self._owned_rows(indices)
         if self.tp_size > 1:
             values = self._reduce_owned_rows(values)
         return values
+
+    def _gathers_columns(self, indices: torch.Tensor) -> bool:
+        """XPU with a column-aligned device shard: look up only this rank's hash
+        columns and all-gather them, half the traffic of zero-fill + all-reduce."""
+        return (
+            indices.is_xpu
+            and self.tp_size > 1
+            and self.column_shard is not None
+            and self.host_table is None
+            and self.npu_host_table is None
+            and self.peer is None
+            and indices.dim() == 2
+        )
+
+    def _cp_column_a2a(self, all_indices: torch.Tensor) -> bool:
+        """XPU prefill CP over the whole TP group with column-sharded tables: each
+        rank needs only its own tokens' rows, so an all-to-all replaces the column
+        all-gather of every token."""
+        parallel = get_parallel()
+        return (
+            dsv41_xpu.cp_enabled()
+            and self._gathers_columns(all_indices)
+            and parallel.attn_cp_size == self.tp_size
+            and parallel.attn_cp_rank == parallel.tp_rank
+        )
+
+    def _cp_column_lookup(
+        self, all_indices: torch.Tensor, local_rows: int
+    ) -> torch.Tensor:
+        """[cp * L, n_cols] ids (rank-major, as gathered) -> this rank's [L, n_cols,
+        dim]: look up this rank's columns for every token, send rank d the rows of
+        rank d's tokens, and concatenate the received column blocks in rank order,
+        which is the column order of the all-gather it replaces."""
+        start, end = self.column_shard
+        local = self._owned_rows(all_indices[:, start:end]).contiguous()
+        world = self.tp_size
+        received = torch.empty_like(local)
+        torch.distributed.all_to_all_single(
+            received, local, group=get_parallel().tp_group.device_group
+        )
+        cols = end - start
+        return (
+            received.view(world, local_rows, cols, -1)
+            .transpose(0, 1)
+            .reshape(local_rows, world * cols, -1)
+        )
+
+    def _column_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        """[T, n_cols] ids -> [T, n_cols, dim]. Every id of this rank's columns
+        lies in its row shard, so nothing is zero-filled; a -0.0 row value stays
+        -0.0, where the all-reduce sum would make it +0.0."""
+        start, end = self.column_shard
+        local = self._owned_rows(indices[:, start:end])
+        return tensor_model_parallel_all_gather(local, dim=1)
 
     def _reduce_owned_rows(self, values: torch.Tensor) -> torch.Tensor:
         if _is_hip and values.is_cuda:
@@ -1709,7 +1785,7 @@ class EngramEmbedding(nn.Module):
             return self.new_rows(indices).zero_()
         if self.npu_host_table is not None:
             return self.npu_host_table.lookup(indices, self.row_start)
-        if self.host_table is None and not _cuda_kernels(indices):
+        if self.host_table is None and not _gather_gate_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
             local = local.masked_fill(~owned, 0)
@@ -1899,7 +1975,7 @@ def engram_gate(
     # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
     if (
         gate_basis is None
-        and _cuda_kernels(x)
+        and _gather_gate_kernels(x)
         and x.ndim == 3
         and x.dtype == kv.dtype
         and x.dtype in (torch.bfloat16, torch.float32)

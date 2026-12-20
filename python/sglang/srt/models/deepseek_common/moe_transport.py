@@ -33,15 +33,17 @@ from sglang.srt.layers.moe import (
     get_moe_ascend_ops_config,
     should_use_dp_reduce_scatterv,
 )
+from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     gather_routed_mxfp8,
     gather_routed_mxfp8_varlen,
     routed_mxfp8_gather_applies,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_hip, is_xpu
 
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 
 
@@ -104,6 +106,43 @@ def _attn_tp_all_gather_chunks(
             for i, rows in enumerate(chunk_rows)
         ]
     )
+
+
+def _xpu_cp_reduce_scatters(parallel, rows: int) -> bool:
+    """DeepSeek-V4.1 XPU prefill CP over the whole TP group: CP and TP rank order
+    coincide, so this rank's shard is exactly its reduce-scatter chunk."""
+    cp_size = parallel.attn_cp_size
+    return (
+        dsv41_xpu.cp_enabled()
+        and parallel.tp_size == cp_size
+        and parallel.tp_group.world_size == cp_size
+        and parallel.tp_rank == parallel.attn_cp_rank
+        and rows > 0
+        and rows % cp_size == 0
+    )
+
+
+def cp_reduce_to_local_shard(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Sum the rank-major MoE output over TP and keep this CP rank's shard."""
+    parallel = get_parallel()
+    cp_size, cp_rank = parallel.attn_cp_size, parallel.attn_cp_rank
+    if not _xpu_cp_reduce_scatters(parallel, hidden_states.shape[0]):
+        hidden_states = parallel.tp_group.all_reduce(hidden_states)
+        return hidden_states.tensor_split(cp_size)[cp_rank].contiguous()
+    local = hidden_states.new_empty(
+        (hidden_states.shape[0] // cp_size, *hidden_states.shape[1:])
+    )
+    hidden_states = hidden_states.contiguous()
+    from sgl_kernel import ccl
+
+    # The push reduce-scatter does not wait on the host for the whole MoE, as
+    # oneCCL's large one does (draining the queue once per layer).
+    group = parallel.tp_group.device_group
+    if ccl.uses_push_reduce_scatter(local, hidden_states, group):
+        ccl.reduce_scatter(local, hidden_states, group)
+    else:
+        parallel.tp_group.reduce_scatter_tensor(local, hidden_states)
+    return local
 
 
 class MoeRowTransport(ComputeTransport):
@@ -270,6 +309,8 @@ class MoeRowTransport(ComputeTransport):
                         local, hidden_states.contiguous()
                     )
                     hidden_states = local
+                elif _is_xpu:
+                    hidden_states = cp_reduce_to_local_shard(hidden_states)
                 else:
                     hidden_states = parallel.tp_group.all_reduce(hidden_states)
                     hidden_states = hidden_states.tensor_split(cp_size)[

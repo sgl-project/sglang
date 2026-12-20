@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple, TypeVar
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Protocol, Tuple, TypeVar
 
 import msgspec
 import torch
@@ -49,21 +49,101 @@ class RowShard(msgspec.Struct, frozen=True, kw_only=True):
     # The score kernel groups 128 // heads consecutive rows into one MMA tile;
     # aligned shares keep every tile's row set the same as unsharded.
     row_align: int
+    # Causal rows read longer contexts the later they are, so a contiguous share
+    # leaves the last rank the most work. With zigzag the rows are cut into
+    # 2 * world chunks and rank r scores chunks r and 2 * world - 1 - r.
+    zigzag: bool = False
+
+    def _chunk_rows(self, num_rows: int) -> int:
+        return ceil_align(ceil_div(num_rows, 2 * self.world), self.row_align)
 
     def rows_per_rank(self, num_rows: int) -> int:
+        if self.zigzag:
+            return 2 * self._chunk_rows(num_rows)
         return ceil_align(ceil_div(num_rows, self.world), self.row_align)
 
     def local_rows(self, num_rows: int) -> slice:
+        assert not self.zigzag, "a zigzag share is two row ranges: use local_segments"
         per = self.rows_per_rank(num_rows)
         start = min(self.rank * per, num_rows)
         return slice(start, min(start + per, num_rows))
+
+    def local_segments(self, num_rows: int) -> List[Tuple[slice, int]]:
+        """``(rows, buffer offset)`` of each row range of this rank's share."""
+        if not self.zigzag:
+            return [(self.local_rows(num_rows), 0)]
+        chunk = self._chunk_rows(num_rows)
+        segments = []
+        for slot, index in enumerate((self.rank, 2 * self.world - 1 - self.rank)):
+            start = min(index * chunk, num_rows)
+            segments.append((slice(start, min(start + chunk, num_rows)), slot * chunk))
+        return segments
 
     def gather(self, local: torch.Tensor, num_rows: int) -> torch.Tensor:
         """``[num_rows, ...]`` from every rank's ``[rows_per_rank, ...]`` share;
         the last share's padding rows fall past ``num_rows`` and are dropped."""
         gathered = local.new_empty((self.world * local.shape[0], *local.shape[1:]))
         self.group.all_gather_into_tensor(gathered, local.contiguous())
-        return gathered[:num_rows]
+        if not self.zigzag:
+            return gathered[:num_rows]
+        # Rank-major [world, 2 slots, chunk] back to chunk order: chunk i < world
+        # is rank i's first slot, chunk world + k is rank world - 1 - k's second.
+        world = self.world
+        slots = gathered.view(world, 2, -1, *local.shape[1:])
+        chunks = [slots[r, 0] for r in range(world)]
+        chunks += [slots[world - 1 - k, 1] for k in range(world)]
+        return torch.cat(chunks)[:num_rows]
+
+
+def shard_row_buffers(
+    shard: Optional[RowShard], num_rows: int, outputs: List[Optional[torch.Tensor]]
+) -> List[Optional[torch.Tensor]]:
+    """What a backend writes its rows into: the outputs themselves without a
+    shard, else a ``-1`` filled ``[rows_per_rank, ...]`` buffer per output."""
+    if shard is None:
+        return outputs
+    per = shard.rows_per_rank(num_rows)
+    return [
+        None if out is None else out.new_full((per, *out.shape[1:]), -1)
+        for out in outputs
+    ]
+
+
+def gather_row_buffers(
+    shard: Optional[RowShard],
+    num_rows: int,
+    outputs: List[Optional[torch.Tensor]],
+    buffers: List[Optional[torch.Tensor]],
+) -> None:
+    """Every rank's ``shard_row_buffers`` rows into ``outputs[:num_rows]``."""
+    if shard is None:
+        return
+    for out, buf in zip(outputs, buffers):
+        if out is not None:
+            out[:num_rows].copy_(shard.gather(buf, num_rows))
+
+
+def segment_row_runs(
+    rows_per_request: List[int], segments: List[Tuple[slice, int]]
+) -> Iterator[Tuple[slice, int, int, int]]:
+    """``(rows, buffer offset, start, end)`` for each request's run of rows inside
+    each of a share's row ranges (``RowShard.local_segments``)."""
+    for rows, offset in segments:
+        for _, start, end in request_row_segments(rows_per_request, rows):
+            yield rows, offset, start, end
+
+
+def request_row_segments(
+    rows_per_request: List[int], rows: slice
+) -> Iterator[Tuple[int, int, int]]:
+    """``(request, start, end)`` for each request's run of rows inside ``rows``
+    (a step-1 slice of the flattened rows), in row order."""
+    start = 0
+    for request, count in enumerate(rows_per_request):
+        lo, hi = max(start, rows.start), min(start + count, rows.stop)
+        if lo < hi:
+            yield request, lo, hi
+        start += count
 
 
 class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):

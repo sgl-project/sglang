@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -37,7 +38,12 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     _tbo_gather_moe_input,
     _tbo_run_moe,
     _tbo_wait_moe_output,
+    cp_reduce_to_local_shard,
     shared_expert_runs_locally,
+)
+from sglang.srt.models.deepseek_common.xpu_cp_moe import (
+    run_xpu_cp_prequant_moe,
+    xpu_cp_prequant_moe_enabled,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE, AttnOutput
@@ -363,6 +369,19 @@ class NonCudaDecoderMixin:
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
+        if (
+            self.config.model_type == "deepseek_v41"
+            and is_cp_active(forward_batch)
+            and xpu_cp_prequant_moe_enabled(self.mlp)
+        ):
+            output = run_xpu_cp_prequant_moe(
+                self.mlp,
+                hidden_states,
+                forward_batch,
+                reduce_to_local=cp_reduce_to_local_shard,
+            )
+            if output is not None:
+                return output
         prepared = MoeRowTransport(
             self.mlp,
             hidden_states,

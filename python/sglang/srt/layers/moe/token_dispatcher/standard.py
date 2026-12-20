@@ -30,7 +30,9 @@ from sglang.srt.layers.moe.utils import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
-from sglang.srt.utils.device import get_device, is_hip
+from sglang.srt.utils.device import get_device, is_hip, is_xpu
+
+_is_xpu = is_xpu()
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
 _MASK_DP_PAD_TOPK_HIP = is_hip() and _envs.SGLANG_HIP_DP_MASK_PAD_TOPK.get()
@@ -98,11 +100,15 @@ def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
     """Map global expert ids while preserving the ``-1`` drop sentinel."""
-    return torch.where(
-        topk_ids < 0,
-        -1,
-        local_expert_mapping[topk_ids.clamp_min(0)],
-    )
+    if not _is_xpu:
+        return torch.where(
+            topk_ids < 0,
+            -1,
+            local_expert_mapping[topk_ids.clamp_min(0)],
+        )
+    from sglang.kernels.ops.moe.xpu_routing_fused import map_local_experts_xpu
+
+    return map_local_experts_xpu(topk_ids, local_expert_mapping)
 
 
 def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:

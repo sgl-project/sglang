@@ -22,12 +22,12 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     fp4_index_logits_decode,
     fp4_index_logits_paged,
 )
-from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils import is_xpu
+from sglang.srt.utils.device import async_h2d, repeat_by_counts
 
 from .types import DecodeInputs, PrefillInputs, RowShard
 
@@ -40,6 +40,13 @@ if TYPE_CHECKING:
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
 _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+# fp32 logits per XPU chunk; matches the DeepGEMM budget above.
+_XPU_SCORE_BUDGET_BYTES = 2 << 30
+
+
+def xpu_score_rows_per_chunk(max_len: int) -> int:
+    """Query rows per XPU fp32 logits chunk of width ``max_len``."""
+    return max(1, _XPU_SCORE_BUDGET_BYTES // max(max_len * 4, 1))
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
@@ -172,6 +179,13 @@ def index_q_and_weights(
     ``indexer.head_weights_raw(x)`` when the caller already projected it."""
     rows, heads = x.shape[0], indexer.n_local_heads
     q, _ = indexer.wq_b(q_lora)
+    if is_xpu():
+        from sgl_kernel import index_q_rope_pack_weights as index_q_rope_pack_weights
+    else:
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
+            index_q_rope_pack_weights,
+        )
+
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
@@ -226,7 +240,7 @@ def prefill_k_slots(
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     lens = async_h2d(lens_per_request, dtype=torch.int64, device=device)
     starts_dev = async_h2d(starts, dtype=torch.int64, device=device)
-    request = torch.repeat_interleave(
+    request = repeat_by_counts(
         torch.arange(len(lens_per_request), device=device), lens, output_size=columns
     )
     position = torch.arange(columns, device=device) - starts_dev[request]
@@ -262,9 +276,9 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     starts_dev = async_h2d(starts, dtype=torch.int32, device=device)
     return PrefillIndexPlan(
-        request_starts=torch.repeat_interleave(
+        request_starts=repeat_by_counts(
             starts_dev,
-            inputs.rows_per_request_device.to(torch.int64),
+            inputs.rows_per_request_device,
             output_size=num_tokens,
         ),
         lens_per_request=lens_per_request,
@@ -420,7 +434,7 @@ def prefill_requests(
             repeats = async_h2d(
                 inputs.rows_per_request, dtype=torch.int32, device=pos.device
             )
-        req = torch.repeat_interleave(
+        req = repeat_by_counts(
             inputs.req_pool_indices, repeats, output_size=pos.numel()
         )
     assert inputs.seq_lens_cpu is not None

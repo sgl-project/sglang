@@ -52,7 +52,9 @@ class MetadataGlueGraph:
     def __init__(self, device, strict: bool = False):
         self.device = device
         self.strict = strict
-        self.disabled = False
+        # The capture below uses the torch.cuda graph and stream APIs; XPU
+        # prepares the metadata eagerly.
+        self.disabled = torch.device(device).type == "xpu"
         # Since the first warm-up: prep steps served by a graph replay, and steps
         # that ran eagerly after it (capture failure, disabled, or never routed here).
         self.replays = 0

@@ -201,8 +201,15 @@ def fused_q_norm_rope(
     head_dim = q_input.shape[-1]
     rope_dim = freqs_real.shape[-1]
     if _is_xpu:
-        assert eps is not None
-        fused_q_norm_rope_xpu(q_input, q_output, freqs_real, positions, eps)
+        # eps=None is the V4.1 query path (RoPE only); q_output may then alias q_input.
+        fused_q_norm_rope_xpu(
+            q_input,
+            q_output,
+            freqs_real,
+            positions,
+            0.0 if eps is None else eps,
+            apply_norm=eps is not None,
+        )
     else:
         module = _jit_main_q_norm_rope_module(
             q_input.dtype, head_dim, rope_dim, eps is not None
@@ -312,10 +319,24 @@ def fused_k_norm_rope_flashmla(
     head_dim = kv.shape[-1]
     rope_dim = freqs_real.shape[-1]
     if _is_xpu:
-        assert layout is KVLayout.V4, "the V4.1 KV layouts are CUDA (sm100) only"
+        assert layout in (
+            KVLayout.V4,
+            KVLayout.V41,
+            KVLayout.V41_NEW,
+        ), f"the {layout.value} KV layout is not supported on XPU"
         assert q is None, "the XPU K kernel does not rope q"
+        # V41_NEW is chosen only when flash_mla_features().v41_new_cache, i.e. on
+        # a build whose fused_k_norm_rope_flashmla writes that layout.
         fused_k_norm_rope_flashmla_xpu(
-            kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps, page_size
+            kv,
+            kv_weight,
+            freqs_real,
+            positions,
+            out_loc,
+            kvcache,
+            eps,
+            page_size,
+            layout.value,
         )
     elif q is not None:
         assert _is_hip, "only the ROCm K launch ropes q"
