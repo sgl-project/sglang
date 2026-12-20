@@ -161,6 +161,8 @@ def sample_autobench_requests(
     num_requests: int,
     tokenizer: Optional[PreTrainedTokenizerBase],
     fixed_output_len: Optional[int] = None,
+    *,
+    encode_messages_for_generate: bool = False,
 ) -> list[DatasetRow]:
     dataset = []
     with Path(dataset_path).open(encoding="utf-8") as file:
@@ -172,6 +174,18 @@ def sample_autobench_requests(
             try:
                 row = json.loads(line)
                 prompt, prompt_kind = _normalize_prompt(row)
+                if encode_messages_for_generate and prompt_kind == "messages":
+                    if tokenizer is None:
+                        raise ValueError("Autobench messages require a tokenizer")
+                    # The native /generate endpoint accepts text or token IDs,
+                    # not OpenAI-style message dictionaries.
+                    prompt = tokenizer.apply_chat_template(
+                        prompt,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        return_dict=False,
+                    )
+                    prompt_kind = "token_ids"
                 prompt_len, text_prompt_len, vision_prompt_len = _prompt_lengths(
                     row, prompt, prompt_kind, tokenizer
                 )
@@ -232,6 +246,7 @@ class AutoBenchmarkDataset(BaseDataset):
             self.num_requests,
             tokenizer,
             self.fixed_output_len,
+            encode_messages_for_generate=True,
         )
 
 
