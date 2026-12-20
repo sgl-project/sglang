@@ -251,7 +251,7 @@ class RequestStage:
 
     DECODE_QUICK_FINISH = RequestStageConfig(
         "quick_finish",
-        level=1,
+        level=3,
         metrics_is_observed=True,
     )
 
