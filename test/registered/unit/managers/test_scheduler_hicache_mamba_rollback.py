@@ -114,7 +114,9 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         )
 
         fake_adder = SimpleNamespace(
+            chunked_req_waits=False,
             can_run_list=[],
+            counted_reqs=[],
             preempt_list=[],
             memory_budget=SimpleNamespace(has_state_slots=False),
             budget_state=lambda: AddReqResult.CONTINUE,
