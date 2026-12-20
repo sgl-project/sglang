@@ -317,6 +317,22 @@ class Model(msgspec.Struct):
             nargs="+",
         ),
     ] = None
+    kv_cache_k_mean_path: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Path to a safetensors file with a static per-layer key mean "
+                "(post-RoPE, one [num_kv_heads, head_dim] fp32 tensor per layer) "
+                "that is subtracted from K before it is written to the KV cache. "
+                "Softmax attention is unchanged by the shift; it removes the large "
+                "key bias of some models (e.g. Qwen2 family) that a low-precision "
+                "K cache cannot hold. Create it with "
+                "`python -m sglang.srt.layers.quantization.kv_cache_k_mean`. "
+                "Supported with --kv-cache-dtype=nvfp4 on SM90 (Hopper) only."
+            ),
+            type_parser=nullable_str,
+        ),
+    ] = None
     indexer_kv_cache_dtype: A[
         Optional[str],
         Arg(

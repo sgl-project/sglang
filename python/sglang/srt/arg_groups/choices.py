@@ -105,6 +105,7 @@ ATTENTION_BACKEND_CHOICES = [
     "cutedsl_mla",
     "trtllm_mha",
     "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops), Hopper (SM90) only, requires --page-size 64
+    "sm90_nvfp4",  # --kv-cache-dtype nvfp4 on Hopper (SM90): paged NVFP4 decode, --page-size 64
     "minicpm_flashattn",
     "minicpm_flashinfer",
     # AMD specific
