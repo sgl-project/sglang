@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import contextlib
+import functools
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
@@ -16,6 +17,12 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.quantization.fp8_utils import (
+    Mxfp8DenseGemmBackend,
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
+    flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
@@ -26,7 +33,28 @@ _GROUPED = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED
 _STREAM = SimpleNamespace(wait_stream=lambda _other: None)
 
 
-def _runner(device="cuda", *, is_draft=False):
+class _DummyLayer(torch.nn.Module):
+    def __init__(self, **attrs):
+        super().__init__()
+        for key, value in attrs.items():
+            setattr(self, key, value)
+
+
+def _model_with(*layers: torch.nn.Module) -> torch.nn.Module:
+    return torch.nn.Sequential(*layers)
+
+
+def _deepgemm_model() -> torch.nn.Module:
+    return _model_with(
+        _DummyLayer(
+            quant_method=SimpleNamespace(
+                w8a8_block_fp8_linear=deepgemm_w8a8_block_fp8_linear_with_fallback
+            )
+        )
+    )
+
+
+def _runner(device="cuda", *, is_draft=False, model=None):
     return SimpleNamespace(
         device=device,
         forward_stream=_STREAM,
@@ -35,7 +63,7 @@ def _runner(device="cuda", *, is_draft=False):
         canary_manager=None,
         token_to_kv_pool=None,
         attn_backend=SimpleNamespace(extend_dummy_seqs_capped_by_req_pool=False),
-        model=SimpleNamespace(),
+        model=_deepgemm_model() if model is None else model,
         model_config=SimpleNamespace(vocab_size=32),
         spec_algorithm=SimpleNamespace(is_speculative=lambda: is_draft),
     )
@@ -206,6 +234,118 @@ class TestDeepGemmPrecompileAutotuneSplit(CustomTestCase):
                     flashinfer_autotune_skip_ops=["flashinfer_megamoe"]
                 ):
                     self.assertTrue(gate(_runner()))
+
+    def test_model_uses_deep_gemm_gating(self):
+        gate = autotune.should_precompile_deep_gemm_before_autotune
+        bf16_model = _model_with(_DummyLayer(quant_method=SimpleNamespace()))
+        fi_moe_model = _model_with(
+            _DummyLayer(runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM)
+        )
+        block_fp8_as_mxfp8_fi = _model_with(
+            _DummyLayer(
+                block_fp8_mxfp8_ready=True,
+                quant_method=SimpleNamespace(
+                    w8a8_block_fp8_linear=deepgemm_w8a8_block_fp8_linear_with_fallback,
+                    block_fp8_as_mxfp8=True,
+                    mxfp8_dense_backend=Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+                ),
+            )
+        )
+        per_tensor_fp8_model = _model_with(
+            _DummyLayer(
+                quant_method=SimpleNamespace(
+                    w8a8_block_fp8_linear=deepgemm_w8a8_block_fp8_linear_with_fallback,
+                    block_quant=False,
+                )
+            )
+        )
+        marlin_fp8_model = _model_with(
+            _DummyLayer(
+                quant_method=SimpleNamespace(
+                    w8a8_block_fp8_linear=deepgemm_w8a8_block_fp8_linear_with_fallback,
+                    block_quant=True,
+                    use_marlin=True,
+                )
+            )
+        )
+        block_fp8_as_mxfp8_fallback = _model_with(
+            _DummyLayer(
+                block_fp8_mxfp8_ready=False,
+                quant_method=SimpleNamespace(
+                    w8a8_block_fp8_linear=deepgemm_w8a8_block_fp8_linear_with_fallback,
+                    block_fp8_as_mxfp8=True,
+                    mxfp8_dense_backend=Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+                ),
+            )
+        )
+        fi_deepgemm_block_fp8 = _model_with(
+            _DummyLayer(
+                quant_method=SimpleNamespace(
+                    w8a8_block_fp8_linear=flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback,
+                    block_quant=True,
+                )
+            )
+        )
+        partial_block_fp8 = _model_with(
+            _DummyLayer(
+                scheme=SimpleNamespace(
+                    w8a8_block_fp8_linear=functools.partial(
+                        deepgemm_w8a8_block_fp8_linear_with_fallback
+                    )
+                )
+            )
+        )
+        mxfp8_dg_model = _model_with(
+            _DummyLayer(
+                quant_method=SimpleNamespace(
+                    mxfp8_dense_backend=Mxfp8DenseGemmBackend.DEEP_GEMM
+                )
+            )
+        )
+        packed_mxfp8_input_model = _model_with(_DummyLayer(deepgemm_mxfp8_input=True))
+        mla_dg_bmm_model = _model_with(_DummyLayer(use_deep_gemm_bmm=True))
+        dg_moe_attr = _model_with(
+            _DummyLayer(runner_backend=MoeRunnerBackend.DEEP_GEMM)
+        )
+        dg_moe_runner = _model_with(
+            _DummyLayer(
+                quant_method=SimpleNamespace(
+                    runner=SimpleNamespace(runner_backend=MoeRunnerBackend.DEEP_GEMM)
+                )
+            )
+        )
+
+        with self._runtime():
+            for name, model, expected in (
+                ("bf16_dense", bf16_model, False),
+                ("flashinfer_moe", fi_moe_model, False),
+                ("per_tensor_fp8", per_tensor_fp8_model, False),
+                ("marlin_fp8", marlin_fp8_model, False),
+                ("block_fp8_as_mxfp8_on_flashinfer", block_fp8_as_mxfp8_fi, False),
+                ("no_modules_stub", SimpleNamespace(), False),
+                ("block_fp8_direct", _deepgemm_model(), True),
+                ("flashinfer_deepgemm_block_fp8", fi_deepgemm_block_fp8, True),
+                ("block_fp8_partial_scheme", partial_block_fp8, True),
+                ("block_fp8_as_mxfp8_fallback", block_fp8_as_mxfp8_fallback, True),
+                ("mxfp8_deepgemm", mxfp8_dg_model, True),
+                ("deepgemm_mxfp8_input", packed_mxfp8_input_model, True),
+                ("mla_deepgemm_bmm", mla_dg_bmm_model, True),
+                ("moe_runner_backend_attr", dg_moe_attr, True),
+                ("moe_quant_method_runner", dg_moe_runner, True),
+            ):
+                with self.subTest(name):
+                    self.assertEqual(gate(_runner(model=model)), expected)
+
+            with envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.override("deep_gemm"):
+                self.assertTrue(gate(_runner(model=bf16_model)))
+
+            # BF16 model skips the extra pre-compile forward and TP barrier.
+            self.events.clear()
+            self._run(
+                lambda: self.events.append(f"fwd:{self.in_autotune}"),
+                _runner(model=bf16_model),
+            )
+            self.assertEqual(self.events, ["fi_on", "fwd:True", "/fi_on"])
 
     def test_extend_and_draft_passes_reuse_callbacks_cleanly(self):
         buffers = SimpleNamespace(input_ids=torch.zeros((8,), dtype=torch.int64))

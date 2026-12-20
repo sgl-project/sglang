@@ -776,6 +776,64 @@ def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
             input_ids.copy_(saved)
 
 
+def _is_deep_gemm_backend(backend: object) -> bool:
+    is_dg = getattr(backend, "is_deep_gemm", None)
+    return bool(is_dg()) if callable(is_dg) else False
+
+
+def _model_uses_deep_gemm(model_runner: ModelRunner) -> bool:
+    """Whether any loaded module in ``model_runner.model`` dispatches to DeepGEMM."""
+    if envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get().lower() == "deep_gemm":
+        return True
+    model = getattr(model_runner, "model", None)
+    modules_fn = getattr(model, "modules", None)
+    if modules_fn is None:
+        return False
+
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+        flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    deepgemm_block_fp8_fns = (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+        flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    for module in modules_fn():
+        if _is_deep_gemm_backend(getattr(module, "runner_backend", None)):
+            return True
+        if getattr(module, "deepgemm_mxfp8_input", False):
+            return True
+        if getattr(module, "use_deep_gemm_bmm", False):
+            return True
+        for owner in (
+            getattr(module, "quant_method", None),
+            getattr(module, "scheme", None),
+        ):
+            if owner is None:
+                continue
+            runner = getattr(owner, "runner", None)
+            if _is_deep_gemm_backend(getattr(runner, "runner_backend", None)):
+                return True
+            if _is_deep_gemm_backend(getattr(owner, "mxfp8_dense_backend", None)):
+                return True
+            block_linear = getattr(owner, "w8a8_block_fp8_linear", None)
+            if (
+                block_linear is not None
+                and getattr(block_linear, "func", block_linear)
+                in deepgemm_block_fp8_fns
+                and getattr(owner, "block_quant", True)
+                and not getattr(owner, "use_marlin", False)
+                and not (
+                    getattr(owner, "block_fp8_as_mxfp8", False)
+                    and getattr(module, "block_fp8_mxfp8_ready", False)
+                )
+            ):
+                return True
+    return False
+
+
 def should_precompile_deep_gemm_before_autotune(model_runner: ModelRunner) -> bool:
     """Whether to finish DeepGEMM JIT pre-compile before FlashInfer autotune.
 
@@ -794,10 +852,12 @@ def should_precompile_deep_gemm_before_autotune(model_runner: ModelRunner) -> bo
     from sglang.srt.layers import deep_gemm_wrapper
     from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 
-    return bool(
+    if not (
         deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and compile_utils.is_jit_deepgemm_precompile_enabled()
-    )
+    ):
+        return False
+    return _model_uses_deep_gemm(model_runner)
 
 
 def _precompile_deep_gemm_before_autotune(
