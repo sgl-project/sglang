@@ -75,9 +75,11 @@ def _get(co, dev):
     return ent or None
 
 
-def _weights_ok(WQ, w_scale, N, K):
+def _weights_ok(WQ, w_scale, N, K, dev):
     return (
-        WQ.dtype == torch.float8_e4m3fnuz
+        WQ.device == dev
+        and w_scale.device == dev
+        and WQ.dtype == torch.float8_e4m3fnuz
         and WQ.shape == (N, K)
         and WQ.is_contiguous()
         and w_scale.dtype == torch.float32
@@ -143,11 +145,12 @@ def try_glm_shexp_fp8_bs_linear(x, WQ, w_scale):
     co = _pick(SHAPES, N, K, M)
     if not (
         co
+        and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
         and x.stride(0) == K
         and x.data_ptr() % 16 == 0
-        and _weights_ok(WQ, w_scale, N, K)
+        and _weights_ok(WQ, w_scale, N, K, x.device)
     ):
         return None
     ent = _get(co, x.device)
@@ -164,6 +167,7 @@ def try_glm_shexp_fp8_bs_linear_q(q, x_scale, WQ, w_scale):
     co = _pick(SHAPES_Q, N, K, M)
     if not (
         co
+        and q.is_cuda
         and q.dtype == torch.float8_e4m3fnuz
         and q.stride(1) == 1
         and q.stride(0) == K
@@ -171,7 +175,7 @@ def try_glm_shexp_fp8_bs_linear_q(q, x_scale, WQ, w_scale):
         and x_scale.dtype == torch.float32
         and x_scale.shape == (M, K // 128)
         and x_scale.device == q.device
-        and _weights_ok(WQ, w_scale, N, K)
+        and _weights_ok(WQ, w_scale, N, K, q.device)
     ):
         return None
     ent = _get(co, q.device)

@@ -105,6 +105,9 @@ class TestGlmShexpFp8BsGfx942(CustomTestCase):
             (x, wq.view(torch.float8_e4m3fn), ws),
             (x, wq, ws.t()),
             (x, wq[:256], ws[:2]),
+            (x.cpu(), wq, ws),
+            (x, wq.cpu(), ws),
+            (x, wq, ws.cpu()),
         ):
             self.assertIsNone(G.try_glm_shexp_fp8_bs_linear(bad_x, bad_w, bad_ws))
         dq, dws = _w(*DN)
@@ -115,6 +118,9 @@ class TestGlmShexpFp8BsGfx942(CustomTestCase):
             (q, xs.half(), dq, dws),
             (q.view(torch.uint8), xs, dq, dws),
             (q, xs[:, :1], dq, dws),
+            (q.cpu(), xs, dq, dws),
+            (q, xs, dq.cpu(), dws),
+            (q, xs, dq, dws.cpu()),
         ):
             self.assertIsNone(G.try_glm_shexp_fp8_bs_linear_q(*args))
         with mock.patch.dict(os.environ, OFF):
