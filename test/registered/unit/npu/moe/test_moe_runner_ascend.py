@@ -34,19 +34,22 @@ def _ns(**attrs: Any) -> Any:
     return SimpleNamespace(**attrs)
 
 
-class TestReshapeReceivedScale(CustomTestCase):
+class TestNormalizeMxfpScale(CustomTestCase):
     def test_3d_passthrough(self):
         scale = torch.zeros(2, 3, 2)
-        self.assertIs(ma._reshape_received_scale(scale), scale)
+        self.assertIs(ma.normalize_mxfp_scale(scale), scale)
 
     def test_2d_reshaped(self):
-        scale = torch.zeros(2, 6)
-        out = ma._reshape_received_scale(scale)
-        self.assertEqual(out.shape, (2, 3, 2))
+        for rows in (0, 2):
+            scale = torch.arange(rows * 6).reshape(rows, 6)
+            out = ma.normalize_mxfp_scale(scale)
+            self.assertEqual(out.shape, (rows, 3, 2))
+            self.assertTrue(torch.equal(out.flatten(1), scale))
 
     def test_invalid_raises(self):
-        with self.assertRaises(RuntimeError):
-            ma._reshape_received_scale(torch.zeros(2, 3))
+        for shape in ((2, 3), (0, 3), (2,), (2, 3, 1), (2, 1, 3, 2)):
+            with self.subTest(shape=shape), self.assertRaises(RuntimeError):
+                ma.normalize_mxfp_scale(torch.zeros(shape))
 
 
 class TestMXOAISelection(CustomTestCase):
@@ -242,7 +245,7 @@ class TestPrePermuteAllToAllV(CustomTestCase):
             expanded_row_idx="eri",
             scale="s",
         )
-        # quant_mode=3 (MXFP8) exercises both _reshape_received_scale and quant_mode_dtype.
+        # quant_mode=3 (MXFP8) exercises both normalize_mxfp_scale and quant_mode_dtype.
         dispatch = self._dispatch(
             torch.tensor([[2, 2]]), quant_mode=3, scale=torch.ones(4, 4)
         )

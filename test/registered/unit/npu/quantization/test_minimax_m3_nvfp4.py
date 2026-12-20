@@ -87,6 +87,42 @@ def test_nvfp4_moe_preserves_gate_first_and_routes_mxfp8_activations():
         kernel.process_weights_after_loading.assert_called_once_with(layer, prefix)
 
 
+@pytest.mark.parametrize("hidden_act", ["silu", "swigluoai"])
+def test_nvfp4_moe_activation_follows_hidden_act(hidden_act):
+    from sglang.srt.layers.moe.moe_runner import ascend
+    from sglang.srt.layers.moe.utils import MoeA2ABackend
+    from sglang.srt.models import minimax_m3 as model
+
+    config = SimpleNamespace(
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        hidden_size=128,
+        intermediate_size=64,
+        scoring_func="sigmoid",
+        hidden_act=hidden_act,
+        swiglu_alpha=1.702,
+        swiglu_limit=7.0,
+    )
+    experts = Mock()
+    with patch.multiple(
+        model,
+        get_moe_impl_class=Mock(return_value=experts),
+        get_moe_a2a_backend=Mock(return_value=MoeA2ABackend.NONE),
+        get_num_fused_shared_experts=Mock(return_value=0),
+        get_exec=Mock(return_value=Mock(moe=Mock(ep_num_redundant_experts=0))),
+        get_parallel=Mock(return_value=Mock(tp_size=1)),
+        TopK=Mock(),
+        ReplicatedLinear=Mock(),
+    ):
+        layer = model.MiniMaxM3MoE(config, layer_id=0)
+    runner = SimpleNamespace(**experts.call_args.kwargs, swiglu_limit=None)
+    kernel = ascend.NPUW4A8MXFP4MoEMethod(weight_prefix="w13")
+    assert ascend._uses_fused_gmm1(kernel, runner) == (hidden_act == "silu")
+    assert layer.experts._minimax_activation == (
+        "swigluoai" if hidden_act == "swigluoai" else "swiglu"
+    )
+
+
 @pytest.mark.parametrize(
     "speculative_algorithm, target, draft, expected",
     [

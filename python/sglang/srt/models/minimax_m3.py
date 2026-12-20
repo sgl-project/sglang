@@ -444,6 +444,8 @@ class MiniMaxM3MoE(nn.Module):
         else:
             self.e_score_correction_bias = None
 
+        # Plain SiLU checkpoints may also carry the default OAI parameters.
+        use_oai = config.hidden_act == "swigluoai"
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=config.num_local_experts
             + self.num_fused_shared_experts
@@ -456,15 +458,13 @@ class MiniMaxM3MoE(nn.Module):
             quant_config=quant_config,
             activation="silu",
             is_gated=True,
-            gemm1_alpha=config.swiglu_alpha,
-            gemm1_beta=1.0,
+            gemm1_alpha=config.swiglu_alpha if use_oai else None,
+            gemm1_beta=1.0 if use_oai else None,
             gemm1_clamp_limit=config.swiglu_limit,
             prefix=add_prefix("experts", prefix),
             gate_up_interleaved=False,
         )
-        self.experts._minimax_activation = (
-            "swigluoai" if config.hidden_act == "swigluoai" else "swiglu"
-        )
+        self.experts._minimax_activation = "swigluoai" if use_oai else "swiglu"
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             renormalize=True,

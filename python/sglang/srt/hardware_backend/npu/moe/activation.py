@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.hardware_backend.npu.moe.routing import normalize_mxfp_scale
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
@@ -373,18 +374,7 @@ class NPUSwigluOAIMxfp8Quant(BaseActivation):
             glu_bias=self.beta,
             dst_type=torch.float8_e4m3fn,
         )
-        if scale.ndim == 2:
-            if scale.shape[-1] % 2:
-                raise RuntimeError(
-                    "npu_swiglu_mx_quant returned an odd number of MXFP8 scales: "
-                    f"{tuple(scale.shape)}"
-                )
-            scale = scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
-        elif scale.ndim != 3 or scale.shape[-1] != 2:
-            raise RuntimeError(
-                f"unexpected npu_swiglu_mx_quant scale shape: {tuple(scale.shape)}"
-            )
-        return out, scale
+        return out, normalize_mxfp_scale(scale)
 
 
 # =============================================================================

@@ -30,6 +30,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
 from sglang.srt.hardware_backend.npu.moe.mega_moe import run_mega_moe
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
+    normalize_mxfp_scale,
     npu_moe_finalize_routing,
     npu_moe_init_routing,
     npu_moe_token_unpermute,
@@ -70,9 +71,7 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
         return False  # Keep main's separate MXFP8/W4A8 clamped activation.
     if config.activation == "situ":
         return False
-    if isinstance(
-        kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)
-    ) and _uses_non_interleaved_oai(config):
+    if _uses_mxfp8_oai(kernel, config):
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
         return True
@@ -91,28 +90,16 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     return kernel.use_fused_gmm1
 
 
-def _uses_non_interleaved_oai(config: MoeRunnerConfig) -> bool:
-    """Whether the layer requests split-layout SwiGLU-OAI semantics."""
+def _uses_mxfp8_oai(kernel, config: MoeRunnerConfig) -> bool:
+    """Split-layout SwiGLU-OAI requires a separate MXFP8 requantization."""
     return (
-        config.activation == "silu"
+        isinstance(kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod))
+        and config.activation == "silu"
         and config.is_gated
         and not config.gate_up_interleaved
         and config.gemm1_alpha is not None
         and config.gemm1_beta is not None
         and config.gemm1_clamp_limit is not None
-    )
-
-
-def _reshape_received_scale(received_scale: torch.Tensor) -> torch.Tensor:
-    """Normalize communicated MX scales, including zero-row receives."""
-    if received_scale.ndim == 3 and received_scale.shape[-1] == 2:
-        return received_scale
-    if received_scale.ndim != 2 or received_scale.shape[1] % 2 != 0:
-        raise RuntimeError(
-            f"invalid communicated MoE scale shape: {tuple(received_scale.shape)}"
-        )
-    return received_scale.reshape(
-        received_scale.shape[0], received_scale.shape[1] // 2, 2
     )
 
 
@@ -264,9 +251,7 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit > 0
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
-        elif isinstance(
-            kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)
-        ) and _uses_non_interleaved_oai(config):
+        elif _uses_mxfp8_oai(kernel, config):
             self.activation = NPUSwigluOAIMxfp8Quant(
                 alpha=config.gemm1_alpha,
                 beta=config.gemm1_beta,
@@ -607,7 +592,7 @@ def _pre_permute_alltoallv(
         raise RuntimeError("Empty AllToAllV receive requires all-zero expert counts")
 
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
-        received_scale = _reshape_received_scale(received_scale)
+        received_scale = normalize_mxfp_scale(received_scale)
 
     if num_local_experts > 1 and received.shape[0] > 0:
         routed = npu_moe_init_routing(
