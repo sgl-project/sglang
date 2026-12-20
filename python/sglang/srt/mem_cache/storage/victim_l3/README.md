@@ -76,3 +76,7 @@ All settings go in the `"victim_l3"` object of `--hicache-storage-backend-extra-
   the prefix is recomputed.
 - A lender that fails a transfer is taken out with every write that has a block on it (those pages become misses), so a
   restarted lender never serves stale bytes; it is probed again after `seg_retry_s`.
+- Every slot gets the same share of each lender. With pipeline parallelism, stages that hold different layers store
+  different bytes per page, and a hit is the shortest prefix that every rank still holds, so the tier keeps about as
+  many pages as the stage with the most bytes per page fits in its share; the other stages' remaining room holds pages
+  that no hit can use.
