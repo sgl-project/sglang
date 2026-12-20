@@ -2027,9 +2027,15 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        combine_input = self.run_moe_core(
-            dispatch_output=dispatch_output,
-        )
+        try:
+            combine_input = self.run_moe_core(
+                dispatch_output=dispatch_output,
+            )
+        except Exception:
+            abort = getattr(self.dispatcher, "abort_active_dispatch", None)
+            if abort is not None:
+                abort()
+            raise
 
         if self._dwdp_bound:
             dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)
@@ -2087,8 +2093,14 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        with flashinfer_trtllm_deferred_finalize_context():
-            combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        try:
+            with flashinfer_trtllm_deferred_finalize_context():
+                combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        except Exception:
+            abort = getattr(self.dispatcher, "abort_active_dispatch", None)
+            if abort is not None:
+                abort()
+            raise
 
         return self.dispatcher.combine(combine_input=combine_input)
 

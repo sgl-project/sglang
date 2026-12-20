@@ -634,6 +634,471 @@ class TestSymmEPConfig(CustomTestCase):
         with self.assertRaises(AssertionError):
             symm_ep_push_slot_bytes(16, 4096, 8, world_size=33)
 
+    def test_fp8_pre_quant_reaches_triton_kernel_and_ignores_nan_placeholder(self):
+        from sglang.srt.layers.moe.moe_runner import runner as runner_mod
+        from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+        from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        cfg = MoeRunnerConfig(
+            num_experts=8,
+            num_local_experts=2,
+            hidden_size=256,
+            top_k=2,
+            runner_backend=MoeRunnerBackend.TRITON,
+        )
+        with (
+            patch.object(symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator),
+            patch.object(
+                symm_ep_dispatcher,
+                "uses_speculative_a2a_workspace",
+                return_value=False,
+            ),
+            patch.object(
+                runner_mod,
+                "get_moe_a2a_backend",
+                return_value=MoeA2ABackend.SYMM_EP,
+            ),
+        ):
+            disp = SymmEPDispatcher(
+                group=object(),
+                device=torch.device("cpu"),
+                moe_runner_config=cfg,
+                max_tokens_per_rank=16,
+            )
+            disp.set_quant_config(
+                {
+                    "weight_dtype": torch.float8_e4m3fn,
+                    "use_mxfp8": False,
+                    "weight_block_size": [128, 128],
+                    "scale_fmt": None,
+                }
+            )
+            moe_runner = MoeRunner(MoeRunnerBackend.TRITON, cfg)
+
+        x = torch.full((4, 256), 1.5, dtype=torch.bfloat16)
+        ids = torch.zeros((4, 2), dtype=torch.int32)
+        weights = torch.full((4, 2), 0.5, dtype=torch.float32)
+        disp_out = disp.dispatch(x, StandardTopKOutput(weights, ids, None))
+        self.assertIsNotNone(disp_out.hidden_states_pre_quant)
+        real_q, real_s = disp_out.hidden_states_pre_quant
+        # Fill the BF16 placeholder with NaNs to prove nothing reads it.
+        disp_out.hidden_states.fill_(float("nan"))
+
+        qinfo = TritonMoeQuantInfo(
+            w13_weight=torch.zeros((2, 256, 256), dtype=torch.float8_e4m3fn),
+            w2_weight=torch.zeros((2, 256, 128), dtype=torch.float8_e4m3fn),
+            use_fp8_w8a8=True,
+            block_shape=[128, 128],
+        )
+        captured = {}
+
+        def _fake_prep(*args, **kwargs):
+            return (
+                {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128},
+                None,
+                False,
+                False,
+                torch.zeros(16, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+                torch.tensor(16, dtype=torch.int32),
+            )
+
+        def _fake_seq(*args, **kwargs):
+            captured["a1_q"] = kwargs.get("a1_q")
+            captured["a1_scale"] = kwargs.get("a1_scale")
+            # Return a finite result derived solely from a1_q and a1_scale.
+            a1_q = kwargs["a1_q"]
+            a1_scale = kwargs["a1_scale"]
+            return (a1_q.float() * a1_scale.repeat_interleave(128, dim=-1)).bfloat16()
+
+        with (
+            patch(
+                "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe._prepare_fused_moe_run",
+                side_effect=_fake_prep,
+            ),
+            patch(
+                "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe._fused_moe_kernel_sequence",
+                side_effect=_fake_seq,
+            ),
+        ):
+            combine_in = moe_runner.run(disp_out, qinfo)
+
+        self.assertIs(captured["a1_q"], real_q)
+        self.assertIs(captured["a1_scale"], real_s)
+        self.assertFalse(torch.isnan(combine_in.hidden_states).any())
+        out = disp.combine(combine_in)
+        self.assertFalse(torch.isnan(out).any())
+
+    def test_fp8_dispatch_runner_gating_and_explicit_rejection(self):
+        from sglang.srt.layers import deep_gemm_wrapper
+        from sglang.srt.layers.moe.moe_runner import runner as runner_mod
+        from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        fp8_cfg = {
+            "weight_dtype": torch.float8_e4m3fn,
+            "use_mxfp8": False,
+            "weight_block_size": [128, 128],
+            "scale_fmt": None,
+        }
+
+        def _build(backend, *, use_fp8=None, apply_w_on_input=False):
+            cfg = MoeRunnerConfig(
+                num_experts=8,
+                num_local_experts=2,
+                hidden_size=256,
+                top_k=2,
+                runner_backend=backend,
+                apply_router_weight_on_input=apply_w_on_input,
+            )
+            with (
+                patch.object(
+                    symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator
+                ),
+                patch.object(
+                    symm_ep_dispatcher,
+                    "uses_speculative_a2a_workspace",
+                    return_value=False,
+                ),
+            ):
+                d = SymmEPDispatcher(
+                    group=object(),
+                    device=torch.device("cpu"),
+                    moe_runner_config=cfg,
+                    use_fp8=use_fp8,
+                )
+            d.set_quant_config(fp8_cfg)
+            return d
+
+        # Triton supports FP8 pre-quant.
+        self.assertTrue(_build(MoeRunnerBackend.TRITON)._should_use_fp8_dispatch())
+        # DeepGEMM supports FP8 pre-quant only when DEEPGEMM_SCALE_UE8M0 is False.
+        with patch.object(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", False):
+            self.assertTrue(
+                _build(MoeRunnerBackend.DEEP_GEMM)._should_use_fp8_dispatch()
+            )
+        with patch.object(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", True):
+            self.assertFalse(
+                _build(MoeRunnerBackend.DEEP_GEMM)._should_use_fp8_dispatch()
+            )
+            with self.assertRaisesRegex(ValueError, "UE8M0"):
+                _build(
+                    MoeRunnerBackend.DEEP_GEMM, use_fp8=True
+                )._should_use_fp8_dispatch()
+        # Unsupported runner falls back to BF16 in auto mode and raises if explicit.
+        self.assertFalse(_build(MoeRunnerBackend.HUMMING)._should_use_fp8_dispatch())
+        with self.assertRaisesRegex(ValueError, "does not consume"):
+            _build(MoeRunnerBackend.HUMMING, use_fp8=True)._should_use_fp8_dispatch()
+        # apply_router_weight_on_input or static activation scales fall back to BF16.
+        self.assertFalse(
+            _build(
+                MoeRunnerBackend.TRITON, apply_w_on_input=True
+            )._should_use_fp8_dispatch()
+        )
+        d_static = _build(MoeRunnerBackend.TRITON)
+        d_static.set_quant_config({**fp8_cfg, "has_static_a1_scale": True})
+        self.assertFalse(d_static._should_use_fp8_dispatch())
+        # MoeRunner rejects unsupported backends under SYMM_EP at construction.
+        with (
+            patch.object(
+                runner_mod,
+                "get_moe_a2a_backend",
+                return_value=MoeA2ABackend.SYMM_EP,
+            ),
+            self.assertRaisesRegex(ValueError, "supports only the 'triton'"),
+        ):
+            MoeRunner(
+                MoeRunnerBackend.CUTLASS,
+                MoeRunnerConfig(
+                    num_experts=8,
+                    num_local_experts=2,
+                    hidden_size=256,
+                    top_k=2,
+                    runner_backend=MoeRunnerBackend.CUTLASS,
+                ),
+            )
+
+    def test_exception_cleanup_and_mid_collective_poisoning(self):
+        cfg = _make_runner_config(hidden_size=256, top_k=2)
+        with (
+            patch.object(symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator),
+            patch.object(
+                symm_ep_dispatcher,
+                "uses_speculative_a2a_workspace",
+                return_value=False,
+            ),
+        ):
+            d = SymmEPDispatcher(
+                group=object(),
+                device=torch.device("cpu"),
+                moe_runner_config=cfg,
+                max_tokens_per_rank=4,
+            )
+
+        x = torch.ones((2, 256), dtype=torch.bfloat16)
+        tk = StandardTopKOutput(
+            torch.full((2, 2), 0.5, dtype=torch.float32),
+            torch.zeros((2, 2), dtype=torch.int32),
+            None,
+        )
+
+        # 1. FP16 input rejected before touching state; subsequent BF16 dispatch works.
+        with self.assertRaisesRegex(TypeError, "requires BF16"):
+            d.dispatch(x.half(), tk)
+        self.assertIsNone(d._active_state)
+
+        # 2. combine() TypeError clears _active_state so subsequent requests succeed.
+        out = d.dispatch(x, tk)
+        with self.assertRaisesRegex(TypeError, "requires BF16"):
+            d.combine(StandardCombineInput(hidden_states=out.hidden_states.half()))
+        self.assertIsNone(d._active_state)
+
+        # 3. combine() bad-shape ValueError also clears _active_state cleanly.
+        out = d.dispatch(x, tk)
+        with self.assertRaisesRegex(ValueError, "expected 2D shape"):
+            d.combine(
+                StandardCombineInput(
+                    hidden_states=torch.zeros((2, 256), dtype=torch.bfloat16)
+                )
+            )
+        self.assertIsNone(d._active_state)
+
+        # 4. abort_active_dispatch() cleans up after a runner failure.
+        d.dispatch(x, tk)
+        d.abort_active_dispatch()
+        self.assertIsNone(d._active_state)
+        out_ok = d.dispatch(x, tk)
+        comb_ok = d.combine(StandardCombineInput(hidden_states=out_ok.hidden_states))
+        self.assertEqual(comb_ok.shape, (2, 256))
+
+        # 5. Mid-collective failure on chunk 2 poisons dispatcher against reuse.
+        orig_dispatch = d.communicator.dispatch_bf16
+        call_count = 0
+
+        def _fail_second_chunk(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise RuntimeError("simulated peer link failure")
+            return orig_dispatch(*args, **kwargs)
+
+        d.communicator.dispatch_bf16 = _fail_second_chunk
+        big_x = torch.ones((8, 256), dtype=torch.bfloat16)
+        big_tk = StandardTopKOutput(
+            torch.full((8, 2), 0.5, dtype=torch.float32),
+            torch.zeros((8, 2), dtype=torch.int32),
+            None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "simulated peer link failure"):
+            d.dispatch(big_x, big_tk)
+        self.assertTrue(d._collective_poisoned)
+        with self.assertRaisesRegex(RuntimeError, "mid-collective failure"):
+            d.dispatch(x, tk)
+
+    def test_validate_symm_ep_rejects_fp16_unaligned_hidden_runner_and_overlap(self):
+        from sglang.srt.arg_groups import moe_hook
+
+        cuda_platform = SimpleNamespace(is_cuda=True)
+        with patch.object(moe_hook, "get_platform", return_value=cuda_platform):
+            # Valid BF16 + aligned hidden_size + supported runner passes.
+            valid_cfg = SimpleNamespace(
+                dtype=torch.bfloat16,
+                hidden_size=4096,
+                hf_config=SimpleNamespace(
+                    n_routed_experts=64, num_experts_per_tok=8
+                ),
+            )
+            validate_symm_ep(
+                _make_server_args(
+                    moe_runner_backend="triton", model_config=valid_cfg
+                )
+            )
+            validate_symm_ep(
+                _make_server_args(
+                    moe_runner_backend="deep_gemm", model_config=valid_cfg
+                )
+            )
+
+            extra_rejects = [
+                ("fp16_cli_dtype", dict(dtype="float16"), "BF16 activations"),
+                (
+                    "fp16_model_cfg",
+                    dict(
+                        model_config=SimpleNamespace(
+                            dtype=torch.float16, hidden_size=4096, hf_config=None
+                        )
+                    ),
+                    "BF16 activations",
+                ),
+                (
+                    "unaligned_hidden",
+                    dict(
+                        model_config=SimpleNamespace(
+                            dtype=torch.bfloat16, hidden_size=4000, hf_config=None
+                        )
+                    ),
+                    "multiple of 128",
+                ),
+                (
+                    "unsupported_runner",
+                    dict(moe_runner_backend="flashinfer_trtllm"),
+                    "triton.*deep_gemm",
+                ),
+                ("tbo", dict(enable_two_batch_overlap=True), "overlap"),
+                ("sbo", dict(enable_single_batch_overlap=True), "overlap"),
+                (
+                    "indivisible_experts",
+                    dict(
+                        model_config=SimpleNamespace(
+                            dtype=torch.bfloat16,
+                            hidden_size=4096,
+                            hf_config=SimpleNamespace(
+                                n_routed_experts=63, num_experts_per_tok=8
+                            ),
+                        )
+                    ),
+                    "divisible by ep_size",
+                ),
+                (
+                    "topk_gt_32",
+                    dict(
+                        model_config=SimpleNamespace(
+                            dtype=torch.bfloat16,
+                            hidden_size=4096,
+                            hf_config=SimpleNamespace(
+                                n_routed_experts=64, num_experts_per_tok=33
+                            ),
+                        )
+                    ),
+                    "1 <= top_k <= 32",
+                ),
+            ]
+            for label, overrides, pattern in extra_rejects:
+                with (
+                    self.subTest(case=label),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    validate_symm_ep(_make_server_args(**overrides))
+
+    def test_deepseek_shared_experts_replicated_and_exact_sum_under_symm_ep(self):
+        """Regression for P0-2: DeepSeek shared experts must be replicated (TP1)
+        under SymmEP regardless of SGLANG_SHARED_EXPERT_TP1, yielding
+        routed(10) + full_shared(1+2+3+4=10) == 20 on every rank."""
+        import inspect
+
+        from sglang.srt.layers.moe import utils as moe_utils
+        from sglang.srt.models import deepseek_v2
+
+        # 1. Source check: _shared_expert_use_tp1 includes is_symm_ep().
+        init_src = inspect.getsource(deepseek_v2.DeepseekV2MoE.__init__)
+        self.assertIn("get_moe_a2a_backend().is_symm_ep()", init_src)
+
+        # 2. Deterministic multi-rank simulation for TP1/EP1, TP2/EP2, TP4/EP4,
+        # with SGLANG_SHARED_EXPERT_TP1 both False and True, and with/without
+        # shared experts.
+        shard_values = [1.0, 2.0, 3.0, 4.0]
+        for tp_size in (1, 2, 4):
+            full_shared = sum(shard_values[:tp_size])
+            for env_tp1 in (False, True):
+                for has_shared in (True, False):
+                    expected = 10.0 + (full_shared if has_shared else 0.0)
+                    for rank in range(tp_size):
+                        with (
+                            self.subTest(
+                                tp_size=tp_size,
+                                env_tp1=env_tp1,
+                                has_shared=has_shared,
+                                rank=rank,
+                            ),
+                            envs.SGLANG_SHARED_EXPERT_TP1.override(env_tp1),
+                        ):
+                            a2a = (
+                                MoeA2ABackend.SYMM_EP
+                                if tp_size > 1
+                                else MoeA2ABackend.NONE
+                            )
+                            fake_parallel = SimpleNamespace(
+                                dwdp_size=1,
+                                tp_size=tp_size,
+                                tp_rank=rank,
+                                moe_ep_size=tp_size,
+                                moe_tp_size=1,
+                            )
+                            with (
+                                patch.object(
+                                    moe_utils,
+                                    "get_moe_a2a_backend",
+                                    return_value=a2a,
+                                ),
+                                patch.object(
+                                    moe_utils,
+                                    "get_parallel",
+                                    return_value=fake_parallel,
+                                ),
+                                patch.object(
+                                    moe_utils,
+                                    "should_use_flashinfer_cutlass_moe_fp4_allgather",
+                                    return_value=False,
+                                ),
+                                patch.object(
+                                    moe_utils,
+                                    "should_skip_mlp_all_reduce",
+                                    return_value=False,
+                                ),
+                            ):
+                                # Mirror DeepseekV2MoE._shared_expert_use_tp1 logic.
+                                shared_tp1 = has_shared and (
+                                    a2a.is_symm_ep() or env_tp1
+                                )
+                                routed = torch.full((4, 16), 10.0, dtype=torch.bfloat16)
+                                if has_shared:
+                                    shared_out = torch.full(
+                                        (4, 16),
+                                        full_shared
+                                        if (shared_tp1 or tp_size == 1)
+                                        else shard_values[rank],
+                                        dtype=torch.bfloat16,
+                                    )
+                                else:
+                                    shared_out = None
+
+                                # Mirror DeepseekV2MoE._finalize_normal_output:
+                                # non-replicated shared adds before AR; replicated
+                                # shared adds after AR when _adds_replicated_output().
+                                out = routed.clone()
+                                if shared_out is not None and not shared_tp1:
+                                    out = out + shared_out
+                                # Under SYMM_EP, post_experts_all_reduce is a no-op
+                                # because post_experts_output_is_complete is True.
+                                reduce_ep = (
+                                    tp_size > 1
+                                    and not moe_utils.should_skip_post_experts_all_reduce(
+                                        is_tp_path=False
+                                    )
+                                )
+                                reduce_tp = (
+                                    fake_parallel.moe_tp_size > 1
+                                    and not moe_utils.should_skip_post_experts_all_reduce(
+                                        is_tp_path=True
+                                    )
+                                )
+                                self.assertFalse(reduce_ep)
+                                self.assertFalse(reduce_tp)
+                                if (
+                                    shared_out is not None
+                                    and shared_tp1
+                                    and moe_utils.should_add_replicated_moe_output()
+                                ):
+                                    out = out + shared_out
+                                self.assertTrue(
+                                    torch.allclose(
+                                        out,
+                                        torch.full_like(out, expected),
+                                    ),
+                                    f"rank {rank} got {out[0,0].item()} != {expected}",
+                                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,15 @@ class MoeRunner:
                 "--moe-a2a-backend deepep."
             )
 
+        if a2a_backend.is_symm_ep() and not (
+            runner_backend.is_triton() or runner_backend.is_deep_gemm()
+        ):
+            raise ValueError(
+                "--moe-a2a-backend symm_ep currently supports only the 'triton' "
+                "and 'deep_gemm' MoE runners, but this MoE layer's quantization "
+                f"method selected the '{runner_backend.value}' runner."
+            )
+
         if (
             a2a_backend.is_ascend_fuseep()
             or (

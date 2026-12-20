@@ -287,6 +287,7 @@ class MiniCPM5Moe(nn.Module):
                     "replicated"
                     if self._enable_a2a_moe
                     or a2a.is_flashinfer_megamoe()
+                    or a2a.is_symm_ep()
                     or should_use_flashinfer_cutlass_moe_fp4_allgather()
                     else "tp"
                 ),

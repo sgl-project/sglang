@@ -475,6 +475,8 @@ def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
 
 def validate_symm_ep(server_args: Any) -> None:
     """Validate startup configuration for ``--moe-a2a-backend symm_ep``."""
+    import torch
+
     view = resolved_view(server_args)
     if not get_platform().is_cuda:
         raise ValueError("SymmEP (--moe-a2a-backend symm_ep) requires a CUDA platform.")
@@ -496,6 +498,25 @@ def validate_symm_ep(server_args: Any) -> None:
             "SymmEP (--moe-a2a-backend symm_ep) does not support fused shared "
             "experts; remove --enforce-shared-experts-fusion."
         )
+    if getattr(view, "enable_two_batch_overlap", False) or getattr(
+        view, "enable_single_batch_overlap", False
+    ):
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) does not support two-batch or "
+            "single-batch overlap (--enable-two-batch-overlap / "
+            "--enable-single-batch-overlap)."
+        )
+    runner_backend = getattr(view, "moe_runner_backend", None)
+    if runner_backend is not None and runner_backend not in (
+        "auto",
+        "triton",
+        "deep_gemm",
+    ):
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) currently supports only "
+            "--moe-runner-backend in ('auto', 'triton', 'deep_gemm'), got "
+            f"{runner_backend!r}."
+        )
     ep_size = view.ep_size
     if not (2 <= ep_size <= 32):
         raise ValueError(
@@ -513,6 +534,53 @@ def validate_symm_ep(server_args: Any) -> None:
             f"moe_tp_size={moe_tp_size}. Set --ep-size equal to --tp-size "
             "(or tp_size // moe_dp_size)."
         )
+
+    # Validate model activation dtype and hidden_size alignment early so
+    # incompatible models (e.g. FP16 checkpoints or hidden_size % 128 != 0)
+    # fail loudly at startup rather than on the first forward pass.
+    explicit_dtype = getattr(view, "dtype", None)
+    if explicit_dtype in ("float16", "half", "fp16", "float32", "float", torch.float16, torch.float32):
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) requires BF16 activations "
+            f"(no FP16 fallback), got dtype={explicit_dtype!r}."
+        )
+    model_cfg = getattr(server_args, "model_config", None)
+    if model_cfg is None:
+        try:
+            model_cfg = model_config_of(server_args)
+        except Exception:
+            model_cfg = None
+    if model_cfg is not None:
+        model_dtype = getattr(model_cfg, "dtype", None)
+        if model_dtype is not None and model_dtype != torch.bfloat16:
+            raise ValueError(
+                "SymmEP (--moe-a2a-backend symm_ep) requires BF16 activations "
+                f"(no FP16 fallback), got model dtype={model_dtype}."
+            )
+        hidden_size = getattr(model_cfg, "hidden_size", None)
+        if hidden_size is not None and (hidden_size <= 0 or hidden_size % 128 != 0):
+            raise ValueError(
+                "SymmEP (--moe-a2a-backend symm_ep) requires hidden_size to be "
+                f"a positive multiple of 128, got hidden_size={hidden_size}."
+            )
+        hf_cfg = getattr(model_cfg, "hf_config", None)
+        if hf_cfg is not None:
+            num_experts = (
+                getattr(hf_cfg, "n_routed_experts", None)
+                or getattr(hf_cfg, "num_experts", None)
+                or getattr(hf_cfg, "num_local_experts", None)
+            )
+            if num_experts is not None and num_experts % ep_size != 0:
+                raise ValueError(
+                    "SymmEP (--moe-a2a-backend symm_ep) requires num_experts "
+                    f"({num_experts}) to be divisible by ep_size ({ep_size})."
+                )
+            top_k = getattr(hf_cfg, "num_experts_per_tok", None)
+            if top_k is not None and not (1 <= top_k <= 32):
+                raise ValueError(
+                    "SymmEP (--moe-a2a-backend symm_ep) requires 1 <= top_k <= 32, "
+                    f"got num_experts_per_tok={top_k}."
+                )
 
 
 def handle_a2a_moe(server_args: Any):

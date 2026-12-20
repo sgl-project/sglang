@@ -1253,11 +1253,14 @@ def pre_permute_standard_to_deep_gemm(
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
     # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D).
-    sm120_input = deep_gemm_sm120.maybe_pre_permute(
-        hidden_states, topk_ids, topk_weights, quant_info, runner_config, running_state
-    )
-    if sm120_input is not None:
-        return sm120_input
+    # Never enter the SM120 path when pre_quant is supplied, since it quantizes
+    # hidden_states directly and would ignore pre_quant.
+    if pre_quant is None:
+        sm120_input = deep_gemm_sm120.maybe_pre_permute(
+            hidden_states, topk_ids, topk_weights, quant_info, runner_config, running_state
+        )
+        if sm120_input is not None:
+            return sm120_input
 
     hidden_states_shape = hidden_states.shape
     hidden_states_dtype = hidden_states.dtype
@@ -1347,6 +1350,11 @@ def pre_permute_standard_to_deep_gemm(
         else torch.float8_e4m3fn
     )
     if output_dtype == torch.bfloat16:
+        if pre_quant is not None:
+            raise ValueError(
+                "pre_permute_standard_to_deep_gemm received pre-quantized FP8 "
+                "activations for a BF16 weight layer."
+            )
         packed_input_source = hidden_states
         packed_input_source_scale = None
         packed_input = torch.empty(
@@ -1365,6 +1373,15 @@ def pre_permute_standard_to_deep_gemm(
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
         if pre_quant is not None:
             packed_input_source, packed_input_source_scale = pre_quant
+            if (
+                deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and packed_input_source_scale.dtype != torch.int32
+            ):
+                raise ValueError(
+                    "pre_permute_standard_to_deep_gemm requires packed int32 UE8M0 "
+                    "scales when DEEPGEMM_SCALE_UE8M0 is enabled, got "
+                    f"{packed_input_source_scale.dtype}."
+                )
         else:
             packed_input_source, packed_input_source_scale = (
                 sglang_per_token_group_quant_fp8(
