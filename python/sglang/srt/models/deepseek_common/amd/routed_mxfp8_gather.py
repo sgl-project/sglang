@@ -292,10 +292,17 @@ def gather_routed_mxfp8_varlen(
     meta = torch.empty((slot, 2 * topk), dtype=torch.int32, device=device)
     if n > 0:
         x = local[:n].contiguous()
+        from sglang.srt.multimodal.dsv41.vl_routing import (
+            non_bos_expert_guard_active,
+        )
+
         use_vision_topk = (
             getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
             and not moe.is_hash
-            and deepseek_v2_hip_moe.batch_has_images(forward_batch)
+            and (
+                deepseek_v2_hip_moe.batch_has_images(forward_batch)
+                or non_bos_expert_guard_active(moe)
+            )
         )
         ids, weights, _ = _route_local(
             moe,
