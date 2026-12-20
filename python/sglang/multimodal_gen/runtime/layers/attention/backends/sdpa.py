@@ -527,8 +527,9 @@ def _use_cudnn_sdpa_for_shape(
     head_dim: int,
     dtype: torch.dtype,
     device_type: str,
+    check_cudnn_failed: bool = True,
 ) -> bool:
-    if impl.causal or impl._cudnn_failed:
+    if impl.causal or (check_cudnn_failed and impl._cudnn_failed):
         return False
     if device_type != "cuda":
         return False
@@ -614,6 +615,7 @@ def _build_sm100_flashinfer_cute_dsl_impl(
         num_kv_heads=num_kv_heads,
         prefix=f"{prefix}.flashinfer_cute_dsl",
         enforce_sm100_guards=False,
+        check_cuda_graph_capture=False,
         **extra_impl_args,
     )
 
@@ -734,6 +736,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         kv_dtype: torch.dtype,
         device_type: str,
         use_routing_override: bool = True,
+        check_failed_plans: bool = True,
     ) -> bool:
         if (
             not self._is_sm100_b200
@@ -751,7 +754,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
 
         if is_cuda_graph_capture_active():
             return False
-        if self._flashinfer_failed_plans:
+        if check_failed_plans and self._flashinfer_failed_plans:
             plan_key = _flashinfer_plan_key(
                 batch=batch,
                 sq=sq,
@@ -810,8 +813,13 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         value_head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
-    ) -> tuple[str, int]:
-        """Return ``(effective_route, min_group_heads)`` for Ulysses pipelining."""
+    ) -> str:
+        """Return rank-consistent effective kernel route for Ulysses pipelining.
+
+        Never consults rank-local failure state (``_flashinfer_failed_plans`` or
+        ``_cudnn_failed``) so every Ulysses rank always enters the same
+        collective sequence and verification key.
+        """
         if self._use_flashinfer_cute_dsl_for_shape(
             batch=batch,
             sq=sq,
@@ -824,12 +832,9 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             kv_dtype=dtype,
             device_type=device.type,
             use_routing_override=False,
+            check_failed_plans=False,
         ):
-            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
-                _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS,
-            )
-
-            return ("flashinfer_cute_dsl", _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS)
+            return "flashinfer_cute_dsl"
         if _use_cudnn_sdpa_for_shape(
             self,
             batch=batch,
@@ -840,9 +845,10 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             head_dim=head_dim,
             dtype=dtype,
             device_type=device.type,
+            check_cudnn_failed=False,
         ):
-            return ("cudnn", 1)
-        return (f"fa:{type(self.fa_impl).__name__}", 1)
+            return "cudnn"
+        return f"fa:{type(self.fa_impl).__name__}"
 
     def forward_into(
         self,
@@ -852,7 +858,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         out: torch.Tensor | None,
         attn_metadata: AttentionMetadata,
     ) -> bool:
-        if self._use_flashinfer_cute_dsl(query, key, value) or self._use_cudnn_sdpa(
+        if self._use_cudnn_sdpa(query, key, value) or self._use_flashinfer_cute_dsl(
             query, key, value
         ):
             return False
@@ -892,6 +898,11 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                     f"D={query.shape[3]}/{value.shape[3]}, dtype={query.dtype}"
                 )
                 if _is_transient_allocation_error(e):
+                    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                        mark_transient_fallback,
+                    )
+
+                    mark_transient_fallback()
                     logger.warning_once(
                         "FlashInfer cute-dsl attention hit a transient allocation "
                         "error for %s (%s); falling back to cuDNN SDPA for this "

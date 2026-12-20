@@ -774,11 +774,10 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
     monkeypatch,
 ):
     """56 heads / Ulysses 4 (14 heads/rank) with alternating exact and lossless:
-    - Auto grouping picks 2 groups of 7 heads under lossless (FlashInfer) and
-      7 groups of 2 heads under exact (cuDNN), keeping both sequential and
-      grouped calls on the same kernel.
-    - Explicit 7 groups (2 heads/group) under lossless pins grouped calls to
-      FlashInfer to match sequential's 14-head FlashInfer route.
+    - Auto grouping keeps the existing 7x2 head-group split untouched while
+      pipeline_head_group_routing pins grouped H=2 calls to FlashInfer under
+      lossless so sequential (14h) and grouped (7x2h) run the same kernel.
+    - Under exact, both sequential (14h) and grouped (7x2h) run cuDNN SDPA.
     - Verification keys include the effective route so exact and lossless never
       poison or skip each other's verification.
     """
@@ -787,67 +786,15 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
     from sglang.multimodal_gen.runtime.distributed.device_communicators import (
         ipc_a2a_multi,
     )
-    from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+        pipeline_head_group_routing,
+    )
     from sglang.multimodal_gen.runtime.managers.forward_context import (
         set_forward_context,
     )
     from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
 
-    # 1) _auto_pipeline_groups respects min_group_heads for 56h/u4, 40h/u4, 56h/u2, 56h/u8.
-    monkeypatch.setattr(ipc_a2a_multi, "_sm_count", lambda _dev: 148)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    plan_h3_u4 = ipc_a2a_multi._PipelinePlan(
-        batch=1,
-        s_local=9472,
-        heads=(56, 56, 56),
-        head_dim=128,
-        replicated=(0, 0, 0),
-        replicated_first=True,
-        world=4,
-        groups=-1,
-    )
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u4, min_group_heads=1) == 7
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u4, min_group_heads=4) == 2
-
-    plan_wan_u4 = ipc_a2a_multi._PipelinePlan(
-        batch=1,
-        s_local=18900,
-        heads=(40, 40, 40),
-        head_dim=128,
-        replicated=(0, 0, 0),
-        replicated_first=True,
-        world=4,
-        groups=-1,
-    )
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_wan_u4, min_group_heads=1) == 5
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_wan_u4, min_group_heads=4) == 2
-
-    plan_h3_u2 = ipc_a2a_multi._PipelinePlan(
-        batch=1,
-        s_local=18944,
-        heads=(56, 56, 56),
-        head_dim=128,
-        replicated=(0, 0, 0),
-        replicated_first=True,
-        world=2,
-        groups=-1,
-    )
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u2, min_group_heads=4) == 7
-
-    plan_h3_u8 = ipc_a2a_multi._PipelinePlan(
-        batch=1,
-        s_local=4736,
-        heads=(56, 56, 56),
-        head_dim=128,
-        replicated=(0, 0, 0),
-        replicated_first=True,
-        world=8,
-        groups=-1,
-    )
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u8, min_group_heads=1) == 7
-    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u8, min_group_heads=4) == 0
-
-    # 2) MiniMax-H3 pipelined attention with 56 heads / Ulysses 4 alternating exact & lossless.
+    # 1) MiniMax-H3 pipelined attention with 56 heads / Ulysses 4 alternating exact & lossless.
     b200 = _make_b200_dynamic_impl(num_heads=56, head_size=128)
     routed: list[tuple[str, int]] = []
 
@@ -901,23 +848,19 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
     captured_calls: list[dict] = []
 
     def _fake_transport(q, k, v, attend, groups, **options):
-        min_gh = options["min_group_heads"]
-        chosen_groups = (
-            ipc_a2a_multi._auto_pipeline_groups(plan_h3_u4, min_group_heads=min_gh)
-            if groups < 0
-            else groups
-        )
+        assert "min_group_heads" not in options
+        # Existing auto-grouping chooses 7 groups of 2 heads on 56h/u4.
+        chosen_groups = 7 if groups < 0 else groups
         group_heads = 56 // (4 * chosen_groups)
         captured_calls.append(
             {
                 "groups_arg": groups,
                 "chosen_groups": chosen_groups,
                 "group_heads": group_heads,
-                "min_group_heads": min_gh,
                 "signature": options["signature"],
             }
         )
-        # Sequential call sees 14 heads; grouped call sees group_heads.
+        # Sequential call sees 14 heads; grouped call sees group_heads (= 2).
         q_seq, k_seq, v_seq = _fake_cuda_qkv(37760, 37760, 14)
         b200.forward(q_seq, k_seq, v_seq, None)
         q_grp = _FakeCuda3D((37888, group_heads, 128))
@@ -930,7 +873,7 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
     h3_lossless = SimpleNamespace(sampling_params=SimpleNamespace(quality="lossless"))
     h3_exact = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
 
-    # Auto mode (-1): alternating lossless -> exact -> lossless.
+    # Auto mode (-1): alternating lossless -> exact -> lossless across 7x2 groups.
     monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
     for batch_ctx in (h3_lossless, h3_exact, h3_lossless):
         with set_forward_context(0, None, forward_batch=batch_ctx):
@@ -946,46 +889,21 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
             )
 
     assert [
-        (c["chosen_groups"], c["group_heads"], c["min_group_heads"], c["signature"][-1])
+        (c["chosen_groups"], c["group_heads"], c["signature"][-1])
         for c in captured_calls
     ] == [
-        (2, 7, 4, "flashinfer_cute_dsl"),
-        (7, 2, 1, "cudnn"),
-        (2, 7, 4, "flashinfer_cute_dsl"),
+        (7, 2, "flashinfer_cute_dsl"),
+        (7, 2, "cudnn"),
+        (7, 2, "flashinfer_cute_dsl"),
     ]
     assert routed == [
         ("fi", 14),
-        ("fi", 7),
+        ("fi", 2),
         ("cudnn", 14),
         ("cudnn", 2),
         ("fi", 14),
-        ("fi", 7),
+        ("fi", 2),
     ]
-
-    # Explicit groups=7 (2 heads/group): lossless STILL pins grouped H=2 to FlashInfer
-    # to match sequential H=14, and exact keeps a separate verification signature.
-    captured_calls.clear()
-    routed.clear()
-    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 7)
-    for batch_ctx in (h3_lossless, h3_exact):
-        with set_forward_context(0, None, forward_batch=batch_ctx):
-            h3._minimax_h3_pipelined_attention(
-                attention,
-                q_shard,
-                q_shard,
-                q_shard,
-                cu_seqlens=cu,
-                cu_seqlens_host=(0, 37760, 37888),
-                max_seqlen=37760,
-                sequential=lambda: None,
-            )
-
-    assert captured_calls[0]["chosen_groups"] == 7
-    assert captured_calls[0]["group_heads"] == 2
-    assert captured_calls[0]["signature"] != captured_calls[1]["signature"]
-    assert captured_calls[0]["signature"][-1] == "flashinfer_cute_dsl"
-    assert captured_calls[1]["signature"][-1] == "cudnn"
-    assert routed == [("fi", 14), ("fi", 2), ("cudnn", 14), ("cudnn", 2)]
 
     # Verification key isolation inside IpcA2AMultiState: mismatching lossless
     # must not disable exact, and verifying exact must not skip lossless.
@@ -1003,94 +921,39 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
     state.verified.add(exact_check)
     assert lossless_check not in state.verified
 
-    # 3) USPAttention._pipelined_ulysses scopes _pipeline_declined & signature by route:
-    # declining lossless on 56h/u8 (where min_group_heads=4 cannot split 7 local heads)
-    # must NOT block subsequent exact requests of the same tensor shape.
-    usp = SimpleNamespace(
-        backend=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
-        attn_impl=b200,
-        causal=False,
-        softmax_scale=128**-0.5,
-        _pipeline_declined=set(),
-    )
-
-    q4 = SimpleNamespace(
-        shape=(1, 4736, 56, 128),
-        dtype=torch.bfloat16,
-        device=SimpleNamespace(type="cuda"),
-        is_cuda=True,
-        stride=lambda: (4736 * 56 * 128, 56 * 128, 128, 1),
-    )
-    usp_seen: list[tuple[str, int]] = []
-
-    def _usp_transport(_q, _k, _v, _attend, _groups, **options):
-        usp_seen.append((options["signature"][-1], options["min_group_heads"]))
-        return None if options["min_group_heads"] == 4 else "ok"
-
-    import sglang.multimodal_gen.runtime.layers.attention.layer as layer_mod
-
-    monkeypatch.setattr(layer_mod.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
-    monkeypatch.setattr(layer_mod, "get_ulysses_parallel_world_size", lambda: 8)
-    monkeypatch.setattr(layer_mod, "get_ring_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(ipc_a2a_multi, "ulysses_pipelined_attention", _usp_transport)
-
-    with set_forward_context(0, None, quality="lossless"):
-        assert (
-            USPAttention._pipelined_ulysses(
-                usp, q4, q4, q4, lambda *a: None, None, layout="dense"
-            )
-            is None
-        )
-        # Second lossless call hits _pipeline_declined cache without invoking transport.
-        assert (
-            USPAttention._pipelined_ulysses(
-                usp, q4, q4, q4, lambda *a: None, None, layout="dense"
-            )
-            is None
-        )
-    with set_forward_context(0, None, quality="exact"):
-        assert (
-            USPAttention._pipelined_ulysses(
-                usp, q4, q4, q4, lambda *a: None, None, layout="dense"
-            )
-            == "ok"
-        )
-
-    assert usp_seen == [("flashinfer_cute_dsl", 4), ("cudnn", 1)]
-
-    # 4) Explicit FlashInferCuteDSLImpl reports consistent pipeline_routing_decision
+    # 2) Explicit FlashInferCuteDSLImpl reports rank-consistent pipeline_routing_decision
     # and keeps H=2 head groups on FlashInfer when pinned to sequential H=14.
-    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
-        pipeline_head_group_routing,
-    )
-
     explicit = FlashInferCuteDSLImpl(
         num_heads=56, head_size=128, causal=False, softmax_scale=128**-0.5
     )
-    assert explicit.pipeline_routing_decision(
-        batch=1,
-        sq=37760,
-        skv=37760,
-        num_heads=14,
-        num_kv_heads=14,
-        head_dim=128,
-        value_head_dim=128,
-        dtype=torch.bfloat16,
-        device=q_shard.device,
-    ) == ("flashinfer_cute_dsl", 4)
-    assert explicit.pipeline_routing_decision(
-        batch=1,
-        sq=37760,
-        skv=512,
-        num_heads=14,
-        num_kv_heads=14,
-        head_dim=128,
-        value_head_dim=128,
-        dtype=torch.bfloat16,
-        device=q_shard.device,
-    ) == ("cudnn", 1)
+    assert (
+        explicit.pipeline_routing_decision(
+            batch=1,
+            sq=37760,
+            skv=37760,
+            num_heads=14,
+            num_kv_heads=14,
+            head_dim=128,
+            value_head_dim=128,
+            dtype=torch.bfloat16,
+            device=q_shard.device,
+        )
+        == "flashinfer_cute_dsl"
+    )
+    assert (
+        explicit.pipeline_routing_decision(
+            batch=1,
+            sq=37760,
+            skv=512,
+            num_heads=14,
+            num_kv_heads=14,
+            head_dim=128,
+            value_head_dim=128,
+            dtype=torch.bfloat16,
+            device=q_shard.device,
+        )
+        == "cudnn"
+    )
     q2, k2, v2 = _fake_cuda_qkv(37760, 37760, 2)
     assert (
         explicit._should_fallback_to_cudnn(
@@ -1106,19 +969,337 @@ def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolat
             is False
         )
 
-    # 5) IpcA2AMultiState._plan caches distinct group counts for min_group_heads=4 vs 1.
-    plan_state = ipc_a2a_multi.IpcA2AMultiState()
-    plan_state.world = 4
-    monkeypatch.setattr(plan_state, "_prebuild_group_copies", lambda *_a: None)
-    q_plan = SimpleNamespace(shape=(1, 9472, 56, 128), dtype=torch.bfloat16)
-    p_lossless = plan_state._plan(
-        q_plan, q_plan, q_plan, (None, None, None), True, -1, False, min_group_heads=4
+
+def test_rank_local_fallback_state_never_alters_pipeline_routing_decision():
+    """Rank-local _flashinfer_failed_plans and _cudnn_failed must never change
+    pipeline_routing_decision so every Ulysses rank stays on the same
+    collective sequence and verification signature."""
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
     )
-    p_exact = plan_state._plan(
-        q_plan, q_plan, q_plan, (None, None, None), True, -1, False, min_group_heads=1
+
+    rank0 = _make_b200_dynamic_impl(num_heads=56, head_size=128)
+    rank1 = _make_b200_dynamic_impl(num_heads=56, head_size=128)
+
+    # Simulate rank 0 hitting both a deterministic FlashInfer failure and a cuDNN failure.
+    rank0.flashinfer_cute_dsl_impl.forward = lambda *_a: (_ for _ in ()).throw(
+        RuntimeError("unsupported tile config")
     )
-    assert p_lossless is not None and p_lossless.groups == 2
-    assert p_exact is not None and p_exact.groups == 7
+    rank0.cudnn_impl.forward = lambda *_a: (_ for _ in ()).throw(
+        RuntimeError("cuDNN workspace alloc failed")
+    )
+    rank0.fa_impl.forward = lambda *_a, **_kw: "fa"
+
+    q_big = _fake_cuda_qkv(75600, 75600, 14)
+    with set_forward_context(0, None, quality="lossless"):
+        assert rank0.forward(*q_big, None) == "fa"
+    assert len(rank0._flashinfer_failed_plans) == 1
+    assert rank0._cudnn_failed is True
+    assert len(rank1._flashinfer_failed_plans) == 0
+    assert rank1._cudnn_failed is False
+
+    # Local forward respects rank0's failed caches, but pipeline_routing_decision
+    # remains identical across rank0 and rank1 under both lossless and exact!
+    for quality, expected in (("lossless", "flashinfer_cute_dsl"), ("exact", "cudnn")):
+        with set_forward_context(0, None, quality=quality):
+            r0 = rank0.pipeline_routing_decision(
+                batch=1,
+                sq=75600,
+                skv=75600,
+                num_heads=14,
+                num_kv_heads=14,
+                head_dim=128,
+                value_head_dim=128,
+                dtype=torch.bfloat16,
+                device=q_big[0].device,
+            )
+            r1 = rank1.pipeline_routing_decision(
+                batch=1,
+                sq=75600,
+                skv=75600,
+                num_heads=14,
+                num_kv_heads=14,
+                head_dim=128,
+                value_head_dim=128,
+                dtype=torch.bfloat16,
+                device=q_big[0].device,
+            )
+            assert r0 == r1 == expected
+
+
+def test_transient_fallback_during_first_sight_allows_verification_retry(monkeypatch):
+    """A transient OOM fallback during first-sight verification must return the
+    reference without permanently poisoning IPC_A2A_MULTI.mismatched, so the
+    subsequent call verifies cleanly once memory recovers. Genuine mismatches
+    (with no transient fallback) stay permanently disabled."""
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        ipc_a2a_multi,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.layer import (
+        reconcile_transient_verification_mismatch,
+    )
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    b200 = _make_b200_dynamic_impl(num_heads=56, head_size=128)
+    oom_exc_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+    fi_calls = 0
+
+    def _fi_oom_on_first_group(q, k, v, _meta):
+        nonlocal fi_calls
+        fi_calls += 1
+        # Call 1 = sequential reference (14h, succeeds).
+        # Call 2 = first grouped call (2h, transient OOM -> falls back to cuDNN).
+        # Calls 3+ = subsequent retry (succeeds on both sequential and grouped).
+        if fi_calls == 2:
+            raise oom_exc_cls("CUDA out of memory. Tried to allocate 512 MiB")
+        return torch.ones((q.shape[0], q.shape[1], q.shape[2], q.shape[3]))
+
+    b200.flashinfer_cute_dsl_impl.forward = _fi_oom_on_first_group
+    b200.cudnn_impl.forward = lambda q, k, v, _m: torch.zeros(
+        (q.shape[0], q.shape[1], q.shape[2], q.shape[3])
+    )
+
+    attention = SimpleNamespace(
+        _attention_backend_enum=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        _attention_impl=b200,
+    )
+
+    class _FakeCuda3D:
+        def __init__(self, shape):
+            self.shape = shape
+            self.dtype = torch.bfloat16
+            self.device = SimpleNamespace(type="cuda")
+            self.ndim = 3
+
+        def __getitem__(self, item):
+            if isinstance(item, slice):
+                stop = self.shape[0] if item.stop is None else item.stop
+                start = 0 if item.start is None else item.start
+                return _FakeCuda3D((stop - start, self.shape[1], self.shape[2]))
+            raise TypeError(item)
+
+        def unsqueeze(self, dim):
+            assert dim == 0
+            return SimpleNamespace(
+                shape=(1, *self.shape),
+                dtype=self.dtype,
+                device=self.device,
+                ndim=4,
+            )
+
+    state = ipc_a2a_multi.IpcA2AMultiState()
+    monkeypatch.setattr(ipc_a2a_multi, "IPC_A2A_MULTI", state)
+    monkeypatch.setattr(h3, "get_ulysses_ctx", lambda: (4, 0))
+    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(
+        h3.torch,
+        "empty_like",
+        lambda t: torch.empty(t.shape, dtype=t.dtype),
+    )
+
+    # Simulate _first_sight verification semantics on the shared state.
+    def _fake_first_sight_transport(q, k, v, attend, groups, **options):
+        key = ("pipeline", "plan-56h-u4-g7", q.dtype)
+        check = (key, options["signature"])
+        if check in state.mismatched:
+            return None
+        q_grp = _FakeCuda3D((1088, 2, 128))
+        if check in state.verified:
+            return attend(q_grp, q_grp, q_grp)
+        ref = options["sequential"]()
+        merged = attend(q_grp, q_grp, q_grp)
+        if torch.equal(merged[:1024, :2], ref[:, :2]):
+            state.verified.add(check)
+            return merged
+        state.mismatched.add(check)
+        return ref
+
+    monkeypatch.setattr(
+        ipc_a2a_multi, "ulysses_pipelined_attention", _fake_first_sight_transport
+    )
+
+    q_shard = _FakeCuda3D((272, 56, 128))
+    cu = torch.tensor([0, 1024, 1088], dtype=torch.int32)
+    h3_lossless = SimpleNamespace(sampling_params=SimpleNamespace(quality="lossless"))
+
+    def _seq():
+        q_seq, k_seq, v_seq = _fake_cuda_qkv(1024, 1024, 14)
+        return b200.forward(q_seq, k_seq, v_seq, None)[0]
+
+    with set_forward_context(0, None, forward_batch=h3_lossless):
+        # Attempt 1: grouped call hits transient OOM -> falls back to cuDNN ->
+        # returns reference (all ones), does NOT permanently poison state.mismatched.
+        out1 = h3._minimax_h3_pipelined_attention(
+            attention,
+            q_shard,
+            q_shard,
+            q_shard,
+            cu_seqlens=cu,
+            cu_seqlens_host=(0, 1024, 1088),
+            max_seqlen=1024,
+            sequential=_seq,
+        )
+        assert out1 is not None and torch.all(out1 == 1)
+        assert len(state.mismatched) == 0
+        assert len(state.verified) == 0
+
+        # Attempt 2: memory recovered -> both sequential and grouped run FlashInfer
+        # -> bytewise equal -> check moves into state.verified!
+        out2 = h3._minimax_h3_pipelined_attention(
+            attention,
+            q_shard,
+            q_shard,
+            q_shard,
+            cu_seqlens=cu,
+            cu_seqlens_host=(0, 1024, 1088),
+            max_seqlen=1024,
+            sequential=_seq,
+        )
+        assert out2 is not None and torch.all(out2[:1024] == 1)
+        assert len(state.mismatched) == 0
+        assert len(state.verified) == 1
+
+    # Verify rank-agreed reconciliation for multi-rank distributed MAX reduction,
+    # genuine mismatch retention, and bounded retries.
+    dist_state = ipc_a2a_multi.IpcA2AMultiState()
+    dist_state.group = object()
+    check_item = ("pipeline", "plan", ("sig", "flashinfer_cute_dsl"))
+    dist_state.mismatched.add(check_item)
+
+    reduced_values: list[int] = []
+
+    def _fake_all_reduce_peer_fallback(tensor, op=None, group=None):
+        reduced_values.append(int(tensor.item()))
+        # Peer rank had a transient fallback even though this rank had 0.
+        tensor.fill_(1)
+
+    with (
+        patch("torch.distributed.is_available", return_value=True),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.cuda.is_available", return_value=False),
+        patch(
+            "torch.distributed.all_reduce",
+            side_effect=_fake_all_reduce_peer_fallback,
+        ),
+    ):
+        assert (
+            reconcile_transient_verification_mismatch(
+                dist_state, {check_item}, had_transient_fallback=False
+            )
+            is True
+        )
+        assert check_item not in dist_state.mismatched
+        assert reduced_values == [0]
+
+    # Genuine mismatch (no rank had transient fallback) stays permanently mismatched.
+    dist_state.mismatched.add(check_item)
+    with (
+        patch("torch.distributed.is_available", return_value=True),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.cuda.is_available", return_value=False),
+        patch("torch.distributed.all_reduce", side_effect=lambda t, **_: None),
+    ):
+        assert (
+            reconcile_transient_verification_mismatch(
+                dist_state, {check_item}, had_transient_fallback=False
+            )
+            is False
+        )
+        assert check_item in dist_state.mismatched
+
+
+def test_masked_and_varlen_usp_pipelines_ignore_flashinfer_routing(monkeypatch):
+    """Masked and varlen SDPA USPAttention callbacks never run dense FlashInfer
+    routing, so _pipelined_ulysses must not apply FlashInfer routing overrides
+    or mutate their verification signatures, while dense layouts do."""
+    from types import SimpleNamespace
+
+    import sglang.multimodal_gen.runtime.layers.attention.layer as layer_mod
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        ipc_a2a_multi,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+        effective_routing_heads,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+
+    b200 = _make_b200_dynamic_impl(num_heads=24, head_size=128)
+    usp = SimpleNamespace(
+        backend=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        attn_impl=b200,
+        causal=False,
+        softmax_scale=128**-0.5,
+        _pipeline_declined=set(),
+    )
+    # 24 heads / Ulysses 4 = 6 local heads (e.g. tail-padded FLUX 3).
+    q4 = SimpleNamespace(
+        shape=(1, 1024, 24, 128),
+        dtype=torch.bfloat16,
+        device=SimpleNamespace(type="cuda"),
+        is_cuda=True,
+        stride=lambda: (1024 * 24 * 128, 24 * 128, 128, 1),
+    )
+
+    observed: list[tuple[str, tuple, tuple[int, int]]] = []
+
+    def _capture_transport(_q, _k, _v, attend, _groups, **options):
+        assert "min_group_heads" not in options
+        eff = attend(None, None, None)
+        observed.append((options["signature"][3], options["signature"], eff))
+        return "ok"
+
+    monkeypatch.setattr(layer_mod.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setattr(layer_mod, "get_ulysses_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(layer_mod, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        ipc_a2a_multi, "ulysses_pipelined_attention", _capture_transport
+    )
+
+    def _attend_probe(*_a):
+        return effective_routing_heads(3, 3)
+
+    with set_forward_context(0, None, quality="lossless"):
+        # Masked layouts (uses_dense_impl=False default): untouched signature and no routing override.
+        for layout in ("masked", "masked-tail", "replicated-prefix-masked"):
+            assert (
+                USPAttention._pipelined_ulysses(
+                    usp, q4, q4, q4, _attend_probe, None, layout=layout
+                )
+                == "ok"
+            )
+        # Dense layout (uses_dense_impl=True): attaches route and pins routing heads to H_local=6.
+        assert (
+            USPAttention._pipelined_ulysses(
+                usp,
+                q4,
+                q4,
+                q4,
+                _attend_probe,
+                None,
+                layout="dense",
+                uses_dense_impl=True,
+            )
+            == "ok"
+        )
+
+    assert len(observed) == 4
+    for layout, sig, eff in observed[:3]:
+        assert len(sig) == 4, f"masked layout {layout} should keep 4-tuple signature"
+        assert eff == (3, 3), f"masked layout {layout} must not override routing heads"
+    assert observed[3][0] == "dense"
+    assert len(observed[3][1]) == 5 and observed[3][1][-1] == "flashinfer_cute_dsl"
+    assert observed[3][2] == (6, 6)
 
 
 def test_dynamic_cudnn_per_plan_fallback_and_transient_oom_recovery(caplog):
@@ -1160,34 +1341,27 @@ def test_dynamic_cudnn_per_plan_fallback_and_transient_oom_recovery(caplog):
         assert b200.forward(*q_big, None) == "cudnn:75600"
         # 3) Unrelated medium shape still routes to FlashInfer!
         assert b200.forward(*q_med, None) == "fi:37760"
-        assert b200.pipeline_routing_decision(
-            batch=1,
-            sq=75600,
-            skv=75600,
-            num_heads=14,
-            num_kv_heads=14,
-            head_dim=128,
-            value_head_dim=128,
-            dtype=torch.bfloat16,
-            device=q_big[0].device,
-        ) == ("cudnn", 1)
-        assert b200.pipeline_routing_decision(
-            batch=1,
-            sq=37760,
-            skv=37760,
-            num_heads=14,
-            num_kv_heads=14,
-            head_dim=128,
-            value_head_dim=128,
-            dtype=torch.bfloat16,
-            device=q_med[0].device,
-        ) == ("flashinfer_cute_dsl", 4)
+        # 4) Rank-consistent pipeline_routing_decision is NOT altered by local failure cache.
+        assert (
+            b200.pipeline_routing_decision(
+                batch=1,
+                sq=75600,
+                skv=75600,
+                num_heads=14,
+                num_kv_heads=14,
+                head_dim=128,
+                value_head_dim=128,
+                dtype=torch.bfloat16,
+                device=q_big[0].device,
+            )
+            == "flashinfer_cute_dsl"
+        )
 
     assert fi_attempts == [75600, 37760]
     assert cudnn_calls == [75600, 75600]
     assert any("Sq=75600, Skv=75600" in rec.getMessage() for rec in caplog.records)
 
-    # 4) Transient OOM / allocation failures must NOT cache the plan key; next call recovers.
+    # 5) Transient OOM / allocation failures must NOT cache the plan key; next call recovers.
     oom_calls = 0
     oom_exc_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
 
@@ -1208,7 +1382,7 @@ def test_dynamic_cudnn_per_plan_fallback_and_transient_oom_recovery(caplog):
         assert b200.forward(*q_oom, None) == "fi-recovered:16384"
     assert oom_calls == 3
 
-    # 5) Deterministic failure cache is bounded to _MAX_FAILED_FLASHINFER_PLANS.
+    # 6) Deterministic failure cache is bounded to _MAX_FAILED_FLASHINFER_PLANS.
     b200.flashinfer_cute_dsl_impl.forward = lambda q, k, v, _m: (_ for _ in ()).throw(
         RuntimeError("unsupported shape")
     )
@@ -1223,13 +1397,19 @@ def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkey
     """During breakable CUDA graph warmup/capture or raw CUDA stream capture,
     dense attention stays on cuDNN SDPA so later eager resolutions cannot evict
     or replan captured FlashInfer wrapper/indptr buffers. Eager BCG replay
-    breaks (outside enable_breakable_cuda_graph) keep using FlashInfer."""
+    breaks (outside enable_breakable_cuda_graph) keep using FlashInfer.
+    Also verifies hybrid DynamicCudnnSDPAImpl -> FlashInferCuteDSLImpl checks
+    is_cuda_graph_capture_active() exactly once per forward (no duplicate check),
+    while direct FlashInferCuteDSLImpl still checks it once."""
     from types import SimpleNamespace
 
     from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
         replay_token_scope,
     )
     from sglang.multimodal_gen.runtime.layers.attention import layer as layer_mod
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        flashinfer_cute_dsl as fi_mod,
+    )
     from sglang.multimodal_gen.runtime.managers.forward_context import (
         set_forward_context,
     )
@@ -1238,6 +1418,7 @@ def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkey
     )
 
     b200 = _make_b200_dynamic_impl(num_heads=48, head_size=128)
+    assert b200.flashinfer_cute_dsl_impl.check_cuda_graph_capture is False
     routed: list[str] = []
     b200.flashinfer_cute_dsl_impl.forward = lambda q, k, v, _m: (
         routed.append("fi") or "fi"
@@ -1279,10 +1460,44 @@ def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkey
 
     assert routed == ["fi", "cudnn", "cudnn", "fi"]
 
-    # Explicit FlashInferCuteDSLImpl also falls back to cuDNN during graph capture.
+    # Hybrid DynamicCudnnSDPAImpl -> FlashInferCuteDSLImpl checks capture exactly ONCE
+    # per forward (and 0 times during forward_into due to _use_cudnn_sdpa short-circuit).
+    b200_real_nested = _make_b200_dynamic_impl(num_heads=4, head_size=128)
+    capture_checks = 0
+    orig_capture_check = fi_mod.is_cuda_graph_capture_active
+
+    def _counting_capture_check() -> bool:
+        nonlocal capture_checks
+        capture_checks += 1
+        return orig_capture_check()
+
+    monkeypatch.setattr(fi_mod, "is_cuda_graph_capture_active", _counting_capture_check)
+    monkeypatch.setattr(
+        fi_mod, "_flatten_bshd_dense", lambda t, **_: torch.zeros(1024, 4, 128)
+    )
+    monkeypatch.setattr(
+        b200_real_nested.flashinfer_cute_dsl_impl,
+        "_run_ragged",
+        lambda q3, *_a, **_kw: q3,
+    )
+    q_hyb, k_hyb, v_hyb = _fake_cuda_qkv(1024, 1024, 4)
+    with set_forward_context(0, None, quality="lossless"):
+        assert b200_real_nested.forward_into(q_hyb, k_hyb, v_hyb, None, None) is False
+        assert capture_checks == 0
+        out_hyb = b200_real_nested.forward(q_hyb, k_hyb, v_hyb, None)
+        assert out_hyb.shape == (1, 1024, 4, 128)
+        assert capture_checks == 1
+
+    # Direct FlashInferCuteDSLImpl still checks capture once per forward and falls back
+    # to cuDNN when capturing.
     explicit = FlashInferCuteDSLImpl(
         num_heads=48, head_size=128, causal=False, softmax_scale=128**-0.5
     )
+    assert explicit.check_cuda_graph_capture is True
+    monkeypatch.setattr(explicit, "_run_ragged", lambda q3, *_a, **_kw: q3)
+    capture_checks = 0
+    explicit.forward(q_hyb, k_hyb, v_hyb, None)
+    assert capture_checks == 1
     with enable_breakable_cuda_graph():
         assert (
             explicit._should_fallback_to_cudnn(

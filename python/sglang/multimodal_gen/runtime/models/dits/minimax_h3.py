@@ -93,6 +93,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
     get_pipeline_routing_decision,
+    reconcile_transient_verification_mismatch,
     supports_pipelined_attention,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
@@ -935,11 +936,11 @@ def _minimax_h3_pipelined_attention(
         attention_kwargs["first_segment_sparse_query_block_mask"] = (
             sparse_query_block_mask
         )
-    from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-        ulysses_pipelined_attention,
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        ipc_a2a_multi,
     )
 
-    route, min_group_heads = (None, 1)
+    route: str | None = None
     h_local = 0
     h_kv_local = 0
     if hasattr(impl, "pipeline_routing_decision"):
@@ -954,7 +955,7 @@ def _minimax_h3_pipelined_attention(
                 }
                 if len(lengths) == 1 and 0 not in lengths:
                     eff_batch = len(cu_seqlens_host) - 1
-            route, min_group_heads = get_pipeline_routing_decision(
+            route = get_pipeline_routing_decision(
                 impl,
                 batch=eff_batch,
                 sq=max_seqlen,
@@ -977,22 +978,45 @@ def _minimax_h3_pipelined_attention(
         ),
         **attention_kwargs,
     )
-    return ulysses_pipelined_attention(
-        q,
-        k,
-        v,
-        attend,
-        groups,
-        fill=fill,
-        sequential=sequential,
-        signature=(
-            type(impl).__name__,
-            fill is not None,
-            _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
-            route,
-        ),
-        min_group_heads=min_group_heads,
+    signature: tuple[Any, ...] = (
+        type(impl).__name__,
+        fill is not None,
+        _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
     )
+    if route is not None:
+        signature = (*signature, route)
+
+    track_fallback = sequential is not None and route == "flashinfer_cute_dsl"
+    ipc_state = ipc_a2a_multi.IPC_A2A_MULTI if track_fallback else None
+    prev_mismatched = frozenset(ipc_state.mismatched) if ipc_state is not None else None
+    if track_fallback:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            track_transient_fallback,
+        )
+
+        fallback_ctx = track_transient_fallback()
+    else:
+        fallback_ctx = nullcontext()
+    with fallback_ctx as fallback_flag:
+        out = ipc_a2a_multi.ulysses_pipelined_attention(
+            q,
+            k,
+            v,
+            attend,
+            groups,
+            fill=fill,
+            sequential=sequential,
+            signature=signature,
+        )
+    if ipc_state is not None and prev_mismatched is not None:
+        newly_mismatched = ipc_state.mismatched - prev_mismatched
+        if newly_mismatched:
+            reconcile_transient_verification_mismatch(
+                ipc_state,
+                newly_mismatched,
+                had_transient_fallback=bool(fallback_flag and fallback_flag[0]),
+            )
+    return out
 
 
 def _minimax_h3_group_attend(

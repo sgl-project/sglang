@@ -5,7 +5,8 @@ import functools
 import os
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import Literal, Type
+from typing import Any, Literal, Type
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn as nn
@@ -140,6 +141,12 @@ def supports_pipelined_attention(
     return True
 
 
+_MAX_TRANSIENT_VERIFY_RETRIES = 3
+_TRANSIENT_VERIFY_RETRIES: WeakKeyDictionary[Any, tuple[int, dict[Any, int]]] = (
+    WeakKeyDictionary()
+)
+
+
 def get_pipeline_routing_decision(
     impl: AttentionImpl,
     *,
@@ -152,17 +159,16 @@ def get_pipeline_routing_decision(
     value_head_dim: int,
     dtype: torch.dtype,
     device: torch.device,
-) -> tuple[str | None, int]:
-    """Return ``(effective_route, min_group_heads)`` for Ulysses pipelining.
+) -> str | None:
+    """Return the rank-consistent effective kernel route for Ulysses pipelining.
 
-    ``effective_route`` scopes pipeline verification and decline caches to the
-    sequential call's active kernel choice (for example exact vs lossless).
-    ``min_group_heads`` keeps automatic head-group splits inside that kernel's
-    head-count envelope.
+    Scopes pipeline verification and decline caches to the sequential call's
+    active kernel choice (for example exact vs lossless) without consulting
+    rank-local fallback state.
     """
     resolver = getattr(impl, "pipeline_routing_decision", None)
     if resolver is None:
-        return (None, 1)
+        return None
     return resolver(
         batch=batch,
         sq=sq,
@@ -174,6 +180,62 @@ def get_pipeline_routing_decision(
         dtype=dtype,
         device=device,
     )
+
+
+def reconcile_transient_verification_mismatch(
+    ipc_state: Any,
+    newly_mismatched: set[Any],
+    *,
+    had_transient_fallback: bool,
+) -> bool:
+    """Keep a pipeline verifiable when first-sight mismatch stemmed from a transient fallback.
+
+    Called only when ``_first_sight`` just added ``newly_mismatched`` on every
+    rank identically (zero cost on steady-state or passing verification calls).
+    All ranks agree on whether any rank hit a transient fallback so every rank
+    either retries verification together or keeps the mismatch together.
+    """
+    if not newly_mismatched:
+        return False
+    group = getattr(ipc_state, "group", None)
+    if (
+        group is not None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        device = (
+            torch.cuda.current_device()
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
+        flag = torch.tensor(
+            [int(had_transient_fallback)], dtype=torch.int32, device=device
+        )
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        any_fallback = bool(flag.item())
+    else:
+        any_fallback = had_transient_fallback
+    if not any_fallback:
+        return False
+
+    mismatched_id = id(ipc_state.mismatched)
+    stored = _TRANSIENT_VERIFY_RETRIES.get(ipc_state)
+    if stored is None or stored[0] != mismatched_id:
+        counts: dict[Any, int] = {}
+        _TRANSIENT_VERIFY_RETRIES[ipc_state] = (mismatched_id, counts)
+    else:
+        counts = stored[1]
+
+    cleared = False
+    for item in newly_mismatched:
+        attempt = counts.get(item, 0) + 1
+        counts[item] = attempt
+        if attempt <= _MAX_TRANSIENT_VERIFY_RETRIES:
+            ipc_state.mismatched.discard(item)
+            cleared = True
+    return cleared
 
 
 def _resolve_sp_attention_mode(
@@ -1663,6 +1725,7 @@ class USPAttention(nn.Module):
                 attend,
                 sequential,
                 layout="dense",
+                uses_dense_impl=True,
                 attend_into=lambda q_group, k_group, v_group, out: (
                     self.attn_impl.forward_into(
                         q_group, k_group, v_group, out, ctx_attn_metadata
@@ -1796,6 +1859,7 @@ class USPAttention(nn.Module):
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        uses_dense_impl: bool = False,
     ) -> torch.Tensor | None:
         """Ulysses attention with the exchange pipelined over head groups.
 
@@ -1819,17 +1883,17 @@ class USPAttention(nn.Module):
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
-        route, min_group_heads = (None, 1)
+        route: str | None = None
         h_local = 0
         h_kv_local = 0
-        if hasattr(self.attn_impl, "pipeline_routing_decision"):
+        if uses_dense_impl and hasattr(self.attn_impl, "pipeline_routing_decision"):
             world = get_ulysses_parallel_world_size()
             if world > 0 and q.shape[2] % world == 0 and k.shape[2] % world == 0:
                 h_local = q.shape[2] // world
                 h_kv_local = k.shape[2] // world
                 rep_q = 0 if replicated[0] is None else replicated[0].shape[1]
                 rep_k = 0 if replicated[1] is None else replicated[1].shape[1]
-                route, min_group_heads = get_pipeline_routing_decision(
+                route = get_pipeline_routing_decision(
                     self.attn_impl,
                     batch=q.shape[0],
                     sq=world * q.shape[1] + rep_q,
@@ -1848,8 +1912,6 @@ class USPAttention(nn.Module):
             layout,
             groups,
             self.backend,
-            route,
-            min_group_heads,
             q.shape,
             k.shape,
             v.shape,
@@ -1859,6 +1921,8 @@ class USPAttention(nn.Module):
             tuple(None if t is None else (t.shape, t.stride()) for t in replicated),
             replicated_first,
         )
+        if route is not None:
+            key = (*key, route)
         if key in self._pipeline_declined:
             return None
         if (
@@ -1866,13 +1930,14 @@ class USPAttention(nn.Module):
             or get_request_skip_softmax_params() is not None
         ):
             return None
-        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-            ulysses_pipelined_attention,
+        from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+            ipc_a2a_multi,
         )
 
         if route == "flashinfer_cute_dsl":
             from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
                 pipeline_head_group_routing,
+                track_transient_fallback,
             )
 
             base_attend = attend
@@ -1893,26 +1958,43 @@ class USPAttention(nn.Module):
             with uncached_a2a_staging():
                 return sequential()
 
-        out = ulysses_pipelined_attention(
-            q,
-            k,
-            v,
-            attend,
-            groups,
-            sequential=None if sequential is None else reference,
-            signature=(
-                type(self.attn_impl).__name__,
-                self.causal,
-                self.softmax_scale,
-                layout,
-                route,
-            ),
-            replicated=replicated,
-            replicated_first=replicated_first,
-            attend_into=attend_into,
-            fill_all=fill_all,
-            min_group_heads=min_group_heads,
+        signature: tuple[Any, ...] = (
+            type(self.attn_impl).__name__,
+            self.causal,
+            self.softmax_scale,
+            layout,
         )
+        if route is not None:
+            signature = (*signature, route)
+
+        track_fallback = sequential is not None and route == "flashinfer_cute_dsl"
+        ipc_state = ipc_a2a_multi.IPC_A2A_MULTI if track_fallback else None
+        prev_mismatched = (
+            frozenset(ipc_state.mismatched) if ipc_state is not None else None
+        )
+        fallback_ctx = track_transient_fallback() if track_fallback else nullcontext()
+        with fallback_ctx as fallback_flag:
+            out = ipc_a2a_multi.ulysses_pipelined_attention(
+                q,
+                k,
+                v,
+                attend,
+                groups,
+                sequential=None if sequential is None else reference,
+                signature=signature,
+                replicated=replicated,
+                replicated_first=replicated_first,
+                attend_into=attend_into,
+                fill_all=fill_all,
+            )
+        if ipc_state is not None and prev_mismatched is not None:
+            newly_mismatched = ipc_state.mismatched - prev_mismatched
+            if newly_mismatched:
+                reconcile_transient_verification_mismatch(
+                    ipc_state,
+                    newly_mismatched,
+                    had_transient_fallback=bool(fallback_flag and fallback_flag[0]),
+                )
         if out is None:
             self._pipeline_declined.add(key)
         return out
@@ -1972,6 +2054,7 @@ class USPAttention(nn.Module):
             # exactly as inside the full call (PIPELINED_ATTENTION_BACKENDS)
             None,
             layout="dense-filled",
+            uses_dense_impl=True,
             attend_into=lambda q_group, k_group, v_group, out: (
                 self.attn_impl.forward_into(
                     q_group, k_group, v_group, out, ctx_attn_metadata
@@ -2366,6 +2449,7 @@ class USPAttention(nn.Module):
             sequential,
             layout="replicated-prefix" + ("-masked" if joint_mask is not None else ""),
             replicated=(q_rep, k_rep, v_rep),
+            uses_dense_impl=joint_mask is None,
         )
         return out if out is not None else sequential()
 
@@ -2649,6 +2733,7 @@ class USPAttention(nn.Module):
             sequential,
             layout="replicated-kv-prefix",
             replicated=(None, k_rep, v_rep),
+            uses_dense_impl=True,
         )
         return out if out is not None else sequential()
 
@@ -2726,6 +2811,7 @@ class USPAttention(nn.Module):
             layout="replicated-suffix",
             replicated=(q_rep, k_rep, v_rep),
             replicated_first=False,
+            uses_dense_impl=True,
         )
         return out if out is not None else sequential()
 

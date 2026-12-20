@@ -36,10 +36,17 @@ _SM100_FLASHINFER_CUTE_DSL_MIN_SEQ_LEN = 1024
 _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM = 128
 
 # Active sequential head counts while dispatching Ulysses head-group slices so
-# every group selects the same kernel as the sequential call even when an
-# explicit group count splits heads below _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS.
+# every group selects the same kernel as the sequential call even when a group
+# split reduces per-group heads below _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS.
 _PIPELINE_ROUTING_HEADS: ContextVar[tuple[int, int] | None] = ContextVar(
     "flashinfer_cute_dsl_pipeline_routing_heads", default=None
+)
+
+# Tracks whether a transient allocation fallback fired during an active
+# first-sight Ulysses verification call so callers can retry verification
+# instead of permanently disabling a healthy pipeline.
+_TRANSIENT_FALLBACK_STATE: ContextVar[list[bool] | None] = ContextVar(
+    "flashinfer_cute_dsl_transient_fallback_state", default=None
 )
 
 
@@ -56,6 +63,24 @@ def pipeline_head_group_routing(num_heads: int, num_kv_heads: int) -> Iterator[N
 def effective_routing_heads(num_heads: int, num_kv_heads: int) -> tuple[int, int]:
     override = _PIPELINE_ROUTING_HEADS.get()
     return (num_heads, num_kv_heads) if override is None else override
+
+
+@contextmanager
+def track_transient_fallback() -> Iterator[list[bool]]:
+    """Record whether any transient backend fallback occurred within this scope."""
+    flag = [False]
+    token = _TRANSIENT_FALLBACK_STATE.set(flag)
+    try:
+        yield flag
+    finally:
+        _TRANSIENT_FALLBACK_STATE.reset(token)
+
+
+def mark_transient_fallback() -> None:
+    """Flag the enclosing verification scope when a transient fallback fires."""
+    flag = _TRANSIENT_FALLBACK_STATE.get()
+    if flag is not None:
+        flag[0] = True
 
 
 def is_cuda_graph_capture_active() -> bool:
@@ -510,6 +535,13 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         self.enforce_sm100_guards: bool = bool(
             extra_impl_args.get("enforce_sm100_guards", True)
         )
+        # Hybrid DynamicCudnnSDPAImpl checks CUDA graph capture once at its own
+        # dispatch boundary and passes check_cuda_graph_capture=False here to
+        # avoid repeating the check on every eager forward. Direct callers keep
+        # the guard enabled by default.
+        self.check_cuda_graph_capture: bool = bool(
+            extra_impl_args.get("check_cuda_graph_capture", True)
+        )
         self._cudnn_fallback: AttentionImpl | None = None
 
     def _get_cudnn_fallback(self) -> AttentionImpl:
@@ -544,7 +576,7 @@ class FlashInferCuteDSLImpl(AttentionImpl):
     ) -> bool:
         if device_type != "cuda":
             return False
-        if is_cuda_graph_capture_active():
+        if self.check_cuda_graph_capture and is_cuda_graph_capture_active():
             return True
         if not self.enforce_sm100_guards:
             return False
@@ -599,8 +631,8 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         value_head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
-    ) -> tuple[str, int]:
-        """Return ``(effective_route, min_group_heads)`` for Ulysses pipelining."""
+    ) -> str:
+        """Return rank-consistent effective kernel route for Ulysses pipelining."""
         del batch
         if self._should_fallback_to_cudnn_for_shape(
             sq=sq,
@@ -613,13 +645,8 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             device_type=device.type,
             use_routing_override=False,
         ):
-            return ("cudnn", 1)
-        min_heads = (
-            _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS
-            if self.enforce_sm100_guards and device.type == "cuda"
-            else 1
-        )
-        return ("flashinfer_cute_dsl", min_heads)
+            return "cudnn"
+        return "flashinfer_cute_dsl"
 
     def _run_ragged(
         self,
