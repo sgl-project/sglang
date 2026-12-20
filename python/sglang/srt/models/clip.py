@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from transformers import CLIPConfig, CLIPTextConfig, CLIPVisionConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import QuickGELU, get_act_fn
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
@@ -25,8 +26,13 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.multimodal.clip_vit_cuda_graph_runner import (
+    CLIPEncoderCudaGraphRunner,
+)
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import flatten_nested_list
+from sglang.srt.utils import flatten_nested_list, is_cuda
+
+_is_cuda = is_cuda()
 
 
 def load_clip_weights(
@@ -377,6 +383,15 @@ class CLIPEncoder(nn.Module):
             ]
         )
 
+        # CUDA graph support for the LLaVA vision tower path: the vision
+        # configuration always calls this encoder with no attention masks, so
+        # the layer loop is static per (B, S) shape. Text models pass a causal
+        # mask and keep the eager path.
+        self.enable_cg = _is_cuda and envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        self.cuda_graph_runner: Optional[CLIPEncoderCudaGraphRunner] = None
+        if self.enable_cg:
+            self.cuda_graph_runner = CLIPEncoderCudaGraphRunner(self)
+
     def forward(
         self,
         inputs_embeds: torch.Tensor,
@@ -386,6 +401,11 @@ class CLIPEncoder(nn.Module):
     ) -> Union[torch.Tensor, list[torch.Tensor]]:
         hidden_states_pool = [inputs_embeds]
         hidden_states = inputs_embeds
+
+        if self.enable_cg and attention_mask is None and causal_attention_mask is None:
+            return self.cuda_graph_runner.run(
+                inputs_embeds, return_all_hidden_states=return_all_hidden_states
+            )
 
         for encoder_layer in self.layers:
             hidden_states = encoder_layer(
