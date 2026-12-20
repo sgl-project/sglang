@@ -2227,58 +2227,63 @@ class DeepseekSparseAttnBackend(
         #
         # ks = [0, 0, 0, 10, 10]
         # ke = [8, 9, 10, 13, 14]
-        ks_list = []
-        # The prefill CP split shards only the device ks
-        ks_cpu_list = [] if self.dsa_fp4_index_k and bs_idx is None else None
-        ke_list = []
-        token_to_batch_idx = []
-
-        q_offset = 0
-        k_offset = 0
-
         assert (
             forward_batch.seq_lens_cpu is not None
             and forward_batch.extend_seq_lens_cpu is not None
         )
-        for i in range(forward_batch.batch_size):
-            seq_len = forward_batch.seq_lens_cpu[i].item()
-            assert isinstance(seq_len, int)
-            extend_seq_len = forward_batch.extend_seq_lens_cpu[i]
-            ks = torch.full(
-                (extend_seq_len,), k_offset, dtype=torch.int32, device=self.device
-            )
-            if ks_cpu_list is not None:
-                ks_cpu_list.append(
-                    torch.full((extend_seq_len,), k_offset, dtype=torch.int32)
-                )
-            kv_len = seq_len
-            if forward_batch.forward_mode.is_target_verify():
-                kv_len += self.speculative_num_draft_tokens
-            seq_lens_expanded = torch.arange(
-                kv_len - extend_seq_len + 1,
-                kv_len + 1,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            ke = ks + seq_lens_expanded
-            ks_list.append(ks)
-            ke_list.append(ke)
+        bs = forward_batch.batch_size
+        seq_lens_raw = forward_batch.seq_lens_cpu[:bs]
+        assert not seq_lens_raw.is_floating_point()
+        seq_lens_t = seq_lens_raw.to(dtype=torch.int64)
+        ext_lens_t = torch.tensor(
+            forward_batch.extend_seq_lens_cpu[:bs], dtype=torch.int64
+        )
+        total_tokens = int(ext_lens_t.sum().item())
+        need_ks_cpu = self.dsa_fp4_index_k and bs_idx is None
+        if total_tokens == 0:
+            empty_t = torch.empty(0, dtype=torch.int32, device=self.device)
+            empty_cpu = torch.empty(0, dtype=torch.int32) if need_ks_cpu else None
+            return (empty_t, empty_t), empty_t, empty_cpu
 
-            # bi: The index within the selected batch bs_idx. Entries that were not selected are ignored.
-            bi = bs_idx.index(i) if (bs_idx is not None and i in bs_idx) else i
-            tb = torch.full(
-                (extend_seq_len,), bi, dtype=torch.int32, device=self.device
+        if bs_idx is None:
+            k_offsets_cpu = torch.cumsum(seq_lens_t, dim=0) - seq_lens_t
+            bi_cpu = torch.arange(bs, dtype=torch.int32)
+        else:
+            bs_map: dict[int, int] = {}
+            for pos, req_i in enumerate(bs_idx):
+                bs_map.setdefault(req_i, pos)
+            mask = torch.tensor([i in bs_map for i in range(bs)], dtype=torch.bool)
+            masked_seq = torch.where(mask, seq_lens_t, 0)
+            k_offsets_cpu = torch.cumsum(masked_seq, dim=0) - masked_seq
+            bi_cpu = torch.tensor(
+                [bs_map.get(i, i) for i in range(bs)], dtype=torch.int32
             )
-            token_to_batch_idx.append(tb)
 
-            if bs_idx is None or i in bs_idx:  # skip batch not included in bs_idx
-                q_offset += extend_seq_len
-                k_offset += seq_len
+        kv_lens_cpu = seq_lens_t
+        if forward_batch.forward_mode.is_target_verify():
+            kv_lens_cpu = kv_lens_cpu + self.speculative_num_draft_tokens
+        q_starts_cpu = torch.cumsum(ext_lens_t, dim=0) - ext_lens_t
+        ke_bias_cpu = (
+            k_offsets_cpu + kv_lens_cpu - ext_lens_t + 1 - q_starts_cpu
+        ).to(torch.int32)
+        k_offsets_i32 = k_offsets_cpu.to(torch.int32)
 
-        ks = torch.cat(ks_list, dim=0)
-        ks_cpu = None if ks_cpu_list is None else torch.cat(ks_cpu_list)
-        ke = torch.cat(ke_list, dim=0)
-        token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
+        packed = torch.stack(
+            [ext_lens_t.to(torch.int32), k_offsets_i32, ke_bias_cpu, bi_cpu]
+        ).to(self.device, non_blocking=True)
+        expanded = torch.repeat_interleave(
+            packed[1:], packed[0], dim=1, output_size=total_tokens
+        )
+        ks = expanded[0]
+        ke = expanded[1] + torch.arange(
+            total_tokens, dtype=torch.int32, device=self.device
+        )
+        token_to_batch_idx = expanded[2]
+        ks_cpu = (
+            torch.repeat_interleave(k_offsets_i32, ext_lens_t)
+            if need_ks_cpu
+            else None
+        )
         if bs_idx is not None:
             assert can_dsa_prefill_cp_interleave(forward_batch)
             split_per_token = get_cp_strategy().shard_local_tokens
