@@ -31,6 +31,9 @@ _MIN_COMPACTION_SKIP_FRACTION = 0.25
 _STATIC_MATCH_LOAD_TOLERANCE = 0.1
 # Approximate the fixed per-layer vote and writeback cost in receive rows.
 _LAYER_INSTALL_OVERHEAD_ROWS = 4
+# Single-copy EP8 replays favored saving 1.5% of ideal rank load per row
+# of transfer cost. A one-row exchange must recover the install cost too.
+_MIN_UNIQUE_SAVING_PER_ROW = 0.015
 
 
 class MigrationPlacement(NamedTuple):
@@ -235,6 +238,7 @@ def plan_migration(
             spec.local_experts,
             eligible_rows,
             observed=observed,
+            slot_counts=window.slot_counts.numpy(),
         )
     moved = (physical != current).any(dim=1).tolist()
     candidates = tuple(
@@ -620,10 +624,54 @@ def _balance_recorded_steps(
     return _reindex_placement(physical, logical, order)
 
 
+def _paired_swaps(source, slots, observed):
+    """Try disjoint swaps with at most two incoming experts per rank."""
+    ranks, local = source.shape
+    profiles = slots.T.reshape(ranks, local, -1)
+    loads = profiles.sum(axis=1, dtype=np.float64)
+    movable = np.ones_like(source, dtype=bool)
+    candidate = source.copy()
+    best, best_gain, best_rate = None, 0, 0
+
+    def nearest(rank, target):
+        residual = profiles[rank] - target[:, None, :]
+        error = np.einsum("ijk,ijk->ij", residual, residual)
+        error[~movable[rank]] = np.inf
+        return error.argmin(axis=1)
+
+    for _ in range(2):
+        order = loads.sum(axis=1).argsort()
+        light, heavy = order[: ranks // 2], order[::-1][: ranks // 2]
+        # Aim to transfer half the per-step gap. First pick the outgoing
+        # expert, then compensate for its residual with the return expert.
+        gap = loads[heavy] - loads[light]
+        high = nearest(heavy, gap * 0.5)
+        low = nearest(light, profiles[heavy, high] - gap * 0.5)
+        delta = profiles[heavy, high].astype(np.float64) - profiles[light, low]
+        # The new gap is gap - 2 * delta. Keep only pairs that reduce
+        # its squared norm over the window, then check the actual peaks.
+        improves = (delta * (gap - delta)).sum(axis=1) > 0
+        keep = movable[heavy, high] & movable[light, low] & improves
+        if not keep.any():
+            break
+        a = heavy[keep], high[keep]
+        b = light[keep], low[keep]
+        candidate[a], candidate[b] = source[b], source[a]
+        movable[a] = movable[b] = False
+        loads[heavy[keep]] -= delta[keep]
+        loads[light[keep]] += delta[keep]
+        gain = peak_gain(observed.peak, loads.max(axis=0), observed.total, ranks)
+        rows = (~movable).sum(axis=1).max()
+        rate = gain / (_LAYER_INSTALL_OVERHEAD_ROWS + rows)
+        if rate > best_rate:
+            best, best_gain, best_rate = candidate.copy(), gain, rate
+    return best, best_gain, best_rate
+
+
 def _prefer_fewer_moves(
-    old, physical, logical, counts, local_experts, layer_ids, *, observed
+    old, physical, logical, counts, local_experts, layer_ids, *, observed, slot_counts
 ):
-    """Save remote rows within 2% of the reference peak on the recorded load."""
+    """Compare paired swaps and the solver by peak savings per migration cost."""
     layers, capacity = old.shape
     live = old.numpy().reshape(layers, -1, local_experts)
     target = physical.numpy().reshape(live.shape)
@@ -632,43 +680,27 @@ def _prefer_fewer_moves(
     cheaper_gains = {}
     for layer in layer_ids:
         source, reference = live[layer], target[layer]
-        if np.array_equal(source, reference):
-            continue
-        # Only unique-expert layers qualify. With no replicas, every changed
-        # destination is a remote row after resident slots have been aligned.
         if not np.array_equal(np.sort(source, axis=None), np.arange(capacity)):
             continue
-        weight = samples[:, layer].sum(axis=0, dtype=np.float64)
-        peak_limit = weight[reference].sum(axis=1).max() * 1.02
-        candidate = source.copy()
-        load = weight[candidate].sum(axis=1)
-        for _ in range(len(load)):
-            heavy = load.argmax()
-            if load[heavy] <= peak_limit:
-                break
-            delta = weight[candidate[heavy]][:, None, None] - weight[candidate]
-            pair_peak = np.maximum(load[heavy] - delta, load[None, :, None] + delta)
-            pair_peak[:, heavy, :] = np.inf
-            src, rank, dst = np.unravel_index(pair_peak.argmin(), pair_peak.shape)
-            if pair_peak[src, rank, dst] >= load[heavy]:
-                break
-            shift = delta[src, rank, dst]
-            load[heavy] -= shift
-            load[rank] += shift
-            candidate[heavy, src], candidate[rank, dst] = (
-                candidate[rank, dst],
-                candidate[heavy, src],
+        loads = observed.select(layer)
+        candidate, gain, rate = _paired_swaps(source, slot_counts[:, layer], loads)
+        if not gain:
+            continue
+        # The solver aligns residents and the swaps touch each slot once.
+        # With one copy per expert every changed slot needs one remote row.
+        reference_cost = (
+            _LAYER_INSTALL_OVERHEAD_ROWS + (source != reference).sum(axis=1).max()
+        )
+        # Skip scoring the full plan when even perfect balance cannot win.
+        headroom = loads.peak.sum() - loads.total.sum() / len(source)
+        if headroom > rate * reference_cost:
+            reference_gain = estimate_migration_gain(
+                samples[:, layer], reference, loads
             )
-        if load.max() <= peak_limit and 0 < np.count_nonzero(candidate != source) < (
-            np.count_nonzero(reference != source)
-        ):
-            # Keep the aligned plan unless the cheaper move also passes admission.
-            gain = estimate_migration_gain(
-                samples[:, layer], candidate, observed.select(layer)
-            )
-            if gain:
-                result[layer] = candidate
-                cheaper_gains[layer] = gain
+            if reference_gain / reference_cost > rate:
+                continue
+        result[layer] = candidate
+        cheaper_gains[layer] = gain
     if not cheaper_gains:
         return physical, logical, cheaper_gains
     physical = torch.from_numpy(result.reshape(layers, capacity))
@@ -1112,14 +1144,12 @@ def _select_layers_for_migration(
         if not gain:
             continue
         peak_receive_rows = _receive_rows(live, target).max()
-        cost = peak_receive_rows + _LAYER_INSTALL_OVERHEAD_ROWS
+        priority = gain / (peak_receive_rows + _LAYER_INSTALL_OVERHEAD_ROWS)
         if charge_transfers:
-            # A single host with one copy per expert has no replica or
-            # cross-node locality benefit. Scale the existing admission floor
-            # by the same bottleneck cost used to order the transfers.
+            # Single-host unique plans have no replica or locality benefit.
             ideal = observed.total[:, layer].sum() / len(live)
-            if not _covers_transfer_cost(gain, ideal, peak_receive_rows):
+            if priority <= _MIN_UNIQUE_SAVING_PER_ROW * ideal:
                 continue
-        priorities[layer] = gain / cost
+        priorities[layer] = priority
 
     return tuple(sorted(priorities, key=priorities.get, reverse=True))

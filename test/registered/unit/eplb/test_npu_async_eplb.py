@@ -178,8 +178,8 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         target[0, [0, 4]] = target[0, [4, 0]]
         target[1:, :4], target[1:, 4:] = old[1:, 4:], old[1:, :4]
 
-        # Ideal rank load is 400. Six saved assignments clear the five
-        # needed for one receive, but not the eight needed for four.
+        # Ideal rank load is 400. Saving 36 assignments clears the 30
+        # needed for one receive, but falls short of the 48 for four.
         counts = torch.full((1, 3, 8), 100)
         spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek)
         observed, _ = placement._summarize_rank_loads(counts.numpy(), spec, (0, 1, 2))
@@ -191,13 +191,50 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 target,
                 counts,
                 4,
-                {0: 6, 1: 6, 2: 10},
+                {0: 36, 1: 36, 2: 60},
                 observed=observed,
                 charge_transfers=charge,
             )
 
         self.assertEqual(selected(True), (2, 0))
         self.assertEqual(selected(False), (2, 0, 1))
+
+    def test_single_copy_swaps_balance_steps_with_equal_window_totals(self):
+        # The solver sees twelve assignments per expert. The busiest rank
+        # alternates, so the same two exchanges help both steps.
+        current = torch.tensor([[6, 2, 1, 4, 0, 3, 5, 7]])
+        slots = torch.tensor([[[8] * 4 + [4] * 4], [[4] * 4 + [8] * 4]])
+        spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek)
+        with patch.object(
+            PlanningSpec,
+            "compute",
+            return_value=(current, current.argsort().unsqueeze(-1)),
+        ):
+            plan = plan_migration(
+                RecordedWindow(slots), current, spec, 2, (0,), num_logical_experts=8
+            )
+
+        self.assertIsNotNone(plan)
+        physical = plan.physical_to_logical
+        self.assertEqual((physical != current).view(2, 4).sum(1).tolist(), [2, 2])
+        self.assertTrue(
+            torch.equal(physical.argsort(), plan.logical_to_physical[:, :, 0])
+        )
+        logical_counts = slots[:, 0, current[0].argsort()]
+        loads = logical_counts[:, physical[0]].view(2, 2, 4).sum(2)
+        self.assertEqual(loads.tolist(), [[24, 24], [24, 24]])
+
+    def test_keep_dense_plan_when_it_saves_more_load_per_receive_cost(self):
+        # Four receives save 32 assignments. The two-swap limit saves only 16.
+        current = torch.arange(16).view(1, 16)
+        slots = torch.tensor([[[9] * 8 + [1] * 8]])
+        spec = PlanningSpec(16, 8, None, 1, EplbAlgorithm.deepseek)
+        plan = plan_migration(
+            RecordedWindow(slots), current, spec, 2, (0,), num_logical_experts=16
+        )
+        self.assertIsNotNone(plan)
+        loads = slots[0, 0, plan.physical_to_logical[0]].view(2, 8).sum(1)
+        self.assertEqual(loads.tolist(), [40, 40])
 
     def test_follow_a_moving_hotspot_in_physical_slot_order(self):
         # Two hot logical experts start on the same rank. After each move,
