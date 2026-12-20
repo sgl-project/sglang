@@ -1,5 +1,6 @@
 """Unit tests for the encode-disaggregation receiver."""
 
+import asyncio
 import copy
 import gc
 import threading
@@ -10,6 +11,8 @@ from unittest.mock import Mock, patch
 
 import msgspec
 import torch
+import zmq
+import zmq.asyncio
 
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
@@ -259,6 +262,113 @@ class _DummyMMProcessor:
             input_ids=list(range(img_emb.shape[0])),
             mm_items=items,
         )
+
+
+class TestEmbeddingFrames(CustomTestCase):
+    @staticmethod
+    def frames(rid, index, count, value):
+        embedding = torch.full((2, 4), float(value))
+        part = EmbeddingData(
+            f"{rid}_local_part_{index}",
+            count,
+            index,
+            torch.tensor([[1, 1, 2]]),
+            Modality.IMAGE,
+            embedding,
+        )
+        return [part.encode_metadata(), embedding.numpy()]
+
+    def test_shared_socket_routes_once_and_preserves_part_order(self):
+        # the client rid itself may contain the suffix used for part routing
+        rid = "image_local_part_7"
+        with (
+            zmq.Context() as ctx,
+            ctx.socket(zmq.PULL) as pull,
+            ctx.socket(zmq.PUSH) as push,
+        ):
+            pull.bind("inproc://embedding")
+            push.connect("inproc://embedding")
+            req = SimpleNamespace(
+                rid=rid,
+                num_items_assigned={Modality.IMAGE: [1, 1]},
+                input_text="",
+                input_ids=[],
+                token_indices_to_pool=None,
+                mm_routing_labels=None,
+            )
+            waiting = WaitingZmqRequest(
+                rid,
+                req,
+                _DummyMMProcessor(),
+                [],
+                None,
+                "localhost",
+                1,
+                zmq_context=ctx,
+                embedding_port=1,
+            )
+            receiver = SimpleNamespace(
+                scheduler_recv_socket=pull, waiting_by_rid={rid: waiting}
+            )
+            for i in (1, 0):
+                push.send_multipart(self.frames(rid, i, 2, i))
+            with patch.object(
+                EmbeddingData, "decode_metadata", wraps=EmbeddingData.decode_metadata
+            ) as decode:
+                MMReceiverHTTP._drain_scheduler_embeddings(receiver)
+            self.assertEqual(waiting.status, WaitingMMRequestStatus.SUCCESS)
+            self.assertEqual(decode.call_count, 2)
+            torch.testing.assert_close(
+                req.mm_inputs.mm_items[0].precomputed_embeddings,
+                torch.cat([torch.zeros(2, 4), torch.ones(2, 4)]),
+            )
+
+    def test_mooncake_ack_matches_reserved_part(self):
+        header, data = self.frames("r", 0, 1, 2)
+        part = EmbeddingData.decode_metadata(header)
+        request = SimpleNamespace(_part_layouts=[(2, 4, data.nbytes)])
+        WaitingRDMARequest._extract_embedding_from_buffer(request, part, [header])
+        self.assertIsNone(part.embedding)
+        with self.assertRaises(ValueError):
+            WaitingRDMARequest._extract_embedding_from_buffer(
+                request, part, [header, data]
+            )
+        for layout in ((4, 2, data.nbytes), (2, 4, data.nbytes // 2)):
+            request._part_layouts = [layout]
+            with self.subTest(layout=layout), self.assertRaises(ValueError):
+                WaitingRDMARequest._extract_embedding_from_buffer(
+                    request, part, [header]
+                )
+
+    def test_tokenizer_requires_one_matching_payload(self):
+        async def receive(frames):
+            with (
+                zmq.asyncio.Context() as ctx,
+                ctx.socket(zmq.PULL) as pull,
+                ctx.socket(zmq.PUSH) as push,
+            ):
+                pull.bind("inproc://embedding")
+                push.connect("inproc://embedding")
+                await push.send_multipart(frames)
+                return await asyncio.wait_for(
+                    MMReceiverHTTP._recv_mm_data(
+                        SimpleNamespace(model_type=None),
+                        "r",
+                        pull,
+                        _DummyMMProcessor(),
+                        "",
+                    ),
+                    timeout=5,
+                )
+
+        header, data = self.frames("r", 0, 1, 2)
+        result = asyncio.run(receive([header, data]))
+        torch.testing.assert_close(
+            result.mm_items[0].precomputed_embeddings, torch.full((2, 4), 2.0)
+        )
+        for frames in ([header], [header, data, b"extra"], [header, data[:1]]):
+            with self.subTest(frame_count=len(frames)):
+                self.assertIsNone(asyncio.run(receive(frames)))
 
 
 def _make_rdma_waiting_req(
