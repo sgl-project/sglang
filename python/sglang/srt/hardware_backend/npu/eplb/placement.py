@@ -838,7 +838,9 @@ def _score_static_swaps(
         if not best or len(peak) < 2:
             return best
         take = assign(paired_counts)
-        if np.all(take != rank_ids):
+        # An identity assignment can score well from replica dispatch alone,
+        # but unchanged layouts are filtered before installation.
+        if not 0 < np.count_nonzero(take != rank_ids) < ranks:
             return best
         candidate_peak = (bound - paired_counts + paired_counts[:, take]).max(1)
         mid = len(peak) // 2

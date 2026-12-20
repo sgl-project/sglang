@@ -456,7 +456,7 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         # Sum of peaks drops from 22 to 21 but P95 rises from 14/21 to 10/14.
         self.assertIsNone(plan([[0, 9, 5, 2, 5, 0], [0, 7, 1, 3, 3, 0]]))
 
-    def _plan_static_exchange(self, steps):
+    def _plan_static_exchange(self, steps, *, last_source=3, primary_swap=None):
         from sglang.srt.eplb import expert_location as el
 
         counts = torch.tensor(steps, dtype=torch.int32)[:, None]
@@ -466,10 +466,11 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         current[0, -1] = 0
         sources = torch.zeros(4, 1, size, dtype=torch.long)
         sources[0, :, :-1] = counts[:, :, :-1].sum(0)
-        sources[3, :, -1] = counts[:, :, -1].sum(0)
-        # Only permute local slots so the primary plan cannot lower rank load.
+        sources[last_source, :, -1] = counts[:, :, -1].sum(0)
+        # By default only permute local slots to trigger the swap fallback.
         target = current.clone()
-        target[0, local : local + 2] = current[0, local : local + 2].flip(0)
+        i, j = primary_swap or (local, local + 1)
+        target[0, [i, j]] = current[0, [j, i]]
         inverse = torch.full((1, size - 1, 2), -1)
         inverse[0, :, 0] = target[0, :-1].argsort()
         inverse[0, 0, 1] = size - 1
@@ -528,6 +529,22 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         pairs = self._plan_static_exchange(steps + [[0] * 12] * 2)
         self.assertEqual(
             pairs.physical_to_logical[0].tolist(), [0, 8, 2, 10, 4, 5, 6, 7, 1, 9, 3, 0]
+        )
+
+    def test_static_swap_keeps_pairs_when_assignment_is_identity(self):
+        # Source 2 can switch replicas of expert 0. That alone makes the
+        # identity score well, but it would discard both accepted pairs.
+        # Make the primary plan overload rank 0 so it fails before the retry.
+        plan = self._plan_static_exchange(
+            [
+                [14, 3, 15, 5, 40, 3, 11, 28, 11, 2, 47, 14],
+                [24, 34, 8, 28, 37, 25, 18, 47, 18, 22, 63, 21],
+            ],
+            last_source=2,
+            primary_swap=(1, 10),
+        )
+        self.assertEqual(
+            plan.physical_to_logical[0].tolist(), [0, 1, 9, 3, 7, 5, 6, 4, 8, 2, 10, 0]
         )
 
     def test_static_swap_replaces_two_pairs_with_a_three_rank_cycle(self):
