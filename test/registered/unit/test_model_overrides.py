@@ -1710,6 +1710,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 speculative_algorithm=None,
                 speculative_draft_kv_cache_dtype=None,
                 speculative_draft_model_path=None,
+                _model_config=SimpleNamespace(
+                    joint_head_config=None, pointer_head=None
+                ),
             )
             fields.update(kw)
             hf_config = SimpleNamespace(
@@ -1751,6 +1754,13 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         )
         self.assertIsNone(kv_dtype(speculative_draft_kv_cache_dtype="bfloat16"))
+        # Clef and Kev checkpoints keep the BF16 KV cache: one prefill per request.
+        for head in (
+            dict(joint_head_config={"hidden_size": 16}, pointer_head=None),
+            dict(joint_head_config=None, pointer_head={"layers": 1}),
+        ):
+            with self.subTest(**head):
+                self.assertIsNone(kv_dtype(_model_config=SimpleNamespace(**head)))
 
         def dflash_overrides(dmtp, **kw):
             draft = SimpleNamespace(dflash_config={"mtp_t1_residual": dmtp})
