@@ -29,9 +29,15 @@ from sglang.kernels.ops.attention.fla.op import exp, exp2, log
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
     check_shared_mem,
+    is_amd_rdna4,
     is_intel,
     is_nvidia,
 )
+
+# On AMD RDNA 4 (gfx1200/gfx1201, 64 KiB LDS, no async global-to-shared copy),
+# num_stages in [2, 3, 4] causes heavy cold-JIT overhead and VGPR pressure;
+# num_stages=1 cuts KDA autotune compilation by ~3-4.6x and improves steady-state latency.
+_KDA_NUM_STAGES = [1] if is_amd_rdna4 else [2, 3, 4]
 
 if is_intel:
     from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
@@ -614,7 +620,7 @@ _RECOMPUTE_W_U_CONFIGS = [
     for BK in [64, 128]
     for BV in [64, 128]
     for num_warps in [2, 4, 8]
-    for num_stages in [2, 3, 4]
+    for num_stages in _KDA_NUM_STAGES
 ]
 
 recompute_w_u_fwd_kernel = triton.autotune(
@@ -725,7 +731,7 @@ def recompute_w_u_fwd(
         for BK in [32, 64]
         for BV in [64, 128]
         for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in _KDA_NUM_STAGES
     ],
     key=["BT", "IS_VARLEN"],
 )
