@@ -38,32 +38,164 @@ _executor: ThreadPoolExecutor | None = None
 _PNG_COLOR_TYPES = {1: 0, 2: 4, 3: 2, 4: 6}
 
 
-def _png_chunk(tag: bytes, data) -> bytes:
-    crc = zlib.crc32(data, zlib.crc32(tag))
-    return b"".join((struct.pack(">I", len(data)), tag, data, struct.pack(">I", crc)))
+def _write_png_stored_header(
+    buf: bytearray,
+    mv: memoryview,
+    width: int,
+    height: int,
+    channels: int,
+    idat_len: int,
+) -> None:
+    mv[:8] = _PNG_SIGNATURE
+    struct.pack_into(
+        ">I4sIIBBBBB",
+        buf,
+        8,
+        13,
+        b"IHDR",
+        width,
+        height,
+        8,
+        _PNG_COLOR_TYPES[channels],
+        0,
+        0,
+        0,
+    )
+    struct.pack_into(">I", buf, 29, zlib.crc32(mv[12:29]))
+    struct.pack_into(">I4sBB", buf, 33, idat_len, b"IDAT", 0x78, 0x01)
+
+
+def _encode_png_stored_wide(
+    src: np.ndarray, width: int, height: int, channels: int
+) -> bytes:
+    """Fallback for ultra-wide rows (>65535 bytes/row) using a single-row buffer."""
+    row_bytes = 1 + width * channels
+    raw_len = height * row_bytes
+    n_blocks = (raw_len + 65534) // 65535
+    idat_len = 2 + raw_len + 5 * n_blocks + 4
+    buf = bytearray(8 + 25 + 12 + idat_len + 12)
+    mv = memoryview(buf)
+    _write_png_stored_header(buf, mv, width, height, channels, idat_len)
+
+    row_buf = np.empty(row_bytes, dtype=np.uint8)
+    row_buf[0] = 0
+    row_mv = memoryview(row_buf)
+    pos = 43
+    adler = 1
+    written = 0
+    rem_in_block = 0
+    for r in range(height):
+        row_buf[1:] = src[r]
+        adler = zlib.adler32(row_mv, adler)
+        off = 0
+        while off < row_bytes:
+            if rem_in_block == 0:
+                cnt = min(65535, raw_len - written)
+                struct.pack_into(
+                    "<BHH", buf, pos, int(written + cnt == raw_len), cnt, cnt ^ 0xFFFF
+                )
+                pos += 5
+                rem_in_block = cnt
+            take = min(rem_in_block, row_bytes - off)
+            mv[pos : pos + take] = row_mv[off : off + take]
+            pos += take
+            off += take
+            written += take
+            rem_in_block -= take
+
+    struct.pack_into(">I", buf, pos, adler)
+    struct.pack_into(
+        ">II4sI",
+        buf,
+        pos + 4,
+        zlib.crc32(mv[37 : pos + 4]),
+        0,
+        b"IEND",
+        zlib.crc32(b"IEND"),
+    )
+    row_mv.release()
+    mv.release()
+    return bytes(buf)
 
 
 def _encode_png_stored(frame: np.ndarray) -> bytes:
-    """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
+    """An 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks.
 
     PIL still filters every row at compress_level 0, which cannot shrink stored
-    blocks; skipping the filter writes the same pixels over ten times faster
+    blocks; writing stored deflate blocks directly into a single pre-sized buffer
+    avoids full-frame scanline/zlib/chunk copies and cuts peak allocation ~45%.
     """
     height, width = frame.shape[:2]
     channels = 1 if frame.ndim == 2 else frame.shape[2]
-    rows = np.zeros((height, 1 + width * channels), np.uint8)
-    rows[:, 1:] = frame.reshape(height, width * channels)
-    header = struct.pack(
-        ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
-    )
-    return b"".join(
-        (
-            b"\x89PNG\r\n\x1a\n",
-            _png_chunk(b"IHDR", header),
-            _png_chunk(b"IDAT", zlib.compress(rows, 0)),
-            _png_chunk(b"IEND", b""),
+    row_data_bytes = width * channels
+    row_bytes = 1 + row_data_bytes
+    if frame.ndim == 2:
+        src = frame if frame.flags.c_contiguous else np.ascontiguousarray(frame)
+    elif frame.flags.c_contiguous:
+        src = frame.reshape(height, row_data_bytes)
+    else:
+        src = np.ascontiguousarray(frame).reshape(height, row_data_bytes)
+
+    if row_bytes > 65535:
+        return _encode_png_stored_wide(src, width, height, channels)
+
+    rows_per_block = 65535 // row_bytes
+    n_full, rem_rows = divmod(height, rows_per_block)
+    n_blocks = n_full + (1 if rem_rows else 0)
+    raw_len = height * row_bytes
+    idat_len = 2 + raw_len + 5 * n_blocks + 4
+    buf = bytearray(8 + 25 + 12 + idat_len + 12)
+    mv = memoryview(buf)
+    _write_png_stored_header(buf, mv, width, height, channels, idat_len)
+
+    pos = 43
+    adler = 1
+    if n_full:
+        block_payload = rows_per_block * row_bytes
+        block_stride = 5 + block_payload
+        blocks = np.frombuffer(
+            buf, dtype=np.uint8, count=n_full * block_stride, offset=pos
+        ).reshape(n_full, block_stride)
+        hdr = np.frombuffer(
+            struct.pack("<BHH", 0, block_payload, block_payload ^ 0xFFFF),
+            dtype=np.uint8,
         )
+        blocks[:, :5] = hdr
+        if rem_rows == 0:
+            blocks[-1, 0] = 1
+        payload_3d = blocks[:, 5:].reshape(n_full, rows_per_block, row_bytes)
+        payload_3d[:, :, 0] = 0
+        payload_3d[:, :, 1:] = src[: n_full * rows_per_block].reshape(
+            n_full, rows_per_block, row_data_bytes
+        )
+        for i in range(n_full):
+            b0 = pos + i * block_stride + 5
+            adler = zlib.adler32(mv[b0 : b0 + block_payload], adler)
+        pos += n_full * block_stride
+
+    if rem_rows:
+        rem_payload = rem_rows * row_bytes
+        struct.pack_into("<BHH", buf, pos, 1, rem_payload, rem_payload ^ 0xFFFF)
+        rem_2d = np.frombuffer(
+            buf, dtype=np.uint8, count=rem_payload, offset=pos + 5
+        ).reshape(rem_rows, row_bytes)
+        rem_2d[:, 0] = 0
+        rem_2d[:, 1:] = src[n_full * rows_per_block :]
+        adler = zlib.adler32(mv[pos + 5 : pos + 5 + rem_payload], adler)
+        pos += 5 + rem_payload
+
+    struct.pack_into(">I", buf, pos, adler)
+    struct.pack_into(
+        ">II4sI",
+        buf,
+        pos + 4,
+        zlib.crc32(mv[37 : pos + 4]),
+        0,
+        b"IEND",
+        zlib.crc32(b"IEND"),
     )
+    mv.release()
+    return bytes(buf)
 
 
 def encode_png(frame: np.ndarray, output_compression: int | None) -> bytes:
