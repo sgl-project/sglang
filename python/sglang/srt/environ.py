@@ -963,6 +963,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # CTA quota of the AOT HiCache KV transfer kernels (sgl_kernel.kvcacheio);
+    # None or <= 0 keeps the stock quota.
+    SGLANG_HICACHE_BLOCK_QUOTA = EnvInt(None)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
@@ -1833,9 +1836,8 @@ class Envs:
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a baseline
-    # residency margin (added on top of side-stream SM reservations registered
-    # via RuntimeContext.reserve_side_stream_sms) so every cluster can launch
-    # beside concurrent streams.
+    # residency margin (on top of SMs reserved for concurrent HiCache/HiSparse
+    # kernel IO) so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)

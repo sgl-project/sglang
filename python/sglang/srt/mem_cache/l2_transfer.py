@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, NamedTuple, Optional
@@ -82,15 +81,9 @@ def controller_virtual_ids(
 
 
 def _aot_block_quota_override() -> int | None:
-    """Parse SGLANG_HICACHE_BLOCK_QUOTA matching sgl_kernel.kvcacheio."""
-    raw = os.environ.get("SGLANG_HICACHE_BLOCK_QUOTA")
-    if raw is None:
-        return None
-    try:
-        quota = int(raw)
-    except ValueError:
-        return None
-    return quota if quota > 0 else None
+    """Read SGLANG_HICACHE_BLOCK_QUOTA, treating <= 0 as unset like sgl_kernel.kvcacheio."""
+    quota = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
+    return quota if quota is not None and quota > 0 else None
 
 
 def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) -> int:
@@ -130,13 +123,16 @@ def l2_transfer_side_stream_sms(
     *,
     enable_load: bool = True,
     enable_backup: bool = True,
+    num_backup_streams: int = 1,
 ) -> int:
     """Total side-stream SMs needed by an ``L2TransferEngine`` for active directions."""
     sms = 0
     if enable_load:
         sms += l2_transfer_stream_block_quota(io_backend, is_load=True)
     if enable_backup:
-        sms += l2_transfer_stream_block_quota(io_backend, is_load=False)
+        sms += num_backup_streams * l2_transfer_stream_block_quota(
+            io_backend, is_load=False
+        )
     return sms
 
 
@@ -151,6 +147,7 @@ def register_l2_transfer_side_stream_sms() -> None:
     from sglang.srt.runtime_context import (
         get_disagg,
         get_memory,
+        get_parallel,
         get_schedule,
         reserve_side_stream_sms,
     )
@@ -174,22 +171,40 @@ def register_l2_transfer_side_stream_sms() -> None:
         runs_ahead = get_schedule().runs_ahead_of_forwards
     except ValueError:
         runs_ahead = True
+    try:
+        is_pp = get_parallel().pp_size > 1
+    except ValueError:
+        is_pp = False
 
+    # Host-pool retraction splits multi-page copies across device_to_host_stream
+    # (earlier pages, unfenced) and fenced_device_to_host_stream (last page,
+    # behind write_fence_stream). Count both D2H streams whenever retraction can
+    # overlap forwards (overlap or PP).
+    backup_streams = 2 if has_host_pool_retraction and runs_ahead else 1
     if memory.enable_hierarchical_cache:
         reserve_side_stream_sms(
             "l2_transfer",
             l2_transfer_side_stream_sms(
-                io_backend, enable_load=True, enable_backup=True
+                io_backend,
+                enable_load=True,
+                enable_backup=True,
+                num_backup_streams=backup_streams,
             ),
         )
     elif has_host_pool_retraction and runs_ahead:
         # Backup-only host-pool retraction shares tree_cache.cache_controller;
         # when the scheduler runs ahead of forwards (overlap or PP), earlier
-        # pages submit to D2H without waiting for the in-flight forward stream.
+        # pages and the fenced last page can use both D2H streams. Under PP,
+        # retraction H2D restores can also run concurrently with an in-flight
+        # microbatch forward (whereas PP=1 overlap serializes kernel restores
+        # on forward_stream).
         reserve_side_stream_sms(
             "l2_transfer",
             l2_transfer_side_stream_sms(
-                io_backend, enable_load=False, enable_backup=True
+                io_backend,
+                enable_load=is_pp,
+                enable_backup=True,
+                num_backup_streams=2,
             ),
         )
     if has_decode_offload:
