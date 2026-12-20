@@ -2,7 +2,6 @@
 
 import logging
 import threading
-import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional
@@ -15,8 +14,6 @@ logger = logging.getLogger(__name__)
 
 CONTROL_WORD_BYTES = 4
 DATA_ALIGNMENT = 256
-# cap on-demand recycle polling under sustained saturation to avoid stalling the event loop
-_ON_DEMAND_RECYCLE_COOLDOWN_SEC = 0.005
 DEFAULT_MAX_INFLIGHT_SLICES = 4096
 
 
@@ -176,9 +173,6 @@ class StreamOrderedMmFeaturePool:
     _recycle_stream: Optional[torch.cuda.Stream] = None
     _control_words_host: Optional[torch.Tensor] = None
     _recycle_lock: Optional[threading.Lock] = None
-    _data_size: Optional[int] = None
-    _last_recycle_time: float = 0.0
-    _recycle_interval: float = 0.0
 
     def __init__(
         self,
@@ -229,7 +223,6 @@ class StreamOrderedMmFeaturePool:
                 f"{transport_name} pool is too small after control metadata: "
                 f"pool={memory_size}, control={self.data_start}"
             )
-        self._data_size = memory_size - self.data_start
 
         control_word_count = max_inflight_slices * self.control_words_per_slot
         self._control_words = (
@@ -337,22 +330,18 @@ class StreamOrderedMmFeaturePool:
         if released:
             self._merge_ranges_locked()
 
-    def _recycle_ready_leases(self, *, blocking: bool = True) -> bool:
+    def _recycle_ready_leases(self) -> None:
         """Poll control words via copy-engine DMA off self._lock and the default stream."""
         if self._recycle_lock is None or self._recycle_stream is None:
             with self._lock:
-                before = len(self._occupied)
                 self._recycle_ready_leases_locked()
-                return len(self._occupied) < before
+            return
 
-        if not self._recycle_lock.acquire(blocking=blocking):
-            return False
-        try:
+        with self._recycle_lock:
             # 1. snapshot active leases briefly under allocator lock
             with self._lock:
                 if not self._occupied:
-                    self._last_recycle_time = time.monotonic()
-                    return False
+                    return
                 leases = tuple(self._occupied.values())
 
             # 2. DMA active control-word prefix to pinned host without launching GPU kernels
@@ -371,9 +360,8 @@ class StreamOrderedMmFeaturePool:
                 for lease in leases
                 if bool((words[lease.slot] == lease.generation).all())
             ]
-            self._last_recycle_time = time.monotonic()
             if not completed:
-                return False
+                return
 
             # 3. release only leases still occupying their slot at the same generation
             with self._lock:
@@ -384,9 +372,6 @@ class StreamOrderedMmFeaturePool:
                         released = True
                 if released:
                     self._merge_ranges_locked()
-                return released
-        finally:
-            self._recycle_lock.release()
 
     def _recycle_loop(self) -> None:
         torch.cuda.set_device(self.device_id)
@@ -412,20 +397,6 @@ class StreamOrderedMmFeaturePool:
             raise ValueError(f"{self.transport_name} cannot transport an empty tensor")
         with self._lock:
             lease = self._allocate_locked(nbytes)
-        cooldown = min(self._recycle_interval, _ON_DEMAND_RECYCLE_COOLDOWN_SEC)
-        if (
-            lease is None
-            and self._recycle_stream is not None
-            and (
-                self._data_size is None
-                or align_up(nbytes, DATA_ALIGNMENT) <= self._data_size
-            )
-            and (time.monotonic() - self._last_recycle_time) >= cooldown
-            and self._recycle_ready_leases(blocking=False)
-        ):
-            # non-blocking, rate-limited reclaim avoids stalling the event loop under pool saturation
-            with self._lock:
-                lease = self._allocate_locked(nbytes)
         if lease is None:
             return None, None
 

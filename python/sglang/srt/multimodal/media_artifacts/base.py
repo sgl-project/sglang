@@ -47,7 +47,7 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.cache.identity import (
     fast_uncached_media_identity,
     read_media_bytes,
-    should_skip_mm_content_hash,
+    should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.media_budget import (
     decoding_admitted_media,
@@ -597,6 +597,16 @@ class MediaArtifactCacheMixin:
             raise ValueError(f"Could not load image: {e}") from e
         return self._ensure_rgb_image(image)
 
+    @staticmethod
+    def _decoded_media_backend(media: Any) -> str:
+        # distinguish GPU decode (e.g. torchcodec/nvJPEG) from PIL fallback since
+        # chroma upsampling differences can change decoded pixels for the same JPEG
+        if isinstance(media, torch.Tensor) and media.device.type != "cpu":
+            return "gpu"
+        if isinstance(media, Image.Image):
+            return "pil"
+        return "cpu"
+
     def _decode_media_and_identity_without_snapshot(
         self,
         source: Any,
@@ -612,24 +622,34 @@ class MediaArtifactCacheMixin:
                 payload = read_media_bytes(data)
             except CLIENT_MEDIA_EXCEPTIONS as e:
                 raise ValueError(f"Could not load image: {e}") from e
+            with decoding_admitted_media(payload):
+                media = self._decode_media_without_snapshot(payload, modality)
             identity = (
-                fast_uncached_media_identity(payload, artifact_key=artifact_key)
+                fast_uncached_media_identity(
+                    payload,
+                    artifact_key=artifact_key,
+                    decode_backend=self._decoded_media_backend(media),
+                )
                 if compute_identity
                 else None
             )
-            with decoding_admitted_media(payload):
-                media = self._decode_media_without_snapshot(payload, modality)
             return media, identity
 
-        identity = (
-            fast_uncached_media_identity(data, artifact_key=artifact_key)
-            if compute_identity and isinstance(data, bytes)
-            else None
-        )
         media = self._decode_media_without_snapshot(source, modality)
-        if compute_identity and identity is None:
-            identity = fast_uncached_media_identity(media, artifact_key=artifact_key)
-        return media, identity
+        if not compute_identity:
+            return media, None
+        backend = self._decoded_media_backend(media)
+        if isinstance(data, bytes):
+            return media, fast_uncached_media_identity(
+                data,
+                artifact_key=artifact_key,
+                decode_backend=backend,
+            )
+        return media, fast_uncached_media_identity(
+            media,
+            artifact_key=artifact_key,
+            decode_backend=backend,
+        )
 
     def _decode_and_prepare_artifact_batch(
         self,
@@ -697,8 +717,9 @@ class MediaArtifactCacheMixin:
             is not MediaArtifactCacheMixin.snapshot_media_source
         )
         can_skip_snapshot = not custom_hooks and modality == Modality.IMAGE
-        compute_uncached_identity = can_skip_snapshot and should_skip_mm_content_hash(
-            preprocess_cache_enabled=False
+        compute_uncached_identity = (
+            can_skip_snapshot
+            and should_use_batch_only_media_identity(preprocess_cache_enabled=False)
         )
         # skip raw-byte SHA-256 snapshotting when preprocess caching is off and no caller hash needs verification;
         # radix and embedding caches still hash preprocessed features with the processor config namespace
@@ -784,6 +805,7 @@ class MediaArtifactCacheMixin:
                     fast_uncached_media_identity(
                         snapshot.data if isinstance(snapshot.data, bytes) else media,
                         artifact_key=artifact_key,
+                        decode_backend=self._decoded_media_backend(media),
                     )
                     if compute_uncached_identity
                     else None

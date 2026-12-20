@@ -36,6 +36,7 @@ from sglang.srt.multimodal.cache.identity import (
     next_uncached_identity,
     resolve_multimodal_item_hashes,
     should_skip_mm_content_hash,
+    should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
@@ -936,22 +937,43 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
         preprocess_cache_enabled = self.mm_preprocess_cache.enabled
-        if should_skip_mm_content_hash(
+        if should_use_batch_only_media_identity(
             preprocess_cache_enabled=preprocess_cache_enabled
         ):
-            # reuse deterministic raw-media CPU BLAKE3 identities when available so
-            # _batch_encode_per_image_misses still deduplicates identical images in-batch
-            seen_media_ids: dict[tuple[int, str], bytes] = {}
-            feature_hashes = []
-            for entry in entries:
-                identity = entry.uncached_identity
-                if identity is None:
-                    key = (id(entry.media), entry.artifact_key)
-                    identity = seen_media_ids.get(key)
-                    if identity is None:
-                        identity = next_uncached_identity()
-                        seen_media_ids[key] = identity
-                feature_hashes.append(int.from_bytes(identity, "big"))
+            # reuse deterministic raw-media CPU BLAKE3 identities when available;
+            # fall back to batched feature digests only for entries without one
+            # (e.g. raw CUDA image tensors) so equal inputs still deduplicate in-batch
+            feature_hashes: list[int] = [0] * len(entries)
+            missing_indices: list[int] = []
+            missing_items = []
+            for idx, (entry, feature, grid) in enumerate(
+                zip(entries, features, image_grid_thw)
+            ):
+                if entry.uncached_identity is not None:
+                    feature_hashes[idx] = int.from_bytes(entry.uncached_identity, "big")
+                else:
+                    missing_indices.append(idx)
+                    missing_items.append(
+                        {
+                            "feature": (feature, grid),
+                            "namespace": entry.artifact_key,
+                        }
+                    )
+            if missing_items:
+                missing_hashes = resolve_multimodal_item_hashes(
+                    missing_items,
+                    preprocess_cache_enabled=False,
+                    force_compute=True,
+                )
+                for idx, digest_int in zip(missing_indices, missing_hashes):
+                    feature_hashes[idx] = digest_int
+        elif should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        ):
+            # explicit SGLANG_MM_SKIP_COMPUTE_HASH=1 opt-out emits fresh unique identities
+            feature_hashes = [
+                int.from_bytes(next_uncached_identity(), "big") for _ in entries
+            ]
         else:
             # batch GPU BLAKE3 digests across all images in one host sync
             feature_hashes = resolve_multimodal_item_hashes(
@@ -1092,6 +1114,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     def _tokenize_image_prompt(
         self, input_text, *, image_count: int, add_special_tokens: Optional[bool]
     ) -> Optional[list[int]]:
+        if (
+            isinstance(input_text, list)
+            and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            and not self.mm_preprocess_cache.enabled
+            and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
+        ):
+            # preserve legacy decode+retokenize drift for newly migrated uncached
+            # models without bypassing artifact preparation or mm_content_hashes
+            input_text = self._image_prompt_tokenizer.decode(input_text)
         normalized_text = self._normalize_prompt_for_fast_path(
             input_text, expected_image_count=image_count
         )
@@ -1403,10 +1434,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             not image_data
             or request_obj.video_data
             or request_obj.audio_data
-            or (
-                isinstance(input_text, list)
-                and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
-            )
             or any(self._is_preprocessed_input(item) for item in image_data)
             or (
                 not self.mm_preprocess_cache.enabled

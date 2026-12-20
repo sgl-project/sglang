@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import os
 import tempfile
@@ -24,7 +25,7 @@ from unittest.mock import patch
 
 import torch
 from PIL import Image
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import (
     PreTrainedTokenizerFast,
     Qwen2VLImageProcessor,
@@ -44,7 +45,6 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
-    MultimodalProcessorOutput,
     set_mm_item_pad_values,
 )
 from sglang.srt.multimodal import exact_gpu_image_preprocess as exact_mod
@@ -255,23 +255,20 @@ class TestSkipAndBatchMmContentHash(CustomTestCase):
 
         def fake_blake3(batch):
             calls.append(len(batch))
-            return [bytes([idx + 1]) * 32 for idx in range(len(batch))]
+            return [
+                hashlib.blake2b(t.numpy().tobytes(), digest_size=32).digest()
+                for t in batch
+            ]
 
         with patch.object(digest_mod, "get_kernel", return_value=fake_blake3):
-            batched = digest_mod.structured_digests(
-                [("item", i, t) for i, t in enumerate(tensors)]
-            )
-            single = [
-                digest_mod.structured_digest(("item", i, t))
-                for i, t in enumerate(tensors)
-            ]
+            # omit item index so digests depend solely on each tensor's own bytes
+            batched = digest_mod.structured_digests([("item", t) for t in tensors])
+            single = [digest_mod.structured_digest(("item", t)) for t in tensors]
 
         self.assertEqual(calls[0], 3)
         self.assertEqual(calls[1:], [1, 1, 1])
-        self.assertEqual(len(batched), 3)
-        # single-call fake returns bytes([1])*32 for every single tensor, so check batch shape & uniqueness
         self.assertEqual(len(set(batched)), 3)
-        self.assertEqual(batched[0], single[0])
+        self.assertEqual(batched, single)
 
     def test_resolve_identities_matches_single_item_digests_when_caching_on(self):
         self._publish_uncached(disable_radix_cache=False)
@@ -555,7 +552,58 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
         self.assertEqual(len(set(decode_threads)), 1)
 
     def test_flag_off_keeps_legacy_retokenize_path_for_pretokenized_qwen25_vl(self):
-        server_args = ServerArgs(
+        vocab = {
+            "[UNK]": 0,
+            "D": 1,
+            "e": 2,
+            "s": 3,
+            "c": 4,
+            "r": 5,
+            "i": 6,
+            "b": 7,
+            "escribe": 8,
+            "Describe": 9,
+            "<|vision_start|>": _START,
+            "<|image_pad|>": _IMAGE,
+            "<|vision_end|>": _END,
+            "<|video_pad|>": _VIDEO,
+        }
+        merges = [
+            ("e", "s"),
+            ("es", "c"),
+            ("esc", "r"),
+            ("escr", "i"),
+            ("escri", "b"),
+            ("escrib", "e"),
+            ("D", "escribe"),
+        ]
+        for idx, tok in enumerate(["es", "esc", "escr", "escri", "escrib"], start=14):
+            vocab[tok] = idx
+        backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="[UNK]"))
+        backend.decoder = decoders.Fuse()
+        bpe_tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            unk_token="[UNK]",
+            additional_special_tokens=[
+                "<|vision_start|>",
+                "<|image_pad|>",
+                "<|vision_end|>",
+                "<|video_pad|>",
+            ],
+        )
+
+        # non-canonical split ("D" + "escribe") decodes to "Describe" and re-encodes to [9]
+        non_canonical_ids = [1, 8, _START, _IMAGE, _END]
+        canonical_ids = bpe_tokenizer.encode(bpe_tokenizer.decode(non_canonical_ids))
+        drift_delta = len(non_canonical_ids) - len(canonical_ids)
+        self.assertEqual(drift_delta, 1)
+
+        jpg = _jpeg_bytes(64, 64, (128, 128, 128))
+        bad_hash = "sha256:" + "0" * 64
+
+        # 1. uncached Qwen2.5-VL: flag OFF retokenizes (drift), flag ON keeps exact IDs,
+        #    and mismatched mm_content_hashes is still rejected even when flag is OFF
+        server_args_uncached = ServerArgs(
             model_path="dummy",
             disable_radix_cache=True,
             mm_preprocess_cache_size_mb=0,
@@ -564,72 +612,103 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
             mm_processor_worker_num=1,
             mm_io_worker_num=2,
         )
-        publish(server_args, role="test")
-        hf_proc = _make_qwen_hf_processor(Qwen2VLProcessor, 14)
-        processor = QwenVLImageProcessor(
+        publish(server_args_uncached, role="test")
+        hf_q25 = _make_qwen_hf_processor(Qwen2VLProcessor, 14)
+        hf_q25.tokenizer = bpe_tokenizer
+        proc_q25 = QwenVLImageProcessor(
             _make_qwen_config("qwen2_5_vl", 14),
-            server_args,
-            hf_proc,
+            server_args_uncached,
+            hf_q25,
             None,
             skip_mm_pool=True,
         )
-        self.addCleanup(processor.shutdown)
+        self.addCleanup(proc_q25.shutdown)
 
-        jpg = _jpeg_bytes(64, 64, (128, 128, 128))
-        prompt = "describe the scene <|vision_start|><|image_pad|><|vision_end|>"
-        prompt_ids = hf_proc.tokenizer.encode(prompt)
-        legacy_sentinel = object()
-        legacy_calls = []
-
-        async def fake_uncached(image_data, input_text, request_obj, *args, **kwargs):
-            legacy_calls.append(input_text)
-            return legacy_sentinel
-
-        # flag OFF + pre-tokenized list[int] must route through legacy retokenize path
-        with (
-            envs.SGLANG_MM_AVOID_RETOKENIZE.override(False),
-            patch.object(
-                processor, "_process_mm_data_uncached", side_effect=fake_uncached
-            ),
-        ):
-            result_ids = asyncio.run(
-                processor.process_mm_data_async(
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(False):
+            out_off = asyncio.run(
+                proc_q25.process_mm_data_async(
                     image_data=[jpg],
-                    input_text=prompt_ids,
+                    input_text=non_canonical_ids,
                     request_obj=GenerateReqInput(),
                 )
             )
-            self.assertIs(result_ids, legacy_sentinel)
-            self.assertEqual(legacy_calls, [prompt_ids])
-
-            # flag OFF + string prompt still uses the fast path without calling legacy
-            result_str = asyncio.run(
-                processor.process_mm_data_async(
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    proc_q25.process_mm_data_async(
+                        image_data=[jpg],
+                        input_text=non_canonical_ids,
+                        request_obj=GenerateReqInput(mm_content_hashes=[bad_hash]),
+                    )
+                )
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
+            out_on = asyncio.run(
+                proc_q25.process_mm_data_async(
                     image_data=[jpg],
-                    input_text=prompt,
+                    input_text=non_canonical_ids,
                     request_obj=GenerateReqInput(),
                 )
             )
-            self.assertIsInstance(result_str, MultimodalProcessorOutput)
-            self.assertEqual(len(legacy_calls), 1)
+        self.assertEqual(len(out_on.input_ids) - len(out_off.input_ids), drift_delta)
 
-        # flag ON (default) + pre-tokenized list[int] uses the fast path directly
-        with (
-            envs.SGLANG_MM_AVOID_RETOKENIZE.override(True),
-            patch.object(
-                processor,
-                "_process_mm_data_uncached",
-                side_effect=AssertionError("legacy path called with flag ON"),
-            ),
-        ):
-            result_on = asyncio.run(
-                processor.process_mm_data_async(
-                    image_data=[jpg],
-                    input_text=prompt_ids,
-                    request_obj=GenerateReqInput(),
+        # 2. Qwen3-VL with flag OFF + pre-tokenized list[int] still verifies mm_content_hashes
+        #    and uses an enabled preprocess cache
+        server_args_cached = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=32,
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args_cached, role="test")
+        hf_q3 = _make_qwen_hf_processor(Qwen3VLProcessor, 16)
+        hf_q3.tokenizer = bpe_tokenizer
+        proc_q3 = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_vl", 16),
+            server_args_cached,
+            hf_q3,
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(proc_q3.shutdown)
+
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(False):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    proc_q3.process_mm_data_async(
+                        image_data=[jpg],
+                        input_text=non_canonical_ids,
+                        request_obj=GenerateReqInput(mm_content_hashes=[bad_hash]),
+                    )
                 )
-            )
-            self.assertIsInstance(result_on, MultimodalProcessorOutput)
+            prep_calls = []
+            orig_prepare = proc_q3.prepare_artifact_batch
+
+            def counted_prepare(*args, **kwargs):
+                prep_calls.append(1)
+                return orig_prepare(*args, **kwargs)
+
+            with patch.object(
+                proc_q3, "prepare_artifact_batch", side_effect=counted_prepare
+            ):
+                out_q3_first = asyncio.run(
+                    proc_q3.process_mm_data_async(
+                        image_data=[jpg],
+                        input_text=non_canonical_ids,
+                        request_obj=GenerateReqInput(),
+                    )
+                )
+                out_q3_second = asyncio.run(
+                    proc_q3.process_mm_data_async(
+                        image_data=[jpg],
+                        input_text=non_canonical_ids,
+                        request_obj=GenerateReqInput(),
+                    )
+                )
+            # second call hit the enabled preprocess cache instead of recomputing
+            self.assertEqual(len(prep_calls), 1)
+            self.assertEqual(out_q3_first.input_ids, out_q3_second.input_ids)
 
     def test_relative_filename_loads_without_snapshot_or_double_budget_charge(self):
         server_args = ServerArgs(
@@ -834,6 +913,211 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
         self.assertNotEqual(key0, out_other.mm_items[0].cache_key)
         self.assertEqual(out_pil.mm_items[0].cache_key, out_pil.mm_items[1].cache_key)
 
+    def test_explicit_skip_compute_hash_emits_fresh_identities_with_radix_on(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=False,
+            mm_preprocess_cache_size_mb=0,
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_vl", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+
+        jpg = _jpeg_bytes(64, 64, (90, 140, 210))
+        prompt = "cam <|vision_start|><|image_pad|><|vision_end|>"
+        with (
+            envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(True),
+            patch(
+                "sglang.srt.multimodal.media_artifacts.base.fast_uncached_media_identity",
+                side_effect=AssertionError("explicit skip override hashed raw media"),
+            ),
+        ):
+            out1 = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg], input_text=prompt, request_obj=GenerateReqInput()
+                )
+            )
+            processor.finalize_cache_identities(out1)
+            out2 = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[bytes(jpg)],
+                    input_text=prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out2)
+
+        self.assertNotEqual(out1.mm_items[0].cache_key, out2.mm_items[0].cache_key)
+        self.assertNotEqual(out1.mm_items[0].identity, out2.mm_items[0].identity)
+
+    def test_gpu_and_pil_fallback_decodes_get_distinct_uncached_identities(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_preprocessing_device="cpu",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_5", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+
+        jpg = _jpeg_bytes(64, 64, (180, 90, 45))
+        jpg_hash = "sha256:" + hashlib.sha256(jpg).hexdigest()
+        pil_img = Image.open(io.BytesIO(jpg)).convert("RGB")
+        fake_gpu_tensor = torch.zeros((3, 64, 64), dtype=torch.uint8).as_subclass(
+            _FakeCuda0Tensor
+        )
+
+        # verify both no-snapshot and verified-snapshot paths distinguish GPU vs PIL decode
+        with (
+            envs.SGLANG_VLM_CACHE_SIZE_MB.override(0),
+            envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.override(0),
+        ):
+            with patch.object(
+                processor, "_decode_media_without_snapshot", return_value=pil_img
+            ):
+                art_pil = asyncio.run(
+                    processor.prepare_media_artifacts_without_cache([jpg])
+                )
+            with (
+                patch.object(
+                    processor,
+                    "_decode_media_without_snapshot",
+                    return_value=fake_gpu_tensor,
+                ),
+                patch.object(
+                    processor,
+                    "_run_image_processor_chunked",
+                    return_value=(
+                        [art_pil[0].feature],
+                        art_pil[0].model_specific_data["image_grid_thw"],
+                    ),
+                ),
+            ):
+                art_gpu = asyncio.run(
+                    processor.prepare_media_artifacts_without_cache([jpg])
+                )
+            self.assertNotEqual(art_pil[0].feature_hash, art_gpu[0].feature_hash)
+
+            # verified-snapshot path (caller mm_content_hashes) also distinguishes GPU vs PIL
+            with patch.object(processor, "decode_media_snapshot", return_value=pil_img):
+                snap_pil = asyncio.run(
+                    processor.prepare_media_artifacts_without_cache(
+                        [jpg], content_hashes=[jpg_hash]
+                    )
+                )
+            with (
+                patch.object(
+                    processor, "decode_media_snapshot", return_value=fake_gpu_tensor
+                ),
+                patch.object(
+                    processor,
+                    "_run_image_processor_chunked",
+                    return_value=(
+                        [snap_pil[0].feature],
+                        snap_pil[0].model_specific_data["image_grid_thw"],
+                    ),
+                ),
+            ):
+                snap_gpu = asyncio.run(
+                    processor.prepare_media_artifacts_without_cache(
+                        [jpg], content_hashes=[jpg_hash]
+                    )
+                )
+            self.assertNotEqual(snap_pil[0].feature_hash, snap_gpu[0].feature_hash)
+
+    def test_uncached_equal_cuda_tensors_preserve_same_batch_vit_dedup(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_preprocessing_device="cpu",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_vl", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+
+        base_img = torch.full((3, 64, 64), 42, dtype=torch.uint8)
+        cuda_a = base_img.clone().as_subclass(_FakeCuda0Tensor)
+        cuda_b = base_img.clone().as_subclass(_FakeCuda0Tensor)
+        cuda_diff = torch.full((3, 64, 64), 99, dtype=torch.uint8).as_subclass(
+            _FakeCuda0Tensor
+        )
+        feat_a = torch.full((16, 8), 1.0)
+        feat_diff = torch.full((16, 8), 2.0)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+
+        def fake_chunked(_proc, entries, _kw, _dev):
+            feats = [
+                feat_diff if int(e.media.flatten()[0].item()) == 99 else feat_a
+                for e in entries
+            ]
+            return feats, grid.repeat(len(entries), 1)
+
+        two_img_prompt = (
+            "cam0 <|vision_start|><|image_pad|><|vision_end|> "
+            "cam1 <|vision_start|><|image_pad|><|vision_end|>"
+        )
+        one_img_prompt = "cam0 <|vision_start|><|image_pad|><|vision_end|>"
+        with (
+            envs.SGLANG_VLM_CACHE_SIZE_MB.override(0),
+            envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.override(0),
+            patch.object(
+                processor, "_run_image_processor_chunked", side_effect=fake_chunked
+            ),
+        ):
+            out_same = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[{"image": cuda_a}, {"image": cuda_b}],
+                    input_text=two_img_prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out_same)
+            out_diff = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[{"image": cuda_diff}],
+                    input_text=one_img_prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out_diff)
+
+        self.assertEqual(out_same.mm_items[0].cache_key, out_same.mm_items[1].cache_key)
+        self.assertNotEqual(
+            out_same.mm_items[0].cache_key, out_diff.mm_items[0].cache_key
+        )
+
     def test_completed_prompt_future_does_not_yield_convoy(self):
         server_args = ServerArgs(
             model_path="dummy",
@@ -1026,9 +1310,7 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
         self.assertEqual(pool._occupied[lease_v1.slot], reused[0])
         self.assertEqual(reused[0].generation, 2)
 
-    def test_copy_tensor_reclaims_acked_slice_on_demand_and_preserves_backpressure(
-        self,
-    ):
+    def test_copy_tensor_never_syncs_on_publisher_thread_and_recycler_reclaims(self):
         sync_calls = []
         fake_stream = SimpleNamespace(synchronize=lambda: sync_calls.append(1))
         # 256 bytes control header + 512 bytes data = room for one 512-byte slice
@@ -1044,29 +1326,20 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
         ):
             first, _ = pool.copy_tensor(src)
             self.assertIsNotNone(first)
-            # oversized tensor never triggers a recycle DMA sync
+            # publisher misses never block on _recycle_lock or _recycle_stream.synchronize()
             self.assertEqual(pool.copy_tensor(oversized), (None, None))
-            self.assertEqual(len(sync_calls), 0)
-
-            # if background recycler already holds _recycle_lock, copy_tensor must not block
-            pool._recycle_lock.acquire()
-            try:
-                self.assertEqual(pool.copy_tensor(src), (None, None))
-                self.assertEqual(len(sync_calls), 0)
-            finally:
-                pool._recycle_lock.release()
-
-            # under sustained pool saturation, repeated misses rate-limit D2H syncs to 1 per interval
             for _ in range(10):
                 self.assertEqual(pool.copy_tensor(src), (None, None))
-            self.assertEqual(len(sync_calls), 1)
+            self.assertEqual(len(sync_calls), 0)
 
-            # once acknowledged and recycle_interval has elapsed, copy_tensor reclaims on demand
+            # background recycler reclaims acknowledged slices via DMA stream
             pool._control_words[first.slot, :] = first.generation
-            pool._last_recycle_time = 0.0
-            third, _ = pool.copy_tensor(src)
-            self.assertIsNotNone(third)
-            self.assertEqual(len(sync_calls), 2)
+            pool._recycle_ready_leases()
+            self.assertEqual(len(sync_calls), 1)
+            self.assertEqual(pool.active_lease_count, 0)
+
+            reclaimed, _ = pool.copy_tensor(src)
+            self.assertIsNotNone(reclaimed)
             self.assertEqual(pool.active_lease_count, 1)
 
     def test_vmm_pool_uses_dma_host_buffer_for_small_active_chunk_sets(self):
@@ -1159,9 +1432,13 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
                     def device(self):
                         return torch.device("cuda:0")
 
-                fake_images = [
-                    torch.zeros((3, 64, 64), dtype=torch.uint8).as_subclass(_FakeCudaU8)
-                ]
+                raw_img = (
+                    torch.arange(3 * 64 * 64, dtype=torch.int64)
+                    .remainder(256)
+                    .to(torch.uint8)
+                    .view(3, 64, 64)
+                )
+                fake_images = [raw_img.as_subclass(_FakeCudaU8)]
                 resize_calls = []
 
                 def fake_resize(
@@ -1177,7 +1454,15 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
                     out,
                 ):
                     resize_calls.append((h, w, filter, pad, lut is not None, patches))
-                    out.zero_()
+                    # exercise real LUT values and HWC input pixels so pixel mismatches are caught
+                    lut_cpu = lut.detach().cpu()
+                    vals = lut_cpu[
+                        torch.arange(3)[None, None, :],
+                        img[: min(h, img.shape[0]), : min(w, img.shape[1]), :].long(),
+                    ].reshape(-1)
+                    flat_out = out.view(-1)
+                    reps = (flat_out.numel() + vals.numel() - 1) // vals.numel()
+                    flat_out.copy_(vals.repeat(reps)[: flat_out.numel()])
                     return out
 
                 original_empty = torch.empty
@@ -1205,14 +1490,19 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
                 self.assertTrue(
                     torch.equal(out1["image_grid_thw"], out2["image_grid_thw"])
                 )
-                # mutating config invalidates the cached resolved kwargs
+                self.assertTrue(torch.equal(out1["pixel_values"], out2["pixel_values"]))
+                self.assertGreater(float(out1["pixel_values"].abs().max().item()), 0.0)
+                # mutating config invalidates the cached resolved kwargs and changes pixels
                 old_cache = ip._exact_fast_cache
                 ip.image_mean = (0.25, 0.25, 0.25)
                 with (
                     patch.object(exact_mod, "get_kernel", return_value=fake_resize),
                     patch.object(exact_mod.torch, "empty", side_effect=cpu_empty),
                 ):
-                    ip(fake_images, return_tensors="pt", device="cuda:0")
+                    out3 = ip(fake_images, return_tensors="pt", device="cuda:0")
+                self.assertFalse(
+                    torch.equal(out1["pixel_values"], out3["pixel_values"])
+                )
                 self.assertIsNot(ip._exact_fast_cache, old_cache)
 
 

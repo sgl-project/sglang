@@ -55,14 +55,10 @@ def next_uncached_identity() -> bytes:
     )
 
 
-def should_skip_mm_content_hash(
+def all_mm_cross_request_caches_disabled(
     *, preprocess_cache_enabled: Optional[bool] = None
 ) -> bool:
-    """Whether multimodal content hashing can be skipped because no cache consumes it."""
-    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-        return True
-    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.is_set():
-        return False
+    """Whether every cross-request multimodal cache and consumer is disabled."""
     if (
         envs.SGLANG_VLM_CACHE_SIZE_MB.get() > 0
         or envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get() > 0
@@ -91,6 +87,34 @@ def should_skip_mm_content_hash(
         return not preprocess_cache_enabled
     preprocess_cache_mb = get_mm().mm_preprocess_cache_size_mb
     return preprocess_cache_mb is not None and preprocess_cache_mb == 0
+
+
+def should_skip_mm_content_hash(
+    *, preprocess_cache_enabled: Optional[bool] = None
+) -> bool:
+    """Whether multimodal content hashing can be skipped because no cache consumes it."""
+    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+        return True
+    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.is_set():
+        return False
+    return all_mm_cross_request_caches_disabled(
+        preprocess_cache_enabled=preprocess_cache_enabled
+    )
+
+
+def should_use_batch_only_media_identity(
+    *, preprocess_cache_enabled: Optional[bool] = None
+) -> bool:
+    """Whether automatic uncached mode may use fast raw-media keys for in-batch ViT dedup.
+
+    Excludes the explicit SGLANG_MM_SKIP_COMPUTE_HASH override so opt-out always
+    yields fresh unique identities even when radix or embedding caches are on.
+    """
+    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.is_set():
+        return False
+    return all_mm_cross_request_caches_disabled(
+        preprocess_cache_enabled=preprocess_cache_enabled
+    )
 
 
 @runtime_checkable
@@ -222,7 +246,12 @@ def read_media_bytes(media: str | bytes) -> bytes:
 _UNCACHED_MEDIA_DOMAIN = b"sglang-uncached-media-v1\x00"
 
 
-def fast_uncached_media_identity(data: Any, *, artifact_key: str) -> Optional[bytes]:
+def fast_uncached_media_identity(
+    data: Any,
+    *,
+    artifact_key: str,
+    decode_backend: Optional[str] = None,
+) -> Optional[bytes]:
     """Compute a fast CPU BLAKE3 identity for in-batch ViT deduplication.
 
     Used only when all cross-request caches are disabled so duplicate images
@@ -233,6 +262,13 @@ def fast_uncached_media_identity(data: Any, *, artifact_key: str) -> Optional[by
     key_bytes = artifact_key.encode()
     hasher.update(struct.pack(">Q", len(key_bytes)))
     hasher.update(key_bytes)
+    if decode_backend is not None:
+        backend_bytes = decode_backend.encode()
+        hasher.update(b"D")
+        hasher.update(struct.pack(">Q", len(backend_bytes)))
+        hasher.update(backend_bytes)
+    else:
+        hasher.update(b"d")
     if isinstance(data, (bytes, bytearray, memoryview)):
         hasher.update(b"B")
         hasher.update(data)
@@ -535,11 +571,14 @@ def resolve_multimodal_item_identities(
     specs: Sequence[Mapping[str, Any]],
     *,
     preprocess_cache_enabled: Optional[bool] = None,
+    force_compute: bool = False,
 ) -> list[bytes]:
     """Resolve multiple item identities with one batched GPU digest sync."""
     if not specs:
         return []
-    if should_skip_mm_content_hash(preprocess_cache_enabled=preprocess_cache_enabled):
+    if not force_compute and should_skip_mm_content_hash(
+        preprocess_cache_enabled=preprocess_cache_enabled
+    ):
         return [next_uncached_identity() for _ in specs]
 
     from sglang.srt.managers.mm_utils import hash_feature_digests
@@ -575,12 +614,15 @@ def resolve_multimodal_item_hashes(
     specs: Sequence[Mapping[str, Any]],
     *,
     preprocess_cache_enabled: Optional[bool] = None,
+    force_compute: bool = False,
 ) -> list[int]:
     """Resolve full-width 256-bit artifact fingerprints in one batched pass."""
     return [
         int.from_bytes(identity, "big")
         for identity in resolve_multimodal_item_identities(
-            specs, preprocess_cache_enabled=preprocess_cache_enabled
+            specs,
+            preprocess_cache_enabled=preprocess_cache_enabled,
+            force_compute=force_compute,
         )
     ]
 
