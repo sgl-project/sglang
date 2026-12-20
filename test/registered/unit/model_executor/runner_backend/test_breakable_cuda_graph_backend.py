@@ -8,13 +8,22 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.distributed.parallel_state import _recv_buffer, _split_tensor_dict
+from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
+    DSAMetadataManagementMixin,
+)
+from sglang.srt.layers.attention.dsa.utils import kv_balanced_row_bounds
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import (
     breakable_cuda_graph_backend as backend_module,
 )
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -136,6 +145,47 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self.assertIsNotNone(abandoned[0])
         self.assertIsNot(backend._shared_output_buffer, abandoned[0])
         self.assertEqual(backend._outputs[ShapeKey(size=4)].shape, (4, 2))
+
+    def test_shard_q_replay_after_replicated_prefill_capture(self):
+        """A longer prefix can move this rank's last row past the TP slice."""
+        backend = _make_backend()
+        dsa = DSAMetadataManagementMixin()
+        dsa.dsa_shards_index_k = False
+        dsa._prims_ts_prefill_shard_q = True
+        dsa._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
+        dsa.forward_metadata = SimpleNamespace(shard_q_bounds=None)
+        key = ShapeKey(size=4096)
+
+        def forward():
+            proxy = PPProxyTensors(
+                {
+                    "hidden_states": torch.zeros(key.size, 2),
+                    "topk_indices": torch.zeros(key.size, 2, dtype=torch.int32),
+                }
+            )
+            if dsa.pp_topk_is_rank_local(ForwardMode.EXTEND):
+                proxy.mark_no_all_gather("topk_indices")
+            return proxy
+
+        # The cold batch is replicated. Replay refreshes attention metadata
+        # but reuses the captured proxy for the same token bucket.
+        with backend.replay_session():
+            self._capture(backend, SimpleNamespace(enabled=False), key, forward)
+            bounds = kv_balanced_row_bounds(
+                torch.tensor([16384 + key.size]), [key.size], key.size, parts=2
+            )
+            self.assertGreater(bounds[1], key.size // 2)
+            dsa.forward_metadata = SimpleNamespace(shard_q_bounds=bounds)
+            with mock.patch.object(backend._graphs[key], "replay"):
+                proxy = backend.replay(key, static_forward_batch=None)
+
+        metadata, _ = _split_tensor_dict(proxy.tensors, proxy.no_all_gather_keys)
+        tp = SimpleNamespace(world_size=2, rank_in_group=0)
+        received = {k: _recv_buffer(v, tp) for k, v in metadata}
+        self.assertEqual(received["topk_indices"].shape, proxy["topk_indices"].shape)
+        self.assertEqual(
+            received["hidden_states"].numel(), proxy["hidden_states"].numel() // 2
+        )
 
     def test_proxy_send_policy_is_per_shape_with_shared_storage(self):
         for mode in ("native", "debug_eager", "save"):

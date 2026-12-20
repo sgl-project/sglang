@@ -46,6 +46,14 @@ class DSAMetadataManagementMixin:
         )
 
     def pp_topk_is_rank_local(self, forward_mode: ForwardMode) -> bool:
+        if (
+            forward_mode.is_extend_without_speculative()
+            and self._is_in_breakable_cuda_graph()
+        ):
+            # A cold capture and a cached-prefix replay can share one token
+            # bucket but have different ShardQ bounds. The PP send policy is
+            # captured once, so keep top-k whole whenever ShardQ can run.
+            return self._prims_ts_prefill_shard_q
         metadata = getattr(self, "forward_metadata", None)
         return self._uses_dcp_local_topk(forward_mode) or (
             metadata is not None and metadata.shard_q_bounds is not None
