@@ -5599,135 +5599,12 @@ class Scheduler(
                 adder, running_batch, match, running_loras
             )
 
-        # Update waiting queue
-        can_run_list: List[Req] = adder.can_run_list
-        if len(can_run_list) == 0:
-            # Preemption already released these requests; requeue them even
-            # though the request they made room for was not admitted.
-            for req in adder.preempt_list:
-                self._add_request_to_queue(req)
-            # Empty passes are the key signal for head-of-line blocking.
-            self._maybe_log_schedule_decision(
-                can_run_list=can_run_list, running_batch=running_batch, adder=adder
-            )
-            return None, running_batch
-
-        can_run_set = set(can_run_list)
-        retries = self.tree_cache.storage_prefetch_retries
-        if self.enable_hicache_storage and retries is not None:
-            for req in can_run_list:
-                retries.cancel(req.rid)
-        # Every other request of the batch comes from the waiting queue.
-        admitted = [req for req in can_run_list if req is not resumed_req]
-        self.invariant_checker.check_admitted(admitted)
-        new_chunked_req = adder.new_chunked_req
-        if new_chunked_req is not None:
-            # Update chunked prefill
-            assert self.chunked_req is None
-            move([new_chunked_req], self.chunked_reqs)
-        move(
-            [req for req in admitted if req is not new_chunked_req],
-            self.prefill_launched_reqs,
-        )
-        if adder.preempt_list:
-            for req in adder.preempt_list:
-                self._add_request_to_queue(req)
-
-        # After the re-queue, so #left-in-queue is what the next pass sees.
-        self._maybe_log_schedule_decision(
-            can_run_list=can_run_list, running_batch=running_batch, adder=adder
-        )
-
-        set_time_batch(can_run_list, "set_forward_entry_time")
-
-        batch_chunked_req = (
-            self.chunked_req if self.chunked_req in can_run_set else None
-        )
-        # Create a new batch
-        new_batch = ScheduleBatch.init_new(
-            can_run_list,
-            self.req_to_token_pool,
-            self.token_to_kv_pool_allocator,
-            self.tree_cache,
-            self.model_config,
-            self.spec_algorithm,
-            chunked_req=batch_chunked_req,
-            has_bidir_reqs=batch_has_bidir,
-        )
-
-        new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            batch_chunked_req is not None
-        )
-        new_batch.hisparse_coordinator = self.hisparse_coordinator
-
-        if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
-            # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
-            )
-
-        new_batch.prepare_for_extend()
-        self.sampling_params_pool.admit(new_batch.reqs)
-
-        if self.tp_worker.model_runner.prefill_aware_swa:
-            for req in can_run_list:
-                req.kv.shield_window_prefill(req.extend_end)
-
-        # Record prefill stats for logging after forward.
-        new_batch.prefill_stats = PrefillStats.from_adder(
+        return self._finish_prefill_batch(
             adder,
-            running_batch.reqs,
-            self.enable_priority_scheduling,
-            num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
-                chunk_deduct=(
-                    batch_chunked_req.extend_len if batch_chunked_req is not None else 0
-                ),
-            ),
+            running_batch,
+            resumed_req=resumed_req,
+            batch_has_bidir=batch_has_bidir,
         )
-
-        # Mixed-style chunked prefill
-        if (
-            self.is_mixed_chunk
-            and not running_batch.is_empty()
-            and not (new_batch.return_logprob or running_batch.return_logprob)
-            # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
-            and new_batch.input_embeds is None
-            # Beam member rows are not supported inside a mixed extend batch.
-            and all(r.beam_group is None for r in running_batch.reqs)
-        ):
-            # TODO (lianmin): support return_logprob + mixed chunked prefill
-            finishing_reqs = self._reqs_finishing_inflight(running_batch)
-            running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
-            if finishing_reqs:
-                running_batch.batch_is_full = False
-            # The prefill admitted above may leave no KV room for the decode
-            # rows. They then sit out this step and decode on the next decode
-            # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
-                running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
-                new_batch.decoding_reqs = running_batch.reqs
-                if (
-                    not get_schedule().launches_before_result
-                    and not self.spec_algorithm.is_none()
-                ):
-                    # Non-overlap spec never writes the relay; stash the
-                    # tails' pending tokens for the mixed input resolve.
-                    last_tokens = torch.tensor(
-                        [r.output_ids[-1] for r in running_batch.reqs],
-                        dtype=torch.int64,
-                        device=self.device,
-                    )
-                    self.future_map.stash_bonus_tokens(
-                        running_batch.req_pool_indices, last_tokens
-                    )
-                running_batch = ScheduleBatch(
-                    reqs=[], batch_is_full=running_batch.batch_is_full
-                )
-        else:
-            new_batch.decoding_reqs = None
-
-        return new_batch, running_batch
 
     def _scan_waiting_queue(
         self,
@@ -5888,6 +5765,144 @@ class Scheduler(
                 ),
             )
         return batch_has_bidir
+
+    def _finish_prefill_batch(
+        self,
+        adder: PrefillAdder,
+        running_batch: ScheduleBatch,
+        *,
+        resumed_req: Optional[Req],
+        batch_has_bidir: bool,
+    ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        # Update waiting queue
+        can_run_list: List[Req] = adder.can_run_list
+        if len(can_run_list) == 0:
+            # Preemption already released these requests; requeue them even
+            # though the request they made room for was not admitted.
+            for req in adder.preempt_list:
+                self._add_request_to_queue(req)
+            # Empty passes are the key signal for head-of-line blocking.
+            self._maybe_log_schedule_decision(
+                can_run_list=can_run_list, running_batch=running_batch, adder=adder
+            )
+            return None, running_batch
+
+        can_run_set = set(can_run_list)
+        retries = self.tree_cache.storage_prefetch_retries
+        if self.enable_hicache_storage and retries is not None:
+            for req in can_run_list:
+                retries.cancel(req.rid)
+        # Every other request of the batch comes from the waiting queue.
+        admitted = [req for req in can_run_list if req is not resumed_req]
+        self.invariant_checker.check_admitted(admitted)
+        new_chunked_req = adder.new_chunked_req
+        if new_chunked_req is not None:
+            # Update chunked prefill
+            assert self.chunked_req is None
+            move([new_chunked_req], self.chunked_reqs)
+        move(
+            [req for req in admitted if req is not new_chunked_req],
+            self.prefill_launched_reqs,
+        )
+        if adder.preempt_list:
+            for req in adder.preempt_list:
+                self._add_request_to_queue(req)
+
+        # After the re-queue, so #left-in-queue is what the next pass sees.
+        self._maybe_log_schedule_decision(
+            can_run_list=can_run_list, running_batch=running_batch, adder=adder
+        )
+
+        set_time_batch(can_run_list, "set_forward_entry_time")
+
+        batch_chunked_req = (
+            self.chunked_req if self.chunked_req in can_run_set else None
+        )
+        # Create a new batch
+        new_batch = ScheduleBatch.init_new(
+            can_run_list,
+            self.req_to_token_pool,
+            self.token_to_kv_pool_allocator,
+            self.tree_cache,
+            self.model_config,
+            self.spec_algorithm,
+            chunked_req=batch_chunked_req,
+            has_bidir_reqs=batch_has_bidir,
+        )
+
+        new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
+            batch_chunked_req is not None
+        )
+        new_batch.hisparse_coordinator = self.hisparse_coordinator
+
+        if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
+            # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
+            new_batch.hicache_consumer_index = (
+                self.tree_cache.ready_to_load_host_cache()
+            )
+
+        new_batch.prepare_for_extend()
+        self.sampling_params_pool.admit(new_batch.reqs)
+
+        if self.tp_worker.model_runner.prefill_aware_swa:
+            for req in can_run_list:
+                req.kv.shield_window_prefill(req.extend_end)
+
+        # Record prefill stats for logging after forward.
+        new_batch.prefill_stats = PrefillStats.from_adder(
+            adder,
+            running_batch.reqs,
+            self.enable_priority_scheduling,
+            num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
+                chunk_deduct=(
+                    batch_chunked_req.extend_len if batch_chunked_req is not None else 0
+                ),
+            ),
+        )
+
+        # Mixed-style chunked prefill
+        if (
+            self.is_mixed_chunk
+            and not running_batch.is_empty()
+            and not (new_batch.return_logprob or running_batch.return_logprob)
+            # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
+            and new_batch.input_embeds is None
+            # Beam member rows are not supported inside a mixed extend batch.
+            and all(r.beam_group is None for r in running_batch.reqs)
+        ):
+            # TODO (lianmin): support return_logprob + mixed chunked prefill
+            finishing_reqs = self._reqs_finishing_inflight(running_batch)
+            running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
+            if finishing_reqs:
+                running_batch.batch_is_full = False
+            # The prefill admitted above may leave no KV room for the decode
+            # rows. They then sit out this step and decode on the next decode
+            # step, which fits them; a mixed step does not retract them.
+            if not running_batch.is_empty() and running_batch.check_decode_mem():
+                running_batch.prepare_for_decode()
+                new_batch.mix_with_running(running_batch)
+                new_batch.decoding_reqs = running_batch.reqs
+                if (
+                    not get_schedule().launches_before_result
+                    and not self.spec_algorithm.is_none()
+                ):
+                    # Non-overlap spec never writes the relay; stash the
+                    # tails' pending tokens for the mixed input resolve.
+                    last_tokens = torch.tensor(
+                        [r.output_ids[-1] for r in running_batch.reqs],
+                        dtype=torch.int64,
+                        device=self.device,
+                    )
+                    self.future_map.stash_bonus_tokens(
+                        running_batch.req_pool_indices, last_tokens
+                    )
+                running_batch = ScheduleBatch(
+                    reqs=[], batch_is_full=running_batch.batch_is_full
+                )
+        else:
+            new_batch.decoding_reqs = None
+
+        return new_batch, running_batch
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]
