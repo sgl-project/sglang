@@ -650,17 +650,33 @@ class VerifyMLA:
         bs = qo_indptr.shape[0] - 1
         # One split count for both stages (they must agree on the active count).
         from sglang.kernels.ops.attention import m31_prefix_live
-        if m31_prefix_live._SPLIT1 and m31_prefix_live.can_run(
+        can_fly_prefix = m31_prefix_live._SPLIT1 and m31_prefix_live.can_run(
             self, bs, q_extend, k_buffer, v_buffer, qo_indptr, kv_indptr, kv_indices,
             k_scale, v_scale, sliding_window_size,
-        ):
-            num_splits = max(1, min(MAX_N_SPLITS, TARGET_PROGRAMS // max(1, bs)))
+        )
+        # Only use balanced splits when FlyDSL serves BOTH Stage 1 and Stage 2 so active/split math matches!
+        fly_both = (
+            can_fly_prefix
+            and not is_causal
+            and m31_prefix_live.use_flydsl_stage2()
+            and k_extend.dtype == torch.bfloat16
+            and v_extend.dtype == torch.bfloat16
+            and o_out.dtype == torch.bfloat16
+        )
+        if can_fly_prefix:
+            num_splits = (
+                m31_prefix_live.choose_splits(bs, MAX_N_SPLITS, TARGET_PROGRAMS)
+                if fly_both
+                else max(1, min(MAX_N_SPLITS, TARGET_PROGRAMS // max(1, bs)))
+            )
         else:
             num_splits = self._num_splits(bs)
         if not m31_prefix_live.try_run_prefix(
             self, bs, num_splits, q_extend, k_buffer, v_buffer,
             qo_indptr, kv_indptr, kv_indices, sm_scale, k_scale, v_scale, sliding_window_size,
+            balanced=fly_both,
         ):
+            fly_both = False
             self._run_prefix_kernel(
                 bs,
                 num_splits,
@@ -676,25 +692,35 @@ class VerifyMLA:
                 sliding_window_size=sliding_window_size,
             )
         combine_kwargs = {}
+        live_fp8 = False
         if _m31_live_fp8(
             self, q_extend, k_extend, v_extend, k_buffer, v_buffer,
             is_causal, sliding_window_size, k_scale, v_scale,
         ):
             _report_m31_live_fp8()
             combine_kwargs["live_fp8"] = True
-        self._run_combine_kernel(
-            bs,
-            num_splits,
-            q_extend,
-            k_extend,
-            v_extend,
-            o_out,
-            qo_indptr,
-            kv_indptr,
-            sm_scale,
-            is_causal=is_causal,
-            **combine_kwargs,
-        )
+            live_fp8 = True
+        if not (
+            fly_both
+            and m31_prefix_live.try_run_combine(
+                self, bs, num_splits, q_extend, k_extend, v_extend, o_out,
+                qo_indptr, kv_indptr, sm_scale, is_causal=is_causal,
+                live_fp8=live_fp8, balanced=True,
+            )
+        ):
+            self._run_combine_kernel(
+                bs,
+                num_splits,
+                q_extend,
+                k_extend,
+                v_extend,
+                o_out,
+                qo_indptr,
+                kv_indptr,
+                sm_scale,
+                is_causal=is_causal,
+                **combine_kwargs,
+            )
         return o_out
 
 
