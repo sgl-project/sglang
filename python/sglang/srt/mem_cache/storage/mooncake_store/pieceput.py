@@ -37,6 +37,7 @@ class PiecePutPages:
             or options.enable_egm_store_pool
             or options.protocol not in ("tcp", "rdma")
             or backend.enable_group_semantics
+            or backend._use_custom_replica_config
         ):
             raise ValueError("incompatible Mooncake storage policy")
         if (

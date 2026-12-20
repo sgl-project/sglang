@@ -160,6 +160,20 @@ class TestMooncakePiecePut(CustomTestCase):
                 self.assertIsNone(self.backend.pieceput)
         self.probe.assert_not_called()
 
+    def test_custom_replica_count_keeps_native_writes(self):
+        self.sdk.ReplicateConfig = lambda: SimpleNamespace(replica_num=1)
+        self.cfg.extra_config["replica_num"] = 2
+        backend = MooncakeStore(self.cfg)
+        backend.register_mem_pool_host(self.pool)
+        backend.on_host_pools_registered()
+        self.probe.assert_not_called()
+        self.assertIsNone(backend.pieceput)
+
+        self.store.batch_is_exist.return_value = [0, 0]
+        self.store.batch_put_from.return_value = [0, 0]
+        self.assertEqual(backend.batch_set_v1(["p"], self.slots[:2]), [True])
+        self.assertEqual(self.store.batch_put_from.call_args.args[3].replica_num, 2)
+
     def test_incompatible_buffers_fall_back(self):
         with patch.object(self.pool, "v_head_dim", 3):
             self.backend.on_host_pools_registered()

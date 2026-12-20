@@ -140,10 +140,12 @@ negotiates independently. A page uses one primary object instead of two per
 rank. This reduces the number of primary keys by 75% at TP2, 87.5% at TP4,
 and 93.75% at TP8. The KV payload and any auxiliary pool objects remain.
 
-Single-rank groups, owner-filtered page sharding, replicated MLA, unified keys,
-pipeline or context parallelism, speculative decoding and layouts with extra
-scale buffers retain native storage. The memory Store must support both
-PiecePut and snapshot range reads over TCP or RDMA. An
+PiecePut requires the default placement (`replica_num=1`, `dfs_replica_num=0`).
+Custom replica counts keep the native path so the Store honors the requested
+placement. Single-rank groups, owner-filtered page sharding, replicated MLA,
+unified keys, pipeline or context parallelism, speculative decoding and layouts
+with extra scale buffers also retain native storage. The memory Store must
+support both PiecePut and snapshot range reads over TCP or RDMA. An
 unversioned local model keeps the native format.
 
 ## Install Mooncake
@@ -419,6 +421,120 @@ You can enable it in any of the three supported configuration methods:
   ```
 
 > **Note:** `enable_ssd_offload` requires a Mooncake version that supports the `enable_ssd_offload` parameter in `MooncakeDistributedStore.setup()`. If the installed version does not support it, SGLang will automatically fall back to the old behavior and print a warning.
+
+**Mooncake Replica Placement (`replica_num`, `dfs_replica_num`):**
+
+> **Warning:** Descriptor-based DFS is a work-in-progress feature intended only
+> for development and evaluation. It is not covered by Mooncake's production
+> fault-tolerance, HA, durability, or multi-tenant guarantees. In particular,
+> DFS allocator state is not reconstructed after a master restart or HA
+> failover, and DFS writes currently have no DFS-specific timeout,
+> cancellation, or `fsync` durability guarantee. See the
+> [Mooncake descriptor-based DFS documentation](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md#descriptor-based-dfs-storage)
+> for the current limitations.
+
+Use `replica_num` and `dfs_replica_num` in
+`--hicache-storage-backend-extra-config` to control the number of memory and
+descriptor-based DFS replicas created for each HiCache object. The defaults are
+`1` and `0`, respectively. `replica_num` must be non-negative,
+`dfs_replica_num` must be `0` or `1`, and at least one replica is required.
+DFS-only placement (`replica_num=0`, `dfs_replica_num=1`) requires a Mooncake
+version that includes [DFS-only replica support](https://github.com/kvcache-ai/Mooncake/pull/4637).
+
+Write semantics depend on whether DFS is enabled (see Mooncake's
+[PutStart replica allocation rules](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/mooncake-store.md#putstart-replica-allocation-rules)):
+
+- **Memory-only (`dfs_replica_num=0`)**: Allocation is best-effort and proceeds
+  as long as at least one memory replica can be allocated.
+- **With DFS (`dfs_replica_num=1`)**: Allocation and writes use strict
+  multi-replica semantics. Mooncake requires the exact requested `replica_num`
+  memory replicas (placed on distinct segments) plus the DFS allocation, and
+  every requested transfer must succeed; otherwise the put fails and all
+  allocated replicas for that key are revoked.
+  - Because `replica_num=2, dfs_replica_num=1` requires at least two memory
+    segments with free space, writes—including startup `warmup()`, which uses
+    the configured replica placement—fail whenever fewer than two segments are
+    available (for example, when the first engine starts alone).
+  - With `replica_num=1, dfs_replica_num=1`, a full or unavailable DFS causes
+    L3 writes (and startup `warmup()`) to fail even if memory segments are
+    healthy.
+  - With DFS-only placement (`replica_num=0, dfs_replica_num=1`), the DFS
+    replica is the object's only copy, so DFS eviction or removal deletes the
+    object.
+
+The following example uses one memory replica and one DFS replica in the
+default embedded Real Client mode:
+
+```bash
+python -m sglang.launch_server \
+    --enable-hierarchical-cache \
+    --hicache-storage-backend mooncake \
+    --model-path [model_path] \
+    --hicache-storage-backend-extra-config \
+    '{"master_server_address":"127.0.0.1:50051","replica_num":1,"dfs_replica_num":1,"enable_ssd_offload":true,"ssd_offload_path":"/tmp/mooncake-file-storage"}'
+```
+
+Descriptor-based DFS currently requires the default Mooncake tenant. Start the
+Mooncake master with `MOONCAKE_ENABLE_DFS=1`, and configure the master and every
+Real Client with the same `MOONCAKE_DFS_*` layout. Although DFS data is written
+under `MOONCAKE_DFS_ROOT_DIR`, each Real Client must also initialize FileStorage
+with the distributed backend and an existing absolute file-storage path.
+
+In the default embedded Real Client mode, the Real Client runs inside SGLang.
+Set `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend`
+in the SGLang process, and pass `enable_ssd_offload=true` plus an absolute
+`ssd_offload_path` as shown above.
+
+With `standalone_storage=true`, SGLang runs only a Dummy Client. Configure the
+external `mooncake_client` process instead: set the same `MOONCAKE_DFS_*`
+layout,
+`MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend`,
+`MOONCAKE_OFFLOAD_ENABLED=true`, and an absolute
+`MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`. SGLang only needs `replica_num`,
+`dfs_replica_num`, `standalone_storage=true`, and `client_server_address`; the
+Dummy Client forwards the request-level replica configuration to the external
+Real Client.
+
+For an embedded DFS-only client that contributes no memory segment, use:
+
+```bash
+python -m sglang.launch_server \
+    --enable-hierarchical-cache \
+    --hicache-storage-backend mooncake \
+    --model-path [model_path] \
+    --hicache-storage-backend-extra-config \
+    '{"master_server_address":"127.0.0.1:50051","replica_num":0,"dfs_replica_num":1,"global_segment_size":0,"check_server":false,"local_buffer_size":"1gb","enable_ssd_offload":true,"ssd_offload_path":"/tmp/mooncake-file-storage"}'
+```
+
+The DFS environment and file-storage path requirements above still apply.
+When the deployment has no memory segments, set `check_server=false`: the
+segment-list readiness check cannot establish readiness from an empty list.
+The startup warmup instead writes and reads a test object using the requested
+replica placement. In standalone mode, also configure the external Real Client
+without memory segments if the entire deployment should be DFS-only.
+
+**Client Read Buffer (`local_buffer_size`):**
+
+Set `local_buffer_size` in `--hicache-storage-backend-extra-config` (or the
+Mooncake JSON config file) to size the Mooncake client's scratch buffer. It
+accepts a non-negative integer byte count, a string containing that count, or
+an integer GB string such as `"1gb"` (1 GiB). The default remains 16 MiB. This
+is a per-rank setting and is not divided by TP or PP size. Setting it to `0`
+disables the scratch buffer (and skips startup warmup) for zero-copy-only
+clients, whereas embedded DFS replicas require a positive value.
+
+In embedded mode, DFS and DISK reads stage data in this buffer before copying
+it to the HiCache host pool. Size it for the object sizes, batch sizes, and
+concurrent reads in your workload; insufficient capacity causes read allocation
+failures. The 1 GiB value above is an example, not a universal sizing requirement.
+A memory-plus-DFS test may read the memory replica, so validate DFS reads with
+DFS-only placement or after making the memory replica unavailable.
+
+In standalone mode, SGLang forwards this setting to `setup_dummy()` for the
+Dummy Client's scratch buffer. DFS read staging occurs in the external Real
+Client, whose `local_buffer_size` must be configured separately. The
+FileStorage restore buffer used by ordinary SSD offload is also a separate
+buffer; this option does not resize it.
 
 **Mooncake Group Semantics (`enable_group_semantics`):**
 
