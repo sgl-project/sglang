@@ -86,7 +86,9 @@ def _log_origin(url: str) -> str:
     return f"{parts.scheme}://{host}" if host else "<unknown-host>"
 
 
-def _page_error(url: str, error: str) -> dict[str, Any]:
+def _page_error(
+    url: str, error: str, *, status_code: int | None = None
+) -> dict[str, Any]:
     # The error stays out of ``text`` so it is never cached as page content that
     # a later browser.find would match.
     return {
@@ -96,6 +98,9 @@ def _page_error(url: str, error: str) -> dict[str, Any]:
         "text": "",
         "summary": None,
         "error": error,
+        # The provider's own HTTP status, which a caller maps to its error code;
+        # None when the page itself, not the request for it, is what failed.
+        "status_code": status_code,
     }
 
 
@@ -214,14 +219,16 @@ class EpochalClient(SearchClient):
                     raise page
                 kind = type(page).__name__
                 logged = kind
+                status_code = None
                 if isinstance(page, SearchClientError) and page.status_code:
-                    logged = f"{kind} (HTTP {page.status_code})"
+                    status_code = page.status_code
+                    logged = f"{kind} (HTTP {status_code})"
                 # The failure detail can quote the request, so the log gets the
                 # origin and the kind of failure, never the URL or its query.
                 logger.warning("Web fetch failed for %s: %s", _log_origin(url), logged)
                 # asyncio.TimeoutError stringifies to "", which a caller would
                 # read back as "no error".
-                page = _page_error(url, str(page) or kind)
+                page = _page_error(url, str(page) or kind, status_code=status_code)
             results.append(page)
         return {"results": results}
 
