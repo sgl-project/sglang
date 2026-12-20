@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 from urllib.parse import unquote, urlparse
 
+import blake3
 import numpy as np
 import torch
 import transformers
@@ -193,7 +194,7 @@ def _snapshot_ndarray(array: np.ndarray) -> MediaSnapshot:
     return MediaSnapshot(snapshot, digest, len(payload), "ndarray")
 
 
-def _read_media_bytes(media: str | bytes) -> bytes:
+def read_media_bytes(media: str | bytes) -> bytes:
     if isinstance(media, bytes):
         from sglang.srt.multimodal.media_budget import charge_media_buffer
 
@@ -216,6 +217,71 @@ def _read_media_bytes(media: str | bytes) -> bytes:
     if media.lower().endswith(image_extension_names):
         return read_local_media_file(media)
     return get_image_bytes(media)
+
+
+_UNCACHED_MEDIA_DOMAIN = b"sglang-uncached-media-v1\x00"
+
+
+def fast_uncached_media_identity(data: Any, *, artifact_key: str) -> Optional[bytes]:
+    """Compute a fast CPU BLAKE3 identity for in-batch ViT deduplication.
+
+    Used only when all cross-request caches are disabled so duplicate images
+    within the same request or prefill batch still share one ViT pass without
+    launching GPU hash kernels or host-device syncs.
+    """
+    hasher = blake3.blake3(_UNCACHED_MEDIA_DOMAIN)
+    key_bytes = artifact_key.encode()
+    hasher.update(struct.pack(">Q", len(key_bytes)))
+    hasher.update(key_bytes)
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        hasher.update(b"B")
+        hasher.update(data)
+        return hasher.digest()
+    if isinstance(data, Image.Image):
+        hasher.update(b"P")
+        mode_bytes = data.mode.encode()
+        hasher.update(struct.pack(">III", len(mode_bytes), data.width, data.height))
+        hasher.update(mode_bytes)
+        if data.palette is not None:
+            pal_mode = data.palette.mode.encode()
+            pal_bytes = data.palette.tobytes()
+            hasher.update(struct.pack(">IQ", len(pal_mode), len(pal_bytes)))
+            hasher.update(pal_mode)
+            hasher.update(pal_bytes)
+        else:
+            hasher.update(b"\x00")
+        transparency = data.info.get("transparency")
+        if transparency is not None:
+            tr_bytes = (
+                b"b" + transparency
+                if isinstance(transparency, bytes)
+                else f"v:{type(transparency).__name__}:{transparency!r}".encode()
+            )
+            hasher.update(struct.pack(">Q", len(tr_bytes)))
+            hasher.update(tr_bytes)
+        else:
+            hasher.update(b"\x00")
+        hasher.update(data.tobytes())
+        return hasher.digest()
+    if isinstance(data, np.ndarray):
+        arr = np.ascontiguousarray(data)
+        meta = f"{arr.dtype.str}:{arr.shape}".encode()
+        hasher.update(b"N")
+        hasher.update(struct.pack(">Q", len(meta)))
+        hasher.update(meta)
+        hasher.update(memoryview(arr).cast("B"))
+        return hasher.digest()
+    if isinstance(data, torch.Tensor):
+        if data.device.type != "cpu":
+            return None
+        tensor = data.detach().contiguous()
+        meta = f"{tensor.dtype}:{tuple(tensor.shape)}".encode()
+        hasher.update(b"T")
+        hasher.update(struct.pack(">Q", len(meta)))
+        hasher.update(meta)
+        hasher.update(memoryview(tensor.view(torch.uint8).numpy()).cast("B"))
+        return hasher.digest()
+    return None
 
 
 def snapshot_media(media: Any) -> MediaSnapshot:
@@ -241,7 +307,7 @@ def snapshot_media(media: Any) -> MediaSnapshot:
         )
 
         try:
-            payload = _read_media_bytes(media)
+            payload = read_media_bytes(media)
         except CLIENT_MEDIA_EXCEPTIONS as e:
             raise ValueError(
                 f"Could not load media {shorten_media_source(str(media))}: {e}"

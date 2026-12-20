@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import re
 import time
@@ -45,7 +44,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
-from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -802,9 +801,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     features, grid = self._run_image_processor(
                         processor, entries, image_kwargs, processor_device
                     )
-                return self._split_per_image(
-                    features, grid, len(entries), self._maybe_offload_features
-                )
+                    split_features, split_grid = self._split_per_image(
+                        features, grid, len(entries), self._maybe_offload_features
+                    )
+                    del features
+                return split_features, split_grid
             except RuntimeError as e:
                 if not is_cuda_out_of_memory(e):
                     raise
@@ -938,9 +939,19 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if should_skip_mm_content_hash(
             preprocess_cache_enabled=preprocess_cache_enabled
         ):
-            feature_hashes = [
-                int.from_bytes(next_uncached_identity(), "big") for _ in entries
-            ]
+            # reuse deterministic raw-media CPU BLAKE3 identities when available so
+            # _batch_encode_per_image_misses still deduplicates identical images in-batch
+            seen_media_ids: dict[tuple[int, str], bytes] = {}
+            feature_hashes = []
+            for entry in entries:
+                identity = entry.uncached_identity
+                if identity is None:
+                    key = (id(entry.media), entry.artifact_key)
+                    identity = seen_media_ids.get(key)
+                    if identity is None:
+                        identity = next_uncached_identity()
+                        seen_media_ids[key] = identity
+                feature_hashes.append(int.from_bytes(identity, "big"))
         else:
             # batch GPU BLAKE3 digests across all images in one host sync
             feature_hashes = resolve_multimodal_item_hashes(
@@ -1034,7 +1045,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
             input_ids_list, mm_items
         )
-        mm_items = self._prepare_mm_items_for_transport(mm_items)
+        feature_transport = self.__dict__.get("_feature_transport")
+        if feature_transport is not None and feature_transport.use_cuda_ipc:
+            with self._inline_base_gpu_context():
+                mm_items = self._prepare_mm_items_for_transport(mm_items)
+        else:
+            mm_items = self._prepare_mm_items_for_transport(mm_items)
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
         return MultimodalProcessorOutput(
             input_ids=input_ids_list,
@@ -1387,6 +1403,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             not image_data
             or request_obj.video_data
             or request_obj.audio_data
+            or (
+                isinstance(input_text, list)
+                and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            )
             or any(self._is_preprocessed_input(item) for item in image_data)
             or (
                 not self.mm_preprocess_cache.enabled
@@ -1424,7 +1444,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             # A failed or cancelled request must not keep its tokenization queued.
             prompt_ids_future.cancel()
             raise
-        prompt_ids = await asyncio.wrap_future(prompt_ids_future)
+        # avoid unconditional event-loop suspension when prompt tokenization already finished
+        prompt_ids = await worker_result(prompt_ids_future)
         if prompt_ids is not None:
             composed = self.compose_image_artifacts(prompt_ids, artifacts)
             if composed is not None:

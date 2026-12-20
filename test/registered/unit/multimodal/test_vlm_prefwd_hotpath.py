@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import tempfile
 import threading
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -41,6 +44,7 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
+    MultimodalProcessorOutput,
     set_mm_item_pad_values,
 )
 from sglang.srt.multimodal import exact_gpu_image_preprocess as exact_mod
@@ -53,6 +57,8 @@ from sglang.srt.multimodal.cache.identity import (
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
+from sglang.srt.multimodal.media_budget import media_budget
+from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.transport import cuda_vmm, memory_pool
@@ -548,6 +554,368 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
         self.assertEqual(len(artifacts), 2)
         self.assertEqual(len(set(decode_threads)), 1)
 
+    def test_flag_off_keeps_legacy_retokenize_path_for_pretokenized_qwen25_vl(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        hf_proc = _make_qwen_hf_processor(Qwen2VLProcessor, 14)
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen2_5_vl", 14),
+            server_args,
+            hf_proc,
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+
+        jpg = _jpeg_bytes(64, 64, (128, 128, 128))
+        prompt = "describe the scene <|vision_start|><|image_pad|><|vision_end|>"
+        prompt_ids = hf_proc.tokenizer.encode(prompt)
+        legacy_sentinel = object()
+        legacy_calls = []
+
+        async def fake_uncached(image_data, input_text, request_obj, *args, **kwargs):
+            legacy_calls.append(input_text)
+            return legacy_sentinel
+
+        # flag OFF + pre-tokenized list[int] must route through legacy retokenize path
+        with (
+            envs.SGLANG_MM_AVOID_RETOKENIZE.override(False),
+            patch.object(
+                processor, "_process_mm_data_uncached", side_effect=fake_uncached
+            ),
+        ):
+            result_ids = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg],
+                    input_text=prompt_ids,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            self.assertIs(result_ids, legacy_sentinel)
+            self.assertEqual(legacy_calls, [prompt_ids])
+
+            # flag OFF + string prompt still uses the fast path without calling legacy
+            result_str = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg],
+                    input_text=prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            self.assertIsInstance(result_str, MultimodalProcessorOutput)
+            self.assertEqual(len(legacy_calls), 1)
+
+        # flag ON (default) + pre-tokenized list[int] uses the fast path directly
+        with (
+            envs.SGLANG_MM_AVOID_RETOKENIZE.override(True),
+            patch.object(
+                processor,
+                "_process_mm_data_uncached",
+                side_effect=AssertionError("legacy path called with flag ON"),
+            ),
+        ):
+            result_on = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg],
+                    input_text=prompt_ids,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            self.assertIsInstance(result_on, MultimodalProcessorOutput)
+
+    def test_relative_filename_loads_without_snapshot_or_double_budget_charge(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_vl", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+
+        jpg = _jpeg_bytes(64, 64, (50, 150, 220))
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rel_path = Path("images") / "page.jpg"
+            abs_path = Path(tmpdir) / rel_path
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_bytes(jpg)
+            configure_media_url_security(allow_local_files=True)
+            self.addCleanup(configure_media_url_security)
+            os.chdir(tmpdir)
+            try:
+                with (
+                    patch(
+                        "sglang.srt.multimodal.media_artifacts.base.snapshot_media",
+                        side_effect=AssertionError("snapshot_media called"),
+                    ),
+                    media_budget(len(jpg) * 4) as budget,
+                ):
+                    artifacts = asyncio.run(
+                        processor.prepare_media_artifacts_without_cache([str(rel_path)])
+                    )
+                self.assertEqual(len(artifacts), 1)
+                self.assertEqual(len(jpg) * 4 - budget.remaining, len(jpg))
+            finally:
+                os.chdir(old_cwd)
+
+    def test_inline_gpu_jpeg_batch_binds_base_gpu_id(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            base_gpu_id=1,
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_preprocessing_device="cpu",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=0,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_5", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+        self.assertIsNone(processor.mm_processor_executor)
+
+        jpg = _jpeg_bytes(64, 64, (200, 100, 50))
+        active_devices: list[int] = []
+        observed_during_decode: list[list[int]] = []
+
+        # real class preserves isinstance(..., torch.cuda.device) on CUDA hosts
+        class _FakeCudaDevice:
+            def __init__(self, dev_id: int):
+                self.dev_id = dev_id
+
+            def __enter__(self):
+                active_devices.append(self.dev_id)
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                active_devices.pop()
+                return False
+
+        orig_decode = processor._decode_media_without_snapshot
+
+        def tracked_decode(source, modality):
+            observed_during_decode.append(list(active_devices))
+            return orig_decode(source, modality)
+
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.base_processor.is_cuda_alike",
+                return_value=True,
+            ),
+            patch.object(processor, "_decodes_media_on_gpu", return_value=True),
+            patch.object(torch.cuda, "device", _FakeCudaDevice),
+            patch(
+                "sglang.srt.multimodal.media_artifacts.base.is_jpeg_with_cuda",
+                return_value=True,
+            ),
+            patch.object(
+                processor, "_decode_media_without_snapshot", side_effect=tracked_decode
+            ),
+        ):
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts_without_cache([jpg])
+            )
+
+        self.assertEqual(len(artifacts), 1)
+        self.assertEqual(observed_during_decode, [[1]])
+
+    def test_uncached_duplicate_images_preserve_same_batch_vit_dedup(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_5", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+
+        jpg_a = _jpeg_bytes(64, 64, (200, 30, 30))
+        jpg_a_copy = bytes(jpg_a)
+        jpg_b = _jpeg_bytes(64, 64, (30, 30, 200))
+        pil_a = Image.open(io.BytesIO(jpg_a)).convert("RGB")
+        pil_a_copy = pil_a.copy()
+        two_img_prompt = (
+            "cam0 <|vision_start|><|image_pad|><|vision_end|> "
+            "cam1 <|vision_start|><|image_pad|><|vision_end|>"
+        )
+        one_img_prompt = "cam0 <|vision_start|><|image_pad|><|vision_end|>"
+
+        with (
+            envs.SGLANG_VLM_CACHE_SIZE_MB.override(0),
+            envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.override(0),
+            patch.object(
+                digest_mod,
+                "structured_digests",
+                side_effect=AssertionError("GPU/feature content hash computed"),
+            ),
+        ):
+            # same-request duplicate bytes share cache_key
+            out_same_req = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg_a, jpg_a_copy],
+                    input_text=two_img_prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out_same_req)
+
+            # cross-request same-batch duplicate bytes share cache_key
+            out_peer_req = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg_a_copy],
+                    input_text=one_img_prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out_peer_req)
+
+            # distinct image gets a distinct cache_key
+            out_other = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[jpg_b],
+                    input_text=one_img_prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out_other)
+
+            # duplicate PIL copies also share cache_key
+            out_pil = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[pil_a, pil_a_copy],
+                    input_text=two_img_prompt,
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            processor.finalize_cache_identities(out_pil)
+
+        key0, key1 = (
+            out_same_req.mm_items[0].cache_key,
+            out_same_req.mm_items[1].cache_key,
+        )
+        self.assertEqual(key0, key1)
+        self.assertEqual(key0, out_peer_req.mm_items[0].cache_key)
+        self.assertNotEqual(key0, out_other.mm_items[0].cache_key)
+        self.assertEqual(out_pil.mm_items[0].cache_key, out_pil.mm_items[1].cache_key)
+
+    def test_completed_prompt_future_does_not_yield_convoy(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disable_radix_cache=True,
+            mm_preprocess_cache_size_mb=0,
+            mm_preprocessing_device="cpu",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_processor_worker_num=1,
+            mm_io_worker_num=2,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _make_qwen_config("qwen3_5", 16),
+            server_args,
+            _make_qwen_hf_processor(Qwen3VLProcessor, 16),
+            None,
+            skip_mm_pool=True,
+        )
+        self.addCleanup(processor.shutdown)
+        self.assertIsNone(processor.mm_processor_executor)
+
+        jpg = _jpeg_bytes(64, 64, (120, 80, 40))
+        prompt = "cam <|vision_start|><|image_pad|><|vision_end|>"
+        events: list[str] = []
+        orig_prep = processor.prepare_artifact_batch
+        orig_compose = processor.compose_image_artifacts
+
+        def tracked_prep(*args, **kwargs):
+            events.append("prep")
+            return orig_prep(*args, **kwargs)
+
+        def tracked_compose(*args, **kwargs):
+            events.append("compose")
+            return orig_compose(*args, **kwargs)
+
+        async def run_burst():
+            gate = asyncio.Event()
+            waiting = 0
+            orig_pmaw = processor.prepare_media_artifacts_without_cache
+
+            async def gated_pmaw(*args, **kwargs):
+                nonlocal waiting
+                waiting += 1
+                if waiting == 2:
+                    # let both prompt_ids_futures finish before releasing the burst
+                    await asyncio.sleep(0.05)
+                    gate.set()
+                else:
+                    await gate.wait()
+                return await orig_pmaw(*args, **kwargs)
+
+            with (
+                patch.object(
+                    processor,
+                    "prepare_media_artifacts_without_cache",
+                    side_effect=gated_pmaw,
+                ),
+                patch.object(
+                    processor, "prepare_artifact_batch", side_effect=tracked_prep
+                ),
+                patch.object(
+                    processor, "compose_image_artifacts", side_effect=tracked_compose
+                ),
+            ):
+                return await asyncio.gather(
+                    processor.process_mm_data_async(
+                        image_data=[jpg],
+                        input_text=prompt,
+                        request_obj=GenerateReqInput(),
+                    ),
+                    processor.process_mm_data_async(
+                        image_data=[jpg],
+                        input_text=prompt,
+                        request_obj=GenerateReqInput(),
+                    ),
+                )
+
+        outs = asyncio.run(run_burst())
+        self.assertEqual(len(outs), 2)
+        self.assertEqual(events, ["prep", "compose", "prep", "compose"])
+
 
 class _FakeCuda0Tensor(torch.Tensor):
     @property
@@ -661,9 +1029,14 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
     def test_copy_tensor_reclaims_acked_slice_on_demand_and_preserves_backpressure(
         self,
     ):
+        sync_calls = []
+        fake_stream = SimpleNamespace(synchronize=lambda: sync_calls.append(1))
         # 256 bytes control header + 512 bytes data = room for one 512-byte slice
-        pool = _make_stream_ordered_pool(memory_size=768, max_inflight_slices=4)
+        pool = _make_stream_ordered_pool(
+            memory_size=768, max_inflight_slices=4, fake_stream=fake_stream
+        )
         src = torch.arange(512, dtype=torch.uint8).as_subclass(_FakeCuda0Tensor)
+        oversized = torch.arange(1024, dtype=torch.uint8).as_subclass(_FakeCuda0Tensor)
         with (
             patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
             patch.object(torch.cuda, "stream", side_effect=lambda *_: nullcontext()),
@@ -671,13 +1044,29 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
         ):
             first, _ = pool.copy_tensor(src)
             self.assertIsNotNone(first)
-            # unacked slice still enforces hard pool bound (backpressure)
-            second, _ = pool.copy_tensor(src)
-            self.assertIsNone(second)
-            # once acknowledged, copy_tensor reclaims on demand instead of spilling
+            # oversized tensor never triggers a recycle DMA sync
+            self.assertEqual(pool.copy_tensor(oversized), (None, None))
+            self.assertEqual(len(sync_calls), 0)
+
+            # if background recycler already holds _recycle_lock, copy_tensor must not block
+            pool._recycle_lock.acquire()
+            try:
+                self.assertEqual(pool.copy_tensor(src), (None, None))
+                self.assertEqual(len(sync_calls), 0)
+            finally:
+                pool._recycle_lock.release()
+
+            # under sustained pool saturation, repeated misses rate-limit D2H syncs to 1 per interval
+            for _ in range(10):
+                self.assertEqual(pool.copy_tensor(src), (None, None))
+            self.assertEqual(len(sync_calls), 1)
+
+            # once acknowledged and recycle_interval has elapsed, copy_tensor reclaims on demand
             pool._control_words[first.slot, :] = first.generation
+            pool._last_recycle_time = 0.0
             third, _ = pool.copy_tensor(src)
             self.assertIsNotNone(third)
+            self.assertEqual(len(sync_calls), 2)
             self.assertEqual(pool.active_lease_count, 1)
 
     def test_vmm_pool_uses_dma_host_buffer_for_small_active_chunk_sets(self):
