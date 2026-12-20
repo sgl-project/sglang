@@ -786,7 +786,8 @@ def _score_static_swaps(
     # Each pair is its own inverse. The old owner of the incoming expert
     # is also the destination of this rank's outgoing expert.
     incoming = inverse[current[changed], 0]
-    bound += slots[:, changed].astype(np.int64) - slots[:, incoming]
+    paired_counts = slots[:, changed].astype(np.int64)
+    bound += paired_counts - slots[:, incoming]
     # Sum the source histograms instead of scanning every recorded step again.
     mass = sources.sum(0).reshape(ranks, local)
     load = mass.sum(1)
@@ -800,39 +801,65 @@ def _score_static_swaps(
     if best:
         hottest = np.where(single, mass, -1).argmax(1)
         candidates = (hottest, closest)
+
+    def assign(counts):
+        # In the sum of squared loads, only the cross term between remaining
+        # and incoming traffic depends on the assignment.
+        cost = (steps - counts).T @ counts.astype(np.float64)
+        return linear_sum_assignment(cost)[1]
+
     winner = None
     rank_ids = np.arange(ranks)
     for offsets in candidates:
         offered = rank_ids * local + offsets
         counts = slots[:, offered].astype(np.int64)
-        # In the sum of squared loads, only the cross term between remaining
-        # and incoming traffic depends on the assignment.
-        _, take = linear_sum_assignment((steps - counts).T @ counts.astype(np.float64))
+        take = assign(counts)
         if np.array_equal(take, rank_ids):
             continue
-        peak = (bound - counts + counts[:, take]).max(1)
-        gain = peak_gain(observed.peak, peak, observed.total, ranks)
+        candidate_peak = (bound - counts + counts[:, take]).max(1)
+        gain = peak_gain(observed.peak, candidate_peak, observed.total, ranks)
         if gain <= best:
             continue
         if not best:
             # This would add a migration. Require the same saving and P95
             # checks in both halves so a short burst cannot carry the window.
-            mid = len(peak) // 2
+            mid = len(candidate_peak) // 2
             if not all(
-                peak_gain(observed.peak[s], peak[s], observed.total[s], ranks)
+                peak_gain(observed.peak[s], candidate_peak[s], observed.total[s], ranks)
                 for s in (slice(None, mid), slice(mid, None))
             ):
                 continue
         best = gain
         winner = offered, take
-    if winner is not None:
-        offered, take = winner
+
+    if winner is None:
+        # Reassign the paired singletons only if a rank can stay put and
+        # both halves of the window improve on the original pairs.
+        if not best or len(peak) < 2:
+            return best
+        take = assign(paired_counts)
+        if np.all(take != rank_ids):
+            return best
+        candidate_peak = (bound - paired_counts + paired_counts[:, take]).max(1)
+        mid = len(peak) // 2
+        saved = peak - candidate_peak
+        if saved[:mid].sum() <= 0 or saved[mid:].sum() <= 0:
+            return best
+        gain = peak_gain(observed.peak, candidate_peak, observed.total, ranks)
+        if gain <= best:
+            return best
+        best = gain
+        offered = changed
+        update = changed
+    else:
         # Restore both sides of the original pairs before installing the cycle.
+        offered, take = winner
         target[:] = current
-        target[offered] = current[offered[take]]
         update = np.union1d(changed, offered)
-        inverse[target[update], 0] = update
-        picks[target[update]] = update[:, None]
+
+    target[offered] = current[offered[take]]
+    inverse[target[update], 0] = update
+    picks[target[update]] = update[:, None]
     return best
 
 

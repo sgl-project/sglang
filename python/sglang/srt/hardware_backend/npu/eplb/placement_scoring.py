@@ -235,12 +235,13 @@ def score_dispatch_migration(
     """
     before_peak, totals = observed
     ranks = physical_counts.shape[1] // local_experts
-    slot_ranks = np.arange(len(current_layout)) // local_experts
     remote_saved = 0
     deterministic_dispatch = static_dispatch is not None or len(current_layout) == len(
         candidate_replicas
     )
     compare_nodes = score_locality and ranks > ranks_per_node
+    if compare_nodes:
+        slot_nodes = np.arange(len(current_layout)) // (local_experts * ranks_per_node)
     if deterministic_dispatch:
         if static_dispatch is None:
             # A single copy fixes the destination for every source node.
@@ -261,9 +262,7 @@ def score_dispatch_migration(
             if static_dispatch is not None:
                 source_nodes //= ranks_per_node
             remote_saved = (
-                source_totals[
-                    source_nodes[:, None] != slot_ranks // ranks_per_node
-                ].sum()
+                source_totals[source_nodes[:, None] != slot_nodes].sum()
                 - source_totals[
                     source_nodes[:, None] != destinations // ranks_per_node
                 ].sum()
@@ -282,7 +281,7 @@ def score_dispatch_migration(
             local_probability = probability.reshape(
                 len(candidate_replicas), nodes, ranks_per_node
             ).sum(2)
-            current_local = np.arange(nodes)[:, None] == slot_ranks // ranks_per_node
+            current_local = np.arange(nodes)[:, None] == slot_nodes
             remote_saved = (
                 source_totals * (local_probability[current_layout].T - current_local)
             ).sum()

@@ -505,6 +505,31 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         steps[1], steps[2] = steps[2], steps[1]
         self.assertIsNone(self._plan_static_exchange(steps))
 
+    def test_static_swap_reuses_paired_experts_to_move_fewer_rows(self):
+        steps = [
+            [0, 4, 4, 7, 2, 8, 1, 2, 6, 3, 1, 2],
+            [1, 5, 2, 4, 8, 0, 1, 5, 7, 1, 2, 1],
+        ]
+        # Pairs (1, 8) and (3, 10) reduce peaks to 12 and 11. Keeping
+        # rank 0 in place and cycling the other three gives 11 and 10.
+        plan = self._plan_static_exchange(steps)
+        row = plan.physical_to_logical[0]
+        self.assertEqual(row.tolist(), [0, 1, 2, 10, 4, 5, 6, 7, 3, 9, 8, 0])
+        self.assertTrue(
+            torch.equal(plan.logical_to_physical[0, :, 0], row[:-1].argsort())
+        )
+        self.assertTrue(
+            torch.equal(
+                row[plan.static_dispatch[0]], torch.arange(11)[:, None].expand(11, 4)
+            )
+        )
+
+        # Same aggregate counts, but the second half cannot confirm the gain.
+        pairs = self._plan_static_exchange(steps + [[0] * 12] * 2)
+        self.assertEqual(
+            pairs.physical_to_logical[0].tolist(), [0, 8, 2, 10, 4, 5, 6, 7, 1, 9, 3, 0]
+        )
+
     def test_static_swap_replaces_two_pairs_with_a_three_rank_cycle(self):
         # Swapping (2, 4) and (7, 9) yields peaks 20 and 21. The cycle yields 16 and 18.
         plan = self._plan_static_exchange(
