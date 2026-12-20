@@ -375,16 +375,60 @@ def _auto_pipeline_groups(plan: _PipelinePlan) -> int:
     return len(_auto_pipeline_group_sizes(plan))
 
 
-def _member_devices(group, device: int) -> list[int]:
-    """Local CUDA ordinal of every member of a same-host group."""
+def _local_device_profile(
+    device: int,
+) -> tuple[int | None, tuple[int, int] | None]:
+    """Local ``(sm_count, capability)`` used for auto head-group planning."""
+    try:
+        sm_count = _sm_count(device)
+    except (AssertionError, RuntimeError):
+        return (None, None)
+    return (sm_count, _device_capability(device))
+
+
+def _aggregate_device_profiles(
+    profiles: list[tuple[int | None, tuple[int, int] | None]],
+) -> tuple[int, tuple[int, int] | None] | None:
+    """Combine per-rank device profiles into one group-wide planning profile."""
+    sms = [sm for sm, _ in profiles if sm is not None]
+    if len(sms) != len(profiles) or not sms:
+        return None
+    sm_count = max(sms)
+    caps = [cap for _, cap in profiles]
+    if (10, 0) in caps:
+        capability = (10, 0)
+    elif len(set(caps)) == 1:
+        capability = caps[0]
+    else:
+        capability = None
+    return (sm_count, capability)
+
+
+def _member_devices_and_profile(
+    group, device: int
+) -> tuple[list[int], tuple[int, tuple[int, int] | None] | None]:
+    """Local CUDA ordinal of every member of a same-host group, plus the
+    group-agreed ``(sm_count, capability)`` profile for auto head-group
+    planning gathered in the same collective."""
     world_size = dist.get_world_size(group=group)
     members: list = [None] * world_size
-    dist.all_gather_object(members, (socket.gethostname(), device), group=group)
-    if len({host for host, _ in members}) != 1:
+    dist.all_gather_object(
+        members,
+        (socket.gethostname(), device, _local_device_profile(device)),
+        group=group,
+    )
+    if len({host for host, _, _ in members}) != 1:
         raise _Unsupported("requires every Ulysses rank on the same host")
-    devices = [dev for _, dev in members]
+    devices = [dev for _, dev, _ in members]
     if len(set(devices)) != world_size:
         raise _Unsupported(f"Ulysses ranks share CUDA devices {devices}")
+    profile = _aggregate_device_profiles([prof for _, _, prof in members])
+    return devices, profile
+
+
+def _member_devices(group, device: int) -> list[int]:
+    """Local CUDA ordinal of every member of a same-host group."""
+    devices, _ = _member_devices_and_profile(group, device)
     return devices
 
 
@@ -743,7 +787,7 @@ class IpcA2AMultiState:
         self.world = dist.get_world_size(group=group)
         self.group = group
         dev = torch.cuda.current_device()
-        devices = _member_devices(group, dev)
+        devices, plan_device_profile = _member_devices_and_profile(group, dev)
         peers = [d for member, d in enumerate(devices) if member != self.rank]
         missing = [d for d in peers if not torch.cuda.can_device_access_peer(dev, d)]
         memops_error = None
@@ -794,6 +838,7 @@ class IpcA2AMultiState:
             raise RuntimeError(
                 f"sharing the signal flags over CUDA IPC failed: {e}"
             ) from e
+        self.plan_device_profile = plan_device_profile
         self.inited = True
 
     def _peer_writes_delivered(self, memops) -> bool:
@@ -938,14 +983,6 @@ class IpcA2AMultiState:
             filled,
         )
         if shapes not in self.plans:
-            if (
-                auto
-                and self.group is not None
-                and self.plan_device_profile is None
-                and torch.cuda.is_available()
-                and torch.cuda.is_current_stream_capturing()
-            ):
-                return None
             self.plans[shapes] = self._plan(
                 q, k, v, replicated, replicated_first, groups, filled
             )
@@ -1451,29 +1488,18 @@ class IpcA2AMultiState:
             prebuild_copy_head_groups(new, dtype, torch.cuda.current_device())
             self.prebuilt.update((dtype, w) for w in new)
 
-    def _planning_device_profile(self) -> tuple[int, tuple[int, int] | None]:
-        """SM count and compute capability for auto head-group planning, agreed
-        across the Ulysses group so heterogeneous peers choose the same
-        partition (or all stay sequential) before any rank branches."""
+    def _planning_device_profile(
+        self,
+    ) -> tuple[int, tuple[int, int] | None] | None:
+        """Group-agreed ``(sm_count, capability)`` cached during ``init()`` for
+        auto head-group planning, or the local device profile when running
+        without a process group. Never runs a collective."""
         if self.plan_device_profile is not None:
             return self.plan_device_profile
+        if self.group is not None:
+            return None
         dev = torch.cuda.current_device()
-        local = (_sm_count(dev), _device_capability(dev))
-        if self.group is None:
-            return local
-        world = self.world or dist.get_world_size(group=self.group)
-        profiles: list = [None] * world
-        dist.all_gather_object(profiles, local, group=self.group)
-        sm_count = max(sm for sm, _ in profiles)
-        caps = [cap for _, cap in profiles]
-        if (10, 0) in caps:
-            capability = (10, 0)
-        elif len(set(caps)) == 1:
-            capability = caps[0]
-        else:
-            capability = None
-        self.plan_device_profile = (sm_count, capability)
-        return self.plan_device_profile
+        return (_sm_count(dev), _device_capability(dev))
 
     def _plan(self, q, k, v, replicated, replicated_first, groups, filled):
         """The plan these shapes pipeline with, or None; agreed across the group."""
@@ -1507,7 +1533,10 @@ class IpcA2AMultiState:
         )
         auto = groups < 0
         if auto:
-            sm_count, capability = self._planning_device_profile()
+            profile = self._planning_device_profile()
+            if profile is None:
+                return None
+            sm_count, capability = profile
             group_sizes = _auto_pipeline_group_sizes(
                 plan, sm_count=sm_count, capability=capability
             )

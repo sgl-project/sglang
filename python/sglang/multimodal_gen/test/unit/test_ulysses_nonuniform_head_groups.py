@@ -747,16 +747,14 @@ def test_4x_b200_explicit_3_groups_4_5_5_bitwise_exact(mode: str, serialize_attn
         assert ("wait_stream", "main", "cin") in log
 
 
-def _run_heterogeneous_group_planning(
-    *,
+def _init_heterogeneous_states(
     rank_sms: tuple[int, ...],
     rank_caps: tuple[tuple[int, int] | None, ...],
-    rows: int,
-    heads: int,
-    call_pipelined_attention: bool = False,
-):
-    """Run auto planning concurrently across simulated ranks with per-rank SM
-    counts / compute capabilities and a real synchronized all_gather_object."""
+    *,
+    states: list[IpcA2AMultiState] | None = None,
+) -> tuple[list[IpcA2AMultiState], int]:
+    """Run ``IpcA2AMultiState.init()`` concurrently across simulated ranks with
+    per-rank SM counts / capabilities and a synchronized ``all_gather_object``."""
     world = len(rank_sms)
     assert len(rank_caps) == world
     fake_group = object()
@@ -765,7 +763,6 @@ def _run_heterogeneous_group_planning(
     barrier = threading.Barrier(world, timeout=5.0)
     inbox: list = [None] * world
     gather_calls = 0
-    fits_calls = 0
 
     def fake_all_gather_object(output, value, group=None):
         nonlocal gather_calls
@@ -778,54 +775,64 @@ def _run_heterogeneous_group_planning(
         output[:] = list(inbox)
         barrier.wait()
 
-    s_local = rows // world
-    q = torch.zeros(1, s_local, heads, 64, dtype=torch.bfloat16)
-    outputs: list = [None] * world
-    states: list[IpcA2AMultiState | None] = [None] * world
+    if states is None:
+        states = [IpcA2AMultiState() for _ in range(world)]
     errors: list[BaseException] = []
+    real_zeros, real_tensor = torch.zeros, torch.tensor
 
     def worker(rank: int):
-        nonlocal fits_calls
         try:
             tls.rank = rank
-            st = IpcA2AMultiState()
-            st.world = world
-            st.rank = rank
-            st.group = fake_group
-
-            def spy_fits(*args, **kwargs):
-                nonlocal fits_calls
-                with lock:
-                    fits_calls += 1
-                return False
-
-            st._fits_on_every_rank = spy_fits
-            if call_pipelined_attention:
-                res1 = st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1)
-                res2 = st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1)
-                outputs[rank] = (res1, res2)
-            else:
-                p1 = st._plan(q, q, q, (None, None, None), True, -1, False)
-                p2 = st._plan(q, q, q, (None, None, None), True, -1, False)
-                outputs[rank] = (p1, p2)
-            states[rank] = st
+            st = states[rank]
+            with (
+                mock.patch.object(st, "_share", side_effect=lambda t, _g: [t] * world),
+                mock.patch.object(st, "_peer_writes_delivered", return_value=True),
+            ):
+                st.init(fake_group)
         except BaseException as exc:
             errors.append(exc)
 
     with (
+        mock.patch.object(
+            ipc_a2a_multi.dist, "get_rank", side_effect=lambda group=None: tls.rank
+        ),
+        mock.patch.object(ipc_a2a_multi.dist, "get_world_size", return_value=world),
+        mock.patch.object(
+            ipc_a2a_multi.dist,
+            "all_gather_object",
+            side_effect=fake_all_gather_object,
+        ),
+        mock.patch.object(ipc_a2a_multi.dist, "all_reduce"),
         mock.patch.object(torch.cuda, "current_device", side_effect=lambda: tls.rank),
+        mock.patch.object(torch.cuda, "can_device_access_peer", return_value=True),
         mock.patch.object(
             ipc_a2a_multi, "_sm_count", side_effect=lambda dev: rank_sms[dev]
         ),
         mock.patch.object(
             ipc_a2a_multi, "_device_capability", side_effect=lambda dev: rank_caps[dev]
         ),
+        mock.patch.object(ipc_a2a_multi, "_StreamMemOps"),
+        mock.patch.object(ipc_a2a_multi, "load_ipc_a2a_sync"),
         mock.patch.object(
-            ipc_a2a_multi.dist,
-            "all_gather_object",
-            side_effect=fake_all_gather_object,
+            ipc_a2a_multi,
+            "ipc_shareable_zeros",
+            side_effect=lambda *shape, dtype: real_zeros(*shape, dtype=dtype),
         ),
-        mock.patch.object(IpcA2AMultiState, "_prebuild_group_copies"),
+        mock.patch.object(
+            ipc_a2a_multi.torch,
+            "zeros",
+            side_effect=lambda *shape, dtype=None, device=None: real_zeros(
+                *shape, dtype=dtype
+            ),
+        ),
+        mock.patch.object(
+            ipc_a2a_multi.torch,
+            "tensor",
+            side_effect=lambda data, dtype=None, device=None: real_tensor(
+                data, dtype=dtype
+            ),
+        ),
+        mock.patch("ctypes.CDLL"),
     ):
         threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
         for t in threads:
@@ -833,19 +840,75 @@ def _run_heterogeneous_group_planning(
         for t in threads:
             t.join()
 
-    assert not errors, f"Worker failed: {errors[0]!r}"
-    return outputs, states, gather_calls, fits_calls
+    assert not errors, f"Init worker failed: {errors[0]!r}"
+    return states, gather_calls
+
+
+def _run_heterogeneous_group_planning(
+    *,
+    rank_sms: tuple[int, ...],
+    rank_caps: tuple[tuple[int, int] | None, ...],
+    rows: int,
+    heads: int,
+    call_pipelined_attention: bool = False,
+):
+    """Initialize simulated heterogeneous ranks via ``init()``, then run auto
+    planning with ``dist.all_gather_object`` forbidden to verify zero
+    collectives occur inside ``_plan()`` / ``pipelined_attention()``."""
+    world = len(rank_sms)
+    states, init_gather_calls = _init_heterogeneous_states(rank_sms, rank_caps)
+    s_local = rows // world
+    q = torch.zeros(1, s_local, heads, 64, dtype=torch.bfloat16)
+    fits_calls = 0
+    outputs: list = []
+
+    def spy_fits(*args, **kwargs):
+        nonlocal fits_calls
+        fits_calls += 1
+        return False
+
+    with (
+        mock.patch.object(
+            ipc_a2a_multi.dist,
+            "all_gather_object",
+            side_effect=AssertionError("must not call all_gather_object during _plan"),
+        ),
+        mock.patch.object(
+            ipc_a2a_multi,
+            "_sm_count",
+            side_effect=AssertionError("must use cached profile after init"),
+        ),
+        mock.patch.object(
+            ipc_a2a_multi,
+            "_device_capability",
+            side_effect=AssertionError("must use cached profile after init"),
+        ),
+        mock.patch.object(IpcA2AMultiState, "_prebuild_group_copies"),
+    ):
+        for st in states:
+            st._fits_on_every_rank = spy_fits
+            if call_pipelined_attention:
+                res1 = st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1)
+                res2 = st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1)
+                outputs.append((res1, res2))
+            else:
+                p1 = st._plan(q, q, q, (None, None, None), True, -1, False)
+                p2 = st._plan(q, q, q, (None, None, None), True, -1, False)
+                outputs.append((p1, p2))
+
+    return outputs, states, init_gather_calls, fits_calls
 
 
 def test_heterogeneous_sm_counts_114_vs_132_15_heads_36_tiles_agree_collectively():
     """With 15 local heads and 36 tiles, a 114-SM rank would pick (7, 8) while
-    a 132-SM peer returns (). The Ulysses group must agree on the effective
-    device profile before either rank branches into _fits_on_every_rank."""
+    a 132-SM peer returns (). Device profiles are gathered once during init()
+    so both ranks return None from pipelined_attention with zero collectives
+    in _plan() and before either rank enters _fits_on_every_rank."""
     plan = _plan(rows=36 * 128, heads=30, world=2)
     assert _auto_pipeline_group_sizes(plan, sm_count=114, capability=(9, 0)) == (7, 8)
     assert _auto_pipeline_group_sizes(plan, sm_count=132, capability=(9, 0)) == ()
 
-    outputs, states, gather_calls, fits_calls = _run_heterogeneous_group_planning(
+    outputs, states, init_gather_calls, fits_calls = _run_heterogeneous_group_planning(
         rank_sms=(114, 132),
         rank_caps=((9, 0), (9, 0)),
         rows=36 * 128,
@@ -854,14 +917,15 @@ def test_heterogeneous_sm_counts_114_vs_132_15_heads_36_tiles_agree_collectively
     )
     assert outputs == [(None, None), (None, None)]
     assert fits_calls == 0
-    # One all_gather_object across 2 ranks (cached for repeated calls).
-    assert gather_calls == 2
+    # Exactly one all_gather_object per rank (member-device + profile exchange in init).
+    assert init_gather_calls == 2
     assert all(st.plan_device_profile == (132, (9, 0)) for st in states)
 
 
 def test_heterogeneous_sm_counts_and_capabilities_share_agreed_partition():
     """Heterogeneous peers that can still share a valid partition agree on the
-    exact same group sizes (using max SM count and SM100 cap when present)."""
+    exact same group sizes (using max SM count and SM100 cap when present)
+    without running any collective inside _plan()."""
     # SM80 108-SM wants (5, 5, 5), SM90 132-SM wants (7, 8) at 15 local heads, 48 tiles.
     plan48 = _plan(rows=48 * 128, heads=30, world=2)
     assert _auto_pipeline_group_sizes(plan48, sm_count=108, capability=(8, 0)) == (
@@ -871,13 +935,13 @@ def test_heterogeneous_sm_counts_and_capabilities_share_agreed_partition():
     )
     assert _auto_pipeline_group_sizes(plan48, sm_count=132, capability=(9, 0)) == (7, 8)
 
-    outputs, states, gather_calls, _ = _run_heterogeneous_group_planning(
+    outputs, states, init_gather_calls, _ = _run_heterogeneous_group_planning(
         rank_sms=(108, 132),
         rank_caps=((8, 0), (9, 0)),
         rows=48 * 128,
         heads=30,
     )
-    assert gather_calls == 2
+    assert init_gather_calls == 2
     for p1, p2 in outputs:
         assert p1 is not None and p1.group_sizes == (7, 8)
         assert p2 == p1
@@ -896,39 +960,63 @@ def test_heterogeneous_sm_counts_and_capabilities_share_agreed_partition():
         == (2,) * 7
     )
 
-    outputs_m, states_m, gather_calls_m, _ = _run_heterogeneous_group_planning(
+    outputs_m, states_m, init_gather_calls_m, _ = _run_heterogeneous_group_planning(
         rank_sms=(148, 132, 132, 132),
         rank_caps=((10, 0), (9, 0), (9, 0), (9, 0)),
         rows=290 * 128,
         heads=56,
     )
-    assert gather_calls_m == 4
+    assert init_gather_calls_m == 4
     for p1, p2 in outputs_m:
         assert p1 is not None and p1.group_sizes == (4, 5, 5)
         assert p2 == p1
     assert all(st.plan_device_profile == (148, (10, 0)) for st in states_m)
 
 
-def test_auto_plan_declines_without_collective_during_cuda_graph_capture():
-    """Uncached auto planning must not invoke dist.all_gather_object during
-    CUDA stream capture, and must not poison the plan cache for later eager calls."""
-    st = IpcA2AMultiState()
-    st.world = 2
-    st.rank = 0
-    st.group = object()
-    q = torch.zeros(1, 32, 16, 64, dtype=torch.bfloat16)
+def test_plan_device_profile_resets_and_never_runs_collectives_without_init():
+    """reset() clears plan_device_profile and re-init repopulates it; _plan()
+    never runs dist.all_gather_object whether group is None (local fallback)
+    or group is set without an initialized profile (safe decline)."""
+    states, gather_calls = _init_heterogeneous_states((114, 132), ((9, 0), (9, 0)))
+    assert gather_calls == 2
+    assert all(st.plan_device_profile == (132, (9, 0)) for st in states)
+
+    for st in states:
+        st.reset()
+        assert st.plan_device_profile is None
+        assert st.inited is False
+
+    states, gather_calls_reinit = _init_heterogeneous_states(
+        (148, 148), ((10, 0), (10, 0)), states=states
+    )
+    assert gather_calls_reinit == 2
+    assert all(st.plan_device_profile == (148, (10, 0)) for st in states)
+
+    q = torch.zeros(1, 24 * 128, 30, 64, dtype=torch.bfloat16)
     with (
-        mock.patch.object(torch.cuda, "is_available", return_value=True),
-        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
         mock.patch.object(
             ipc_a2a_multi.dist,
             "all_gather_object",
-            side_effect=AssertionError("must not run collective during capture"),
+            side_effect=AssertionError("must not run collective during _plan"),
         ),
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=132),
+        mock.patch.object(ipc_a2a_multi, "_device_capability", return_value=(9, 0)),
+        mock.patch.object(IpcA2AMultiState, "_prebuild_group_copies"),
     ):
-        assert st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1) is None
-    assert st.plans == {}
-    assert st.plan_device_profile is None
+        # group is None -> local device query fallback, zero collectives.
+        local_st = IpcA2AMultiState()
+        local_st.world = 2
+        plan = local_st._plan(q, q, q, (None, None, None), True, -1, False)
+        assert plan is not None and plan.group_sizes == (7, 8)
+
+        # group is set without an agreed profile -> safely declines, zero collectives.
+        uninit_st = IpcA2AMultiState()
+        uninit_st.world = 2
+        uninit_st.rank = 0
+        uninit_st.group = object()
+        assert uninit_st._plan(q, q, q, (None, None, None), True, -1, False) is None
+        assert uninit_st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1) is None
 
 
 def test_12_heads_world2_4_groups_1_2_2_1_bitwise_exact():
