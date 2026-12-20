@@ -4,7 +4,6 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_parallel,
-    get_platform,
     get_schedule,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
@@ -90,10 +89,12 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
+from sglang.srt.model_executor.encoder_swa_replay import (
+    resets_swa_window,
+    validate_replay_inputs,
+)
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -982,26 +983,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_num_tokens = extend_num_tokens
 
         if get_exec().features.enable_encoder_swa_bounded_replay:
-            for req in reqs:
-                if req.multimodal_inputs is not None and (
-                    not get_platform().is_cuda
-                    or any(
-                        item.modality != Modality.IMAGE
-                        for item in req.multimodal_inputs.mm_items
-                    )
-                ):
-                    raise ValueError(
-                        "encoder SWA replay supports multimodal inputs only for "
-                        "image requests on CUDA"
-                    )
-                if (
-                    req.input_embeds is not None
-                    or req.positional_embed_overrides is not None
-                ):
-                    raise ValueError(
-                        "encoder SWA replay does not support input_embeds or "
-                        "positional_embed_overrides"
-                    )
+            validate_replay_inputs(reqs)
             self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
