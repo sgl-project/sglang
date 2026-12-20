@@ -26,6 +26,9 @@ def _qwen_vl_processor():
         self._tokenizer = _processor.tokenizer
         self.skip_tokenizer_init = False
         self.disable_fast_image_processor = True
+        # Read by the decode-slot setup at the end of QwenVLImageProcessor.__init__.
+        self.requested_mm_decode_slots = 1
+        self.mm_processor_worker_num = 1
 
     hf_config = SimpleNamespace(
         model_type="qwen3_vl",
