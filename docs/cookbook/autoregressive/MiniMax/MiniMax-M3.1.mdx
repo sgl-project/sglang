@@ -87,8 +87,8 @@ and use a build of `sgl-kernel-npu` that includes the
 [decode TopK](https://github.com/sgl-project/sgl-kernel-npu/pull/1209) fixes.
 
 The target and draft share the embedding and LM head. Both load MXFP8 projections
-directly. The loader converts each TP shard of the packed NVFP4 routed experts to
-MXFP8 once at startup. Allow for the larger expert weights when sizing device memory.
+directly. At startup, the loader requantizes each TP shard of the packed NVFP4
+routed experts to MXFP4. The experts use MXFP8 activations (W4A8).
 
 ```bash
 export MODEL=/path/to/MiniMax-M3.1-Flash

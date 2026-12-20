@@ -35,7 +35,22 @@ def test_nvfp4_tp_shard(projections):
     torch.testing.assert_close(actual, (row / divisor.unsqueeze(-1)).bfloat16())
 
 
-def test_nvfp4_moe_hands_off_gate_first_to_mxfp8():
+def test_nvfp4_moe_uses_w4a8_for_both_projections():
+    from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+        NPUW4A8MXFP4MoEMethod,
+    )
+
+    with (
+        patch.object(npu, "is_npu_arch35", return_value=True),
+        patch.object(npu, "create_ascend_moe_runner") as create_runner,
+    ):
+        scheme = npu.NPUMiniMaxNvfp4MoE()
+        scheme.create_moe_runner(torch.nn.Module(), Mock())
+    for key in ("w13_kernel", "w2_kernel"):
+        assert isinstance(create_runner.call_args.kwargs[key], NPUW4A8MXFP4MoEMethod)
+
+
+def test_nvfp4_moe_preserves_gate_first_and_routes_mxfp8_activations():
     layer = torch.nn.Module()
     with patch.object(npu, "is_npu_arch35", return_value=True):
         scheme = npu.NPUMiniMaxNvfp4MoE()
@@ -58,6 +73,7 @@ def test_nvfp4_moe_hands_off_gate_first_to_mxfp8():
     layer.w2_weight_global_scale.fill_(4.0)
 
     scheme.process_weights_after_loading(layer)
+    assert layer.moe_dispatch_dtype == "mxfp8"
     assert torch.all(layer.w13_weight[:, :64] == 1.0)
     assert torch.all(layer.w13_weight[:, 64:] == 0.5)
     assert torch.all(layer.w2_weight == 0.25)

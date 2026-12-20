@@ -1,7 +1,8 @@
-"""Run MiniMax M3.1 packed NVFP4 experts on the arch35 MXFP8 MoE kernels."""
+"""Run MiniMax M3.1 packed NVFP4 experts on the arch35 W4A8 MXFP MoE kernels."""
 
 import torch
 
+from sglang.srt.hardware_backend.npu.moe import standard_dispatch
 from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
     create_ascend_moe_runner,
 )
@@ -53,14 +54,14 @@ class NPUMiniMaxNvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
 
     def create_moe_runner(self, layer, moe_runner_config):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
-            NPUMXFP8MoEMethod,
+            NPUW4A8MXFP4MoEMethod,
         )
 
         self.runner = create_ascend_moe_runner(
             layer,
             moe_runner_config,
-            w13_kernel=NPUMXFP8MoEMethod("w13"),
-            w2_kernel=NPUMXFP8MoEMethod("w2"),
+            w13_kernel=NPUW4A8MXFP4MoEMethod(weight_prefix="w13"),
+            w2_kernel=NPUW4A8MXFP4MoEMethod(weight_prefix="w2"),
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -76,12 +77,14 @@ class NPUMiniMaxNvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
                 torch.nn.Parameter(weight, requires_grad=False),
             )
             delattr(layer, f"{prefix}_weight_packed")
-            # Both activation and weight scales now come from the MXFP8 kernels.
+            # Both activation and weight scales now come from the MX kernels.
             delattr(layer, f"{prefix}_input_global_scale")
             delattr(layer, f"{prefix}_weight_global_scale")
             getattr(layer, f"{prefix}_kernel").process_weights_after_loading(
                 layer, prefix
             )
+        # Keep the no-A2A routing quantization identical to W8A8.
+        standard_dispatch.set_dispatch_dtype(layer, "mxfp8")
 
     def apply_weights(self, layer, dispatch_output):
         return self.runner.run(dispatch_output, layer)

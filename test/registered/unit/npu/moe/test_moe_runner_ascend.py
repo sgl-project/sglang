@@ -49,7 +49,7 @@ class TestReshapeReceivedScale(CustomTestCase):
             ma._reshape_received_scale(torch.zeros(2, 3))
 
 
-class TestMXFP8OAISelection(CustomTestCase):
+class TestMXOAISelection(CustomTestCase):
     @staticmethod
     def _config(**overrides):
         values = dict(
@@ -64,44 +64,39 @@ class TestMXFP8OAISelection(CustomTestCase):
         values.update(overrides)
         return MoeRunnerConfig(**values)
 
-    def test_non_interleaved_oai_disables_plain_fused_gmm1(self):
-        kernel = ma.NPUMXFP8MoEMethod("w13")
-        config = self._config()
-        self.assertTrue(ma._uses_non_interleaved_oai(config))
-        self.assertFalse(ma._uses_fused_gmm1(kernel, config))
+    def test_other_silu_configs_keep_existing_fusion(self):
+        for method in (ma.NPUMXFP8MoEMethod, ma.NPUW4A8MXFP4MoEMethod):
+            kernel = method(weight_prefix="w13")
+            for override in (
+                {"gate_up_interleaved": True},
+                {"gemm1_alpha": None},
+                {"gemm1_beta": None},
+                {"gemm1_clamp_limit": None},
+            ):
+                with self.subTest(method=method.__name__, override=override):
+                    config = self._config(**override)
+                    self.assertTrue(ma._uses_fused_gmm1(kernel, config))
 
-    def test_other_mxfp8_silu_keeps_existing_fusion(self):
-        kernel = ma.NPUMXFP8MoEMethod("w13")
-        for override in (
-            {"gate_up_interleaved": True},
-            {"gemm1_alpha": None},
-            {"gemm1_beta": None},
-            {"gemm1_clamp_limit": None},
-        ):
-            with self.subTest(override=override):
-                config = self._config(**override)
-                self.assertFalse(ma._uses_non_interleaved_oai(config))
-                self.assertTrue(ma._uses_fused_gmm1(kernel, config))
-
-    def test_runner_selects_grouped_oai_mxfp8_activation(self):
-        w13_kernel = ma.NPUMXFP8MoEMethod("w13")
-        w2_kernel = ma.NPUMXFP8MoEMethod("w2")
-        config = self._config(
-            layer=SimpleNamespace(w13_kernel=w13_kernel, w2_kernel=w2_kernel)
-        )
+    def test_split_oai_disables_plain_fusion_and_selects_mxfp8_activation(self):
         torch_npu = types.ModuleType("torch_npu")
         torch_npu.npu_swiglu_mx_quant = MagicMock()
-        with (
-            patch.dict(sys.modules, {"torch_npu": torch_npu}),
-            patch.object(
-                ma.envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT,
-                "get",
-                return_value=False,
-            ),
-            patch.object(ma, "is_npu_arch35", return_value=True),
-        ):
-            runner = ma.AscendRunnerCore(config)
-        self.assertIsInstance(runner.activation, ma.NPUSwigluOAIMxfp8Quant)
+        for method in (ma.NPUMXFP8MoEMethod, ma.NPUW4A8MXFP4MoEMethod):
+            layer = _ns(
+                w13_kernel=method(weight_prefix="w13"),
+                w2_kernel=method(weight_prefix="w2"),
+            )
+            config = self._config(layer=layer)
+            with (
+                self.subTest(method=method.__name__),
+                patch.dict(sys.modules, {"torch_npu": torch_npu}),
+                patch.object(ma, "is_npu_arch35", return_value=True),
+            ):
+                self.assertFalse(ma._uses_fused_gmm1(layer.w13_kernel, config))
+                runner = ma.AscendRunnerCore(config)
+                self.assertIsInstance(runner.activation, ma.NPUSwigluOAIMxfp8Quant)
+                self.assertEqual(runner.activation.alpha, config.gemm1_alpha)
+                self.assertEqual(runner.activation.beta, config.gemm1_beta)
+                self.assertEqual(runner.activation.limit, config.gemm1_clamp_limit)
 
 
 class TestRunnerIO(CustomTestCase):
