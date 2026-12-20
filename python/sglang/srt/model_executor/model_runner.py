@@ -2553,6 +2553,8 @@ class ModelRunner:
                 can_run_graph = True
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.
+                if forward_batch.snapshot_dispatch is not None:
+                    forward_batch.snapshot_dispatch("eager", None)
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
                 )

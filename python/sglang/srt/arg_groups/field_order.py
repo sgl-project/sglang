@@ -616,5 +616,8 @@ POSITIONAL_FIELD_ORDER = (
     "metrics_server_port",
     "kv_cache_dtype_skip_layers",
     "mm_decode_slots",
+    "enable_engine_snapshot",
+    "engine_snapshot_dir",
+    "engine_snapshot_steps",
 )
 # fmt: on

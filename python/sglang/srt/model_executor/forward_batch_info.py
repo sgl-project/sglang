@@ -752,6 +752,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     _original_forward_mode: Optional[ForwardMode] = None
     # Not a field: dataclasses.replace() drops it, so also set it on the final batch.
     eager_mixed_as_extend: ClassVar[bool] = False
+
+    # Optional per-step callback, invoked after the runner chooses the actual bucket.
+    snapshot_dispatch: ClassVar = None
     _original_num_tokens: Optional[int] = None
     global_num_tokens_cpu: Optional[List[int]] = None
     global_num_tokens_gpu: Optional[torch.Tensor] = None

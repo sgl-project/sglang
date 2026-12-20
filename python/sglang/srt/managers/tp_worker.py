@@ -310,6 +310,8 @@ class BaseTpWorker(ABC):
 class TpModelWorker(BaseTpWorker):
     """A tensor parallel model worker."""
 
+    snapshot_recorder = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -782,6 +784,9 @@ class TpModelWorker(BaseTpWorker):
         )
 
         if self.pp_group.is_last_rank:
+            recorder = self.snapshot_recorder
+            if recorder is not None:
+                recorder = recorder.before_forward(forward_batch)
             out = self.model_runner.forward(
                 forward_batch,
                 pp_proxy_tensors=pp_proxy_tensors,
@@ -832,6 +837,8 @@ class TpModelWorker(BaseTpWorker):
                     can_run_graph=can_run_cuda_graph,
                 )
 
+            if recorder is not None:
+                recorder.before_sample(logits_output)
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 
             if is_verify:
@@ -879,6 +886,8 @@ class TpModelWorker(BaseTpWorker):
                         logits_output, forward_batch
                     )
 
+            if recorder is not None:
+                recorder.finish(batch_result.next_token_ids)
             self._maybe_finalize_elastic_cuda_graph_scale()
             return batch_result
         else:

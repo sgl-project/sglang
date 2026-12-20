@@ -2465,6 +2465,13 @@ class Scheduler(
         triton_load_watch.install()
         triton_load_watch.mark_serving_started()
 
+        if get_observability().enable_engine_snapshot:
+            from sglang.srt.debug_utils.engine_snapshot.recorder import Recorder
+
+            self.tp_worker.snapshot_recorder = Recorder(
+                self.server_args, self.tp_worker.model_runner
+            )
+
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
             # not PyTorch MPS streams.

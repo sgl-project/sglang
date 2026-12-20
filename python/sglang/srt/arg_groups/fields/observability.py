@@ -212,6 +212,16 @@ class Observability(msgspec.Struct):
     # -------------------------------------------------------------------------
     # Debug tensor dumps
     # -------------------------------------------------------------------------
+    enable_engine_snapshot: A[
+        bool,
+        "Synchronously record generation steps for local debugging. Snapshots "
+        "contain sensitive token IDs, KV data and logits.",
+    ] = False
+    engine_snapshot_dir: A[
+        str, "Parent directory for private, per-run engine snapshots."
+    ] = "engine-snapshots"
+    engine_snapshot_steps: A[int, "Number of independent forwards to keep per run."] = 4
+
     debug_tensor_dump_output_folder: A[
         Optional[str],
         "The output folder for dumping tensors. In Eagle mode, tensor outputs from draft and target models are stored in separate subdirectories ('draft' and 'target').",
