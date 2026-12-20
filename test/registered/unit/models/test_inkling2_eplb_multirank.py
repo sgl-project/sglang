@@ -88,19 +88,17 @@ def _check_rank(rank):
         return torch.cat(gathered)  # [GLOBAL, bytes per slot], in global slot order
 
     before, rows_before = layer(), slot_rows()
-    placement = inkling2_eplb.InklingExpertPlacement.__new__(
-        inkling2_eplb.InklingExpertPlacement
-    )
-    placement.num_local, placement.num_experts = LOCAL, GLOBAL
-    placement.group = SimpleNamespace(
-        rank_in_group=rank, ranks=list(range(WORLD)), world_size=WORLD,
-        device_group=dist.group.WORLD,
+    # The warm-up routes through the gate module, which this stand-in gate is not.
+    inkling2_eplb.InklingExpertPlacement._warm = lambda self: None
+    placement = inkling2_eplb.InklingExpertPlacement(
+        moes=[moe],
+        group=SimpleNamespace(
+            rank_in_group=rank, ranks=list(range(WORLD)), world_size=WORLD,
+            device_group=dist.group.WORLD,
+        ),
     )  # fmt: skip
-    placement.staging = torch.empty(
-        (2 * MAX_SWAPS, rows_before.shape[1]), dtype=torch.uint8, device="cuda"
-    )
-    placement.side = torch.cuda.Stream()
-    placement.p2p = dist.new_group(ranks=list(range(WORLD)), backend="nccl")
+    assert (placement.num_local, placement.num_experts) == (LOCAL, GLOBAL)
+    assert placement.staging.shape == (2 * MAX_SWAPS, rows_before.shape[1])
     src = source_slots(swaps=SWAPS, num_experts=GLOBAL)
     placement._launch_layer(moe, src)
     placement._finish_layer()
