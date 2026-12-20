@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+import gc
 import io
 import logging
 import threading
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
@@ -211,3 +213,80 @@ def test_cancelled_wait_does_not_wake_a_closed_loop(caplog):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_run_to_completion_resumes_a_cancelled_caller_after_the_running_job():
+    """A cancelled caller's cleanup must not run while the worker still holds its inputs."""
+    started, release, events = threading.Event(), threading.Event(), []
+
+    def job():
+        started.set()
+        release.wait(5)
+        events.append("job returned")
+
+    async def cancel_while_running():
+        with MediaThreadPool(1) as pool:
+            caller = asyncio.create_task(pool.run_to_completion(job))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            caller.cancel()
+            await asyncio.sleep(0.05)
+            events.append("caller resumed" if caller.done() else "caller waiting")
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+    asyncio.run(cancel_while_running())
+    assert events == ["caller waiting", "job returned"]
+
+
+def test_run_to_completion_frees_a_failed_jobs_frames_without_the_cycle_collector():
+    """A worker error must not keep the failed job's locals, such as decoded
+    frames, alive until a cyclic collection: the caller's slot is free by then."""
+    refs = []
+
+    class Frames:
+        pass
+
+    def decode_then_fail():
+        frames = Frames()
+        refs.append(weakref.ref(frames))
+        raise ValueError("unsupported aspect ratio")
+
+    async def run():
+        with MediaThreadPool(1) as pool:
+            try:
+                await pool.run_to_completion(decode_then_fail)
+            except ValueError:
+                pass
+
+    gc.disable()
+    try:
+        asyncio.run(run())
+        assert refs[0]() is None
+    finally:
+        gc.enable()
+
+
+def test_run_to_completion_drops_a_queued_job_when_cancelled():
+    started, release, ran = threading.Event(), threading.Event(), []
+
+    def busy():
+        started.set()
+        release.wait(5)
+
+    async def cancel_while_queued():
+        with MediaThreadPool(1) as pool:
+            pool.submit(busy)
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            caller = asyncio.create_task(pool.run_to_completion(ran.append, "queued"))
+            await asyncio.sleep(0.01)
+            caller.cancel()
+            # the caller does not wait for the busy worker
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 1)
+            release.set()
+
+    asyncio.run(cancel_while_queued())
+    assert ran == []
