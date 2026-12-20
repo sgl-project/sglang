@@ -3,8 +3,10 @@ title: DeepSeek-V4.1
 description: "Deploy DeepSeek-V4.1 Flash with SGLang — launch recipes, feature compatibility, and tuning notes for Vera Rubin, GB300, H200, B200, B300, MI355X, RTX PRO 6000, Ascend A3 Series, and Ascend A5 Series."
 tag: NEW
 modalities: [text]
-capabilities: [vlm, mllm, vqa]
+capabilities: [vlm, mllm, vqa, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -41,7 +43,7 @@ docker run --gpus all \
     sglang serve <use args below>
 ```
 
-**AMD GPUs (ROCm)** — AMD uses the daily-updated `lmsysorg/sglang-rocm` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags). We recommend the ROCm 10 version.
+**AMD GPUs (ROCm)** — AMD uses the daily-updated `lmsysorg/sglang-rocm-nightly` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags); the dated tags below predate the repository split and stay in `lmsysorg/sglang-rocm`. We recommend the ROCm 10 version.
 
 ```bash Command
 docker pull lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111
@@ -58,6 +60,76 @@ docker run \
     sglang serve <use args below>
 ```
 
+**Ascend NPUs** — Run the following commands in Bash on a full node with the [Ascend driver](/docs/hardware-platforms/ascend-npus/getting-started/installation) installed. These containers use privileged mode and host networking.
+
+Select your hardware and model in the panel below. Save the generated Python command's environment variables in `ascend.env`, one `KEY=VALUE` per line without trailing backslashes. Replace `<use args below>` with the flags after `python3 -m sglang.launch_server`.
+
+Replace `/path/to/model` with the absolute path to the checkpoint directory on the host. Set the model path under **Env** to `/model` inside the container.
+
+<Tabs>
+  <Tab title="A3 Series">
+
+For Flash-1214, use the ModelSlim W4A8 checkpoint `Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8`.
+
+```bash Command
+docker pull quay.io/ascend/sglang:cann9.2.0-a3-20261214
+
+docker run --runtime=runc \
+    --env-file ./ascend.env \
+    -v /path/to/model:/model \
+    --privileged --network=host --shm-size=16g \
+    --device=/dev/davinci{0..15} \
+    --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+    -v /var/queue_schedule:/var/queue_schedule \
+    -v /etc/ascend_install.info:/etc/ascend_install.info \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /usr/local/dcmi:/usr/local/dcmi \
+    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    quay.io/ascend/sglang:cann9.2.0-a3-20261214 \
+    sglang serve <use args below>
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series (A5)">
+
+For Flash-1214, use the official FP4 checkpoint `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+
+```bash Command
+docker pull quay.io/ascend/sglang:cann9.2.0-950-20261214
+
+docker run --runtime=runc \
+    --env-file ./ascend.env \
+    -v /path/to/model:/model \
+    --privileged --network=host --shm-size=16g \
+    -e ASCEND_USE_FIA=1 \
+    --device=/dev/davinci{0..7} \
+    --device=/dev/ummu --device=/dev/uburma \
+    --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+    -v /var/queue_schedule:/var/queue_schedule \
+    -v /etc/ascend_install.info:/etc/ascend_install.info \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /usr/local/dcmi:/usr/local/dcmi \
+    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    quay.io/ascend/sglang:cann9.2.0-950-20261214 \
+    sglang serve <use args below>
+```
+
+  </Tab>
+</Tabs>
+
+Both images initialize CANN and ATB automatically. If you override the entrypoint with Bash, source them inside the container before launching.
+
+```bash Command
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
+
+Apply host CPU/NUMA tuning if needed.
+
 </Tab>
 
 </Tabs>
@@ -67,6 +139,7 @@ docker run \
 Pick your hardware + recipe to generate the launch command:
 
 - **Low-Latency** — fastest reply for a single user. Pick for chat.
+- **Balanced** — good speed with several users at once. Use for typical multi-user serving.
 - **High-Throughput** — most tokens per second across many users. Best for batch jobs.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
@@ -108,11 +181,11 @@ import { agentxMi355x } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1-mi3
 
 **Engram.** An additive n-gram hash memory at two layers. Token ids are normalized *before* hashing, so `" The"`, `"the"` and `"THE"` cannot fork into separate rows. Its two fp8 tables are the largest single block of weight in the checkpoint, and by default they load row-sharded across the TP group in GPU memory, which costs a collective per engram layer. `--engram-config` chooses where they live: `'{"placement": "cpu"}'` moves them to host memory, one huge-page-backed shard per rank, so the freed HBM goes to the KV pool, at the cost of host RAM and a longer load; `'{"lookup": "peer_read"}'` keeps them on the GPUs and reads each row from the GPU that holds it, with no collective. Output is bitwise unchanged either way; see [Engram tables](/docs/advanced_features/engram) for the trade-offs and the deprecated environment variables this replaces.
 
-**SWA bounded replay.** Decoder SWA bounded replay runs the early layers over the whole extend and the late layers over only each request’s last 128 tokens, sharing late-layer KV from source layer 20. It defaults on for supported CUDA/HIP configurations without context parallelism, including both PD roles on CUDA and the PD prefill role on HIP. Encoder SWA replay can be combined with decoder replay, subject to encoder-specific validation. Eager and breakable prefill are supported; full prefill graphs keep it disabled. With DP attention, automatic enablement requires attention TP 1 and the `none` or `megamoe` MoE backend on CUDA, or `none` on HIP. Use `--enable-decoder-swa-bounded-replay` to explicitly enable replay, subject to compatibility validation. Bounded replay is not numerically equivalent to full prefill. A request for prompt logprobs or for every hidden state runs its whole prompt through the late layers with full sliding windows; other requests, including their output-token logprobs, use the bounded computation. Use `--no-enable-decoder-swa-bounded-replay` to retain full prefill, for example for RL rollouts whose logprobs must match the trainer.
+**SWA bounded replay.** Decoder SWA bounded replay runs the early layers over the whole extend and the late layers over only each request’s last 128 tokens, sharing late-layer KV from source layer 20. It defaults on for supported CUDA/HIP configurations without context parallelism, including both PD roles on CUDA and the PD prefill role on HIP. Encoder SWA replay can be combined with decoder replay, subject to encoder-specific validation. Eager and breakable prefill are supported; full prefill graphs keep it disabled. With DP attention, automatic enablement requires attention TP 1 and the `none`, `megamoe` or `flashinfer_megamoe` MoE backend on CUDA, or `none` on HIP. Use `--enable-decoder-swa-bounded-replay` to explicitly enable replay, subject to compatibility validation. Bounded replay is not numerically equivalent to full prefill. A request for prompt logprobs or for every hidden state runs its whole prompt through the late layers with full sliding windows; other requests, including their output-token logprobs, use the bounded computation. Use `--no-enable-decoder-swa-bounded-replay` to retain full prefill, for example for RL rollouts whose logprobs must match the trainer.
 
 **Kernels.** At decode token counts these kernels are launch-bound rather than bandwidth-bound, so the work is fusion and overlap: the compressor projection, ratio-2 pooling, RoPE with fp4 quantization and indexer packing, paged fp4 indexer scoring with top-k resolved straight to cache addresses, and the mHC statistics and Sinkhorn — with compression, indexing and mHC overlapped against attention and FFN on dedicated streams. All of it is selected automatically; the environment switches it once sat behind were removed, so there is nothing to turn on. One caveat outranks the fusions: **output is not bitwise stable across batch composition today** — two default kernels are shape-guarded to a single token — and `--enable-deterministic-inference` is refused on this backend.
 
-**Recommended generation:** reasoning evaluations were run at `temperature=1.0`, `top_p=0.95` with reasoning effort `max` (informational — do not hardcode these in application code).
+**Recommended sampling:** the Flash-1017 and Flash-1214 model cards recommend `temperature=1.0`, `top_p=1.0`. The original Flash card lists `top_p` 0.95 or 1.0 and ran its evaluations at `temperature=1.0`, `top_p=0.95` with reasoning effort `max`. Flash-1214 ships no `generation_config.json`, so a request that omits both samples at 1.0 and 1.0.
 
 **Resources:** [HuggingFace](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
 
@@ -233,6 +306,8 @@ The Write policy knob controls the GPU → CPU write and defaults to `write_thro
 
 The Playground card is not offered on MI355X: hierarchical cache has not been validated on ROCm for this model yet.
 
+For PD disaggregation, enable HiCache on the prefill role. The Playground hides the HiCache card on the decode role because the V4.1 paged KV layout does not support decode-side radix caching.
+
 Only the L2 tier is exposed here. For the storage (L3) tier and the canonical flag set, see the [HiCache best-practices recipe](../../../docs/advanced_features/hicache_best_practices) and the [HiCache documentation](../../../docs/advanced_features/hicache).
 
 ### 3.6 Mega-mHC Prefill on MI355X
@@ -255,3 +330,26 @@ HIP mHC boundary.
 
 Mega-mHC replaces the fused HIP mHC boundary on prefill steps only. Decode and
 verify steps keep the fused boundary, with or without `--enable-amd-monokernel`.
+
+### 3.7 Computer-Use Agents
+
+A computer-use agent sends a screenshot at every step and resends the whole history, so each turn's prompt is the previous prompt and answer plus one screenshot (968 tokens at 1708x961) and the tool result. Serving it well is mostly prefix reuse: a client that follows the guidance below gets 99.9% of the prefix it could reuse, that is, cached tokens over the page-aligned length of the previous turn's prompt and answer. Numbers in this section were measured with DeepSeek-V4.1-Flash-1214 on 4x B300, High-Throughput cell, SGLang at `8f7faaf`, unless marked otherwise.
+
+**Server.** Start from the High-Throughput cell and add:
+
+```bash
+SGLANG_VLM_CACHE_SIZE_MB=1000 \
+sglang serve <High-Throughput flags> --enable-cache-report
+```
+
+- `SGLANG_VLM_CACHE_SIZE_MB=1000` sizes the per-GPU cache of image embeddings. A 1708x961 screenshot is 9.45 MiB of embeddings, so the 100 MB default holds about ten. A request whose cached prefix ends before its last screenshots re-encodes every screenshot after that point that is no longer in this cache. On h_cua_perf replay (5 screenshots per prompt, 32 concurrent sessions, 3 alternating pairs) 1000 MB raised requests/s by 8% (7.2–9.2%), cut TTFT p50 by 15% and p90 by 31%, and cut images encoded per request from 1.70 to 0.53. The cache is reserved out of the KV pool, so it costs 900 MB of KV per GPU more than the default; on B300 the pool holds 69.8M tokens, and the peak use under these workloads was 7%.
+- `--enable-cache-report` returns the cached prompt tokens in `usage` (`prompt_tokens_details.cached_tokens`, or `cache_read_input_tokens` on Messages), which is how to check the client guidance below.
+- `SGLANG_TIMEOUT_KEEP_ALIVE` must be longer than the idle timeout of the client's connection pool. Otherwise the server closes idle connections the client still holds, and the next step fails with a broken pipe or `Server disconnected`. aiperf 0.13 keeps idle connections for 300 s, so benchmark with `SGLANG_TIMEOUT_KEEP_ALIVE=900`, as the agentic recipes above do.
+
+**Sampling and thinking.** Use `temperature=1.0` and `top_p=1.0`, as the Flash-1214 model card recommends. Turn thinking on in every request: `reasoning_effort` on Chat Completions, `"thinking": {"type": "enabled"}` with `output_config.effort` on Messages. The measurements above used `"thinking": {"type": "enabled"}` with effort `high` on Messages. `SGLANG_DEFAULT_THINKING=true` makes thinking the default for Chat Completions requests that do not set it (see [Reasoning](#3-1-reasoning)).
+
+**Client.** Each of these, done wrong, makes the server prefill again everything after the first token that changed.
+
+- Resend history screenshots byte for byte. A screenshot re-encoded on every turn, for example decoded and saved again as JPEG, has different bytes and so different image tokens. Measured with every history screenshot re-encoded, at 32 concurrent sessions: cached/prompt fell from 0.96 to 0.03, requests/s from 2.16 to 1.29, and TTFT p50 rose from 1.05 s to 2.63 s.
+- Send each assistant turn back with its reasoning: `reasoning_content` on Chat Completions, the `thinking` block on Messages. With tools declared, the V4.1 prompt format keeps the reasoning of every turn (see `encoding/README.md` in the model repository). A client that drops it sends a different prompt from the one that format builds, and its cached prefix stops at the end of the previous prompt.
+- Do not drop the screenshot in the first user message. It sits right after the system prompt, so removing or replacing it changes the prompt from the start and nothing is reused. Measured when a client dropped its oldest screenshots once the history reached 20 MiB: the next turn reused 0 or 768 of 166K–227K prompt tokens and took 6.7–8.3 s to its first token. To bound the history, replace the oldest tool-result screenshots, keep the first user message, and trim in large steps, since every trim costs one full prefill from the first change.

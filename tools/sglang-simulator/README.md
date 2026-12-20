@@ -406,7 +406,13 @@ To model variation between requests, supply equal-frequency profiles, e.g.
 `"spec_correct_drafts_histogram": {"request_profiles": [[8, 1, 1], [1, 1, 8]]}`.
 Each scheduler shuffles the profiles, assigns each once per cycle, and uses
 the same profile for every verify round of a request. Each profile has the
-same width and its own 1,000 slots. To calibrate, sort measured requests by
+same width and its own 1,000 slots. To model per-request length-dependent
+acceptance (a fixed initial phase with a different acceptance histogram before
+reaching steady state), pair `"histogram"` or `"request_profiles"` with
+`"initial_steps"` and `"initial_histogram"` of the same width; each request
+samples `"initial_histogram"` for its first `initial_steps` verify steps
+before switching to the steady distribution. To
+calibrate, sort measured requests by
 their mean number of correct drafts, split them into equal-sized groups, and sum
 the per-request verify histograms in each group. For fake-PD benchmarks,
 validate on separate prompts with the same warm-up sequence and client
@@ -416,8 +422,8 @@ The last round is capped by the remaining budget. Only committed tokens advance
 the request's KV positions. The replay or ML predictor receives the full
 verify width and the preceding KV length. The width defaults to the array
 length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
-including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 are
-supported. With pipeline parallelism, the ingress leader samples the output budget
+including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 and DFLASH
+block verification are supported. With pipeline parallelism, the ingress leader samples the output budget
 once and forwards it with the request. For each verify step the first stage
 samples one correct-draft count per request. Each stage reserves the KV slots
 it can provide, and the final counts travel back with the output so every
@@ -616,13 +622,14 @@ The run has two passes with a transfer step between them:
    A prefill prefix hit already on the device is sent on its own when its batch
    starts, ahead of the forward, as SGLang does by default. A send moves whole
    pages, so a partial last page is charged as a full one. Sends of one request
-   are serial. As in SGLang, each prefill instance shards its sends over
-   `transfer_queues` queues by decode instance, and each queue sends one wave at
-   a time. Queues moving data out of one prefill instance, or into one decode
-   instance, share its bandwidth. Queue admission compares only each request's
-   next eligible wave, which becomes eligible after its predecessor finishes.
-   Cross-request order can therefore differ from strict production enqueue FIFO;
-   this is a timing-model approximation, not a replay of the worker queue.
+   are serial. As in SGLang's Mooncake backend, each prefill instance shards
+   its sends over `transfer_queues` queues by bootstrap room, and each queue
+   sends one wave at a time. Queues moving data out of one prefill instance, or
+   into one decode instance, share its bandwidth. Queue admission compares only
+   each request's next eligible wave, which becomes eligible after its
+   predecessor finishes. Cross-request order can therefore differ from strict
+   production enqueue FIFO; this is a timing-model approximation, not a replay
+   of the worker queue.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
    hide has elapsed.
@@ -684,7 +691,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
-| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). Decode instance `j` uses queue `j % transfer_queues`. Default `4`. |
+| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). A request uses the queue Mooncake picks from its bootstrap room (a SplitMix64 hash modulo `transfer_queues`), so the requests of one decode instance spread over all queues. Default `4`. |
 | `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
 | `chunked_prefill` | `false` sends each request in one wave. |
 | `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |

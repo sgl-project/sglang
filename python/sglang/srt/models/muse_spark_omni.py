@@ -206,17 +206,17 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             )
         if self.language_only:
             return
-        self.use_data_parallel_encoder = get_mm().mm_enable_dp_encoder
+        self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.model.vision_tower = NaViT(
             config.vision_config,
             prefix=add_prefix("model.vision_tower", prefix),
-            use_data_parallel=self.use_data_parallel_encoder,
+            use_data_parallel=self.use_data_parallel,
         )
         if config.out_hidden_size != self.model.vision_tower.output_size:
             raise ValueError("out_hidden_size must match the merged vision hidden size")
         if config.projector_hidden_act != "gelu":
             raise ValueError("Muse vision projector supports gelu only")
-        if self.use_data_parallel_encoder or (
+        if self.use_data_parallel or (
             # CPU cannot pad the checkpoint-fixed rowwise input dimension.
             is_cpu() and config.projector_hidden_size % get_parallel().tp_size
         ):
@@ -229,7 +229,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             config.out_hidden_size,
             config.projector_hidden_size,
             add_prefix("model.vision_adapter", prefix),
-            use_data_parallel=self.use_data_parallel_encoder
+            use_data_parallel=self.use_data_parallel
             or (
                 is_cpu() and config.projector_hidden_size % get_parallel().tp_size != 0
             ),
@@ -336,7 +336,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             if value.ndim not in (3, 4):
                 raise ValueError(f"unexpected image shape {tuple(value.shape)}")
             images.append(value)
-        if self.use_data_parallel_encoder:
+        if self.use_data_parallel:
             navit = self.model.vision_tower
             costs, tokens = [], []
             for v in images:
@@ -374,7 +374,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             if value.ndim != 4:
                 raise ValueError(f"unexpected video shape {tuple(value.shape)}")
             videos.append(value)
-        if self.use_data_parallel_encoder:
+        if self.use_data_parallel:
             navit = self.model.vision_tower
             costs = [
                 (v.shape[0] // navit.patch_temporal)
@@ -425,7 +425,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 output = self.model.language_model.embed_norm(output)
             return output
 
-        if self.use_data_parallel_encoder:
+        if self.use_data_parallel:
             patch = self.model.audio_tower.patch_size
             costs = [w.numel() for w in waveforms]
             tokens = [-(-w.numel() // patch) for w in waveforms]
