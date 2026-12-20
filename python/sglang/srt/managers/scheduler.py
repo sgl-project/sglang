@@ -6246,7 +6246,10 @@ class Scheduler(
                 state_slots=(
                     ()
                     if writes_unknown
-                    else (batch.mamba_track_indices, batch.mamba_cow_dst_indices)
+                    else (
+                        batch.mamba_track_indices,
+                        batch.pending_state_init.cow_destinations,
+                    )
                 ),
                 state_writes_unknown=writes_unknown,
             )

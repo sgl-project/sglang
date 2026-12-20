@@ -20,7 +20,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillOutcome,
 )
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
-from sglang.srt.mem_cache.prefill_match import take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -422,11 +422,18 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             )
             for dst, src in [(12, 8), (11, None), (10, 7)]
         ]
-        sources, destinations, clears = take_pending_state_init(rows)
-        self.assertEqual(sources.tolist(), [8, 7])
-        self.assertEqual(destinations.tolist(), [12, 10])
-        self.assertEqual(clears.tolist(), [11])
-        self.assertEqual(take_pending_state_init(rows), (None, None, None))
+        pending = take_pending_state_init(rows, previous=PendingStateInit())
+        self.assertEqual(pending.cow_sources.tolist(), [8, 7])
+        self.assertEqual(pending.cow_destinations.tolist(), [12, 10])
+        self.assertEqual(pending.clear_indices.tolist(), [11])
+
+        # A stateless pass leaves pending work alone. Bound rows replace it
+        # even when the previous call consumed their last operation.
+        stateless = SimpleNamespace(kv=ReqKvInfo())
+        self.assertIs(take_pending_state_init([stateless], previous=pending), pending)
+        self.assertEqual(
+            take_pending_state_init(rows, previous=pending), PendingStateInit()
+        )
 
     def test_non_streaming_session_rollback_frees_fresh_slot(self):
         session = Session(

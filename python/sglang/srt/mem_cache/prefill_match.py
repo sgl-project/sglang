@@ -42,25 +42,33 @@ class MatchScope(msgspec.Struct, kw_only=True):
 PrefillMatcher = Callable[["Req"], AbstractContextManager[MatchScope]]
 
 
+class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):
+    """State copies and clears to run together on the forward stream."""
+
+    cow_sources: torch.Tensor | None = None
+    cow_destinations: torch.Tensor | None = None
+    clear_indices: torch.Tensor | None = None
+
+
 def take_pending_state_init(
-    reqs: list[Req],
-) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
-    """Consume copy sources, bound destinations and clear targets for the forward stream."""
+    reqs: list[Req], *, previous: PendingStateInit
+) -> PendingStateInit:
+    """Keep prior work for a stateless batch. Bound rows replace it, even with no ops."""
     if not any(req.kv.holds_mamba for req in reqs):
-        return None
-    sources, destinations, clears = [], [], []
+        return previous
+    cow_sources, cow_destinations, clear_indices = [], [], []
     for req in reqs:
         kv = req.kv
         if kv.mamba_cow_src_index is not None:
-            sources.append(kv.mamba_cow_src_index)
-            destinations.append(kv.mamba_pool_idx.unsqueeze(0))
+            cow_sources.append(kv.mamba_cow_src_index)
+            cow_destinations.append(kv.mamba_pool_idx.unsqueeze(0))
             kv.mamba_cow_src_index = None
             kv.mamba_needs_clear = False
         elif kv.mamba_needs_clear:
-            clears.append(kv.mamba_pool_idx.unsqueeze(0))
+            clear_indices.append(kv.mamba_pool_idx.unsqueeze(0))
             kv.mamba_needs_clear = False
-    return (
-        torch.cat(sources) if sources else None,
-        torch.cat(destinations) if destinations else None,
-        torch.cat(clears) if clears else None,
+    return PendingStateInit(
+        cow_sources=torch.cat(cow_sources) if cow_sources else None,
+        cow_destinations=torch.cat(cow_destinations) if cow_destinations else None,
+        clear_indices=torch.cat(clear_indices) if clear_indices else None,
     )
