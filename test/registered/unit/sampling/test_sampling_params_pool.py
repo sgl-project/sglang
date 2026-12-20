@@ -187,22 +187,29 @@ class TestSamplerParams(_PoolTestCase):
                 )
 
     def test_flags_drop_when_the_last_row_using_them_leaves(self):
-        """Each gather derives need_top_p and need_min_p from
-        its own rows, so they go off once the last top-p or min-p row leaves."""
+        """Sampling flags reflect only the current occupants of gathered slots."""
         pool = SamplingParamsPool(
             num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
         )
-        pool.write([_req(1, top_p=0.9, min_p=0.1, top_k=1), _req(2, top_k=20)])
+        pool.write(
+            [_req(1, temperature=0.5, top_p=0.9, min_p=0.1, top_k=1), _req(2, top_k=20)]
+        )
 
         both = _gather(pool, [1, 2])
         self.assertTrue(both.facts.need_top_p)
         self.assertTrue(both.facts.need_min_p)
+        self.assertFalse(both.facts.all_unit_temperature)
+        self.assertFalse(_gather(pool, [1]).facts.all_unit_temperature)
 
         rest = _gather(pool, [2])
         self.assertFalse(rest.facts.need_top_p)
         self.assertFalse(rest.facts.need_min_p)
+        self.assertTrue(rest.facts.all_unit_temperature)
         self.assertFalse(rest.facts.any_greedy)
         self.assertEqual(rest.facts.max_top_k, 20)
+
+        pool.write([_req(1, top_k=1)])
+        self.assertTrue(_gather(pool, [1, 2]).facts.all_unit_temperature)
 
     def test_rows_fields_are_sampling_batch_info_fields(self):
         """set_launch_state sets the rows by name and copy_for_forward copies only

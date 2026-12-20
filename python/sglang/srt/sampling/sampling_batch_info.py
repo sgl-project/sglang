@@ -45,6 +45,9 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     # Every row is greedy (top_k 1); `SamplingRows.empty` sets it for no rows.
     all_greedy: bool = False
     any_greedy: bool = False
+    # Explicit top_k=1 need not have unit temperature. Only skip scaling
+    # when the host knows every row has T=1, without reading the device.
+    all_unit_temperature: bool = False
     # Some row truncates with top-k, top-p, or min-p.
     need_top_k: bool = False
     need_top_p: bool = False
@@ -67,12 +70,19 @@ class SamplingFacts(msgspec.Struct, frozen=True):
 
     @classmethod
     def from_top_ks(
-        cls, lo: int, hi: int, *, need_top_p: bool, need_min_p: bool
+        cls,
+        lo: int,
+        hi: int,
+        *,
+        need_top_p: bool,
+        need_min_p: bool,
+        all_unit_temperature: bool = False,
     ) -> SamplingFacts:
         """The param facts of rows whose top_ks span [lo, hi]."""
         return cls(
             all_greedy=hi <= 1,
             any_greedy=lo <= 1,
+            all_unit_temperature=all_unit_temperature,
             need_top_p=need_top_p,
             need_top_k=(lo, hi) != (TOP_K_ALL, TOP_K_ALL),
             need_min_p=need_min_p,
@@ -155,7 +165,9 @@ class SamplingBatchInfo:
             top_ps=torch.ones(bs, dtype=torch.float32, device=device),
             top_ks=torch.ones(bs, dtype=torch.int32, device=device),
             min_ps=torch.zeros(bs, dtype=torch.float32, device=device),
-            facts=SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
+            facts=SamplingFacts.from_top_ks(
+                1, 1, need_top_p=False, need_min_p=False, all_unit_temperature=True
+            ),
         )
 
     def set_launch_state(
