@@ -62,15 +62,11 @@ register_op(
     target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
 )
 
-register_kernel(
-    KernelSpec(
-        op="layernorm.mhc_mix_sinkhorn_sm103",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103:hc_mix_stats_sinkhorn_sm103",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
-        ),
-    )
+register_op(
+    "layernorm.mhc_mix_sinkhorn_sm103",
+    KernelBackend.JIT,
+    capabilities=spec.CUDA_SM103_ONLY,
+    target="sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103:hc_mix_stats_sinkhorn_sm103",
 )
 
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
