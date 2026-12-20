@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Union
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -115,6 +118,8 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 class MooncakeTransferEngine(KVTransferEngine):
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
+    _batch_transfer_sync_write_arrays: Optional[Callable] = None
+
     def __init__(
         self,
         hostname: str,
@@ -147,6 +152,13 @@ class MooncakeTransferEngine(KVTransferEngine):
         self.session_id = NetworkAddress(
             self.hostname, self.engine.get_rpc_port()
         ).to_host_port_str()
+        write_arrays_fn = getattr(self.engine, "batch_transfer_sync_write_arrays", None)
+        self._batch_transfer_sync_write_arrays = (
+            write_arrays_fn if callable(write_arrays_fn) else None
+        )
+        self.supports_batch_transfer_sync_arrays = (
+            self._batch_transfer_sync_write_arrays is not None
+        )
 
     def register(self, ptr, length) -> None:
         try:
@@ -317,6 +329,49 @@ class MooncakeTransferEngine(KVTransferEngine):
                 buffers,
                 session_id,
                 peer_buffer_addresses,
+            )
+        return ret
+
+    def batch_transfer_sync_arrays(
+        self,
+        session_id: str,
+        buffers: np.ndarray,
+        peer_buffer_addresses: np.ndarray,
+        lengths: np.ndarray,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """Synchronously transfer data from contiguous 1-D uint64 arrays.
+
+        Classic TE has no QoS lanes, so `intent` is ignored. Falls back to
+        `batch_transfer_sync` when the installed Mooncake binding does not
+        expose `batch_transfer_sync_write_arrays`.
+        """
+        write_arrays = self._batch_transfer_sync_write_arrays
+        if write_arrays is None:
+            return self.batch_transfer_sync(
+                session_id,
+                buffers.tolist(),
+                peer_buffer_addresses.tolist(),
+                lengths.tolist(),
+                intent,
+            )
+        if len(buffers) == 0:
+            return 0
+        try:
+            ret = write_arrays(session_id, buffers, peer_buffer_addresses, lengths)
+        except Exception:
+            logger.debug(
+                "Mooncake batch_transfer_sync_write_arrays failed for session %s",
+                session_id,
+                exc_info=True,
+            )
+            ret = -1
+        if ret < 0:
+            logger.debug(
+                "Failed to batch transfer %d array descriptors to session %s (ret=%s).",
+                len(buffers),
+                session_id,
+                ret,
             )
         return ret
 

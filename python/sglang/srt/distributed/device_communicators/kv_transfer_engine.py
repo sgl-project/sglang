@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 class TransferIntent(str, Enum):
@@ -46,6 +49,8 @@ class KVTransferEngine(ABC):
     @abstractmethod
     def batch_deregister(self, ptrs: List[int]) -> int: ...
 
+    supports_batch_transfer_sync_arrays: bool = False
+
     @abstractmethod
     def batch_transfer_sync(
         self,
@@ -61,6 +66,23 @@ class KVTransferEngine(ABC):
         return does not mean nothing was written: some writes may still land
         on the peer, so the caller must treat the target pages as unsettled.
         """
+
+    def batch_transfer_sync_arrays(
+        self,
+        session_id: str,
+        buffers: np.ndarray,
+        peer_buffer_addresses: np.ndarray,
+        lengths: np.ndarray,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """RDMA-write from contiguous 1-D uint64 arrays; defaults to list conversion."""
+        return self.batch_transfer_sync(
+            session_id,
+            buffers.tolist(),
+            peer_buffer_addresses.tolist(),
+            lengths.tolist(),
+            intent,
+        )
 
     def transfer_sync(
         self,

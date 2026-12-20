@@ -51,6 +51,9 @@ class MooncakeTransport(Transport):
     def __init__(self, *, engine):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
+        self._supports_array_writes = getattr(
+            engine, "supports_batch_transfer_sync_arrays", False
+        ) is True and callable(getattr(engine, "batch_transfer_sync_arrays", None))
         # (ptr, length) each key is registered with. Keys sharing a region share
         # one engine registration: double registration fails in the engine.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
@@ -116,6 +119,53 @@ class MooncakeTransport(Transport):
     ) -> MooncakeHandle:
         return self.write_all(remote, [Copy(src=src, dst=dst, ranges=ranges)])[0]
 
+    def _build_batch_arrays(
+        self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Materialize contiguous 1-D uint64 (src, dst, len) arrays for a batch."""
+        if len(copies) == 1:
+            c = copies[0]
+            # uint64: XPU pointers can set bit 63.
+            src_base = np.uint64(self._registrations[c.src][0])
+            dst_base = np.uint64(remote.bases[c.dst])
+            r = np.asarray(c.ranges, dtype=np.uint64)
+            if len(r) == 0:
+                empty = np.empty(0, dtype=np.uint64)
+                return empty, empty, empty
+            return (
+                src_base + r[:, 0],
+                dst_base + r[:, 1],
+                # copy=True guarantees strides == (8,) even when len(r) == 1.
+                np.array(r[:, 2], dtype=np.uint64, copy=True),
+            )
+
+        entries = [
+            (
+                np.uint64(self._registrations[c.src][0]),
+                np.uint64(remote.bases[c.dst]),
+                np.asarray(c.ranges, dtype=np.uint64),
+            )
+            for c in copies
+        ]
+        total = sum(len(r) for _, _, r in entries)
+        if total == 0:
+            empty = np.empty(0, dtype=np.uint64)
+            return empty, empty, empty
+        src_arr = np.empty(total, dtype=np.uint64)
+        dst_arr = np.empty(total, dtype=np.uint64)
+        len_arr = np.empty(total, dtype=np.uint64)
+        pos = 0
+        for src_base, dst_base, r in entries:
+            n = len(r)
+            if n == 0:
+                continue
+            end = pos + n
+            np.add(r[:, 0], src_base, out=src_arr[pos:end])
+            np.add(r[:, 1], dst_base, out=dst_arr[pos:end])
+            len_arr[pos:end] = r[:, 2]
+            pos = end
+        return src_arr, dst_arr, len_arr
+
     def write_all(
         self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
     ) -> List[MooncakeHandle]:
@@ -123,20 +173,27 @@ class MooncakeTransport(Transport):
         An empty copy list returns no handles."""
         if not copies:
             return []
-        # uint64: XPU pointers can set bit 63.
-        src_addrs = [
-            np.uint64(self._registrations[c.src][0]) + c.ranges[:, 0] for c in copies
-        ]
-        dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
-        lengths = [c.ranges[:, 2] for c in copies]
-        ret = self._engine.batch_transfer_sync(
-            remote.session_id,
-            np.concatenate(src_addrs).tolist(),
-            np.concatenate(dst_addrs).tolist(),
-            np.concatenate(lengths).tolist(),
-            # Decode waits on every PD write, so all of them ride the foreground lane.
-            TransferIntent.FOREGROUND,
-        )
+        src_arr, dst_arr, len_arr = self._build_batch_arrays(remote, copies)
+        if self._supports_array_writes:
+            if src_arr.size == 0:
+                return [MooncakeHandle(Result(Status.DONE))]
+            ret = self._engine.batch_transfer_sync_arrays(
+                remote.session_id,
+                src_arr,
+                dst_arr,
+                len_arr,
+                # Decode waits on every PD write, so all of them ride the foreground lane.
+                TransferIntent.FOREGROUND,
+            )
+        else:
+            ret = self._engine.batch_transfer_sync(
+                remote.session_id,
+                src_arr.tolist(),
+                dst_arr.tolist(),
+                len_arr.tolist(),
+                # Decode waits on every PD write, so all of them ride the foreground lane.
+                TransferIntent.FOREGROUND,
+            )
         if ret == 0:
             return [MooncakeHandle(Result(Status.DONE))]
         # A timeout can return -1 while the batch still accesses memory.

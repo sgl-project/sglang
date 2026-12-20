@@ -1,5 +1,6 @@
 import concurrent.futures
 import ctypes
+import sys
 import unittest
 from collections import defaultdict
 from functools import partial
@@ -18,11 +19,19 @@ from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.mooncake.buffers import group_units
+from sglang.srt.disaggregation.mooncake.buffers import (
+    BufferKind,
+    MooncakeBufferKey,
+    group_units,
+)
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
+)
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
 )
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1159,6 +1168,197 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         self.assertEqual(manager.request_status[1], KVPoll.Failed)
         manager.maybe_send_extra.assert_not_called()
         manager.send_aux.assert_not_called()
+
+
+class TestMooncakeTransportArrayWriteFastPath(CustomTestCase):
+    @staticmethod
+    def _make_transport(engine, local_bases, remote_bases):
+        transport = MooncakeTransport(engine=engine)
+        keys = [MooncakeBufferKey(BufferKind.KV, i) for i in range(len(local_bases))]
+        transport._registrations = {k: (p, 4096) for k, p in zip(keys, local_bases)}
+        remote = transport.import_registration(
+            session_id="peer:1234", bases=dict(zip(keys, remote_bases))
+        )
+        return transport, keys, remote
+
+    @staticmethod
+    def _make_engine(raw_engine):
+        raw_engine.initialize = getattr(raw_engine, "initialize", lambda *_args: 0)
+        raw_engine.get_rpc_port = getattr(raw_engine, "get_rpc_port", lambda: 12345)
+        fake_engine_mod = SimpleNamespace(TransferEngine=lambda: raw_engine)
+        fake_pkg = SimpleNamespace(engine=fake_engine_mod)
+        with patch.dict(
+            sys.modules, {"mooncake": fake_pkg, "mooncake.engine": fake_engine_mod}
+        ):
+            return MooncakeTransferEngine(hostname="127.0.0.1", gpu_id=0, ib_device="")
+
+    def test_fast_path_contiguous_uint64_strides_single_and_multi_copy(self):
+        calls = []
+
+        def write_arrays(session_id, srcs, dsts, lens):
+            for arr in (srcs, dsts, lens):
+                self.assertEqual(
+                    (arr.dtype, arr.ndim, arr.strides), (np.uint64, 1, (8,))
+                )
+            calls.append((session_id, srcs.tolist(), dsts.tolist(), lens.tolist()))
+            return 0
+
+        engine = self._make_engine(
+            SimpleNamespace(batch_transfer_sync_write_arrays=write_arrays)
+        )
+        self.assertTrue(engine.supports_batch_transfer_sync_arrays)
+        tr, k, rem = self._make_transport(
+            engine, [1000, 2000, 3000], [5000, 6000, 7000]
+        )
+        u64 = lambda rows: np.array(rows, dtype=np.uint64)
+
+        for copies in (
+            [Copy(k[0], k[0], u64([[10, 20, 32]]))],  # N=1: r[:, 2] stride was 24
+            [Copy(k[1], k[1], u64([[0, 8, 16], [64, 128, 32]]))],  # N>1
+            [
+                Copy(k[0], k[0], u64([[4, 8, 12]])),
+                Copy(k[1], k[1], np.empty((0, 3), dtype=np.uint64)),
+                Copy(k[2], k[2], u64([[1, 2, 3], [5, 6, 7]])),
+            ],
+        ):
+            self.assertEqual(
+                tr.status(tr.write_all(rem, copies)[0]).status, Status.DONE
+            )
+
+        self.assertEqual(
+            calls,
+            [
+                ("peer:1234", [1010], [5020], [32]),
+                ("peer:1234", [2000, 2064], [6008, 6128], [16, 32]),
+                ("peer:1234", [1004, 3001, 3005], [5008, 7002, 7006], [12, 3, 7]),
+            ],
+        )
+
+    def test_empty_ranges_short_circuit_and_validate_keys(self):
+        called = False
+
+        def write_arrays(*_args):
+            nonlocal called
+            called = True
+            return 0
+
+        engine = self._make_engine(
+            SimpleNamespace(batch_transfer_sync_write_arrays=write_arrays)
+        )
+        tr, k, rem = self._make_transport(engine, [1000, 2000], [5000, 6000])
+        empty = np.empty((0, 3), dtype=np.uint64)
+
+        for copies in (
+            [Copy(k[0], k[0], empty)],
+            [Copy(k[0], k[0], empty), Copy(k[1], k[1], empty)],
+        ):
+            handles = tr.write_all(rem, copies)
+            self.assertEqual(len(handles), 1)
+            self.assertEqual(tr.status(handles[0]).status, Status.DONE)
+        self.assertFalse(called)
+
+        missing = MooncakeBufferKey(BufferKind.KV, 99)
+        for bad in (
+            [Copy(missing, k[0], empty)],
+            [Copy(k[0], missing, empty)],
+            [Copy(k[0], k[0], empty), Copy(missing, k[1], empty)],
+        ):
+            with self.assertRaises(KeyError):
+                tr.write_all(rem, bad)
+
+    def test_bit63_uint64_pointers_and_failure_containment(self):
+        seen, mode = [], "ok"
+
+        def write_arrays(_session, srcs, dsts, lens):
+            if mode == "raise":
+                raise RuntimeError("boom")
+            seen.append((srcs.tolist(), dsts.tolist(), lens.tolist()))
+            return -1 if mode == "err" else 0
+
+        fallback_write = MagicMock(return_value=0)
+        engine = self._make_engine(
+            SimpleNamespace(
+                batch_transfer_sync_write_arrays=write_arrays,
+                batch_transfer_sync_write=fallback_write,
+            )
+        )
+        src_base, dst_base = 0x8000_0000_0000_1000, 0x9000_0000_0000_5000
+        tr, k, rem = self._make_transport(engine, [src_base], [dst_base])
+        copy = [Copy(k[0], k[0], np.array([[0x40, 0x80, 64]], dtype=np.uint64))]
+
+        self.assertEqual(tr.status(tr.write_all(rem, copy)[0]).status, Status.DONE)
+        self.assertEqual(seen, [([src_base + 0x40], [dst_base + 0x80], [64])])
+        for mode in ("raise", "err"):
+            self.assertEqual(
+                tr.status(tr.write_all(rem, copy)[0]).status, Status.FAILED
+            )
+        # Submitted failures must never retry or fall back to list writes.
+        fallback_write.assert_not_called()
+
+    def test_fallback_and_foreground_intent_for_legacy_subclass_and_mocks(self):
+        class _SubclassEngine(MooncakeTransferEngine):
+            def __init__(self, raw_engine):
+                self.engine = raw_engine
+
+        fail_fast = lambda *_: self.fail("fast path must not be used")
+        e_sub = _SubclassEngine(
+            SimpleNamespace(
+                batch_transfer_sync_write_arrays=fail_fast,
+                batch_transfer_sync_write=MagicMock(return_value=0),
+            )
+        )
+        e_legacy = self._make_engine(
+            SimpleNamespace(batch_transfer_sync_write=MagicMock(return_value=0))
+        )
+        plain_mock = MagicMock()
+        plain_mock.batch_transfer_sync.return_value = 0
+        spec_mock = MagicMock(spec=MooncakeTransferEngine)
+        spec_mock.batch_transfer_sync.return_value = 0
+
+        for label, engine, sink, check_intent in (
+            ("subclass", e_sub, e_sub.engine.batch_transfer_sync_write, False),
+            ("legacy_te", e_legacy, e_legacy.engine.batch_transfer_sync_write, False),
+            ("plain_mock", plain_mock, plain_mock.batch_transfer_sync, True),
+            ("spec_magic_mock", spec_mock, spec_mock.batch_transfer_sync, True),
+        ):
+            with self.subTest(case=label):
+                tr, k, rem = self._make_transport(engine, [100], [200])
+                self.assertFalse(tr._supports_array_writes)
+                handles = tr.write_all(
+                    rem, [Copy(k[0], k[0], np.array([[10, 20, 30]], dtype=np.uint64))]
+                )
+                self.assertEqual(tr.status(handles[0]).status, Status.DONE)
+                sink.assert_called_once()
+                if check_intent:
+                    self.assertEqual(sink.call_args.args[4], FOREGROUND)
+
+        # Direct call on legacy engine also falls back to batch_transfer_sync.
+        u = np.array([110], dtype=np.uint64)
+        self.assertEqual(
+            e_legacy.batch_transfer_sync_arrays("peer:1234", u, u, u, FOREGROUND), 0
+        )
+        self.assertEqual(e_legacy.engine.batch_transfer_sync_write.call_count, 2)
+
+        # Array-capable engines receive TransferIntent.FOREGROUND.
+        array_calls = []
+        custom_engine = SimpleNamespace(
+            supports_batch_transfer_sync_arrays=True,
+            batch_transfer_sync_arrays=lambda sid, s, d, l, intent=None: (
+                array_calls.append((sid, s.tolist(), d.tolist(), l.tolist(), intent))
+                or 0
+            ),
+        )
+        tr, k, rem = self._make_transport(custom_engine, [100], [200])
+        self.assertTrue(tr._supports_array_writes)
+        self.assertEqual(
+            tr.status(
+                tr.write_all(
+                    rem, [Copy(k[0], k[0], np.array([[10, 20, 30]], dtype=np.uint64))]
+                )[0]
+            ).status,
+            Status.DONE,
+        )
+        self.assertEqual(array_calls, [("peer:1234", [110], [220], [30], FOREGROUND)])
 
 
 if __name__ == "__main__":
