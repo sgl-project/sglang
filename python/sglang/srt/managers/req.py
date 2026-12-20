@@ -1311,31 +1311,28 @@ class Req(ReqDllmMixin):
             self.sampling_params.stop_regex_max_len + 1,
         )
 
-    def _stop_window_start(
+    def _stop_window_tail_len(
         self,
         total_len: int,
         new_accepted_len: int,
         start_idx: Optional[int],
-    ) -> Optional[int]:
+    ) -> int:
         if start_idx is None:
-            return None
+            return 0
         avail = total_len - start_idx
         if avail <= 0:
-            return None
+            return 0
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        tail_len = min(
+        return min(
             self._stop_window_max_len() + max(new_accepted_len - 1, 0),
             avail,
         )
-        return total_len - tail_len
 
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        total_len = len(self.output_ids)
-        start = self._stop_window_start(
-            total_len, new_accepted_len, self._stop_search_start_idx()
+        return self._stop_window_tail_len(
+            len(self.output_ids), new_accepted_len, self._stop_search_start_idx()
         )
-        return 0 if start is None else total_len - start
 
     def _preview_stop_search_start_idx(
         self, accepted_tokens: List[int], model_config: Any
@@ -1400,9 +1397,10 @@ class Req(ReqDllmMixin):
         prev_len = len(self.output_ids)
         new_len = len(accepted_list)
         total_len = prev_len + new_len
-        start = self._stop_window_start(total_len, new_len, start_idx)
-        if start is None:
+        tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
+        if tail_len <= 0:
             return None
+        start = total_len - tail_len
         if start < prev_len:
             token_window = list(self.output_ids[start:]) + accepted_list
         else:
@@ -1990,7 +1988,10 @@ class Req(ReqDllmMixin):
         self.return_logprob = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
-        self.eviction_request = None
+        if self.eviction_request is not None:
+            if self.session is not None:
+                self.session.abort_req(self)
+            self.eviction_request = None
         self.token_indices_to_pool = None
         self.multi_item_delimiter_indices = None
         self.decision_layout = None

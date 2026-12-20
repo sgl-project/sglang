@@ -1847,6 +1847,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self._ora_precision = get_row_fp8_precision(config)
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 

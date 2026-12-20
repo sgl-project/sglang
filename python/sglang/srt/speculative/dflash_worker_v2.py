@@ -3013,18 +3013,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             or not batch.reqs
         ):
             return False
-        # When target-only sampling verification is unavailable (e.g. ROCm),
-        # sampled selector / LiLiCorr drafts supply the proposal q rows that
-        # _accept_block needs so verify does not fall back to greedy argmax.
-        if (
-            not batch.sampling_info.facts.all_greedy
-            and not is_dflash_sampling_verify_available()
-            and (
+        # Sampled batches need exact proposal verification under relaxed acceptance
+        # thresholds or when target-only sampling verify is unavailable (e.g. ROCm).
+        if not batch.sampling_info.facts.all_greedy:
+            spec = get_spec()
+            if (
+                float(spec.speculative_accept_threshold_single) < 1.0
+                or float(spec.speculative_accept_threshold_acc) < 1.0
+            ):
+                return False
+            if not is_dflash_sampling_verify_available() and (
                 (self.selector is not None and self._selector_sampling_enabled)
                 or self._lilicorr_sampling_enabled
-            )
-        ):
-            return False
+            ):
+                return False
         return all(
             req.sampling_params.max_new_tokens is not None
             and req.sampling_params.max_new_tokens - len(req.output_ids) <= 1
@@ -3505,7 +3507,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_len = self._eviction_clamped_accept_len(
                 batch.reqs[i],
                 accept_tokens_cpu[i][:orig_len],
-                model_config=self.model_config,
+                model_config=batch.model_config,
             )
             if new_len < orig_len:
                 clamped_lens[i] = new_len

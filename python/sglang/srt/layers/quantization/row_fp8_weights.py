@@ -196,60 +196,75 @@ def _read_safetensors_tensor_nommap(
     return torch.frombuffer(raw, dtype=dtype).reshape(shape)
 
 
+def read_safetensors_tensor_names(hf_weights_files: Sequence[str]) -> set[str]:
+    """Read only lightweight safetensors JSON headers to inventory all tensor names."""
+    names: set[str] = set()
+    for st_file in hf_weights_files:
+        with open(st_file, "rb") as f:
+            hdr_len = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(hdr_len).decode("utf-8"))
+        names.update(k for k in header if k != "__metadata__")
+    return names
+
+
 def row_fp8_safetensors_weights_iterator(
     hf_weights_files: Sequence[str],
     *,
     apply_w8a8_corrections: bool = False,
     disable_mmap: bool = False,
+    prefetch_fn: Optional[Callable[[], Any]] = None,
     drop_cache_fn: Optional[Callable[[str], None]] = None,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Stream safetensors shards, expanding each .row_scale projection locally."""
-    tensor_index: dict[str, Tuple[str, int, dict[str, Any]]] = {}
-    shard_tensors: list[list[str]] = []
-    for st_file in hf_weights_files:
-        with open(st_file, "rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            header = json.loads(f.read(hdr_len).decode("utf-8"))
-        data_base = 8 + hdr_len
-        names = sorted(k for k in header if k != "__metadata__")
-        shard_tensors.append(names)
-        for name in names:
-            tensor_index[name] = (st_file, data_base, header[name])
-
-    row_scale_prefixes = {
-        n[: -len(ROW_SCALE_SUFFIX)]
-        for n in tensor_index
-        if n.endswith(ROW_SCALE_SUFFIX)
-    }
-    for n in tensor_index:
-        for suf in (W8A8_INDICES_SUFFIX, W8A8_VALUES_SUFFIX):
-            if n.endswith(suf) and n[: -len(suf)] not in row_scale_prefixes:
-                raise ValueError(
-                    f"Found w8a8 correction tensors without .row_scale for {n[: -len(suf)]!r}"
-                )
-    for prefix in row_scale_prefixes:
-        if f"{prefix}.weight" not in tensor_index:
-            raise ValueError(
-                f"Found .row_scale without float8_e4m3fn .weight for {prefix!r}"
-            )
-
+    prefetch_handle = prefetch_fn() if prefetch_fn is not None else None
     open_handles: dict[str, Any] = {}
-    aux_suffixes = (ROW_SCALE_SUFFIX, W8A8_INDICES_SUFFIX, W8A8_VALUES_SUFFIX)
-    with ExitStack() as stack:
+    try:
+        tensor_index: dict[str, Tuple[str, int, dict[str, Any]]] = {}
+        shard_tensors: list[list[str]] = []
+        for st_file in hf_weights_files:
+            with open(st_file, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(hdr_len).decode("utf-8"))
+            data_base = 8 + hdr_len
+            names = sorted(k for k in header if k != "__metadata__")
+            shard_tensors.append(names)
+            for name in names:
+                tensor_index[name] = (st_file, data_base, header[name])
 
-        def _read(name: str) -> torch.Tensor:
-            st_file, data_base, meta = tensor_index[name]
-            if disable_mmap:
-                return _read_safetensors_tensor_nommap(st_file, data_base, name, meta)
-            handle = open_handles.get(st_file)
-            if handle is None:
-                handle = stack.enter_context(
-                    safetensors.safe_open(st_file, framework="pt", device="cpu")
+        row_scale_prefixes = {
+            n[: -len(ROW_SCALE_SUFFIX)]
+            for n in tensor_index
+            if n.endswith(ROW_SCALE_SUFFIX)
+        }
+        for n in tensor_index:
+            for suf in (W8A8_INDICES_SUFFIX, W8A8_VALUES_SUFFIX):
+                if n.endswith(suf) and n[: -len(suf)] not in row_scale_prefixes:
+                    raise ValueError(
+                        f"Found w8a8 correction tensors without .row_scale for {n[: -len(suf)]!r}"
+                    )
+        for prefix in row_scale_prefixes:
+            if f"{prefix}.weight" not in tensor_index:
+                raise ValueError(
+                    f"Found .row_scale without float8_e4m3fn .weight for {prefix!r}"
                 )
-                open_handles[st_file] = handle
-            return handle.get_tensor(name)
 
-        try:
+        aux_suffixes = (ROW_SCALE_SUFFIX, W8A8_INDICES_SUFFIX, W8A8_VALUES_SUFFIX)
+        with ExitStack() as stack:
+
+            def _read(name: str) -> torch.Tensor:
+                st_file, data_base, meta = tensor_index[name]
+                if disable_mmap:
+                    return _read_safetensors_tensor_nommap(
+                        st_file, data_base, name, meta
+                    )
+                handle = open_handles.get(st_file)
+                if handle is None:
+                    handle = stack.enter_context(
+                        safetensors.safe_open(st_file, framework="pt", device="cpu")
+                    )
+                    open_handles[st_file] = handle
+                return handle.get_tensor(name)
+
             for names in shard_tensors:
                 for name in names:
                     if name.endswith(aux_suffixes):
@@ -277,11 +292,13 @@ def row_fp8_safetensors_weights_iterator(
                         yield name, dense
                     else:
                         yield name, _read(name)
-        finally:
-            open_handles.clear()
-            if drop_cache_fn is not None:
-                for st_file in hf_weights_files:
-                    drop_cache_fn(st_file)
+    finally:
+        open_handles.clear()
+        if prefetch_handle is not None:
+            prefetch_handle.stop()
+        if drop_cache_fn is not None:
+            for st_file in hf_weights_files:
+                drop_cache_fn(st_file)
 
 
 def expand_row_scale_weights(

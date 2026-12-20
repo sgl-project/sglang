@@ -1362,6 +1362,12 @@ class DFlashDraftModel(nn.Module):
                 and quant_config is not None
             )
         )
+        self._apply_row_fp8_w8a8 = (
+            self._ora_precision == "fp8"
+            and self.quantizable
+            and quant_config is not None
+            and quant_config.get_name() == "fp8"
+        )
         self.own_lm_head = None
         self._own_lm_head_loaded = False
         if draft_config.has_own_lm_head:
@@ -1793,9 +1799,7 @@ class DFlashDraftModel(nn.Module):
         if self._ora_precision in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
                 weights,
-                apply_w8a8_corrections=(
-                    self._ora_precision == "fp8" and self.quantizable
-                ),
+                apply_w8a8_corrections=self._apply_row_fp8_w8a8,
             )
         prepacked_nvfp4: dict[str, dict[str, torch.Tensor]] = {}
         domino_weights = ("prefix_gru.", "corrector.", "embed_proj.")
@@ -2331,10 +2335,6 @@ def _check_hot_token_ids(
 
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
-
-    @staticmethod
-    def own_quant_config(hf_config, quant_config):
-        return quant_config
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
