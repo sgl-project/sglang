@@ -52,7 +52,14 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
-from sglang.srt.runtime_context import get_exec, get_platform, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
@@ -60,6 +67,64 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+
+# 128 E4M3 payload bytes plus four scale bytes (padded for per-vector FP8).
+DSV41_SM90_INDEX_SIDE_BYTES = 132
+
+
+def sm90_decode_index_source(kvc) -> int:
+    """Return the shared ratio-1 index source supported by the local cache writer."""
+    cfg = kvc.model_config
+    if (
+        not get_platform().is_sm90
+        or kvc.is_draft_worker
+        or kvc.pp_size != 1
+        or getattr(cfg, "dtype", None) != torch.bfloat16
+        or getattr(cfg, "mla_layer_ids", ())
+        or get_exec().kernel.dsv4_attn_backend != "flashmla"
+        or get_exec().features.enable_memory_saver
+        or get_spec().speculative_algorithm is not None
+        # The side table is derived on local writes. It is never transferred.
+        or get_disagg().disaggregation_mode != "null"
+        or get_disagg().enable_pd_role_switch
+        or get_parallel().attn_dcp_size != 1
+        or get_parallel().enable_kv_cache_sharding
+        or get_memory().enable_unified_memory
+        or get_memory().enable_unified_cache_external_linker
+        or get_memory().enable_hierarchical_cache
+        or get_memory().enable_lmcache
+        or get_memory().enable_hisparse
+    ):
+        return -1
+    hf = cfg.hf_config
+    source = getattr(hf, "candidate_source_layer_id", -1)
+    owners = getattr(hf, "kv_source_layer_ids", None) or ()
+    indexers = getattr(hf, "index_source_layer_ids", None) or ()
+    if (
+        getattr(hf, "index_n_heads", 0) != 32
+        or getattr(hf, "index_head_dim", 0) != 128
+        or getattr(hf, "qk_rope_head_dim", 0) != 64
+        or not isinstance(source, int)
+        # Only layers with both a compressor and an indexer write index K.
+        or source not in owners
+        or source not in indexers
+    ):
+        return -1
+    ratios = cfg.compress_ratios
+    stage = kvc.layer_info
+    end = min(stage.end_layer, len(ratios))
+    if not stage.start_layer <= source < end or ratios[source] != 1:
+        return -1
+    # A layer without an indexer reuses the selected positions, not the K table.
+    # The next ratio-1 KV owner ends sharing even if it has no indexer.
+    for layer in range(source + 1, end):
+        if ratios[layer] != 1:
+            continue
+        if layer in owners:
+            break
+        if layer in indexers:
+            return source
+    return -1
 
 
 def get_dsv4_indexer_bytes_per_token(
@@ -1040,6 +1105,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    sm90_decode_index_layers = frozenset()
+    sm90_index_side = None
+    sm90_index_source = -1
 
     def __init__(
         self,
@@ -1073,6 +1141,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         is_draft_worker: bool = False,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
+        sm90_index_source: int = -1,
     ):
         super().__init__(
             swa_size,
@@ -1381,6 +1450,27 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         )
 
         self._init_compressed_layer_mapping()
+
+        self.sm90_index_source = sm90_index_source
+        if self.sm90_index_source >= 0:
+            self.sm90_decode_index_layers = frozenset(
+                i
+                for i in self.stage_layer_ids
+                if self.compression_ratios[i] == 1
+                and self.source_layer_of(i) == self.sm90_index_source
+            )
+            base = self.get_index_k_with_scale_buffer(self.sm90_index_source)
+            self.sm90_index_side = base.new_zeros(
+                (
+                    base.shape[0],
+                    self.get_index_k_page_size(1) * DSV41_SM90_INDEX_SIDE_BYTES,
+                )
+            )
+            logger.info(
+                "SM90 decode index K: source=%d side_bytes=%d",
+                self.sm90_index_source,
+                self.sm90_index_side.numel(),
+            )
 
         self._init_paged_compress_states(enable_memory_saver)
 
@@ -2305,6 +2395,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def get_index_k_page_size(self, compress_ratio: int = 4) -> int:
         return self._indexer_pool(compress_ratio).page_size
+
+    def update_sm90_index_side(self, slots: torch.Tensor):
+        from sglang.kernels.ops.attention.dsv4.sm90_index_k import expand_keys
+
+        expand_keys(
+            self.get_index_k_with_scale_buffer(self.sm90_index_source),
+            self.sm90_index_side,
+            slots,
+            self.get_index_k_page_size(1),
+            skip_zero=True,
+        )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)

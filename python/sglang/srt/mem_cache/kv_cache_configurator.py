@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     select_dsv4_kv_layout,
+    sm90_decode_index_source,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -2489,6 +2490,8 @@ class KVCacheConfigurator:
                         self.layer_info.end_layer,
                     )
                 )
+            else:
+                kv_layout_kwargs["sm90_index_source"] = sm90_decode_index_source(self)
 
         unified_fp8 = unified_fp8_for_dsv4_pool(
             is_draft_worker=self.is_draft_worker,
