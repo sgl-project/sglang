@@ -24,7 +24,7 @@ from sglang.srt.utils.device import (
     is_sm120_supported,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.kits.attention_unittest import dense_cases
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DENSE_ATOL,
     DENSE_RTOL,
@@ -243,18 +243,13 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
         is_sm100_supported(), "TRT-LLM context attention requires SM100"
     )
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(case=case.name, backend=case.backend, runner=runner):
-                    run_dense_split_op_extend_case(
-                        self,
-                        case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                        head_dim=self.HEAD_DIM,
-                        hidden_size=self.HIDDEN_SIZE,
-                    )
+        case_checks.check_split_op(
+            self,
+            self.SPLIT_OP_CASES,
+            run_dense_split_op_extend_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     @unittest.skipUnless(
         is_sm100_supported(), "TRT-LLM context attention requires SM100"
@@ -360,16 +355,13 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
         )
 
     def test_runner_mode_eagle_draft_cuda_graph_runner_cases(self):
-        for case, topk, num_draft_tokens in self.EAGLE_DRAFT_RUNNER_CASES:
-            with self.subTest(case=case.name, backend=case.backend, topk=topk):
-                run_dense_eagle_draft_cuda_graph_runner_case(
-                    self,
-                    case,
-                    topk=topk,
-                    speculative_num_draft_tokens=num_draft_tokens,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.check_eagle_draft(
+            self,
+            self.EAGLE_DRAFT_RUNNER_CASES,
+            run_dense_eagle_draft_cuda_graph_runner_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_runner_mode_frozen_kv_mtp_cuda_graph_runner_cases(self):
         for case in self.FROZEN_KV_MTP_RUNNER_CASES:

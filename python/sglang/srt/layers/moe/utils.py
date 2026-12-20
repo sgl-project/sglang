@@ -258,6 +258,9 @@ class _MoeRunnerBackendPredicates:
     def is_flashinfer_megamoe(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MEGAMOE.value
 
+    def is_flashinfer_prims_ts(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_PRIMS_TS.value
+
     def is_flashinfer_mxfp4(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MXFP4.value
 
@@ -311,6 +314,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    FLASHINFER_PRIMS_TS = "flashinfer_prims_ts"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
@@ -943,6 +947,18 @@ def filter_moe_weight_param_global_expert(name, x, num_local_experts):
         and x.data.ndim > 0
         and x.data.shape[0] == num_local_experts
     )
+
+
+def get_local_expert_weights(block) -> list[torch.Tensor]:
+    """Expert-parallel weights in parameter order, excluding routing bias and global scales."""
+    return [
+        x.data
+        for name, x in block.experts.named_parameters()
+        if name != "correction_bias"
+        and filter_moe_weight_param_global_expert(
+            name, x, block.experts.num_local_experts
+        )
+    ]
 
 
 def _fp4_allgather_disabled() -> bool:
