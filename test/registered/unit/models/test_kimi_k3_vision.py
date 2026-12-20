@@ -3,16 +3,44 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.layers.attention import vision, vision_auto
 from sglang.srt.layers.attention.vision import (
+    VisionSdpaAttention,
     prepare_flashinfer_cudnn_vision_attention_metadata,
 )
+from sglang.srt.models import kimi_k3_vl
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
+    MoonViT3dEncoder,
     sdpa_varlen_attention,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+
+
+def _make_tower_config(*, num_layers: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        patch_size=2,
+        init_pos_emb_height=2,
+        init_pos_emb_width=2,
+        init_pos_emb_time=1,
+        pos_emb_type="divided_fixed",
+        pos_emb_interpolation_mode="bilinear",
+        patch_embed_proj_bias=False,
+        merge_kernel_size=(1, 1),
+        merge_type="sd2_tpool",
+        vt_hidden_size=8,
+        vt_num_attention_heads=1,
+        vt_num_hidden_layers=num_layers,
+        num_hidden_layers=num_layers,
+        vt_intermediate_size=16,
+        qkv_hidden_size=8,
+        norm_type="rmsnorm",
+        activation_func="gelu_pytorch_tanh",
+        attn_bias=False,
+        linear_bias=False,
+    )
 
 
 def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
@@ -37,27 +65,7 @@ def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
 
 
 def test_kimi_k3_vision_tower_reuses_prepared_forward_metadata(monkeypatch):
-    config = SimpleNamespace(
-        patch_size=2,
-        init_pos_emb_height=2,
-        init_pos_emb_width=2,
-        init_pos_emb_time=1,
-        pos_emb_type="divided_fixed",
-        pos_emb_interpolation_mode="bilinear",
-        patch_embed_proj_bias=False,
-        merge_kernel_size=(1, 1),
-        merge_type="sd2_tpool",
-        vt_hidden_size=8,
-        vt_num_attention_heads=1,
-        vt_num_hidden_layers=0,
-        num_hidden_layers=0,
-        vt_intermediate_size=16,
-        qkv_hidden_size=8,
-        norm_type="rmsnorm",
-        activation_func="gelu_pytorch_tanh",
-        attn_bias=False,
-        linear_bias=False,
-    )
+    config = _make_tower_config(num_layers=0)
     tower = KimiK3VisionTower(config).eval()
     pixel_values = torch.randn(4, 3, 2, 2)
     grid_thws = torch.tensor([[1, 2, 2]])
@@ -108,6 +116,186 @@ def test_flashinfer_cudnn_metadata_uses_bucketed_element_indptrs():
     assert torch.equal(metadata.packed_indptrs, expected_indptr.repeat(3))
     assert metadata.sequence_lengths.flatten().tolist() == [480, 720] + [0] * 6
     assert metadata.flashinfer_max_seqlen == 4096
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        ((8, 0), "triton_attn"),
+        ((9, 0), "fa3"),
+        ((10, 0), "fa4"),
+        ((10, 3), "fa4"),
+        ((12, 0), "fa4"),
+    ],
+)
+def test_kimi_k3_default_backend_follows_shared_cuda_policy(
+    monkeypatch, capability, expected
+):
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda _ns: False),
+    )
+
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == (expected, None)
+
+
+def test_kimi_k3_auto_backend_wires_vision_auto_attention(monkeypatch):
+    class FakeBackend(torch.nn.Module):
+        def __init__(self, **_kwargs):
+            super().__init__()
+
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda ns: ns == "mm"),
+    )
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_mm",
+        lambda: SimpleNamespace(mm_attention_backend="auto"),
+    )
+    monkeypatch.setattr(kimi_k3_vl, "can_measure_vision_backends", lambda **_: True)
+    monkeypatch.setattr(
+        vision_auto, "candidate_backends", lambda **_kwargs: ["sdpa", "triton_attn"]
+    )
+    monkeypatch.setitem(vision_auto.QKV_BACKEND_IMPL, "fa4", FakeBackend)
+    monkeypatch.setitem(vision_auto._IMPL, "triton_attn", FakeBackend)
+
+    encoder = MoonViT3dEncoder(
+        hidden_dim=8,
+        num_layers=2,
+        block_cfg={
+            "num_heads": 1,
+            "hidden_dim": 8,
+            "qkv_hidden_size": 8,
+            "mlp_dim": 16,
+            "norm_type": "rmsnorm",
+            "attn_bias": False,
+            "linear_bias": False,
+        },
+    )
+
+    assert encoder.attention_backend == "auto"
+    assert len(encoder.blocks) == 2
+    for block in encoder.blocks:
+        assert isinstance(block.qkv_backend, vision_auto.VisionAutoAttention)
+        assert block.qkv_backend._incumbent == "fa4"
+        assert set(block.qkv_backend._backends) == {"fa4", "sdpa", "triton_attn"}
+
+
+def test_kimi_k3_auto_backend_falls_back_to_default_when_unmeasurable(monkeypatch):
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda ns: ns == "mm"),
+    )
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_mm",
+        lambda: SimpleNamespace(mm_attention_backend="auto"),
+    )
+    monkeypatch.setattr(kimi_k3_vl, "can_measure_vision_backends", lambda **_: False)
+
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("fa3", None)
+
+
+def test_kimi_k3_rejects_fa3_on_blackwell_and_unknown_backend(monkeypatch):
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(
+            is_config_namespace_published=lambda ns: ns in ("mm", "platform")
+        ),
+    )
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_platform",
+        lambda: SimpleNamespace(is_blackwell=True),
+    )
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_mm",
+        lambda: SimpleNamespace(mm_attention_backend="fa3"),
+    )
+    with pytest.raises(ValueError, match="not supported on Blackwell"):
+        kimi_k3_vl._resolve_attention_backend(head_dim=72)
+
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_mm",
+        lambda: SimpleNamespace(mm_attention_backend="bogus_backend"),
+    )
+    with pytest.raises(
+        ValueError, match="Unsupported Kimi-K3 vision attention backend"
+    ):
+        kimi_k3_vl._resolve_attention_backend(head_dim=72)
+
+
+def test_kimi_k3_multilayer_sdpa_forward_matches_varlen_and_avoids_sync(monkeypatch):
+    monkeypatch.setattr(vision, "is_cuda", lambda: False)
+    torch.manual_seed(0)
+    config = _make_tower_config(num_layers=2)
+    tower = KimiK3VisionTower(config).eval()
+    assert tower.encoder.attention_backend == "sdpa"
+    assert isinstance(tower.encoder.blocks[0].qkv_backend, VisionSdpaAttention)
+    assert tower.encoder.blocks[0].qkv_backend.flatten_batch is True
+
+    def fail_mask(*_args, **_kwargs):
+        raise AssertionError("maskless SDPA path must not materialize patch mask")
+
+    monkeypatch.setattr(VisionSdpaAttention, "generate_patch_attention_mask", fail_mask)
+
+    pixel_values = torch.randn(10, 3, 2, 2)
+    grid_thws = torch.tensor([[1, 2, 2], [1, 2, 3]])
+    grid_thw_list = ((1, 2, 2), (1, 2, 3))
+    metadata = tower.prepare_forward_metadata(
+        grid_thws,
+        grid_thw_list=grid_thw_list,
+        total_tokens=pixel_values.shape[0],
+        dtype=pixel_values.dtype,
+    )
+    assert metadata.attention.actual_seq_lengths_cpu == [4, 10]
+
+    with torch.no_grad():
+        outputs = tower(
+            pixel_values,
+            grid_thws,
+            grid_thw_list=grid_thw_list,
+            forward_metadata=metadata,
+        )
+        # compare first block attention output against sdpa_varlen_attention directly
+        block = tower.encoder.blocks[0]
+        x = torch.randn(10, 8)
+        xqkv = block.wqkv(x).view(10, 3, block.num_heads, 8)
+        xq, xk, xv = torch.unbind(xqkv, dim=-3)
+        xq_r, xk_r = kimi_k3_vl.apply_rope(xq, xk, metadata.rope_freqs_cis)
+        expected = block.wo(
+            sdpa_varlen_attention(
+                xq_r,
+                xk_r,
+                xv,
+                metadata.attention.cu_seqlens,
+                segment_bounds=((0, 4), (4, 10)),
+            )
+        )
+        actual = block._attention(
+            x,
+            metadata.attention.cu_seqlens,
+            metadata.rope_freqs_cis,
+            metadata.attention,
+            use_fused_rope=False,
+        )
+
+    assert len(outputs) == 2
+    assert [tuple(out.shape) for out in outputs] == [(4, 1, 8), (6, 1, 8)]
+    torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":

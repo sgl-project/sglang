@@ -29,13 +29,17 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.vision import (
     FLASHINFER_WORKSPACE_SIZE_BYTES,
     QKV_BACKEND_IMPL,
+    STRIDED_QKV_BACKENDS,
     VisionAttentionMetadata,
+    _default_backend,
+    can_measure_vision_backends,
     prepare_flashinfer_cudnn_vision_attention_metadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.attention.vision_auto import VisionAutoAttention
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
-from sglang.srt.runtime_context import get_mm
+from sglang.srt.runtime_context import get_context, get_mm, get_platform
 from sglang.srt.utils import is_hip, print_info_once
 from sglang.srt.utils.aiter import use_aiter
 
@@ -44,9 +48,6 @@ _use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.ops.triton.conv.conv2d import conv2d as aiter_conv2d
-
-_SM103_TRITON_MAX_SEQLEN = 1536
-_SM103_FA4_MIN_ATTENTION_WORK = 3_000_000
 
 GridTHW = Tuple[int, int, int]
 SegmentBounds = Tuple[Tuple[int, int], ...]
@@ -59,48 +60,35 @@ def _resolve_grid_thw_list(
     return tuple((int(t), int(h), int(w)) for t, h, w in values)
 
 
-def _get_mm_attention_backend() -> str:
-    try:
-        return get_mm().mm_attention_backend or "auto"
-    except ValueError:
-        # config not published yet (import-time probes)
-        return "auto"
+def _resolve_attention_backend(head_dim: int) -> Tuple[str, Optional[str]]:
+    """Resolve Kimi-K3's vision attention backend using SRT's shared policy.
 
-
-def _is_fa4_available() -> bool:
-    try:
-        from sglang.kernels.ops.attention.flash_attention_v4 import (
-            is_flash_attention_v4_available,
-        )
-    except ImportError:
-        return False
-    return is_flash_attention_v4_available()
-
-
-def _resolve_mm_attention_backend(
-    configured_backend: str,
-    *,
-    max_seqlen: int,
-    total_tokens: int,
-    device: torch.device,
-    fa4_available: Optional[bool] = None,
-) -> str:
-    if configured_backend != "auto":
-        return configured_backend
-    if device.type != "cuda":
-        return "sdpa"
-    if torch.cuda.get_device_capability(device) != (10, 3):
-        return "sdpa"
-
-    use_fa4 = (
-        max_seqlen > _SM103_TRITON_MAX_SEQLEN
-        or max_seqlen * total_tokens >= _SM103_FA4_MIN_ATTENTION_WORK
+    Returns ``(backend, auto_incumbent)``: ``backend == "auto"`` enables
+    :class:`VisionAutoAttention` with ``auto_incumbent`` as its baseline.
+    """
+    override_backend = (
+        get_mm().mm_attention_backend
+        if get_context().is_config_namespace_published("mm")
+        else None
     )
-    if use_fa4:
-        if fa4_available is None:
-            fa4_available = _is_fa4_available()
-        return "fa4" if fa4_available else "sdpa"
-    return "triton_attn"
+    incumbent = _default_backend(None, head_size=head_dim)
+    if override_backend is None:
+        return incumbent, None
+    if override_backend == "auto":
+        if can_measure_vision_backends(dp_warms_all_ranks=False):
+            return "auto", incumbent
+        return incumbent, None
+    if override_backend not in QKV_BACKEND_IMPL:
+        raise ValueError(
+            f"Unsupported Kimi-K3 vision attention backend: {override_backend}"
+        )
+    if (
+        override_backend == "fa3"
+        and get_context().is_config_namespace_published("platform")
+        and get_platform().is_blackwell
+    ):
+        raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
+    return override_backend, None
 
 
 def apply_rope(
@@ -399,6 +387,7 @@ class MoonViTEncoderLayer(nn.Module):
         attn_bias: bool = False,
         linear_bias: bool = True,
         attention_backend: str = "sdpa",
+        auto_incumbent: Optional[str] = None,
         attention_workspace: Optional[torch.Tensor] = None,
     ):
         super().__init__()
@@ -415,34 +404,32 @@ class MoonViTEncoderLayer(nn.Module):
         self.wqkv = nn.Linear(hidden_dim, self.qkv_hidden_size * 3, bias=attn_bias)
         self.wo = nn.Linear(self.qkv_hidden_size, hidden_dim, bias=attn_bias)
         self.attention_backend = attention_backend
-        if attention_backend == "auto":
-            if not torch.cuda.is_available():
-                implementation_backends = ()
-            elif _is_hip:
-                implementation_backends = ("triton_attn",)
-            else:
-                implementation_backends = ("triton_attn", "fa4")
-        elif attention_backend == "sdpa":
-            implementation_backends = ()
-        else:
-            implementation_backends = (attention_backend,)
-        self.attention_backend_impls: dict[str, nn.Module] = {
-            backend: QKV_BACKEND_IMPL[backend](
-                use_data_parallel=True,
-                workspace_buffer=attention_workspace,
+        self._measures_backends = attention_backend == "auto"
+        self._accepts_strided_qkv = attention_backend in STRIDED_QKV_BACKENDS
+        backend_kwargs = dict(
+            head_dim=self.hidden_size_per_attention_head,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_heads,
+            flatten_batch=True,
+            use_data_parallel=True,
+            workspace_buffer=attention_workspace,
+        )
+        if self._measures_backends:
+            assert auto_incumbent is not None
+            self.qkv_backend: nn.Module = VisionAutoAttention(
+                incumbent=auto_incumbent,
+                **backend_kwargs,
             )
-            for backend in implementation_backends
-        }
+        else:
+            self.qkv_backend = QKV_BACKEND_IMPL[attention_backend](**backend_kwargs)
 
     def _attention(
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        segment_bounds: SegmentBounds,
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
-        selected_attention_backend: str,
     ) -> torch.Tensor:
         xqkv = self.wqkv(x)
         qkv_shape = xqkv.size()[:-1] + (
@@ -458,48 +445,39 @@ class MoonViTEncoderLayer(nn.Module):
         else:
             xq, xk = apply_rope(xq, xk, rope_freqs_cis)
 
-        if selected_attention_backend == "sdpa":
-            attn_out = sdpa_varlen_attention(
-                xq,
-                xk,
-                xv,
-                cu_seqlens,
-                segment_bounds=segment_bounds,
-            )
-        else:
-            if selected_attention_backend == "flashinfer_cudnn":
-                xv = xv.contiguous()
-            attn_out = self.attention_backend_impls[selected_attention_backend](
-                xq,
-                xk,
-                xv,
-                cu_seqlens=cu_seqlens,
-                bsz=1,
-                seq_len=xq.shape[0],
-                forward_metadata=forward_metadata,
-            ).flatten(start_dim=-2)
+        if not self._accepts_strided_qkv:
+            xv = xv.contiguous()
+        backend = self.qkv_backend
+        if self._measures_backends:
+            # reuse the bucket decision resolved by earlier layers in this forward
+            backend = backend.decided_for(forward_metadata, cu_seqlens, None) or backend
+        attn_out = backend(
+            xq,
+            xk,
+            xv,
+            cu_seqlens=cu_seqlens,
+            bsz=1,
+            seq_len=xq.shape[0],
+            forward_metadata=forward_metadata,
+        ).flatten(start_dim=-2)
         return self.wo(attn_out)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        segment_bounds: SegmentBounds,
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
-        selected_attention_backend: str,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.norm0(hidden_states)
         hidden_states = self._attention(
             hidden_states,
             cu_seqlens,
-            segment_bounds,
             rope_freqs_cis,
             forward_metadata,
             use_fused_rope,
-            selected_attention_backend,
         )
         hidden_states = residual + hidden_states
 
@@ -512,11 +490,9 @@ class MoonViTEncoderLayer(nn.Module):
 @dataclass(frozen=True)
 class KimiK3VisionForwardMetadata:
     grid_thw_list: Tuple[GridTHW, ...]
-    segment_bounds: SegmentBounds
     rope_freqs_cis: torch.Tensor
     attention: VisionAttentionMetadata
     use_fused_rope: bool
-    selected_attention_backend: str
     position_embeddings: Optional[torch.Tensor] = None
 
 
@@ -524,11 +500,8 @@ class MoonViT3dEncoder(nn.Module):
     def __init__(self, hidden_dim: int, num_layers: int, block_cfg: dict) -> None:
         super().__init__()
         qkv_hidden_size = block_cfg.get("qkv_hidden_size") or block_cfg["hidden_dim"]
-        attention_backend = _get_mm_attention_backend()
-        if attention_backend != "auto" and attention_backend not in QKV_BACKEND_IMPL:
-            raise ValueError(
-                f"Unsupported Kimi-K3 vision attention backend: {attention_backend}"
-            )
+        head_dim = qkv_hidden_size // block_cfg["num_heads"]
+        attention_backend, auto_incumbent = _resolve_attention_backend(head_dim)
         attention_workspace = None
         if attention_backend == "flashinfer_cudnn" and torch.cuda.is_available():
             attention_workspace = torch.empty(
@@ -537,20 +510,15 @@ class MoonViT3dEncoder(nn.Module):
                 device=torch.device("cuda", torch.cuda.current_device()),
             )
         self.attention_backend = attention_backend
-        if attention_backend == "auto":
-            print_info_once(
-                "Kimi-K3 vision attention uses shape-aware auto selection on "
-                "B300/GB300 (Triton for small workloads, FA4 otherwise)."
-            )
+        print_info_once(f"Using {attention_backend} as multimodal attention backend.")
         self.attention_width = qkv_hidden_size
-        self.rope_2d = Rope2DPosEmbRepeated(
-            qkv_hidden_size // block_cfg["num_heads"], 512, 512
-        )
+        self.rope_2d = Rope2DPosEmbRepeated(head_dim, 512, 512)
         self.blocks = nn.ModuleList(
             [
                 MoonViTEncoderLayer(
                     **block_cfg,
                     attention_backend=attention_backend,
+                    auto_incumbent=auto_incumbent,
                     attention_workspace=attention_workspace,
                 )
                 for _ in range(num_layers)
@@ -573,19 +541,10 @@ class MoonViT3dEncoder(nn.Module):
     def precompile_attention_backend(
         self, dtype: torch.dtype, device: torch.device
     ) -> bool:
-        if (
-            self.attention_backend != "auto"
-            or not self.blocks
-            or device.type != "cuda"
-            or torch.cuda.get_device_capability(device) != (10, 3)
-            or not _is_fa4_available()
-        ):
+        if self.attention_backend != "fa4" or not self.blocks or device.type != "cuda":
             return False
 
         block = self.blocks[0]
-        if "fa4" not in block.attention_backend_impls:
-            return False
-
         num_tokens = 256
         packed_qkv = torch.zeros(
             (
@@ -601,9 +560,11 @@ class MoonViT3dEncoder(nn.Module):
         k = packed_qkv[:, 1].contiguous()
         v = packed_qkv[:, 2]
         cu_seqlens = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
-        metadata = prepare_vision_attention_metadata(cu_seqlens, device=device)
+        metadata = prepare_vision_attention_metadata(
+            cu_seqlens, device=device, actual_seq_lengths_cpu=[num_tokens]
+        )
         with torch.inference_mode():
-            block.attention_backend_impls["fa4"](
+            block.qkv_backend(
                 q,
                 k,
                 v,
@@ -642,17 +603,14 @@ class MoonViT3dEncoder(nn.Module):
                 elem_per_token=self.attention_width,
             )
         else:
-            attention = prepare_vision_attention_metadata(cu_seqlens, device=device)
+            attention = prepare_vision_attention_metadata(
+                cu_seqlens,
+                device=device,
+                actual_seq_lengths_cpu=cumulative_lengths[1:],
+            )
 
-        selected_attention_backend = _resolve_mm_attention_backend(
-            self.attention_backend,
-            max_seqlen=attention.max_seqlen,
-            total_tokens=total_tokens,
-            device=device,
-        )
         return KimiK3VisionForwardMetadata(
             grid_thw_list=shapes,
-            segment_bounds=tuple(zip(cumulative_lengths[:-1], cumulative_lengths[1:])),
             rope_freqs_cis=rope_freqs_cis,
             attention=attention,
             use_fused_rope=can_use_fused_qk_complex_rope(
@@ -660,7 +618,6 @@ class MoonViT3dEncoder(nn.Module):
                 device=device,
                 freqs_cis=rope_freqs_cis,
             ),
-            selected_attention_backend=selected_attention_backend,
         )
 
     def forward(
@@ -687,11 +644,9 @@ class MoonViT3dEncoder(nn.Module):
             hidden_states = block(
                 hidden_states,
                 cu_seqlens,
-                forward_metadata.segment_bounds,
                 rope_freqs_cis,
                 attention,
                 forward_metadata.use_fused_rope,
-                forward_metadata.selected_attention_backend,
             )
 
         return self.final_layernorm(hidden_states)
