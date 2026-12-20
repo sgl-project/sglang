@@ -2007,6 +2007,10 @@ class TestShardedStorageAttach(CustomTestCase):
             attn_dcp_rank=0,
         )
         controller.get_attn_cp_rank_and_size = lambda: (cp_rank, cp_size)
+        local_kv_heads = getattr(controller.storage_host_pool, "head_num", 0) or 0
+        model_config = SimpleNamespace(
+            get_total_num_kv_heads=lambda: local_kv_heads * attn_tp_size
+        )
         with (
             unittest.mock.patch.object(
                 cache_controller_module, "get_parallel", return_value=parallel
@@ -2022,6 +2026,11 @@ class TestShardedStorageAttach(CustomTestCase):
                     hicache_storage_head_partition=1,
                     hicache_storage_layer_partition=1,
                 ),
+            ),
+            unittest.mock.patch.object(
+                cache_controller_module,
+                "process_model_config",
+                return_value=model_config,
             ),
         ):
             controller.attach_storage_backend(
