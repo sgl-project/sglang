@@ -4,6 +4,7 @@ import math
 import os
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from enum import Enum, IntEnum, auto
 from functools import partial
 from pathlib import Path
@@ -145,6 +146,33 @@ _CONTIG_KERNEL_TYPES = {
 _INITIALIZATION_DICT: Dict[Tuple[Enum, int, int, int], bool] = dict()
 
 
+@dataclass
+class DeepGemmCompileStats:
+    compile_time_s: float = 0.0
+    num_compiled_groups: int = 0
+
+
+_ACTIVE_COMPILE_STATS: List[DeepGemmCompileStats] = []
+
+
+def is_jit_deepgemm_precompile_enabled() -> bool:
+    """Whether DeepGEMM JIT pre-compile is enabled (rank-uniform across TP)."""
+    return bool(
+        _ENABLE_JIT_DEEPGEMM_PRECOMPILE and envs.SGLANG_JIT_DEEPGEMM_PRECOMPILE.get()
+    )
+
+
+@contextmanager
+def track_deep_gemm_compile_time():
+    """Accumulate DeepGEMM JIT pre-compile duration within this scope."""
+    stats = DeepGemmCompileStats()
+    _ACTIVE_COMPILE_STATS.append(stats)
+    try:
+        yield stats
+    finally:
+        _ACTIVE_COMPILE_STATS.pop()
+
+
 @contextmanager
 def _local_rank_compile_lock(kernel_type: Enum, n: int, k: int, num_groups: int):
     """Serialize one pre-compile group across the ranks sharing DG_JIT_CACHE_DIR.
@@ -178,12 +206,12 @@ def _maybe_compile_deep_gemm_one_type_all(
 
     query_key = (kernel_type, n, k, num_groups)
     if (
-        _ENABLE_JIT_DEEPGEMM_PRECOMPILE
-        and _DO_COMPILE_ALL
+        _DO_COMPILE_ALL
+        and _INITIALIZATION_DICT.get(query_key) is None
+        and is_jit_deepgemm_precompile_enabled()
         # SAIL defers a shape first seen under graph capture to a later eager
         # call, since the warmup allocates and launches outside the graph.
         and not (_is_sail and torch.cuda.is_current_stream_capturing())
-        and _INITIALIZATION_DICT.get(query_key) is None
     ):
         _INITIALIZATION_DICT[query_key] = True
 
@@ -205,6 +233,7 @@ def _maybe_compile_deep_gemm_one_type_all(
             f"{' It only takes a little time (typically 1 sec) if you have run `python3 -m sglang.compile_deep_gemm`. ' if not _IN_PRECOMPILE_STAGE else ''}"
         )
 
+        t0 = time.perf_counter()
         with _local_rank_compile_lock(kernel_type, n, k, num_groups):
             _compile_deep_gemm_one_type_all(
                 kernel_type=kernel_type,
@@ -213,6 +242,19 @@ def _maybe_compile_deep_gemm_one_type_all(
                 num_groups=num_groups,
                 m_list=_BUILTIN_M_LIST,
             )
+        elapsed = time.perf_counter() - t0
+        for stats in _ACTIVE_COMPILE_STATS:
+            stats.compile_time_s += elapsed
+            stats.num_compiled_groups += 1
+        logger.info(
+            "Finished DeepGEMM JIT Compiling for "
+            "<%s> N=%d, K=%d, num_groups=%d in %.2fs.",
+            kernel_type.name,
+            n,
+            k,
+            num_groups,
+            elapsed,
+        )
 
 
 def _trims_to_contiguous_alignment(kernel_type: Enum) -> bool:

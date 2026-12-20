@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import functools
 import hashlib
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
@@ -573,6 +573,7 @@ def _profile_captures_on_current_stream():
 
 @contextlib.contextmanager
 def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
+    from sglang.srt.layers.deep_gemm_wrapper import compile_utils
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
     mr = model_runner
@@ -582,19 +583,40 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     else:
         tuning = _json_cache_autotune(mr)
 
+    t0 = time.perf_counter()
+    device_module = torch.get_device_module(mr.device)
     # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
-    mr.forward_stream.wait_stream(torch.cuda.current_stream())
-    with torch.get_device_module(mr.device).stream(mr.forward_stream):
-        with (
-            tuning,
-            _megamoe_autotune(mr, managed=root is not None),
-            autotune_dummy_run_mode(run_lm_head=run_lm_head),
-            _profile_captures_on_current_stream(),
-        ):
-            yield
-    torch.cuda.current_stream().wait_stream(mr.forward_stream)
-    logger.info("FlashInfer autotune completed.")
+    mr.forward_stream.wait_stream(device_module.current_stream())
+    with (
+        device_module.stream(mr.forward_stream),
+        tuning,
+        _megamoe_autotune(mr, managed=root is not None),
+        autotune_dummy_run_mode(run_lm_head=run_lm_head),
+        _profile_captures_on_current_stream(),
+        compile_utils.track_deep_gemm_compile_time() as dg_stats,
+    ):
+        yield
+    device_module.current_stream().wait_stream(mr.forward_stream)
+    elapsed = time.perf_counter() - t0
+    if dg_stats.num_compiled_groups > 0:
+        logger.info(
+            "FlashInfer autotune completed in %.2fs "
+            "(DeepGEMM JIT pre-compile: %.2fs across %d kernel groups).",
+            elapsed,
+            dg_stats.compile_time_s,
+            dg_stats.num_compiled_groups,
+        )
+    else:
+        logger.info("FlashInfer autotune completed in %.2fs.", elapsed)
+
+
+def _uses_megamoe_autotune(model_runner: ModelRunner) -> bool:
+    return (
+        get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
+        and not model_runner.is_draft_worker
+        and "flashinfer_megamoe" not in get_flashinfer_autotune_skip_ops()
+    )
 
 
 def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
@@ -605,11 +627,7 @@ def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
     so a restart builds no temporary layer.
     """
     mr = model_runner
-    if (
-        get_exec().moe.moe_runner_backend != "flashinfer_megamoe"
-        or mr.is_draft_worker
-        or "flashinfer_megamoe" in get_flashinfer_autotune_skip_ops()
-    ):
+    if not _uses_megamoe_autotune(mr):
         return empty_context()
     from sglang.srt.layers.moe.flashinfer_megamoe_autotune import (
         megamoe_autotune_context,
@@ -758,10 +776,88 @@ def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
             input_ids.copy_(saved)
 
 
+def should_precompile_deep_gemm_before_autotune(model_runner: ModelRunner) -> bool:
+    """Whether to finish DeepGEMM JIT pre-compile before FlashInfer autotune.
+
+    Rank-uniform across the TP group (intentionally independent of
+    ``_IS_FIRST_RANK_ON_NODE`` / ``_DO_COMPILE_ALL``) so every rank enters
+    the pre-compile dummy forward and trailing barrier together.
+    """
+    if model_runner.device != "cuda":
+        return False
+    if get_foundry_adapter().enabled:
+        return False
+    if _uses_megamoe_autotune(model_runner):
+        # MegaMoE requires its autotune context on the first forward; running
+        # a pre-compile forward outside it triggers its fallback guard.
+        return False
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+
+    return bool(
+        deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and compile_utils.is_jit_deepgemm_precompile_enabled()
+    )
+
+
+def _precompile_deep_gemm_before_autotune(
+    model_runner: ModelRunner,
+    forward_fn: Callable[[], None],
+    *,
+    run_lm_head: bool,
+) -> None:
+    """Finish DeepGEMM JIT pre-compile outside FlashInfer's autotune window.
+
+    Runs one dummy forward with FlashInfer autotuning disabled so compiling
+    ranks finish DeepGEMM pre-compile and all TP ranks synchronize before any
+    rank enters FlashInfer's tuning/timing window.
+    """
+    from flashinfer.autotuner import autotune
+
+    from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+    from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
+
+    mr = model_runner
+    device_module = torch.get_device_module(mr.device)
+    t0 = time.perf_counter()
+    log_info_on_rank0(
+        logger,
+        "Running DeepGEMM JIT pre-compile warmup before FlashInfer autotune.",
+    )
+    mr.forward_stream.wait_stream(device_module.current_stream())
+    with (
+        device_module.stream(mr.forward_stream),
+        autotune(False, skip_ops=get_flashinfer_autotune_skip_ops()),
+        autotune_dummy_run_mode(run_lm_head=run_lm_head),
+        compile_utils.track_deep_gemm_compile_time() as stats,
+    ):
+        forward_fn()
+    device_module.current_stream().wait_stream(mr.forward_stream)
+    device_module.synchronize()
+    tp_group = get_parallel().tp_group
+    if tp_group is not None and tp_group.world_size > 1:
+        tp_group.barrier()
+    wall_elapsed = time.perf_counter() - t0
+    tp_rank = get_parallel().tp_rank
+    if stats.num_compiled_groups > 0 or tp_rank == 0:
+        logger.info(
+            "DeepGEMM JIT pre-compile warmup completed in %.2fs "
+            "(compile_time=%.2fs, kernel_groups=%d, tp_rank=%d).",
+            wall_elapsed,
+            stats.compile_time_s,
+            stats.num_compiled_groups,
+            tp_rank,
+        )
+
+
 def run_flashinfer_autotune_forward(
     model_runner: ModelRunner, forward_fn: Callable[[], None], *, run_lm_head: bool
 ) -> None:
     """Run flashinfer autotune forward."""
+    if should_precompile_deep_gemm_before_autotune(model_runner):
+        _precompile_deep_gemm_before_autotune(
+            model_runner, forward_fn, run_lm_head=run_lm_head
+        )
     with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
         forward_fn()
 
@@ -874,14 +970,15 @@ def maybe_flashinfer_autotune_extend(
         num_tokens_per_req=per_req,
         allocate_logits_buffer=False,
     )
-    forward_fn = functools.partial(
-        runner._dummy_run,
-        batch_size=batch_size,
-        buffers=buffers,
-        run_ctx=autotune_dummy_run_ctx(mr, buffers),
-        forward_mode_override=ForwardMode.EXTEND,
-        extend_num_tokens_per_req=num_tokens_per_req,
-    )
+
+    def forward_fn(buffers=buffers):
+        runner._dummy_run(
+            batch_size=batch_size,
+            buffers=buffers,
+            run_ctx=autotune_dummy_run_ctx(mr, buffers),
+            forward_mode_override=ForwardMode.EXTEND,
+            extend_num_tokens_per_req=num_tokens_per_req,
+        )
 
     log_info_on_rank0(
         logger,
