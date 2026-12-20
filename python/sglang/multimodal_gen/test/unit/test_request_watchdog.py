@@ -28,9 +28,9 @@ from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     request_time_limit,
     request_watchdog_endpoint,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 LIMITS = {"t2va": 20.0, "fl2va": 30.0, "ref2va": 120.0}
 

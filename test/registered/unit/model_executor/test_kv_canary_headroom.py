@@ -58,6 +58,7 @@ class TestCanaryHeadroom(CustomTestCase):
             # 2 GiB measured plus the 2 GiB fixed margin: the 4 GiB these tests assume.
             post_capture_transient_bytes=2 * _GIB,
             post_capture_unreplayable_shapes=[],
+            post_capture_decode_max_bs=None,
             model=SimpleNamespace(modules=lambda: ()),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),

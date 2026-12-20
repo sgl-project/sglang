@@ -1574,6 +1574,50 @@ def _default_backend(
     return "sdpa"
 
 
+def can_measure_vision_backends(
+    *,
+    dp_warms_all_ranks: bool = False,
+    always_dp_sharded: bool = False,
+    use_sink: bool = False,
+    window_size: Tuple[int, int] = (-1, -1),
+    same_q_kv_heads: bool = True,
+) -> bool:
+    """Whether `auto` may time other kernels for a vision layer, rather than
+    resolve to the platform default."""
+    exec_published = get_context().is_config_namespace_published("exec")
+    deterministic = (
+        exec_published and get_exec().deterministic.enable_deterministic_inference
+    )
+    rl_on_policy = (
+        exec_published and get_exec().deterministic.rl_on_policy_target is not None
+    )
+    parallel = get_parallel()
+    dp_sharded = always_dp_sharded or (
+        get_context().is_config_namespace_published("mm")
+        and get_mm().mm_enable_dp_encoder
+    )
+    return (
+        is_cuda()
+        # ViT CUDA graph runners prepare metadata for one named backend
+        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        # A warmup image may reach only one DP rank (or, for towers without
+        # per-rank startup warmup, only one DP scheduler). Never start a timing
+        # sweep on another rank during the first live request.
+        and not (
+            not dp_warms_all_ranks
+            and (
+                (dp_sharded and parallel.attn_tp_size > 1)
+                or (always_dp_sharded and parallel.num_dp_ranks > 1)
+            )
+        )
+        and not deterministic
+        and not rl_on_policy
+        and not use_sink
+        and tuple(window_size) == (-1, -1)
+        and same_q_kv_heads
+    )
+
+
 class VisionAttentionBackend(nn.Module):
     """A caller-owned kernel passed to `VisionAttention` as `qkv_backend`.
 
@@ -1900,30 +1944,14 @@ class VisionAttention(nn.Module):
     def _can_measure_backends(
         self, *, use_sink: bool, window_size: Tuple[int, int]
     ) -> bool:
-        """Whether `auto` may time other kernels for this layer, rather than
-        resolve to the platform default."""
-        deterministic = (
-            get_context().is_config_namespace_published("exec")
-            and get_exec().deterministic.enable_deterministic_inference
-        )
-        return (
-            is_cuda()
-            # ViT CUDA graph runners prepare metadata for one named backend
-            and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-            # A warmup image may reach only one DP rank. Never start a timing
-            # sweep on another rank during the first live request.
-            and not (
-                not self._dp_warms_all_ranks
-                and get_context().is_config_namespace_published("mm")
-                and get_mm().mm_enable_dp_encoder
-                and get_parallel().attn_tp_size > 1
-            )
-            and not deterministic
-            and not self._uses_rl_on_policy_target()
-            and not use_sink
-            and tuple(window_size) == (-1, -1)
-            and self.num_attention_kv_heads_per_partition
-            == self.num_attention_heads_per_partition
+        return can_measure_vision_backends(
+            dp_warms_all_ranks=self._dp_warms_all_ranks,
+            use_sink=use_sink,
+            window_size=window_size,
+            same_q_kv_heads=(
+                self.num_attention_kv_heads_per_partition
+                == self.num_attention_heads_per_partition
+            ),
         )
 
     def _determine_attention_backend(
