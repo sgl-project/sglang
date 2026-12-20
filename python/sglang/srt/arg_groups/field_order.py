@@ -613,6 +613,9 @@ POSITIONAL_FIELD_ORDER = (
     "dsv41_lora_can_fuse_wqa_wkv",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "metrics_server_port",
+    "kv_cache_dtype_skip_layers",
+    "mm_decode_slots",
     "hicache_storage_state_partition",
 )
 # fmt: on

@@ -50,7 +50,7 @@ export const AgentX = ({ data: input }) => {
     };
   }, { ...input[0], hardware: [], checkpoints: [], cells: [], envs: [], files: {}, kvMooncake: null, hardwareText: {} });
   if (!data || !data.cells) {
-    return <div style={{padding: 12, color: "#b91c1c"}}>AgentX: missing <code style={S.code}>data</code> prop</div>;
+    return <div style={{padding: 12, color: "#b91c1c"}}>AgentX: missing <code>data</code> prop</div>;
   }
 
   // ==== 1. Decoder ====
@@ -633,12 +633,12 @@ export const AgentX = ({ data: input }) => {
   const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
-    const props = { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 2.1 : 1.85, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
-    if (kind === "check") return <svg {...props}><path d="M20 6 9 17l-5-5" /></svg>;
-    if (kind === "warning") return <svg {...props}><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>;
-    if (kind === "copy") return <svg {...props}><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>;
-    if (kind === "copyAll") return <svg {...props}><rect x="8" y="8" width="13" height="13" rx="2.5" /><path d="M4 14V4.5A2.5 2.5 0 0 1 6.5 2H16" /><line x1="12" y1="12.5" x2="17" y2="12.5" /><line x1="12" y1="16.5" x2="17" y2="16.5" /></svg>;
-    return <svg {...props}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>;
+    const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
+    if (kind === "check") return <svg {...props}><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>;
+    if (kind === "warning") return <svg {...props}><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>;
+    if (kind === "copy") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>;
+    if (kind === "copyAll") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /><path d="M5.08 8.33h3.1" /><path d="M5.08 10.43h3.1" /></svg>;
+    return <svg {...props}><path d="M4.92 6.62 3.42 8.13A3.15 3.15 0 1 0 7.87 12.58L9.38 11.08" /><path d="M11.08 9.38 12.58 7.87A3.15 3.15 0 1 0 8.13 3.42L6.62 4.92" /><path d="M6.13 9.87 9.87 6.13" /></svg>;
   };
   const S = {
     wrap: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "6px" },
@@ -647,7 +647,7 @@ export const AgentX = ({ data: input }) => {
       borderRadius: "8px", display: "flex", alignItems: "flex-start", gap: "12px",
       background: isDark ? "#242424" : "#ffffff",
     },
-    title: { fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, paddingTop: "6px", color: ink },
+    title: { display: "flex", alignItems: "center", minHeight: "28px", fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, color: ink },
     chips: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
     chip: (on, singleOpt) => (singleOpt ? {
       display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
@@ -655,24 +655,24 @@ export const AgentX = ({ data: input }) => {
       fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
       textAlign: "left", lineHeight: 1,
     } : {
-      display: "inline-flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      padding: "4px 10px", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
+      display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: "2px",
+      minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
       cursor: "pointer", fontSize: "12px", fontWeight: 500,
       ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
       textAlign: "left", lineHeight: 1.25,
     }),
     deployChip: (on) => ({
       display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      width: "100%", padding: "6px 11px", borderWidth: "1px", borderStyle: "solid",
+      width: "100%", padding: "5px 11px", borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: 500,
       ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
       textAlign: "left", lineHeight: 1.35,
     }),
     chipLabel: { display: "inline-flex", alignItems: "center", gap: "5px", lineHeight: 1.25 },
     staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0 },
-    sub: (on) => ({
+    sub: (on, disabled) => ({
       display: "block", fontSize: "11px", fontWeight: 400, lineHeight: 1.35,
-      color: on ? "#ffffff" : muted,
+      color: on ? "#ffffff" : disabled ? (isDark ? "#9e9e9e" : "#666666") : muted,
     }),
     badge: (kind) => {
       const palette = {
@@ -687,7 +687,7 @@ export const AgentX = ({ data: input }) => {
       }[kind];
       return {
         display: "inline-flex", alignItems: "flex-start", gap: "7px", padding: "4px 9px",
-        borderRadius: "6px", fontSize: "11.5px", fontWeight: 600, lineHeight: 1.35,
+        borderRadius: "6px", fontSize: "12px", fontWeight: 600, lineHeight: 1.35,
         color: palette.fg, background: palette.bg, border: `1px solid ${palette.bd}`,
         dot: palette.dot,
       };
@@ -702,7 +702,7 @@ export const AgentX = ({ data: input }) => {
       flexWrap: "wrap", gap: "8px 12px", padding: "9px 12px",
       background: isDark ? "#242424" : "#ffffff", borderBottom: `1px solid ${border}`,
     },
-    winTokens: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px", flex: "1 1 0%", minWidth: "180px" },
+    winTokens: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px", flex: "1 1 0%", minWidth: 0 },
     winToken: {
       display: "inline-flex", alignItems: "center", minHeight: "26px", padding: "3px 7px", borderRadius: "5px",
       fontSize: "11px", fontWeight: 500, fontFamily: mono, lineHeight: 1, boxSizing: "border-box",
@@ -722,9 +722,9 @@ export const AgentX = ({ data: input }) => {
     }),
     segNum: (on) => ({
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      width: "16px", height: "16px", padding: 0, boxSizing: "border-box",
+      width: "18px", height: "18px", padding: 0, boxSizing: "border-box",
       borderRadius: "4px", flexShrink: 0,
-      fontSize: "10.5px", fontWeight: 700, lineHeight: 1,
+      fontSize: "11px", fontWeight: 700, lineHeight: "18px",
       background: on ? "rgba(0, 0, 0, 0.22)" : isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)",
       color: on ? "#ffffff" : isDark ? muted : "#525252",
     }),
@@ -765,7 +765,7 @@ export const AgentX = ({ data: input }) => {
       boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
       overflowWrap: "anywhere",
     },
-    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "2px" },
+    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" },
   };
 
   const T = (data.hardwareText || {})[hw] || data.source.text || {};
@@ -899,7 +899,7 @@ export const AgentX = ({ data: input }) => {
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
+        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
         <div style={S.chips}>
           {["none", "hicache", "mooncake"].map((t) => {
             const ok = kvSelectable(cell, point, t);
@@ -913,20 +913,20 @@ export const AgentX = ({ data: input }) => {
                 value={t}
                 disabled={!ok}
                 title={ok ? "" : cell.kv.unavailable[t]}
-                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.42 : 0.52, cursor: "not-allowed" }) }}
+                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.68 : 0.72, cursor: "not-allowed" }) }}
                 onClick={() => ok && pick(setKvChoice)(t)}
               >
                 <span style={S.chipLabel}>
                   <span>{KV_LABEL[t]}</span>
                 </span>
-                <span style={S.sub(on)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
+                <span style={S.sub(on, !ok)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
               </button>
             );
           })}
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-router">Router</span>
+        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-router">Router</span>
         <div style={S.chips}>
           {Object.keys(cell.routers).sort().map((r) => {
             const on = router === r;
@@ -953,7 +953,7 @@ export const AgentX = ({ data: input }) => {
       <div style={{ ...S.card, flexDirection: "column", gap: "6px" }} className="sg-agentx-card">
         <div>
           <span style={badgeCss}>
-            <span style={{ width: "6px", height: "6px", marginTop: "4.5px", borderRadius: "999px", background: badgeDot, flexShrink: 0 }} aria-hidden="true" />
+            <span style={{ width: "6px", height: "6px", marginTop: "0.42em", borderRadius: "999px", background: badgeDot, flexShrink: 0 }} aria-hidden="true" />
             <span>{statusText}</span>
           </span>
         </div>
@@ -976,7 +976,7 @@ export const AgentX = ({ data: input }) => {
         )}
         {status === "derived" && (
           <ul style={S.list}>
-            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv].toLowerCase()}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
+            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv]}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
             {router !== cell.submitted && (
               <li>Router: re-rendered with {router === "dynamo" ? "srt-slurm's Dynamo frontend" : "sgl-router"}. Engine flags are unchanged, and only the launcher, routing, and router-specific flags differ.</li>
             )}
@@ -1113,9 +1113,9 @@ export const AgentX = ({ data: input }) => {
                   }}
                 >
                   <span style={S.segNum(isSelected)}>
-                    <span style={{ display: "block", lineHeight: 1, fontWeight: 700, transform: "translateY(1px)" }}>{i + 1}</span>
+                    <span style={{ display: "block", lineHeight: "16px", fontWeight: 700 }}>{i + 1}</span>
                   </span>
-                  <span style={{ transform: "translateY(0.5px)" }}>{t.label}</span>
+                  <span>{t.label}</span>
                 </button>
               );
             })}
