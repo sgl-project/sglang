@@ -10,7 +10,7 @@ from sglang.srt.utils import is_gfx942_supported
 
 _E, _H, _TOPK, _G = 384, 7168, 8, 32
 _KERNELS = {256: "int4_moe_m1_i256", 512: "int4_moe_m1_i512"}
-_SLOTS = 8200 + 16 * 256 + 16
+_SLOTS = 8200 + 16 * 304 + 16
 _CO = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "rocm_kernels",
@@ -155,7 +155,7 @@ def maybe_int4_moe_m1(
         vals[0] = ctypes.c_void_p(x.data_ptr())
         ptrs[0] = ctypes.cast(ctypes.byref(vals[0]), ctypes.c_void_p)
     r = _hip().hipModuleLaunchKernel(
-        fn, 256, 1, 1, 512, 1, 1, 0, ctypes.c_void_p(stream), ptrs, None
+        fn, 304 if inter == 512 else 256, 1, 1, 512, 1, 1, 0, ctypes.c_void_p(stream), ptrs, None
     )
     if r != 0:
         raise RuntimeError(f"hipModuleLaunchKernel failed: {r}")
