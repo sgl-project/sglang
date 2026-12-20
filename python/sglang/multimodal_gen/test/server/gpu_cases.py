@@ -1726,10 +1726,19 @@ if current_platform.is_xpu():
 ONE_GPU_XPU_CASES = _select_xpu_cases(ONE_GPU_XPU_CASE_IDS)
 
 
-# Nested unit/ tests verified to pass on AMD/ROCm as-is (no code change).
-# The CUDA lane runs the whole unit/ tree recursively; AMD enables nested
-# files incrementally as they are vetted, in follow-up PRs. Paths are
-# relative to the unit/ dir.
+# ROCm runs the shared suites (formerly all at the unit/ root), plus
+# individually vetted tests from the remaining directories.
+_SHARED_UNIT_DIRS = (
+    ".",
+    "attention",
+    "disaggregation",
+    "distributed",
+    "loader",
+    "memory",
+    "vla",
+)
+
+
 _AMD_READY_NESTED_UNIT_TESTS = (
     "realtime/test_causal_denoising.py",
     "realtime/test_output_materialization.py",
@@ -1756,15 +1765,18 @@ def _discover_unit_tests() -> list[str]:
         # pytest recurses into the directory: every unit test runs, nested
         # subdirs included, and new files need no registry edit.
         return ["../unit"]
-    # AMD/ROCm keeps the vetted set: the flat files plus the nested tests
-    # verified to pass on ROCm.
-    flat = [f"../unit/{f.name}" for f in unit_dir.glob("test_*.py") if f.is_file()]
+    shared = [
+        f"../unit/{f.relative_to(unit_dir)}"
+        for suite in _SHARED_UNIT_DIRS
+        for f in (unit_dir / suite).glob("test_*.py")
+        if f.is_file()
+    ]
     nested = [
         f"../unit/{rel}"
         for rel in _AMD_READY_NESTED_UNIT_TESTS
         if (unit_dir / rel).is_file()
     ]
-    return sorted(flat + nested)
+    return sorted(shared + nested)
 
 
 FILE_SUITES = {

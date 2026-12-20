@@ -5595,6 +5595,7 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        enable_mis = get_exec().features.enable_mis
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
@@ -5611,11 +5612,17 @@ class Scheduler(
 
             # A forward batch runs one pooling mode, so setwise readout requests
             # (token_indices_to_pool) cannot share a batch with last-token ones.
-            # Admit only the first request's mode; the other stays queued.
+            # Multi-item scoring also requires delimiters on every row. An
+            # aborted request loses its delimiters along with the prompt.
             # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
+                or (
+                    enable_mis
+                    and (req.multi_item_delimiter_indices is not None)
+                    != (adder.can_run_list[0].multi_item_delimiter_indices is not None)
+                )
                 or (req.bidir_prefix_len >= 0 and batch_has_embeds)
                 or (req.input_embeds is not None and batch_has_bidir)
             ):
