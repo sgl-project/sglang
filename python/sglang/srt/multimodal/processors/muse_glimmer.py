@@ -27,6 +27,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
     models = [MuseGlimmerForConditionalGeneration]
+    generates_input_ids_from_raw_prompt = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)

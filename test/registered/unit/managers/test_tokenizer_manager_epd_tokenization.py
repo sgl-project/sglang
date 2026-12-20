@@ -133,7 +133,15 @@ def _run_tokenize(
 
 class TestTokenizerManagerEpdTokenization(CustomTestCase):
     def test_non_epd_skips_redundant_raw_prompt_tokenization(self):
+        """A long image prompt should reach Glimmer without a discarded encode."""
+        from sglang.srt.multimodal.processors.muse_glimmer import (
+            MuseGlimmerMultimodalProcessor,
+        )
+
         tm = _TokenizerManagerStub()
+        tm.mm_processor.generates_input_ids_from_raw_prompt = (
+            MuseGlimmerMultimodalProcessor.generates_input_ids_from_raw_prompt
+        )
         out = _run_tokenize(
             tm,
             language_only=False,
