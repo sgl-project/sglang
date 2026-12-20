@@ -403,7 +403,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
-from sglang.srt.mem_cache.prefill_plan import mamba_prefill_chunk_grid
+from sglang.srt.mem_cache.prefill_plan import prefill_alignment
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
@@ -844,7 +844,9 @@ class Scheduler(
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
-        self.init_mamba_truncation_align()
+        self.truncation_align_size = prefill_alignment(
+            self.tree_cache, self.truncation_align_size
+        )
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
@@ -2196,27 +2198,6 @@ class Scheduler(
         else:
             self.truncation_align_size = math.lcm(
                 self.truncation_align_size, dsa_index_kpool
-            )
-
-    def init_mamba_truncation_align(self):
-        """Under DCP a mamba checkpoint may only be donated where the cached
-        prefix sits on the kernel chunk grid, so a chunk that stops anywhere
-        else costs the request every donation it would have made after that.
-        Without DCP the prefix-relative rule already donates, so leave the
-        existing alignment alone, except where unified memory retires window
-        rows behind the checkpoints (`mamba_prefill_chunk_grid`): there every
-        cut lands on the checkpoint grid. Under deterministic inference with a
-        mamba cache every cut also lands on the kernel chunk grid. Use the LCM
-        to preserve any alignment that is already set."""
-        chunk_size = mamba_prefill_chunk_grid(getattr(self, "tree_cache", None))
-        if chunk_size <= 1:
-            return
-
-        if self.truncation_align_size is None:
-            self.truncation_align_size = chunk_size
-        else:
-            self.truncation_align_size = math.lcm(
-                self.truncation_align_size, chunk_size
             )
 
     def check_truncation_align_fits_chunk(self):
