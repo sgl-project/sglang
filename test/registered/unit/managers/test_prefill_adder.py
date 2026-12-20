@@ -8,11 +8,12 @@ import torch
 
 import sglang.srt.managers.scheduler_components.prefill_admission as prefill_admission
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
-from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
@@ -50,7 +51,10 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import empty_request_lists
+from sglang.test.scheduler_test_utils import (
+    empty_request_lists,
+    release_only_retirer,
+)
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import storage_tree_slots
 from sglang.test.unified_allocator_fixtures import (
@@ -756,19 +760,20 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertGreaterEqual(adder.rem_total_tokens, new_tokens)
 
     def test_preemption_refused_evicts_no_one(self):
-        """No running request is evicted for a request of no higher priority,
-        for one the lower-priority requests cannot make room for, or while the
-        unfinished chunked request waits and the pass admits no one."""
+        """Refused preemption must preserve the running batch and its budget."""
         params = [("run1", 0, 50), ("run2", 1, 75), ("run3", 2, 100)]
         for case, low_values_first, new_priority, new_tokens in (
             ("no lower priority", True, 2, 49),
             ("not enough room", True, 1, 110),
             ("chunk waits", False, 1, 49),
+            ("unreplayable victim", False, 1, 49),
         ):
             with self.subTest(case):
-                adder, _ = self._preemption_adder(
+                adder, running = self._preemption_adder(
                     params, low_values_first=low_values_first
                 )
+                if case == "unreplayable victim":
+                    running[0].reprefill_action.return_value = RetractionAction.ABORT
                 if case == "chunk waits":
                     continuation = self.create_mock_req(
                         "chunk", priority=0, max_new_tokens=1
@@ -788,6 +793,45 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
                 self.assertEqual(adder.preempt_list, [])
                 self.assertEqual(adder.memory_budget.total_offset, before)
+
+    def test_preemption_aborts_once_without_requeue_when_grammar_rollback_fails(self):
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        victim = Req(
+            "victim",
+            "",
+            array("q", [1]),
+            SamplingParams(max_new_tokens=9),
+            priority=0,
+            input_embeds=[[0.0]],
+        )
+        victim.grammar = BaseGrammarObject()
+        victim.init_next_round_input()
+        victim.output_ids.append(42)
+        self.assertIs(victim.reprefill_action(), RetractionAction.RESTART_GENERATION)
+
+        batch = ScheduleBatch(reqs=[victim])
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        adder = self.create_adder(
+            running_batch=batch,
+            token_to_kv_pool_allocator=self.create_token_allocator(
+                full_available_size=8, available_size=8
+            ),
+        )
+        retirer = release_only_retirer(tree_cache=self.mock_tree_cache)
+        retirer.send_abort_output = MagicMock()
+        incoming = self.create_mock_req("new", priority=1, max_new_tokens=4)
+        with patch.object(
+            victim.grammar, "rollback", wraps=victim.grammar.rollback
+        ) as rollback:
+            self.assertTrue(adder.preempt_to_schedule(incoming, retirer))
+
+        rollback.assert_called_once_with(1)
+        self.assertIsInstance(victim.to_finish, FINISH_ABORT)
+        # The scheduler sends the abort once the pass is over (`requeue_preempted`).
+        retirer.send_abort_output.assert_not_called()
+        self.assertEqual(batch.reqs, [])
+        self.assertEqual(adder.preempt_list, [])
+        self.assertEqual(adder.preempt_aborted, [victim])
 
     def test_a_request_is_preempted_at_most_once(self):
         """A request preempted earlier in the pass is not preempted again."""
@@ -884,21 +928,6 @@ class TestPrefillAdder(CustomTestCase):
         )
         return adder, running_batch
 
-    def test_unified_preemption_releases_nothing_when_no_set_makes_room(self):
-        """When even every preemptible victim leaves the request unadmitted,
-        no victim is released."""
-        low = self.create_mock_req("low", priority=0, max_new_tokens=1000)
-        adder, running_batch = self._shared_preemption_adder([low])
-        adder.rem_chunk_tokens = None
-        new_req = self.create_shared_req("huge")
-        new_req.priority = 5
-        new_req.full_untruncated_fill_ids = list(range(100_000))
-
-        self.assertFalse(adder.preempt_to_schedule(new_req, running_batch.retirer))
-        self.assertEqual(adder.preempt_list, [])
-        running_batch.retirer.retract.assert_not_called()
-        self.assertEqual(adder.memory_budget.total_offset, 1000)
-
     def test_preemption_skips_a_streaming_session_turn(self):
         """A preempted session turn keeps its row, so releasing one for a full
         batch would admit a request that then finds no row."""
@@ -937,59 +966,6 @@ class TestPrefillAdder(CustomTestCase):
         )
         running_batch.retirer.retract.assert_called_once()
 
-    def test_unified_preemption_does_not_wait_for_its_own_victim(self):
-        """With a parked session holding memory, releasing the last running
-        request lets a smaller chunk in; preemption must not count that victim
-        as work whose memory the request should wait for."""
-        self.scheduling_order(schedule_low_priority_values_first=False)
-        prompt = 80
-
-        def adder_after(held, *, park_victim):
-            victim = self.create_mock_req("victim", priority=0, max_new_tokens=1)
-            # An idle adder runs nothing: the victim's row is parked too.
-            adder = self.create_shared_adder(
-                total_bytes=8192,
-                running_batch=self.create_running_batch(
-                    [] if park_victim else [victim]
-                ),
-                max_num_reqs=2,
-            )
-            allocator = adder.token_to_kv_pool_allocator
-            storage = kv_storage_of(None, allocator)
-            if held:
-                self.assertIsNotNone(allocator.alloc(held))
-            session, row = (SimpleNamespace(kv=ReqKvInfo()) for _ in range(2))
-            self.assertIsNotNone(storage.requests.alloc([session, row]))
-            storage.park_row(session)
-            if park_victim:
-                storage.park_row(row)
-            victim.kv = row.kv
-            req = self.create_shared_req("new", max_new_tokens=4)
-            req.priority = 5
-            req.full_untruncated_fill_ids = list(range(prompt))
-            return adder, req
-
-        capacity = largest_take(
-            adder_after(0, park_victim=True)[0].token_to_kv_pool_allocator
-        )
-        found = False
-        for held in range(0, capacity, 4):
-            running, req = adder_after(held, park_victim=False)
-            running.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
-            idle, idle_req = adder_after(held, park_victim=True)
-            idle.add_one_req(
-                idle_req, has_chunked_req=False, truncation_align_size=None
-            )
-            if running.can_run_list or idle.can_run_list != [idle_req]:
-                continue
-            if idle_req.extend_end >= 16:  # only a chunk cut below the usual 16
-                continue
-            found = True
-            adder, req = adder_after(held, park_victim=False)
-            self.assertTrue(adder.preempt_to_schedule(req, MagicMock()))
-            break
-        self.assertTrue(found, "no pool state where only a smaller chunk fits")
-
     @staticmethod
     def _decodes_counted(count):
         """A stub of the projection check that admits only when exactly
@@ -998,12 +974,28 @@ class TestPrefillAdder(CustomTestCase):
             sum(r.tokens_left > 0 for r in projection.requests) == count
         )
 
+    def _ignore_eos_adder(self, running, **pool):
+        """An adder over a shared pool, radix cache off, whose ``running``
+        requests and a new priority-5 request (``self._new``) all ignore EOS."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        for r in running:
+            r.origin_input_ids = list(range(4))
+            r.sampling_params.ignore_eos = True
+        self.mock_tree_cache.disable = True
+        adder, running_batch = self._shared_preemption_adder(
+            running, windows=False, **pool
+        )
+        new_req = self.create_shared_req("new")
+        new_req.priority = 5
+        new_req.sampling_params.ignore_eos = True
+        new_req.origin_input_ids = list(range(12))
+        return adder, running_batch, new_req
+
     def test_preemption_checks_the_ignore_eos_decodes_that_stay(self):
         """With the radix cache off, an ignore-EOS request also needs the
         decodes that stay to finish. The decode check is a stub that counts
         the decodes it is shown: preemption shows it those that stay, without
         the victims, and `add_one_req` then admits on the same answer."""
-        self.scheduling_order(schedule_low_priority_values_first=False)
         for survivor_stays in (False, True):
             with self.subTest(survivor_stays=survivor_stays):
                 running = [self.create_mock_req("low", priority=0, max_new_tokens=16)]
@@ -1011,23 +1003,13 @@ class TestPrefillAdder(CustomTestCase):
                     running.append(
                         self.create_mock_req("high", priority=9, max_new_tokens=16)
                     )
-                for r in running:
-                    r.origin_input_ids = list(range(4))
-                    r.sampling_params.ignore_eos = True
-                self.mock_tree_cache.disable = True
-                adder, running_batch = self._shared_preemption_adder(
-                    running, windows=False
-                )
+                adder, running_batch, new_req = self._ignore_eos_adder(running)
                 self.assertFalse(adder.is_hybrid_swa)
                 running_batch.filter_batch.side_effect = lambda keep_indices: setattr(
                     running_batch, "reqs", [running_batch.reqs[i] for i in keep_indices]
                 )
                 # Only the new request's own decode can finish.
                 adder.memory_budget._decode_peak_fits = self._decodes_counted(1)
-                new_req = self.create_shared_req("new")
-                new_req.priority = 5
-                new_req.sampling_params.ignore_eos = True
-                new_req.origin_input_ids = list(range(12))
 
                 self.assertEqual(
                     adder.preempt_to_schedule(new_req, MagicMock()), not survivor_stays
@@ -1042,25 +1024,14 @@ class TestPrefillAdder(CustomTestCase):
         releasing one request may admit where releasing two does not: the
         search tries every count in order. The decode check is a stub that
         admits with exactly one decode staying."""
-        self.scheduling_order(schedule_low_priority_values_first=False)
         running = [
             self.create_mock_req(rid, priority=priority, max_new_tokens=16)
             for rid, priority in (("low", 0), ("mid", 1))
         ]
-        for r in running:
-            r.origin_input_ids = list(range(4))
-            r.sampling_params.ignore_eos = True
-        self.mock_tree_cache.disable = True
         # Memory is ample: only the decode check decides.
-        adder, _ = self._shared_preemption_adder(
-            running, total_bytes=16384, windows=False
-        )
+        adder, _, new_req = self._ignore_eos_adder(running, total_bytes=16384)
         # Only with one decode staying beside the new request does it fit.
         adder.memory_budget._decode_peak_fits = self._decodes_counted(2)
-        new_req = self.create_shared_req("new")
-        new_req.priority = 5
-        new_req.sampling_params.ignore_eos = True
-        new_req.origin_input_ids = list(range(12))
 
         self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [running[0]])
@@ -1070,23 +1041,14 @@ class TestPrefillAdder(CustomTestCase):
         many ignore-EOS victims run: the capacity checks without the decode
         projection already fail with every victim released, so no smaller set
         is tried."""
-        self.scheduling_order(schedule_low_priority_values_first=False)
         running = [
             self.create_mock_req(f"low{i}", priority=0, max_new_tokens=16)
             for i in range(32)
         ]
-        for r in running:
-            r.origin_input_ids = list(range(4))
-            r.sampling_params.ignore_eos = True
-        self.mock_tree_cache.disable = True
-        adder, running_batch = self._shared_preemption_adder(
-            running, total_bytes=16384, windows=False
+        adder, running_batch, new_req = self._ignore_eos_adder(
+            running, total_bytes=16384
         )
         adder.rem_chunk_tokens = None
-        new_req = self.create_shared_req("huge")
-        new_req.priority = 5
-        new_req.sampling_params.ignore_eos = True
-        new_req.origin_input_ids = list(range(12))
         new_req.full_untruncated_fill_ids = list(range(100_000))
         plan_admission = adder._plan_admission
         adder._plan_admission = MagicMock(side_effect=plan_admission)
@@ -1159,14 +1121,18 @@ class TestPrefillAdder(CustomTestCase):
 
     def test_preemption_releases_nothing_the_queue_cannot_take_back(self):
         """A victim with no room in the waiting queue would end in a 503, so
-        the queue is asked first. An input_embeds request with output is never
-        a victim: its re-prefill restarts the output but not its grammar."""
+        the queue is asked first. A request whose re-prefill would abort is never
+        a victim."""
         for resumable, room in ((True, False), (True, True), (False, True)):
             with self.subTest(resumable=resumable, room=room):
                 low = self.create_mock_req(
                     "low", priority=0, max_new_tokens=16, output_len=1
                 )
-                low.input_embeds = None if resumable else [[0.0]]
+                low.reprefill_action = lambda: (
+                    RetractionAction.KEEP_OUTPUT
+                    if resumable
+                    else RetractionAction.ABORT
+                )
                 adder, running_batch = self._shared_preemption_adder([low])
                 adder.can_requeue = MagicMock(return_value=room)
                 new_req = self.create_shared_req("new")

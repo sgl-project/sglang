@@ -1,12 +1,16 @@
 import base64
 import functools
+import importlib.util
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import Any, Callable, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 
 @functools.lru_cache(maxsize=1)
@@ -924,6 +928,10 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    # PP PD prefill (Mooncake): use local results when every request's decode is
+    # known before admission to pull the last prefill stage and needs no ring data.
+    # Other micro-batches keep the output ring. Set to 0 as a kill switch.
+    SGLANG_ENABLE_PP_PD_LOCAL_RESULT = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -1945,6 +1953,12 @@ class Envs:
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # HYV4 iHC backend policy: hpc | triton | mode (hpc for prefill, Triton/Torch
+    # for decode) | batch (Triton pre below the T threshold, hpc otherwise).
+    SGLANG_HY4_IHC_DECODE_POLICY = EnvStr("hpc")
+    # Token count at which the batch policy switches standalone pre to hpc.
+    # Measured H200 D=6144 crossover with 156 cycled weight matrices: ~130.
+    SGLANG_HY4_IHC_PRE_T_THRESHOLD = EnvInt(128)
 
     # ===================================================================
     # Logits and log-probability processing
@@ -3025,12 +3039,15 @@ class Envs:
     # that depth up, the queue takes only requests whose media it admitted in
     # the last minute (a video's sibling prompts), so its top slots go to media
     # already in progress. New media turned away there gets a 429, counted as
-    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue still
-    # answers 503. 0 keeps per-request admission.
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue
+    # answers 503 by default. 0 keeps per-request admission.
     SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
     # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
     # stage queue shares (8192 by default).
     SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
+    # Rust frontend: report a full MM queue (including exhausted MM offload
+    # permits) as load shedding, without changing admission or other stages.
+    SGLANG_MM_QUEUE_FULL_SHED = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon
@@ -3245,6 +3262,64 @@ def redirect_third_party_caches():
     """
     for key, value in third_party_cache_defaults().items():
         os.environ.setdefault(key, value)
+
+
+# Arbitrary bound; `ptxas --version` returns in milliseconds.
+_PTXAS_PROBE_TIMEOUT_S = 5
+
+
+def _ptxas_release(ptxas: str) -> Optional[Tuple[int, int]]:
+    try:
+        out = subprocess.run(
+            [ptxas, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=_PTXAS_PROBE_TIMEOUT_S,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"release (\d+)\.(\d+)", out)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def keep_triton_blackwell_ptxas():
+    """Keep Triton's bundled Blackwell ptxas over an older CUDA release on PATH.
+
+    Importing FlashInfer points TRITON_PTXAS_BLACKWELL_PATH at any CUDA >= 13
+    ptxas on PATH, even one older than Triton's own, and ptxas 13.0 fuses
+    f32x2 mul/add into FFMA2 despite --fmad=false. Must run before FlashInfer
+    is imported; it cannot undo a choice FlashInfer already made. Sets the
+    variable only when both releases are identified and the bundled one is
+    strictly newer; an explicit setting is left as is.
+    """
+    # not a knob: Triton owns this variable; sglang only fills in a default.
+    if "TRITON_PTXAS_BLACKWELL_PATH" in os.environ:
+        return
+    try:
+        triton_spec = importlib.util.find_spec("triton")
+    except ValueError:
+        return
+    path_ptxas = shutil.which("ptxas")
+    if triton_spec is None or triton_spec.origin is None or path_ptxas is None:
+        return
+    bundled = os.path.join(
+        os.path.dirname(triton_spec.origin),
+        "backends",
+        "nvidia",
+        "bin",
+        "ptxas-blackwell",
+    )
+    if not os.path.isfile(bundled):
+        return
+    bundled_release = _ptxas_release(bundled)
+    if bundled_release is None:
+        return
+    path_release = _ptxas_release(path_ptxas)
+    if path_release is not None and bundled_release > path_release:
+        os.environ["TRITON_PTXAS_BLACKWELL_PATH"] = bundled
 
 
 _handle_deprecated_envs()

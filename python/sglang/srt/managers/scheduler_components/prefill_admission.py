@@ -44,7 +44,6 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -62,12 +61,11 @@ import msgspec
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
+    retract_victim,
     split_cached_prefix_by_tier,
-    unresumable_abort_message,
 )
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
@@ -210,9 +208,7 @@ def preemptible(running_req: Req) -> bool:
         and running_req.beam_group is None
         # The session keeps a preempted turn's row and KV, so it frees no row.
         and not (running_req.session is not None and running_req.session.streaming)
-        # A re-prefill restarts input_embeds generation from the prompt but keeps
-        # its grammar state and output logprobs, so not once it has output.
-        and (running_req.input_embeds is None or not running_req.output_ids)
+        and running_req.reprefill_action() is not RetractionAction.ABORT
     )
 
 
@@ -737,30 +733,31 @@ class PrefillAdder:
             raw_extend_input_len, prefix_tokens=prefix_len
         )
 
-        self.memory_budget.reserve(
-            0 if reuses_kv else extend_input_len,
-            max_new_tokens,
-            # reserve() already charges one page; add the remaining shard pages.
-            extra_tokens=(
-                request_slot_reserve
-                + self.per_req_token_overhead
-                - self.logical_page_size
-            ),
-            # Debit only working/tracking state that still awaits allocation.
-            state_slots=state_slots,
-            request_rows=request_rows,
-            chunk_limit=self.rem_chunk_tokens,
-            is_chunked_continuation=is_chunked_continuation,
-            unfinished_input_len=unfinished_input_len,
-            deferred_max_new_tokens=deferred_max_new_tokens,
-            # Committed as admission priced it: at its chosen limit, with the
-            # prefix before the chunk cached (``prefix_len`` by default).
-            admitted_chunk_limit=admitted_chunk_limit,
-            cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
-            credited_window_tokens=credited_window_tokens,
-            commit_unfinished=commit_unfinished,
-            raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
-        )
+        if not reuses_kv or self.memory_budget.prices_by_demand:
+            self.memory_budget.reserve(
+                0 if reuses_kv else extend_input_len,
+                max_new_tokens,
+                # reserve() already charges one page, add the remaining shard pages.
+                extra_tokens=(
+                    request_slot_reserve
+                    + self.per_req_token_overhead
+                    - self.logical_page_size
+                ),
+                # Debit only working/tracking state that still awaits allocation.
+                state_slots=state_slots,
+                request_rows=request_rows,
+                chunk_limit=self.rem_chunk_tokens,
+                is_chunked_continuation=is_chunked_continuation,
+                unfinished_input_len=unfinished_input_len,
+                deferred_max_new_tokens=deferred_max_new_tokens,
+                # Committed as admission priced it: at its chosen limit, with the
+                # prefix before the chunk cached (``prefix_len`` by default).
+                admitted_chunk_limit=admitted_chunk_limit,
+                cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
+                credited_window_tokens=credited_window_tokens,
+                commit_unfinished=commit_unfinished,
+                raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
+            )
         self.rem_input_tokens -= compute_charge
 
         if self.dllm_config is not None:
@@ -847,23 +844,33 @@ class PrefillAdder:
     ) -> int:
         if self.memory_budget.prices_by_demand:
             return self._get_dllm_remain_tokens_by_demand(req, reuses_kv=reuses_kv)
+        if reuses_kv or not self.dllm_config.requires_separate_context_encoding:
+            # A fixed-width denoise row cannot be truncated. A revisit only
+            # consumes compute, even when no fresh KV pages are available.
+            if self.rem_dllm_tokens < self.dllm_block_size:
+                return 0
+            if not reuses_kv:
+                need = self.ceil_paged_tokens(self.dllm_block_size)
+                if int(self.cur_rem_tokens) < need:
+                    return 0
+                if (
+                    self.is_hybrid_swa
+                    and int(self.memory_budget.remaining_window_tokens) < need
+                ):
+                    return 0
+            return self.dllm_block_size
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
-        if not (
-            self.dllm_config.requires_separate_context_encoding
-            and req is not None
-            and req.is_dllm_prefill()
-        ):
+        if req is None or not req.is_dllm_prefill():
             _rem_tokens = min(_rem_tokens, self.dllm_block_size)
         if _rem_tokens <= 0:
             _rem_tokens = self.rem_dllm_tokens
 
-        if self.dllm_config.requires_separate_context_encoding:
-            _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
-            if self.is_hybrid_swa:
-                _rem_tokens = min(
-                    _rem_tokens,
-                    int(self.memory_budget.remaining_window_tokens) - self.page_size,
-                )
+        _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
+        if self.is_hybrid_swa:
+            _rem_tokens = min(
+                _rem_tokens,
+                int(self.memory_budget.remaining_window_tokens) - self.page_size,
+            )
         return _rem_tokens
 
     def _get_dllm_remain_tokens_by_demand(
@@ -914,9 +921,9 @@ class PrefillAdder:
             trunc_len = min(limit, remaining)
         else:
             trunc_len = (
-                min(self.rem_dllm_tokens, self.dllm_block_size)
-                // self.page_size
-                * self.page_size
+                self.dllm_block_size
+                if self.rem_dllm_tokens >= self.dllm_block_size
+                else 0
             )
 
         return trunc_len
@@ -958,19 +965,15 @@ class PrefillAdder:
         assert self.dllm_config is not None
         # A retained incomplete block runs on the rows it holds (the extend
         # allocation reuses them), so it is priced and charged no new rows.
-        reuses_kv = (
-            bool(req.dllm_incomplete_ids)
-            and req.kv.holds_kv
-            and self.memory_budget.prices_by_demand
-        )
+        reuses_kv = bool(req.dllm_incomplete_ids) and req.kv.holds_kv
         if (
             self.memory_budget.prices_by_demand
             and self.tree_cache.supports_swa()
             and not self.tree_cache.supports_prefix_sharing()
         ):
             # The extend retires the window rows behind its prefix before it
-            # allocates (`ScheduleBatch.maybe_evict_swa`, dLLM runs without
-            # overlap); retire them first, so the block is priced on what it holds.
+            # allocates (`ScheduleBatch.maybe_evict_swa`). Retire them first,
+            # so the block is priced on what it holds.
             retire_window(req, req.prefix_len, self.tree_cache)
         _rem_tokens = self._get_dllm_remain_tokens(req, reuses_kv=reuses_kv)
 
@@ -979,7 +982,11 @@ class PrefillAdder:
 
         # Truncate input length to available tokens and update request metadata
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        if (
+        if req.dllm_incomplete_ids:
+            # An overlapped mixed block may still have trailing synthetic
+            # masks in fill_ids. Its retained KV covers just the current row.
+            cand_extend_input_len = len(req.dllm_incomplete_ids)
+        elif (
             self.dllm_config.requires_separate_context_encoding
             and req.is_dllm_prefill()
         ):
@@ -1029,7 +1036,10 @@ class PrefillAdder:
             reuses_kv=reuses_kv,
         )
 
-        if self.memory_budget.prices_by_demand:
+        if (
+            self.memory_budget.prices_by_demand
+            or not self.dllm_config.requires_separate_context_encoding
+        ):
             # Only compute stops the pass: each next request prices its own
             # demand, and a retained block takes no fresh rows.
             exhausted = self.rem_dllm_tokens <= 0
@@ -1359,9 +1369,8 @@ class PrefillAdder:
         return requests
 
     def _prefill_delayer_allows(self, *, leaving: int = 0) -> bool:
-        """Ask the prefill delayer, if any, to let this pass prefill, as it
-        stands once ``leaving`` running requests are preempted. The first
-        answer of a pass holds for the rest of it."""
+        """Ask the prefill delayer to let this pass prefill, once ``leaving``
+        running requests are preempted; its first answer holds for the pass."""
         delayer = self.prefill_delayer_single_pass
         return delayer is None or delayer.negotiate_should_allow_prefill(
             local_prefillable=True,
@@ -1585,11 +1594,10 @@ class PrefillAdder:
         recompute: bool = False,
         held_locks: Optional[ExitStack] = None,
     ) -> _PrefillPlan | _Refused:
-        """What `add_one_req` runs for ``req``, chosen without committing
-        anything. Preemption asks this same check while it credits the
-        requests it would release (`_as_if_released`). With ``recompute``,
-        the plan leaves the host hit out, as when no load-back runs; with
-        ``held_locks``, the prefix stays pinned there once it returns."""
+        """What `add_one_req` runs for ``req``, chosen without committing; also
+        asked while preemption credits a release (`_as_if_released`). With
+        ``recompute`` the host hit is left out; ``held_locks`` keeps the prefix
+        pinned after return."""
         if self._at_prefill_request_limit():
             return _Refused(AddReqResult.OTHER)
 
@@ -1985,11 +1993,9 @@ class PrefillAdder:
         leaving_decode_tokens: Optional[float] = None,
     ):
         """Answer admission questions as if the running ``leaving`` requests
-        had been released: the budget gives back what releasing them frees
-        (`ChainPrefillBudget.released_by`), and the decode projection leaves
-        their decodes out. A caller that grows ``leaving`` one request at a
-        time passes the ``release`` and ``leaving_decode_tokens`` it has
-        totalled, so that no check reads ``leaving`` again."""
+        were released: the budget gives back what they free and the decode
+        projection drops their decodes. A caller growing ``leaving`` one at a
+        time passes the totals it keeps (``release``, ``leaving_decode_tokens``)."""
         budget = self.memory_budget
         if release is None:
             release = budget.released_by(leaving)
@@ -2066,9 +2072,8 @@ class PrefillAdder:
         min_victims: int = 0,
     ) -> bool:
         """Release the fewest leading ``candidates``, at least ``min_victims``,
-        after which admission takes ``req`` in this pass; nothing when all of
-        them do not do it, or when the queue or the prefill delayer would turn
-        the swap down."""
+        that let admission take ``req`` in this pass; none when all of them do
+        not, or the queue or the prefill delayer would turn the swap down."""
         if req.needs_host_load_back() and not self._recomputes_without_load(req):
             return False
         with self._pinned_match(req):
@@ -2091,12 +2096,11 @@ class PrefillAdder:
         return True
 
     def _recomputes_without_load(self, req: Req) -> bool:
-        """Whether ``req`` can run from the prefix it matched on the device
-        when its host hit does not load back, which a preemption for it relies
-        on (`add_one_req`). Not when state or window rows of that prefix are
-        on the host: without the load the prefix is not whole. Not when only
-        the load itself tells whether it runs: one that does not keeps its
-        staging for a later pass, leaving the request queued."""
+        """Whether ``req`` can run from its device prefix when its host hit does
+        not load back, as a preemption for it relies on. Not when state or
+        window rows of the prefix are on the host (the prefix is not whole), nor
+        when only the load tells whether it runs (a failed one keeps its staging
+        for a later pass)."""
         if req.mamba_host_hit_length > 0 or any(req.window_host_hit_lengths.values()):
             return False
         return not (
@@ -2189,9 +2193,8 @@ class PrefillAdder:
         incremental: bool,
     ) -> Optional[Tuple[int, tuple]]:
         """The first of ``counts`` leading candidates whose release admits
-        ``req``, with its plans. With ``incremental``, each trial adds the one
-        candidate it releases to the totals of the last, instead of totalling
-        the release and the decodes that leave again."""
+        ``req``, with its plans. ``incremental`` adds one candidate to the last
+        trial's totals instead of totalling the release again."""
         leaving: set = set()
         release = RunningRelease()
         leaving_tokens = 0.0
@@ -2215,9 +2218,8 @@ class PrefillAdder:
         return None
 
     def _plans_with_or_without_load(self, req: Req, **plan_args) -> Optional[tuple]:
-        """Admission's plan for ``req`` and the recompute `add_one_req` falls
-        back to when its host hit does not load back (None without one); None
-        unless admission takes both."""
+        """Admission's plan for ``req`` and its recompute fallback (None without
+        a host hit); None unless admission takes both."""
         plan = self._plan_admission(req, **plan_args)
         if isinstance(plan, _Refused):
             return None
@@ -2231,34 +2233,26 @@ class PrefillAdder:
     def _release_victims(
         self, victims: Sequence[Req], request_retirer: RequestRetirer
     ) -> None:
-        """Release ``victims`` from the running batch for immediate reuse. One
-        whose release finds no way to resume it is aborted (`preempt_aborted`),
-        as `retract_all` does."""
+        """Release ``victims`` from the running batch for immediate reuse; one
+        that cannot resume is aborted (`preempt_aborted`), as `retract_all` does."""
         batch = self.running_batch
         self.memory_budget.release_running(victims)
         victims = set(victims)
         keep_indices = []
+        refused = []
         release_counter = 0
         for i, running_req in enumerate(batch.reqs):
             if running_req not in victims:
                 keep_indices.append(i)
                 continue
             release_counter += 1
-            if request_retirer.retract(
+            if retract_victim(
                 running_req,
+                request_retirer=request_retirer,
                 evict_for_req_count=len(batch.reqs) - release_counter,
-                offload_kv=True,
             ):
                 self.preempt_list.append(running_req)
             else:
-                running_req.request_finish(
-                    FINISH_ABORT(
-                        unresumable_abort_message(
-                            is_bidir=running_req.bidir_prefix_len >= 0
-                        ),
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                )
                 self.preempt_aborted.append(running_req)
         batch.filter_batch(keep_indices=keep_indices)
         self._running_decode_tokens = None

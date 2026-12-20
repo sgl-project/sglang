@@ -76,6 +76,34 @@ class _PassSeen(Exception):
     pass
 
 
+class _DemandAdder(PrefillAdder):
+    """A demand-priced adder that never plans: a test overrides the step it
+    watches. By default every preemption is granted and admits."""
+
+    preempts_by_demand = True
+    memory_budget = SimpleNamespace(has_state_slots=False)
+
+    def __init__(self, *args, **__):
+        self.running_batch = args[3] if len(args) > 3 else None
+        self.can_run_list = self.counted_reqs = []
+        self.chunked_req_waits = False
+        self.preempt_list = []
+        self.preempt_aborted = []
+
+    def budget_state(self):
+        return AddReqResult.CONTINUE
+
+    def preempt_before_matching(self, req, request_retirer):
+        return True
+
+    def preempt_after_matching(self, req, request_retirer, **_):
+        return True
+
+    def add_one_req(self, req, **_):
+        self.can_run_list.append(req)
+        return AddReqResult.CONTINUE
+
+
 def _seat_by_rows(s, free_rows):
     """Let the row gate of ``s`` seat requests on ``free_rows()`` free rows
     and the rows they already hold, with no microbatch limit."""
@@ -274,22 +302,7 @@ class TestRunningReqsHooks(CustomTestCase):
         asked = []
         rows = {"free": 0}
 
-        class _Adder(PrefillAdder):
-            preempts_by_demand = True
-            memory_budget = SimpleNamespace(has_state_slots=False)
-
-            def __init__(self, *_, **__):
-                self.can_run_list = self.counted_reqs = []
-                self.chunked_req_waits = False
-                self.preempt_list = []
-                self.preempt_aborted = []
-
-            def budget_state(self):
-                return AddReqResult.CONTINUE
-
-            def preempt_before_matching(self, req, request_retirer):
-                return True
-
+        class _Adder(_DemandAdder):
             def preempt_after_matching(self, req, request_retirer, *, min_victims, **_):
                 asked.append(min_victims)
                 if len(asked) == 2:
@@ -297,10 +310,6 @@ class TestRunningReqsHooks(CustomTestCase):
                 # The release frees a row more than the request takes.
                 rows["free"] = 2
                 return True
-
-            def add_one_req(self, req, **_):
-                self.can_run_list.append(req)
-                return AddReqResult.CONTINUE
 
         s = _scheduler()
         _prepare_preempting_pass(s, _Adder, [_waiting_req(), _waiting_req()])
@@ -320,22 +329,7 @@ class TestRunningReqsHooks(CustomTestCase):
             with self.subTest(parked=parked):
                 asked = []
 
-                class _Adder(PrefillAdder):
-                    preempts_by_demand = True
-                    memory_budget = SimpleNamespace(has_state_slots=False)
-
-                    def __init__(self, *_, **__):
-                        self.can_run_list = self.counted_reqs = []
-                        self.chunked_req_waits = False
-                        self.preempt_list = []
-                        self.preempt_aborted = []
-
-                    def budget_state(self):
-                        return AddReqResult.CONTINUE
-
-                    def preempt_before_matching(self, req, request_retirer):
-                        return True
-
+                class _Adder(_DemandAdder):
                     def preempt_after_matching(
                         self, req, request_retirer, *, min_victims, **_
                     ):
@@ -377,20 +371,12 @@ class TestRunningReqsHooks(CustomTestCase):
         waiting = _waiting_req()
         seen = []
 
-        class _Adder(PrefillAdder):
+        class _Adder(_DemandAdder):
+            preempts_by_demand = False
             memory_budget = SimpleNamespace(
                 prices_by_demand=False, has_state_slots=False
             )
-
-            def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
-                self.running_batch = batch
-                self.can_run_list = self.counted_reqs = []
-                self.chunked_req_waits = False
-                self.preempt_list = []
-                self.preempt_aborted = []
-
-            def budget_state(self):
-                return AddReqResult.CONTINUE
+            preempt_before_matching = PrefillAdder.preempt_before_matching
 
             def preempt_to_schedule(self, req, request_retirer, **kwargs):
                 seen.append(("preempt", req.init_next_round_input.called, kwargs))
@@ -426,23 +412,8 @@ class TestRunningReqsHooks(CustomTestCase):
         free_slots = [0]
         events = []
 
-        class _Adder(PrefillAdder):
-            preempts_by_demand = True
-            memory_budget = SimpleNamespace(has_state_slots=False)
+        class _Adder(_DemandAdder):
             new_chunked_req = None
-
-            def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
-                self.running_batch = batch
-                self.can_run_list = self.counted_reqs = []
-                self.chunked_req_waits = False
-                self.preempt_list = []
-                self.preempt_aborted = []
-
-            def budget_state(self):
-                return AddReqResult.CONTINUE
-
-            def preempt_before_matching(self, req, request_retirer):
-                return True
 
             def preempt_after_matching(self, req, request_retirer, **_):
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
@@ -496,22 +467,7 @@ class TestRunningReqsHooks(CustomTestCase):
         first, second = _waiting_req(), _waiting_req()
         asked = []
 
-        class _Adder(PrefillAdder):
-            preempts_by_demand = True
-            memory_budget = SimpleNamespace(has_state_slots=False)
-
-            def __init__(self, *_, **__):
-                self.can_run_list = self.counted_reqs = []
-                self.chunked_req_waits = False
-                self.preempt_list = []
-                self.preempt_aborted = []
-
-            def budget_state(self):
-                return AddReqResult.CONTINUE
-
-            def preempt_before_matching(self, req, request_retirer):
-                return True
-
+        class _Adder(_DemandAdder):
             def preempt_after_matching(self, req, request_retirer, *, min_victims, **_):
                 asked.append((req, min_victims))
                 return False
@@ -604,19 +560,7 @@ class TestRunningReqsHooks(CustomTestCase):
         preemption is asked to release no one for a row."""
         asked = []
 
-        class _Adder(PrefillAdder):
-            preempts_by_demand = True
-            memory_budget = SimpleNamespace(has_state_slots=False)
-
-            def __init__(self, *_, **__):
-                self.can_run_list = self.counted_reqs = []
-                self.chunked_req_waits = False
-                self.preempt_list = []
-                self.preempt_aborted = []
-
-            def budget_state(self):
-                return AddReqResult.CONTINUE
-
+        class _Adder(_DemandAdder):
             def preempt_before_matching(self, req, request_retirer):
                 asked.append("full")
                 return True
@@ -626,10 +570,6 @@ class TestRunningReqsHooks(CustomTestCase):
                 if len(self.can_run_list) == 1:
                     raise _PassSeen
                 return True
-
-            def add_one_req(self, req, **_):
-                self.can_run_list.append(req)
-                return AddReqResult.CONTINUE
 
         override = get_context().override_server_args(pp_max_micro_batch_size=64)
         override.install()
@@ -661,25 +601,7 @@ class TestRunningReqsHooks(CustomTestCase):
         move(running_batch.reqs, s.running_reqs)
         waiting = _waiting_req()
 
-        class _Adder(PrefillAdder):
-            def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
-                self.memory_budget = SimpleNamespace(has_state_slots=False)
-                self.running_batch = batch
-                self.can_run_list = []
-                self.preempt_list = []
-                self.preempt_aborted = []
-                self.chunked_req_waits = False
-                self.counted_reqs = []
-
-            preempts_by_demand = True
-            memory_budget = SimpleNamespace(has_state_slots=False)
-
-            def budget_state(self):
-                return AddReqResult.CONTINUE
-
-            def preempt_before_matching(self, req, request_retirer):
-                return True
-
+        class _Adder(_DemandAdder):
             def preempt_after_matching(self, req, request_retirer, **_):
                 req.init_next_round_input.assert_called_once()
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
@@ -752,7 +674,7 @@ class TestRequeuePreempted(CustomTestCase):
             SimpleNamespace(preempt_list=[resumed], preempt_aborted=[lost])
         )
 
-        s._add_request_to_queue.assert_called_once_with(resumed)
+        s._add_request_to_queue.assert_called_once_with(resumed, is_retracted=True)
         collector.increment_retraction_aborts.assert_called_once_with(1)
         s.request_retirer.abort_retracted.assert_called_once_with(
             lost, reason=lost.to_finish
@@ -833,35 +755,31 @@ class TestRequeuePreempted(CustomTestCase):
         self.assertEqual(answers, {(False, True), (True, False), (True, True)})
         self.assertTrue(twin_lost)
 
-    def test_a_dllm_pass_that_admits_nothing_still_requeues(self):
-        """Preempted requests are released already, so a pass that admits no one
-        must still queue them."""
-        adder = SimpleNamespace(can_run_list=[])
-        s = MagicMock(enable_priority_preemption=True)
-        s._should_skip_prefill.return_value = False
-        s._create_dllm_prefill_adder.return_value = adder
-
-        batch = SchedulerDllmMixin.get_new_batch_dllm(s, ScheduleBatch(reqs=[]), [])
-
-        self.assertIsNone(batch)
-        s._update_state_for_batch.assert_called_once_with(adder)
-
     def test_a_dllm_pass_requeues_once_its_batch_holds_its_memory(self):
-        """As the causal pass: queueing a preempted request may start a
-        prefetch, so it follows the batch's own allocation."""
-        adder = SimpleNamespace(can_run_list=[SimpleNamespace(time_stats=Mock())])
-        s = MagicMock(enable_priority_preemption=True)
-        s._should_skip_prefill.return_value = False
-        s._create_dllm_prefill_adder.return_value = adder
+        """Preempted requests are released already, so even a pass that admits
+        no one queues them; queueing may start a prefetch, so it follows the
+        batch's own allocation."""
+        for can_run in ([], [SimpleNamespace(time_stats=Mock())]):
+            with self.subTest(admitted=len(can_run)):
+                adder = SimpleNamespace(can_run_list=can_run)
+                s = MagicMock(enable_priority_preemption=True)
+                s._should_skip_prefill.return_value = False
+                s._create_dllm_prefill_adder.return_value = adder
 
-        batch = SchedulerDllmMixin.get_new_batch_dllm(s, ScheduleBatch(reqs=[]), [])
+                batch = SchedulerDllmMixin.get_new_batch_dllm(
+                    s, ScheduleBatch(reqs=[]), []
+                )
 
-        self.assertIs(batch, s._create_dllm_batch.return_value)
-        calls = [name for name, _, _ in s.mock_calls]
-        self.assertLess(
-            calls.index("_create_dllm_batch"), calls.index("_update_state_for_batch")
-        )
-        s._update_state_for_batch.assert_called_once_with(adder)
+                s._update_state_for_batch.assert_called_once_with(adder)
+                if not can_run:
+                    self.assertIsNone(batch)
+                    continue
+                self.assertIs(batch, s._create_dllm_batch.return_value)
+                calls = [name for name, _, _ in s.mock_calls]
+                self.assertLess(
+                    calls.index("_create_dllm_batch"),
+                    calls.index("_update_state_for_batch"),
+                )
 
 
 class TestPriorityPreemptionUnderUnifiedMemory(CustomTestCase):
@@ -879,18 +797,17 @@ class TestPriorityPreemptionUnderUnifiedMemory(CustomTestCase):
         Scheduler.init_priority_preemption(s)
         return s.enable_priority_preemption
 
-    def test_on_with_unified_memory(self):
-        self.assertTrue(self._preemption(enable_unified_memory=True))
-
-    def test_on_without_it(self):
-        self.assertTrue(self._preemption(enable_unified_memory=False))
-
-    def test_off_when_disabled_with_unified_memory(self):
-        self.assertFalse(
-            self._preemption(
-                enable_unified_memory=True, disable_priority_preemption=True
-            )
-        )
+    def test_follows_priority_scheduling_unless_disabled(self):
+        for fields, expected in (
+            (dict(enable_unified_memory=True), True),
+            (dict(enable_unified_memory=False), True),
+            (
+                dict(enable_unified_memory=True, disable_priority_preemption=True),
+                False,
+            ),
+        ):
+            with self.subTest(**fields):
+                self.assertEqual(self._preemption(**fields), expected)
 
 
 if __name__ == "__main__":
