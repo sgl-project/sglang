@@ -73,11 +73,15 @@ def _resolve_grid_thw_list(
 
 
 def _is_fa3_available() -> bool:
-    if importlib.util.find_spec("sgl_fa3") is not None:
-        return True
-    if not envs.SGLANG_USE_SGL_FA3_KERNEL.get():
-        return importlib.util.find_spec("kernels") is not None
-    return False
+    if envs.SGLANG_USE_SGL_FA3_KERNEL.get():
+        return importlib.util.find_spec("sgl_fa3") is not None
+    try:
+        from sglang.kernels.ops.attention.flash_attention_v3 import _load_fa3_kernels
+
+        _load_fa3_kernels()
+    except Exception:
+        return False
+    return True
 
 
 def _is_fa4_available() -> bool:
@@ -90,8 +94,12 @@ def _is_fa4_available() -> bool:
     return is_flash_attention_v4_available()
 
 
-def _fallback_cuda_backend(head_dim: int) -> str:
-    return "fa2" if head_dim % 8 == 0 and head_dim <= 256 else "triton_attn"
+def _use_sm103_eager_triton(backend: str) -> bool:
+    return backend == "fa4" and is_cuda() and get_device_capability() == (10, 3)
+
+
+def _is_cuda_graph_capturing(x: torch.Tensor) -> bool:
+    return x.is_cuda and torch.cuda.is_current_stream_capturing()
 
 
 def _resolve_attention_backend(
@@ -102,8 +110,9 @@ def _resolve_attention_backend(
     Returns ``(backend, auto_incumbent, use_sm103_eager_triton)``:
     - ``backend == "auto"`` enables :class:`VisionAutoAttention` with
       ``auto_incumbent`` as its baseline.
-    - ``use_sm103_eager_triton`` keeps Triton on small eager SM103 batches
-      while FA4 handles large batches and CUDA-graph replay.
+    - ``use_sm103_eager_triton`` keeps Triton on small eager SM103 forwards
+      (including ViT CUDA-graph eager misses) while FA4 handles large batches
+      and CUDA-graph capture/replay.
     """
     override_backend = (
         get_mm().mm_attention_backend
@@ -112,18 +121,12 @@ def _resolve_attention_backend(
     )
     incumbent = _default_backend(None, head_size=head_dim)
     if incumbent == "fa3" and is_cuda() and not _is_fa3_available():
-        incumbent = _fallback_cuda_backend(head_dim)
+        incumbent = "sdpa"
     elif incumbent == "fa4" and is_cuda() and not _is_fa4_available():
-        incumbent = _fallback_cuda_backend(head_dim)
+        incumbent = "sdpa"
 
     if override_backend is None:
-        use_sm103_eager_triton = (
-            incumbent == "fa4"
-            and is_cuda()
-            and get_device_capability() == (10, 3)
-            and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-        )
-        return incumbent, None, use_sm103_eager_triton
+        return incumbent, None, _use_sm103_eager_triton(incumbent)
     if override_backend == "auto":
         # K3 always shards images across TP ranks via run_dp_sharded_vision_model_on_items
         # regardless of --mm-enable-dp-encoder, so gate auto on actual sharding.
@@ -132,7 +135,7 @@ def _resolve_attention_backend(
             always_dp_sharded=True,
         ):
             return "auto", incumbent, False
-        return incumbent, None, False
+        return incumbent, None, _use_sm103_eager_triton(incumbent)
     if override_backend not in QKV_BACKEND_IMPL:
         raise ValueError(
             f"Unsupported Kimi-K3 vision attention backend: {override_backend}"
@@ -511,6 +514,7 @@ class MoonViTEncoderLayer(nn.Module):
         backend = self.qkv_backend
         if (
             self._small_qkv_backend is not None
+            and not _is_cuda_graph_capturing(x)
             and forward_metadata.max_seqlen <= _SM103_TRITON_MAX_SEQLEN
             and x.shape[0] * forward_metadata.max_seqlen < _SM103_FA4_MIN_ATTENTION_WORK
         ):

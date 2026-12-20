@@ -12,7 +12,6 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.models import kimi_k3_vl
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
-    MoonViT3dEncoder,
     sdpa_varlen_attention,
 )
 from sglang.srt.runtime_context import override_platform
@@ -121,18 +120,17 @@ def test_flashinfer_cudnn_metadata_uses_bucketed_element_indptrs():
 
 
 @pytest.mark.parametrize(
-    ("capability", "cuda_graph", "expected"),
+    ("capability", "expected"),
     [
-        ((8, 0), False, ("triton_attn", None, False)),
-        ((9, 0), False, ("fa3", None, False)),
-        ((10, 0), False, ("fa4", None, False)),
-        ((10, 3), False, ("fa4", None, True)),
-        ((10, 3), True, ("fa4", None, False)),
-        ((12, 0), False, ("fa4", None, False)),
+        ((8, 0), ("triton_attn", None, False)),
+        ((9, 0), ("fa3", None, False)),
+        ((10, 0), ("fa4", None, False)),
+        ((10, 3), ("fa4", None, True)),
+        ((12, 0), ("fa4", None, False)),
     ],
 )
 def test_kimi_k3_default_backend_follows_shared_cuda_policy(
-    monkeypatch, capability, cuda_graph, expected
+    monkeypatch, capability, expected
 ):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
     monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
@@ -146,11 +144,10 @@ def test_kimi_k3_default_backend_follows_shared_cuda_policy(
         lambda: SimpleNamespace(is_config_namespace_published=lambda _ns: False),
     )
 
-    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(cuda_graph):
-        assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == expected
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == expected
 
 
-def test_kimi_k3_hopper_without_fa3_falls_back_cleanly(monkeypatch):
+def test_kimi_k3_hopper_without_fa3_falls_back_to_sdpa(monkeypatch):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
     monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
@@ -162,14 +159,10 @@ def test_kimi_k3_hopper_without_fa3_falls_back_cleanly(monkeypatch):
         lambda: SimpleNamespace(is_config_namespace_published=lambda _ns: False),
     )
 
-    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("fa2", None, False)
-    assert kimi_k3_vl._resolve_attention_backend(head_dim=76) == (
-        "triton_attn",
-        None,
-        False,
-    )
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("sdpa", None, False)
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=128) == ("sdpa", None, False)
 
-    # auto incumbent must also avoid FA3 when sgl_fa3 is unavailable (e.g. ARM64 GH200)
+    # auto incumbent must also avoid FA3 when FA3 kernels are unavailable (e.g. ARM64 GH200)
     monkeypatch.setattr(
         kimi_k3_vl,
         "get_context",
@@ -181,14 +174,31 @@ def test_kimi_k3_hopper_without_fa3_falls_back_cleanly(monkeypatch):
         lambda: SimpleNamespace(mm_attention_backend="auto"),
     )
     monkeypatch.setattr(kimi_k3_vl, "can_measure_vision_backends", lambda **_: True)
-    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("auto", "fa2", False)
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("auto", "sdpa", False)
 
 
-def test_kimi_k3_auto_backend_wires_vision_auto_attention(monkeypatch):
-    class FakeBackend(torch.nn.Module):
-        def __init__(self, **_kwargs):
-            super().__init__()
+def test_kimi_k3_is_fa3_available_verifies_community_kernel_load(monkeypatch):
+    import sglang.kernels.ops.attention.flash_attention_v3 as fa3_mod
 
+    monkeypatch.setattr(kimi_k3_vl.importlib.util, "find_spec", lambda _name: None)
+    with envs.SGLANG_USE_SGL_FA3_KERNEL.override(True):
+        assert kimi_k3_vl._is_fa3_available() is False
+
+    def fail_load():
+        raise RuntimeError("offline cache miss")
+
+    monkeypatch.setattr(fa3_mod, "_load_fa3_kernels", fail_load)
+    with envs.SGLANG_USE_SGL_FA3_KERNEL.override(False):
+        assert kimi_k3_vl._is_fa3_available() is False
+
+    monkeypatch.setattr(fa3_mod, "_load_fa3_kernels", lambda: {"ok": True})
+    with envs.SGLANG_USE_SGL_FA3_KERNEL.override(False):
+        assert kimi_k3_vl._is_fa3_available() is True
+
+
+def test_kimi_k3_auto_backend_wires_and_runs_multilayer_vision_auto_attention(
+    monkeypatch,
+):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
     monkeypatch.setattr(vision, "get_device_capability", lambda: (10, 3))
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
@@ -200,31 +210,30 @@ def test_kimi_k3_auto_backend_wires_vision_auto_attention(monkeypatch):
         lambda: SimpleNamespace(is_config_namespace_published=lambda ns: ns == "mm"),
     )
     monkeypatch.setattr(
-        kimi_k3_vl,
-        "get_mm",
-        lambda: SimpleNamespace(mm_attention_backend="auto"),
+        vision,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda ns: ns == "mm"),
     )
-    monkeypatch.setattr(kimi_k3_vl, "can_measure_vision_backends", lambda **_: True)
+    mm = SimpleNamespace(mm_attention_backend="auto", mm_enable_dp_encoder=False)
+    monkeypatch.setattr(kimi_k3_vl, "get_mm", lambda: mm)
+    monkeypatch.setattr(vision, "get_mm", lambda: mm)
+    monkeypatch.setattr(
+        vision,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_tp_size=1, num_dp_ranks=1),
+    )
     monkeypatch.setattr(
         vision_auto, "candidate_backends", lambda **_kwargs: ["sdpa", "triton_attn"]
     )
-    monkeypatch.setitem(vision_auto.QKV_BACKEND_IMPL, "fa4", FakeBackend)
-    monkeypatch.setitem(vision_auto._IMPL, "triton_attn", FakeBackend)
+    # Use VisionSdpaAttention as the runnable stand-in for CUDA-only backends on CPU.
+    monkeypatch.setitem(vision_auto.QKV_BACKEND_IMPL, "fa4", VisionSdpaAttention)
+    monkeypatch.setitem(vision_auto._IMPL, "triton_attn", VisionSdpaAttention)
 
-    encoder = MoonViT3dEncoder(
-        hidden_dim=8,
-        num_layers=2,
-        block_cfg={
-            "num_heads": 1,
-            "hidden_dim": 8,
-            "qkv_hidden_size": 8,
-            "mlp_dim": 16,
-            "norm_type": "rmsnorm",
-            "attn_bias": False,
-            "linear_bias": False,
-        },
-    )
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
+        config = _make_tower_config(num_layers=2)
+        tower = KimiK3VisionTower(config).eval()
 
+    encoder = tower.encoder
     assert encoder.attention_backend == "auto"
     assert len(encoder.blocks) == 2
     for block in encoder.blocks:
@@ -233,12 +242,66 @@ def test_kimi_k3_auto_backend_wires_vision_auto_attention(monkeypatch):
         assert set(block.qkv_backend._backends) == {"fa4", "sdpa", "triton_attn"}
         assert block._small_qkv_backend is None
 
+    # Exercise a real 2-layer packed forward through VisionAutoAttention and verify
+    # layer 1 reuses the backend selected by layer 0 via decided_for (so _select
+    # runs once instead of once per layer).
+    shared_shape = ("test_kimi_k3_layer_shape",)
+    for block in encoder.blocks:
+        block.qkv_backend._layer_shape = shared_shape
+    monkeypatch.setattr(vision_auto, "_last_choice", (None, None, None, None))
 
-def test_kimi_k3_auto_backend_gates_on_unconditional_tp_sharding(monkeypatch):
+    select_calls = []
+
+    def fake_select(self, call):
+        select_calls.append(self._layer_id)
+        vision_auto._last_choice = (
+            call["forward_metadata"],
+            call["cu_seqlens"],
+            self._layer_shape,
+            "sdpa",
+        )
+        return self._backends["sdpa"]
+
+    decided_hits = []
+    orig_decided_for = vision_auto.VisionAutoAttention.decided_for
+
+    def spy_decided_for(self, *args, **kwargs):
+        chosen = orig_decided_for(self, *args, **kwargs)
+        if chosen is not None:
+            decided_hits.append(chosen)
+        return chosen
+
+    monkeypatch.setattr(vision_auto.VisionAutoAttention, "decided_for", spy_decided_for)
+    monkeypatch.setattr(vision_auto.VisionAutoAttention, "_select", fake_select)
+    pixel_values = torch.randn(10, 3, 2, 2)
+    grid_thws = torch.tensor([[1, 2, 2], [1, 2, 3]])
+    with torch.no_grad():
+        outputs = tower(pixel_values, grid_thws)
+
+    assert len(outputs) == 2
+    assert [tuple(out.shape) for out in outputs] == [(4, 1, 8), (6, 1, 8)]
+    assert len(select_calls) == 1
+    assert decided_hits == [encoder.blocks[1].qkv_backend._backends["sdpa"]]
+
+
+@pytest.mark.parametrize(
+    ("capability", "parallel_cfg", "expected"),
+    [
+        ((9, 0), SimpleNamespace(attn_tp_size=8, num_dp_ranks=1), ("fa3", None, False)),
+        ((9, 0), SimpleNamespace(attn_tp_size=1, num_dp_ranks=8), ("fa3", None, False)),
+        ((10, 3), SimpleNamespace(attn_tp_size=8, num_dp_ranks=1), ("fa4", None, True)),
+        ((10, 3), SimpleNamespace(attn_tp_size=1, num_dp_ranks=8), ("fa4", None, True)),
+    ],
+)
+def test_kimi_k3_auto_backend_gates_on_tp_and_dp_and_keeps_sm103_triton(
+    monkeypatch, capability, parallel_cfg, expected
+):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
-    monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
+    monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: capability)
     monkeypatch.setattr(kimi_k3_vl, "_is_fa3_available", lambda: True)
+    monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: True)
     monkeypatch.setattr(
         kimi_k3_vl,
         "get_context",
@@ -249,22 +312,88 @@ def test_kimi_k3_auto_backend_gates_on_unconditional_tp_sharding(monkeypatch):
         "get_context",
         lambda: SimpleNamespace(is_config_namespace_published=lambda ns: ns == "mm"),
     )
-    # Even with mm_enable_dp_encoder=False, K3 always shards across attn_tp_size > 1.
+    # Even with mm_enable_dp_encoder=False, K3 always shards across attn_tp_size > 1,
+    # and multi-DP deployments (num_dp_ranks > 1) only HTTP-warm one replica.
     mm = SimpleNamespace(mm_attention_backend="auto", mm_enable_dp_encoder=False)
     monkeypatch.setattr(kimi_k3_vl, "get_mm", lambda: mm)
     monkeypatch.setattr(vision, "get_mm", lambda: mm)
-    monkeypatch.setattr(
-        vision,
-        "get_parallel",
-        lambda: SimpleNamespace(attn_tp_size=8),
-    )
+    monkeypatch.setattr(vision, "get_parallel", lambda: parallel_cfg)
 
     with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
-        assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == (
-            "fa3",
-            None,
-            False,
-        )
+        assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == expected
+
+
+def test_kimi_k3_sm103_small_backend_runs_eager_and_uses_fa4_during_graph_capture(
+    monkeypatch,
+):
+    calls = []
+
+    class RecordingBackend(torch.nn.Module):
+        def __init__(self, label: str):
+            super().__init__()
+            self.label = label
+
+        def forward(self, q, _k, _v, **_kwargs):
+            calls.append(self.label)
+            return q
+
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
+    monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: True)
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda _ns: False),
+    )
+    monkeypatch.setitem(
+        kimi_k3_vl.QKV_BACKEND_IMPL,
+        "fa4",
+        lambda **_kw: RecordingBackend("fa4"),
+    )
+    monkeypatch.setitem(
+        kimi_k3_vl.QKV_BACKEND_IMPL,
+        "triton_attn",
+        lambda **_kw: RecordingBackend("triton_attn"),
+    )
+
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
+        config = _make_tower_config(num_layers=1)
+        tower = KimiK3VisionTower(config).eval()
+
+    block = tower.encoder.blocks[0]
+    assert block._small_qkv_backend is not None
+
+    x = torch.randn(4, 8)
+    grid_thws = torch.tensor([[1, 2, 2]])
+    metadata = tower.prepare_forward_metadata(
+        grid_thws,
+        grid_thw_list=((1, 2, 2),),
+        total_tokens=4,
+        dtype=x.dtype,
+    )
+
+    # Eager small forward (including ViT graph cache misses) uses Triton.
+    block._attention(
+        x,
+        metadata.attention.cu_seqlens,
+        metadata.rope_freqs_cis,
+        metadata.attention,
+        use_fused_rope=False,
+    )
+    assert calls == ["triton_attn"]
+
+    # During CUDA graph capture, switches to FA4 even for small images.
+    monkeypatch.setattr(kimi_k3_vl, "_is_cuda_graph_capturing", lambda _x: True)
+    block._attention(
+        x,
+        metadata.attention.cu_seqlens,
+        metadata.rope_freqs_cis,
+        metadata.attention,
+        use_fused_rope=False,
+    )
+    assert calls == ["triton_attn", "fa4"]
 
 
 def test_kimi_k3_rejects_fa3_on_blackwell_with_real_context_and_unknown_backend(
@@ -297,8 +426,16 @@ def test_kimi_k3_rejects_fa3_on_blackwell_with_real_context_and_unknown_backend(
 
 
 def test_kimi_k3_multilayer_sdpa_forward_matches_varlen_and_skips_v_copy(monkeypatch):
-    monkeypatch.setattr(vision, "is_cuda", lambda: False)
-    monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: False)
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda ns: ns == "mm"),
+    )
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_mm",
+        lambda: SimpleNamespace(mm_attention_backend="sdpa"),
+    )
     torch.manual_seed(0)
     config = _make_tower_config(num_layers=2)
     tower = KimiK3VisionTower(config).eval()
