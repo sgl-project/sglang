@@ -111,7 +111,10 @@ class _Graph:
 
 
 class RowBucketGraphRunner:
-    def __init__(self, *, row_step: int, max_rows: int, label: str) -> None:
+    def __init__(
+        self, *, row_step: int, max_rows: int, label: str, single_row: bool = False
+    ) -> None:
+        self.single_row = single_row
         self.row_step = row_step
         self.max_rows = max_rows - max_rows % row_step
         self.label = label
@@ -142,6 +145,8 @@ class RowBucketGraphRunner:
     def bucket_rows(self, num_rows: int) -> Optional[int]:
         if num_rows == 0 or num_rows > self.max_rows:
             return None
+        if self.single_row and num_rows == 1:
+            return 1
         return -(-num_rows // self.row_step) * self.row_step
 
     def run(
@@ -209,7 +214,9 @@ class RowBucketGraphRunner:
                 # prompt past a bucket boundary pays it inline. Measured on 4xB200, the first
                 # prompt over 8192 tokens waited 134 s for its first token against 403 ms
                 # here, reproducible across two services (sgl-project/sglang#51636).
-                for r in range(self.max_rows, rows - 1, -self.row_step):
+                buckets = range(self.max_rows, rows - 1, -self.row_step)
+                # A one-row tail must not capture padded SWA writes for larger buckets.
+                for r in (1,) if rows == 1 and self.single_row else buckets:
                     if (r, graph_key) not in self._graphs:
                         self._graphs[(r, graph_key)] = self._capture(
                             r,

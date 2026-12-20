@@ -699,6 +699,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.
     extend_is_final_cpu: Optional[List[bool]] = None
+    extend_remaining_cpu: Optional[List[int]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1129,12 +1130,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
+        extend_remaining_cpu = None
         bidir_blocks = None
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
                 id(req) in decoding_req_ids or req.extend_is_final for req in batch.reqs
             ]
+            if envs.SGLANG_OPT_DSV41_CLIP_DECODER_TAIL.get() and not all(
+                extend_is_final_cpu
+            ):
+                from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+                    clip_decoder_tail_enabled,
+                )
+
+                if clip_decoder_tail_enabled():
+                    extend_remaining_cpu = [
+                        0
+                        if final
+                        or req.session is not None
+                        or (
+                            req.return_logprob
+                            and 0 <= req.logprob_start_len < len(req.origin_input_ids)
+                        )
+                        else max(0, len(req.full_untruncated_fill_ids) - req.extend_end)
+                        for req, final in zip(batch.reqs, extend_is_final_cpu)
+                    ]
             contains_last_prefill_chunk = any(
                 final
                 for req, final in zip(batch.reqs, extend_is_final_cpu)
@@ -1217,6 +1238,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             extend_is_final_cpu=extend_is_final_cpu,
+            extend_remaining_cpu=extend_remaining_cpu,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,

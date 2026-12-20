@@ -59,6 +59,73 @@ class TestWholeExtendRequests(CustomTestCase):
         self.assertEqual(whole, [True, False, True, True])
 
 
+class TestClippedDecoderTail(CustomTestCase):
+    def test_far_chunk_and_last_window(self):
+        for left, expected in (
+            (4096, 1),
+            (383, 1),
+            (382, 2),
+            (257, 127),
+            (256, 128),
+            (0, 128),
+        ):
+            with self.subTest(left=left):
+                indices, lengths, floor = late_layer_tail_layout(
+                    extend_lens_cpu=[4096],
+                    seq_lens_cpu=[8192],
+                    tail_len=SWA_WINDOW,
+                    device=CPU,
+                    remaining=[left],
+                )
+                self.assertEqual(lengths, [expected])
+                torch.testing.assert_close(indices, torch.arange(4096 - expected, 4096))
+                self.assertEqual(floor.tolist(), [8192 - expected] * expected)
+
+    def test_mixed_chunks_keep_independent_floors(self):
+        indices, lengths, floor = late_layer_tail_layout(
+            extend_lens_cpu=[512, 50, 320, 8],
+            seq_lens_cpu=[1024, 250, 640, 908],
+            tail_len=SWA_WINDOW,
+            device=CPU,
+            remaining=[5000, 0, 500, 360],
+            whole_extend=[False, False, True, False],
+        )
+        self.assertEqual(lengths, [1, 50, 320, 8])
+        torch.testing.assert_close(indices, torch.arange(511, 890))
+        self.assertEqual(floor.tolist(), [1023] + [122] * 50 + [192] * 320 + [884] * 8)
+
+    def test_clip_never_reads_skipped_rows_across_short_chunks(self):
+        chunks = [4096, 16, 73, 107, 103, 98, 1]
+        written = set()
+        end = 0
+        for n in chunks:
+            end += n
+            indices, lengths, floor = late_layer_tail_layout(
+                extend_lens_cpu=[n],
+                seq_lens_cpu=[end],
+                tail_len=SWA_WINDOW,
+                device=CPU,
+                remaining=[sum(chunks) - end],
+            )
+            written.update((indices + end - n).tolist())
+            self.assertTrue(set(range(floor[0].item(), end)) <= written)
+        self.assertTrue(set(range(end - SWA_WINDOW, end)) <= written)
+
+    def test_single_row_graph_is_opt_in(self):
+        from sglang.srt.model_executor.runner.row_bucket_graph_runner import (
+            RowBucketGraphRunner,
+        )
+
+        for enabled, expected in ((False, 128), (True, 1)):
+            runner = RowBucketGraphRunner(
+                row_step=128, max_rows=256, label="tail", single_row=enabled
+            )
+            self.assertEqual(
+                [runner.bucket_rows(i) for i in (0, 1, 2, 128, 129, 257)],
+                [None, expected, 128, 128, 256, None],
+            )
+
+
 class TestWholeExtendLayout(CustomTestCase):
     def test_other_requests_match_the_window_layout(self):
         extend_lens, seq_lens = [200, 300, 50], [300, 600, 50]

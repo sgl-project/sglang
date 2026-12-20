@@ -5,12 +5,13 @@ from typing import TYPE_CHECKING, List, Optional
 import torch
 
 from sglang.srt.distributed.utils import all_gather_single
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import DpPaddingMode, set_dp_buffer_len_from_batch
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.model_executor.forward_batch_info import (
     compute_local_num_token_non_padded,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_platform
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -39,6 +40,27 @@ def rebind_eager_tail_moe_counts(
     forward_batch.global_num_token_non_padded = bound
     forward_batch.num_token_non_padded = compute_local_num_token_non_padded(
         bound, rows, sharded=True
+    )
+
+
+def clip_decoder_tail_enabled() -> bool:
+    if not envs.SGLANG_OPT_DSV41_CLIP_DECODER_TAIL.get():
+        return False
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        Phase,
+        check_cuda_graph_backend,
+    )
+
+    parallel = get_parallel()
+    return (
+        get_platform().is_sm90
+        and get_exec().features.enable_decoder_swa_bounded_replay
+        and not get_exec().features.enable_encoder_swa_bounded_replay
+        and not get_exec().overlap.enable_two_batch_overlap
+        and get_disagg().disaggregation_mode == "null"
+        and parallel.attn_dp_size == parallel.attn_cp_size == parallel.pp_size == 1
+        and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
     )
 
 

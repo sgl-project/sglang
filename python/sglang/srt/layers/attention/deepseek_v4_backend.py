@@ -1982,11 +1982,20 @@ class DeepseekV4AttnBackend(
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_cpu is not None and seq_lens_cpu is not None
         device = forward_batch.out_cache_loc.device
+        remaining = forward_batch.extend_remaining_cpu
+        if remaining is not None and (
+            for_prefill_graph
+            or self.encoder_row_floor is not None
+            or forward_batch.attn_tp_sequence_sharded
+            or len(remaining) != len(extend_lens_cpu)
+        ):
+            remaining = None
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu.tolist(),
             tail_len=SWA_WINDOW,
             device=device,
+            remaining=remaining,
             whole_extend=late_layer_whole_extend(
                 forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
             ),
