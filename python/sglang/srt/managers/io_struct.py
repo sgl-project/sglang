@@ -403,8 +403,9 @@ class GenerateReqInput:
 
     # For background responses (OpenAI responses API)
     background: bool = False
-    # Require reasoning for the request (hybrid reasoning model only)
-    require_reasoning: bool = False
+    # Apply grammar constraints only after the reasoning section (hybrid reasoning
+    # model only); None is resolved from the prompt by resolve_require_reasoning.
+    require_reasoning: Optional[bool] = None
     # Single-source initial reasoning state computed at serving ingress
     # ("closed" | "open" | "self_opened"); None falls back to require_reasoning.
     initial_reasoning_state: Optional[InitialReasoningStateType] = None

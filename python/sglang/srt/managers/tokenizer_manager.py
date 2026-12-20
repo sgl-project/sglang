@@ -222,6 +222,7 @@ from sglang.srt.observability.request_metrics_exporter import (
     RequestMetricsExporterManager,
 )
 from sglang.srt.observability.trace import SpanAttributes, extract_trace_headers
+from sglang.srt.parser.reasoning_parser import resolve_require_reasoning
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
@@ -2702,7 +2703,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bidir_prefix_len=(
                     obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
                 ),
-                require_reasoning=obj.require_reasoning,
+                require_reasoning=resolve_require_reasoning(
+                    obj.require_reasoning,
+                    reasoning_parser=get_serving().reasoning_parser,
+                    tokenizer=self.tokenizer,
+                    input_ids=input_ids,
+                    structural_tag=sampling_params.structural_tag,
+                ),
                 initial_reasoning_state=obj.initial_reasoning_state,
                 return_hidden_states=obj.return_hidden_states,
                 return_routed_experts=obj.return_routed_experts,

@@ -471,7 +471,7 @@ class Engine(EngineScoreMixin, EngineBase):
         token_ids_logprob: Optional[Union[List[List[int]], List[int]]] = None,
         lora_path: Optional[List[Optional[str]]] = None,
         custom_logit_processor: Optional[Union[List[str], str]] = None,
-        require_reasoning: bool = False,
+        require_reasoning: Optional[bool] = None,
         return_hidden_states: Union[
             ReturnHiddenStatesMode, List[ReturnHiddenStatesMode]
         ] = False,
@@ -582,7 +582,7 @@ class Engine(EngineScoreMixin, EngineBase):
         token_ids_logprob: Optional[Union[List[List[int]], List[int]]] = None,
         lora_path: Optional[List[Optional[str]]] = None,
         custom_logit_processor: Optional[Union[List[str], str]] = None,
-        require_reasoning: bool = False,
+        require_reasoning: Optional[bool] = None,
         return_hidden_states: Union[
             ReturnHiddenStatesMode, List[ReturnHiddenStatesMode]
         ] = False,

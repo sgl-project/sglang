@@ -1,6 +1,6 @@
 import inspect
 import re
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Dict, List, Optional, Sequence, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
@@ -157,6 +157,14 @@ class BaseReasoningFormatDetector:
         self, tokenizer: PreTrainedTokenizerBase
     ) -> Optional[List[int]]:
         """Start tag the model emits itself when it chooses to think unforced; None if it never does."""
+        return None
+
+    @classmethod
+    def prompt_ends_in_reasoning(
+        cls, tokenizer: PreTrainedTokenizerBase, input_ids: Sequence[int]
+    ) -> Optional[bool]:
+        """Whether the prompt leaves a reasoning block open; None when its
+        token IDs alone cannot tell."""
         return None
 
     def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
@@ -2776,6 +2784,18 @@ class ErgoReasoningDetector(BaseReasoningFormatDetector):
         close_ids = self.get_think_end_token_ids(tokenizer)
         return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
 
+    @classmethod
+    def prompt_ends_in_reasoning(
+        cls, tokenizer: PreTrainedTokenizerBase, input_ids: Sequence[int]
+    ) -> Optional[bool]:
+        p = getattr(tokenizer, "control_protocol", None)
+        if p is None:
+            return None
+        # The nearest block boundary or turn end decides; a prompt with none is outside.
+        marks = (p.reasoning_open_id, p.reasoning_close_id, p.close_id)
+        last = next((tid for tid in reversed(input_ids) if tid in marks), None)
+        return last == p.reasoning_open_id
+
 
 class ReasoningParser:
     """
@@ -2994,3 +3014,28 @@ class ReasoningParser:
         the stream ends."""
         ret = self.detector.finish()
         return ret.reasoning_text, ret.normal_text
+
+
+def resolve_require_reasoning(
+    require_reasoning: Optional[bool],
+    *,
+    reasoning_parser: Optional[str],
+    tokenizer: Optional[PreTrainedTokenizerBase],
+    input_ids: Optional[Sequence[int]],
+    structural_tag: Optional[str],
+) -> bool:
+    """Whether a request's grammar waits for the end of reasoning. An explicit
+    value wins; an unset one follows the prompt when the request carries a
+    structural tag and the reasoning format can read the prompt's token IDs."""
+    if require_reasoning is not None:
+        return require_reasoning
+    # A structural tag describes the output after the reasoning block; other
+    # grammars end on their own, so they keep starting at the first token.
+    if structural_tag is None or not reasoning_parser or not input_ids:
+        return False
+    detector_class = ReasoningParser.DetectorMap.get(reasoning_parser.lower())
+    if detector_class is None or not issubclass(
+        detector_class, BaseReasoningFormatDetector
+    ):
+        return False
+    return detector_class.prompt_ends_in_reasoning(tokenizer, input_ids) is True
