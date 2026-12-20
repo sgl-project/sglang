@@ -4,8 +4,8 @@
 from itertools import combinations, pairwise, permutations
 from typing import TYPE_CHECKING
 
+from sglang.multimodal_gen.runtime.distributed.cuda_topology import query_gpu_topology
 from sglang.multimodal_gen.runtime.distributed.utils import RankGenerator
-from sglang.multimodal_gen.runtime.platforms.cuda_topology import query_gpu_topology
 from sglang.multimodal_gen.runtime.utils.logging_utils import logger
 
 if TYPE_CHECKING:
