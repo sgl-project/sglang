@@ -310,6 +310,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             draft_token_num=width,
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
+            live_seq_lens_cpu=batch.seq_lens_cpu,
         )
         seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
         if seq_lens_cpu is not None:
