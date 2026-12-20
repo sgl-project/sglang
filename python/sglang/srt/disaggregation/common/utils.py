@@ -124,8 +124,20 @@ class AuxDataCodec:
     @staticmethod
     def deserialize_data_to_buffer(kv_args, buffer_index, aux_index, data):
         """Deserialize bytes into target memory buffer."""
+        if not (0 <= buffer_index < len(kv_args.aux_data_ptrs)):
+            raise ValueError(
+                f"Metadata buffer index {buffer_index} out of range for "
+                f"{len(kv_args.aux_data_ptrs)} local buffers: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
+        if len(data) > item_len:
+            raise ValueError(
+                f"Metadata item of {len(data)} bytes does not fit buffer "
+                f"{buffer_index}, whose items are {item_len} bytes: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_addr = dst_aux_ptr + item_len * aux_index
         buffer = (ctypes.c_byte * len(data)).from_address(dst_addr)
         # One memcpy through the buffer protocol. Assigning a ctypes slice converts every
@@ -192,93 +204,3 @@ def contiguous_units(
     units[:, 1] = dst_starts
     units[:, 2] = lengths
     return units
-
-
-@dataclasses.dataclass(frozen=True)
-class DCPTokenTransferPlan:
-    target_src_token_indices: npt.NDArray[np.int64]
-    target_dst_token_indices: npt.NDArray[np.int64]
-    draft_src_token_indices: npt.NDArray[np.int64]
-    draft_dst_token_indices: npt.NDArray[np.int64]
-
-    def empty(self) -> bool:
-        return (
-            self.target_src_token_indices.size == 0
-            and self.draft_src_token_indices.size == 0
-        )
-
-
-def build_dcp_token_transfer_plan(
-    src_page_indices: npt.NDArray[np.int32],
-    dst_page_indices: npt.NDArray[np.int32],
-    *,
-    physical_page_size: int,
-    dcp_size: int,
-    dcp_rank: int,
-    src_page_offset: int = 0,
-    decode_prefix_len: int = 0,
-    num_kv_tokens: Optional[int] = None,
-    draft_rows_collapsed: bool = False,
-) -> DCPTokenTransferPlan:
-    src_pages = np.asarray(src_page_indices, dtype=np.int64)
-    dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
-    virtual_page_size = physical_page_size * dcp_size
-    if decode_prefix_len % virtual_page_size != 0:
-        raise ValueError(
-            "PD DCP transfer requires decode_prefix_len to align to the virtual "
-            f"DCP page size ({virtual_page_size}), got {decode_prefix_len}"
-        )
-    if num_kv_tokens is None:
-        num_kv_tokens = src_pages.size * physical_page_size
-    if num_kv_tokens == 0:
-        empty = np.empty((0,), dtype=np.int64)
-        return DCPTokenTransferPlan(empty, empty.copy(), empty.copy(), empty.copy())
-
-    def rows(offsets, dst_page_size, dst_local):
-        return (
-            src_pages[offsets // physical_page_size] * physical_page_size
-            + offsets % physical_page_size,
-            dst_pages[dst_local // dst_page_size] * dst_page_size
-            + dst_local % dst_page_size,
-        )
-
-    draft_offsets = np.arange(num_kv_tokens, dtype=np.int64)
-    draft_local = src_page_offset * physical_page_size + draft_offsets
-    chunk_start = decode_prefix_len + src_page_offset * physical_page_size
-    target_offsets = np.arange(
-        (dcp_rank - chunk_start) % dcp_size,
-        num_kv_tokens,
-        dcp_size,
-        dtype=np.int64,
-    )
-    target_local = (src_page_offset * physical_page_size + target_offsets) // dcp_size
-    target_src, target_dst = rows(target_offsets, physical_page_size, target_local)
-    if draft_rows_collapsed:
-        return DCPTokenTransferPlan(
-            target_src, target_dst, target_src.copy(), target_dst.copy()
-        )
-    draft_src, draft_dst = rows(draft_offsets, virtual_page_size, draft_local)
-    return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
-
-
-def dcp_pack_windows(
-    src_page_offset: int,
-    num_kv_tokens: int,
-    *,
-    page_size: int,
-    max_tokens: Optional[int],
-) -> List[Tuple[slice, int, int]]:
-    """Split a chunk's KV into windows of max_tokens (page aligned) from its
-    first token; None means one window. Each window is its slice of the
-    chunk's pages, its src_page_offset, and its num_kv_tokens."""
-    if max_tokens is None or num_kv_tokens <= max_tokens:
-        return [(slice(None), src_page_offset, num_kv_tokens)]
-    windows = []
-    for start in range(0, num_kv_tokens, max_tokens):
-        first_page = start // page_size
-        num_tokens = min(max_tokens, num_kv_tokens - start)
-        end_page = first_page + -(-num_tokens // page_size)
-        windows.append(
-            (slice(first_page, end_page), src_page_offset + first_page, num_tokens)
-        )
-    return windows
