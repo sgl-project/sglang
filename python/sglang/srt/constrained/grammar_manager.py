@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent import futures
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, Callable, List, TypeVar
 
 import torch
 
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class GrammarManager:
@@ -94,59 +95,35 @@ class GrammarManager:
         )
 
         if self.tp_leader_only_grammar:
-            init_state: list[object] = [None]
-            if self.is_grammar_leader:
-                try:
-                    self.grammar_backend = create_grammar_backend(
-                        self.server_args,
-                        scheduler.tokenizer,
-                        scheduler.model_config.vocab_size,
-                        scheduler.model_config.hf_eos_token_id,
-                        think_end_ids=scheduler.model_config.think_end_ids,
-                    )
-                except Exception as e:
-                    init_state[0] = (False, False, False, f"{type(e).__name__}: {e}")
-                    torch.distributed.broadcast_object_list(
-                        init_state,
-                        src=self.grammar_sync_entry,
-                        group=self.grammar_sync_group,
-                    )
-                    raise
-                self._has_grammar_backend = self.grammar_backend is not None
-                self._enable_strict_thinking = (
-                    self.grammar_backend.enable_strict_thinking
-                    if self.grammar_backend is not None
-                    else False
-                )
-                init_state[0] = (
-                    True,
-                    self._has_grammar_backend,
-                    self._enable_strict_thinking,
-                    None,
-                )
-                torch.distributed.broadcast_object_list(
-                    init_state,
-                    src=self.grammar_sync_entry,
-                    group=self.grammar_sync_group,
-                )
-            else:
+            if not self.is_grammar_leader:
                 self.grammar_backend = None
-                torch.distributed.broadcast_object_list(
-                    init_state,
-                    src=self.grammar_sync_entry,
-                    group=self.grammar_sync_group,
+
+            def _init_leader_backend() -> tuple[bool, bool]:
+                self.grammar_backend = create_grammar_backend(
+                    self.server_args,
+                    scheduler.tokenizer,
+                    scheduler.model_config.vocab_size,
+                    scheduler.model_config.hf_eos_token_id,
+                    think_end_ids=scheduler.model_config.think_end_ids,
                 )
-                ok, has_backend, enable_strict_thinking, err_msg = init_state[0]
-                if not ok:
-                    raise RuntimeError(
-                        f"Grammar backend initialization failed on TP leader: {err_msg}"
-                    )
-                self._has_grammar_backend = bool(has_backend)
-                self._enable_strict_thinking = bool(enable_strict_thinking)
-                if not self._has_grammar_backend:
-                    get_context().override(
-                        "grammar.import_fallback", grammar_backend="none"
-                    )
+                return (
+                    self.grammar_backend is not None,
+                    (
+                        self.grammar_backend.enable_strict_thinking
+                        if self.grammar_backend is not None
+                        else False
+                    ),
+                )
+
+            has_backend, enable_strict_thinking = self._broadcast_from_leader(
+                _init_leader_backend, "Grammar backend initialization"
+            )
+            self._has_grammar_backend = bool(has_backend)
+            self._enable_strict_thinking = bool(enable_strict_thinking)
+            if not self.is_grammar_leader and not self._has_grammar_backend:
+                get_context().override(
+                    "grammar.import_fallback", grammar_backend="none"
+                )
         else:
             if not get_serving().skip_tokenizer_init:
                 self.grammar_backend = create_grammar_backend(
@@ -353,21 +330,44 @@ class GrammarManager:
         self._apply_request_reasoning_config(req)
         return False, None, None
 
+    def _broadcast_from_leader(self, fn: Callable[[], _T], action: str) -> _T:
+        """Run ``fn`` on the TP leader and broadcast its result (or failure) so
+        followers never hang in the collective if the leader raises."""
+        payload: list[object] = [None]
+        if self.is_grammar_leader:
+            try:
+                result = fn()
+            except Exception as e:
+                payload[0] = (False, f"{type(e).__name__}: {e}")
+                torch.distributed.broadcast_object_list(
+                    payload,
+                    src=self.grammar_sync_entry,
+                    group=self.grammar_sync_group,
+                )
+                raise
+            payload[0] = (True, result)
+        torch.distributed.broadcast_object_list(
+            payload,
+            src=self.grammar_sync_entry,
+            group=self.grammar_sync_group,
+        )
+        ok, value = payload[0]
+        if not ok:
+            raise RuntimeError(f"{action} failed on TP leader: {value}")
+        return value
+
     def _process_tp_leader_only_constraint_req(self, req: Req) -> bool:
         if not self._has_grammar_backend:
             error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
             req.set_finish_with_abort(error_msg)
             return False
 
-        decision: list[object] = [None]
-        if self.is_grammar_leader:
-            decision[0] = self._dispatch_constraint_req(req)
-        torch.distributed.broadcast_object_list(
-            decision,
-            src=self.grammar_sync_entry,
-            group=self.grammar_sync_group,
+        add_to_grammar_queue, abort_error_msg, invalid_error_msg = (
+            self._broadcast_from_leader(
+                lambda: self._dispatch_constraint_req(req),
+                "Grammar request dispatch",
+            )
         )
-        add_to_grammar_queue, abort_error_msg, invalid_error_msg = decision[0]
         if not self.is_grammar_leader:
             if abort_error_msg is not None:
                 req.grammar = InvalidGrammarObject(invalid_error_msg)
@@ -380,22 +380,20 @@ class GrammarManager:
         return bool(add_to_grammar_queue)
 
     def _process_tp_leader_only_strict_thinking_req(self, req: Req) -> bool:
-        has_grammar = False
-        if self.is_grammar_leader:
+        def _init_strict_thinking() -> bool:
             grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
                 req.require_reasoning
             )
-            if grammar_obj is not None:
-                req.grammar = grammar_obj
-                self._apply_request_reasoning_config(req)
-                has_grammar = True
-        flag = torch.tensor([1 if has_grammar else 0], dtype=torch.uint8)
-        torch.distributed.broadcast(
-            flag,
-            src=self.grammar_sync_entry,
-            group=self.grammar_sync_group,
+            if grammar_obj is None:
+                return False
+            req.grammar = grammar_obj
+            self._apply_request_reasoning_config(req)
+            return True
+
+        has_grammar = self._broadcast_from_leader(
+            _init_strict_thinking, "Strict thinking grammar initialization"
         )
-        if not self.is_grammar_leader and bool(flag.item()):
+        if not self.is_grammar_leader and has_grammar:
             req.grammar = FollowerGrammarProxy()
         return False
 
@@ -432,9 +430,8 @@ class GrammarManager:
 
     def _get_ready_grammar_requests_tp_leader_only(self) -> List[Req]:
         grammar_queue = list(self.grammar_queue)
-        sync_payload: list[object] = [None]
 
-        if self.is_grammar_leader:
+        def _poll_leader():
             assert self.grammar_backend
             ready_req_idxs: set[int] = set()
             failed_req_idxs: set[int] = set()
@@ -513,14 +510,11 @@ class GrammarManager:
                     failed_aborts[i] = (None, abort_msg)
                 req.set_finish_with_abort(abort_msg)
 
-            sync_payload[0] = (ready_list, failed_list, ready_aborts, failed_aborts)
+            return ready_list, failed_list, ready_aborts, failed_aborts
 
-        torch.distributed.broadcast_object_list(
-            sync_payload,
-            src=self.grammar_sync_entry,
-            group=self.grammar_sync_group,
+        ready_list, failed_list, ready_aborts, failed_aborts = (
+            self._broadcast_from_leader(_poll_leader, "Grammar request polling")
         )
-        ready_list, failed_list, ready_aborts, failed_aborts = sync_payload[0]
 
         if self.is_grammar_leader:
             return [grammar_queue[i] for i in ready_list] + [

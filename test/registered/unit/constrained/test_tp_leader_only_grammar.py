@@ -469,6 +469,56 @@ def _lifecycle_worker(rank: int, rendezvous: str) -> None:
             assert isinstance(np_rej.to_finish, FINISH_ABORT)
             assert "rejected token 21" in np_rej.to_finish.message
 
+            # 4b. Leader exceptions before dispatch / strict-thinking / poll broadcasts
+            # propagate to followers instead of hanging in the collective.
+            r_disp_err = _make_req(
+                f"{dp_tag}-disp-err", json_schema='{"type":"number"}'
+            )
+            with patch.object(
+                mgr, "_dispatch_constraint_req", side_effect=ValueError("dispatch boom")
+            ):
+                try:
+                    mgr.process_req_with_grammar(r_disp_err)
+                except (ValueError, RuntimeError) as exc:
+                    assert "dispatch boom" in str(exc)
+                else:
+                    raise AssertionError("Expected leader dispatch error on all ranks")
+
+            r_strict_err = _make_req(f"{dp_tag}-strict-err", require_reasoning=True)
+            strict_cm = (
+                patch.object(
+                    mgr.grammar_backend,
+                    "init_strict_reasoning_grammar",
+                    side_effect=ValueError("strict boom"),
+                )
+                if is_leader
+                else nullcontext()
+            )
+            with strict_cm:
+                try:
+                    mgr.process_req_with_grammar(r_strict_err)
+                except (ValueError, RuntimeError) as exc:
+                    assert "strict boom" in str(exc)
+                else:
+                    raise AssertionError(
+                        "Expected leader strict-thinking error on all ranks"
+                    )
+
+            r_poll_err = _make_req(
+                f"{dp_tag}-poll-err", json_schema='{"type":"boolean"}'
+            )
+            move([r_poll_err], mgr.grammar_queue)
+            r_poll_err.grammar = (
+                object()
+            )  # invalid non-Future triggers leader AssertionError
+            try:
+                mgr.get_ready_grammar_requests()
+            except (AssertionError, RuntimeError) as exc:
+                assert "AssertionError" in str(exc) or is_leader
+            else:
+                raise AssertionError("Expected leader poll error on all ranks")
+            move([r_poll_err], waiting_queue)
+
             # 5. Init fallback (leader returns None on unsupported tokenizer) propagates cleanly.
             reset_context()
             with (
@@ -682,7 +732,7 @@ class TestTpLeaderOnlyGrammar(CustomTestCase):
             patch(
                 "sglang.srt.constrained.grammar_manager.torch.distributed.broadcast_object_list",
                 side_effect=lambda obj, **_kw: obj.__setitem__(
-                    0, (True, True, False, None)
+                    0, (True, (True, False))
                 ),
             ),
         ):
