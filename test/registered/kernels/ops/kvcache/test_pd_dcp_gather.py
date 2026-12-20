@@ -1,11 +1,14 @@
 import concurrent.futures
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
+from sglang.srt.disaggregation.common.dcp import pack as dcp_pack_module
+from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -107,6 +110,7 @@ class TestPdDcpGather(CustomTestCase):
                     )
                     source[src_rows] = data
                     sources.append(source)
+                torch.cuda.current_stream().synchronize()
                 buffers = sources + destinations + [pack.buffer]
 
                 def transfer(session, blocks):
@@ -175,6 +179,50 @@ class TestPdDcpGather(CustomTestCase):
                     torch.testing.assert_close(
                         destinations[entry], expected[entry], rtol=0, atol=0
                     )
+
+    def test_try_pack_dcp_src_after_producer_event_and_stream_placement(self):
+        """Gathering after a producer-stream event must preserve rows and
+        upload row indices on gather_stream."""
+        gpu_id = torch.cuda.current_device()
+        device = torch.device("cuda", gpu_id)
+        dim = 8
+        producer_stream = torch.cuda.Stream(device=device)
+        producer_event = torch.cuda.Event()
+        with torch.cuda.stream(producer_stream):
+            kv = torch.arange(32 * dim, dtype=torch.float32, device=device).view(
+                32, 1, dim
+            )
+            producer_event.record(producer_stream)
+        producer_event.synchronize()
+
+        item_len = int(kv[0].nbytes)
+        src_indices = np.array([1, 5, 9, 13], dtype=np.int64)
+        pack_buffer = StagingBuffer(src_indices.size * item_len, str(device), gpu_id)
+
+        upload_streams = []
+        real_as_tensor = torch.as_tensor
+
+        def record_as_tensor(*args, **kwargs):
+            upload_streams.append(torch.cuda.current_stream(device))
+            return real_as_tensor(*args, **kwargs)
+
+        with mock.patch.object(
+            dcp_pack_module.torch, "as_tensor", side_effect=record_as_tensor
+        ):
+            packed = try_pack_dcp_src(
+                pack_buffer=pack_buffer,
+                kv_data_ptrs=[kv.data_ptr()],
+                src_token_indices=src_indices,
+                token_item_lens=[item_len],
+            )
+        self.assertIsNotNone(packed)
+        gather_stream = pack_buffer.get_gather_stream()
+        self.assertNotEqual(gather_stream, torch.cuda.default_stream(device))
+        self.assertEqual(upload_streams, [gather_stream])
+
+        actual = pack_buffer.buffer.view(torch.float32).view(src_indices.size, 1, dim)
+        expected = kv[torch.as_tensor(src_indices, device=device, dtype=torch.int64)]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

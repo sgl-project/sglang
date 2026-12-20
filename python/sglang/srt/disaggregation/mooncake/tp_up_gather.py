@@ -271,8 +271,9 @@ def _gather(
     per_entry = num_tokens * token_bytes
     device_module = scratch.device_module
     with device_module.device(scratch.device):
+        # Caller already ensured source state visibility; keep gather off the
+        # calling thread's current stream.
         stream = scratch.get_gather_stream()
-        stream.wait_stream(scratch.producer_stream())
         with device_module.stream(stream):
             entry_ptrs = make_ptr_table(list(src_ptrs), device=scratch.device)
             items = torch.from_numpy(src_items).to(scratch.device, non_blocking=True)
@@ -329,7 +330,12 @@ def send_head_slices(
     num_heads: int,
     dst_item: int,
 ) -> int:
-    """Write heads [src_head_start, +num_heads) of `src_items` to `dst_items`."""
+    """Write heads [src_head_start, +num_heads) of `src_items` to `dst_items`.
+
+    Caller must ensure prior writes to `src_ptrs` are visible; the gather does
+    not insert a per-call dependency on the caller's current stream (first use
+    waits for the scratch buffer's allocation stream).
+    """
     token_bytes = num_heads * head_bytes
     if tokens_per_item * token_bytes != dst_item:
         raise RuntimeError(

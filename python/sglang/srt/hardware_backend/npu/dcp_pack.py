@@ -11,6 +11,7 @@ from sglang.srt.disaggregation.common.dcp.pack import (
     dcp_pack_buffer_bytes,
 )
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+from sglang.srt.utils import create_device_event
 
 
 @triton.jit
@@ -57,6 +58,8 @@ class NPUDCPPackBuffer(StagingBuffer):
         self.device_module.set_device(gpu_id)
         self.buffer = torch.empty(size_bytes, dtype=torch.uint8, device=self.device)
         self.data_ptr = self.buffer.data_ptr()
+        self._alloc_ready_event = create_device_event(self.device)
+        self._alloc_ready_event.record(self.device_module.current_stream(self.device))
         self._gather_stream = None
         self._pack_key = None
         self._pack_groups = []

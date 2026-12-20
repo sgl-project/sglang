@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.common.dcp.plan import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
 )
+from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import (
@@ -274,7 +275,6 @@ class TestTryDcpPack(CustomTestCase):
                 "get_ptr": lambda self: 0x1000,
                 "get_size": lambda self: pack.numel(),
                 "get_gather_stream": lambda self: gather_stream,
-                "producer_stream": lambda self: Mock(),
             },
         )()
         src = np.array([1, 5, 9, 13], dtype=np.int64)
@@ -298,6 +298,7 @@ class TestTryDcpPack(CustomTestCase):
             overflow = mgr._pack_dcp_rank_once(buf, dst, src, {})
 
         self.assertIsNone(overflow)
+        gather_stream.wait_stream.assert_not_called()
         gather_stream.synchronize.assert_called_once_with()
         self.assertIsNotNone(packed)
         ptrs, indices = packed
@@ -325,7 +326,6 @@ class TestTryDcpPack(CustomTestCase):
                 "get_ptr": lambda self: 0x2000,
                 "get_size": lambda self: pack.numel(),
                 "get_gather_stream": lambda self: gather_stream,
-                "producer_stream": lambda self: Mock(),
             },
         )()
         with (
@@ -349,6 +349,34 @@ class TestTryDcpPack(CustomTestCase):
         np.testing.assert_array_equal(indices, [0, 1])
         self.assertEqual(copy_mock.call_args.args[0], [0xA000, 0xC000])
         self.assertEqual(copy_mock.call_args.args[3], [8, 12])
+
+    def test_get_gather_stream_waits_alloc_event_once_and_retries_on_error(self):
+        """get_gather_stream must wait on _alloc_ready_event before publishing
+        the stream, retain the event if wait_event raises, and wait only once."""
+        alloc_event = Mock()
+        failing_stream = Mock()
+        failing_stream.wait_event.side_effect = RuntimeError("wait failed")
+        ready_stream = Mock()
+
+        buf = SimpleNamespace(
+            _gather_stream=None,
+            _alloc_ready_event=alloc_event,
+            create_stream=Mock(side_effect=[failing_stream, ready_stream]),
+        )
+
+        with self.assertRaises(RuntimeError):
+            StagingBuffer.get_gather_stream(buf)
+        self.assertIsNone(buf._gather_stream)
+        self.assertIs(buf._alloc_ready_event, alloc_event)
+        failing_stream.wait_event.assert_called_once_with(alloc_event)
+
+        self.assertIs(StagingBuffer.get_gather_stream(buf), ready_stream)
+        self.assertIsNone(buf._alloc_ready_event)
+        ready_stream.wait_event.assert_called_once_with(alloc_event)
+
+        self.assertIs(StagingBuffer.get_gather_stream(buf), ready_stream)
+        self.assertEqual(buf.create_stream.call_count, 2)
+        ready_stream.wait_event.assert_called_once_with(alloc_event)
 
 
 if __name__ == "__main__":

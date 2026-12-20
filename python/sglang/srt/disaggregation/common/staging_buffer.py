@@ -22,7 +22,11 @@ import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.environ import envs
-from sglang.srt.utils import create_device_stream, device_stream_context
+from sglang.srt.utils import (
+    create_device_event,
+    create_device_stream,
+    device_stream_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +454,11 @@ class StagingBuffer:
 
         self.data_ptr = self.buffer.data_ptr()
 
+        # One-shot event ordering the first gather write after any prior async
+        # work on a caching-allocator block reused by self.buffer.
+        self._alloc_ready_event = create_device_event(self.device)
+        self._alloc_ready_event.record(self.device_module.current_stream(self.device))
+
         # Created on first gather; the decode-side allocator's buffer never
         # gathers, so eager creation would leak one device stream per rank.
         self._gather_stream: Optional[torch.Stream] = None
@@ -459,19 +468,6 @@ class StagingBuffer:
             f"StagingBuffer allocated: {size_bytes / (1024 * 1024):.1f} MB "
             f"on {device}, method={alloc_method}, ptr=0x{self.data_ptr:x}{ptr_type_str}"
         )
-
-    def producer_stream(self) -> torch.Stream:
-        """The calling thread's current stream, for the gather to order against.
-
-        Resolved per call: the current stream is thread-local and the transfer
-        workers run on their own threads. This edge does not order the gather
-        after the prefill forward that wrote the KV rows. An early cached-prefix
-        send under overlap and an intermediate chunk send under PP queue
-        a chunk while that forward may still be running, and
-        TransferKVChunk.wait_event, synchronized before the gather, provides the
-        ordering; every other send runs after the forward has resolved.
-        """
-        return self.device_module.current_stream(self.device)
 
     def get_ptr(self) -> int:
         return self.data_ptr
@@ -486,8 +482,18 @@ class StagingBuffer:
         return create_device_stream(self.device)
 
     def get_gather_stream(self) -> torch.Stream:
+        """Return the gather stream for this worker-owned buffer.
+
+        The caller must serialize access to the buffer. On first use, orders
+        the stream after the buffer's allocation stream via
+        ``_alloc_ready_event``.
+        """
         if self._gather_stream is None:
-            self._gather_stream = self.create_stream()
+            stream = self.create_stream()
+            if self._alloc_ready_event is not None:
+                stream.wait_event(self._alloc_ready_event)
+            self._gather_stream = stream
+            self._alloc_ready_event = None
         return self._gather_stream
 
 
@@ -680,22 +686,23 @@ def _gather_all_layers_torch(
     device_module = staging_buffer.device_module
 
     device_module.set_device(device.index)
-    page_idx_tensor = torch.from_numpy(page_indices_np.astype(np.int64)).to(device)
-
-    if page_size == 1:
-        token_indices = page_idx_tensor
-    else:
-        offsets = torch.arange(page_size, device=device)
-        token_indices = (page_idx_tensor.unsqueeze(1) * page_size + offsets).reshape(-1)
-
-    gather_idx = token_indices.view(-1, 1, 1).expand(num_tokens, num_heads, head_dim)
-
     gather_stream = staging_buffer.get_gather_stream()
-    gather_stream.wait_stream(staging_buffer.producer_stream())
-
     staging_view = staging_buffer.buffer
     offset = 0
+    # Caller already ensured source KV visibility; keep index uploads on
+    # gather_stream so they do not serialize behind the calling thread's stream.
     with device_stream_context(gather_stream):
+        page_idx_tensor = torch.from_numpy(page_indices_np.astype(np.int64)).to(device)
+        if page_size == 1:
+            token_indices = page_idx_tensor
+        else:
+            offsets = torch.arange(page_size, device=device)
+            token_indices = (
+                page_idx_tensor.unsqueeze(1) * page_size + offsets
+            ).reshape(-1)
+        gather_idx = token_indices.view(-1, 1, 1).expand(
+            num_tokens, num_heads, head_dim
+        )
         for layer_id in range(num_layers):
             dst = (
                 staging_view[offset : offset + per_layer_bytes]
@@ -760,12 +767,6 @@ def _gather_all_layers_triton(
     device_module = staging_buffer.device_module
 
     device_module.set_device(device.index)
-    page_idx_tensor = torch.from_numpy(page_indices_np.astype(np.int64)).to(device)
-
-    layer_ptrs = make_ptr_table(
-        [buf.data_ptr() for buf in buffers],
-        device=device,
-    )
     # Use integer dtype matching element size for bit-preserving copy
     int_dtype_map = {1: torch.int8, 2: torch.int16, 4: torch.int32}
     int_dtype = int_dtype_map.get(dtype_size, torch.int16)
@@ -776,12 +777,17 @@ def _gather_all_layers_triton(
     )
 
     gather_stream = staging_buffer.get_gather_stream()
-    gather_stream.wait_stream(staging_buffer.producer_stream())
-
     BLOCK_SIZE = 1024
     grid = (2 * num_layers, triton.cdiv(per_layer_elems, BLOCK_SIZE))
 
+    # Caller already ensured source KV visibility; keep index and pointer-table
+    # uploads on gather_stream so they do not serialize behind the default stream.
     with device_stream_context(gather_stream):
+        page_idx_tensor = torch.from_numpy(page_indices_np.astype(np.int64)).to(device)
+        layer_ptrs = make_ptr_table(
+            [buf.data_ptr() for buf in buffers],
+            device=device,
+        )
         _fused_gather_to_staging_kernel[grid](
             layer_ptrs,
             page_idx_tensor,
@@ -814,8 +820,13 @@ def gather_all_layers_to_staging(
 ) -> int:
     """Gather all layers' K and V head slices into a staging buffer.
 
-    Returns total bytes written.
-    Dispatches to Triton fused kernel when available, falls back to torch.gather.
+    Returns total bytes written. Caller must ensure prior writes to
+    ``k_buffers`` and ``v_buffers`` are visible (e.g. forward completed or
+    ``TransferKVChunk.wait_event`` synchronized). The gather does not insert a
+    per-call dependency on the caller's current stream (first use waits for the
+    buffer's allocation stream) and synchronizes ``gather_stream`` before
+    returning so staged bytes are ready for RDMA. Dispatches to the Triton
+    fused kernel when available, falling back to ``torch.gather``.
     """
     _check_kv_on_staging_device(k_buffers, v_buffers, staging_buffer.device)
     if _USE_TRITON_STAGING:
