@@ -1739,6 +1739,11 @@ class SchedulerPPMixin:
                         merged, dtype=batch.seq_lens_cpu.dtype
                     )
                     batch.seq_lens_sum = int(sum(merged))
+            # A filter or merge can release the receive or copy stream's storage
+            # before the scheduler stream finishes reading the lengths. The
+            # result fence only orders the producer before the consumer.
+            if batch.seq_lens.is_cuda:
+                batch.seq_lens.record_stream(self.schedule_stream)
             self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
             output_result = GenerationBatchResult(
                 logits_output=logits_output,

@@ -56,6 +56,33 @@ def _holds_tensor(value):
 
 
 class TestPPCommOverlap(CustomTestCase):
+    def test_spec_lengths_follow_the_stream_that_merges_batches(self):
+        recorded = []
+        lengths = SimpleNamespace(is_cuda=True, record_stream=recorded.append)
+        scheduler = _make_scheduler(
+            pp_group=SimpleNamespace(is_first_rank=False),
+            schedule_stream=FakeStream(1),
+            _pp_spec_relay=True,
+            _pp_spec_commit_relayed_accept=lambda *args: None,
+            _pp_spec_adopt_relayed_tree=lambda *args: None,
+        )
+        batch = SimpleNamespace(
+            reqs=[SimpleNamespace(rid="r")], return_logprob=False, seq_lens_cpu=None
+        )
+        outputs = pp_mod.PPProxyTensors(
+            {
+                "spec_new_seq_lens": lengths,
+                "spec_accept_lens": torch.tensor([1]),
+                "next_token_ids": torch.tensor([2]),
+            }
+        )
+        metadata = pp_mod.PPBatchMetadata(can_run_cuda_graph=False)
+        spec = SimpleNamespace(speculative_num_draft_tokens=3)
+        with patch.object(pp_mod, "get_spec", return_value=spec):
+            scheduler._pp_prep_batch_result(batch, metadata, outputs)
+        self.assertIs(batch.seq_lens, lengths)
+        self.assertEqual(recorded, [scheduler.schedule_stream])
+
     def _send_last_stage_output(self, tensor_dict):
         """Send one queued output message from the last stage; returns the message as
         sent and the order of host waits and sends."""
