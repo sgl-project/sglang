@@ -31,6 +31,7 @@ from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
 )
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
     get_pp_indices,
@@ -311,7 +312,20 @@ class Qwen2MoeMLP(nn.Module):
     def forward(
         self,
         x,
+        *,
+        mis_gemm_backend: Optional[KernelBackend] = None,
+        mis_score_rows: Optional[torch.Tensor] = None,
     ):
+        if mis_score_rows is not None and isinstance(x, torch.Tensor):
+            scores = self.forward(x.index_select(0, mis_score_rows))
+            return scores.new_zeros((x.shape[0], scores.shape[1])).index_copy_(
+                0, mis_score_rows, scores
+            )
+        if mis_gemm_backend is not None and self._can_fuse_hopper_mis(x):
+            from sglang.kernels.ops.gemm import dual_gemm_swiglu
+
+            x = dual_gemm_swiglu(x, self.gate_up_proj.weight, backend=mis_gemm_backend)
+            return self.down_proj(x)[0]
         if self.gate_up_proj is None:
             gate, _ = self.gate_proj(x)
             up, _ = self.up_proj(x)
@@ -324,6 +338,30 @@ class Qwen2MoeMLP(nn.Module):
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+    def _can_fuse_hopper_mis(self, x) -> bool:
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        projection = self.gate_up_proj
+        if (
+            type(projection) is not MergedColumnParallelLinear
+            or type(projection.quant_method) is not UnquantizedLinearMethod
+            or projection.bias is not None
+            or not isinstance(x, torch.Tensor)
+            or x.ndim != 2
+            or x.shape[0] < 1024
+            or x.shape[1] != 1024
+            or x.dtype != torch.float16
+            or not x.is_contiguous()
+        ):
+            return False
+        w = projection.weight
+        return (
+            w.shape == (7168, 1024)
+            and w.dtype == x.dtype
+            and w.device == x.device
+            and w.is_contiguous()
+        )
 
 
 def _smallm_router_topk_output(block, hidden_states):

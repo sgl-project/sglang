@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
+import msgspec
 import torch
 from torch import nn
 
@@ -35,6 +36,12 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+class MISGatedOutput(msgspec.Struct, frozen=True):
+    gates: torch.Tensor
+    weight: torch.Tensor
+    eps: float
 
 
 class RadixLinearAttention(nn.Module):
@@ -92,6 +99,8 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        *,
+        mis_gated_output: Optional[MISGatedOutput] = None,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
         if (
@@ -154,6 +163,7 @@ class RadixLinearAttention(nn.Module):
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **({"mis_gated_output": mis_gated_output} if mis_gated_output else {}),
         )
 
     @eager_on_graph

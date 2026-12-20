@@ -20,6 +20,7 @@ from enum import Enum, auto
 from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
+import numpy as np
 import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -818,55 +819,42 @@ class FlashInferAttnBackend(AttentionBackend):
 
         prefix_cache_lens = getattr(forward_batch, "extend_prefix_lens_cpu", None)
         extend_seq_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
-        prefix_len_ptr, token_pos_in_items_ptr = [], []
-        token_pos_in_items_len = 0
+        prefix_lens = []
+        item_positions = []
         device = forward_batch.input_ids.device
 
         # If no extend_seq_lens, treat whole batch as one sequence
         if extend_seq_lens is None or len(extend_seq_lens) <= 1:
             extend_seq_lens = [forward_batch.input_ids.size(0)]
 
-        # The metadata tensors below are tiny (a few thousand elements at most)
-        # but get rebuilt every forward. MIS disables CUDA graphs, so doing this
-        # arithmetic on the GPU dispatches ~8 eager kernel launches per sequence
-        # on the single-threaded scheduler, which is its dominant cost under load.
-        # The delimiter indices already live on the host, so we keep the whole
-        # computation on the CPU and pay a single host->device copy per result.
         seq_start = 0
         for i, seq_len in enumerate(extend_seq_lens):
             seq_end = seq_start + seq_len
-            delimiter_indices_cpu = precomputed_indices[i]
-            if len(delimiter_indices_cpu) == 0:
+            delimiters = precomputed_indices[i].numpy()
+            if delimiters.size == 0:
                 seq_start = seq_end
                 continue
 
-            first_delim = delimiter_indices_cpu[0].item()
+            first_delim = int(delimiters[0])
             prefix_len = first_delim + (
                 int(prefix_cache_lens[i]) if prefix_cache_lens is not None else 0
             )
-            prefix_len_ptr.append(prefix_len)
+            prefix_lens.append(prefix_len)
 
-            # Position within each item, restarting at every delimiter:
-            #   suffix_range    = [0, 1, 2, ...] over the post-prefix tokens
-            #   bucket_idx      = which item each token falls in (searchsorted)
-            #   last_delim      = delimiter offset at the start of that item
-            #   pos_within_item = suffix_range - last_delim
             suffix_len = seq_len - first_delim
-            relative_positions = delimiter_indices_cpu - first_delim
+            delimiter_offsets = delimiters - first_delim
+            last_delim = np.zeros(suffix_len, dtype=np.int64)
+            last_delim[delimiter_offsets] = delimiter_offsets
+            # Propagate each delimiter offset through its item in one linear scan.
+            np.maximum.accumulate(last_delim, out=last_delim)
+            pos_within_item = np.arange(suffix_len, dtype=np.int64) - last_delim
+            item_positions.append(pos_within_item.astype(np.uint16))
 
-            suffix_range = torch.arange(suffix_len, dtype=torch.int64)
-            bucket_idx = torch.searchsorted(
-                relative_positions, suffix_range, right=True
-            )
-            last_delim = relative_positions[torch.clamp(bucket_idx - 1, min=0)]
-            pos_within_item = suffix_range - last_delim
-
-            token_pos_in_items_ptr.append(pos_within_item.to(torch.uint16))
-
+            pos_within_item += prefix_len - 1
             token_slice = slice(seq_start + first_delim, seq_end)
-            forward_batch.positions[token_slice] = (
-                prefix_len + pos_within_item - 1
-            ).to(device, non_blocking=True)
+            forward_batch.positions[token_slice].copy_(
+                torch.from_numpy(pos_within_item), non_blocking=True
+            )
             if forward_batch.mrope_positions is not None and (
                 forward_batch.mm_inputs is None or forward_batch.mm_inputs[i] is None
             ):
@@ -878,38 +866,27 @@ class FlashInferAttnBackend(AttentionBackend):
 
             seq_start = seq_end
 
-        # Pad token_pos_in_items_ptr to a common length for batch processing.
-        if token_pos_in_items_ptr:
-            token_pos_in_items_len = max(t.numel() for t in token_pos_in_items_ptr)
-            token_pos_in_items_ptr = [
-                torch.cat(
-                    [
-                        t,
-                        torch.zeros(
-                            token_pos_in_items_len - t.numel(), dtype=torch.uint16
-                        ),
-                    ]
-                )
-                for t in token_pos_in_items_ptr
-            ]
-
-        if not prefix_len_ptr or not token_pos_in_items_ptr:
+        if not item_positions:
             return MultiItemScoringParams()
 
-        # Build the result on the host, then move each tensor to the device once.
-        max_item_len_ptr = torch.stack(
-            [t.to(torch.int32).max().to(torch.uint16) for t in token_pos_in_items_ptr],
-            dim=0,
+        token_pos_in_items_len = max(pos.size for pos in item_positions)
+        padded_positions = np.zeros(
+            (len(item_positions), token_pos_in_items_len), dtype=np.uint16
         )
+        for row, pos in zip(padded_positions, item_positions):
+            row[: pos.size] = pos
+
         return MultiItemScoringParams(
-            prefix_len_ptr=torch.tensor(prefix_len_ptr, dtype=torch.uint32).to(
-                device, non_blocking=True
-            ),
-            token_pos_in_items_ptr=torch.cat(token_pos_in_items_ptr, dim=0).to(
+            prefix_len_ptr=torch.tensor(
+                prefix_lens, dtype=torch.uint32, device="cpu"
+            ).to(device, non_blocking=True),
+            token_pos_in_items_ptr=torch.from_numpy(padded_positions.ravel()).to(
                 device, non_blocking=True
             ),
             token_pos_in_items_len=token_pos_in_items_len & 0xFFFFFFFF,
-            max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=True),
+            max_item_len_ptr=torch.from_numpy(padded_positions.max(axis=1)).to(
+                device, non_blocking=True
+            ),
         )
 
     def init_forward_metadata_out_graph(

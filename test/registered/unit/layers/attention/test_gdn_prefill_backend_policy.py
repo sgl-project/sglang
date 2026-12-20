@@ -55,6 +55,8 @@ def make_runner(
     testcase,
     *,
     state_dtype=torch.bfloat16,
+    activation_dtype=torch.float16,
+    state_heads=16,
     key_dim=128,
     value_dim=128,
     **arg_overrides,
@@ -81,6 +83,11 @@ def make_runner(
             linear_key_head_dim=key_dim,
             linear_value_head_dim=value_dim,
             state_dtype=state_dtype,
+            supports_hopper_mis=(
+                activation_dtype == torch.float16
+                and state_heads == 16
+                and key_dim == value_dim == 128
+            ),
         ),
     )
 
@@ -168,10 +175,21 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         )
         return backend, nominal_capability
 
-    def test_mis_requires_triton_prefill_backend(self):
-        runner = make_runner(self, enable_mis=True)
-        with self.assertRaisesRegex(ValueError, "Triton linear-attention prefill"):
-            validate_gdn_mis_backend(LinearAttnKernelBackend.FLASHINFER)
+    def test_mis_accepts_flashinfer_prefill_only_on_hopper(self):
+        make_runner(self, enable_mis=True)
+        with patch.object(gdn_backend, "is_cuda", return_value=True):
+            for capability in ((8, 0), (9, 0), (10, 0)):
+                with (
+                    self.subTest(capability=capability),
+                    patch.object(
+                        torch.cuda, "get_device_capability", return_value=capability
+                    ),
+                ):
+                    if capability == (9, 0):
+                        validate_gdn_mis_backend(LinearAttnKernelBackend.FLASHINFER)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "FlashInfer on Hopper"):
+                            validate_gdn_mis_backend(LinearAttnKernelBackend.FLASHINFER)
 
     def test_mis_rejects_page_major_layout(self):
         make_runner(self, enable_mis=True, enable_page_major_kv_layout=True)
@@ -205,6 +223,34 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             ),
         )
         return "flashinfer" if backends.prefill.is_flashinfer() else None
+
+    def test_selects_flashinfer_for_hopper_mis_without_chunking(self):
+        runner = make_runner(
+            self, enable_mis=True, chunked_prefill_size=-1, state_dtype=torch.float32
+        )
+        self.assertEqual(self.apply_policy(runner, capability=(9, 0)), "flashinfer")
+
+    def test_mis_keeps_triton_outside_the_measured_domain(self):
+        cases = (
+            ({"linear_attn_prefill_backend": "triton"}, {}),
+            ({"enable_deterministic_inference": True}, {}),
+            ({"activation_dtype": torch.bfloat16}, {}),
+            ({"state_dtype": torch.bfloat16}, {}),
+            ({"state_heads": 8}, {}),
+            ({}, {"capability": (10, 0)}),
+            ({}, {"flashinfer_available": False}),
+        )
+        for overrides, hardware in cases:
+            with self.subTest(overrides=overrides, hardware=hardware):
+                args = dict(
+                    enable_mis=True,
+                    chunked_prefill_size=-1,
+                    state_dtype=torch.float32,
+                )
+                args.update(overrides)
+                target = {"capability": (9, 0), **hardware}
+                runner = make_runner(self, **args)
+                self.assertIsNone(self.apply_policy(runner, **target))
 
     def test_declines_when_deterministic_inference_is_enabled(self):
         """Batch-sensitive GDN prefill must not bypass deterministic inference."""

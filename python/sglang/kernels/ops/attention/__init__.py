@@ -450,6 +450,12 @@ register_op(
     spec.CUDA_OR_HIP,
     module="triton_gdn_fused_proj",
 )
+register_op(
+    "attention.mis_branch_gdn_prepare",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="linear.mis_branch_prepare",
+)
 # tcgen05 + TMEM: datacenter Blackwell only (SM100 / SM103), not SM120.
 for _mod, _fn in [
     ("linear.gdn_blackwell", "chunk_gated_delta_rule_cutedsl"),

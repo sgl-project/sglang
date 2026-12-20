@@ -73,6 +73,7 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers.mis_score_positions import mis_score_positions
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -2150,22 +2151,9 @@ class LogitsProcessor(nn.Module):
         # Compute positions just before each delimiter.
         # Build offset-adjusted indices on CPU, then do a single CPU→GPU transfer.
         device = input_ids.device
-        all_tensors = []
-        if logits_metadata.extend_seq_lens_cpu is not None:
-            offset = 0
-            for req_seq_len, indices_tensor in zip(
-                logits_metadata.extend_seq_lens_cpu, multi_item_delimiter_indices
-            ):
-                if len(indices_tensor) > 0:
-                    # Note: if the first delimiter is at position 0 (empty query),
-                    # indices - 1 wraps to -1. This is harmless — the first
-                    # delimiter entry is always discarded by
-                    # _process_multi_item_scoring_results.
-                    all_tensors.append(indices_tensor + (offset - 1))
-                offset += req_seq_len
-        else:
-            all_tensors.append(multi_item_delimiter_indices[0] - 1)
-        multi_item_indices = torch.cat(all_tensors).to(device, non_blocking=True)
+        multi_item_indices = mis_score_positions(
+            multi_item_delimiter_indices, logits_metadata.extend_seq_lens_cpu
+        ).to(device, non_blocking=True)
 
         # Extract hidden states at delimiter positions for multi-item scoring
         sliced_hidden = hidden_states[multi_item_indices]
