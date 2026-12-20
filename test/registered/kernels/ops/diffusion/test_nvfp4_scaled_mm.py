@@ -169,6 +169,10 @@ def _dequantize_nvfp4(
     return (unpacked * (scales_linear / global_scale).unsqueeze(-1)).reshape(rows, cols)
 
 
+def _fp8_scale(scale: torch.Tensor) -> torch.Tensor:
+    return scale.view(torch.float8_e4m3fn) if scale.dtype == torch.uint8 else scale
+
+
 def _quantize_weight_for_checkpoint(
     weight: torch.Tensor, weight_global_scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -177,9 +181,7 @@ def _quantize_weight_for_checkpoint(
         weight_global_scale,
         is_sf_swizzled_layout=False,
     )
-    if weight_scale_linear.dtype == torch.uint8:
-        weight_scale_linear = weight_scale_linear.view(torch.float8_e4m3fn)
-    return weight_fp4, weight_scale_linear.contiguous()
+    return weight_fp4, _fp8_scale(weight_scale_linear).contiguous()
 
 
 def _set_diffusion_fp4_backend(
@@ -325,24 +327,12 @@ def test_flux2_fused_nvfp4_swiglu_quant_matches_unfused() -> None:
     generator = torch.Generator(device=DEVICE)
     generator.manual_seed(20260830)
 
-    x = torch.randn(
-        (batch, seq_len, hidden_size),
-        device=DEVICE,
-        dtype=DTYPE,
-        generator=generator,
-    )
-    weight_in = torch.randn(
-        (2 * inner_size, hidden_size),
-        device=DEVICE,
-        dtype=DTYPE,
-        generator=generator,
-    )
-    weight_out = torch.randn(
-        (output_size, inner_size),
-        device=DEVICE,
-        dtype=DTYPE,
-        generator=generator,
-    )
+    def randn(shape):
+        return torch.randn(shape, device=DEVICE, dtype=DTYPE, generator=generator)
+
+    x = randn((batch, seq_len, hidden_size))
+    weight_in = randn((2 * inner_size, hidden_size))
+    weight_out = randn((output_size, inner_size))
 
     input_global_scale = _make_global_scale(x)
     weight_in_global_scale = _make_global_scale(weight_in)
@@ -432,19 +422,34 @@ def _make_mm_inputs(m: int, n: int, k: int, *, seed: int):
 
 
 def _quantize_pair(quantize_op, x, weight, input_global_scale, weight_global_scale):
-    x_fp4, x_scale_swizzled = quantize_op(x, input_global_scale)
-    weight_fp4, weight_scale_swizzled = quantize_op(weight, weight_global_scale)
-    if x_scale_swizzled.dtype == torch.uint8:
-        x_scale_swizzled = x_scale_swizzled.view(torch.float8_e4m3fn)
-    if weight_scale_swizzled.dtype == torch.uint8:
-        weight_scale_swizzled = weight_scale_swizzled.view(torch.float8_e4m3fn)
-    return x_fp4, x_scale_swizzled, weight_fp4, weight_scale_swizzled
+    x_fp4, x_scale = quantize_op(x, input_global_scale)
+    weight_fp4, weight_scale = quantize_op(weight, weight_global_scale)
+    return x_fp4, _fp8_scale(x_scale), weight_fp4, _fp8_scale(weight_scale)
 
 
-@pytest.mark.skipif(
-    not _nvfp4_supported(),
-    reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
-)
+def _reference_mm(pair, input_global_scale, weight_global_scale):
+    x_fp4, x_scale, weight_fp4, weight_scale = pair
+    return torch.matmul(
+        _dequantize_nvfp4(x_fp4, x_scale, input_global_scale),
+        _dequantize_nvfp4(weight_fp4, weight_scale, weight_global_scale).t(),
+    )
+
+
+def _scaled_mm(gemm_op, pair, alpha, backend):
+    x_fp4, x_scale, weight_fp4, weight_scale = pair
+    return gemm_op(
+        x_fp4, weight_fp4.t(), x_scale, weight_scale.t(), alpha, DTYPE, backend=backend
+    )
+
+
+def _requires_nvfp4_mm():
+    return pytest.mark.skipif(
+        not _nvfp4_supported(),
+        reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
+    )
+
+
+@_requires_nvfp4_mm()
 @pytest.mark.parametrize(
     "backend", [None, "flashinfer_trtllm"], ids=["default", "flashinfer_trtllm"]
 )
@@ -456,10 +461,7 @@ def test_checkpoint_processing(
     _build_layer(*_make_checkpoint_inputs(n, k, seed=20260404 + m + n + k))
 
 
-@pytest.mark.skipif(
-    not _nvfp4_supported(),
-    reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
-)
+@_requires_nvfp4_mm()
 @pytest.mark.parametrize("mode", ["flashinfer2"])
 def test_flux2_shape_correctness(mode: str) -> None:
     m, n, k = FLUX2_PROJECTION_SHAPE
@@ -469,33 +471,17 @@ def test_flux2_shape_correctness(mode: str) -> None:
     )
     alpha = (1.0 / (input_global_scale * weight_global_scale)).to(torch.float32)
 
-    x_fp4, x_scale_swizzled, weight_fp4, weight_scale_swizzled = _quantize_pair(
+    pair = _quantize_pair(
         quantize_op, x, weight, input_global_scale, weight_global_scale
     )
-
-    expected = torch.matmul(
-        _dequantize_nvfp4(x_fp4, x_scale_swizzled, input_global_scale),
-        _dequantize_nvfp4(weight_fp4, weight_scale_swizzled, weight_global_scale).t(),
-    )
-
-    actual = gemm_op(
-        x_fp4,
-        weight_fp4.t(),
-        x_scale_swizzled,
-        weight_scale_swizzled.t(),
-        alpha,
-        DTYPE,
-        backend=gemm_backend,
-    )
+    expected = _reference_mm(pair, input_global_scale, weight_global_scale)
+    actual = _scaled_mm(gemm_op, pair, alpha, gemm_backend)
 
     diff = _calc_diff(actual, expected.to(dtype=DTYPE))
     assert diff < DEEPGEMM_FP4_MAX_DIFF, f"{mode=}, {m=}, {n=}, {k=}, {diff=:.6f}"
 
 
-@pytest.mark.skipif(
-    not _nvfp4_supported(),
-    reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
-)
+@_requires_nvfp4_mm()
 def test_flux2_shape_correctness_flashinfer_trtllm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -514,25 +500,16 @@ def test_flux2_shape_correctness_flashinfer_trtllm(
     )
     actual = method.apply(layer, x)
 
-    x_fp4, x_scale_swizzled, weight_fp4_ref, weight_scale_swizzled = _quantize_pair(
+    pair = _quantize_pair(
         flashinfer.fp4_quantize, x, weight, input_global_scale, weight_global_scale
     )
-
-    expected = torch.matmul(
-        _dequantize_nvfp4(x_fp4, x_scale_swizzled, input_global_scale),
-        _dequantize_nvfp4(
-            weight_fp4_ref, weight_scale_swizzled, weight_global_scale
-        ).t(),
-    )
+    expected = _reference_mm(pair, input_global_scale, weight_global_scale)
 
     diff = _calc_diff(actual, expected.to(dtype=DTYPE))
     assert diff < DEEPGEMM_FP4_MAX_DIFF, f"{m=}, {n=}, {k=}, {diff=:.6f}"
 
 
-@pytest.mark.skipif(
-    not _nvfp4_supported(),
-    reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
-)
+@_requires_nvfp4_mm()
 @pytest.mark.parametrize(
     "backend", [None, "flashinfer_trtllm"], ids=["default", "flashinfer_trtllm"]
 )
@@ -608,10 +585,7 @@ def test_wan_prequantized_projection_bias(monkeypatch, rows, bias_kind):
     assert launches == ([(rows, n)] if use_epilogue else [])
 
 
-@pytest.mark.skipif(
-    not _nvfp4_supported(),
-    reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
-)
+@_requires_nvfp4_mm()
 def test_flux2_swizzled_scale_checkpoint_flashinfer_trtllm_matches_cudnn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -623,10 +597,10 @@ def test_flux2_swizzled_scale_checkpoint_flashinfer_trtllm_matches_cudnn(
     )
     alpha = (1.0 / (input_global_scale * weight_global_scale)).to(torch.float32)
 
-    x_fp4, x_scale_swizzled, weight_fp4, weight_scale_swizzled = _quantize_pair(
+    pair = _quantize_pair(
         flashinfer.fp4_quantize, x, weight, input_global_scale, weight_global_scale
     )
-
+    _, _, weight_fp4, weight_scale_swizzled = pair
     method, layer = _build_layer(
         weight_fp4,
         weight_scale_swizzled,
@@ -636,24 +610,13 @@ def test_flux2_swizzled_scale_checkpoint_flashinfer_trtllm_matches_cudnn(
     )
     actual = method.apply(layer, x)
 
-    expected = flashinfer.mm_fp4(
-        x_fp4,
-        weight_fp4.t(),
-        x_scale_swizzled,
-        weight_scale_swizzled.t(),
-        alpha,
-        DTYPE,
-        backend="cudnn",
-    )
+    expected = _scaled_mm(flashinfer.mm_fp4, pair, alpha, "cudnn")
 
     diff = _calc_diff(actual, expected)
     assert diff < DEEPGEMM_FP4_MAX_DIFF, f"{m=}, {n=}, {k=}, {diff=:.6f}"
 
 
-@pytest.mark.skipif(
-    not _nvfp4_supported(),
-    reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
-)
+@_requires_nvfp4_mm()
 def test_checkpoint_processing_flashinfer_trtllm_cpu_weight_scale(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
