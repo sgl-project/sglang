@@ -19,7 +19,12 @@ from sglang.srt.debug_utils.engine_snapshot.config import (
     replay_kwargs,
     validate_config,
 )
-from sglang.srt.debug_utils.engine_snapshot.state import capture, capture_kv, restore_kv
+from sglang.srt.debug_utils.engine_snapshot.state import (
+    DecodeCheckpoint,
+    capture,
+    capture_kv,
+    restore_kv,
+)
 from sglang.srt.debug_utils.engine_snapshot.storage import (
     Store,
     atomic_write,
@@ -58,6 +63,7 @@ class TestEngineSnapshot(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.store = Store(root.name, 2, {})
+        self.addCleanup(self.store.close)
         self.metadata = {
             "batch": {"forward_mode": "EXTEND", "batch_size": 2},
             "facts": {"all_greedy": True},
@@ -135,6 +141,113 @@ class TestEngineSnapshot(unittest.TestCase):
         pool.size = 7
         with self.assertRaisesRegex(ValueError, "slots"):
             restore_kv(runner, self.metadata, tensors)
+
+    def test_checkpoint_outlives_initial_step(self):
+        for keep in (1, 4):
+            store = Store(self.store.run, keep, {})
+            self.addCleanup(store.close)
+            checkpoint = DecodeCheckpoint(10)
+            table = torch.arange(16).repeat(2, 1)
+            runner = SimpleNamespace(
+                device="cpu",
+                token_to_kv_pool=Pool(),
+                req_to_token_pool=SimpleNamespace(req_to_token=table),
+            )
+            # Retain the final delta when keep=1 and cross a checkpoint when keep=4.
+            for offset in range(10 if keep == 1 else 11):
+                n = 4 + offset
+                meta = {
+                    "batch": {"forward_mode": "DECODE", "batch_size": 1, "rids": ["a"]}
+                }
+                tensors = {
+                    "batch.req_pool_indices": torch.tensor([1]),
+                    "batch.seq_lens": torch.tensor([n]),
+                    "batch.out_cache_loc": torch.tensor([n - 1]),
+                }
+                capture_kv(runner, meta, tensors, checkpoint)
+                path = store.commit(meta, tensors)
+                if offset == 0:
+                    first = path
+                    inode = (first / "state.safetensors").stat().st_ino
+                elif offset < 10:
+                    self.assertEqual(tensors["slots"].tolist(), list(range(3, n - 1)))
+                    self.assertEqual((path / "base.safetensors").stat().st_ino, inode)
+                else:
+                    self.assertNotIn("base", meta["kv"])
+                    self.assertEqual(tensors["slots"].numel(), n - 1)
+            self.assertFalse(first.exists())
+            self.assertEqual(len(steps(store.run)), keep)
+            for step in steps(store.run):
+                meta = read_json(step / "batch.json")
+                data = load_file(str(step / "state.safetensors"))
+                base_path = step / "base.safetensors"
+                base = load_file(str(base_path)) if base_path.exists() else None
+                if base is not None:
+                    with self.assertRaisesRegex(ValueError, "Missing KV checkpoint"):
+                        restore_kv(runner, meta, data)
+                pool = runner.token_to_kv_pool
+                pool.keys.fill_(-1)
+                table.zero_()
+                restore_kv(runner, meta, data, base)
+                n = data["batch.seq_lens"].item()
+                torch.testing.assert_close(table[1, :n], torch.arange(n))
+                torch.testing.assert_close(pool.keys[: n - 1], torch.arange(n - 1))
+                self.assertEqual(pool.keys[n - 1].item(), -1)
+
+    def test_checkpoint_invalidation(self):
+        with self.assertRaisesRegex(ValueError, "positive"):
+            DecodeCheckpoint(0)
+
+        def record(rid, slots, mode="DECODE"):
+            row = torch.tensor(slots)
+            tensors = {
+                "row.0": row,
+                "batch.req_pool_indices": torch.tensor([1]),
+                "batch.out_cache_loc": row[-1:],
+            }
+            layout = {}
+            checkpoint.select(
+                {"forward_mode": mode, "rids": [rid]}, tensors, [row[:-1]], layout
+            )
+            return "base" in layout
+
+        for interval in (1, 10):
+            checkpoint = DecodeCheckpoint(interval)
+            self.assertFalse(record("a", [1, 2]))
+            self.assertEqual(record("a", [1, 2, 3]), interval > 1)
+            self.assertFalse(record("b", [1, 2, 3, 4]))
+            self.assertFalse(record("b", [5, 2, 3, 4, 6]))
+            self.assertFalse(record("b", [5, 2, 3, 4, 6, 5]))
+            self.assertFalse(record("b", [7, 8], "EXTEND"))
+            self.assertFalse(record("b", [7, 8, 9]))
+
+    def test_packed_kv_restore(self):
+        pool = Mock(layer_num=2, page_size=1, size=15, cpu_offloading_chunk_size=2)
+        runner = SimpleNamespace(
+            device="cpu",
+            token_to_kv_pool=pool,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros(3, 4, dtype=torch.long)
+            ),
+        )
+        self.metadata["kv"] = {"layers": 2, "page_size": 1}
+        packed = torch.arange(12).reshape(2, 3, 2, 1, 1)
+        self.tensors.update(
+            {
+                "slots": torch.tensor([2, 4, 9]),
+                "kv": packed,
+                "row.0": torch.tensor([4, 2, 6]),
+                "row.1": torch.tensor([4, 2, 9, 7]),
+            }
+        )
+        restore_kv(runner, self.metadata, self.tensors)
+        chunks, slots = pool.load_cpu_copy.call_args.args
+        torch.testing.assert_close(slots, self.tensors["slots"])
+        for layer, parts in enumerate(chunks):
+            for kind in range(2):
+                torch.testing.assert_close(
+                    torch.cat([p[kind] for p in parts]), packed[kind, :, layer]
+                )
 
     def test_retention_and_interrupted_write(self):
         paths = [self.store.commit({}, {}) for _ in range(3)]

@@ -43,6 +43,11 @@ def checked_rows(metadata, tensors):
 def replay_step(runner, path, args):
     metadata = read_json(path / "batch.json")
     tensors = load_file(str(path / "state.safetensors"))
+    base = (
+        load_file(str(path / "base.safetensors"))
+        if "base" in metadata.get("kv", {})
+        else None
+    )
     expected = (
         read_json(path / "route.json") if (path / "route.json").exists() else None
     )
@@ -65,7 +70,7 @@ def replay_step(runner, path, args):
     maximum = 0.0
     for _ in range(args.repeat):
         observed = None
-        batch = restore(runner, metadata, tensors)
+        batch = restore(runner, metadata, tensors, base)
         batch.snapshot_dispatch = check_dispatch
         result = runner.forward(batch)
         if observed is None:
@@ -120,7 +125,7 @@ def main():
         parser.error("Layer hooks require --force-eager")
     paths = steps(args.snapshot_dir, args.step)
     config = read_json(args.snapshot_dir / "engine.json")
-    if config["version"] != VERSION:
+    if config["version"] not in (1, VERSION):
         parser.error("Unsupported snapshot version")
     scheduler = initialize(config, force_eager=args.force_eager)
     runner = scheduler.tp_worker.model_runner

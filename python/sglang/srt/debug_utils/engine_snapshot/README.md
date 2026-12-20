@@ -20,6 +20,19 @@ At dispatch the runner writes the actual eager or graph path and shape key.
 After sampling the worker publishes the pre-sampling logits and output IDs.
 An interrupted step can therefore have no dispatch record or reference.
 
+`--engine-snapshot-steps` limits the number of retained steps. Independently,
+`--engine-snapshot-kv-interval` (default 10) limits how many consecutive
+decode steps share a full KV checkpoint. Every step records its own inputs.
+Each later step stores the entire KV tail since the checkpoint and a hard
+link to the checkpoint's state file as `base.safetensors`. For example, if
+only steps 106–109 remain, all four can still read the KV saved at step 100.
+Replaying step 109 does not run steps 100–108.
+
+Reuse assumes that existing prefix slots are immutable. Prefill, a change
+in requests or slot mappings, or a break in one-token appends starts a new
+checkpoint. Set the interval to 1 to investigate unexpected writes to old
+KV slots or to record on a filesystem without hard links.
+
 Keep the directory private. It contains token IDs, request IDs, KV, logits and
 model settings. SGLang's known credential fields are omitted. Review any
 custom options for secrets. Only replay your own trusted snapshots because

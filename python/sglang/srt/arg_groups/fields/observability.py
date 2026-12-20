@@ -221,6 +221,11 @@ class Observability(msgspec.Struct):
         str, "Parent directory for private, per-run engine snapshots."
     ] = "engine-snapshots"
     engine_snapshot_steps: A[int, "Number of independent forwards to keep per run."] = 4
+    engine_snapshot_kv_interval: A[
+        int,
+        "Save a full KV checkpoint every N consecutive decode steps with the "
+        "same batch. Set to 1 to save the full prefix on every step.",
+    ] = 10
 
     debug_tensor_dump_output_folder: A[
         Optional[str],

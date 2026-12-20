@@ -2450,6 +2450,9 @@ class Scheduler(
             self.decode_offload_manager.release_host_resources()
         if self.hbm_lender is not None:
             self.hbm_lender.close()
+        recorder = getattr(self.tp_worker, "snapshot_recorder", None)
+        if recorder is not None:
+            recorder.store.close()
         destroy_global_experts_capturer()
         destroy_global_indexer_capturer()
 

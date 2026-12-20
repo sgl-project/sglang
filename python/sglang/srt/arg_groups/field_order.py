@@ -619,5 +619,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_engine_snapshot",
     "engine_snapshot_dir",
     "engine_snapshot_steps",
+    "engine_snapshot_kv_interval",
 )
 # fmt: on

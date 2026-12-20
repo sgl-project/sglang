@@ -8,6 +8,7 @@ _IGNORED = {
     "enable_engine_snapshot",
     "engine_snapshot_dir",
     "engine_snapshot_steps",
+    "engine_snapshot_kv_interval",
     "debug_tensor_dump_output_folder",
     "debug_tensor_dump_layers",
 }
