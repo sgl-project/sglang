@@ -1479,6 +1479,8 @@ def _deterministic_attention_backend(view: Any) -> dict:
             else:
                 # fallback to flashinfer on Blackwell for non-DeepSeek models
                 backend = "flashinfer"
+        elif get_platform().is_hopper_with_cuda_12_3 and not get_platform().has_sgl_fa3:
+            backend = "triton"
         else:
             # Hopper (SM90) and older architectures
             backend = "fa3"

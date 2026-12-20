@@ -1982,6 +1982,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
     "has_flashinfer": "is_flashinfer_available",
+    "has_sgl_fa3": "is_sgl_fa3_available",
 }
 
 # Not yes/no facts, same address.

@@ -74,6 +74,7 @@ __all__ = [
     "use_intel_amx_backend",
     "xpu_has_xmx_support",
     "is_flashinfer_available",
+    "is_sgl_fa3_available",
     "is_nvidia_cublas_version_ge_12_9",
     "empty_device_cache",
     "get_available_gpu_memory",
@@ -428,6 +429,12 @@ def is_flashinfer_available() -> bool:
         and current_platform.capabilities.supports_flashinfer
         and find_spec("flashinfer") is not None
     )
+
+
+@lru_cache(maxsize=1)
+def is_sgl_fa3_available() -> bool:
+    """Check whether sgl-fa3 is installed. Only x86_64 wheels are published."""
+    return find_spec("sgl_fa3") is not None
 
 
 def is_nvidia_cublas_version_ge_12_9():

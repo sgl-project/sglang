@@ -409,7 +409,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
     Auto select the fastest attention backend.
 
     1. Models with MHA Architecture (e.g: Llama, QWen)
-        1.1 We will turn on FA3 on hopper unless user use spec decode with topk > 1 or page_size > 1.
+        1.1 We will turn on FA3 on hopper if sgl-fa3 is installed, unless user use spec decode with topk > 1 or page_size > 1.
         1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1,
            when trtllm-gen ships kernels for the model's head dims. Otherwise use fa4 if it
            supports them (and for asymmetric K/V), else triton.
@@ -417,7 +417,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         1.3 In other cases, we will use flashinfer if available and its FA2 prefill
             handles the model's head dims, otherwise use triton.
     2. Models with MLA Architecture and using FA3
-        2.1 We will use FA3 backend on hopper.
+        2.1 We will use FA3 backend on hopper if sgl-fa3 is installed.
         2.2 We will use Flashinfer backend on blackwell.
         2.3 Otherwise, we will use triton backend.
     """
@@ -439,7 +439,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         # MHA architecture
 
         if (
-            get_platform().is_sail or get_platform().is_hopper_with_cuda_12_3
+            get_platform().is_sail
+            or (get_platform().is_hopper_with_cuda_12_3 and get_platform().has_sgl_fa3)
         ) and is_no_spec_infer_or_topk_one(resolved_view(server_args)):
             # Note: flashinfer 0.6.1 caused performance regression on Hopper attention kernel
             # Before the kernel is fixed, we choose fa3 as the default backend on Hopper MHA
@@ -476,7 +477,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             return "triton"
     else:
         # MLA architecture
-        if get_platform().is_hopper_with_cuda_12_3:
+        if get_platform().is_hopper_with_cuda_12_3 and get_platform().has_sgl_fa3:
             return "fa3"
         elif get_platform().is_sm100:
             return "flashinfer"

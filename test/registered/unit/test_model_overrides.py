@@ -1975,6 +1975,81 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
 
+class TestHopperDefaultAttnBackendWithoutSglFa3(CustomTestCase):
+    """A Hopper host without sgl-fa3 (GH200: only x86_64 wheels are published) must not
+    default to fa3, which fails at startup with ModuleNotFoundError."""
+
+    def test_default_backend(self):
+        server_args = SimpleNamespace(
+            speculative_algorithm=None, speculative_eagle_topk=None
+        )
+        # (is_sail, has_sgl_fa3, MLA model) -> backend
+        cases = {
+            "MHA without sgl-fa3": ((False, False, False), "flashinfer"),
+            "MLA without sgl-fa3": ((False, False, True), "triton"),
+            "MHA with sgl-fa3": ((False, True, False), "fa3"),
+            "MLA with sgl-fa3": ((False, True, True), "fa3"),
+            "SAIL ships its own fa3": ((True, False, False), "fa3"),
+        }
+        for label, ((is_sail, has_sgl_fa3, mla), expected) in cases.items():
+            with (
+                self.subTest(label),
+                override_platform(
+                    is_sail=is_sail,
+                    is_hopper_with_cuda_12_3=not is_sail,
+                    has_sgl_fa3=has_sgl_fa3,
+                    is_sm100=False,
+                    is_hip=False,
+                    has_flashinfer=True,
+                ),
+                patch.object(base_module, "is_mps", return_value=False),
+            ):
+                self.assertEqual(
+                    base_module.get_default_attn_backend(
+                        server_args,
+                        use_mla_backend=mla,
+                        model_config=_sm100_head_dim_model_config(128),
+                    ),
+                    expected,
+                )
+
+    def test_deterministic_default_backend(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        # (Hopper, has_sgl_fa3) -> backend
+        cases = {
+            "Hopper without sgl-fa3": ((True, False), "triton"),
+            "Hopper with sgl-fa3": ((True, True), "fa3"),
+            "not Hopper (MUSA ships its own fa3)": ((False, False), "fa3"),
+        }
+        for label, ((is_hopper, has_sgl_fa3), expected) in cases.items():
+            view = ResolvedView(
+                SimpleNamespace(
+                    enable_deterministic_inference=True,
+                    attention_backend=None,
+                    prefill_attention_backend=None,
+                    decode_attention_backend=None,
+                    model_path="org/model",
+                )
+            )
+            with (
+                self.subTest(label),
+                override_platform(
+                    is_xpu=False,
+                    is_hip=False,
+                    is_sm100=False,
+                    is_sm120=False,
+                    is_hopper_with_cuda_12_3=is_hopper,
+                    has_sgl_fa3=has_sgl_fa3,
+                ),
+            ):
+                self.assertEqual(
+                    _deterministic_attention_backend(view),
+                    {"attention_backend": expected},
+                )
+
+
 class TestStep5Overrides(CustomTestCase):
     def _overrides(self, **options):
         from sglang.srt.arg_groups.model_overrides.step5 import _step5_overrides
