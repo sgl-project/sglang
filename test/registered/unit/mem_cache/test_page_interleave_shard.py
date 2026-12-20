@@ -2071,7 +2071,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 "layer_first",
                 "unified",
                 NotImplementedError,
-                "single page_unified KV pool",
+                "requires a page_unified KV pool",
             ),
         ):
             with (
@@ -2225,9 +2225,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 unittest.mock.patch.object(
                     StorageBackendFactory, "create_backend"
                 ) as create_backend,
-                self.assertRaisesRegex(
-                    NotImplementedError, "composite and sidecar pools"
-                ),
+                self.assertRaisesRegex(NotImplementedError, "other composite pools"),
             ):
                 self._attach(self._controller(0, sidecar=True), storage_backend=backend)
             create_backend.assert_not_called()
@@ -2251,7 +2249,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 {"layout": "page_first", "is_mla": False},
                 {},
                 NotImplementedError,
-                "single page_unified KV pool",
+                "requires a page_unified KV pool",
             ),
         ):
             with (
