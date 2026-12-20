@@ -1,5 +1,6 @@
 """Generation steps without a host length mirror get their sums from a no-sync device copy."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -70,3 +71,7 @@ def test_a_host_mirror_stages_nothing():
     )
     _, lens = _profiled_names(lambda: build_step_span_name(batch, forward_id=1))
     assert lens == []
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
