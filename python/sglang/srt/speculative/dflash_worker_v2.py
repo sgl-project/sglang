@@ -2996,6 +2996,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         compact_tokens: tuple[int, ...] = ()
+        aux_capture_bs = buckets
         if (
             _is_npu
             and self._verify_planner is not None
@@ -3008,9 +3009,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             cap_toks = ragged_capture_num_tokens(model_runner=target_runner)
             if cap_toks:
                 compact_tokens = tuple(cap_toks)
+                # Under NPU compact verify, high-BS steps append via
+                # compact_graphs rather than full-block graphs. Keep static
+                # full-block aux graphs only up to max(static_verify_max_bs, 8)
+                # to stay within Ascend STARS 2.0 per-device NPUGraph model slots.
+                aux_static_max = max(npu_static_verify_max_bs(), 8)
+                aux_capture_bs = [
+                    bs for bs in buckets if bs <= aux_static_max
+                ] or [buckets[0]]
         runner = DFlashAuxGraphRunner(
             append,
-            capture_bs=buckets,
+            capture_bs=aux_capture_bs,
             block_size=int(self.block_size),
             hidden_width=width,
             hidden_dtype=hidden_dtype,

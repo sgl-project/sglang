@@ -337,46 +337,60 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
         w_no_graph = _make_worker(runner=None)
         self.assertEqual(
             w_no_graph._resolve_adaptive_draft_block_size(
-                batch=batch_default_false, bs=16, block_size=16
+                batch=batch_default_false, bs=24, block_size=16
             ),
             16,
         )
-        runner_custom = _FakeDraftRunner([1, 4, 16, 64], require_mlp_sync=False)
+        runner_custom = _FakeDraftRunner([1, 4, 24, 64], require_mlp_sync=False)
         w_custom = _make_worker(runner=runner_custom)
         self.assertEqual(
             w_custom._resolve_adaptive_draft_block_size(
                 batch=batch_default_false, bs=8, block_size=16
             ),
-            8,
+            10,
         )
         self.assertEqual(
             w_custom._resolve_adaptive_draft_block_size(
-                batch=batch_default_false, bs=17, block_size=16
+                batch=batch_default_false, bs=25, block_size=16
             ),
             6,
         )
-        runner_sync = _FakeDraftRunner([1, 4, 16, 64], require_mlp_sync=True)
-        w_sync = _make_worker(runner=runner_sync)
+        runner_std = _FakeDraftRunner([1, 4, 8, 16, 32, 64], require_mlp_sync=False)
+        w_std = _make_worker(runner=runner_std)
         self.assertEqual(
-            w_sync._resolve_adaptive_draft_block_size(
+            w_std._resolve_adaptive_draft_block_size(
                 batch=batch_default_false, bs=16, block_size=16
             ),
             16,
         )
         self.assertEqual(
-            w_sync._resolve_adaptive_draft_block_size(
-                batch=batch_ok, bs=16, block_size=16
+            w_std._resolve_adaptive_draft_block_size(
+                batch=batch_default_false, bs=32, block_size=16
             ),
-            8,
+            10,
+        )
+        runner_sync = _FakeDraftRunner([1, 4, 24, 64], require_mlp_sync=True)
+        w_sync = _make_worker(runner=runner_sync)
+        self.assertEqual(
+            w_sync._resolve_adaptive_draft_block_size(
+                batch=batch_default_false, bs=24, block_size=16
+            ),
+            16,
+        )
+        self.assertEqual(
+            w_sync._resolve_adaptive_draft_block_size(
+                batch=batch_ok, bs=24, block_size=16
+            ),
+            10,
         )
         w_eager_sampler = _make_worker(sampler=None, runner=runner_custom)
         self.assertEqual(
             w_eager_sampler._resolve_adaptive_draft_block_size(
-                batch=batch_ok, bs=16, block_size=16
+                batch=batch_ok, bs=24, block_size=16
             ),
             16,
         )
-        runner_nopad = _FakeDraftRunner([1, 4, 16, 64], disable_padding=True)
+        runner_nopad = _FakeDraftRunner([1, 4, 24, 64], disable_padding=True)
         w_nopad = _make_worker(runner=runner_nopad)
         self.assertEqual(
             w_nopad._resolve_adaptive_draft_block_size(
@@ -386,9 +400,9 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
         )
         self.assertEqual(
             w_nopad._resolve_adaptive_draft_block_size(
-                batch=batch_ok, bs=16, block_size=16
+                batch=batch_ok, bs=24, block_size=16
             ),
-            8,
+            10,
         )
         with mock.patch(
             "sglang.srt.speculative.dflash_worker_v2.SIMULATE_ACC_LEN", 12.0
@@ -607,6 +621,69 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
                     confidence=conf.to("npu"), budget=budget, cfg=cfg
                 ).cpu()
                 torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    def test_aux_static_graph_pruning_under_compact_verify(self):
+        """Under NPU compact verify, static full-block aux graphs are capped at
+        max(static_verify_max_bs, 8) so 12-bucket capture stays within STARS 2.0 slots."""
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        captured_kwargs = {}
+
+        class _DummyAuxRunner:
+            def __init__(self, append, **kwargs):
+                captured_kwargs.update(kwargs)
+                self.capture_bs = kwargs["capture_bs"]
+                self.block_size = kwargs["block_size"]
+                self.capture_compact_tokens = kwargs.get("capture_compact_tokens", ())
+
+            def capture(self):
+                pass
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker.block_size = 16
+        worker.device = "cpu"
+        worker.corrector = None
+        worker._batched_small_copy = None
+        worker._aux_graph_runner = None
+        worker._verify_planner = SimpleNamespace(is_compact_mode=True)
+        worker.draft_model = SimpleNamespace(
+            fc_tp_columns=None, target_hidden_width=6656
+        )
+        worker._draft_writes_window_kv = lambda: False
+
+        fake_target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                decode_cuda_graph_capture_bs=[
+                    1, 2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64
+                ],
+                max_running_requests=64,
+                dtype=torch.bfloat16,
+            )
+        )
+
+        with (
+            mock.patch.object(
+                DFlashWorkerV2,
+                "target_worker",
+                new_callable=mock.PropertyMock,
+                return_value=fake_target_worker,
+            ),
+            mock.patch("sglang.srt.speculative.dflash_worker_v2._is_npu", True),
+            mock.patch(
+                "sglang.srt.speculative.dspark_components.dspark_planner."
+                "ragged_capture_num_tokens",
+                return_value=[16, 32, 64, 128, 192, 256, 320, 384, 512, 640, 768, 1024],
+            ),
+            mock.patch(
+                "sglang.srt.speculative.dflash_worker_v2.DFlashAuxGraphRunner",
+                _DummyAuxRunner,
+            ),
+            envs.SGLANG_NPU_DFLASH_STATIC_VERIFY_MAX_BS.override(8),
+        ):
+            DFlashWorkerV2._init_aux_graph_runner.__wrapped__(worker)
+
+        self.assertEqual(captured_kwargs["capture_bs"], [1, 2, 4, 8])
+        self.assertEqual(len(captured_kwargs["capture_compact_tokens"]), 12)
 
 
 if __name__ == "__main__":

@@ -36,10 +36,10 @@ def npu_adaptive_draft_block_size(bs: int, max_block_size: int) -> int:
     max_b = int(max_block_size)
     if max_b < 16:
         return max_b
-    if bs <= 8:
+    if bs <= 16:
         return max_b
     if bs <= 32:
-        return 8
+        return 10
     return 6
 
 
