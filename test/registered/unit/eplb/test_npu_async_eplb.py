@@ -1366,11 +1366,11 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c._future.result(timeout=2)
         runtime.prepare.assert_called_once_with(threads[0])
 
-    def _staging(self):
+    def _staging(self, *, uses_deepep=False):
         control = Mock()
         control.vote.return_value = (True, False)
         runtime = Mock(world_size=2)
-        c = coordinator.AsyncEplbCoordinator(control, runtime)
+        c = coordinator.AsyncEplbCoordinator(control, runtime, uses_deepep=uses_deepep)
         self.addCleanup(c.shutdown_worker)
         c.epoch = 4
         c._layers = (7,)
@@ -1444,7 +1444,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c._layers = (7, 9)
         c._future = Future()
         c._future.set_result(lambda: None)
-        c._pending_submission = (Future(), c._future)
+        c._pending_submission = Future()
         writeback = weakref.ref(c._future.result())
         # A mock would retain the writeback in its call history.
         c.runtime.install = lambda layer, copy: copy()
@@ -1637,11 +1637,21 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c.runtime.install.assert_called_once()
         c._control.vote.assert_not_called()
 
+    def test_unordered_dispatch_only_tracks_stage_completion(self):
+        c = self._staging()
+        c.runtime.order_submissions = False
+        c._start_stage(7)
+        writeback = c._future.result(timeout=2)
+        c.runtime.stage.assert_called_once_with(7, None)
+        self.assertFalse(c.submission_pending)
+        self.assertTrue(c.poll())
+        c.runtime.install.assert_called_once_with(7, writeback)
+
     def test_normal_dispatch_waits_for_enqueue_but_not_device_completion(self):
         from sglang.srt.hardware_backend.npu.eplb import manager as npu_manager
         from sglang.srt.layers.moe.utils import DeepEPMode
 
-        c = self._staging()
+        c = self._staging(uses_deepep=True)
         c.runtime.order_submissions = False
         issued, release = Event(), Event()
 
@@ -1658,14 +1668,10 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         try:
             c._start_stage(7)
             self.assertTrue(issued.wait(2))
-            with (
-                patch.object(npu_manager, "get_exec") as config,
-                patch(
-                    "sglang.srt.layers.moe.utils.get_deepep_mode",
-                    return_value=DeepEPMode.AUTO,
-                ),
+            with patch(
+                "sglang.srt.layers.moe.utils.get_deepep_mode",
+                return_value=DeepEPMode.AUTO,
             ):
-                config.return_value.moe.moe_a2a_backend = "deepep"
                 manager.on_forward_pass_start(is_extend_in_batch=False)
                 self.assertTrue(c.submission_pending)
                 manager.on_forward_pass_start(is_extend_in_batch=True)
@@ -1745,6 +1751,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
             nnodes=1, tp_rank=0, num_dp_ranks=1, dist_timeout=None
         )
         moe = SimpleNamespace(
+            moe_a2a_backend="ascend_ops",
             eplb_rebalance_num_iterations=20,
             expert_distribution_recorder_buffer_size=10,
             ep_dispatch_algorithm="static",
@@ -1828,6 +1835,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                 (0, None, transport.initialize_worker),
                 (1, None, None),
                 (None, "placement.collect_active_sources", None),
+                (None, "moe_a2a_backend", None),
                 (None, "use_all_to_all", None),
             ):
                 with self.subTest(rank=failed_rank, mismatch=mismatch, op=failed_op):

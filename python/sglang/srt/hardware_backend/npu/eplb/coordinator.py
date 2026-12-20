@@ -64,7 +64,7 @@ class Runtime(Protocol):
 
     def record_source_ready(self) -> None: ...
 
-    def stage(self, layer: int, submitted: Future[None]) -> WeightWriteback: ...
+    def stage(self, layer: int, submitted: Future[None] | None) -> WeightWriteback: ...
 
     def install(self, layer: int, writeback: WeightWriteback) -> None: ...
 
@@ -91,6 +91,7 @@ class AsyncEplbCoordinator:
         timeout: float = 60,
         *,
         planning_drain_timeout: float = 5,
+        uses_deepep: bool = False,
     ):
         self._control, self.runtime, self.timeout = control, runtime, timeout
         self._planning_drain_timeout = planning_drain_timeout
@@ -107,9 +108,9 @@ class AsyncEplbCoordinator:
         self._uses_dp_sync = False
         # One scheduler decision, consumed only by the next forward poll.
         self._dp_ready: tuple[bool, bool] | None = None
-        self._pending_submission: (
-            tuple[Future[None], Future[WeightWriteback]] | None
-        ) = None
+        # Only ordered decode and normal DeepEP dispatch wait for HCCL enqueue.
+        self._uses_deepep = uses_deepep
+        self._pending_submission: Future[None] | None = None
 
     def initialize_worker(self) -> None:
         # Start the sole worker and bind its device before the startup vote.
@@ -312,13 +313,13 @@ class AsyncEplbCoordinator:
         self._deadline = time.monotonic() + self.timeout
         try:
             self.runtime.record_source_ready()
-            submitted = Future()
-            staged = self._executor.submit(self.runtime.stage, layer, submitted)
+            track_enqueue = self.runtime.order_submissions or self._uses_deepep
+            submitted = Future() if track_enqueue else None
+            self._future = self._executor.submit(self.runtime.stage, layer, submitted)
         except Exception as error:
             # Peers may already be waiting for our transfers on this layer.
             self._fatal(f"EPLB could not launch transfers for layer {layer}", error)
-        self._future = staged
-        self._pending_submission = submitted, staged
+        self._pending_submission = submitted
         if self.runtime.order_submissions:
             self.wait_for_submission()
 
@@ -328,8 +329,8 @@ class AsyncEplbCoordinator:
 
     def wait_for_submission(self) -> None:
         """Order a conflicting dispatch after local P2P enqueue, not completion."""
-        assert self._pending_submission is not None
-        submitted, staged = self._pending_submission
+        submitted, staged = self._pending_submission, self._future
+        assert submitted is not None and staged is not None
         self._pending_submission = None
         start = time.perf_counter()
         try:

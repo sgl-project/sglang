@@ -218,6 +218,7 @@ def create_npu_async_eplb(
             "layers": runtime.layer_ids,
             "expert_weight_format": runtime.weight_format_digest,
             "serving_mode": serving_mode,
+            "moe_a2a_backend": moe.moe_a2a_backend,
             "prefill_admission": runtime.use_prefill_admission,
             "p2p_batch_size": runtime.p2p_batch_size,
             "use_all_to_all": runtime.use_all_to_all,
@@ -235,7 +236,9 @@ def create_npu_async_eplb(
             "initial_layout": hashlib.sha256(initial_layout.numpy().tobytes()).digest(),
             **{f"placement.{key}": value for key, value in asdict(spec).items()},
         }
-        coordinator = AsyncEplbCoordinator(control, runtime)
+        coordinator = AsyncEplbCoordinator(
+            control, runtime, uses_deepep=moe.moe_a2a_backend == "deepep"
+        )
         coordinator.initialize_worker()
         local_setup = (signature, sorted(runtime.narrowed_replica_layers))
     except Exception as exc:

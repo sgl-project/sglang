@@ -142,7 +142,10 @@ class TestNpuExpertWeightStorage(CustomTestCase):
         with patch.object(runtime, "get_global_expert_distribution_recorder"):
             for step, layout in zip(steps, plan.physical_to_logical, strict=True):
                 worker.record_source_ready()
-                worker.install(step, worker.stage(step))
+                writeback = worker.stage(step)
+                # The final writeback must outlive the worker's pinned plan.
+                self.assertEqual(worker._routing_plan is None, step == steps[-1])
+                worker.install(step, writeback)
                 graph.replay()
                 torch.npu.synchronize()
                 self.assertTrue(torch.equal(observed.cpu()[:4], reference[layout]))

@@ -372,8 +372,9 @@ class NpuEplbRuntime:
         start = time.perf_counter()
         routing = self._routing_plan
         assert routing is not None
-        host_rows = routing.host_rows[layer]
-        layer = layer % self.metadata.num_layers
+        step = layer
+        host_rows = routing.host_rows[step]
+        layer = step % self.metadata.num_layers
         # Keep the Work handles alive through stream completion.
         work_handles: list[dist.Work] = []
         with self.device_module.stream(self._migration_stream):
@@ -392,6 +393,11 @@ class NpuEplbRuntime:
             )
             # The caller can install only after the stream and its Work handles drain.
             self._migration_stream.synchronize()
+        if step == routing.last_step:
+            # The writeback holds the final row. Release the other pinned views
+            # on this worker instead of in the forward callback.
+            self._routing_plan = None
+            del routing
         self.stage_seconds += time.perf_counter() - start
         return writeback
 
@@ -490,15 +496,10 @@ class NpuEplbRuntime:
     def install(self, layer: int, writeback: WeightWriteback) -> None:
         self._check_stream()
         start = time.perf_counter()
-        routing = self._routing_plan
-        assert routing is not None
-        step = layer
-        layer = step % self.metadata.num_layers
+        layer %= self.metadata.num_layers
         get_global_expert_distribution_recorder().before_layer_install(layer)
         writeback()
         self.narrowed_replica_layers.discard(layer)
-        if step == routing.last_step:
-            self._routing_plan = None
         self.install_enqueue_seconds += time.perf_counter() - start
 
     def synchronize(self):

@@ -359,10 +359,7 @@ class NpuAsyncEPLBManager(EPLBManager):
         # Normal DeepEP dispatch can block the host while another rank is
         # still issuing HCCL batches. Fence pending submissions, including
         # those carried over from a previous low-latency decode.
-        if (
-            coordinator.submission_pending
-            and get_exec().moe.moe_a2a_backend == "deepep"
-        ):
+        if coordinator.submission_pending:
             from sglang.srt.layers.moe.utils import get_deepep_mode
 
             if get_deepep_mode().resolve(is_extend_in_batch).is_normal():
