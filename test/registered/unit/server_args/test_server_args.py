@@ -1823,6 +1823,9 @@ class TestKV4Compatibility(unittest.TestCase):
         self.assertEqual(
             resolution_result(args, "speculative_draft_kv_cache_dtype"), "bf16"
         )
+        self.assertEqual(
+            resolution_result(args, "speculative_attention_mode"), "decode"
+        )
 
     @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
     def test_sm120_global_only_nvfp4_rejects_incompatible_prefill(self):
@@ -1834,7 +1837,6 @@ class TestKV4Compatibility(unittest.TestCase):
                 "speculative_algorithm": "DFLASH",
                 "speculative_draft_kv_cache_dtype": "fp8_e4m3",
             },
-            {"speculative_algorithm": "DFLASH", "speculative_attention_mode": "decode"},
         ):
             with self.subTest(option=option), self.assertRaises(ValueError):
                 handle_nvfp4_prefill_kv_dequant_dtype(
