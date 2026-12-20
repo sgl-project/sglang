@@ -478,7 +478,9 @@ class TestModelOptLoaderSelection(CustomTestCase):
         ):
             with self.subTest(quantization=quantization):
                 model_config = SimpleNamespace(
-                    quantization=quantization, _is_already_quantized=lambda: True
+                    quantization=quantization,
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                    _is_already_quantized=lambda: True,
                 )
                 self.assertIsInstance(
                     loader_mod.get_model_loader(LoadConfig(), model_config),
