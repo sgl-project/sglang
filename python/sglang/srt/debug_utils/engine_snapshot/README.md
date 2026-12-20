@@ -1,0 +1,66 @@
+# Engine snapshot and replay
+
+Debug one text generation forward on the same GPU with the same SGLang checkout,
+weights and environment. The recorder supports a standard NHD MHA/GQA KV pool,
+radix prefix hits, and ordinary scheduler overlap. Each step is independent.
+Synchronous recording changes timing and can hide races.
+
+## Record
+
+```bash
+sglang serve --model-path Qwen/Qwen2.5-0.5B-Instruct \
+    --enable-engine-snapshot --engine-snapshot-dir /tmp/sglang-debug \
+    --engine-snapshot-steps 4
+```
+
+Send your workload. The scheduler logs a private `run-*` directory. Each run
+keeps its own last four steps by default. Before forward, the worker commits
+the input batch, sampling state, original slot mappings and unique prefix KV.
+At dispatch the runner writes the actual eager or graph path and shape key.
+After sampling the worker publishes the pre-sampling logits and output IDs.
+An interrupted step can therefore have no dispatch record or reference.
+
+Keep the directory private. It contains token IDs, request IDs, KV, logits and
+model settings. SGLang's known credential fields are omitted. Review any
+custom options for secrets. Only replay your own trusted snapshots because
+the saved configuration controls model loading. Recording can require
+substantial host memory, disk space and synchronization time.
+
+## Replay
+
+Stop the server to release GPU memory. Set `RUN` to the directory from the log.
+Use the numeric suffix of a `step-*` directory for `--step`.
+
+```bash
+RUN=/tmp/sglang-debug/run-REPLACE_ME
+MODULE=sglang.srt.debug_utils.engine_snapshot.replay
+python -m "$MODULE" --snapshot-dir "$RUN" --repeat 2 --report results.json
+python -m "$MODULE" --snapshot-dir "$RUN" --step 42 --force-eager --dump-layers 0 1
+cuda-gdb --args python -m "$MODULE" --snapshot-dir "$RUN" --step 42
+```
+
+Replay initializes the native scheduler once without running its event loop.
+It resolves the recorded input arguments, checks the resolved settings and
+restores the batch and KV before each execution. The default requires the
+recorded dispatch path and bucket when available. Use `--force-eager` for
+Python layer hooks. A mismatch exits with an error. A step with no server
+output reports `NO_REFERENCE`. Logits use `--atol` and `--rtol` (both default
+to `1e-5`). Greedy and seeded tokens must also match exactly.
+
+This first version excludes speculative decoding, distributed execution,
+hybrid pools, two-batch overlap and stateful sampling. Unsupported batches
+such as logprob requests are skipped with a warning. Recording a step does
+not save the scheduler queue or the original stream timing.
+
+## Tests
+
+From the repository root with SGLang installed from this checkout, run
+
+```bash
+python test/registered/unit/debug_utils/test_engine_snapshot.py
+python test/manual/debug_utils/test_engine_snapshot_gpu.py
+```
+
+The second command needs one CUDA GPU. It starts and stops a server for each
+case and replays each retained step twice. Set `SGLANG_SNAPSHOT_TEST_MODEL`
+to use a local standard MHA/GQA checkpoint.
