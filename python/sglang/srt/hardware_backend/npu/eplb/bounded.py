@@ -46,81 +46,92 @@ def _transitions(old: list[int], target: list[int], local: int, limit: int):
     """Yield safe intermediate layouts, leaving the exact final row to the caller."""
     # Unchanged slots need no scratch. If every rank fits, publish the
     # solver's layout directly without building the move graph.
-    peak = max(
+    changes = [
         sum(map(ne, old[i : i + local], target[i : i + local]))
         for i in range(0, len(old), local)
-    )
+    ]
+    peak = max(changes)
     if peak <= limit:
         return
 
     cycles = _move_cycles(old, target)
-    steps = _split_cycles(old, target, local, limit, cycles)
-    if peak > 2 * limit:
-        yield from steps
-        return
+    current = old.copy()
+    pending, done = _advance_cycles(current, target, local, limit, cycles)
+    if peak <= 2 * limit:
+        # Test how many slots remain instead of building a second layout
+        # for every unsuccessful cut. Parked slots still need a final write.
+        def fits(completed):
+            return all(
+                total - written <= limit
+                for total, written in zip(changes, completed, strict=True)
+            )
 
-    # A poor cut can require a third install. Rotating a cycle preserves
-    # its edges and hence the exact destination layout.
-    original = list(steps)
-    if len(original) > 1:
+        if fits(done):
+            yield current
+            return
+
+        # Preserve the forward cuts first. If none fit, try extending
+        # each cut backwards around the same cycle.
         trials = 16
-        # Preserve successful cuts. Only try extending from both ends
-        # when every forward cut still needs a third install.
         for i in range(1, 2 * trials):
             rotated = []
             for path in cycles:
                 start = round((i % trials) * len(path) / trials)
                 rotated.append(path[start:] + path[:start])
-            candidate = _split_cycles(
-                old, target, local, limit, rotated, extend=i >= trials
+            middle = old.copy()
+            _, done = _advance_cycles(
+                middle, target, local, limit, rotated, extend=i >= trials
             )
-            middle = next(candidate)
-            if next(candidate, None) is None:
+            if fits(done):
                 yield middle
                 return
-    yield from original
-
-
-def _split_cycles(old, target, local, limit, pending, *, extend=False):
-    current = old.copy()
     while pending:
-        remaining = [limit] * (len(old) // local)
-        later = []
-        for path in pending:
-            count = 0
-            for slot in path:
-                rank = slot // local
-                if not remaining[rank]:
-                    break
-                remaining[rank] -= 1
-                count += 1
-            if extend and count < len(path):
-                # A full rank can block the next slot while the other end
-                # of the cycle still fits. Rotate that suffix to the front
-                # so the combined segment needs just one parking slot.
-                start = len(path)
-                while start > count and remaining[path[start - 1] // local]:
-                    start -= 1
-                    remaining[path[start] // local] -= 1
-                if start < len(path):
-                    count += len(path) - start
-                    path = path[start:] + path[:start]
-            if count < len(path):
-                if count < 2:
-                    remaining[path[0] // local] += count
-                    later.append(path)
-                    continue
-                # Close this prefix by parking its displaced expert in the
-                # last slot. Resume there next time. A limit >= 2 guarantees
-                # progress even when consecutive slots share one rank.
-                count -= 1
-                current[path[count]] = current[path[0]]
-                later.append(path[count:])
-            for slot in path[:count]:
-                current[slot] = target[slot]
-        pending = later
-        if pending:
-            yield current.copy()
+        yield current.copy()
+        pending, _ = _advance_cycles(current, target, local, limit, pending)
+
+
+def _advance_cycles(current, target, local, limit, pending, *, extend=False):
+    """Apply one install and return unfinished cycles and final writes per rank."""
+    remaining = [limit] * (len(current) // local)
+    later = []
+    parked = []
+    for path in pending:
+        count = 0
+        for slot in path:
+            rank = slot // local
+            if not remaining[rank]:
+                break
+            remaining[rank] -= 1
+            count += 1
+        if extend and count < len(path):
+            # A full rank can block the next slot while the other end
+            # of the cycle still fits. Rotate that suffix to the front
+            # so the combined segment needs just one parking slot.
+            start = len(path)
+            while start > count and remaining[path[start - 1] // local]:
+                start -= 1
+                remaining[path[start] // local] -= 1
+            if start < len(path):
+                count += len(path) - start
+                path = path[start:] + path[:start]
+        if count < len(path):
+            if count < 2:
+                remaining[path[0] // local] += count
+                later.append(path)
+                continue
+            # Close this prefix by parking its displaced expert in the
+            # last slot. Resume there next time. A limit >= 2 guarantees
+            # progress even when consecutive slots share one rank.
+            count -= 1
+            current[path[count]] = current[path[0]]
+            parked.append(path[count] // local)
+            later.append(path[count:])
+        for slot in path[:count]:
+            current[slot] = target[slot]
+    done = [limit - free for free in remaining]
+    for rank in parked:
+        done[rank] -= 1
+    return later, done
 
 
 def split_placement(
