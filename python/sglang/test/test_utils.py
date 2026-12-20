@@ -1110,6 +1110,10 @@ def run_bench_server_traffic(
     background_task: Optional[Callable[[str, asyncio.Event], Awaitable[None]]] = None,
     lora_name: Optional[str] = None,
     admin_api_key: Optional[str] = None,
+    configure_traffic: Optional[Callable[[TrafficArgs], None]] = None,
+    measurement_context: Optional[
+        Callable[[str], contextlib.AbstractContextManager]
+    ] = None,
 ):
     if device == "auto":
         device = auto_config_device()
@@ -1155,9 +1159,13 @@ def run_bench_server_traffic(
     )
 
     async def _run():
+        if configure_traffic is not None:
+            configure_traffic(args)
         if need_warmup:
             warmup_args = copy.deepcopy(args)
             warmup_args.num_prompts = 16
+            if dataset_name == "generated-shared-prefix":
+                warmup_args.gsp_num_groups = warmup_args.gsp_prompts_per_group = 4
             await asyncio.to_thread(run_benchmark, warmup_args)
 
         start_event = asyncio.Event()
@@ -1170,7 +1178,12 @@ def run_bench_server_traffic(
 
         try:
             start_event.set()
-            result = await asyncio.to_thread(run_benchmark, args)
+            with (
+                measurement_context(base_url)
+                if measurement_context is not None
+                else contextlib.nullcontext()
+            ):
+                result = await asyncio.to_thread(run_benchmark, args)
         finally:
             if task_handle:
                 stop_event.set()
