@@ -1123,8 +1123,11 @@ class CommonKVManager(BaseKVManager):
                 failure_reason=reason,
             )
 
-    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
-        """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
+    def build_registration_frames(
+        self, *, version: WireVersion, send_aux_item_lens: bool = False
+    ) -> List[bytes]:
+        """This rank's REGISTER in ``version``; legacy-only backends ignore it.
+        ``send_aux_item_lens`` reports the aux row sizes at every layout."""
         return self.build_receiver_registration_message()
 
     def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
@@ -1152,6 +1155,10 @@ class CommonKVManager(BaseKVManager):
         self, dst_aux_ptrs: List[int], dst_aux_item_lens: Optional[List[int]]
     ) -> None:
         if not self.exchange_aux_item_lens and dst_aux_item_lens is None:
+            return
+        # Mooncake checks every chunk; a decode with our exact layout passes.
+        same_layout = dst_aux_item_lens == self.kv_args.aux_item_lens
+        if same_layout and len(dst_aux_ptrs) == len(dst_aux_item_lens):
             return
 
         src_ptrs = self.kv_args.aux_data_ptrs
@@ -3753,7 +3760,16 @@ class CommonKVReceiver(BaseKVReceiver):
         if not self.bootstrap_infos:
             return True
 
-        message = self.kv_mgr.build_registration_frames(version=self.wire_version)
+        # A prefill that publishes its aux row sizes gets ours at every layout
+        # and writes each metadata row at our stride. init() has checked both
+        # layouts with the rule that prefill applies to them.
+        message = self.kv_mgr.build_registration_frames(
+            version=self.wire_version,
+            send_aux_item_lens=(
+                self.prefill_info is not None
+                and self.prefill_info.aux_item_lens is not None
+            ),
+        )
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
