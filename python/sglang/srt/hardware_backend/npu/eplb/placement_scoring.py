@@ -52,55 +52,113 @@ def static_rank_load_bound(
     slots, destinations, sources, ranks, *, per_rank=False, peak_sum_limit=None
 ):
     """Return step peaks or per-rank loads. Stop if the peak sum cannot improve."""
-    # Bound each slot by its step count and by how many assignments its sources
-    # send to the destination over the whole window. Exact for a single step.
-    width = slots.shape[1]
-    capacity = np.zeros(ranks * width, dtype=np.int64)
-    # Linear indices let add.at accumulate repeated destinations in one flat pass.
-    offsets = np.multiply(destinations, width, dtype=np.intp, order="C")
-    offsets += np.arange(width)
-    np.add.at(capacity, offsets.ravel(), sources.ravel())
-    if len(slots) == 1:
-        totals = capacity.reshape(ranks, width).sum(1)
-        return totals[None] if per_rank else totals.max(keepdims=True)
-    # Flat offsets group the active slots by destination rank.
-    # Reduce contiguous groups in one pass, omitting ranks with zero load.
-    active = np.flatnonzero(capacity)
-    shape = (len(slots), ranks) if per_rank else len(slots)
-    result = np.zeros(shape, dtype=np.int64)
-    if not len(active):
-        return result
-    destinations, columns = np.divmod(active, width)
-    starts = np.concatenate(
-        ([0], 1 + np.flatnonzero(destinations[1:] != destinations[:-1]))
+    loads, _ = _static_rank_loads(
+        slots[:, None], destinations[:, None], sources[:, None], ranks, peak_sum_limit
     )
-    limits = capacity[active]
+    if loads is None:
+        return None
+    return loads[:, :, 0] if per_rank else loads[:, :, 0].max(axis=1)
+
+
+def _group_starts(group):
+    return np.concatenate(([0], 1 + np.flatnonzero(group[1:] != group[:-1])))
+
+
+def _static_rank_loads(slots, destinations, sources, ranks, peak_sum_limit):
+    """Return [step, rank, layer] loads and an optional mask of viable layers.
+
+    A layer can be dropped when even one rank's lower bound reaches the
+    current sum of peaks. Dropped layers have no usable load estimates.
+    """
+    # Group physical slots by destination rank, then layer. Each column
+    # contributes at most its step count and the total sent there by its sources.
+    steps, layers, width = slots.shape
+    columns = layers * width
+    capacity = np.zeros(ranks * columns, dtype=np.int64)
+    offsets = np.multiply(destinations, columns, dtype=np.intp, order="C")
+    offsets += np.arange(columns).reshape(layers, width)
+    np.add.at(capacity, offsets.ravel(), sources.ravel())
+    del offsets
+    shape = (ranks, layers)
+    if steps == 1:
+        return capacity.reshape(*shape, width).sum(-1)[None], None
+
+    active = np.flatnonzero(capacity)
+    if not len(active):
+        return np.zeros((steps, *shape), dtype=np.int64), None
+    group = active // width  # rank * layers + layer
+    slot = active % columns  # layer * width + physical slot
+    starts = _group_starts(group)
+    caps = capacity[active]
+    keep = None
     if peak_sum_limit is not None:
-        # Sum min(step, limit) over the window. If no step exceeds the
-        # limit, the slot contributes its full mass. Otherwise at least
-        # one step contributes the limit. Any rank bounds the peak from below.
-        high = slots.max(axis=0)[columns]
-        mass = sources.sum(axis=0)[columns]
-        lower = np.where(limits >= high, mass, limits)
-        if np.add.reduceat(lower, starts).max() >= peak_sum_limit:
-            return None
-    # The sum of the caps bounds every step's rank sum, even for split slots.
-    if slots.dtype == np.int32 and limits.sum() <= np.iinfo(np.int32).max:
-        limits = limits.astype(np.int32)
-    # A replicated expert can contribute the same slot to multiple ranks.
-    # Bound the scratch gather even on long recorder windows.
-    steps = max(1, (64 * 1024) // max(len(columns), width))
-    for start in range(0, len(slots), steps):
-        block = slice(start, start + steps)
-        # Keep each step contiguous for the per-rank reduction below.
-        loads = np.take(slots[block], columns, axis=1)
-        np.minimum(loads, limits, out=loads)
-        totals = np.add.reduceat(loads, starts, axis=1, dtype=limits.dtype)
-        if per_rank:
-            result[block, destinations[starts]] = totals
-        else:
-            result[block] = totals.max(axis=1)
-    return result
+        # A capped column contributes its full mass if no step exceeds
+        # the cap. Otherwise at least one step contributes the cap.
+        high = slots.max(axis=0).ravel()[slot]
+        mass = sources.sum(axis=0).ravel()[slot]
+        lower = np.where(caps >= high, mass, caps)
+        floor = np.zeros(shape, dtype=np.int64)
+        floor.flat[group[starts]] = np.add.reduceat(lower, starts)
+        keep = floor.max(axis=0) < peak_sum_limit
+        if not np.any(keep):
+            return None, keep
+        if not np.all(keep):
+            selected = keep[group % layers]
+            group, slot, caps = group[selected], slot[selected], caps[selected]
+            if not len(group):
+                return np.zeros((steps, *shape), dtype=np.int64), keep
+            starts = _group_starts(group)
+
+    if slots.dtype == np.int32 and caps.sum() <= np.iinfo(np.int32).max:
+        caps = caps.astype(np.int32)
+    result = np.zeros((steps, ranks * layers), dtype=np.int64)
+    # Bound the gather on long windows, including slots sent to several ranks.
+    chunk = max(1, (64 * 1024) // max(len(slot), columns))
+    for start in range(0, steps, chunk):
+        block = slice(start, start + chunk)
+        loads = np.take(slots[block].reshape(-1, columns), slot, axis=1)
+        np.minimum(loads, caps, out=loads)
+        result[block, group[starts]] = np.add.reduceat(
+            loads, starts, axis=1, dtype=caps.dtype
+        )
+    return result.reshape(steps, *shape), keep
+
+
+def static_layer_gains(current, routes, slots, sources, observed, local, rows):
+    """Score the primary static assignments together on one node."""
+    steps, layers, width = slots.shape
+    ranks = width // local
+    # Budget 1 MiB apiece for the int64 offsets, capacities and rank loads,
+    # with a minimum batch of one layer.
+    batch = max(1, (128 * 1024) // (ranks * max(width, steps)))
+    gains = {}
+    for start in range(0, layers, batch):
+        block = slice(start, start + batch)
+        ids = np.arange(start, min(start + batch, layers))
+        # Advanced indexing copies the picks, so converting to ranks in
+        # place leaves the source dispatch table intact.
+        destinations = routes[ids[:, None], current[block]].transpose(2, 0, 1)
+        destinations //= local
+        loads, keep = _static_rank_loads(
+            slots[:, block],
+            destinations,
+            sources[:, block],
+            ranks,
+            observed.peak[:, block].sum(axis=0),
+        )
+        if loads is None:
+            continue
+        peak = loads.max(axis=1)
+        for row in rows:
+            i = row - start
+            if not 0 <= i < len(ids) or (keep is not None and not keep[i]):
+                continue
+            gain = peak_gain(
+                observed.peak[:, row], peak[:, i], observed.total[:, row], ranks
+            )
+            if gain:
+                gains[row] = gain
+    return gains
 
 
 def _random_rank_peak_bound(samples, probability, before, totals, active_sources=None):

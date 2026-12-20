@@ -355,7 +355,7 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         with (
             patch.object(el, "_prefer_same_node_experts", return_value=False),
             patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
-            patch.object(placement, "score_dispatch_migration", side_effect=[0, 2, 1]),
+            patch.object(placement, "static_layer_gains", return_value={1: 2, 2: 1}),
             patch.object(
                 placement, "_align_placement", wraps=placement._align_placement
             ) as align,
@@ -660,6 +660,35 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 row[plan.static_dispatch[0]], torch.arange(11)[:, None].expand(11, 4)
             )
         )
+
+    def test_static_batch_prunes_layers_independently(self):
+        from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
+            RankLoads,
+            static_layer_gains,
+        )
+
+        # Each step starts at 8/2. In layer 0 the two sources route expert
+        # zero to different replicas. The per-step bound becomes 5/6.
+        current = torch.tensor([[0, 1, 2, 0]] * 3)
+        routes = torch.tensor([[[0, 3], [1, 1], [2, 2]]] * 3)
+        slots = torch.tensor([[[4, 4, 2, 0]] * 3] * 2, dtype=torch.int32)
+        sources = torch.tensor([[[1, 8, 4, 0]] * 3, [[7, 0, 0, 0]] * 3])
+        # All of layer 1's load stays put. Layer 2 would improve but was
+        # excluded by the caller.
+        sources[:, 1, 0] = torch.tensor([8, 0])
+        observed = RankLoads(
+            torch.full((2, 3), 8).numpy(), torch.full((2, 3), 10).numpy()
+        )
+        gains = static_layer_gains(
+            current.numpy(),
+            routes.numpy(),
+            slots.numpy(),
+            sources.numpy(),
+            observed,
+            local=2,
+            rows=(0, 1),
+        )
+        self.assertEqual(gains, {0: 4})
 
     def test_static_peak_handles_missing_ranks_and_split_slots(self):
         from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (

@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
     estimate_migration_gain,
     peak_gain,
     score_dispatch_migration,
+    static_layer_gains,
     static_rank_load_bound,
     window_p95_index,
 )
@@ -1003,8 +1004,28 @@ def _admit_dispatch_layers(
             active_sources=active[:, row] if active is not None else None,
         )
 
+    # On one node static dispatch has no cross-node locality term.
+    # Batch dense primary plans only. Keep the scalar path for sparse
+    # candidates, alternatives and the other routing policies.
     gains = {}
-    for row in candidate_rows:
+    primary_rows = candidate_rows
+    if (
+        routes is not None
+        and spec.nodes == 1
+        and spec.source_groups <= ranks_per_node
+        and len(candidate_rows) * 2 >= len(planned)
+    ):
+        gains = static_layer_gains(
+            current_layout,
+            routes,
+            physical_counts,
+            sources,
+            observed,
+            spec.local_experts,
+            candidate_rows,
+        )
+        primary_rows = ()
+    for row in primary_rows:
         dispatch = routes[row] if routes is not None else None
         gain = score(row, planned[row], replicas[row], dispatch)
         if gain:
