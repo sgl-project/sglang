@@ -54,23 +54,54 @@ def _ordered_moves(comm_ranks, world_size, by_pair):
     return moves, remaining
 
 
-def _exchange_rounds(comm_ranks, rank, world_size, capacity):
+def _exchange_rounds(comm_ranks, rank, world_size, capacity, *, lookahead):
     """Schedule globally so peers agree on splits without exchanging counts."""
     by_pair = capacity >= world_size
-    pending, remaining = _ordered_moves(comm_ranks, world_size, by_pair)
+    moves, counts = _ordered_moves(comm_ranks, world_size, by_pair)
+    # Only try a second split while the preceding transfer is in flight.
+    # If all moves fit in one buffer, every rank can send and receive in one round.
+    compare = lookahead and by_pair and len(moves) > capacity
+    args = moves, counts, rank, world_size, capacity
+    rounds, peak_sum = _schedule_rounds(*args, score=compare)
+    if not compare or len(rounds) == 1:
+        return rounds
+
+    # AllToAllV waits for the busiest pair in each round. Sum these peaks
+    # across rounds, keeping the original split on ties or trade-offs.
+    other, other_peak_sum = _schedule_rounds(*args, score=True, reserve_tail=True)
+    if other_peak_sum > peak_sum or len(other) > len(rounds):
+        return rounds
+    if other_peak_sum < peak_sum or len(other) < len(rounds):
+        return other
+    return rounds
+
+
+def _schedule_rounds(
+    moves, counts, rank, world_size, capacity, *, score, reserve_tail=False
+):
+    pending = moves
+    remaining = counts.copy()
     free = [capacity] * world_size
+    rounds = []
+    peak_sum = 0
     while pending:
-        # Protect half the pending sends from a burst of incoming rows.
-        # Leave at least one receive free for progress. With less than one
-        # row per rank, reserving rows can delay small exchanges.
+        # Keep space for outgoing rows, leaving at least one receive free
+        # for progress. With tiny buffers, reservations can delay small moves.
         reserved = [0] * world_size
-        if by_pair:
+        if capacity >= world_size:
             for peer, count in enumerate(remaining):
-                if count > 2 and free[peer] > 2:
+                if count <= 2 or free[peer] <= 2:
+                    continue
+                # Normally protect half the pending sends. The alternative
+                # reserves just over half the free tail, capped by demand.
+                if reserve_tail:
+                    reserved[peer] = min(count, free[peer] // 2 + 1)
+                else:
                     reserved[peer] = min(free[peer] - 1, (count + 1) // 2)
         sends = [[] for _ in range(world_size)]
         receives = [[] for _ in range(world_size)]
         sent = [0] * world_size
+        pair_rows = [0] * (world_size * world_size) if score else None
         deferred = []
         for move in pending:
             _, src, dst, expert = move
@@ -80,6 +111,8 @@ def _exchange_rounds(comm_ranks, rank, world_size, capacity):
                 deferred.append(move)
                 continue
             free[dst] -= 1
+            if pair_rows is not None:
+                pair_rows[src * world_size + dst] += 1
             sent[src] += 1
             remaining[src] -= 1
             if sent[src] > 1 and sent[src] > reserved[src]:
@@ -90,17 +123,24 @@ def _exchange_rounds(comm_ranks, rank, world_size, capacity):
                 receives[src].append(expert)
         if len(deferred) == len(pending):
             raise ValueError("Insufficient EPLB staging capacity for incoming experts")
-        yield sends, receives
+        rounds.append((sends, receives))
+        if pair_rows is not None:
+            peak_sum += max(pair_rows)
         pending = deferred
+    return rounds, peak_sum
 
 
-def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
+def _plan_exchange(
+    old, new, comm_ranks, rank, world_size, capacity, *, lookahead=False
+):
     """Map this rank's expert IDs to live slots and a compact staging prefix."""
     resident = {expert: slot for slot, expert in enumerate(old)}
     staged = {}
     indices = []
     rounds = []
-    for sends, receives in _exchange_rounds(comm_ranks, rank, world_size, capacity):
+    for sends, receives in _exchange_rounds(
+        comm_ranks, rank, world_size, capacity, lookahead=lookahead
+    ):
         send_start, recv_start = len(indices), len(staged)
         indices.extend(resident[expert] for expert in chain.from_iterable(sends))
         for expert in chain.from_iterable(receives):

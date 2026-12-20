@@ -904,6 +904,30 @@ class TestAsyncEplbTransport(unittest.TestCase):
         shuffled = dict(reversed(list(peers.items())))
         self.assertEqual(_ordered_moves(shuffled, 8, by_pair=True)[0], moves)
 
+    def test_exchange_lookahead_limits_both_pair_load_and_rounds(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _exchange_rounds
+
+        def cost(target, *, lookahead):
+            peers = transport._make_comm_rank_lookup(list(range(12)), target, 4)
+            plans = [
+                _exchange_rounds(peers, rank, 3, 4, lookahead=lookahead)
+                for rank in range(3)
+            ]
+            peaks = [
+                max(len(rows) for sends, _ in step for rows in sends)
+                for step in zip(*plans, strict=True)
+            ]
+            return sum(peaks), len(peaks)
+
+        # The same three rounds can spread the busiest pair over fewer rows.
+        target = [9, 8, 7, 3, 1, 11, 0, 2, 5, 4, 6, 10]
+        self.assertEqual(cost(target, lookahead=False), (4, 3))
+        self.assertEqual(cost(target, lookahead=True), (3, 3))
+
+        # Two rounds would raise the sum of pair peaks from three to four.
+        target = [0, 1, 8, 9, 10, 4, 6, 11, 7, 3, 5, 2]
+        self.assertEqual(cost(target, lookahead=True), (3, 3))
+
     def test_busy_sender_keeps_staging_space_for_outgoing_rows(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
 
@@ -960,7 +984,9 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 peers = transport._make_comm_rank_lookup(old, new, local)
                 rank_rows = [slice(r * local, (r + 1) * local) for r in range(world)]
                 plans = [
-                    _plan_exchange(old[s], new[s], peers, r, world, capacity)
+                    _plan_exchange(
+                        old[s], new[s], peers, r, world, capacity, lookahead=True
+                    )
                     for r, s in enumerate(rank_rows)
                 ]
                 staged = [[] for _ in plans]

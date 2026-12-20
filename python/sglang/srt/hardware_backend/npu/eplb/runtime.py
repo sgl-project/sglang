@@ -422,8 +422,13 @@ class NpuEplbRuntime:
                         if next_layer == layer
                         else self.metadata.physical_to_logical_map_cpu[next_layer]
                     )
+                    # A single round may finish before a second planning pass.
+                    # Use the global round count so every rank agrees.
                     routing.next_weights = self._plan_weights(
-                        source, target.physical_to_logical
+                        source,
+                        target.physical_to_logical,
+                        lookahead=isinstance(plan, ExchangePlan)
+                        and len(plan.rounds) > 1,
                     )
             finally:
                 self._migration_stream.synchronize()
@@ -433,7 +438,7 @@ class NpuEplbRuntime:
         return writeback
 
     def _plan_weights(
-        self, source: torch.Tensor, target: torch.Tensor
+        self, source: torch.Tensor, target: torch.Tensor, *, lookahead: bool = False
     ) -> ExchangePlan | _P2PPlan:
         old, new = source.tolist(), target.tolist()
         if old == new:
@@ -451,6 +456,7 @@ class NpuEplbRuntime:
                 self.rank,
                 self.world_size,
                 self.staging_rows,
+                lookahead=lookahead,
             )
         return _P2PPlan(old, new, comm_ranks)
 
