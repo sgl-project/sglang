@@ -10,7 +10,7 @@ packaging built on `sgl-project/sglang` branch `m3.1-amd-agentX`.
   `--min-free-slots-delay`, `--prefill-delayer-mode coalesce`, pure DRAM `write_back`
   HiCache (`240 GB/rank = 960 GB/server`), and the lightweight op plugin contract
   (`sglang/kernels/plugin_kernels/amd/ops.py`: `register_op` / `find_op` / `require_op`).
-- **FlyDSL op kernels (`sgl-project/sgl-amd-mono` branch `feat/ops-minimax-m31` @ `ac2269da`)**:
+- **FlyDSL op kernels (`sgl-project/sgl-amd-mono` branch `feat/ops-minimax-m31` @ `741332b0`)**:
   All MiniMax-M3.1 FlyDSL op kernels live under
   `sgl_amd_mono/ops/<family>/minimax_m31/<dtype>/<shape>/` (plus `ops/common/` and
   `ops/gemm/common/`), pinned in `python/pyproject_other.toml` (`monokernels_hip`) and
@@ -29,7 +29,7 @@ packaging built on `sgl-project/sglang` branch `m3.1-amd-agentX`.
     `sgl-amd-mono` commit pinned in `python/pyproject_other.toml` on `gfx950*` — no custom
     `amd-kernels` clone/overlay needed).
   - `benchmark/minimax_m31_agentx/Dockerfile`: fast (~60 s) thin build on top of
-    `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205` installing `sgl-amd-mono@ac2269da`.
+    `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205` installing `sgl-amd-mono@741332b0`.
 
 ## 2. Verified 1-Hour (3,600 s) MI355X Single-Node Results
 
