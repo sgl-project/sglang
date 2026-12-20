@@ -31,13 +31,15 @@ logger = logging.getLogger(__name__)
 _HCCL_COMM_CCU_MS = 5
 
 
-def _migration_buffer_mib(nnodes: int) -> int:
+def _migration_buffer_mib(nnodes: int, *, use_all_to_all: bool) -> int:
     size = int(os.environ.get("HCCL_BUFFSIZE") or 64)
     if size < 1:
         raise ValueError("HCCL_BUFFSIZE must be positive")
-    # The single-host worker streams one layer at a time. Reserving the
-    # model's full collective buffers again takes memory away from KV.
-    return min(size, 32) if nnodes == 1 else size
+    if nnodes > 1:
+        return size
+    # CCU AllToAllV gathers and receives directly in the staging rows.
+    # Keep the larger buffer for the P2P-only path.
+    return min(size, 8 if use_all_to_all else 32)
 
 
 def _make_planning_spec(
@@ -173,7 +175,6 @@ def create_npu_async_eplb(
             decode_worker=decode_worker,
             records_source_counts=recorder.records_source_counts,
         )
-        hccl_buffer_mib = _migration_buffer_mib(parallel.nnodes)
         hccl_options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
         blocking_wait = _hccl_blocking_wait()
         use_prefill_admission = (
@@ -197,6 +198,9 @@ def create_npu_async_eplb(
             pack_small_fields=parallel.nnodes == 1
             and serving_mode in ("decode", "null"),
             use_prefill_admission=use_prefill_admission,
+        )
+        hccl_buffer_mib = _migration_buffer_mib(
+            parallel.nnodes, use_all_to_all=runtime.use_all_to_all
         )
         hccl_config = {"hccl_buffer_size": hccl_buffer_mib}
         if runtime.use_all_to_all:

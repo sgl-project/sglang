@@ -295,6 +295,7 @@ class NpuEplbRuntime:
                             current,
                             self.spec.local_experts,
                             self.staging_rows,
+                            use_all_to_all=self.use_all_to_all,
                         )
                 except Exception as exc:
                     error = str(exc)

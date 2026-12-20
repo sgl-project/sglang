@@ -42,7 +42,9 @@ def _move_cycles(old: list[int], target: list[int]) -> list[list[int]]:
     return sorted(cycles, key=len, reverse=True)
 
 
-def _transitions(old: list[int], target: list[int], local: int, limit: int):
+def _transitions(
+    old: list[int], target: list[int], local: int, limit: int, *, use_all_to_all=False
+):
     """Yield safe intermediate layouts, leaving the exact final row to the caller."""
     # Unchanged slots need no scratch. If every rank fits, publish the
     # solver's layout directly without building the move graph.
@@ -54,18 +56,27 @@ def _transitions(old: list[int], target: list[int], local: int, limit: int):
     if peak <= limit:
         return
 
+    def fits(completed):
+        # Parked slots still need a final write.
+        return all(
+            total - written <= limit
+            for total, written in zip(changes, completed, strict=True)
+        )
+
     cycles = _move_cycles(old, target)
+    # AllToAllV gathers outgoing rows in the unused staging tail. For a
+    # two-step move, leave room for sends in both steps when possible.
+    half = (peak + 1) // 2
+    if use_all_to_all and half < limit:
+        middle = old.copy()
+        _, done = _advance_cycles(middle, target, local, half, cycles)
+        if fits(done):
+            yield middle
+            return
+
     current = old.copy()
     pending, done = _advance_cycles(current, target, local, limit, cycles)
     if peak <= 2 * limit:
-        # Test how many slots remain instead of building a second layout
-        # for every unsuccessful cut. Parked slots still need a final write.
-        def fits(completed):
-            return all(
-                total - written <= limit
-                for total, written in zip(changes, completed, strict=True)
-            )
-
         if fits(done):
             yield current
             return
@@ -135,7 +146,12 @@ def _advance_cycles(current, target, local, limit, pending, *, extend=False):
 
 
 def split_placement(
-    plan: MigrationPlacement, current: torch.Tensor, local: int, limit: int
+    plan: MigrationPlacement,
+    current: torch.Tensor,
+    local: int,
+    limit: int,
+    *,
+    use_all_to_all: bool = False,
 ) -> MigrationPlacement:
     """Expand on rank zero only. Preserve the solver's exact final dispatch."""
     if limit < 2:
@@ -146,7 +162,9 @@ def split_placement(
     rows = []
     for i, layer in enumerate(plan.layers):
         target = plan.physical_to_logical[i].tolist()
-        for row in _transitions(current[layer].tolist(), target, local, limit):
+        for row in _transitions(
+            current[layer].tolist(), target, local, limit, use_all_to_all=use_all_to_all
+        ):
             intermediate.append(len(layers))
             layers.append(layer)
             rows.append(row)

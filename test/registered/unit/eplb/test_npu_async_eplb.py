@@ -688,6 +688,22 @@ class TestBoundedEplbStaging(unittest.TestCase):
             self.assertEqual(list(rows), [])
             cycles.assert_not_called()
 
+    def test_split_leaves_room_for_all_to_all_sends(self):
+        from sglang.srt.hardware_backend.npu.eplb.bounded import _transitions
+
+        old = list(range(12))
+        target = old[6:] + old[:6]
+        for use_all_to_all, first in ((False, 4), (True, 3)):
+            (middle,) = _transitions(
+                old, target, local=6, limit=4, use_all_to_all=use_all_to_all
+            )
+            self.assertCountEqual(middle, old)
+            for start in (0, 6):
+                slots = slice(start, start + 6)
+                self.assertEqual(
+                    middle[slots], target[slots][:first] + old[slots][first:]
+                )
+
     def test_rotating_a_cut_avoids_a_third_install(self):
         from sglang.srt.hardware_backend.npu.eplb.bounded import _transitions
 
@@ -1080,13 +1096,21 @@ class TestAsyncEplbTransport(unittest.TestCase):
     def test_only_cap_single_host_migration_buffers(self):
         from sglang.srt.hardware_backend.npu.eplb.startup import _migration_buffer_mib
 
-        for value, local, remote in (("400", 32, 400), ("16", 16, 16), ("", 32, 64)):
+        for value, local, remote in (
+            ("400", 32, 400),
+            ("16", 16, 16),
+            ("4", 4, 4),
+            ("", 32, 64),
+        ):
             with self.subTest(value=value), patch.dict(os.environ, HCCL_BUFFSIZE=value):
-                self.assertEqual(_migration_buffer_mib(1), local)
-                self.assertEqual(_migration_buffer_mib(2), remote)
+                self.assertEqual(_migration_buffer_mib(1, use_all_to_all=False), local)
+                self.assertEqual(
+                    _migration_buffer_mib(1, use_all_to_all=True), min(local, 8)
+                )
+                self.assertEqual(_migration_buffer_mib(2, use_all_to_all=False), remote)
                 self.assertEqual(os.environ["HCCL_BUFFSIZE"], value)
         with patch.dict(os.environ, HCCL_BUFFSIZE="0"), self.assertRaises(ValueError):
-            _migration_buffer_mib(1)
+            _migration_buffer_mib(1, use_all_to_all=True)
 
     def test_snapshot_reuses_a_warmed_group(self):
         from sglang.srt.hardware_backend.npu.eplb import runtime
