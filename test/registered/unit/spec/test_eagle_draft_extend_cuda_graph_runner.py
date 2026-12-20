@@ -161,6 +161,46 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
 
+    def test_execute_passes_num_padding_to_metadata(self):
+        out = SimpleNamespace(
+            next_token_logits=torch.zeros((4, 8)),
+            hidden_states=torch.zeros((4, 3)),
+        )
+        width = 6
+        for raw_bs, expected_padding in ((2, 2), (4, 0)):
+            with self.subTest(raw_bs=raw_bs):
+                runner = self._runner(width=width)
+                runner._replay_graph = lambda key, fb: out
+                num_tokens = raw_bs * width
+                fb = SimpleNamespace(
+                    batch_size=raw_bs,
+                    input_ids=torch.zeros(num_tokens, dtype=torch.int64),
+                    seq_lens=torch.full((raw_bs,), 12, dtype=torch.int64),
+                    out_cache_loc=torch.zeros(num_tokens, dtype=torch.int64),
+                    positions=torch.zeros(num_tokens, dtype=torch.int64),
+                    req_pool_indices=torch.ones(raw_bs, dtype=torch.int64),
+                    extend_seq_lens=None,
+                    mamba_track_indices=None,
+                    seq_lens_cpu=None,
+                    extend_seq_lens_cpu=None,
+                    seq_lens_sum=None,
+                    out_cache_loc_virtual=None,
+                    iteration_ids=None,
+                    iteration_cols=None,
+                    spec_info=SimpleNamespace(
+                        num_correct_drafts=None, hidden_states=None
+                    ),
+                )
+                select_index = torch.arange(raw_bs, dtype=torch.int64) * width + (
+                    width - 1
+                )
+                runner.execute(fb, select_index)
+                init_meta = (
+                    runner.draft_extend_attn_backend.init_forward_metadata_out_graph
+                )
+                fb_view = init_meta.call_args.args[0]
+                self.assertEqual(fb_view.num_padding, expected_padding)
+
 
 if __name__ == "__main__":
     unittest.main()
