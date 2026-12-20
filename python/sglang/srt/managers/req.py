@@ -1652,13 +1652,10 @@ class Req(ReqDllmMixin):
         self._initial_grammar = None
         return True
 
-    def discard_unsent_output(self) -> bool:
+    def discard_unsent_output(self) -> None:
         assert self.send_token_offset == self.send_output_token_logprobs_offset == 0
-        # Retraction already restored the grammar before releasing the KV row.
-        if self._initial_grammar is not None and not self.try_restore_grammar():
-            return False
+        assert self._initial_grammar is None
         self._init_generation()
-        return True
 
     def reset_for_retract(self) -> None:
         # Increment retraction count before resetting other state. We should not reset this
