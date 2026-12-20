@@ -73,6 +73,8 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     # w13 rows were permuted to interleave gate/up at load, so the activation
     # must be applied by the fused up-GEMM epilogue (see fused_moe_kernel).
     fuse_swiglu_interleaved: bool = False
+    # True when quantization config or weight scales use UE8M0 power-of-two scaling.
+    scale_ue8m0: bool = False
 
 
 def _topk_ids_may_be_nonlocal(config: MoeRunnerConfig) -> bool:
@@ -177,6 +179,7 @@ class TritonRunnerCore(MoeRunnerCore):
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
             paged_expert_info=self.config.paged_expert_info,
+            scale_ue8m0=quant_info.scale_ue8m0,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -335,6 +338,7 @@ def fused_experts_none_to_triton(
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
             paged_expert_info=runner_config.paged_expert_info,
+            scale_ue8m0=quant_info.scale_ue8m0,
         )
 
     return StandardCombineInput(

@@ -295,14 +295,195 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
                         1,
                     )
 
-                # Reject SM100 (Blackwell) default auto-enable
+                # Reject SM100 and SM120 (Blackwell) default auto-enable
+                for cap in ((10, 0), (12, 0)):
+                    _is_sm90.cache_clear()
+                    with mock.patch.object(
+                        torch.cuda, "get_device_capability", return_value=cap
+                    ):
+                        self.assertEqual(_maybe_select_splitk_fp8(**base_kwargs), 1)
+
+                # Reject per-channel [E, N, 1] w1_scale, bad w2/w2_scale, static a1_scale,
+                # paged_expert_info, LoRA hooks, and deterministic inference.
                 _is_sm90.cache_clear()
                 with mock.patch.object(
-                    torch.cuda, "get_device_capability", return_value=(10, 0)
+                    torch.cuda, "get_device_capability", return_value=(9, 0)
                 ):
-                    self.assertEqual(_maybe_select_splitk_fp8(**base_kwargs), 1)
+                    w2_ok = torch.empty(
+                        (16, 4096, 384), device="cpu", dtype=torch.float8_e4m3fn
+                    )
+                    w2_s_ok = torch.empty(
+                        (16, 32, 3), device="cpu", dtype=torch.float32
+                    )
+                    self.assertGreater(
+                        _maybe_select_splitk_fp8(
+                            **{**base_kwargs, "w2": w2_ok, "w2_scale": w2_s_ok}
+                        ),
+                        1,
+                    )
+                    # Mismatched w1_scale shape (per-channel 3D [E, N, 1])
+                    self.assertEqual(
+                        _maybe_select_splitk_fp8(
+                            **{
+                                **base_kwargs,
+                                "w1_scale": torch.empty(
+                                    (16, 768, 1), device="cpu", dtype=torch.float32
+                                ),
+                            }
+                        ),
+                        1,
+                    )
+                    # UE8M0 / non-float32 / wrong-shape w2_scale
+                    w2_s_ue8m0 = torch.empty(
+                        (16, 32, 3), device="cpu", dtype=torch.float32
+                    )
+                    w2_s_ue8m0.format_ue8m0 = True
+                    for bad_w2_kw in (
+                        {"w2": w2_ok, "w2_scale": w2_s_ue8m0},
+                        {
+                            "w2": w2_ok,
+                            "w2_scale": torch.empty(
+                                (16, 32, 3), device="cpu", dtype=torch.uint8
+                            ),
+                        },
+                        {
+                            "w2": w2_ok,
+                            "w2_scale": torch.empty(
+                                (16, 4096, 1), device="cpu", dtype=torch.float32
+                            ),
+                        },
+                        {
+                            "w2": torch.empty(
+                                (16, 4096, 384), device="cpu", dtype=torch.bfloat16
+                            ),
+                            "w2_scale": w2_s_ok,
+                        },
+                        # Static 1D a1_scale
+                        {
+                            "a1_scale": torch.empty(
+                                (16,), device="cpu", dtype=torch.float32
+                            )
+                        },
+                        # Paged experts and LoRA hooks must fall back to SK=1
+                        {"paged_expert_info": object()},
+                        {"hooks": object()},
+                    ):
+                        with self.subTest(bad_w2_kw=list(bad_w2_kw.keys())):
+                            self.assertEqual(
+                                _maybe_select_splitk_fp8(
+                                    **{**base_kwargs, **bad_w2_kw}
+                                ),
+                                1,
+                            )
+                    with get_context().override_server_args(
+                        enable_deterministic_inference=True
+                    ):
+                        self.assertEqual(_maybe_select_splitk_fp8(**base_kwargs), 1)
         finally:
             _is_sm90.cache_clear()
+
+    def test_ue8m0_production_call_chain_propagation_cpu(self):
+        """Verify scale_ue8m0 propagates from Fp8MoEMethod -> TritonMoeQuantInfo ->
+        TritonRunnerCore / fused_experts_none_to_triton -> _maybe_select_splitk_fp8."""
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.moe_runner.triton import (
+            TritonMoeQuantInfo,
+            TritonRunnerCore,
+            TritonRunnerInput,
+            fused_experts_none_to_triton,
+        )
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        w1 = torch.empty((4, 256, 128), dtype=torch.float8_e4m3fn)
+        w2 = torch.empty((4, 128, 128), dtype=torch.float8_e4m3fn)
+        w1_s = torch.ones((4, 2, 1), dtype=torch.float32)
+        w2_s = torch.ones((4, 1, 1), dtype=torch.float32)
+
+        fake_layer = SimpleNamespace(
+            w13_weight=w1,
+            w2_weight=w2,
+            w13_weight_scale_inv=w1_s,
+            w2_weight_scale_inv=w2_s,
+            w13_weight_scale=w1_s,
+            w2_weight_scale=w2_s,
+            w13_input_scale=None,
+            w2_input_scale=None,
+        )
+
+        # 1. Plain block-128 FP8 -> scale_ue8m0=False
+        m_plain = SimpleNamespace(
+            use_mxfp8=False,
+            block_quant=True,
+            weight_block_size=[128, 128],
+            w2_weight_block_size=None,
+            quant_config=SimpleNamespace(scale_fmt=None),
+        )
+        qi_plain = Fp8MoEMethod.get_triton_quant_info(m_plain, fake_layer)
+        self.assertFalse(qi_plain.scale_ue8m0)
+
+        # 2. scale_fmt="ue8m0" -> scale_ue8m0=True
+        m_ue8m0 = SimpleNamespace(
+            use_mxfp8=False,
+            block_quant=True,
+            weight_block_size=[128, 128],
+            w2_weight_block_size=None,
+            quant_config=SimpleNamespace(scale_fmt="ue8m0"),
+        )
+        qi_ue8m0 = Fp8MoEMethod.get_triton_quant_info(m_ue8m0, fake_layer)
+        self.assertTrue(qi_ue8m0.scale_ue8m0)
+
+        # 3. w2_scale.format_ue8m0=True -> scale_ue8m0=True
+        w2_s_tagged = torch.ones((4, 1, 1), dtype=torch.float32)
+        w2_s_tagged.format_ue8m0 = True
+        fake_layer_w2_ue = SimpleNamespace(**{**fake_layer.__dict__, "w2_weight_scale_inv": w2_s_tagged})
+        qi_w2_ue = Fp8MoEMethod.get_triton_quant_info(m_plain, fake_layer_w2_ue)
+        self.assertTrue(qi_w2_ue.scale_ue8m0)
+
+        # 4. TritonRunnerCore.run forwards scale_ue8m0 to _fused_moe_kernel_sequence
+        cfg = MoeRunnerConfig(num_experts=4, num_local_experts=4)
+        core = TritonRunnerCore(cfg)
+        dummy_in = TritonRunnerInput(
+            hidden_states=torch.zeros((1, 128), dtype=torch.bfloat16),
+            topk_weights=torch.ones((1, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((1, 2), dtype=torch.int32),
+            sorted_token_ids=torch.zeros((16,), dtype=torch.int32),
+            expert_ids=torch.zeros((1,), dtype=torch.int32),
+            num_tokens_post_padded=torch.tensor([16], dtype=torch.int32),
+        )
+        captured_core = {}
+
+        def _fake_seq(*args, **kwargs):
+            captured_core.update(kwargs)
+            return torch.zeros((1, 128), dtype=torch.bfloat16)
+
+        with mock.patch.object(fused_moe, "_fused_moe_kernel_sequence", side_effect=_fake_seq):
+            core.run(dummy_in, qi_ue8m0, {"config": {"BLOCK_SIZE_M": 16}})
+        self.assertTrue(captured_core["scale_ue8m0"])
+
+        # 5. fused_experts_none_to_triton forwards scale_ue8m0 to fused_experts
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        dispatch_out = StandardDispatchOutput(
+            hidden_states=torch.zeros((1, 128), dtype=torch.bfloat16),
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=torch.ones((1, 2), dtype=torch.float32),
+                topk_ids=torch.zeros((1, 2), dtype=torch.int32),
+                router_logits=torch.zeros((1, 4), dtype=torch.float32),
+            ),
+        )
+        captured_fused = {}
+
+        def _fake_fused_experts(*args, **kwargs):
+            captured_fused.update(kwargs)
+            return torch.zeros((1, 128), dtype=torch.bfloat16)
+
+        with mock.patch.object(fused_moe, "fused_experts", side_effect=_fake_fused_experts):
+            fused_experts_none_to_triton(dispatch_out, qi_ue8m0, cfg)
+        self.assertTrue(captured_fused["scale_ue8m0"])
 
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
@@ -710,6 +891,95 @@ class TestTritonMoeSplitKFp8Accuracy(CustomTestCase):
                     eager2 = _run()
                     self.assertTrue(torch.equal(out2, eager2))
                     self.assertFalse(torch.equal(out1, out2))
+
+    def test_tma_non_tma_nonlocal_experts_fp16_and_ue8m0_fallback(self):
+        """Cover TMA/non-TMA paths, expert_id=-1, varied topk/shapes, FP16, and scale_ue8m0 fallback."""
+        # 1. Diverse topk, hidden_size, inter_size, and dtype (BF16 + FP16)
+        shape_cases = [
+            (16, 1152, 256, 1, 2, torch.bfloat16),
+            (32, 2048, 256, 2, 4, torch.bfloat16),
+            (64, 4096, 384, 8, 2, torch.float16),
+        ]
+        for E, K, I, topk, M, dtype in shape_cases:
+            with self.subTest(E=E, K=K, I=I, topk=topk, M=M, dtype=dtype):
+                hidden, w1, w2, w1_s, w2_s, tw, tids = _make_fp8_moe_inputs(
+                    E, K, I, topk, M, seed=71 + topk, dtype=dtype
+                )
+                got, ref = self._run_compare(
+                    hidden, w1, w2, w1_s, w2_s, tw, tids, filter_expert=False
+                )
+                self.assertFalse(got.isnan().any())
+                self.assertFalse(got.isinf().any())
+                self.assertLess(_calc_diff(got, ref), 5e-4)
+
+        # 2. Both down_moe_use_tma=True and False with non-local expert_id=-1
+        E, K, I, topk, M = 32, 2048, 256, 4, 4
+        hidden, w1, w2, w1_s, w2_s, tw, tids = _make_fp8_moe_inputs(
+            E, K, I, topk, M, seed=83
+        )
+        tids_ep = tids.clone()
+        tids_ep[0, 0] = -1
+        tids_ep[1, 2] = -1
+        tids_ep[3, :] = -1  # Entire token routed to non-local experts
+        for force_tma in (False, True):
+            with self.subTest(down_moe_use_tma=force_tma):
+                orig_prepare = fused_moe._prepare_fused_moe_run
+
+                def _patched_prepare(*args, _tma=force_tma, **kwargs):
+                    res = list(orig_prepare(*args, **kwargs))
+                    res[2] = _tma  # down_moe_use_tma
+                    return tuple(res)
+
+                with mock.patch.object(
+                    fused_moe, "_prepare_fused_moe_run", side_effect=_patched_prepare
+                ):
+                    got, ref = self._run_compare(
+                        hidden, w1, w2, w1_s, w2_s, tw, tids_ep, filter_expert=True
+                    )
+                self.assertFalse(got.isnan().any())
+                self.assertFalse(got.isinf().any())
+                self.assertTrue(torch.equal(got[3], torch.zeros_like(got[3])))
+                self.assertLess(_calc_diff(got, ref), 5e-4)
+
+        # 3. scale_ue8m0=True through fused_experts_impl must fall back bit-identically to SK=1
+        with (
+            get_context().override_server_args(enable_deterministic_inference=False),
+            get_parallel().override(tp_group=None),
+        ):
+            with envs.SGLANG_ENABLE_TRITON_MOE_SPLITK_FP8.override(True):
+                with mock.patch.object(
+                    fused_moe,
+                    "invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant",
+                    side_effect=AssertionError("Split-K must not run when scale_ue8m0=True"),
+                ):
+                    out_ue = fused_experts_impl(
+                        hidden,
+                        w1,
+                        w2,
+                        tw,
+                        tids,
+                        use_fp8_w8a8=True,
+                        w1_scale=w1_s,
+                        w2_scale=w2_s,
+                        block_shape=[128, 128],
+                        filter_expert=False,
+                        scale_ue8m0=True,
+                    )
+            with envs.SGLANG_ENABLE_TRITON_MOE_SPLITK_FP8.override(False):
+                out_ref = fused_experts_impl(
+                    hidden,
+                    w1,
+                    w2,
+                    tw,
+                    tids,
+                    use_fp8_w8a8=True,
+                    w1_scale=w1_s,
+                    w2_scale=w2_s,
+                    block_shape=[128, 128],
+                    filter_expert=False,
+                    scale_ue8m0=True,
+                )
+        self.assertTrue(torch.equal(out_ue, out_ref))
 
 
 if __name__ == "__main__":

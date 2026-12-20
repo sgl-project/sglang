@@ -23,6 +23,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     act_and_mul_triton,
     invoke_fused_moe_kernel,
     invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant,
+    is_fp8_fnuz,
     moe_sum_reduce_triton,
     select_triton_moe_splitk_fp8,
     support_tensor_descriptor,
@@ -202,12 +203,17 @@ def _maybe_select_splitk_fp8(
     gemm1_limit: Optional[float],
     hooks: Optional[Any],
     fuse_swiglu_interleaved: bool,
+    a1_q: Optional[torch.Tensor] = None,
     a1_scale: Optional[torch.Tensor] = None,
+    w2: Optional[torch.Tensor] = None,
+    w2_scale: Optional[torch.Tensor] = None,
     scale_ue8m0: bool = False,
     paged_expert_info: Optional[Any] = None,
 ) -> int:
     """Return a Split-K factor > 1 when the FP8 block-128 Split-K decode path applies."""
     if not _is_cuda or not envs.SGLANG_ENABLE_TRITON_MOE_SPLITK_FP8.get():
+        return 1
+    if is_fp8_fnuz():
         return 1
     if paged_expert_info is not None:
         return 1
@@ -231,30 +237,78 @@ def _maybe_select_splitk_fp8(
         and b1 is None
         and a2_scale is None
         and not scale_ue8m0
+        and w1.ndim == 3
+        and w1.dtype == torch.float8_e4m3fn
+        and w1.shape == (num_experts, n_full, k)
+        and n_full % 256 == 0
+        and k % 128 == 0
         and w1_scale is not None
         and w1_scale.ndim == 3
         and w1_scale.dtype == torch.float32
         and not getattr(w1_scale, "format_ue8m0", False)
-        and (a1_scale is None or a1_scale.dtype == torch.float32)
-        and w1.dtype == torch.float8_e4m3fn
+        and w1_scale.shape == (num_experts, n_full // 128, k // 128)
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and not apply_router_weight_on_input
         and gemm1_alpha is None
         and gemm1_limit is None
         and hooks is None
         and not fuse_swiglu_interleaved
-        and n_full % 2 == 0
         and block_size_m <= 64
         and hidden_states.shape[1] == k
     ):
         return 1
+    # Validate pre-quantized activation and scale layout.
+    if a1_q is not None:
+        if not (
+            a1_q.ndim == 2
+            and a1_q.dtype == torch.float8_e4m3fn
+            and a1_q.shape[0] >= num_tokens
+            and a1_q.shape[1] == k
+            and a1_scale is not None
+        ):
+            return 1
+    if a1_scale is not None:
+        if not (
+            a1_scale.ndim == 2
+            and a1_scale.dtype == torch.float32
+            and not getattr(a1_scale, "format_ue8m0", False)
+            and a1_scale.shape[0] >= num_tokens
+            and a1_scale.shape[1] == k // 128
+        ):
+            return 1
     down_block_shape = w2_block_shape or block_shape
     if (
         down_block_shape is None
         or len(down_block_shape) != 2
+        or down_block_shape[0] <= 0
         or down_block_shape[1] != 128
     ):
         return 1
+    # Validate down-projection weights & scales when provided so GEMM2 can consume
+    # our block-128 FP8 (intermediate_cache2, a2_scale) without format mismatch.
+    if w2 is not None:
+        if not (
+            w2.ndim == 3
+            and w2.dtype == torch.float8_e4m3fn
+            and w2.shape[0] == num_experts
+            and w2.shape[2] == n_full // 2
+        ):
+            return 1
+    if w2_scale is not None:
+        if not (
+            w2_scale.ndim == 3
+            and w2_scale.dtype == torch.float32
+            and not getattr(w2_scale, "format_ue8m0", False)
+            and w2_scale.shape[0] == num_experts
+            and w2_scale.shape[2] == (n_full // 2) // 128
+        ):
+            return 1
+        if w2 is not None:
+            expected_w2_sn = (w2.shape[1] + down_block_shape[0] - 1) // down_block_shape[
+                0
+            ]
+            if w2_scale.shape[1] != expected_w2_sn:
+                return 1
     device_index = hidden_states.device.index or 0
     if not _is_sm90(device_index):
         return 1
@@ -303,6 +357,7 @@ def inplace_fused_experts(
     fuse_swiglu_interleaved: bool = False,
     w2_block_shape: Optional[List[int]] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
+    scale_ue8m0: bool = False,
 ) -> None:
     fused_experts_impl(
         hidden_states,
@@ -339,6 +394,7 @@ def inplace_fused_experts(
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         w2_block_shape=w2_block_shape,
         paged_expert_info=paged_expert_info,
+        scale_ue8m0=scale_ue8m0,
     )
 
 
@@ -378,6 +434,7 @@ def outplace_fused_experts(
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
+    scale_ue8m0: bool = False,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -415,6 +472,7 @@ def outplace_fused_experts(
         no_combine_keep_router_weight=no_combine_keep_router_weight,
         w2_block_shape=w2_block_shape,
         paged_expert_info=paged_expert_info,
+        scale_ue8m0=scale_ue8m0,
     )
 
 
@@ -442,6 +500,7 @@ def fused_experts(
     fuse_swiglu_interleaved: bool = False,
     w2_block_shape: Optional[List[int]] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
+    scale_ue8m0: bool = False,
 ):
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
@@ -483,6 +542,7 @@ def fused_experts(
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             w2_block_shape=w2_block_shape,
             paged_expert_info=paged_expert_info,
+            scale_ue8m0=scale_ue8m0,
         )
         return hidden_states
     else:
@@ -521,6 +581,7 @@ def fused_experts(
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
             w2_block_shape=w2_block_shape,
             paged_expert_info=paged_expert_info,
+            scale_ue8m0=scale_ue8m0,
         )
 
 
@@ -720,6 +781,7 @@ def _fused_moe_kernel_sequence(
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
+    scale_ue8m0: bool = False,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
@@ -813,7 +875,10 @@ def _fused_moe_kernel_sequence(
         hidden_states=hidden_states,
         w1=w1,
         w1_scale=w1_scale,
+        w2=w2,
+        w2_scale=w2_scale,
         b1=b1,
+        a1_q=a1_q,
         a1_scale=a1_scale,
         a2_scale=a2_scale,
         use_fp8_w8a8=use_fp8_w8a8,
@@ -830,6 +895,7 @@ def _fused_moe_kernel_sequence(
         gemm1_limit=gemm1_limit,
         hooks=hooks,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+        scale_ue8m0=scale_ue8m0,
         paged_expert_info=paged_expert_info,
     )
 
@@ -851,6 +917,7 @@ def _fused_moe_kernel_sequence(
             c_sorted=down_moe_use_tma,
             filter_expert=filter_expert,
             swiglu_limit=swiglu_limit,
+            scale_ue8m0=scale_ue8m0,
         )
     else:
         if fuse_swiglu_interleaved:
@@ -1375,6 +1442,7 @@ def fused_experts_impl(
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
+    scale_ue8m0: bool = False,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1461,6 +1529,7 @@ def fused_experts_impl(
         no_combine_keep_router_weight=no_combine_keep_router_weight,
         w2_block_shape=w2_block_shape,
         paged_expert_info=paged_expert_info,
+        scale_ue8m0=scale_ue8m0,
     )
 
 
@@ -1484,6 +1553,7 @@ def fused_moe(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[List[int]] = None,
+    scale_ue8m0: bool = False,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -1577,4 +1647,5 @@ def fused_moe(
         a1_scale=a1_scale,
         a2_scale=a2_scale,
         block_shape=block_shape,
+        scale_ue8m0=scale_ue8m0,
     )

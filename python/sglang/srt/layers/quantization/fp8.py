@@ -3723,6 +3723,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
         use_rocm_mxfp8 = self.use_mxfp8 and _is_hip and _is_gfx95_supported
+        w13_scale = (
+            layer.w13_weight_scale_inv if self.block_quant else layer.w13_weight_scale
+        )
+        w2_scale = (
+            layer.w2_weight_scale_inv if self.block_quant else layer.w2_weight_scale
+        )
+        scale_ue8m0 = bool(
+            getattr(self.quant_config, "scale_fmt", None) == "ue8m0"
+            or getattr(w13_scale, "format_ue8m0", False)
+            or getattr(w2_scale, "format_ue8m0", False)
+        )
         return TritonMoeQuantInfo(
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,
@@ -3730,18 +3741,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             b2=getattr(layer, "w2_weight_bias", None),
             use_mxfp8=use_rocm_mxfp8,
             use_fp8_w8a8=not use_rocm_mxfp8,
-            w13_scale=(
-                layer.w13_weight_scale_inv
-                if self.block_quant
-                else layer.w13_weight_scale
-            ),
-            w2_scale=(
-                layer.w2_weight_scale_inv if self.block_quant else layer.w2_weight_scale
-            ),
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
             a13_scale=layer.w13_input_scale,
             a2_scale=layer.w2_input_scale,
             block_shape=self.weight_block_size,
             w2_block_shape=self.w2_weight_block_size,
+            scale_ue8m0=scale_ue8m0,
         )
 
     def get_deep_gemm_quant_info(self, layer: torch.nn.Module) -> DeepGemmMoeQuantInfo:
