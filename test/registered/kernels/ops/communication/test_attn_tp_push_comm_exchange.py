@@ -7,6 +7,7 @@ Run: python test_attn_tp_push_comm_exchange.py (relaunches under torchrun, 2 GPU
 from __future__ import annotations
 
 import os
+from functools import cache
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,14 +26,21 @@ HIDDEN = 1024
 MAX_ROWS = 512
 
 
-def _comm():
+@cache
+def _tp2_group():
     if not dist.is_initialized():
         device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
         torch.cuda.set_device(device)
         dist.init_process_group("nccl", device_id=device)
-    group = SimpleNamespace(
-        rank_in_group=dist.get_rank(), device_group=dist.group.WORLD
+    return SimpleNamespace(
+        rank_in_group=dist.get_rank(),
+        device_group=dist.group.WORLD,
+        cpu_group=dist.new_group(backend="gloo"),
     )
+
+
+def _comm():
+    group = _tp2_group()
     comm = _AttnTpPushComm(
         group=group,
         max_rows=MAX_ROWS,
@@ -148,20 +156,26 @@ def test_cuda_graph_replays_match_nccl(layers):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         step()
-    for replay in range(3):
-        shard.copy_(_rand(rows, 1000 * replay + rank))
-        full.copy_(_rand(2 * rows, 1000 * replay + 500 + rank))
+    # Reuse the graph's static buffers with different payloads. Snapshot each
+    # result on the same stream before the next replay can overwrite it.
+    replays = [
+        (_rand(rows, 1000 * i + rank), _rand(2 * rows, 1000 * i + 500 + rank))
+        for i in range(6)
+    ]
+    results = []
+    for x, y in replays:
+        shard.copy_(x)
+        full.copy_(y)
         graph.replay()
-        graph.replay()
+        results.append((torch.stack(gathered), torch.stack(scattered)))
+
+    for (x, y), (got_ag, got_rs) in zip(replays, results):
         for layer in range(layers):
             torch.testing.assert_close(
-                gathered[layer], _nccl_gather(shard + layer), rtol=0, atol=0
+                got_ag[layer], _nccl_gather(x + layer), rtol=0, atol=0
             )
             torch.testing.assert_close(
-                scattered[layer],
-                _nccl_reduce_scatter(full * (layer + 1)),
-                rtol=0,
-                atol=0,
+                got_rs[layer], _nccl_reduce_scatter(y * (layer + 1)), rtol=0, atol=0
             )
 
 
@@ -271,9 +285,7 @@ def test_uint32_generation_wraparound_and_non_vec_hidden_match_nccl():
 
     # Non-multiple-of-8 hidden width uses scalar fused path cleanly.
     odd_hidden = 10
-    group = SimpleNamespace(
-        rank_in_group=dist.get_rank(), device_group=dist.group.WORLD
-    )
+    group = _tp2_group()
     odd_comm = _AttnTpPushComm(
         group=group,
         max_rows=64,
@@ -298,12 +310,8 @@ def test_uint32_generation_wraparound_and_non_vec_hidden_match_nccl():
 
 def test_one_sided_jit_failure_falls_back_uniformly():
     """If JIT warmup fails on only one rank, both ranks must fall back together."""
-    if not dist.is_initialized():
-        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-        torch.cuda.set_device(device)
-        dist.init_process_group("nccl", device_id=device)
-    rank = dist.get_rank()
-    group = SimpleNamespace(rank_in_group=rank, device_group=dist.group.WORLD)
+    group = _tp2_group()
+    rank = group.rank_in_group
     device = torch.device("cuda", torch.cuda.current_device())
 
     if rank == 1:
@@ -336,12 +344,8 @@ def test_one_sided_jit_failure_falls_back_uniformly():
 
 def test_large_shape_unrolled_path_matches_nccl():
     """Exercise the 4x-unrolled 16B main loop and tail loop on realistic hidden width."""
-    if not dist.is_initialized():
-        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-        torch.cuda.set_device(device)
-        dist.init_process_group("nccl", device_id=device)
-    rank = dist.get_rank()
-    group = SimpleNamespace(rank_in_group=rank, device_group=dist.group.WORLD)
+    group = _tp2_group()
+    rank = group.rank_in_group
     device = torch.device("cuda", torch.cuda.current_device())
     # shard_rows=257, hidden=6144 -> 1,579,008 bf16 elems (197,376 uint4 vecs):
     # per_cta_vecs is 3104 (64 CTAs) or 2080 (96 CTAs), hitting both the

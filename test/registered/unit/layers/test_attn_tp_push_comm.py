@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -135,15 +135,19 @@ class TestAttnTpPushComm(CustomTestCase):
         fake_group = SimpleNamespace(
             rank_in_group=1,
             device_group=SimpleNamespace(group_name="fake_tp2"),
+            cpu_group=object(),
         )
         fake_props = SimpleNamespace(major=9, multi_processor_count=132)
         all_reduce_inputs = []
 
         def _fake_all_reduce(tensor, op=None, group=None):
             all_reduce_inputs.append(tensor.tolist())
-            # Simulate peer having [1, 64] while local rank failed with [0, 64].
-            tensor[0] = min(int(tensor[0].item()), 1)
-            tensor[1] = min(int(tensor[1].item()), 64)
+            self.assertIs(group, fake_group.cpu_group)
+            self.assertEqual(tensor.device.type, "cpu")
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            # Peer supports fusion but has fewer CTAs.
+            if tensor.numel() == 2:
+                tensor[1] = 32
 
         with (
             patch.dict(
@@ -158,18 +162,51 @@ class TestAttnTpPushComm(CustomTestCase):
             patch.object(
                 torch, "zeros", side_effect=RuntimeError("simulated local_gen OOM")
             ),
-            patch.object(torch.distributed, "is_initialized", return_value=True),
             patch.object(torch.distributed, "all_reduce", side_effect=_fake_all_reduce),
         ):
             comm = attn_tp_push_comm._AttnTpPushComm(
                 group=fake_group, max_rows=8, hidden=16, device=torch.device("cpu")
             )
 
-        self.assertEqual(all_reduce_inputs, [[0, 64]])
+        self.assertEqual(all_reduce_inputs, [[0, 64], [1]])
+        self.assertEqual(comm.num_ctas, 32)
         self.assertFalse(comm._fused_available)
         self.assertEqual(comm._fused_slots, {})
         self.assertEqual(set(comm.slots.keys()), {"gather", "scatter"})
         self.assertEqual(comm.slots["gather"][0].shape, (4, 16))
+
+    def test_workspace_failure_skips_rendezvous_on_both_ranks(self):
+        group = SimpleNamespace(rank_in_group=0)
+        props = SimpleNamespace(major=9, multi_processor_count=132)
+        for local_failure in (True, False):
+            # Fail the final allocation, or simulate only the peer failing it.
+            allocations = [torch.empty(1) for _ in range(4)]
+            if local_failure:
+                allocations[-1] = torch.OutOfMemoryError("scatter flags")
+            symm_mem = SimpleNamespace(
+                empty=Mock(side_effect=allocations), rendezvous=Mock()
+            )
+            with (
+                self.subTest(local_failure=local_failure),
+                patch.dict(
+                    "sys.modules", {"torch.distributed._symmetric_memory": symm_mem}
+                ),
+                patch.object(
+                    torch.distributed, "_symmetric_memory", symm_mem, create=True
+                ),
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
+                patch.object(attn_tp_push_comm, "warmup_attn_tp_push_kernel"),
+                patch.object(
+                    attn_tp_push_comm, "_tp_min", side_effect=[[1, 64], [0]]
+                ) as vote,
+                self.assertRaises(attn_tp_push_comm._PushCommUnavailable),
+            ):
+                attn_tp_push_comm._AttnTpPushComm(
+                    group=group, max_rows=8, hidden=16, device=torch.device("cpu")
+                )
+            self.assertEqual(symm_mem.empty.call_count, 4)
+            vote.assert_called_with(group, int(not local_failure))
+            symm_mem.rendezvous.assert_not_called()
 
     def test_initialize_clears_stale_comm_and_falls_back_on_error(self):
         get_resources().attn_tp_push_comm = object()
@@ -197,12 +234,20 @@ class TestAttnTpPushComm(CustomTestCase):
             patch.object(
                 attn_tp_push_comm,
                 "_AttnTpPushComm",
-                side_effect=RuntimeError("symm_mem unsupported"),
-            ),
+                side_effect=attn_tp_push_comm._PushCommUnavailable("allocation failed"),
+            ) as init,
         ):
             attn_tp_push_comm.initialize_attn_tp_push_comm(
                 hidden_size=16, uses_megamoe=True
             )
+            self.assertIsNone(get_resources().attn_tp_push_comm)
+
+            # An error after the vote must not switch just one rank to NCCL.
+            init.side_effect = RuntimeError("rendezvous failed")
+            with self.assertRaisesRegex(RuntimeError, "rendezvous failed"):
+                attn_tp_push_comm.initialize_attn_tp_push_comm(
+                    hidden_size=16, uses_megamoe=True
+                )
         self.assertIsNone(get_resources().attn_tp_push_comm)
 
 

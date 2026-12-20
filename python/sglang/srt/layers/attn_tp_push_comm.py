@@ -27,6 +27,19 @@ _MAX_PUSH_CTAS = 64
 _MAX_PUSH_CTAS_SM100 = 96
 
 
+class _PushCommUnavailable(RuntimeError):
+    """Both ranks agreed to skip push comm before symmetric rendezvous."""
+
+
+def _tp_min(group, *values: int) -> list[int]:
+    # Use the CPU group so a CUDA allocation failure cannot prevent the vote.
+    status = torch.tensor(values, dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(
+        status, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    return status.tolist()
+
+
 class _AttnTpPushComm:
     """Double-buffered single-kernel symmetric-memory push comm for TP2.
 
@@ -41,8 +54,6 @@ class _AttnTpPushComm:
     """
 
     def __init__(self, *, group, max_rows: int, hidden: int, device):
-        import torch.distributed._symmetric_memory as symm_mem
-
         self.rank = group.rank_in_group
         self.peer = 1 - self.rank
         self.max_rows = max_rows
@@ -69,24 +80,8 @@ class _AttnTpPushComm:
                 "falling back to PyTorch push comm",
                 exc,
             )
-        # Agree across both TP2 ranks before allocating symmetric buffers so a
-        # one-sided JIT failure never causes rank divergence or rendezvous mismatch.
-        if torch.distributed.is_initialized() and group.device_group is not None:
-            sync = torch.tensor(
-                [int(local_fused_ok), local_ctas],
-                dtype=torch.int32,
-                device=self.device,
-            )
-            torch.distributed.all_reduce(
-                sync,
-                op=torch.distributed.ReduceOp.MIN,
-                group=group.device_group,
-            )
-            self._fused_available = bool(sync[0].item())
-            self.num_ctas = int(sync[1].item())
-        else:
-            self._fused_available = local_fused_ok
-            self.num_ctas = local_ctas
+        fused, self.num_ctas = _tp_min(group, int(local_fused_ok), local_ctas)
+        self._fused_available = bool(fused)
         if not self._fused_available:
             local_gens.clear()
 
@@ -95,20 +90,41 @@ class _AttnTpPushComm:
             if self._fused_available
             else (max_rows // 2, hidden)
         )
+        # Allocate both ops before the first collective rendezvous. A later
+        # local OOM would otherwise leave the peer waiting inside rendezvous.
+        flag_shape = (self.num_ctas, FLAG_STRIDE_I32)
+        buffers = {}
+        flags = {}
+        try:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            for kind in ("gather", "scatter"):
+                buffers[kind] = symm_mem.empty(
+                    buf_shape, dtype=torch.bfloat16, device=self.device
+                )
+                if self._fused_available:
+                    flags[kind] = symm_mem.empty(
+                        flag_shape, dtype=torch.int32, device=self.device
+                    )
+                    flags[kind].zero_()
+            ready = True
+        except Exception as exc:
+            logger.warning("Attention TP2 workspace allocation failed: %s", exc)
+            ready = False
+
+        if not _tp_min(group, int(ready))[0]:
+            raise _PushCommUnavailable("symmetric workspace unavailable on a TP rank")
+
+        # From here on, a local fallback would split the pair across backends.
         group_name = group.device_group.group_name
         self.slots = {}
         self._fused_slots = {}
-        for kind in ("gather", "scatter"):
-            local = symm_mem.empty(buf_shape, dtype=torch.bfloat16, device=self.device)
+        for kind, local in buffers.items():
             handle = symm_mem.rendezvous(local, group_name)
             peer = handle.get_buffer(self.peer, buf_shape, torch.bfloat16)
             if self._fused_available:
                 self.slots[kind] = (local[0], peer[0], handle)
-                flag_shape = (self.num_ctas, FLAG_STRIDE_I32)
-                local_flags = symm_mem.empty(
-                    flag_shape, dtype=torch.int32, device=self.device
-                )
-                local_flags.zero_()
+                local_flags = flags[kind]
                 flag_handle = symm_mem.rendezvous(local_flags, group_name)
                 peer_flags = flag_handle.get_buffer(self.peer, flag_shape, torch.int32)
                 # Ensure both ranks' flag zeroing completes before any peer write.
@@ -232,7 +248,7 @@ def initialize_attn_tp_push_comm(*, hidden_size: int, uses_megamoe: bool) -> Non
             hidden=hidden_size,
             device=device,
         )
-    except Exception as exc:
+    except _PushCommUnavailable as exc:
         logger.warning(
             "Attention TP2 symmetric-memory push comm init failed (%s); falling back to NCCL",
             exc,
