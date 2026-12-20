@@ -173,7 +173,7 @@ class TestReceivedOutputRetirement(CustomTestCase):
         stage._pp_send_output_to_next_stage = lambda *args: []
         stage._pp_recv_dict_from_prev_stage = lambda: ({}, None)
         stage._pp_prep_batch_result = lambda batch, meta, outputs: SimpleNamespace(
-            logits_output=None
+            logits_output=None, next_token_ids=None
         )
         forward_done = object()
         meta = PPBatchMetadata(can_run_cuda_graph=False, forward_done=forward_done)
@@ -195,6 +195,72 @@ class TestReceivedOutputRetirement(CustomTestCase):
         self.assertIs(completion.stream, copy_stream)
         self.assertEqual(completion.after, [forward_done])
         self.assertEqual(stage.device_module.current.waited, [])
+
+    def test_decode_ids_copy_is_covered_by_the_result_event(self):
+        for last, spec, logprob, cpu, extra in (
+            (True, False, False, False, False),
+            (False, False, False, False, False),
+            (True, True, False, False, False),
+            (True, False, True, False, False),
+            (True, False, False, True, False),
+            (True, False, False, False, True),
+        ):
+            stage = _Stage()
+            stream = _Stream("copy")
+            stream.wait_stream = lambda _: None
+            stage.copy_stream = stream
+            stage.copy_stream_ctx = stage.device_module.stream(stream)
+            stage.schedule_stream = _Stream("schedule")
+            stage.pp_group = SimpleNamespace(is_last_rank=last)
+            stage.spec_algorithm = SimpleNamespace(is_none=lambda: not spec)
+            stage._pp_send_output_to_next_stage = lambda *args: []
+            ids = mock.Mock(spec=torch.Tensor, is_cuda=not cpu)
+            relay = {"next_token_ids": ids}
+            stage._pp_recv_dict_from_prev_stage = lambda: (relay, None)
+            result = SimpleNamespace(
+                next_token_ids=ids,
+                logits_output=SimpleNamespace(sampling_mask_output=None)
+                if extra
+                else None,
+            )
+            stage._pp_prep_batch_result = lambda *_: result
+            meta = PPBatchMetadata(can_run_cuda_graph=False)
+            target = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE, return_logprob=logprob
+            )
+            host = torch.tensor([17])
+            copied = object()
+
+            def copy(x):
+                self.assertIs(stage.device_module.current, stream)
+                self.assertIs(x, ids)
+                stream.wait_event(copied)
+                return host
+
+            with (
+                self.subTest(
+                    last=last, spec=spec, logprob=logprob, cpu=cpu, extra=extra
+                ),
+                mock.patch.object(
+                    scheduler_pp_mixin,
+                    "get_parallel",
+                    return_value=SimpleNamespace(pp_rank=int(last), pp_size=2),
+                ),
+                mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
+                mock.patch.object(
+                    scheduler_pp_mixin, "_pp_can_skip_output_comm", return_value=False
+                ),
+                mock.patch.object(scheduler_pp_mixin, "async_d2h", side_effect=copy),
+            ):
+                _, received, event, _ = (
+                    stage._pp_send_recv_and_preprocess_output_tensors(
+                        0, 0, [target], [meta], deque(), None
+                    )
+                )
+                active = last and not (spec or logprob or cpu or extra)
+                self.assertIs(received.next_token_ids, host if active else ids)
+                self.assertIs(relay["next_token_ids"], ids)
+                self.assertEqual(event.after, [copied] if active else [])
 
 
 def _local_req(**overrides):

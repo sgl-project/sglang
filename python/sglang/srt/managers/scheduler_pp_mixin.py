@@ -2250,6 +2250,18 @@ class SchedulerPPMixin:
                         copy_draft=self._pp_prefill_draft_async_d2h
                         and any(req is not target.chunked_req for req in target.reqs),
                     )
+                elif (
+                    target.forward_mode.is_decode()
+                    and batch_result.logits_output is None
+                    and isinstance(batch_result.next_token_ids, torch.Tensor)
+                    and batch_result.next_token_ids.is_cuda
+                    and self.pp_group.is_last_rank
+                    and self.spec_algorithm.is_none()
+                    and not target.return_logprob
+                ):
+                    # Copy only the host consumer's ids. The relay keeps the device
+                    # tensor. The result event below retires the copy before tolist().
+                    batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None
