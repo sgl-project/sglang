@@ -76,6 +76,12 @@ class TestNpuExpertWeightStorage(CustomTestCase):
             world_size=2,
             ranks_per_node=2,
         )
+        # Startup exercises a strided copy into staging only. The live map
+        # and the cached gate must still expose the original sparse layout.
+        self.assertTrue(
+            torch.equal(metadata.logical_to_all_physical_map.cpu(), replicas)
+        )
+        self.assertTrue(torch.equal(cached.cpu(), replicas))
         compact = torch.tensor([[[0, 2], [1, 3]]])
         expected = torch.nn.functional.pad(compact[0], (0, 2), value=-1)
         with patch.object(runtime, "get_global_expert_distribution_recorder"):

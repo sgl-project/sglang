@@ -213,6 +213,13 @@ class NpuEplbRuntime:
         # A loaded placement can have holes before the last populated slot.
         initial_replicas = metadata.logical_to_all_physical_map_cpu
         self._replica_width = populated_replica_width(initial_replicas)
+        # Warm the strided copy used to install a narrow inverse map. Its
+        # first launch can otherwise stall the forward thread for milliseconds.
+        staged_slots = self._routing_buffers.logical_to_physical
+        if self._replica_width < staged_slots.size(-1):
+            staged_slots[:, :1].copy_(
+                metadata.logical_to_all_physical_map_num_valid[0, :, None]
+            )
         # An initial mapping may expose only nearby replicas on this rank.
         # Startup takes the union across ranks; install clears one layer at a time.
         self.narrowed_replica_layers: set[int] = set()
