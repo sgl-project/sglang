@@ -100,9 +100,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
         # patchify must not block the tokenizer event loop
-        return await asyncio.get_running_loop().run_in_executor(
-            self.io_executor, self.prepare_artifact_batch, entries
-        )
+        return await asyncio.to_thread(self.prepare_artifact_batch, entries)
 
     def prepare_artifact_batch(
         self, entries: list[MediaArtifactInput]
