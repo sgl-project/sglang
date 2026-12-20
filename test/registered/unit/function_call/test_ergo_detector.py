@@ -8,11 +8,17 @@ import sys
 import pytest
 import sentencepiece as spm
 
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarBackend
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.entrypoints.openai.protocol import convert_json_schema_to_str
 from sglang.srt.entrypoints.openai.serving_ergo import ErgoOutputParser
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.parser.reasoning_parser import (
+    ErgoReasoningDetector,
+    ReasoningParser,
+    resolve_require_reasoning,
+)
 from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import function_tool
@@ -91,6 +97,16 @@ def backend(tokenizer):
     return XGrammarGrammarBackend(tokenizer, tokenizer.vocab_size)
 
 
+@pytest.fixture(scope="module")
+def reasoner(tokenizer, backend):
+    parser = ReasoningParser(
+        model_type="ergo", stream_reasoning=False, tokenizer=tokenizer
+    )
+    return ReasonerGrammarBackend(
+        backend, parser, tokenizer, enable_strict_thinking=True
+    )
+
+
 def _call_ids(tokenizer, call):
     protocol = tokenizer.control_protocol
     return [protocol.function_open_id, *tokenizer.encode(call)]
@@ -108,7 +124,7 @@ def _parse(tokenizer, call):
     return parser.finish(_turn_ids(tokenizer, call))
 
 
-def _grammar(tokenizer, backend, *, strict=False, level=ToolStrictLevel.OFF):
+def _tag(tokenizer, *, strict=False, level=ToolStrictLevel.OFF):
     tools = [
         function_tool(name=name, parameters=parameters, strict=strict)
         for name, parameters in _TOOLS.items()
@@ -118,12 +134,24 @@ def _grammar(tokenizer, backend, *, strict=False, level=ToolStrictLevel.OFF):
         constraint = parser.get_structure_constraint("auto")
     assert constraint is not None and constraint[0] == "structural_tag"
     # Serialized as the chat route puts it into sampling_params.structural_tag.
-    key = convert_json_schema_to_str(constraint[1].model_dump(by_alias=True))
-    return backend.dispatch_structural_tag(key)
+    return convert_json_schema_to_str(constraint[1].model_dump(by_alias=True))
+
+
+def _grammar(tokenizer, backend, **tag_options):
+    return backend.dispatch_structural_tag(_tag(tokenizer, **tag_options))
 
 
 def _accepts(grammar, token_ids):
     return grammar.copy().try_accept_tokens(token_ids)
+
+
+def _first_refused(grammar, token_ids):
+    for index, token_id in enumerate(token_ids):
+        try:
+            grammar.accept_token(token_id)
+        except ValueError:
+            return index
+    return None
 
 
 @pytest.mark.parametrize("case", _CALLS)
@@ -189,6 +217,59 @@ def test_control_id_never_matches_text_inside_a_call(tokenizer, backend):
     assert _accepts(grammar, open_string)
     for control_id in tokenizer.all_special_ids:
         assert not _accepts(grammar, [*open_string, control_id])
+
+
+def test_reasoning_state_is_read_from_the_prompt(tokenizer):
+    """The nearest reasoning boundary or turn end in the prompt says whether it
+    ends inside the reasoning block; text and call markers do not."""
+    p = tokenizer.control_protocol
+    text = tokenizer.encode("ls")
+    opened = [*text, p.open_id, p.reasoning_open_id]
+    closed = [*opened, *text, p.reasoning_close_id]
+    call = [p.function_open_id, *text, p.function_close_id]
+    prompts = {
+        "generation prompt": (opened, True),
+        "continued reasoning": ([*opened, *text], True),
+        "reasoning closed": (closed, False),
+        "after a call": ([*closed, *call], False),
+        "turn ended inside reasoning": ([*opened, p.close_id, *text, p.open_id], False),
+        "no boundary": (text, False),
+    }
+    for name, (input_ids, expected) in prompts.items():
+        state = ErgoReasoningDetector.prompt_ends_in_reasoning(tokenizer, input_ids)
+        assert state is expected, name
+
+
+def test_native_tool_grammar_follows_the_prompt(tokenizer, reasoner):
+    """Started inside a reasoning block, the tool tag refuses the id that closes
+    it. So a native request that does not set `require_reasoning` starts the
+    tag after the block its prompt leaves open; an explicit value is kept."""
+    p = tokenizer.control_protocol
+    tag = _tag(tokenizer)
+    malformed, corrected = _CALLS["broken_key_quote"]
+    inside = [*tokenizer.encode("ls"), p.open_id, p.reasoning_open_id]
+    after = [*inside, p.reasoning_close_id]
+    closes = [*tokenizer.encode("ls"), p.reasoning_close_id]
+
+    def first_refused(input_ids, output_ids, require_reasoning=None):
+        waits = resolve_require_reasoning(
+            require_reasoning,
+            reasoning_parser="ergo",
+            tokenizer=tokenizer,
+            input_ids=input_ids,
+            structural_tag=tag,
+        )
+        grammar = reasoner._init_value_dispatch(("structural_tag", tag), waits)
+        return _first_refused(grammar, output_ids)
+
+    assert first_refused(inside, [*closes, *_turn_ids(tokenizer, corrected)]) is None
+    call_closer = len(closes) + len(_call_ids(tokenizer, malformed))
+    assert (
+        first_refused(inside, [*closes, *_turn_ids(tokenizer, malformed)])
+        == call_closer
+    )
+    assert first_refused(inside, closes, require_reasoning=False) == len(closes) - 1
+    assert first_refused(after, _turn_ids(tokenizer, corrected)) is None
 
 
 if __name__ == "__main__":

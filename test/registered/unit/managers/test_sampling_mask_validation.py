@@ -11,6 +11,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     Qwen3ThinkingBudgetLogitProcessor,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -394,6 +395,47 @@ class TestSamplingMaskValidation(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "custom_params must be an object"),
             ):
                 create(custom_params)
+
+    def test_unset_require_reasoning_follows_the_prompt_for_a_structural_tag(self):
+        """A native request whose prompt ends inside an Ergo reasoning block must
+        not start its structural tag there: the tag cannot emit the closing token.
+        An explicit value, other grammars and other servers keep their start."""
+        self.manager.model_config.token_id_vocab_size = 512
+        self.manager.preferred_sampling_params = None
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.fake_bootstrap_room_counter = 0
+        protocol = ErgoControlProtocol(
+            open_id=7,
+            close_id=248,
+            reasoning_open_id=8,
+            reasoning_close_id=9,
+            function_open_id=10,
+            function_close_id=11,
+        )
+        self.manager.tokenizer = SimpleNamespace(control_protocol=protocol)
+        inside, after = [300, 7, 8], [300, 7, 8, 9]
+        tag = {"structural_tag": '{"type": "structural_tag"}'}
+
+        def resolved(input_ids, sampling_params, **flag):
+            req = GenerateReqInput(
+                input_ids=input_ids, sampling_params=sampling_params, **flag
+            )
+            req.normalize_batch_and_arguments()
+            self.manager.rid_to_state = {
+                req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+            }
+            tokenized = self.manager._create_tokenized_object(req, "", req.input_ids)
+            return tokenized.require_reasoning
+
+        with get_context().override_server_args(reasoning_parser="ergo"):
+            self.assertIs(resolved(inside, tag), True)
+            self.assertIs(resolved(after, tag), False)
+            self.assertIs(resolved(inside, tag, require_reasoning=False), False)
+            self.assertIs(resolved(after, tag, require_reasoning=True), True)
+            self.assertIs(resolved(inside, {"json_schema": "{}"}), False)
+            self.assertIs(resolved(inside, {}), False)
+        with get_context().override_server_args(reasoning_parser=None):
+            self.assertIs(resolved(inside, tag), False)
 
     def test_accepts_hard_exclusion(self):
         class BoundMask(DisallowedTokensLogitsProcessor):
