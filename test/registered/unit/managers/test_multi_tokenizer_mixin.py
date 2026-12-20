@@ -297,11 +297,11 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 _handle_output_by_index(output, i).indexer_topk_num_layers, 7
             )
 
-    def test_batch_str_output_keeps_raw_replay_tensors(self):
-        """Output-store requests read these tensors after IPC and the per-worker split."""
+    def test_batch_str_output_keeps_raw_replay_rows(self):
+        """Output-store requests read these rows after IPC and the per-worker split."""
         output = _make_batch_str_output()
         routed = np.array([[[3, 4]]], dtype=np.int32)
-        indexer = torch.zeros((1, 2, 3), dtype=torch.int32)
+        indexer = np.arange(6, dtype=np.int32).reshape(1, 2, 3)
         output.routed_experts_raw = [routed, None]
         output.indexer_topk_raw = [None, indexer]
 
@@ -316,7 +316,8 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 np.testing.assert_array_equal(first.routed_experts_raw[0], routed)
                 self.assertEqual(first.indexer_topk_raw, [None])
                 self.assertEqual(second.routed_experts_raw, [None])
-                self.assertTrue(torch.equal(second.indexer_topk_raw[0], indexer))
+                np.testing.assert_array_equal(second.indexer_topk_raw[0], indexer)
+                self.assertEqual(second.indexer_topk_raw[0].dtype, np.int32)
                 grouped = _handle_output_by_indices(received, [1, 0])
                 self.assertEqual(grouped.routed_experts_raw[0], None)
                 np.testing.assert_array_equal(grouped.routed_experts_raw[1], routed)

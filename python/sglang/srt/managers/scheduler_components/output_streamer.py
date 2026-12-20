@@ -857,9 +857,9 @@ class _GenerationStreamAccumulator:
                 req.routed_experts if req.return_routed_experts else None
             )
         if self.return_indexer_topk:
-            self.indexer_topk.append(
-                req.indexer_topk if req.return_indexer_topk else None
-            )
+            rows = req.indexer_topk if req.return_indexer_topk else None
+            # A view: NumPy pickles the rows in one copy, torch saves a tensor in several.
+            self.indexer_topk.append(None if rows is None else rows.numpy())
         if self.return_routed_experts_forcing:
             state = req.routed_experts_forcing_state
             self.routed_experts_forcing.append(

@@ -3198,7 +3198,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i=i,
                 )
                 if indexer_topk is not None and collector is not None:
-                    collector.indexer_topk = indexer_topk
+                    collector.indexer_topk = torch.as_tensor(indexer_topk)
                 elif indexer_topk is not None:
                     if not isinstance(indexer_topk, str):
                         indexer_topk = self.indexer_topk_encoder.encode(indexer_topk)

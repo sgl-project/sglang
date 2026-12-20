@@ -1936,7 +1936,8 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # straight to TokenizerManager, which encodes on demand.
     routed_experts: Optional[List[Optional[np.ndarray]]]
 
-    indexer_topk: Optional[List[Optional[torch.Tensor]]]
+    # Per-request indexer top-k rows, int32 numpy of shape (token, layer, top_k).
+    indexer_topk: Optional[List[Optional[np.ndarray]]]
 
     # The information of placeholder tokens (e.g., image token)
     # idx is the index of the token in the prompt after expansion.
@@ -2091,7 +2092,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     # Unencoded routed_experts / indexer_topk, sent instead of the base64 fields when
     # --output-store-backend is set; TokenizerManager encodes them per request.
     routed_experts_raw: Optional[List[Optional[np.ndarray]]] = None
-    indexer_topk_raw: Optional[List[Optional[torch.Tensor]]] = None
+    indexer_topk_raw: Optional[List[Optional[np.ndarray]]] = None
     # See BatchTokenIDOutput.routed_experts_forcing.
     routed_experts_forcing: Optional[List[Optional[dict]]] = None
 

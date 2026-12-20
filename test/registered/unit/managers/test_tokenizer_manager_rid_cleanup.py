@@ -711,7 +711,8 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
     def _batch(self, rid, finished_reason=None):
         batch = _make_batch_str_output(rid, finished_reason)
         batch.routed_experts_raw = [self.routed_experts]
-        batch.indexer_topk_raw = [self.indexer_topk]
+        # The scheduler sends the rows as NumPy, and the detokenizer forwards them.
+        batch.indexer_topk_raw = [self.indexer_topk.numpy()]
         batch.output_token_sampling_mask = [
             SamplingMaskChunk(
                 lengths=np.array([2, 1], np.int32),

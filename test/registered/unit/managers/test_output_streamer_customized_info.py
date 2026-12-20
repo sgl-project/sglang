@@ -47,6 +47,11 @@ from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.state_capturer.indexer_topk_codec import (
+    BASE64_INT32,
+    ZSTD,
+    IndexerTopkEncoder,
+)
 from sglang.srt.utils.weight_versions import (
     WeightVersionSpan,
     record_weight_version_events,
@@ -994,37 +999,75 @@ class TestOutputStreamerIndexerTopk(unittest.TestCase):
             self.addCleanup(patcher.stop)
         enter_scope(self, published_topology(ranks={"dp_rank": 0}))
 
-    def test_payload_carries_the_capturer_layer_count(self):
-        """Clients reshape the flat indexer_topk bytes by this layer count, so it must
-        cross either IPC codec in the batch that carries indexer_topk."""
+    @staticmethod
+    def _payload(rows: torch.Tensor):
+        """The batch a streamer sends for one finished request that returns ``rows``."""
 
         class Streamer(SchedulerOutputStreamer):
             def get_cached_tokens_details(self, req):
                 return None
+
+        outputs = []
+        streamer = Streamer(
+            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
+            tree_cache=None,
+            server_args=SimpleNamespace(),
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            disaggregation_mode=DisaggregationMode.NULL,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+        )
+        req = _FakeReq("r0", array("q", [10]), finished=True)
+        req.return_indexer_topk = True
+        req.indexer_topk = rows
+
+        streamer._stream_output_generation([req], False)
+
+        (payload,) = outputs
+        return payload
+
+    def test_payload_carries_the_capturer_layer_count(self):
+        """Clients reshape the flat indexer_topk bytes by this layer count, so it must
+        cross either IPC codec in the batch that carries indexer_topk."""
+        for codec, round_trip in _IPC_ROUND_TRIPS.items():
+            with (
+                self.subTest(codec=codec),
+                patch.object(io_struct, "_USE_PICKLE_IPC", codec == "pickle"),
+            ):
+                payload = self._payload(torch.zeros((1, 7, 4), dtype=torch.int32))
+
+                self.assertEqual(round_trip(payload).indexer_topk_num_layers, 7)
+
+    def test_payload_rows_encode_to_the_bytes_of_the_tensor(self):
+        """The rows cross IPC as NumPy; the detokenizer must encode what it receives
+        to the bytes it encoded from the capturer's tensor."""
+        generator = torch.Generator().manual_seed(0)
+        # Three 64-row chunks, each row's ids distinct, unsorted, and padded with -1.
+        rows = torch.stack(
+            [torch.randperm(4096, generator=generator)[:16] for _ in range(130 * 7)]
+        ).reshape(130, 7, 16)
+        rows[:, :, 12:] = -1
+        rows = rows.to(torch.int32)
 
         for codec, round_trip in _IPC_ROUND_TRIPS.items():
             with (
                 self.subTest(codec=codec),
                 patch.object(io_struct, "_USE_PICKLE_IPC", codec == "pickle"),
             ):
-                outputs = []
-                streamer = Streamer(
-                    send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-                    tree_cache=None,
-                    server_args=SimpleNamespace(),
-                    is_generation=True,
-                    spec_algorithm=SpeculativeAlgorithm.NONE,
-                    disaggregation_mode=DisaggregationMode.NULL,
-                    skip_tokenizer_init=False,
-                    enable_hicache_storage=lambda: False,
-                )
-                req = _FakeReq("r0", array("q", [10]), finished=True)
-                req.return_indexer_topk = True
-                req.indexer_topk = torch.zeros((1, 7, 4), dtype=torch.int32)
+                (received,) = round_trip(self._payload(rows)).indexer_topk
 
-                streamer._stream_output_generation([req], False)
+                self.assertIsInstance(received, np.ndarray)
+                self.assertEqual(received.dtype, np.int32)
+                self.assertEqual(received.tobytes(), rows.numpy().tobytes())
+                for encoding in (BASE64_INT32, ZSTD):
+                    encoder = IndexerTopkEncoder(encoding)
+                    self.assertEqual(encoder.encode(received), encoder.encode(rows))
 
-                self.assertEqual(round_trip(outputs[0]).indexer_topk_num_layers, 7)
+    def test_payload_has_no_rows_for_a_request_without_them(self):
+        payload = self._payload(None)
+
+        self.assertEqual(payload.indexer_topk, [None])
 
 
 class TestOutputStreamerSamplingMasks(unittest.TestCase):
