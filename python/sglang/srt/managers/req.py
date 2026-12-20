@@ -1146,6 +1146,18 @@ class Req(ReqDllmMixin):
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
+    def _save_grammar_for_retry(self) -> None:
+        if self._initial_grammar is not None or not isinstance(
+            self.grammar, BaseGrammarObject
+        ):
+            return
+        if self.pending_bootstrap or (
+            self.input_embeds is not None
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            # Some matchers can only roll back a bounded number of tokens.
+            self._initial_grammar = self.grammar.copy()
+
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
@@ -1153,20 +1165,7 @@ class Req(ReqDllmMixin):
         *,
         defer_cow_slot: bool = False,
     ):
-        # Rollback may be bounded or unsupported. Save the configured matcher
-        # before a tentative handoff or a restartable embedding generation.
-        if (
-            isinstance(self.grammar, BaseGrammarObject)
-            and self._initial_grammar is None
-            and (
-                self.pending_bootstrap
-                or (
-                    self.input_embeds is not None
-                    and get_disagg().disaggregation_mode == "null"
-                )
-            )
-        ):
-            self._initial_grammar = self.grammar.copy()
+        self._save_grammar_for_retry()
 
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
@@ -1638,9 +1637,15 @@ class Req(ReqDllmMixin):
 
     def discard_unsent_output(self) -> None:
         assert self.send_token_offset == self.send_output_token_logprobs_offset == 0
-        self._init_generation()
         if self._initial_grammar is not None:
-            self.grammar = self._initial_grammar.copy()
+            # Custom matchers may inherit BaseGrammarObject.copy(), which returns self.
+            if self._initial_grammar is self.grammar:
+                if self.output_ids:
+                    self._initial_grammar.rollback(len(self.output_ids))
+                self._initial_grammar.finished = False
+            self.grammar = self._initial_grammar
+            self._initial_grammar = None
+        self._init_generation()
 
     def reset_for_retract(self) -> None:
         # Increment retraction count before resetting other state. We should not reset this

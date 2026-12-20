@@ -308,7 +308,7 @@ def retract_victim(
         )
         status_code = HTTPStatus.SERVICE_UNAVAILABLE
     req.request_finish(FINISH_ABORT(message, status_code=status_code))
-    logger.warning("retract_decode: aborted request %s: %s", req.rid, message)
+    logger.warning("retract_victim: aborted request %s: %s", req.rid, message)
     return False
 
 

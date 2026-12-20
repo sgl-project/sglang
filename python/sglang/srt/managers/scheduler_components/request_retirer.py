@@ -122,7 +122,7 @@ class RequestRetirer:
         for re-admission; return whether it can resume. Also evicts tree cache
         for `evict_for_req_count` requests' next decode steps."""
         self._prepare_retraction(req)
-        action = self._retraction_action(req, offload_kv=offload_kv)
+        action = self._prepare_resume(req=req, offload_kv=offload_kv)
         self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
         if action is RetractionAction.RESTART_GENERATION:
             req.discard_unsent_output()
@@ -152,7 +152,7 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
-    def _retraction_action(self, req: Req, *, offload_kv: bool) -> RetractionAction:
+    def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
         disagg = get_disagg()
         if disagg.disaggregation_mode != "decode":
             return req.reprefill_action()

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import numpy as np
 import torch
 
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.constrained.outlines_backend import OutlinesGrammar
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -406,6 +407,31 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
+
+    def test_optimistic_retry_rolls_back_grammar_without_independent_copy(self):
+        class StatefulGrammar(BaseGrammarObject):
+            def __init__(self):
+                super().__init__()
+                self.accepted = []
+
+            def accept_token(self, token):
+                self.accepted.append(token)
+
+            def rollback(self, k):
+                del self.accepted[-k:]
+
+        req = Req("retry", "", array("q", [1]), SamplingParams())
+        req.pending_bootstrap = True
+        req.grammar = StatefulGrammar()
+        for token in (42, 43):
+            req.init_next_round_input()
+            req.grammar.accept_token(token)
+            req.grammar.finished = True
+            req.output_ids.append(token)
+            req.discard_unsent_output()
+            self.assertFalse(req.output_ids)
+            self.assertEqual(req.grammar.accepted, [])
+            self.assertFalse(req.grammar.finished)
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(
