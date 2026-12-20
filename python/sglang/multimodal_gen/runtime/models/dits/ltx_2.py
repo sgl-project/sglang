@@ -16,6 +16,7 @@ from sglang.kernels.ops.diffusion import (
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
     BitExactFusionGate,
+    apply_ltx2_interleaved_rotary_emb,
     can_use_fused_rmsnorm_modulation,
     can_use_linear_gelu,
     can_use_ltx2_qknorm_split_rope_cuda,
@@ -322,13 +323,52 @@ def _ltx2_build_batched_perturbation_states(
     return states
 
 
-def apply_interleaved_rotary_emb(
-    x: torch.Tensor, freqs: Tuple[torch.Tensor, torch.Tensor]
+_LTX2_INTERLEAVED_ROPE = BitExactFusionGate(
+    "LTX-2 fused interleaved RoPE", per_signature=True
+)
+
+
+def _eager_interleaved_rotary_emb(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    cos, sin = freqs
     x_real, x_imag = x.unflatten(2, (-1, 2)).unbind(-1)
     x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(2)
     return x * cos + x_rotated * sin
+
+
+def apply_interleaved_rotary_emb(
+    x: torch.Tensor, freqs: Tuple[torch.Tensor, torch.Tensor]
+) -> torch.Tensor:
+    """Interleaved RoPE via one fused pass; self-verifies bit-exactness once
+    per shape/strides signature and falls back to the eager chain otherwise."""
+    cos, sin = freqs
+    if (
+        not _LTX2_INTERLEAVED_ROPE.disabled
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and cos.dtype == torch.bfloat16
+        and sin.dtype == torch.bfloat16
+        and x.ndim == 3
+        and cos.ndim == 3
+        and x.stride(-1) == 1
+        and cos.stride(-1) == 1
+        and sin.stride(-1) == 1
+        and x.device == cos.device == sin.device
+        and cos.shape == sin.shape
+        and cos.shape[0] == x.shape[0]
+        and cos.shape[2] == x.shape[2]
+        and cos.shape[1] in (1, x.shape[1])
+        and x.shape[2] % 2 == 0
+        and x.numel() < 2**31
+        and not (x.requires_grad or cos.requires_grad or sin.requires_grad)
+    ):
+        return _LTX2_INTERLEAVED_ROPE.run(
+            lambda: apply_ltx2_interleaved_rotary_emb(x, cos, sin),
+            lambda: _eager_interleaved_rotary_emb(x, cos, sin),
+            sig=(x.shape, cos.shape, x.stride(), cos.stride(), sin.stride()),
+            logger=logger,
+        )
+    return _eager_interleaved_rotary_emb(x, cos, sin)
 
 
 def apply_split_rotary_emb(

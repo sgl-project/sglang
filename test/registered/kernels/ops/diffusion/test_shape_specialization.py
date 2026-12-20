@@ -45,6 +45,7 @@ from sglang.kernels.ops.diffusion.modulate.wan_temb_table_slices_triton import (
     fused_temb_table_slices,
 )
 from sglang.kernels.ops.diffusion.rope.ltx2_rotary_triton import (
+    apply_ltx2_interleaved_rotary_emb,
     apply_ltx2_split_rotary_emb,
 )
 from sglang.kernels.ops.diffusion.rope.nomas_qk_norm_mrope_triton import (
@@ -195,6 +196,12 @@ def _ltx2_split_rotary(seq_len):
     apply_ltx2_split_rotary_emb(x, cos, torch.randn_like(cos))
 
 
+def _ltx2_interleaved_rotary(seq_len):
+    x = _bf16(1, seq_len, 512)
+    table = _bf16(1, seq_len, 512)
+    apply_ltx2_interleaved_rotary_emb(x, table, torch.randn_like(table))
+
+
 def _anima_rope(seq_len):
     q = _bf16(1, seq_len, 2, 128)
     cos = torch.randn(seq_len, 128, device=DEVICE, dtype=torch.float32)
@@ -235,6 +242,7 @@ LAUNCHES = {
     "wan_dup_up3d_cf_cl": lambda n: _wan_dup_up3d_layouts(n, "cf", "cl"),
     "wan_dup_up3d_cl_cf": lambda n: _wan_dup_up3d_layouts(n, "cl", "cf"),
     "ltx2_split_rotary": _ltx2_split_rotary,
+    "ltx2_interleaved_rotary": _ltx2_interleaved_rotary,
     "anima_rope_rotate_half_fp32": _anima_rope,
     "nomas_qk_norm_mrope": _nomas_qk_norm_mrope,
 }

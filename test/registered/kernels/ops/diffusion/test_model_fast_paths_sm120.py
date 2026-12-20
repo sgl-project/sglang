@@ -201,5 +201,101 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# LTX-2 -- fused interleaved RoPE (the default rope_type) on SM120
+# -------------------------------------------------------------------------
+
+
+@torch.inference_mode()
+def test_ltx2_interleaved_rope_runs_on_sm120(monkeypatch):
+    import sglang.multimodal_gen.runtime.models.dits.ltx_2 as ltx_2
+
+    torch.manual_seed(1207)
+    gate = BitExactFusionGate("LTX-2 SM120 interleaved RoPE", per_signature=True)
+    monkeypatch.setattr(ltx_2, "_LTX2_INTERLEAVED_ROPE", gate)
+    x = torch.randn(2, 37, 512, device="cuda", dtype=torch.bfloat16)
+    cos = torch.randn_like(x)
+    sin = torch.randn_like(x)
+    expected = ltx_2._eager_interleaved_rotary_emb(x, cos, sin)
+    actual = ltx_2.apply_interleaved_rotary_emb(x, (cos, sin))
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert gate.verified and not gate.disabled
+
+    # Cross-attention tables broadcast over tokens.
+    bcast_cos, bcast_sin = cos[:, :1].contiguous(), sin[:, :1].contiguous()
+    expected = ltx_2._eager_interleaved_rotary_emb(x, bcast_cos, bcast_sin)
+    actual = ltx_2.apply_interleaved_rotary_emb(x, (bcast_cos, bcast_sin))
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    # TP-sliced tables keep the full-width row stride.
+    wide = torch.randn(2, 37, 1024, device="cuda", dtype=torch.bfloat16)
+    sliced_cos, sliced_sin = wide[:, :, :512], wide[:, :, 512:]
+    expected = ltx_2._eager_interleaved_rotary_emb(x, sliced_cos, sliced_sin)
+    actual = ltx_2.apply_interleaved_rotary_emb(x, (sliced_cos, sliced_sin))
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert gate.verified and not gate.disabled
+
+
+@torch.inference_mode()
+def test_ltx2_interleaved_rope_gate_capture_and_mismatch(monkeypatch):
+    import sglang.multimodal_gen.runtime.models.dits.ltx_2 as ltx_2
+
+    torch.manual_seed(1208)
+    gate = BitExactFusionGate(
+        "LTX-2 SM120 interleaved RoPE capture", per_signature=True
+    )
+    monkeypatch.setattr(ltx_2, "_LTX2_INTERLEAVED_ROPE", gate)
+    x = torch.randn(1, 64, 512, device="cuda", dtype=torch.bfloat16)
+    cos = torch.randn_like(x)
+    sin = torch.randn_like(x)
+    expected = ltx_2._eager_interleaved_rotary_emb(x, cos, sin)
+
+    # Capture cannot verify; an unverified signature keeps the eager chain.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unverified = ltx_2.apply_interleaved_rotary_emb(x, (cos, sin))
+    graph.replay()
+    assert torch.equal(unverified.view(torch.int16), expected.view(torch.int16))
+    assert not gate.verified and not gate.disabled
+
+    assert torch.equal(
+        ltx_2.apply_interleaved_rotary_emb(x, (cos, sin)).view(torch.int16),
+        expected.view(torch.int16),
+    )
+    assert gate.verified and not gate.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = ltx_2.apply_interleaved_rotary_emb(x, (cos, sin))
+    x.mul_(0.5)
+    cos.add_(0.125)
+    graph.replay()
+    assert torch.equal(
+        actual.view(torch.int16),
+        ltx_2._eager_interleaved_rotary_emb(x, cos, sin).view(torch.int16),
+    )
+
+    # A mismatching kernel permanently disables the gate and returns eager.
+    bad_gate = BitExactFusionGate(
+        "LTX-2 SM120 interleaved RoPE mismatch", per_signature=True
+    )
+    monkeypatch.setattr(ltx_2, "_LTX2_INTERLEAVED_ROPE", bad_gate)
+    with monkeypatch.context() as context:
+        context.setattr(
+            ltx_2,
+            "apply_ltx2_interleaved_rotary_emb",
+            lambda *args: torch.zeros_like(expected),
+        )
+        assert torch.equal(
+            ltx_2.apply_interleaved_rotary_emb(x, (cos, sin)).view(torch.int16),
+            ltx_2._eager_interleaved_rotary_emb(x, cos, sin).view(torch.int16),
+        )
+    assert bad_gate.disabled
+    x.mul_(0.5)
+    assert torch.equal(
+        ltx_2.apply_interleaved_rotary_emb(x, (cos, sin)).view(torch.int16),
+        ltx_2._eager_interleaved_rotary_emb(x, cos, sin).view(torch.int16),
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
