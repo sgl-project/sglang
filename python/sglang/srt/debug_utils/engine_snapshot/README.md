@@ -70,3 +70,26 @@ python test/manual/debug_utils/test_engine_snapshot_gpu.py
 The second command needs one CUDA GPU. It starts and stops a server for each
 case and replays each retained step twice. Set `SGLANG_SNAPSHOT_TEST_MODEL`
 to use a local standard MHA/GQA checkpoint.
+
+### Worker recovery and recording overhead
+
+On one idle CUDA GPU, run both checks or select `--case recovery` or
+`--case overhead`. The same model override applies.
+
+```bash
+python test/manual/debug_utils/run_engine_snapshot_checks.py --report checks.json
+```
+
+- **Recovery** sends SIGKILL to the test scheduler after it writes the second
+  decode graph's route and before the graph runs. Watchdog errors are expected.
+  The script replays only the interrupted step twice, checks the graph bucket
+  and expects `NO_REFERENCE`. This exercises worker death before kernel launch.
+- **Overhead** runs `server_traffic` with recording off and then on. Each run
+  warms up four requests, flushes the cache and measures the same 32 seeded
+  prompts at concurrency 4 (128 input and 32 output tokens each). The report
+  includes output tokens/s, mean TTFT, TPOT and end-to-end latency in ms.
+  `mean_step_bytes` covers the last four steps. `retained_bytes` includes
+  those steps and `engine.json`. Neither measures cumulative disk writes.
+
+Set `TMPDIR` to choose the filesystem for the temporary snapshots. The
+script removes them on exit and keeps the requested JSON report.
