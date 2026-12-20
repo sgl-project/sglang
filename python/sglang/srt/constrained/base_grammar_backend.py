@@ -86,6 +86,9 @@ class BaseGrammarObject:
     def is_terminated(self):
         return False
 
+    def is_follower_proxy(self) -> bool:
+        return False
+
     def allocate_vocab_mask(
         self, vocab_size: int, batch_size: int, device
     ) -> torch.Tensor:
@@ -189,6 +192,30 @@ class InvalidGrammarObject(BaseGrammarObject):
         # The scheduler caches failed compilations too, so a stream of distinct
         # invalid grammars must still count against the budget.
         return len(self.error_message.encode("utf-8", "replace"))
+
+
+class FollowerGrammarProxy(BaseGrammarObject):
+    """Lightweight placeholder on TP follower ranks when the TP leader owns
+    grammar compilation, masking, and FSM stepping."""
+
+    def __init__(self):
+        super().__init__()
+        self._terminated = False
+
+    def is_follower_proxy(self) -> bool:
+        return True
+
+    def is_terminated(self) -> bool:
+        return self._terminated
+
+    def set_terminated(self, terminated: bool) -> None:
+        self._terminated = bool(terminated)
+
+    def copy(self) -> "FollowerGrammarProxy":
+        copied = FollowerGrammarProxy()
+        copied._terminated = self._terminated
+        copied._finished = self._finished
+        return copied
 
 
 class BaseGrammarBackend:

@@ -30,7 +30,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple
 import numpy as np
 import torch
 
-from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+from sglang.srt.constrained.base_grammar_backend import (
+    BaseGrammarObject,
+    InvalidGrammarObject,
+)
 from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.kv_events import (
     _encode_bidir_extra_key,
@@ -1816,9 +1819,18 @@ class Req(ReqDllmMixin):
         self.update_reasoning_tokens(token_id[consumed:], think_end_ids)
 
     def __repr__(self):
+        # Keep active grammar repr rank-invariant under TP-leader-only grammar
+        # execution, where followers hold a FollowerGrammarProxy.
+        grammar = self.grammar
+        if grammar is None or isinstance(grammar, InvalidGrammarObject):
+            grammar_repr = repr(grammar)
+        elif isinstance(grammar, BaseGrammarObject):
+            grammar_repr = f"Grammar(terminated={grammar.is_terminated()})"
+        else:
+            grammar_repr = repr(grammar)
         return (
             f"Req(rid={self.rid}, "
             f"input_ids={self.origin_input_ids}, output_ids={self.output_ids}, "
-            f"{self.grammar=}, "
+            f"self.grammar={grammar_repr}, "
             f"{self.sampling_params=})"
         )

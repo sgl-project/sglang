@@ -3497,6 +3497,10 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            grammar_sync_group=self.grammar_manager.grammar_sync_group,
+            grammar_sync_entry=self.grammar_manager.grammar_sync_entry,
+            tp_leader_only_grammar=self.grammar_manager.tp_leader_only_grammar,
+            is_grammar_leader=self.grammar_manager.is_grammar_leader,
         )
 
     def init_internal_state(self) -> None:

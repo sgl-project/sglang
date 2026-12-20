@@ -219,6 +219,10 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    grammar_sync_group: Any = None
+    grammar_sync_entry: int = 0
+    tp_leader_only_grammar: bool = False
+    is_grammar_leader: bool = True
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert current_disaggregation_mode() == DisaggregationMode.DECODE
@@ -485,6 +489,12 @@ class SchedulerBatchResultProcessor:
 
             # Check finish conditions
             logprob_pt = 0
+            prefill_grammar_sync_rows: List[Tuple[int, Req]] = []
+            prefill_grammar_rejected: Optional[List[bool]] = (
+                [False] * len(batch.reqs)
+                if self.tp_leader_only_grammar and batch.has_grammar
+                else None
+            )
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 is_middle_chunk = req is batch.chunked_req
@@ -622,14 +632,31 @@ class SchedulerBatchResultProcessor:
                         self.add_sampling_mask_return_values(i, req, logits_output)
 
                     if req.grammar is not None:
-                        self._apply_prefill_grammar(
-                            req=req,
-                            next_token_id=next_token_id,
-                            # The sampling barrier may have advanced the FSM over
-                            # this token; a prefill-only batch sampled no token.
-                            advance=result.output_ids is None
-                            and not batch.is_prefill_only,
+                        advance_grammar = (
+                            result.output_ids is None and not batch.is_prefill_only
                         )
+                        if advance_grammar and self.tp_leader_only_grammar:
+                            if prefill_grammar_rejected is None:
+                                prefill_grammar_rejected = [False] * len(batch.reqs)
+                            prefill_grammar_sync_rows.append((i, req))
+                            if self.is_grammar_leader:
+                                prefill_grammar_rejected[i] = (
+                                    self._apply_prefill_grammar(
+                                        req=req,
+                                        next_token_id=next_token_id,
+                                        advance=True,
+                                    )
+                                )
+                            else:
+                                req.grammar.finished = req.finished()
+                        else:
+                            self._apply_prefill_grammar(
+                                req=req,
+                                next_token_id=next_token_id,
+                                # The sampling barrier may have advanced the FSM over
+                                # this token; a prefill-only batch sampled no token.
+                                advance=advance_grammar,
+                            )
 
                 else:
                     # being chunked reqs' prefill is not finished
@@ -650,6 +677,13 @@ class SchedulerBatchResultProcessor:
                         )
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
+
+            if prefill_grammar_sync_rows:
+                self._sync_tp_follower_grammar_states(
+                    prefill_grammar_sync_rows,
+                    grammar_rejected_rows=prefill_grammar_rejected,
+                    sync_finished=True,
+                )
 
         else:  # embedding or reward model
             if result.copy_done is not None:
@@ -965,12 +999,14 @@ class SchedulerBatchResultProcessor:
 
     def _apply_prefill_grammar(
         self, *, req: Req, next_token_id: int, advance: bool
-    ) -> None:
+    ) -> bool:
+        rejected = False
         if advance:
             # FIXME: this try-except block is for handling unexpected xgrammar issue.
             try:
                 req.grammar.accept_token(next_token_id)
             except ValueError as e:
+                rejected = True
                 # Grammar accept_token can raise ValueError if the token is not in the
                 # grammar. This can happen if the grammar is not set correctly or the
                 # token is invalid.
@@ -985,6 +1021,76 @@ class SchedulerBatchResultProcessor:
                     )
                 )
         req.grammar.finished = req.finished()
+        return rejected
+
+    def _sync_tp_follower_grammar_states(
+        self,
+        sync_rows: List[Tuple[int, Req]],
+        *,
+        grammar_rejected_rows: List[bool],
+        output_ids: Optional[List[List[int]]] = None,
+        sync_finished: bool = False,
+    ) -> None:
+        # Bit 0: grammar.is_terminated(), bit 1: accept_token rejected the token.
+        if self.is_grammar_leader:
+            flags = torch.tensor(
+                [
+                    (1 if req.grammar.is_terminated() else 0)
+                    | (2 if grammar_rejected_rows[row_idx] else 0)
+                    for row_idx, req in sync_rows
+                ],
+                dtype=torch.uint8,
+            )
+        else:
+            flags = torch.empty(len(sync_rows), dtype=torch.uint8)
+
+        torch.distributed.broadcast(
+            flags,
+            src=self.grammar_sync_entry,
+            group=self.grammar_sync_group,
+        )
+        flag_list = flags.tolist()
+
+        abort_msgs: dict[int, str] = {}
+        if any(flag & 2 for flag in flag_list):
+            payload: list[object] = [None]
+            if self.is_grammar_leader:
+                payload[0] = {
+                    j: (
+                        req.to_finish.message
+                        if isinstance(req.to_finish, FINISH_ABORT)
+                        else "Grammar accept_token failed"
+                    )
+                    for j, (row_idx, req) in enumerate(sync_rows)
+                    if grammar_rejected_rows[row_idx]
+                }
+            torch.distributed.broadcast_object_list(
+                payload,
+                src=self.grammar_sync_entry,
+                group=self.grammar_sync_group,
+            )
+            abort_msgs = payload[0]
+
+        if self.is_grammar_leader:
+            return
+
+        for j, ((row_idx, req), flag) in enumerate(
+            zip(sync_rows, flag_list, strict=True)
+        ):
+            req.grammar.set_terminated(bool(flag & 1))
+            if flag & 2:
+                grammar_rejected_rows[row_idx] = True
+                if output_ids is not None:
+                    output_ids[row_idx] = []
+                req.request_finish(
+                    FINISH_ABORT(
+                        abort_msgs[j],
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                    )
+                )
+            if sync_finished:
+                req.grammar.finished = req.finished()
 
     def _apply_chunked_prefill_logprobs(
         self,
@@ -1126,6 +1232,7 @@ class SchedulerBatchResultProcessor:
 
         output_ids = []
         grammar_rejected_rows = [False] * len(batch.reqs)
+        tp_sync_rows: List[Tuple[int, Req]] = []
         if batch.forward_mode.is_decode():
             if batch.spec_algorithm.is_none():
                 accept_lens = [1] * len(batch.reqs)
@@ -1141,9 +1248,12 @@ class SchedulerBatchResultProcessor:
                     and still_in_batch_rows[i]
                     and req.beam_group is None
                 ):
-                    run, grammar_rejected_rows[i] = self._accept_grammar_tokens(
-                        req, run
-                    )
+                    if self.tp_leader_only_grammar:
+                        tp_sync_rows.append((i, req))
+                    if self.is_grammar_leader:
+                        run, grammar_rejected_rows[i] = self._accept_grammar_tokens(
+                            req, run
+                        )
                 output_ids.append(run)
         else:
             for i, req in enumerate(batch.reqs):
@@ -1151,13 +1261,26 @@ class SchedulerBatchResultProcessor:
                     output_ids.append([])
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
-                    self._accept_grammar_tokens(req, next_token_ids[i])
+                    if self.tp_leader_only_grammar:
+                        tp_sync_rows.append((i, req))
+                    if self.is_grammar_leader:
+                        _, grammar_rejected_rows[i] = self._accept_grammar_tokens(
+                            req, next_token_ids[i]
+                        )
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
                     req
                 ):
                     output_ids.append([])
                 else:
                     output_ids.append([next_token_ids[i]])
+
+        if tp_sync_rows:
+            self._sync_tp_follower_grammar_states(
+                tp_sync_rows,
+                grammar_rejected_rows=grammar_rejected_rows,
+                output_ids=output_ids if batch.forward_mode.is_decode() else None,
+            )
+
         result.output_ids = output_ids
         result.grammar_rejected_rows = grammar_rejected_rows
         return output_ids

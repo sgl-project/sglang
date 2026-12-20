@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
@@ -11,6 +12,7 @@ from sglang.kernels.ops.sampling import argmax as sampler_argmax
 from sglang.kernels.ops.sampling import softmax as sampler_softmax
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
 from sglang.srt.arg_groups.choices import BUILT_IN_SAMPLING_BACKENDS
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -119,13 +121,76 @@ def _select_sampling_mask_rows(
     return tensor.index_select(0, batch_indices)
 
 
+def _has_follower_grammar_proxy(sampling_info: SamplingBatchInfo) -> bool:
+    grammars = sampling_info.grammars
+    if not grammars:
+        return False
+    for grammar in grammars:
+        if grammar is not None:
+            return (
+                isinstance(grammar, BaseGrammarObject) and grammar.is_follower_proxy()
+            )
+    return False
+
+
+_GRAMMAR_RNG_SEED_MIX = 0x9E3779B97F4A7C15
+
+
+def _rng_device_key(device: torch.device) -> Tuple[str, Optional[int]]:
+    if device.type == "cpu":
+        return ("cpu", None)
+    idx = device.index
+    if idx is None:
+        mod = getattr(torch, device.type, None)
+        if mod is not None and hasattr(mod, "current_device"):
+            idx = mod.current_device()
+    return (device.type, idx)
+
+
+def _get_device_rng_state(device: torch.device) -> Optional[torch.Tensor]:
+    if device.type == "cpu":
+        return torch.get_rng_state()
+    mod = getattr(torch, device.type, None)
+    if mod is not None and hasattr(mod, "get_rng_state"):
+        return mod.get_rng_state(device)
+    return None
+
+
+def _set_device_rng_state(device: torch.device, state: torch.Tensor) -> None:
+    if device.type == "cpu":
+        torch.set_rng_state(state)
+        return
+    mod = getattr(torch, device.type, None)
+    if mod is not None and hasattr(mod, "set_rng_state"):
+        mod.set_rng_state(state, device)
+
+
+def _get_device_initial_seed(device: torch.device) -> int:
+    if device.type == "cpu":
+        return int(torch.initial_seed())
+    mod = getattr(torch, device.type, None)
+    default_gens = getattr(mod, "default_generators", None)
+    if default_gens is not None:
+        _, idx = _rng_device_key(device)
+        if idx is not None and 0 <= idx < len(default_gens):
+            return int(default_gens[idx].initial_seed())
+    if mod is not None and hasattr(mod, "initial_seed"):
+        return int(mod.initial_seed())
+    return int(torch.initial_seed())
+
+
 class Sampler(nn.Module):
     def __init__(self):
         super().__init__()
-        self.tp_sync_group = get_parallel().tp_group.device_group
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_parallel().tp_group
+        )
+        self.tp_sync_group = tp_group.device_group
+        self.tp_sync_src = getattr(tp_group, "first_rank", None)
         self.cp_sync_group = None
         if is_dp_attention_enabled():
-            self.tp_sync_group = get_parallel().attn_tp_group.device_group
             # Single-shard drafts may have no context-parallel group.
             if get_parallel().attn_cp_size > 1:
                 self.cp_sync_group = get_parallel().attn_cp_group.device_group
@@ -179,6 +244,32 @@ class Sampler(nn.Module):
         if _is_hip and logits.shape[0] == 0:
             return torch.empty((0,), dtype=torch.int64, device=logits.device)
 
+        sampling_mask_batch_indices = sampling_info.sampling_mask_batch_indices
+        return_sampling_mask = sampling_mask_batch_indices is not None
+        tp_sync_world_size = (
+            dist.get_world_size(self.tp_sync_group)
+            if sampling_info.grammars
+            and self.tp_sync_group is not None
+            and dist.is_initialized()
+            else 1
+        )
+        if (
+            tp_sync_world_size > 1
+            and not return_logprob
+            and not return_sampling_mask
+            and _has_follower_grammar_proxy(sampling_info)
+        ):
+            # Follower TP ranks receive the leader's constrained token IDs directly,
+            # skipping redundant [B, V] softmax and sampling work.
+            batch_next_token_ids = torch.empty(
+                (logits.shape[0],), dtype=torch.int64, device=logits.device
+            )
+            _trace_e2e_sampler("token_sync_enter")
+            self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
+            _trace_e2e_sampler("token_sync_returned")
+            _trace_e2e_sampler("forward_returned")
+            return batch_next_token_ids
+
         target_logprobs = None
         if logprob_logits is not None:
             if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
@@ -190,8 +281,6 @@ class Sampler(nn.Module):
                     logprob_logits / sampling_info.temperatures, dim=-1
                 )
             target_logprobs.clamp_(min=torch.finfo(target_logprobs.dtype).min)
-        sampling_mask_batch_indices = sampling_info.sampling_mask_batch_indices
-        return_sampling_mask = sampling_mask_batch_indices is not None
         sampling_support_logprobs_capture_indices = (
             sampling_info.sampling_support_logprobs_capture_indices
         )
@@ -236,79 +325,95 @@ class Sampler(nn.Module):
                 )
                 del logits_div_temperature
 
-            if self.use_ascend_backend:
-                # Ascend backend: sample from logits directly.
-                batch_next_token_ids, logprobs, sampling_mask_capture = (
-                    self._forward_ascend_backend(
-                        logits,
+            # Isolate default RNG during TP-synced grammar sampling so leader
+            # draws cannot drift ahead of followers that skip local sampling
+            # (or sample unmasked logits), which would desync subsequent plain
+            # non-greedy batches when SGLANG_SYNC_TOKEN_IDS_ACROSS_TP is False.
+            isolate_default_rng = (
+                sampling_info.grammars is not None
+                and tp_sync_world_size > 1
+                and sampling_info.sampling_seeds is None
+            )
+            with (
+                self._isolate_grammar_rng(logits.device)
+                if isolate_default_rng
+                else nullcontext()
+            ):
+                if self.use_ascend_backend:
+                    # Ascend backend: sample from logits directly.
+                    batch_next_token_ids, logprobs, sampling_mask_capture = (
+                        self._forward_ascend_backend(
+                            logits,
+                            sampling_info,
+                            simple_sampling_case,
+                            return_logprob,
+                            positions,
+                        )
+                    )
+                elif (
+                    self.use_log_softmax_logprob
+                    and self.enable_deterministic
+                    and simple_sampling_case
+                ):
+                    # RL on-policy path: sample from logprobs to match the trainer.
+                    batch_next_token_ids = self._sample_from_logprobs(
+                        logprobs_via_logsoftmax_kernel,
                         sampling_info,
-                        simple_sampling_case,
-                        return_logprob,
                         positions,
                     )
-                )
-            elif (
-                self.use_log_softmax_logprob
-                and self.enable_deterministic
-                and simple_sampling_case
-            ):
-                # RL on-policy path: sample from logprobs to match the trainer.
-                batch_next_token_ids = self._sample_from_logprobs(
-                    logprobs_via_logsoftmax_kernel,
-                    sampling_info,
-                    positions,
-                )
-                if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
-                    logprobs = logprobs_via_logsoftmax_kernel
-            else:
-                # Standard path: do softmax and sample from probs.
-                need_log_softmax = (
-                    return_logprob
-                    and logprobs_via_logsoftmax_kernel is None
-                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                    and target_logprobs is None
-                )
-                if self.enable_deterministic:
-                    logits.div_(sampling_info.temperatures)
-                    # Deterministic inference must derive the returned logprobs
-                    # from F.log_softmax — the same kernel prefill rescoring uses —
-                    # rather than log(softmax(x)): the two disagree at ~1e-6 despite
-                    # being mathematically equivalent, which breaks bitwise
-                    # prefill/decode logprob alignment.
-                    if need_log_softmax:
-                        logprobs_via_logsoftmax_kernel = (
-                            torch.nn.functional.log_softmax(logits, dim=-1)
-                        )
-                    logits[:] = torch.softmax(logits, dim=-1)
+                    if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
+                        logprobs = logprobs_via_logsoftmax_kernel
                 else:
-                    if need_log_softmax:
-                        # Derive returned logprobs from F.log_softmax on a separate
-                        # scaled tensor before sampler_softmax overwrites logits
-                        # in-place, keeping the fused temperature path for the draw
-                        # so requesting logprobs cannot perturb sampled tokens.
-                        logprobs_via_logsoftmax_kernel = (
-                            torch.nn.functional.log_softmax(
-                                logits / sampling_info.temperatures, dim=-1
+                    # Standard path: do softmax and sample from probs.
+                    need_log_softmax = (
+                        return_logprob
+                        and logprobs_via_logsoftmax_kernel is None
+                        and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                        and target_logprobs is None
+                    )
+                    if self.enable_deterministic:
+                        logits.div_(sampling_info.temperatures)
+                        # Deterministic inference must derive the returned logprobs
+                        # from F.log_softmax — the same kernel prefill rescoring uses —
+                        # rather than log(softmax(x)): the two disagree at ~1e-6 despite
+                        # being mathematically equivalent, which breaks bitwise
+                        # prefill/decode logprob alignment.
+                        if need_log_softmax:
+                            logprobs_via_logsoftmax_kernel = (
+                                torch.nn.functional.log_softmax(logits, dim=-1)
                             )
-                        )
-                    # Temperature fused; the probs overwrite the logits in place.
-                    sampler_softmax(logits, sampling_info.temperatures, out=logits)
-                probs = logits
+                        logits[:] = torch.softmax(logits, dim=-1)
+                    else:
+                        if need_log_softmax:
+                            # Derive returned logprobs from F.log_softmax on a separate
+                            # scaled tensor before sampler_softmax overwrites logits
+                            # in-place, keeping the fused temperature path for the draw
+                            # so requesting logprobs cannot perturb sampled tokens.
+                            logprobs_via_logsoftmax_kernel = (
+                                torch.nn.functional.log_softmax(
+                                    logits / sampling_info.temperatures, dim=-1
+                                )
+                            )
+                        # Temperature fused; the probs overwrite the logits in place.
+                        sampler_softmax(logits, sampling_info.temperatures, out=logits)
+                    probs = logits
 
-                batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
-                    probs,
-                    sampling_info,
-                    positions,
-                    simple_sampling_case,
-                )
-                if (
-                    return_logprob
-                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                    and target_logprobs is None
-                ):
-                    assert logprobs_via_logsoftmax_kernel is not None
-                    logprobs = logprobs_via_logsoftmax_kernel
-                del probs
+                    batch_next_token_ids, sampling_mask_capture = (
+                        self._sample_from_probs(
+                            probs,
+                            sampling_info,
+                            positions,
+                            simple_sampling_case,
+                        )
+                    )
+                    if (
+                        return_logprob
+                        and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                        and target_logprobs is None
+                    ):
+                        assert logprobs_via_logsoftmax_kernel is not None
+                        logprobs = logprobs_via_logsoftmax_kernel
+                    del probs
 
         if return_logprob:
             if target_logprobs is not None:
@@ -322,6 +427,15 @@ class Sampler(nn.Module):
                 batch_next_token_ids,
             )
             logprob_result.write_output_to(logits_output)
+
+        if (
+            sampling_info.grammars
+            and tp_sync_world_size > 1
+            and batch_next_token_ids.dtype != torch.int64
+        ):
+            # Normalize backend output dtype (e.g. FlashInfer int32 vs PyTorch int64)
+            # so leader and follower buffers match across dist.broadcast.
+            batch_next_token_ids = batch_next_token_ids.to(torch.int64)
 
         _trace_e2e_sampler("token_sync_enter")
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
@@ -348,6 +462,7 @@ class Sampler(nn.Module):
                     batch_next_token_ids,
                     sampling_mask_capture,
                     sampling_support_logprobs_capture_indices,
+                    broadcast_tp_status=bool(sampling_info.grammars),
                 )
 
         _trace_e2e_sampler("forward_returned")
@@ -551,6 +666,8 @@ class Sampler(nn.Module):
         batch_next_token_ids: torch.Tensor,
         sampling_mask_capture: _SamplingMaskCapture,
         support_capture_indices: Optional[torch.Tensor],
+        *,
+        broadcast_tp_status: bool = False,
     ) -> SamplingMaskOutput:
         """Pack captured positive support into the fixed-cap device result."""
         batch_indices = sampling_mask_capture.batch_rows
@@ -603,9 +720,16 @@ class Sampler(nn.Module):
         # All replicas must make the same request-abort decision.
         if dist.is_initialized():
             if dist.get_world_size(self.tp_sync_group) > 1:
-                dist.all_reduce(
-                    statuses, op=dist.ReduceOp.MAX, group=self.tp_sync_group
-                )
+                if broadcast_tp_status:
+                    dist.broadcast(
+                        statuses,
+                        src=self._get_tp_sync_src(),
+                        group=self.tp_sync_group,
+                    )
+                else:
+                    dist.all_reduce(
+                        statuses, op=dist.ReduceOp.MAX, group=self.tp_sync_group
+                    )
             if (
                 self.cp_sync_group is not None
                 and dist.get_world_size(self.cp_sync_group) > 1
@@ -754,22 +878,67 @@ class Sampler(nn.Module):
             batch_rows=capture_rows,
         )
 
+    @contextmanager
+    def _isolate_grammar_rng(self, device: torch.device):
+        """Swap default RNG state(s) with a private grammar RNG stream so
+        TP-synced grammar draws leave the shared default RNG untouched."""
+        devices = [device] if device.type == "cpu" else [device, torch.device("cpu")]
+        states = getattr(self, "_grammar_rng_states", None)
+        if states is None:
+            states = {}
+            self._grammar_rng_states = states
+
+        saved: List[
+            Tuple[torch.device, Tuple[str, Optional[int]], int, torch.Tensor]
+        ] = []
+        for dev in devices:
+            cur_state = _get_device_rng_state(dev)
+            if cur_state is None:
+                continue
+            key = _rng_device_key(dev)
+            seed_key = _get_device_initial_seed(dev)
+            entry = states.get(key)
+            if entry is None or entry[0] != seed_key:
+                derived_seed = (seed_key ^ _GRAMMAR_RNG_SEED_MIX) & ((1 << 63) - 1)
+                gen = torch.Generator(device=dev)
+                gen.manual_seed(derived_seed)
+                grammar_state = gen.get_state()
+            else:
+                grammar_state = entry[1]
+            saved.append((dev, key, seed_key, cur_state))
+            _set_device_rng_state(dev, grammar_state)
+        try:
+            yield
+        finally:
+            for dev, key, seed_key, cur_state in reversed(saved):
+                updated_state = _get_device_rng_state(dev)
+                if updated_state is not None:
+                    states[key] = (seed_key, updated_state)
+                _set_device_rng_state(dev, cur_state)
+
+    def _get_tp_sync_src(self) -> int:
+        src = getattr(self, "tp_sync_src", None)
+        if src is not None:
+            return src
+        return dist.get_global_rank(self.tp_sync_group, 0)
+
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
         if SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars:
-            # Off by default to save an all-reduce; correct only while the last all-reduce,
+            # Off by default to save a broadcast; correct only while the last all-reduce,
             # the lm_head matmul and every sampling kernel agree across ranks (the top-p /
             # top-k renorm kernels run deterministically whenever tp_size > 1, see
             # sampling_renorm.py). Enable this when TP ranks still desynchronize. Grammar
-            # always syncs: xgrammar makes it likely.
+            # always syncs: under TP-leader-only execution only rank 0 masks logits, and
+            # broadcasting rank 0's draw avoids the low-token-id bias of all_reduce(MIN).
 
-            # A 1-rank all-reduce is the identity, but its first call lazily creates
+            # A 1-rank broadcast is the identity, but its first call lazily creates
             # the communicator, which stalls the first grammar batch after startup.
             if dist.get_world_size(self.tp_sync_group) > 1:
-                torch.distributed.all_reduce(
+                dist.broadcast(
                     batch_next_token_ids,
-                    op=dist.ReduceOp.MIN,
+                    src=self._get_tp_sync_src(),
                     group=self.tp_sync_group,
                 )
 
