@@ -658,3 +658,7 @@ register_op(
     spec.CUDA_ONLY,
     target="sglang.kernels.ops.gemm.vidu_s3_w4a8:w4a8_linear",
 )
+
+for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
+    register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
+del _fn

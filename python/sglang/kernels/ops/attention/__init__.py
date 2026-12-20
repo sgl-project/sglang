@@ -45,6 +45,7 @@ _TRITON_KERNELS = [
     ("pad", "seqlens_expand_triton"),
     ("position", "compute_position_triton"),
     ("table_qk_norm_rope", "table_qk_norm_rope_"),
+    ("table_qk_norm_rope", "table_qk_norm_rope_fp8_kv"),
     ("dsv4.attn_metadata_kernels", "expand_prefill_causally"),
     ("dsv4.attn_metadata_kernels", "build_page_table_positions"),
     ("dsv4.attn_metadata_kernels", "build_causal_swa_page_indices"),
@@ -138,39 +139,18 @@ def qwen38_qsa_sm121_varlen(
 __all__ = ["can_use_kda_qwen38_qsa_sm121", "qwen38_qsa_sm121_varlen"]
 
 
-# Vendored linear-attention (flash-linear-attention port) kernels relocated
-# in Phase 2.5 (RFC #29630); representative entry points for inventory.
-for _mod, _fn in [
+for _mod, _fn in (
+    # Flash Linear Attention
     ("fla.chunk", "chunk_gated_delta_rule"),
     ("fla.fused_recurrent", "fused_recurrent_gated_delta_rule"),
     ("fla.kda", "fused_recurrent_kda_fwd"),
-]:
-    register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
-del _mod, _fn
-
-# Linear-attention / MiniMax-sparse / diffusion kernels migrated in Phase 2.5
-# (RFC #29630); registered for inventory.
-for _grp, _mod, _fn in [
-    ("attention", "linear.seg_la", "seg_la_fwd"),
-    ("attention", "linear.lightning_attn", "lightning_attention"),
-    ("attention", "linear.lightning_attn", "linear_decode_forward_triton"),
-    (
-        "attention",
-        "minimax_sparse.decode.flash_with_topk_idx",
-        "flash_decode_with_topk_idx",
-    ),
-    (
-        "attention",
-        "minimax_sparse.prefill.flash_with_topk_idx",
-        "flash_prefill_with_topk_index",
-    ),
-]:
-    register_op(f"{_grp}.{_fn}", KernelBackend.TRITON, module=_mod)
-del _grp, _mod, _fn
-
-# DeepSeek DSA / DSV4 kernels migrated in Phase 2.5 (RFC #29630);
-# registered for inventory. Import them from their modules.
-for _mod, _fn in [
+    # Linear and MiniMax sparse attention
+    ("linear.seg_la", "seg_la_fwd"),
+    ("linear.lightning_attn", "lightning_attention"),
+    ("linear.lightning_attn", "linear_decode_forward_triton"),
+    ("minimax_sparse.decode.flash_with_topk_idx", "flash_decode_with_topk_idx"),
+    ("minimax_sparse.prefill.flash_with_topk_idx", "flash_prefill_with_topk_index"),
+    # DeepSeek DSA
     ("dsa.triton_sparse_mla", "triton_sparse_mla_fwd"),
     ("dsa.transform_index", "transform_index_page_table_prefill"),
     ("dsa.transform_index", "transform_index_page_table_decode"),
@@ -178,16 +158,7 @@ for _mod, _fn in [
     ("dsa.transform_index", "transform_index_page_table_dcp"),
     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
     ("dsa.shard_q_layout", "swap_leading_dims"),
-]:
-    register_op(
-        f"attention.{_fn.lstrip('_')}",
-        KernelBackend.TRITON,
-        target=f"sglang.kernels.ops.attention.{_mod}:{_fn}",
-    )
-del _mod, _fn
-
-# Generic attention kernels migrated in Phase 2.5 (RFC #29630).
-for _mod, _fn in [
+    # Generic attention
     ("utils", "mla_quantize_and_rope_for_fp8"),
     ("flash_mla_sm120", "flash_mla_with_kvcache_sm120"),
     ("dcp_kernels", "create_dcp_kv_indices"),
@@ -196,7 +167,14 @@ for _mod, _fn in [
     ("dcp_kernels", "dcp_pack_a2a_send"),
     ("pa_page_table", "_build_pa_page_table"),
     ("dsv4.triton_sparse_decode", "triton_sparse_attn_decode"),
-]:
+    # RoPE and QK norm
+    ("dsv4.rope", "precompute_freqs_cis"),
+    ("fused_qk_norm_rope_store", "fused_qk_norm_rope_swa_store"),
+    ("fused_qk_rmsnorm_rope_gate", "fused_qk_gemma_rmsnorm_rope_gate"),
+    ("rotary_triton", "triton_mrope_fused"),
+    ("rotary_triton", "triton_ernie45_rope_fused_inplace"),
+    ("mrope", "apply_interleaved_rope_triton"),
+):
     register_op(
         f"attention.{_fn.lstrip('_')}",
         KernelBackend.TRITON,
@@ -204,66 +182,51 @@ for _mod, _fn in [
     )
 del _mod, _fn
 
-# RoPE / QK-norm fusion kernels migrated from srt/layers top-level strays
-# (RFC #29630, Phase 2.5); registered for inventory.
-for _mod, _fn in [
-    ("dsv4.rope", "precompute_freqs_cis"),
-    ("fused_qk_norm_rope_store", "fused_qk_norm_rope_swa_store"),
-    ("fused_qk_rmsnorm_rope_gate", "fused_qk_gemma_rmsnorm_rope_gate"),
-    ("rotary_triton", "triton_mrope_fused"),
-    ("rotary_triton", "triton_ernie45_rope_fused_inplace"),
-    ("mrope", "apply_interleaved_rope_triton"),
-]:
-    register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
-del _mod, _fn
-
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
-for _mod, _fn, _backend, _device in [
-    ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, CapabilityRequirement.CUDA),
-    ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, CapabilityRequirement.HIP),
+for _mod, _fn, _backend, _caps in [
+    ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
+    ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, spec.HIP_ONLY),
     (
         "kda_decode_mtp",
         "fused_kda_decode_mtp_dspark",
         KernelBackend.CUTE_DSL,
-        CapabilityRequirement.CUDA,
+        spec.CUDA_ONLY,
     ),
     (
         "kda_flydsl.kimi_k3_kda_decode",
         "flydsl_kimi_k3_kda_decode_with_f_b",
         KernelBackend.FLYDSL,
-        CapabilityRequirement.HIP,
+        spec.HIP_ONLY,
     ),
     # TODO(aiter#5882): remove once ROCm/aiter#5882 is in the aiter pin
     (
         "dsv4.flydsl_v4nm.mla_v4_decode",
         "flydsl_mla_decode_fwd_v4_nm",
         KernelBackend.FLYDSL,
-        CapabilityRequirement.HIP,
+        spec.HIP_ONLY,
     ),
     (
         "dsv4.flydsl_v4nm.mla_v4_decode",
         "flydsl_mla_v4_decode_fused",
         KernelBackend.FLYDSL,
-        CapabilityRequirement.HIP,
+        spec.HIP_ONLY,
     ),
     (
         "dflash_draft_swa_verify",
         "draft_swa_verify_fwd",
         KernelBackend.TRITON,
-        CapabilityRequirement.HIP,
+        spec.HIP_ONLY,
     ),
     (
         "dflash_draft_verify_metadata",
         "fill_draft_verify_metadata",
         KernelBackend.TRITON,
-        CapabilityRequirement.HIP,
+        spec.HIP_ONLY,
     ),
 ]:
-    register_op(
-        f"attention.{_fn}", _backend, module=_mod, capabilities=frozenset({_device})
-    )
-del _mod, _fn, _backend, _device
+    register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
+del _mod, _fn, _backend, _caps
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -280,30 +243,15 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="dsv4.cute_sparse_mla_h16",
 )
-register_op(
-    "attention.get_block_table",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    module="minicpm_sala.get_block_table",
-)
-register_op(
-    "attention.fast_kpool_topk_transform_fused",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    module="dsa.kpool_topk_transform",
-)
-register_op(
-    "attention.flashmla_token_pack_prepare",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    module="dsa.flashmla_token_pack",
-)
-for _op in (
-    "attention.topk_transform_kpool_v2",
-    "attention.topk_transform_kpool_ragged_v2",
+for _mod, _fn in (
+    ("minicpm_sala.get_block_table", "get_block_table"),
+    ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),
+    ("dsa.flashmla_token_pack", "flashmla_token_pack_prepare"),
+    ("dsv4.topk", "topk_transform_kpool_v2"),
+    ("dsv4.topk", "topk_transform_kpool_ragged_v2"),
 ):
-    register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsv4.topk")
-del _op
+    register_op(f"attention.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn
 register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )
@@ -330,14 +278,11 @@ register_op(
     _SM90_100_103_107,
     module="step5_dsa_indexer",
 )
-_SM100_OR_SM103 = frozenset(
-    CapabilityRequirement.cuda(min_sm=sm, max_sm=sm) for sm in ((10, 0), (10, 3))
-)
 # tcgen05; built and checked on SM100 and SM103.
 register_op(
     "attention.gdn_replayssm_verify_cuda",
     KernelBackend.JIT,
-    _SM100_OR_SM103,
+    spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
 register_op("attention.fast_topk", KernelBackend.JIT, spec.CUDA_ONLY)
@@ -350,6 +295,7 @@ register_op(
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",
+    "attention.fused_k_indexer_norm_store",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op
@@ -439,6 +385,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         module="minimax_sparse.decode.indexer_cp",
     )
 del _fn
+# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
+# the generic Triton kernels above serve every other configuration
+# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
+register_op(
+    "attention.flash_prefill_union_tile_fp8_sm90",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="minimax_sparse.prefill.union_tile_fp8_sm90",
+)
 register_op(
     "attention.gluon_sparse_prefill",
     KernelBackend.AITER,
@@ -469,6 +424,11 @@ register_op(
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
     module="unlimited_ocr_dash.attend",
+)
+register_op(
+    "attention.sam_rel_pos_attention",
+    KernelBackend.TRITON,
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 register_op(
     "attention.mtp_verify_attn_fwd_asm",
@@ -504,7 +464,7 @@ del _mod, _fn
 register_op(
     "attention.chunk_kda_fwd",
     KernelBackend.JIT,
-    _SM100_OR_SM103,
+    spec.CUDA_SM100_OR_SM103,
     module="linear.kda_ptx_prefill",
 )
 # Called through ops.attention.linear.kda_gfx950_prefill, which checks for gfx950.
@@ -619,33 +579,20 @@ register_op(
 for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
-register_op(
-    "attention.flashindexer_select_heads_fused",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dsa.flashindexer_select_heads",
-)
-
-for _op, _module in (
-    ("finish_prefill_indexer_topk", "fp4_indexer"),
-    ("select_candidate_block_ids_triton", "candidate_blocks"),
+for _mod, _fn in (
+    ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
+    ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
+    ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
 ):
-    register_op(
-        f"attention.{_op}",
-        KernelBackend.TRITON,
-        spec.CUDA_ONLY,
-        module=f"dsv4.{_module}",
-    )
-del _op, _module
+    register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn
 
 register_op("attention.ssmax_scale_q", KernelBackend.TRITON, module="ssmax")
 
 register_op(
     "attention.inkling2_rel_verify_mxfp8_partials_sm120",
     KernelBackend.JIT,
-    capabilities=frozenset(
-        {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
-    ),
+    _SM120_OR_SM121,
     target="sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120:rel_verify_mxfp8_partials_sm120",
 )
 
@@ -658,3 +605,9 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
         target=f"sglang.kernels.ops.attention.vidu_s3_rope:{_name}",
     )
 del _name
+
+register_op(
+    "attention.sparse_gqa_prefill_sm120",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)

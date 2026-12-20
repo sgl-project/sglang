@@ -15,6 +15,8 @@ Before optimizing the performance, you need to obtain accurate performance data,
 The msProf tool is used to collect and analyze key performance indicators of operators running on the Ascend AI Processor. You can use the output performance data to quickly locate the software and hardware performance bottlenecks of operators and improve the efficiency of operator performance analysis.
 
 ```bash
+# Profile the operator run by your test script (replace test_xxxxx.py);
+# the table below shows example output.
 msprof op python3 test_xxxxx.py
 ```
 
@@ -151,7 +153,7 @@ Below is the field-by-field breakdown of the operator performance record, aligne
 - Register → Fastest
 - L0/L1 cache → Very fast
 - On-chip cache (L2) → Fast
-- DDR (host memory) → Slowest
+- Off-chip device memory (DDR/HBM, i.e., Global Memory) → Slowest
 
 #### 3. Characteristics of Ascend instructions
 
