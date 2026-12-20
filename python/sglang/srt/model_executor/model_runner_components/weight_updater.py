@@ -135,8 +135,9 @@ def _in_weight_scope(method):
     def wrapper(self, *args, **kwargs):
         succeeded = False
         with self.weight_scope():
-            # Drain any in-flight DWDP copies before modifying local peer-visible shards.
-            _invalidate_dwdp_resident_slots(sync_peers=False)
+            # Drain in-flight DWDP copies across ALL peers before any rank mutates
+            # its peer-visible local VMM shard (prevents WAR corruption under rank skew).
+            _invalidate_dwdp_resident_slots(sync_peers=True)
             try:
                 result = method(self, *args, **kwargs)
                 succeeded = True

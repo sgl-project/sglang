@@ -808,10 +808,23 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 self.assertIsNone(updater.end_weight_update(run_post_load=False))
                 self.assertEqual(wm._slot_resident_layer, [None, None])
 
-                # Verify peer barrier fired on successful updates, skipped on failed update,
-                # and copy stream synchronized before teardown in release().
-                self.assertGreaterEqual(mock_barrier.call_count, 3)
-                self.assertIn(False, fake_mgr.sync_peer_calls)
+                # Verify pre-update AND post-update peer barriers fired on successful updates
+                # (preventing both WAR remote-VMM corruption under skew and RAW stale reads),
+                # and verify a local exception skips the post-update barrier to avoid deadlock.
+                self.assertGreaterEqual(mock_barrier.call_count, 5)
+                self.assertTrue(all(fake_mgr.sync_peer_calls))
+
+                # 5. Raising inside _in_weight_scope skips post-update barrier.
+                fake_mgr.sync_peer_calls.clear()
+
+                @weight_updater_mod._in_weight_scope
+                def _boom(self_updater):
+                    raise RuntimeError("injected local update failure")
+
+                with self.assertRaisesRegex(RuntimeError, "injected local update failure"):
+                    _boom(updater)
+                self.assertEqual(fake_mgr.sync_peer_calls, [True, False])
+
                 sync_before_release = dummy_stream.sync_calls
                 wm.release()
                 self.assertGreater(dummy_stream.sync_calls, sync_before_release)
