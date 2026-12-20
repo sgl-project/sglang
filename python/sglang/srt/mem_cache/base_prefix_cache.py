@@ -6,7 +6,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from enum import Enum, auto
-from functools import partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -32,9 +31,10 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_match import (
     MatchScope,
-    PrefillMatcher,
+    PrefillScan,
     PrefixMatchMode,
 )
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_RADIX_CACHE,
@@ -199,7 +199,6 @@ def retained_target_window(
     retained length), or None for a model without a sliding window."""
     if sliding_window_size is None:
         return None
-    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
     return (
         kv_storage_of(req_to_token_pool, allocator)
@@ -565,8 +564,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     @contextmanager
     def prefill_scan(
-        self, budget: PrefillBudget, queue_size: int
-    ) -> Iterator[PrefillMatcher]:
+        self, budget: PrefillBudget, *, num_candidates: int
+    ) -> Iterator[PrefillScan]:
         """Group eager slot allocations until all candidates and aborts are handled."""
         allocator = self.token_to_kv_pool_allocator
         slots = allocator.state_slots
@@ -579,34 +578,15 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         )
         group = None if defer_slot else slots
         if group is not None:
-            group.alloc_group_begin(queue_size)
+            group.alloc_group_begin(num_candidates)
         try:
-            yield partial(
-                self._match_for_prefill, mode=mode, track_state=slots is not None
-            )
+            yield PrefillScan(cache=self, mode=mode, track_state=slots is not None)
         finally:
             if group is not None:
                 group.alloc_group_end()
 
-    @contextmanager
-    def _match_for_prefill(
-        self, req: Req, *, mode: PrefixMatchMode, track_state: bool
-    ) -> Iterator[MatchScope]:
-        previous_kv = req.kv if track_state else None
-        scope = MatchScope(
-            previous_kv=previous_kv,
-            had_state_slot=previous_kv is not None and previous_kv.holds_mamba,
-        )
-        try:
-            req.init_next_round_input(self, match_mode=mode)
-            yield scope
-        finally:
-            if not scope.retained and track_state:
-                self._discard_prefill_match(req, scope)
-
-    def _discard_prefill_match(self, req: Req, scope: MatchScope) -> None:
-        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-
+    def discard_prefill_match(self, req: Req, scope: MatchScope) -> None:
+        """Drop the staged copy and release only a destination taken by this match."""
         kv = req.kv
         if kv is not scope.previous_kv:
             return

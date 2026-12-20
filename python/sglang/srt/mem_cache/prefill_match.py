@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
@@ -39,7 +39,26 @@ class MatchScope(msgspec.Struct, kw_only=True):
         self.retained = True
 
 
-PrefillMatcher = Callable[["Req"], AbstractContextManager[MatchScope]]
+class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
+    """Match candidates under the allocation policy of one prefill pass."""
+
+    cache: BasePrefixCache
+    mode: PrefixMatchMode
+    track_state: bool
+
+    @contextmanager
+    def match(self, req: Req) -> Iterator[MatchScope]:
+        previous_kv = req.kv if self.track_state else None
+        scope = MatchScope(
+            previous_kv=previous_kv,
+            had_state_slot=previous_kv is not None and previous_kv.holds_mamba,
+        )
+        try:
+            req.init_next_round_input(self.cache, match_mode=self.mode)
+            yield scope
+        finally:
+            if not scope.retained and self.track_state:
+                self.cache.discard_prefill_match(req, scope)
 
 
 class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):

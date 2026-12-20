@@ -331,10 +331,10 @@ class LLaDAImageTextEncoderRunner:
             dllm_config=None,
         )
         with self.tree_cache.prefill_scan(
-            adder.memory_budget, queue_size=len(reqs)
-        ) as match:
+            adder.memory_budget, num_candidates=len(reqs)
+        ) as scan:
             for req in reqs:
-                with match(req) as scope:
+                with scan.match(req) as scope:
                     outcome = adder.add_one_req(
                         req, has_chunked_req=False, truncation_align_size=None
                     )
