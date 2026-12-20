@@ -11,11 +11,12 @@ from sglang.kernels.jit.utils.hipcc import check_hip, hip_lib
 from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
-SHAPES = {(512, 4096): "glm_shexp_gu_p8"}
-SHAPES_Q = {(4096, 256): "glm_shexp_dn_q"}
+SHAPES = {(512, 4096): ((range(1, 2), "glm_shexp_gu_qp1"), (range(2, 65), "glm_shexp_gu_p8"))}
+SHAPES_Q = {(4096, 256): ((range(1, 65), "glm_shexp_dn_q"),)}
 MAX_M = 64
 _GEO = {
     "glm_shexp_gu_p8": (16, 512, (1, 2, 4, 8, 16)),
+    "glm_shexp_gu_qp1": (16, 512, (1, 2, 4, 8, 16)),
     "glm_shexp_dn_q": (16, 128, (16,)),
 }
 _KP = re.compile(rb"_Z2kpILi16ELi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E[0-9A-Za-z_]*")
@@ -96,7 +97,7 @@ def _pick(table, N, K, M):
         and not torch.compiler.is_compiling()
     ):
         return None
-    return table[N, K]
+    return next((c for ms, c in table[N, K] if M in ms), None)
 
 
 def _launch(co, ent, M, N, dev, x, xs, xs_row, xs_col, WQ, w_scale):
