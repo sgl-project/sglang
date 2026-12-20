@@ -23,7 +23,7 @@ from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import function_tool
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 _CONTROL_PIECES = ["<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"]
 _TOOLS = {
