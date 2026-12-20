@@ -106,10 +106,10 @@ def _get_extend_attention_config(
         return _ExtendAttentionConfig(
             *_get_block_sizes_for_extend_attention(Lq, Lv), num_stages=1
         )
-    if _is_small_smem_nvidia():
+    if Lq <= 128 and _is_small_smem_nvidia():
         len_bucket = _extend_len_bucket(max_len_extend)
     else:
-        # The other NVIDIA rows do not look at the extend length.
+        # Only the head_dim <= 128 rows on these archs look at the extend length.
         len_bucket = _EXTEND_LEN_BUCKET_CAP
     return _cuda_extend_attention_config(Lq, Lv, len_bucket)
 
