@@ -897,6 +897,39 @@ class TestAsyncEplbTransport(unittest.TestCase):
         peers = transport._make_comm_rank_lookup(old, old[2:6] + old[:2] + old[6:], 2)
         self.assertFalse(transport._prefer_all_to_all(peers, 8))
 
+    def test_rotation_warmup_does_not_skip_the_placement_broadcast(self):
+        from contextlib import nullcontext
+
+        from sglang.srt.hardware_backend.npu.eplb import runtime
+
+        worker = runtime.NpuEplbRuntime.__new__(runtime.NpuEplbRuntime)
+        worker.rank = 1
+        worker.device_module = Mock()
+        worker.device_module.stream.return_value = nullcontext()
+        worker._migration_stream = object()
+        worker.metadata = Mock()
+        worker.plan_group = worker._plan_header = None
+        worker._rotation_buffers = runtime.RotationBuffers.create(
+            [torch.zeros(4, 8, dtype=torch.uint8) for _ in range(2)]
+        )
+        worker._warm_rotation = True
+        with (
+            patch.object(
+                runtime, "broadcast_placement", return_value=None
+            ) as broadcast,
+            patch.object(torch, "cat", wraps=torch.cat) as cat,
+        ):
+            cat.side_effect = RuntimeError("warmup failed")
+            with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+                worker.planner(Mock())()
+            broadcast.assert_called_once()
+            cat.side_effect = None
+            worker.planner(Mock())()
+            worker.planner(Mock())()
+            self.assertEqual(cat.call_count, 2)
+            self.assertEqual(broadcast.call_count, 3)
+            worker.device_module.stream.assert_called_with(worker._migration_stream)
+
     def test_rotation_uses_one_collective_including_idle_ranks(self):
         from sglang.srt.hardware_backend.npu.eplb import exchange
         from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
@@ -930,6 +963,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                     [packed.recv],
                     packed.pack(weights, plan),
                     None,
+                    gather_indices=torch.empty(0, dtype=torch.int32),
                     on_submitted=Mock(),
                 )
             transfer.assert_called_once()
@@ -972,7 +1006,12 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 plan = exchange._plan_exchange([rank], [target], peers, rank, 3, 1)
                 on_submitted = Mock()
                 rows = exchange.stage_all_to_all(
-                    [weight], [buffer], plan, None, on_submitted=on_submitted
+                    [weight],
+                    [buffer],
+                    plan,
+                    None,
+                    gather_indices=torch.empty(0, dtype=torch.int32),
+                    on_submitted=on_submitted,
                 )
             on_submitted.assert_called_once_with()
             transfer.assert_called_once()
@@ -1020,13 +1059,17 @@ class TestAsyncEplbTransport(unittest.TestCase):
             patch.object(exchange.dist, "all_to_all_single", transfer),
         ):
             plan = exchange._plan_exchange(old[:8], new[:8], peers, 0, 2, 8)
+            picks = torch.full((len(old),), -1, dtype=torch.int32)
             exchange.stage_all_to_all(
                 weights,
                 buffers,
                 plan,
                 None,
+                gather_indices=picks,
                 on_submitted=lambda: events.append("ready"),
             )
+            self.assertEqual(picks[:8].tolist(), plan.indices)
+            self.assertEqual(picks[8:].tolist(), [-1] * 8)
         # The owner may dispatch after the last enqueue. The worker must
         # still wait for the last round of every field before returning.
         self.assertEqual(events.count("enqueue"), len(weights) * len(plan.rounds))
@@ -1052,6 +1095,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 buffers,
                 plan,
                 None,
+                gather_indices=torch.empty(0, dtype=torch.int32),
                 on_submitted=Mock(side_effect=RuntimeError("routing copy")),
             )
         for handle in work:
@@ -1183,6 +1227,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                             )
                             offset += count
                 for r, (_, indices, start, rows) in enumerate(plans):
+                    self.assertLessEqual(len(indices), world * local)
                     live = old[rank_rows[r]]
                     staged[r].extend(live[i] for i in indices[start:])
                     self.assertLessEqual(len(staged[r]), capacity)

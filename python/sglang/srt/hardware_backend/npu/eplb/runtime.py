@@ -208,6 +208,7 @@ class NpuEplbRuntime:
             raise ValueError("SGLANG_NPU_EPLB_STAGING_ROWS must be 0 or at least 2")
         self.staging_rows = min(limit or spec.local_experts, spec.local_experts)
         self._weight_staging = adapter.create_temp_buffers(self.staging_rows)
+        self.device = self._weight_staging[0].device
         self._packed_fields = (
             _PackedExpertFields.create(
                 self._weight_staging,
@@ -229,6 +230,14 @@ class NpuEplbRuntime:
         self._rotation_buffers = (
             RotationBuffers.create(self._weight_staging)
             if self.use_all_to_all and order_submissions
+            else None
+        )
+        self._warm_rotation = self._rotation_buffers is not None
+        # Each send or local gather serves a distinct destination slot.
+        # Avoid the first device allocation on the migration stream in decode.
+        self._gather_indices = (
+            torch.empty(spec.physical_experts, dtype=torch.int32, device=self.device)
+            if self.use_all_to_all
             else None
         )
         # Reserve one layer before KV sizing. The owner event fences its reuse
@@ -253,7 +262,6 @@ class NpuEplbRuntime:
             )
             narrowed = (visible_slots < spec.physical_experts).nonzero().flatten()
             self.narrowed_replica_layers.update(narrowed.tolist())
-        self.device = self._weight_staging[0].device
         self.device_module = torch.get_device_module(self.device)
         self._migration_stream = self.device_module.Stream(device=self.device)
         self._owner_stream = self.device_module.current_stream()
@@ -286,8 +294,15 @@ class NpuEplbRuntime:
             nonlocal device_window
             error = event_error
             placement = None
-            if self.rank == 0 and error is None:
-                try:
+            try:
+                # Startup releases cached workspace. Warm cat on the migration
+                # stream while waiting for counts or the first placement.
+                if self._warm_rotation:
+                    buffers = self._rotation_buffers
+                    with self.device_module.stream(self._migration_stream):
+                        torch.cat(buffers.fields, dim=1, out=buffers.send)
+                    self._warm_rotation = False
+                if self.rank == 0 and error is None:
                     assert device_window is not None
                     host_window = self._copy_window_to_host(device_window)
                     device_window = None
@@ -312,9 +327,9 @@ class NpuEplbRuntime:
                             self.staging_rows,
                             use_all_to_all=self.use_all_to_all,
                         )
-                except Exception as exc:
-                    error = str(exc)
-            return broadcast_placement(
+            except Exception as exc:
+                error = str(exc)
+            rows = broadcast_placement(
                 placement,
                 error,
                 self.rank,
@@ -323,6 +338,11 @@ class NpuEplbRuntime:
                 self.metadata.num_logical_experts,
                 header=self._plan_header,
             )
+            # A non-root failure must still participate in the broadcast.
+            # The planning vote aborts all ranks before any weight transfer.
+            if error is not None:
+                raise RuntimeError(error)
+            return rows
 
         return compute
 
@@ -516,6 +536,7 @@ class NpuEplbRuntime:
             recv,
             plan,
             self.migration_group,
+            gather_indices=self._gather_indices,
             on_submitted=on_submitted,
         )
         return _make_weight_writeback(weights, fields, rows)
@@ -605,6 +626,8 @@ class NpuEplbRuntime:
         routing_bytes = sum(
             tensor.nbytes for tensor in self._routing_buffers if tensor is not None
         )
+        if self._gather_indices is not None:
+            routing_bytes += self._gather_indices.nbytes
         packed = self._packed_fields
         if packed is None:
             return weight_bytes, routing_bytes, 0

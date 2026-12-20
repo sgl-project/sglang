@@ -251,16 +251,22 @@ def warm_up_all_to_all(send, recv, world_size, group):
 
 
 def stage_all_to_all(
-    weights, buffers, plan: ExchangePlan, group, *, on_submitted: Callable[[], None]
+    weights,
+    buffers,
+    plan: ExchangePlan,
+    group,
+    *,
+    gather_indices: torch.Tensor,
+    on_submitted: Callable[[], None],
 ):
     rounds, indices, local_start, rows = plan
     # A one-row rotation can run entirely on views, including on idle ranks.
     # Only multi-row sends and resident copies need a device gather index.
     has_local_copies = local_start < len(indices)
     if has_local_copies or any(sum(step.send_splits) > 1 for step in rounds):
-        picks = torch.tensor(
-            indices, dtype=torch.int32, device="cpu", pin_memory=True
-        ).to(weights[0].device, non_blocking=True)
+        host = torch.tensor(indices, dtype=torch.int32, device="cpu", pin_memory=True)
+        picks = gather_indices[: len(indices)]
+        picks.copy_(host, non_blocking=True)
     # Each field has its own staging tail. Overlap the next field's gather
     # with HCCL, waiting only when we reuse the same field in a later round.
     pending: list[dist.Work | None] = [None] * len(weights)
