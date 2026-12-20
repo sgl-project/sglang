@@ -332,7 +332,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     tm.server_args.weight_version = "1"
     tm.server_args.crash_dump_folder = ""
     tm.server_args.dp_size = 1
-    tm.disaggregation_mode = "none"
+    tm.disaggregation_mode = DisaggregationMode.NULL
     tm.rid_to_state = {}
     tm.pending_aborts = PendingAbortTable()
     tm.encoder_dispatch_ready = {}
