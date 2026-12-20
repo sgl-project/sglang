@@ -308,6 +308,33 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         self.assertEqual(self._unified_grid(self._window_tree(), unified=False), 1)
         self.assertEqual(self._unified_grid(None), 1)
 
+    def test_checkpoint_grid_priority_with_deterministic_prefill(self):
+        tree = self._window_tree()
+        tree.page_size = 4 * CHUNK
+        tree.supports_mamba.return_value = True
+        tree.disable = False
+        # A relative checkpoint lets the window retire. With DCP the tree
+        # page is absolute, but deterministic kernels still need a whole chunk.
+        for dcp, deterministic, grid, policy in (
+            (1, True, tree.page_size, GridPolicy.RESERVE_ONE),
+            (2, True, CHUNK, GridPolicy.REQUIRED),
+            (2, False, CHUNK, GridPolicy.PREFERRED),
+        ):
+            with (
+                self.subTest(dcp=dcp, deterministic=deterministic),
+                get_context().override_server_args(
+                    disable_radix_cache=False,
+                    mamba_radix_cache_strategy="extra_buffer",
+                    dcp_size=dcp,
+                    enable_unified_memory=True,
+                    enable_deterministic_inference=deterministic,
+                    _mamba_cache_chunk_size=CHUNK,
+                ),
+            ):
+                cuts = PrefillCuts.for_cache(tree, page_size=CHUNK, exact_fill=False)
+                self.assertEqual(prefill_alignment(tree, 1), grid)
+                self.assertEqual((cuts.grid, cuts.policy), (grid, policy))
+
     def test_a_chunk_below_the_checkpoint_grid_is_refused_at_startup(self):
         scheduler = object.__new__(Scheduler)
         scheduler.truncation_align_size = None

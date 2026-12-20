@@ -1638,8 +1638,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     def mamba_track_aligned_lens(self) -> Optional[torch.Tensor]:
         """Tokens of this extend chunk covered by the tracked mamba state,
-        floored to the mamba_cache_chunk_size boundary the scheduler snapshots at;
-        the +1 that _force_track_h adds cancels under the floor.
+        floored to a cache chunk boundary relative to the prefix. This removes
+        the interior offset added by PrefillSnapshots.encode_track_seqlen.
         Every side state snapshotting alongside mamba shares mamba_track_aligned_len.
         None means tracking is skipped for this forward:
         no mask, or a prefill CUDA-graph replay without mamba_track_seqlens.
