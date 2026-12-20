@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
@@ -136,6 +137,19 @@ class RequestRetirer:
 
         # PD decode backs the KV up to host to restore it without recompute; a caller
         # that will rebootstrap passes offload_kv=False to skip the copy.
+        if req.eviction_request is not None and not isinstance(
+            req.finished_reason, FINISH_ABORT
+        ):
+            # attention-eviction sessions cannot replay evicted history after retract;
+            # mark FINISH_ABORT before release_kv_cache so the slot aborts instead of committing
+            req.request_finish(
+                FINISH_ABORT(
+                    "Attention-eviction sessions cannot replay shortened history after "
+                    "retraction. Close this episode and reduce admitted concurrency.",
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            )
+            req.update_finish_state()
         if get_disagg().disaggregation_mode != "decode":
             resumable = req.resumable_by_reprefill
         elif offload_kv:
@@ -202,7 +216,7 @@ class RequestRetirer:
         req.release_mm_inputs_on_abort()
         if req.session is not None:
             if req.session.streaming:
-                req.session.abort_req()
+                req.session.abort_req(req)
             elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
                 req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:

@@ -2416,6 +2416,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         static_forward_batch = ForwardBatch(
             forward_mode=pcg_forward_mode,
             batch_size=bs,
+            retained_recurrent_state=forward_batch.retained_recurrent_state,
             input_ids=input_ids,
             input_embeds=input_embeds,
             req_pool_indices=forward_batch.req_pool_indices,

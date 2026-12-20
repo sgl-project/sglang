@@ -99,6 +99,11 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.row_fp8_weights import (
+    expand_row_scale_weights,
+    get_row_fp8_precision,
+    reject_unexpanded_row_fp8_weight,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -1302,6 +1307,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self._ora_precision = get_row_fp8_precision(config)
         self.hidden_size = config.hidden_size
         self.attn_tp_rank = get_parallel().attn_tp_rank
         self.attn_tp_size = get_parallel().attn_tp_size
@@ -1411,6 +1417,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
+            maybe_enable_silu_fp4_quant_fusion(self.mlp)
         elif _qwen3_5_is_moe(config):
             self.mlp = Qwen2MoeSparseMoeBlock(
                 layer_id=layer_id,
@@ -1842,6 +1849,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self._ora_precision = get_row_fp8_precision(config)
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 
@@ -2057,6 +2065,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         return hidden_states, aux_hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if self._ora_precision in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -2114,6 +2126,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 # if is_pp_missing_parameter(name, self):
                 #     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader")
@@ -2125,6 +2138,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     logger.warning(f"Parameter {name} not found in params_dict")
                     continue
                 param = params_dict[name]
@@ -2159,6 +2173,10 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if self._ora_precision in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -2313,6 +2331,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     continue
 
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
 
                 param = params_dict[name]
@@ -2432,6 +2451,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                         )
                         weight_loader(param, loaded_weight)
                     else:
+                        reject_unexpanded_row_fp8_weight(name)
                         logger.warning(f"Parameter {name} not found in params_dict")
             loaded_params.add(name)
 
@@ -2455,6 +2475,8 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen3_5ForCausalLM,
     ):
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # Preserve top-level precision tag because super() swaps self.config to text_config.
+        self._ora_precision = get_row_fp8_precision(config)
 
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
@@ -2516,6 +2538,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if self._ora_precision in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -2587,6 +2613,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 # if is_pp_missing_parameter(name, self):
                 #     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader")
@@ -2604,6 +2631,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     logger.warning(f"Parameter {name} not found in params_dict")
                     continue
                 param = params_dict[name]
@@ -2679,6 +2707,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen3_5MoeForCausalLM,
     ) -> None:
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # Preserve top-level precision tag because super() swaps self.config to text_config.
+        self._ora_precision = get_row_fp8_precision(config)
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
         )
@@ -2725,6 +2755,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        if self._ora_precision in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+            )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -2894,6 +2928,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     continue
 
                 if name not in params_dict:
+                    reject_unexpanded_row_fp8_weight(name)
                     continue
 
                 param = params_dict[name]
@@ -3022,6 +3057,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         )
                         weight_loader(param, loaded_weight)
                     else:
+                        reject_unexpanded_row_fp8_weight(name)
                         logger.warning(f"Parameter {name} not found in params_dict")
             loaded_params.add(name)
 

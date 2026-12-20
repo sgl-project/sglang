@@ -235,6 +235,11 @@ pub struct SamplingParams {
     pub custom_params: Option<BTreeMap<String, CustomParamValue>>,
     #[serde(default)]
     pub watermark: Option<WatermarkRequestConfig>,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub stop_token_ids_only: bool,
 
     // Normalized internal fields.
     //
@@ -297,6 +302,7 @@ impl Default for SamplingParams {
             no_stop_trim: bool_false::default(),
             custom_params: None,
             watermark: None,
+            stop_token_ids_only: bool_false::default(),
             stream_interval: None,
             logit_bias: None,
             sampling_seed: None,
@@ -791,6 +797,7 @@ mod tests {
         "sampling_seed",
         "custom_params",
         "watermark",
+        "stop_token_ids_only",
         "stop_strs",
         "stop_regex_strs",
         "stop_str_max_len",

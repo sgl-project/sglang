@@ -947,6 +947,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             track_rows=track_rows,
+            retained_recurrent_state=forward_batch.retained_recurrent_state,
         )
         if track_rows is None and forward_batch.mamba_track_indices is not None:
             meta.track_dst[: forward_batch.batch_size].copy_(
@@ -1420,13 +1421,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
+        has_initial_state = forward_batch.extend_prefix_lens > 0
+        if forward_batch.retained_recurrent_state is not None:
+            has_initial_state = (
+                has_initial_state | forward_batch.retained_recurrent_state
+            )
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=has_initial_state,
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,

@@ -463,6 +463,7 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.eviction_request = None
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
@@ -869,7 +870,9 @@ class Req(ReqDllmMixin):
     def resumable_by_reprefill(self) -> bool:
         """input_embeds cover only the prompt, so a re-prefill restarts the
         generation; that is invisible until output has been sent."""
-        return self.input_embeds is None or self.send_token_offset == 0
+        return self.eviction_request is None and (
+            self.input_embeds is None or self.send_token_offset == 0
+        )
 
     @property
     def is_beam_leader(self) -> bool:
@@ -1057,6 +1060,9 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
 
         positions = image_inputs.mrope_positions
+        if self.eviction_request is not None:
+            # explicit resident position table is carried on eviction_request
+            positions = None
         if positions is not None:
             prefix_len = len(self.origin_input_ids) - positions.shape[1]
             prefix = (
@@ -1323,23 +1329,24 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def get_stop_token_ids(self) -> Set[int]:
+        """Resolve token-stop membership for finishing and minimum-length masking."""
+        stop_token_ids = set(self.sampling_params.stop_token_ids or ())
+        if not self.sampling_params.stop_token_ids_only:
+            stop_token_ids.update(self.eos_token_ids or ())
+            if self.tokenizer is not None:
+                if self.tokenizer.eos_token_id is not None:
+                    stop_token_ids.add(self.tokenizer.eos_token_id)
+                stop_token_ids.update(self.tokenizer.additional_stop_token_ids or ())
+        return stop_token_ids
+
     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:
             return False
 
-        # Check stop token ids
-        matched_eos = False
-
+        stop_token_ids = self.get_stop_token_ids()
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
-                matched_eos |= token_id in self.sampling_params.stop_token_ids
-            if self.eos_token_ids:
-                matched_eos |= token_id in self.eos_token_ids
-            if self.tokenizer is not None:
-                matched_eos |= token_id == self.tokenizer.eos_token_id
-                if self.tokenizer.additional_stop_token_ids:
-                    matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
-            if matched_eos:
+            if token_id in stop_token_ids:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
                 if self.sampling_params.ignore_eos:
                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:

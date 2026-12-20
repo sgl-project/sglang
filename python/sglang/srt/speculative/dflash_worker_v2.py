@@ -2,8 +2,10 @@ import functools
 import logging
 import math
 import os
+import re
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
@@ -2040,6 +2042,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         slot; overwrite it with the learned vector. VocabParallelEmbedding-aware:
         each rank only updates the row if the token falls within its shard.
         """
+        if self.draft_model.mask_embedding is not None:
+            # draft owns a standalone mask vector; leave the target token table untouched
+            return
         from sglang.srt.arg_groups.model_override_base import resolving_view
 
         draft_model_path = resolving_view(self.server_args).speculative_draft_model_path
@@ -2998,6 +3003,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
 
+    def _should_skip_draft_forward(self, batch: ScheduleBatch) -> bool:
+        """Skip the draft forward when every request needs at most one final token."""
+        if (
+            self.corrector is not None
+            or self._acceptance_estimator is not None
+            or not batch.reqs
+        ):
+            return False
+        return all(
+            req.sampling_params.max_new_tokens is not None
+            and req.sampling_params.max_new_tokens - len(req.output_ids) <= 1
+            for req in batch.reqs
+        )
+
     @in_draft_model_scope
     def _append_target_hidden_sequential(
         self,
@@ -3417,6 +3436,93 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
         )
 
+    @staticmethod
+    def _eviction_clamped_accept_len(req, accepted_tokens: List[int]) -> int:
+        """Cap a verify accept length so recurrent state never advances past req's finish."""
+        limit = len(accepted_tokens)
+        max_new = req.sampling_params.max_new_tokens
+        if max_new is not None:
+            remaining = max_new - len(req.output_ids)
+            if remaining < limit:
+                limit = max(1, remaining)
+        for idx, tok in enumerate(accepted_tokens[:limit]):
+            if tok < 0 or (req.vocab_size is not None and tok >= req.vocab_size):
+                limit = idx + 1
+                break
+        if (
+            limit > 1
+            and req.tokenizer is not None
+            and (req.sampling_params.stop_strs or req.sampling_params.stop_regex_strs)
+        ):
+            tail_prefix = max(0, req._stop_match_tail_len(limit) - limit)
+            prefix_ids = req.output_ids[-tail_prefix:] if tail_prefix > 0 else []
+            for count in range(1, limit):
+                text = req.tokenizer.decode(prefix_ids + accepted_tokens[:count])
+                matched = any(s in text for s in req.sampling_params.stop_strs)
+                if not matched and req.sampling_params.stop_regex_strs:
+                    try:
+                        matched = any(
+                            re.search(p, text) is not None
+                            for p in req.sampling_params.stop_regex_strs
+                        )
+                    except (re.error, RecursionError):
+                        matched = True
+                if matched:
+                    limit = count
+                    break
+        if not req.sampling_params.ignore_eos:
+            stop_ids = req.get_stop_token_ids()
+            if stop_ids:
+                for idx, tok in enumerate(accepted_tokens[:limit]):
+                    if tok in stop_ids:
+                        limit = idx + 1
+                        break
+        return limit
+
+    def _clamp_eviction_verify_accept(
+        self,
+        *,
+        batch: ScheduleBatch,
+        accept: BlockAccept,
+        prefix_lens: torch.Tensor,
+    ) -> BlockAccept:
+        eviction_rows = [
+            i for i, req in enumerate(batch.reqs) if req.eviction_request is not None
+        ]
+        if not eviction_rows:
+            return accept
+        accept_lens_cpu = accept.accept_lens.tolist()
+        accept_tokens_cpu = accept.tokens.tolist()
+        clamped_lens = list(accept_lens_cpu)
+        changed = False
+        for i in eviction_rows:
+            orig_len = int(accept_lens_cpu[i])
+            if orig_len <= 1:
+                continue
+            new_len = self._eviction_clamped_accept_len(
+                batch.reqs[i], accept_tokens_cpu[i][:orig_len]
+            )
+            if new_len < orig_len:
+                clamped_lens[i] = new_len
+                changed = True
+        if not changed:
+            return accept
+        device = accept.accept_lens.device
+        new_accept_lens = torch.tensor(
+            clamped_lens, dtype=accept.accept_lens.dtype, device=device
+        )
+        cut = new_accept_lens < accept.accept_lens
+        row_idx = torch.arange(len(clamped_lens), device=device)
+        clamped_bonus = accept.tokens[
+            row_idx, (new_accept_lens - 1).to(torch.int64)
+        ].to(accept.bonus_tokens.dtype)
+        return msgspec.structs.replace(
+            accept,
+            accept_lens=new_accept_lens,
+            bonus_tokens=torch.where(cut, clamped_bonus, accept.bonus_tokens),
+            new_seq_lens=prefix_lens + new_accept_lens.to(prefix_lens.dtype),
+        )
+
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
         if sampling_info.facts.all_greedy:
@@ -3787,16 +3893,34 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
+        draft_mask_embedding = self.draft_model.mask_embedding
+        if draft_mask_embedding is not None:
+            anchor_ids = block_ids[:, :1]
+            if self._full_embed_gpu is not None:
+                anchor_embed = torch.nn.functional.embedding(
+                    anchor_ids, self._full_embed_gpu
+                )
+            else:
+                anchor_embed = embed_module(anchor_ids)
+            if self._noise_embed_scale != 1.0:
+                anchor_embed = anchor_embed * self._noise_embed_scale
+            mask_embeds = (
+                draft_mask_embedding.to(anchor_embed.dtype)
+                .view(1, 1, -1)
+                .expand(bs, block_size - 1, -1)
             )
+            noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
         else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
+            if self._full_embed_gpu is not None:
+                # A borrowed embedding may use target-wide collectives, while
+                # other DP replicas are idle or looking up different token IDs.
+                noise_embedding = torch.nn.functional.embedding(
+                    block_ids, self._full_embed_gpu
+                )
+            else:
+                noise_embedding = embed_module(block_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
         input_embeds = self._condition_draft_embeds(
             noise_embedding.view(-1, noise_embedding.shape[-1])
         )
@@ -3912,14 +4036,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
-        with (
-            torch.inference_mode(),
-            draft_tp_context(self.draft_parallel_layout),
-        ):
-            draft_out = self.draft_model_runner.forward(forward_batch)
-        draft_logits_output = draft_out.logits_output
+        skip_draft_forward = self._should_skip_draft_forward(batch)
+        if skip_draft_forward:
+            draft_out = None
+            draft_logits_output = None
+        else:
+            with (
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                draft_out = self.draft_model_runner.forward(forward_batch)
+            draft_logits_output = draft_out.logits_output
 
-        if (
+        if skip_draft_forward:
+            draft_next = block_ids[:, :1].expand(bs, int(self.block_size) - 1)
+        elif (
             self.corrector is not None
             and self._draft_sampler is not None
             and draft_out.can_run_graph
@@ -4235,6 +4366,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
+        )
+        accept = self._clamp_eviction_verify_accept(
+            batch=batch, accept=accept, prefix_lens=prefix_lens
         )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard or sparse_on_shard:

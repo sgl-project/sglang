@@ -4249,6 +4249,15 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if req.eviction_request is not None:
+            try:
+                req.eviction_request.validate_input(
+                    req.origin_input_ids, req.multimodal_inputs
+                )
+            except ValueError as error:
+                self._reject_bad_request(req, str(error))
+                return
+
         # initialize before returning
         self.init_req_max_new_tokens(req)
 
@@ -5220,6 +5229,15 @@ class Scheduler(
             get_parallel().pp_max_micro_batch_size, self.get_max_running_requests()
         )
 
+    def _holds_or_borrows_req_row(self, req: Req) -> bool:
+        """Count rows already owned by a request or its streaming session."""
+        return req.kv.holds_kv or (
+            req.session is not None
+            and req.session.streaming
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.session.will_lend_record(req)
+        )
+
     def get_num_allocatable_reqs(
         self,
         running_bs: int,
@@ -5395,8 +5413,11 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        if self.enable_priority_preemption or self.is_hybrid_swa:
-            # Reset batch_is_full to try preemption with a prefill adder.
+        waiting_held_rows = sum(
+            self._holds_or_borrows_req_row(req) for req in self.waiting_queue
+        )
+        if self.enable_priority_preemption or self.is_hybrid_swa or waiting_held_rows:
+            # Reset batch_is_full to try preemption or admit session-owned rows.
             running_batch.batch_is_full = False
         if running_batch.is_empty():
             # An empty batch has no request left to leave, and only a leaving
@@ -5416,21 +5437,27 @@ class Scheduler(
             and self.min_free_slots_delayer.should_delay(
                 running_bs=running_bs,
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
-                    running_bs, running_batch=running_batch
+                    running_bs,
+                    running_batch=running_batch,
+                    num_held_rows=waiting_held_rows,
                 ),
             )
         ):
             return None, running_batch
 
         num_allocatable_reqs = self.get_num_allocatable_reqs(
-            running_bs, running_batch=running_batch
+            running_bs,
+            running_batch=running_batch,
+            num_held_rows=waiting_held_rows,
         )
         if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
             if self.get_prefill_adder_class().release_request_slot(
                 self.tree_cache, self.waiting_queue
             ):
                 num_allocatable_reqs = self.get_num_allocatable_reqs(
-                    running_bs, running_batch=running_batch
+                    running_bs,
+                    running_batch=running_batch,
+                    num_held_rows=waiting_held_rows,
                 )
 
         # A chunked request skips this check: it keeps its req_to_token row across
@@ -5631,6 +5658,7 @@ class Scheduler(
             )
             counted_reqs = adder.counted_reqs
             num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
+            num_held_rows += self._holds_or_borrows_req_row(req)
             if len(counted_reqs) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
@@ -5638,6 +5666,11 @@ class Scheduler(
                 num_held_rows=num_held_rows,
                 admitted_reqs=counted_reqs,
             ):
+                if waiting_held_rows and not self.enable_priority_preemption:
+                    # let a continuation that already owns its row pass a fresh request
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
                 running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:

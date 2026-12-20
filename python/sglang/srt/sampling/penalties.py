@@ -617,16 +617,13 @@ def _tree_parents(next_child: torch.Tensor, next_sibling: torch.Tensor) -> torch
 
 
 def _stop_token_ids(req, vocab_size: int) -> List[int]:
-    stop_ids = (
-        (req.sampling_params.stop_token_ids or set())
-        | (req.eos_token_ids or set())
-        | (req.tokenizer.additional_stop_token_ids or set())
-        | (
-            {req.tokenizer.eos_token_id}
-            if req.tokenizer.eos_token_id is not None
-            else set()
-        )
-    )
+    stop_ids = set(req.sampling_params.stop_token_ids or ())
+    if not req.sampling_params.stop_token_ids_only:
+        stop_ids.update(req.eos_token_ids or ())
+        if req.tokenizer is not None:
+            if req.tokenizer.eos_token_id is not None:
+                stop_ids.add(req.tokenizer.eos_token_id)
+            stop_ids.update(req.tokenizer.additional_stop_token_ids or ())
     # Out-of-vocab ids would index outside the penalty tensor.
     return [
         token_id
