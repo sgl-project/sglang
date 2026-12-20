@@ -446,7 +446,7 @@ def hc_split_sinkhorn(
 ):
     if mixes.device.type == "cpu":
         return torch.ops.sgl_kernel.hc_split_sinkhorn_cpu(
-            mixes.contiguous(), hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
+            mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
         )
     b, s, _ = mixes.size()
     if b * s == 0:
@@ -2517,8 +2517,8 @@ def hc_mix_stats_sinkhorn(
     """
     if x_flat.device.type == "cpu":
         return torch.ops.sgl_kernel.hc_mix_stats_sinkhorn_cpu(
-            x_flat.contiguous(),
-            hc_fn.contiguous(),
+            x_flat,
+            hc_fn,
             hc_scale,
             hc_base,
             hc_mult,
@@ -2861,9 +2861,7 @@ def mhc_combine(
 ) -> torch.Tensor:
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
     if _is_cpu:
-        return torch.ops.sgl_kernel.hc_combine_cpu(
-            x_flat.contiguous(), pre.contiguous(), hc
-        ).to(out_dtype)
+        return torch.ops.sgl_kernel.hc_combine_cpu(x_flat, pre, hc).to(out_dtype)
     assert x_flat.stride(1) == 1
     m = x_flat.shape[0]
     h = x_flat.shape[1] // hc

@@ -624,6 +624,30 @@ def register_fake_ops(tp_size: int):
     def _(x, residual, w1, w2, eps):
         return torch.empty_like(x), torch.empty_like(x)
 
+    @register_cpu_compile_fake("hc_split_sinkhorn_cpu")
+    def _(mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps):
+        lead = mixes.shape[:-1]
+        pre = mixes.new_empty((*lead, hc_mult), dtype=torch.float32)
+        post = mixes.new_empty((*lead, hc_mult), dtype=torch.float32)
+        comb = mixes.new_empty((*lead, hc_mult, hc_mult), dtype=torch.float32)
+        return pre, post, comb
+
+    @register_cpu_compile_fake("hc_mix_stats_sinkhorn_cpu")
+    def _(x_flat, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, rms_eps, eps):
+        m = x_flat.shape[0]
+        pre = x_flat.new_empty((m, hc_mult), dtype=torch.float32)
+        post = x_flat.new_empty((m, hc_mult), dtype=torch.float32)
+        comb = x_flat.new_empty((m, hc_mult, hc_mult), dtype=torch.float32)
+        return pre, post, comb
+
+    @register_cpu_compile_fake("hc_combine_cpu")
+    def _(x_flat, pre, hc):
+        return x_flat.new_empty((x_flat.shape[0], x_flat.shape[1] // hc))
+
+    @register_cpu_compile_fake("mhc_post_cpu")
+    def _(x, residual, post_mix, comb):
+        return torch.empty_like(residual)
+
     @register_cpu_compile_fake("fused_qk_gemma_rmsnorm_cpu")
     def _(q, k, q_weight, k_weight, eps, head_dim):
         return torch.empty_like(q), torch.empty_like(k)

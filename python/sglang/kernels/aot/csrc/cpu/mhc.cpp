@@ -551,13 +551,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
     int64_t hc_mult,
     int64_t sinkhorn_iters,
     double eps) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(mixes);
+  CHECK_INPUT(mixes);
+  CHECK_INPUT(hc_scale);
+  CHECK_INPUT(hc_base);
   TORCH_CHECK(mixes.dim() >= 1, "mixes must be at least 1D");
   const int64_t D = mixes.size(-1);
   const int64_t K = hc_mult;
   TORCH_CHECK(K > 0 && 2 * K + K * K == D, "Invalid mixes last dim: ", D, " for hc_mult: ", K);
   CHECK_EQ(hc_scale.numel(), 3);
   CHECK_EQ(hc_base.numel(), D);
+  CHECK_EQ(hc_scale.scalar_type(), at::kFloat);
+  CHECK_EQ(hc_base.scalar_type(), at::kFloat);
 
   auto lead_sizes = mixes.sizes().slice(0, mixes.dim() - 1).vec();
   auto pre_sizes = lead_sizes;
@@ -576,36 +580,33 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
     return std::make_tuple(pre, post, comb);
   }
 
-  at::Tensor scale_f = hc_scale.to(at::kFloat).contiguous();
-  at::Tensor base_f = hc_base.to(at::kFloat).contiguous();
-  const float* scale_ptr = scale_f.const_data_ptr<float>();
-  const float* base_ptr = base_f.const_data_ptr<float>();
+  const float* scale_ptr = hc_scale.const_data_ptr<float>();
+  const float* base_ptr = hc_base.const_data_ptr<float>();
   const float eps_f = static_cast<float>(eps);
 
   float* pre_ptr = pre.data_ptr<float>();
   float* post_ptr = post.data_ptr<float>();
   float* comb_ptr = comb.data_ptr<float>();
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kBFloat16, at::kHalf, mixes.scalar_type(), "hc_split_sinkhorn_cpu", [&] {
-        const scalar_t* mix_ptr = mixes.const_data_ptr<scalar_t>();
-        at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
-          for (int64_t m = begin; m < end; ++m) {
-            sinkhorn_row_impl(
-                mix_ptr + m * D,
-                scale_ptr[0],
-                scale_ptr[1],
-                scale_ptr[2],
-                base_ptr,
-                pre_ptr + m * K,
-                post_ptr + m * K,
-                comb_ptr + m * K * K,
-                K,
-                sinkhorn_iters,
-                eps_f);
-          }
-        });
-      });
+  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, mixes.scalar_type(), "hc_split_sinkhorn_cpu", [&] {
+    const scalar_t* mix_ptr = mixes.const_data_ptr<scalar_t>();
+    at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        sinkhorn_row_impl(
+            mix_ptr + m * D,
+            scale_ptr[0],
+            scale_ptr[1],
+            scale_ptr[2],
+            base_ptr,
+            pre_ptr + m * K,
+            post_ptr + m * K,
+            comb_ptr + m * K * K,
+            K,
+            sinkhorn_iters,
+            eps_f);
+      }
+    });
+  });
 
   return std::make_tuple(pre, post, comb);
 }
@@ -621,8 +622,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
     double eps) {
   CHECK_INPUT(x_flat);
   CHECK_INPUT(hc_fn);
+  CHECK_INPUT(hc_scale);
+  CHECK_INPUT(hc_base);
   CHECK_DIM(2, x_flat);
   CHECK_DIM(2, hc_fn);
+  CHECK_EQ(hc_fn.scalar_type(), at::kFloat);
+  CHECK_EQ(hc_scale.scalar_type(), at::kFloat);
+  CHECK_EQ(hc_base.scalar_type(), at::kFloat);
 
   const int64_t M = x_flat.size(0);
   const int64_t D = x_flat.size(1);
@@ -641,17 +647,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
     return std::make_tuple(pre, post, comb);
   }
 
-  at::Tensor fn_f = hc_fn.to(at::kFloat).contiguous();
-  at::Tensor scale_f = hc_scale.to(at::kFloat).contiguous();
-  at::Tensor base_f = hc_base.to(at::kFloat).contiguous();
-  const float* scale_ptr = scale_f.const_data_ptr<float>();
-  const float* base_ptr = base_f.const_data_ptr<float>();
+  const float* fn_ptr = hc_fn.const_data_ptr<float>();
+  const float* scale_ptr = hc_scale.const_data_ptr<float>();
+  const float* base_ptr = hc_base.const_data_ptr<float>();
 
 #if defined(CPU_CAPABILITY_AVX512)
   if (x_flat.scalar_type() == at::kBFloat16) {
     hc_mix_stats_sinkhorn_bf16_avx512(
         x_flat.const_data_ptr<at::BFloat16>(),
-        fn_f.const_data_ptr<float>(),
+        fn_ptr,
         scale_ptr[0],
         scale_ptr[1],
         scale_ptr[2],
@@ -672,13 +676,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
 
   at::Tensor x_f = x_flat.to(at::kFloat);
   at::Tensor rsqrt = at::rsqrt(x_f.square().mean(-1, true) + rms_eps);
-  at::Tensor mixes = at::mm(x_f, fn_f.t()) * rsqrt;
-  return hc_split_sinkhorn_cpu(mixes, scale_f, base_f, hc_mult, sinkhorn_iters, eps);
+  at::Tensor mixes = at::mm(x_f, hc_fn.t()) * rsqrt;
+  return hc_split_sinkhorn_cpu(mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps);
 }
 
 at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre, int64_t hc) {
   CHECK_INPUT(x_flat);
+  CHECK_INPUT(pre);
   CHECK_DIM(2, x_flat);
+  CHECK_EQ(pre.scalar_type(), at::kFloat);
   TORCH_CHECK(hc > 0 && x_flat.size(1) % hc == 0, "x_flat dim 1 must be divisible by hc");
 
   const int64_t M = x_flat.size(0);
@@ -690,27 +696,26 @@ at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre, int64
     return out;
   }
 
-  at::Tensor pre_f = pre.to(at::kFloat).contiguous();
-  if (x_flat.scalar_type() == at::kFloat) {
-    return (x_flat.view({M, hc, H}) * pre_f.view({M, hc, 1})).sum(1);
-  }
-
   AT_DISPATCH_REDUCED_FLOATING_TYPES(x_flat.scalar_type(), "hc_combine_cpu", [&] {
     hc_combine_kernel_impl<scalar_t>(
-        out.data_ptr<scalar_t>(), x_flat.const_data_ptr<scalar_t>(), pre_f.const_data_ptr<float>(), M, hc, H);
+        out.data_ptr<scalar_t>(), x_flat.const_data_ptr<scalar_t>(), pre.const_data_ptr<float>(), M, hc, H);
   });
   return out;
 }
 
 at::Tensor
 mhc_post_cpu(const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post_mix, const at::Tensor& comb) {
+  CHECK_INPUT(x);
+  CHECK_INPUT(residual);
+  CHECK_INPUT(post_mix);
+  CHECK_INPUT(comb);
   CHECK_EQ(x.scalar_type(), residual.scalar_type());
+  CHECK_EQ(post_mix.scalar_type(), at::kFloat);
+  CHECK_EQ(comb.scalar_type(), at::kFloat);
   CHECK_DIM(2, x);
-  at::Tensor x_c = x.contiguous();
-  at::Tensor res_c = residual.contiguous();
 
-  const int64_t M = x_c.size(0);
-  const int64_t H = x_c.size(1);
+  const int64_t M = x.size(0);
+  const int64_t H = x.size(1);
   at::Tensor out = at::empty_like(residual);
   if (M == 0) {
     return out;
@@ -721,23 +726,13 @@ mhc_post_cpu(const at::Tensor& x, const at::Tensor& residual, const at::Tensor& 
   CHECK_EQ(post_mix.numel(), M * K);
   CHECK_EQ(comb.numel(), M * K * K);
 
-  at::Tensor post_f = post_mix.to(at::kFloat).contiguous();
-  at::Tensor comb_f = comb.to(at::kFloat).contiguous();
-
-  if (x.scalar_type() == at::kFloat) {
-    auto res_3d = res_c.view({M, K, H});
-    auto comb_3d = comb_f.view({M, K, K});
-    auto post_3d = post_f.view({M, K, 1});
-    return (at::bmm(comb_3d.transpose(1, 2), res_3d) + post_3d * x_c.unsqueeze(1)).reshape(residual.sizes());
-  }
-
   AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "mhc_post_cpu", [&] {
     hc_post_kernel_impl<scalar_t>(
         out.data_ptr<scalar_t>(),
-        x_c.const_data_ptr<scalar_t>(),
-        res_c.const_data_ptr<scalar_t>(),
-        post_f.const_data_ptr<float>(),
-        comb_f.const_data_ptr<float>(),
+        x.const_data_ptr<scalar_t>(),
+        residual.const_data_ptr<scalar_t>(),
+        post_mix.const_data_ptr<float>(),
+        comb.const_data_ptr<float>(),
         M,
         K,
         H);

@@ -427,7 +427,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     )
     if _is_cpu and x.dtype == torch.bfloat16:
         return hc_mix_stats_sinkhorn(
-            x_flat.contiguous(),
+            x_flat,
             hc.fn,
             hc.scale,
             hc.base,
