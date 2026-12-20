@@ -9,24 +9,26 @@ of the combined tensor pins the whole concatenated buffer).
 CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
-from sglang.srt.managers import mm_schedule
+from sglang.srt.managers import mm_schedule, mm_utils
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_context, get_mm, get_parallel
+from sglang.srt.runtime_context import get_context, get_disagg, get_mm, get_parallel
 from sglang.srt.session.session_controller import SessionController
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -485,6 +487,92 @@ def test_pruned_video_is_encoded_once_per_request():
     assert outs[1][1].tolist() == [pad, pad, pad, pad, 9]
     assert outs[2][1].tolist() == [10, pad, pad, 12, 13]
     assert not mm_schedule._prefill_rows
+
+
+@pytest.mark.parametrize(
+    "order, adaptive_dispatch",
+    [
+        pytest.param(("video", "text"), False, id="trailing-text"),
+        pytest.param(("text", "video"), True, id="leading-text-adaptive"),
+        pytest.param(("video", "other"), False, id="two-videos"),
+        pytest.param(("video", "text", "other"), False, id="interleaved-text"),
+        pytest.param(("tail", "text"), False, id="later-chunk"),
+        pytest.param(
+            ("video", "text", "cached", "other"), True, id="split-precomputed"
+        ),
+    ],
+)
+def test_pruned_video_rewrites_only_its_packed_chunk(order, adaptive_dispatch):
+    """EVS used to see the whole packed batch as a single video's chunk.
+
+    Moving a placeholder across the frame separator also changes the number of
+    video rows in a chunk starting at position 4 from two to one.
+    """
+    mm_schedule.init_mm_embedding_cache(0)
+    # Text embeds to its own id. Negative rows identify individual video tokens.
+    embedding = torch.nn.Embedding.from_pretrained(torch.arange(64.0).view(-1, 1))
+    video_id = 42
+
+    def video(rows, suffix, prefix=0):
+        prompt = [1, 0, 0, 4, 0, 0, *suffix]
+        item = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(1, 2), (4, 5)],
+            feature=torch.tensor(rows, dtype=torch.float32).view(-1, 1),
+            model_specific_data={"pre_chunked_input_ids": prompt},
+        )
+        item.set_hash(-rows[0])
+        mm = MultimodalInputs(mm_items=[item], video_token_id=video_id)
+        ids = [token or item.pad_value for token in prompt]
+        expected = [1, *rows[:3], 4, rows[3], *suffix]
+        return mm, prefix, ids[prefix:], expected[prefix:]
+
+    def encode(items):
+        (item,) = items
+        return EVSEmbeddingResult(embedding=item.feature, num_tokens_per_frame=[3, 1])
+
+    precomputed = MultimodalDataItem(
+        modality=Modality.VIDEO,
+        offsets=[(1, 2)],
+        precomputed_embeddings=torch.tensor([[-9.0], [-10.0]]),
+    )
+    precomputed.set_hash(9)
+    requests = {
+        "text": (None, 0, [11, 12], [11, 12]),
+        "video": video([-1, -2, -3, -4], [7]),
+        "other": video([-5, -6, -7, -8], [8, 9]),
+        "tail": video([-1, -2, -3, -4], [7], prefix=4),
+        "cached": (
+            MultimodalInputs(mm_items=[precomputed], video_token_id=video_id),
+            0,
+            [13, *precomputed.padding_sequence(2)],
+            [13, -9, -10],
+        ),
+    }
+    mm_inputs, prefixes, chunks, expected = zip(*(requests[key] for key in order))
+    input_ids = torch.tensor([token for chunk in chunks for token in chunk])
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        contains_mm_inputs=lambda: True,
+        mm_inputs=list(mm_inputs),
+        extend_prefix_lens_cpu=list(prefixes),
+        extend_seq_lens_cpu=[len(chunk) for chunk in chunks],
+        rids=list(order),
+        spec_algorithm=None,
+        input_embeds=None,
+    )
+    with get_disagg().override(enable_adaptive_dispatch_to_encoder=adaptive_dispatch):
+        embeds = mm_utils.prepare_mm_inputs(
+            input_ids=input_ids,
+            forward_batch=batch,
+            language_model=SimpleNamespace(get_input_embeddings=lambda: embedding),
+            kwargs={},
+            data_embedding_funcs={Modality.VIDEO: encode},
+        )
+
+    expected_rows = [row for chunk in expected for row in chunk]
+    assert embeds.squeeze(-1).tolist() == expected_rows
+    assert input_ids.tolist() == [video_id if row < 0 else row for row in expected_rows]
 
 
 @pytest.mark.parametrize("path", PATHS)

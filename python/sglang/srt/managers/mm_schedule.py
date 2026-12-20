@@ -5,6 +5,7 @@ import logging
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
 import msgspec
@@ -1406,17 +1407,34 @@ def _get_chunked_prefill_embedding(
         )
         all_chunks.extend((req_info.req_idx, chunk) for chunk in chunk_slices)
 
+    # The packed batch contains only this round's extend tokens. Prefix lengths
+    # index the original prompt inside EVS, not the packed batch.
+    if full_path_requests:
+        token_starts = list(accumulate(extend_length, initial=0))
+        original_input_ids = input_ids
     for req_info in full_path_requests:
-        chunk_embedding, input_ids = _get_chunked_embedding_full(
+        start = token_starts[req_info.req_idx]
+        end = start + req_info.extend_seq_len
+        req_ids = input_ids[start:end]
+        chunk_embedding, updated_ids = _get_chunked_embedding_full(
             data_embedding_func,
             req_info.items,
             req_info.items_offset,
             req_info.extend_prefix_len,
             req_info.extend_seq_len,
-            input_ids,
+            req_ids,
             device,
             owner=req_info.owner,
         )
+        if updated_ids is not req_ids:
+            # Only EVS rewrites ids. Keep tensor identity for the offset-based
+            # mask count on other paths, and preserve earlier rewrites.
+            if start == 0 and end == len(input_ids):
+                input_ids = updated_ids
+            else:
+                if input_ids is original_input_ids:
+                    input_ids = input_ids.clone()
+                input_ids[start:end] = updated_ids
         if chunk_embedding is not None:
             all_chunks.append((req_info.req_idx, chunk_embedding))
 

@@ -219,9 +219,6 @@ def _case_split_path_mixed_precomputed():
     host_ids = torch.cat([ids for _, ids, _ in reqs])
     image_positions = torch.cat([pos[Modality.IMAGE] for _, _, pos in reqs])
     input_ids = host_ids.clone()
-    forward_batch = SimpleNamespace(
-        extend_seq_lens_cpu=[SEQ_LEN, SEQ_LEN], mm_inputs=mm_inputs_list
-    )
     embedding = _embedding()
 
     embeds, _ = mm_utils._embed_mm_inputs_with_split(
@@ -229,7 +226,6 @@ def _case_split_path_mixed_precomputed():
         extend_prefix_lens=[0, 0],
         extend_seq_lens=[SEQ_LEN, SEQ_LEN],
         input_ids=input_ids,
-        forward_batch=forward_batch,
         input_embedding=embedding,
         multimodal_model=_FakeVLM(),
     )

@@ -11,6 +11,7 @@ import sys
 from abc import abstractmethod
 from array import array
 from collections import defaultdict
+from itertools import accumulate
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -489,10 +490,7 @@ def embed_mm_inputs(
                     flatten_nested_list([item.offsets for item in mm_items])
                 )
 
-            # TODO(esarafian): when EVS prunes tokens this returns a new
-            # input_ids, so forward_batch.input_ids keeps the pad values there
-            # and per-layer embeddings still differ from HF.
-            embedding, mask, input_ids = get_embedding_and_mask(
+            embedding, mask, updated_ids = get_embedding_and_mask(
                 data_embedding_func=embedder,
                 embedding_items=items,
                 placeholder_tensor=placeholder_tensor,
@@ -503,6 +501,9 @@ def embed_mm_inputs(
                 items_offset_list=items_offsets,
                 owner_rids=owner_rids,
             )
+            if updated_ids is not input_ids:
+                # Keep the caller's buffer in sync with the EVS placeholder layout.
+                input_ids.copy_(updated_ids)
 
             if use_deepstack.get(modality, None) and embedding is not None:
                 embedding, deepstack_embedding = (
@@ -568,7 +569,6 @@ def _embed_mm_inputs_with_split(
     extend_prefix_lens: List[int],
     extend_seq_lens: List[int],
     input_ids: torch.Tensor,
-    forward_batch: ForwardBatch,
     input_embedding: nn.Embedding,
     multimodal_model: nn.Module = None,
     data_embedding_func_mapping: Dict[Modality, DataEmbeddingFunc] = None,
@@ -581,7 +581,9 @@ def _embed_mm_inputs_with_split(
     non_precomputed_req_indices = []
     for idx, mm_input in enumerate(mm_inputs_list):
         items = [item for item in mm_input.mm_items if item is not None]
-        if items and all(
+        if not items:
+            continue
+        if all(
             getattr(item, "precomputed_embeddings", None) is not None for item in items
         ):
             precomputed_req_indices.append(idx)
@@ -606,15 +608,7 @@ def _embed_mm_inputs_with_split(
             **embed_kwargs,
         )
 
-    all_seq_lens = forward_batch.extend_seq_lens_cpu
-    mm_batch_indices = [
-        i for i, mm in enumerate(forward_batch.mm_inputs) if mm is not None
-    ]
-    token_starts = []
-    cumulative = 0
-    for sl in all_seq_lens:
-        token_starts.append(cumulative)
-        cumulative += sl
+    token_starts = list(accumulate(extend_seq_lens, initial=0))
 
     vocab_size = input_embedding.num_embeddings
     input_embeds = input_embedding(input_ids.clamp(min=0, max=vocab_size - 1))
@@ -635,10 +629,8 @@ def _embed_mm_inputs_with_split(
         sub_mm_inputs = [mm_inputs_list[i] for i in group_req_indices]
         sub_prefix_lens = [extend_prefix_lens[i] for i in group_req_indices]
         sub_seq_lens = [extend_seq_lens[i] for i in group_req_indices]
-        group_batch_indices = [mm_batch_indices[i] for i in group_req_indices]
         sub_slices = [
-            input_ids[token_starts[bi] : token_starts[bi] + all_seq_lens[bi]]
-            for bi in group_batch_indices
+            input_ids[token_starts[i] : token_starts[i + 1]] for i in group_req_indices
         ]
         sub_input_ids = torch.cat(sub_slices)
 
@@ -656,8 +648,8 @@ def _embed_mm_inputs_with_split(
         )
 
         offset = 0
-        for bi in group_batch_indices:
-            req_len = all_seq_lens[bi]
+        for bi in group_req_indices:
+            req_len = extend_seq_lens[bi]
             start = token_starts[bi]
             input_embeds[start : start + req_len] = sub_embeds[
                 offset : offset + req_len
@@ -782,19 +774,14 @@ def prepare_mm_inputs(
     )
     if not hasattr(language_model, "pp_group") or language_model.pp_group.is_first_rank:
         if is_mm_extend:
+            # Keep request indices aligned with the packed input_ids. Text-only
+            # requests contribute tokens even though they have no media items.
             mm_inputs_list = [
-                mm_input for mm_input in forward_batch.mm_inputs if mm_input is not None
+                mm_input if mm_input is not None else MultimodalInputs(mm_items=[])
+                for mm_input in forward_batch.mm_inputs
             ]
-            extend_prefix_lens = [
-                prefix_len
-                for i, prefix_len in enumerate(forward_batch.extend_prefix_lens_cpu)
-                if forward_batch.mm_inputs[i] is not None
-            ]
-            extend_seq_lens = [
-                seq_len
-                for i, seq_len in enumerate(forward_batch.extend_seq_lens_cpu)
-                if forward_batch.mm_inputs[i] is not None
-            ]
+            extend_prefix_lens = forward_batch.extend_prefix_lens_cpu
+            extend_seq_lens = forward_batch.extend_seq_lens_cpu
             if feature_dtypes:
                 for mm_input, pref, seq in zip(
                     mm_inputs_list, extend_prefix_lens, extend_seq_lens
@@ -823,15 +810,7 @@ def prepare_mm_inputs(
                             )
                             item.feature = feature.to(dtype=dtype)
                         del feature
-            owner_rids = (
-                None
-                if forward_batch.rids is None
-                else [
-                    rid
-                    for i, rid in enumerate(forward_batch.rids)
-                    if forward_batch.mm_inputs[i] is not None
-                ]
-            )
+            owner_rids = forward_batch.rids
             server_args = get_server_args()
             # Makes VLM profiles directly attributable: this range includes
             # encoder/ViT execution and multimodal feature placement, while
@@ -846,7 +825,6 @@ def prepare_mm_inputs(
                             extend_prefix_lens=extend_prefix_lens,
                             extend_seq_lens=extend_seq_lens,
                             input_ids=input_ids,
-                            forward_batch=forward_batch,
                             input_embedding=embed_tokens,
                             multimodal_model=multimodal_model,
                             data_embedding_func_mapping=data_embedding_funcs,
