@@ -855,6 +855,36 @@ class ServingChatTestCase(CustomTestCase):
                 prompt = render(lima, {**oslo, "tool_call_id": call_id})
                 self.assertIn("<result>25 C</result>\n<result>2 C</result>", prompt)
 
+    def test_glimmer_tool_result_preserves_adjacent_text(self):
+        """Splitting a number across tool result parts must not insert a space."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+        self.tm.model_config.hf_config.model_type = "muse_glimmer"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        template = _compile_jinja_template(
+            "{% set body = messages[-1].content %}"
+            "{{ body if body is string else body | map(attribute='text') | join }}"
+        )
+        self.tm.tokenizer.apply_chat_template.side_effect = lambda messages, **kw: (
+            template.render(messages=messages)
+        )
+        self.tm.tokenizer.encode.side_effect = lambda text, **kw: list(text.encode())
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {
+                    "role": "tool",
+                    "name": "price",
+                    "content": [
+                        {"type": "text", "text": '{"price":12'},
+                        {"type": "text", "text": ".50}"},
+                    ],
+                }
+            ],
+        )
+        result = chat._process_messages(request, is_multimodal=False)
+        self.assertEqual(bytes(result.prompt_ids), b'{"price":12.50}')
+
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
@@ -2144,6 +2174,27 @@ class ServingChatTestCase(CustomTestCase):
                         _is_grammar_accept_string(grammar, text), expected, text
                     )
 
+    def test_muse_assistant_recipients_reach_the_template(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+        self.tm.tokenizer.apply_chat_template.return_value = "rendered"
+        self.chat.reasoning_parser = "muse"
+        messages = [
+            {"role": "user", "content": "Check delivery."},
+            {"role": "assistant", "recipient": "self", "content": "Look it up."},
+            {
+                "role": "assistant",
+                "recipient": "lookup",
+                "content": "Order 42",
+                "end_turn": False,
+            },
+            {"role": "assistant", "recipient": "commentary", "content": "Checking."},
+        ]
+        request = ChatCompletionRequest(model="x", messages=messages)
+        self.chat._apply_jinja_template(request, None, is_multimodal=False)
+        rendered = self.tm.tokenizer.apply_chat_template.call_args[0][0]
+        self.assertEqual(rendered, messages)
+
     def test_muse_template_states_the_json_format_or_the_answer_goes_unframed(self):
         """Only Muse's frame, which leaves the model to learn the format from the
         template, passes response_format to it; a template that does not read it
@@ -2214,6 +2265,39 @@ class ServingChatTestCase(CustomTestCase):
         )
         adapted, _ = self._convert_rendered_as("<assistant>", tools=[_WEATHER_TOOL])
         self.assertNotIn("structural_tag", adapted.sampling_params)
+
+    def test_muse_continuation_opens_the_answer_channel(self):
+        self.template_manager.chat_template_name = None
+        self.tm._config_overrides["reasoning_parser"] = "muse"
+        tokenizer = self.tm.tokenizer
+        # <|start|>assistant followed by the optional " to=user<|message|>".
+        prompt = [1, 200022, 140680]
+        answer = [328, 76976, 200023]
+        tokenizer.apply_chat_template.return_value = prompt
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat._prompt_text_round_trip_is_lossy = True
+        for prefix, header in (
+            ("Paris ", answer),
+            ("", answer),
+            (" to=self<|message|>Plan", []),
+        ):
+            with self.subTest(prefix=prefix):
+                tokenizer.encode.side_effect = lambda text, **_: [text] if text else []
+                request = ChatCompletionRequest(
+                    messages=[
+                        {"role": "user", "content": "Capital?"},
+                        {"role": "assistant", "content": prefix},
+                    ],
+                    continue_final_message=True,
+                )
+                result = chat._process_messages(request, is_multimodal=False)
+                self.assertEqual(
+                    result.prompt_ids, prompt + header + tokenizer.encode(prefix)
+                )
+        self.assertEqual(
+            chat._append_assistant_prefix_to_prompt_ids(prompt + answer, "Paris"),
+            prompt + answer + ["Paris"],
+        )
 
     def test_template_turn_grammar_continues_the_final_answer(self):
         """A continued final message resumes inside the answer, whose grammar

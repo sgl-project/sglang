@@ -159,10 +159,10 @@ class InklingAnswerFrame(AnswerFrame):
 # Muse Glimmer / Muse Spark Open (shared tokenizer). The generation prompt ends at
 # "<|start|>assistant"; the model writes " to=<recipient><|message|>" itself.
 _MUSE_ASSISTANT = "assistant"
+_MUSE_GENERATION_PROMPT = [MUSE_SPECIAL_TOKEN_IDS[START], 140680]
 # <|start|>assistant to=user<|message|>
 _MUSE_OPEN_ANSWER = [
-    MUSE_SPECIAL_TOKEN_IDS[START],
-    140680,
+    *_MUSE_GENERATION_PROMPT,
     328,
     76976,
     MUSE_SPECIAL_TOKEN_IDS[MESSAGE],
@@ -216,6 +216,16 @@ class MuseAnswerFrame(AnswerFrame):
         return [
             MUSE_SPECIAL_TOKEN_IDS[t] for t in (START, MESSAGE, EOM, EOT, END_OF_TEXT)
         ]
+
+    @staticmethod
+    def continued_answer_opener(input_ids: Sequence[int], prefix: str) -> List[int]:
+        """Complete the bare assistant header before appending answer text."""
+        if prefix.lstrip().startswith("to=") and MESSAGE in prefix:
+            return []  # Caller supplied the recipient.
+        size = len(_MUSE_GENERATION_PROMPT)
+        if list(input_ids[-size:]) == _MUSE_GENERATION_PROMPT:
+            return _MUSE_OPEN_ANSWER[size:]
+        return []
 
     def ends_in_open_answer_block(self, input_ids: Sequence[int]) -> bool:
         return list(input_ids[-len(_MUSE_OPEN_ANSWER) :]) == _MUSE_OPEN_ANSWER
