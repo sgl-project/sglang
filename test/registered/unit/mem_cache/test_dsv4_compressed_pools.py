@@ -235,6 +235,65 @@ class TestV41KVPoolLayouts(CustomTestCase):
             self.assertEqual(view.stride(1), bpt)
             self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
 
+    def test_direct_linker_keys_distinguish_interleaved_target_and_draft(self):
+        """Equal-sized V4.1 pages place their scales at different byte offsets."""
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_deepseek_v4_device_pool_group,
+        )
+
+        split, interleaved = (
+            self.make_pool([0], [], layout)
+            for layout in (KVLayout.V41, KVLayout.V41_NEW)
+        )
+
+        def swa(target, draft):
+            group = _build_deepseek_v4_device_pool_group(target, PAGE_SIZE, (draft,))
+            return group.entry_map[PoolName.SWA]
+
+        original = swa(split, split)
+        for changed in (swa(interleaved, split), swa(split, interleaved)):
+            self.assertEqual(
+                [b.shape for b in original.kv_buffer],
+                [b.shape for b in changed.kv_buffer],
+            )
+            self.assertNotEqual(original.key_tag, changed.key_tag)
+
+    def test_direct_linker_keys_keep_native_index_layout(self):
+        """Folding index pages into one KV row hides the scale boundaries."""
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_deepseek_v4_device_pool_group,
+        )
+
+        def entries(slots, split=False, page8=False):
+            module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
+            with (
+                patch(f"{module}.DSV41_INDEX_PAGE_SIZE", slots),
+                patch(f"{module}._is_hip", split),
+            ):
+                pool = self.make_pool([0, 2, 2, 1, 1, 2], [1, 3, 5], KVLayout.V41)
+                pool.index_pools[1].index_k_page8 = page8
+                return _build_deepseek_v4_device_pool_group(pool, PAGE_SIZE).entry_map
+
+        def check(original, changed, names):
+            for name in names:
+                with self.subTest(pool=name):
+                    self.assertEqual(
+                        [b.shape[1:] for b in original[name].kv_buffer],
+                        [b.shape[1:] for b in changed[name].kv_buffer],
+                    )
+                    self.assertNotEqual(original[name].key_tag, changed[name].key_tag)
+
+        c1 = PoolName.DEEPSEEK_V4_C1_INDEXER
+        c2 = PoolName.DEEPSEEK_V4_C2_INDEXER
+        original = entries(64)
+        self.assertEqual(original[c1].key_tag, entries(64)[c1].key_tag)
+        check(original, entries(128), (c1, c2))
+        check(
+            entries(64, split=True),
+            entries(64, split=True, page8=True),
+            (c1, PoolName.DEEPSEEK_V4_C1_INDEXER_SCALE),
+        )
+
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(
             [128, 4, 0, 4, 128],
