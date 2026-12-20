@@ -117,6 +117,8 @@ from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAda
 from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
+    _build_video_config,
+    _extract_max_dynamic_patch,
     _incomplete_tool_call_indices,
     _InlineThinkSplitter,
 )
@@ -1207,6 +1209,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             **logprob_kwargs,
             image_data=processed_messages.image_data if processed_messages else None,
             video_data=processed_messages.video_data if processed_messages else None,
+            video_config=(
+                processed_messages.video_config if processed_messages else None
+            ),
+            video_max_dynamic_patch=(
+                processed_messages.video_max_dynamic_patch
+                if processed_messages
+                else None
+            ),
             audio_data=processed_messages.audio_data if processed_messages else None,
             modalities=processed_messages.modalities if processed_messages else None,
             sampling_params=sampling_params,
@@ -1332,6 +1342,13 @@ class OpenAIServingResponses(OpenAIServingChat):
         if self.uses_qwen4_thinking_kwargs:
             request._enable_thinking_from_effort = False
             request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
+
+        if processed_messages.video_data:
+            # Keep the same per-request video settings as Chat after rendering.
+            processed_messages.video_config = _build_video_config(chat_request)
+            _, processed_messages.video_max_dynamic_patch = _extract_max_dynamic_patch(
+                chat_request
+            )
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]

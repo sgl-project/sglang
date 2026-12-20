@@ -2750,6 +2750,8 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    video_config: Optional[Dict[str, Any]] = None
+    video_max_dynamic_patch: Optional[int] = None
 
 
 class ToolCallProcessingResult(NamedTuple):

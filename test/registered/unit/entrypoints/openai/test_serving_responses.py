@@ -1579,6 +1579,47 @@ async def create_response_result(serving, request):
     return result
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_input_video_preserves_processor_settings(response_serving, stream):
+    serving = response_serving()
+    manager = serving.tokenizer_manager
+    manager.model_config.is_multimodal = True
+    serving.template_manager.jinja_template_content_format = "openai"
+    manager.tokenizer.decode.return_value = "Compare the clips"
+    first, second = "data:video/mp4;base64,AAAA", "data:video/mp4;base64,BBBB"
+
+    def video(uri, limit):
+        return {
+            "type": "input_video",
+            "video_url": {"url": uri, "max_dynamic_patch": limit},
+        }
+
+    request = ResponsesRequest(
+        model="x",
+        store=False,
+        stream=stream,
+        input=[
+            {
+                "type": "function_call_output",
+                "call_id": "a",
+                "output": [video(first, 2)],
+            },
+            {
+                "role": "user",
+                "content": [
+                    video(second, 5),
+                    {"type": "input_text", "text": "Compare the clips"},
+                ],
+            },
+        ],
+    )
+    asyncio.run(create_response_result(serving, request))
+    adapted = manager.generate_request.call_args.args[0]
+    assert [item.url for item in adapted.video_data] == [first, second]
+    assert adapted.video_config == {"_question": "Compare the clips"}
+    assert adapted.video_max_dynamic_patch == 2
+
+
 def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
     assert response.status_code == status
     assert meteorjson.loads(response.body) == {
