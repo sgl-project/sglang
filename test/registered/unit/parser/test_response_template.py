@@ -376,6 +376,20 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
                 )
 
 
+def _template_parser(template):
+    return FunctionCallParser(
+        tools=[_tool()],
+        tool_call_parser="response_template",
+        tokenizer=SimpleNamespace(response_template=template),
+    )
+
+
+def _assistant_detector(template):
+    return ResponseTemplateToolDetector(
+        response_template=template, prefix="<assistant>"
+    )
+
+
 class TestResponseTemplateAdapters(CustomTestCase):
     def test_reasoning_close_pattern_exposes_consumed_and_lookahead_markers(self):
         """Qwen3.6-27B consumes </think> but gives <tool_call> to the tool parser."""
@@ -715,10 +729,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             '{"name":"get_forecast","arguments":{"days":"3"}},'
             '{"name":"lookup","arguments":{"code":"123"}}]</calls>'
         )
-        detector = ResponseTemplateToolDetector(
-            response_template=template,
-            prefix="<assistant>",
-        )
+        detector = _assistant_detector(template)
 
         parsed = detector.detect_and_parse(text, tools)
 
@@ -732,10 +743,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             ],
         )
 
-        streaming = ResponseTemplateToolDetector(
-            response_template=template,
-            prefix="<assistant>",
-        )
+        streaming = _assistant_detector(template)
         opened = streaming.parse_streaming_increment(opener, tools)
         closed = streaming.parse_streaming_increment(
             text.removeprefix(opener),
@@ -768,14 +776,10 @@ class TestResponseTemplateAdapters(CustomTestCase):
             (2, "get_weather", {"location": "Rome"}),
         ]
 
-        parsed = ResponseTemplateToolDetector(
-            response_template=TRANSFORM_EACH_RESPONSE_TEMPLATE,
-            prefix="<assistant>",
-        ).detect_and_parse(text, tools)
-        streaming = ResponseTemplateToolDetector(
-            response_template=TRANSFORM_EACH_RESPONSE_TEMPLATE,
-            prefix="<assistant>",
+        parsed = _assistant_detector(TRANSFORM_EACH_RESPONSE_TEMPLATE).detect_and_parse(
+            text, tools
         )
+        streaming = _assistant_detector(TRANSFORM_EACH_RESPONSE_TEMPLATE)
         streamed = streaming.parse_streaming_increment(text, tools).calls
         streamed += streaming.finish(tools).calls
 
@@ -829,18 +833,14 @@ class TestResponseTemplateAdapters(CustomTestCase):
         )
 
         def streamed(chunk_size):
-            detector = ResponseTemplateToolDetector(
-                response_template=template, prefix="<assistant>"
-            )
+            detector = _assistant_detector(template)
             calls = []
             for start in range(0, len(text), chunk_size):
                 chunk = text[start : start + chunk_size]
                 calls += detector.parse_streaming_increment(chunk, tools).calls
             return calls + detector.finish(tools).calls
 
-        parsed = ResponseTemplateToolDetector(
-            response_template=template, prefix="<assistant>"
-        ).detect_and_parse(text, tools)
+        parsed = _assistant_detector(template).detect_and_parse(text, tools)
         for mode, calls in (
             ("non-streaming", parsed.calls),
             ("whole output", streamed(len(text))),
@@ -985,10 +985,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 },
             },
         }
-        detector = ResponseTemplateToolDetector(
-            response_template=template,
-            prefix="<assistant>",
-        )
+        detector = _assistant_detector(template)
 
         opened = detector.parse_streaming_increment("<call>", [_tool()])
         closed = detector.parse_streaming_increment(
@@ -1040,11 +1037,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
 
     def test_call_without_closer_is_dropped(self):
         def parse(template, text):
-            parser = FunctionCallParser(
-                tools=[_tool()],
-                tool_call_parser="response_template",
-                tokenizer=SimpleNamespace(response_template=template),
-            )
+            parser = _template_parser(template)
             return parser.parse_non_stream("hello" + text)
 
         text, calls = parse(XML_TOOL_TEMPLATE, XML_CALL_WITHOUT_CLOSER + "<|call|>")
@@ -1063,11 +1056,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         template = copy.deepcopy(XML_TOOL_TEMPLATE)
         del template["fields"]["tool_calls"]["close"]
         template["fields"]["tool_calls"]["close_pattern"] = r"(?=<end>)"
-        parser = FunctionCallParser(
-            tools=[_tool()],
-            tool_call_parser="response_template",
-            tokenizer=SimpleNamespace(response_template=template),
-        )
+        parser = _template_parser(template)
 
         text, calls = parser.parse_non_stream(
             "hello<call:get_weather><arg:location>Paris</arg><end>"
@@ -1085,11 +1074,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         text = "hello<call:get_weather><arg:location>Paris</arg>"
 
         def new_parser():
-            return FunctionCallParser(
-                tools=[_tool()],
-                tool_call_parser="response_template",
-                tokenizer=SimpleNamespace(response_template=template),
-            )
+            return _template_parser(template)
 
         normal_text, calls = new_parser().parse_non_stream(text)
         self.assertEqual(normal_text, "hello")
@@ -1121,11 +1106,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             ),
         ):
             with self.subTest(template=template["start_anchor"]):
-                parser = FunctionCallParser(
-                    tools=[_tool()],
-                    tool_call_parser="response_template",
-                    tokenizer=SimpleNamespace(response_template=template),
-                )
+                parser = _template_parser(template)
 
                 parser.parse_stream_chunk(first_call)
                 streamed_text, streamed_calls = parser.parse_stream_chunk(cut_call)

@@ -4,7 +4,7 @@ import dataclasses
 import functools
 import math
 from functools import lru_cache, partial
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple, Type
 
 import torch
 import torch.nn as nn
@@ -94,6 +94,7 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_gather,
 )
 from sglang.srt.distributed import utils as dist_utils
+from sglang.srt.layers.activation import QuickGELU
 from sglang.srt.layers.attention.vision_utils import (
     sdpa_packed_segments,
 )
@@ -1435,6 +1436,26 @@ class VisionIntelXPUAttention(nn.Module):
         return output
 
 
+# sgl-kernel-xpu non-paged prefill head dims, per arch (flash_attentionXe20/Xe35.cpp).
+_XPU_VISION_ATTN_HEAD_DIMS_XE2 = frozenset({64, 72, 80, 96, 128, 192, 256, 512})
+_XPU_VISION_ATTN_HEAD_DIMS_XE3P = frozenset({64, 72, 96, 128})
+
+
+@lru_cache(maxsize=1)
+def _xpu_vision_attn_head_dims() -> frozenset:
+    try:
+        from sgl_kernel.utils import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return _XPU_VISION_ATTN_HEAD_DIMS_XE2
+        if is_xe3_arch():
+            return _XPU_VISION_ATTN_HEAD_DIMS_XE3P
+    except Exception:
+        pass
+    # Unknown arch: only head dims every XPU backend supports.
+    return _XPU_VISION_ATTN_HEAD_DIMS_XE2 & _XPU_VISION_ATTN_HEAD_DIMS_XE3P
+
+
 QKV_BACKEND_IMPL = {
     "triton_attn": VisionTritonAttention,
     "sdpa": VisionSdpaAttention,
@@ -1477,7 +1498,9 @@ def _rotate_in_float(
     return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
 
 
-def _default_backend(passed_backend: Optional[str]) -> str:
+def _default_backend(
+    passed_backend: Optional[str], head_size: Optional[int] = None
+) -> str:
     """The constructor's backend, else the platform default:
 
     - CUDA (Hopper SM90): "fa3"
@@ -1507,8 +1530,54 @@ def _default_backend(passed_backend: Optional[str]) -> str:
     if _is_cpu and _is_cpu_amx_available:
         return "amx_attn"
     if _is_xpu:
+        if head_size is not None and head_size not in _xpu_vision_attn_head_dims():
+            return "sdpa"
         return "xpu_attn"
     return "sdpa"
+
+
+def can_measure_vision_backends(
+    *,
+    dp_warms_all_ranks: bool = False,
+    always_dp_sharded: bool = False,
+    use_sink: bool = False,
+    window_size: Tuple[int, int] = (-1, -1),
+    same_q_kv_heads: bool = True,
+) -> bool:
+    """Whether `auto` may time other kernels for a vision layer, rather than
+    resolve to the platform default."""
+    exec_published = get_context().is_config_namespace_published("exec")
+    deterministic = (
+        exec_published and get_exec().deterministic.enable_deterministic_inference
+    )
+    rl_on_policy = (
+        exec_published and get_exec().deterministic.rl_on_policy_target is not None
+    )
+    parallel = get_parallel()
+    dp_sharded = always_dp_sharded or (
+        get_context().is_config_namespace_published("mm")
+        and get_mm().mm_enable_dp_encoder
+    )
+    return (
+        is_cuda()
+        # ViT CUDA graph runners prepare metadata for one named backend
+        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        # A warmup image may reach only one DP rank (or, for towers without
+        # per-rank startup warmup, only one DP scheduler). Never start a timing
+        # sweep on another rank during the first live request.
+        and not (
+            not dp_warms_all_ranks
+            and (
+                (dp_sharded and parallel.attn_tp_size > 1)
+                or (always_dp_sharded and parallel.num_dp_ranks > 1)
+            )
+        )
+        and not deterministic
+        and not rl_on_policy
+        and not use_sink
+        and tuple(window_size) == (-1, -1)
+        and same_q_kv_heads
+    )
 
 
 class VisionAttentionBackend(nn.Module):
@@ -1659,7 +1728,9 @@ class VisionAttention(nn.Module):
                 )
         else:
             _passed_backend = qkv_backend
-            qkv_backend = self._determine_attention_backend(_passed_backend)
+            qkv_backend = self._determine_attention_backend(
+                _passed_backend, head_size=self.head_size
+            )
             if _passed_backend is None and get_mm().mm_attention_backend is None:
                 print_info_once(
                     f"Multimodal attention backend not set. Use {qkv_backend}."
@@ -1672,7 +1743,7 @@ class VisionAttention(nn.Module):
                     or get_mm().mm_attention_backend is None
                 )
             ):
-                incumbent = _default_backend(_passed_backend)
+                incumbent = _default_backend(_passed_backend, self.head_size)
                 qkv_backend = (
                     "auto"
                     if self._can_measure_backends(
@@ -1835,33 +1906,19 @@ class VisionAttention(nn.Module):
     def _can_measure_backends(
         self, *, use_sink: bool, window_size: Tuple[int, int]
     ) -> bool:
-        """Whether `auto` may time other kernels for this layer, rather than
-        resolve to the platform default."""
-        deterministic = (
-            get_context().is_config_namespace_published("exec")
-            and get_exec().deterministic.enable_deterministic_inference
-        )
-        return (
-            is_cuda()
-            # ViT CUDA graph runners prepare metadata for one named backend
-            and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-            # A warmup image may reach only one DP rank. Never start a timing
-            # sweep on another rank during the first live request.
-            and not (
-                not self._dp_warms_all_ranks
-                and get_context().is_config_namespace_published("mm")
-                and get_mm().mm_enable_dp_encoder
-                and get_parallel().attn_tp_size > 1
-            )
-            and not deterministic
-            and not self._uses_rl_on_policy_target()
-            and not use_sink
-            and tuple(window_size) == (-1, -1)
-            and self.num_attention_kv_heads_per_partition
-            == self.num_attention_heads_per_partition
+        return can_measure_vision_backends(
+            dp_warms_all_ranks=self._dp_warms_all_ranks,
+            use_sink=use_sink,
+            window_size=window_size,
+            same_q_kv_heads=(
+                self.num_attention_kv_heads_per_partition
+                == self.num_attention_heads_per_partition
+            ),
         )
 
-    def _determine_attention_backend(self, passed_backend: Optional[str]) -> str:
+    def _determine_attention_backend(
+        self, passed_backend: Optional[str], head_size: Optional[int] = None
+    ) -> str:
         """Decide the multimodal attention backend string.
 
         Priority: server args override > constructor arg > platform default
@@ -1878,7 +1935,7 @@ class VisionAttention(nn.Module):
         if override_backend is not None:
             backend = override_backend
         else:
-            backend = _default_backend(passed_backend)
+            backend = _default_backend(passed_backend, head_size)
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 
@@ -2235,3 +2292,74 @@ class VisionAttention(nn.Module):
         else:
             output, _ = self.proj(output.reshape(bsz, s, -1))
         return output
+
+
+class VisionEncoderMLP(nn.Module):
+    def __init__(
+        self,
+        in_features: int,
+        hidden_features: int = None,
+        act_layer: Type[nn.Module] = QuickGELU,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        super().__init__()
+        self.fc1 = ColumnParallelLinear(
+            in_features,
+            hidden_features,
+            quant_config=quant_config,
+            prefix=add_prefix("fc1", prefix),
+        )
+        self.act = act_layer()
+        self.fc2 = RowParallelLinear(
+            hidden_features,
+            in_features,
+            quant_config=quant_config,
+            prefix=add_prefix("fc2", prefix),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_parallel, _ = self.fc1(x)
+        x_parallel = self.act(x_parallel)
+        x, _ = self.fc2(x_parallel)
+        return x
+
+
+class VisionEncoderBlockBase(nn.Module):
+    """Pre-norm vision block with a model-specific rotary attention forward."""
+
+    mlp_cls = VisionEncoderMLP
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        mlp_ratio: float,
+        act_layer: Type[nn.Module] = QuickGELU,
+        norm_layer: Type[nn.Module] = None,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        if norm_layer is None:
+            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+        self.norm1 = norm_layer(dim)
+        self.norm2 = norm_layer(dim)
+        mlp_hidden_dim = int(dim * mlp_ratio)
+
+        self.attn = VisionAttention(
+            embed_dim=dim,
+            num_heads=num_heads,
+            projection_size=dim,
+            use_qkv_parallel=True,
+            flatten_batch=True,
+            quant_config=quant_config,
+            prefix=add_prefix("attn", prefix),
+        )
+        self.mlp = self.mlp_cls(
+            dim,
+            mlp_hidden_dim,
+            act_layer=act_layer,
+            quant_config=quant_config,
+            prefix=add_prefix("mlp", prefix),
+        )

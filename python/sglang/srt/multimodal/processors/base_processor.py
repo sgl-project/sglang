@@ -284,6 +284,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
     # when artifact retention is disabled.
     uses_media_artifacts_without_cache = False
+    # Modality -> placeholder text inserted where a 'string'-format chat template
+    # would drop media parts; None keeps the text-only flattening.
+    string_content_media_placeholders: Optional[Dict[str, str]] = None
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
@@ -318,6 +321,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             ),
             mm_io_worker_num=get_mm().mm_io_worker_num
             or int(os.environ.get("SGLANG_IO_WORKERS", 0)),
+            mm_decode_slots=get_mm().mm_decode_slots,
             allowed_media_domains=get_mm().allowed_media_domains,
             media_url_max_file_size_mb=get_mm().media_url_max_file_size_mb,
             media_url_timeout=get_mm().media_url_timeout,
@@ -775,6 +779,22 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             apply_npu_image_preprocess_patches(processor)
         return device
 
+    def _processor_call_device(self, processor, has_videos: bool) -> Optional[str]:
+        device = None
+        if (
+            hasattr(processor, "image_processor")
+            and isinstance(processor.image_processor, BaseImageProcessor)
+            and not self.disable_fast_image_processor
+        ):
+            device = self._fast_image_processor_device(processor)
+        # Long-video preprocessing stays on CPU to avoid competing with scheduler GPU pools.
+        if has_videos and self.video_preprocessing_device is not None:
+            device = self.video_preprocessing_device
+        return device
+
+    def _video_processor_device(self) -> Optional[str]:
+        return self._processor_call_device(self._processor, True)
+
     def process_mm_data(
         self,
         input_text,
@@ -823,21 +843,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if self.audio_config:
                 kwargs.setdefault("audio_kwargs", {}).update(self.audio_config)
 
-        processor_device = None
-        if (
-            hasattr(processor, "image_processor")
-            and isinstance(processor.image_processor, BaseImageProcessor)
-            and not self.disable_fast_image_processor
-        ):
-            processor_device = self._fast_image_processor_device(processor)
-            if processor_device is not None:
-                kwargs["device"] = processor_device
-
-        # Long-video preprocessing stays on CPU to avoid competing with scheduler GPU pools.
-        if videos and self.video_preprocessing_device is not None:
-            kwargs["device"] = self.video_preprocessing_device
-            # The CUDA pool follows the device the call runs on.
-            processor_device = self.video_preprocessing_device
+        # The CUDA pool follows the device the call runs on.
+        processor_device = self._processor_call_device(processor, bool(videos))
+        if processor_device is not None:
+            kwargs["device"] = processor_device
 
         if self._prompt_starts_with_added_bos(
             tokenizer=tokenizer, input_text=input_text
@@ -1761,3 +1770,41 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             *(base_output.audios or []),
         ]
         return bool(items) and all(cls._is_preprocessed_input(item) for item in items)
+
+
+def _init_audio_tokens(
+    processor,
+    hf_processor,
+    *,
+    start_token: str = "<|audio_bos|>",
+    audio_token: str = "<|AUDIO|>",
+    end_token: str = "<|audio_eos|>",
+    token_regex: str = r"<\|audio_bos\|>(?:<\|AUDIO\|>)+<\|audio_eos\|>",
+) -> None:
+    processor.AUDIO_TOKEN = start_token + audio_token + end_token
+    processor.AUDIO_TOKEN_REGEX = re.compile(token_regex)
+    tokenizer = processor._processor.tokenizer
+    processor.audio_start_id = tokenizer.convert_tokens_to_ids(start_token)
+    processor.audio_token_id = tokenizer.convert_tokens_to_ids(audio_token)
+    processor.audio_end_id = tokenizer.convert_tokens_to_ids(end_token)
+    processor.mm_tokens = MultimodalSpecialTokens(
+        audio_token=processor.AUDIO_TOKEN,
+        audio_token_regex=processor.AUDIO_TOKEN_REGEX,
+        audio_token_id=processor.audio_token_id,
+    ).build(hf_processor)
+
+
+class AudioTranscriptionMixin:
+    def _build_transcription_prompt(self, input_text) -> str:
+        """Render one audio span when /v1/audio/transcriptions supplies no prompt."""
+        if isinstance(input_text, list):
+            input_text = (
+                self._processor.tokenizer.decode(input_text) if input_text else ""
+            )
+        if input_text and input_text.strip():
+            return input_text
+        return self._processor.apply_chat_template(
+            self._TRANSCRIPTION_CONVERSATION,
+            add_generation_prompt=True,
+            tokenize=False,
+        )
