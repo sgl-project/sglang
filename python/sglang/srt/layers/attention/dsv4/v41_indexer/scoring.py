@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    VerifyWorkspace,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
     flat_selection_slots,
@@ -593,6 +594,7 @@ def decode_scores(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
+    workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
@@ -634,6 +636,7 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
+            workspace=workspace,
             rows_per_request=(
                 metadata.rows_per_request
                 if inputs.is_verify
