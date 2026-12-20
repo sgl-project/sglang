@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import torch
 from prometheus_client import CollectorRegistry, Counter, Histogram
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -40,7 +41,25 @@ NAMES = (
     "sglang:kv_cache_page_idle_before_evict_seconds",
     "sglang:kv_cache_page_reuse_gap_seconds",
 )
-BOUNDS = (0.001, 0.01, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600, float("inf"))
+BOUNDS = (
+    0.001,
+    0.01,
+    0.1,
+    0.5,
+    1,
+    5,
+    10,
+    30,
+    60,
+    120,
+    300,
+    600,
+    1800,
+    3600,
+    7200,
+    14400,
+    float("inf"),
+)
 
 
 def isolated_collector(registry):
@@ -99,12 +118,28 @@ class TestPageMetrics(CustomTestCase):
                 ).resolve_once()
 
     def test_histogram_boundaries_and_label_cardinality(self):
+        with envs.SGLANG_BUCKET_KV_CACHE_PAGE_DURATION.override(None):
+            self._check_page_histograms(BOUNDS)
+
+    def test_page_bucket_override_replaces_defaults_for_all_histograms(self):
+        setting = envs.SGLANG_BUCKET_KV_CACHE_PAGE_DURATION
+        with setting.override(""):
+            with setting.override("0.5, 900, 5400, 28800"):
+                self._check_page_histograms((0.5, 900, 5400, 28800, float("inf")))
+            self._check_page_histograms(BOUNDS)
+
+    def _check_page_histograms(self, bounds):
         registry = CollectorRegistry()
         labels = {"cache_type": "UnifiedRadixCache", "tenant": "test"}
         collector = isolated_collector(registry)(labels=labels)
         self.assertTrue(set(NAMES).isdisjoint(m.name for m in registry.collect()))
         collector.enable_page_metrics()
-        values = ([0.001, 601], [0, 1], [0.01, 0.25, 60])
+        long_durations = [1800, 3600, 7200, 14400, 14401]
+        values = (
+            [0.001, 601, *long_durations],
+            [0, 1, *long_durations],
+            [0.01, 0.25, 60, *long_durations],
+        )
         collector.observe_page_metrics(*values)
         families = {m.name: m for m in registry.collect()}
         for name, observations in zip(NAMES, values):
@@ -116,7 +151,7 @@ class TestPageMetrics(CustomTestCase):
                     buckets[float(dimensions.pop("le"))] = sample.value
                 self.assertEqual(dimensions, labels)
             self.assertEqual(
-                buckets, {b: sum(x <= b for x in observations) for b in BOUNDS}
+                buckets, {b: sum(x <= b for x in observations) for b in bounds}
             )
             self.assertEqual(
                 registry.get_sample_value(name + "_count", labels), len(observations)
