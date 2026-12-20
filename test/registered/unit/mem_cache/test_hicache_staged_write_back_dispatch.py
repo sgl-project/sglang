@@ -27,7 +27,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
@@ -409,6 +411,100 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             ],
             [0, 1],
         )
+
+    def _ascend_pool(self, layout, *, page_aligned_only=False):
+        with (
+            host_memory_budget_scope(1024),
+            mock.patch(f"{MEMORY_POOL_HOST_MODULE}._is_npu", True),
+        ):
+            return DeepSeekV4PagedHostPool(
+                pool_name="test",
+                device_buffers=[
+                    torch.empty(4, slots, 1, 2 // slots, dtype=torch.uint8)
+                    for slots in (2, 1, 2)
+                ],
+                item_bytes=2,
+                num_host_pages=2,
+                slot_page_size=4,
+                layout=layout,
+                pin_memory=False,
+                page_aligned_only=page_aligned_only,
+            )
+
+    def test_ascend_h2d_partial_pages_keep_token_indices(self):
+        host, device = _indices(1, 3), _indices(5, 7)
+        load = self._ascend_pool("layer_first").make_host_to_device_layer_loader()
+        with mock.patch(f"{MEMORY_POOL_HOST_MODULE}.transfer_cache_dsv4_mla") as copy:
+            load(None, host, device, 0, "kernel_ascend")
+        torch.testing.assert_close(copy.call_args.kwargs["src_indices"], host)
+        torch.testing.assert_close(copy.call_args.kwargs["dst_indices"], device)
+
+        pages = self._ascend_pool("layer_first", page_aligned_only=True)
+        with self.assertRaisesRegex(ValueError, "expects page-aligned indices"):
+            pages.make_host_to_device_layer_loader()(
+                None, host, device, 0, "kernel_ascend"
+            )
+
+    def test_ascend_h2d_reuses_page_slots_only_within_one_transfer(self):
+        """Layers can share slots only for the same page width and physical rows."""
+        for layout, op in (
+            ("layer_first", "transfer_kv_per_layer_kv_split"),
+            ("page_first", "transfer_kv_per_layer_kv_split_pf_lf"),
+        ):
+            with self.subTest(layout=layout):
+                self._check_ascend_h2d_reuse(layout, op)
+
+    def _check_ascend_h2d_reuse(self, layout, op):
+        pool = self._ascend_pool(layout)
+        offset = 8
+        first = L2Transfer(
+            pool,
+            None,
+            _indices(0, 4),
+            _indices(0, 4),
+            device_translate=lambda i: i + offset,
+        )
+        second = L2Transfer(pool, None, _indices(4, 8), _indices(12, 16))
+        with (
+            mock.patch.object(transfer_module, "device_module", _FakeDeviceModule),
+            mock.patch(f"{MEMORY_POOL_HOST_MODULE}.{op}", create=True) as copy,
+        ):
+            engine = L2TransferEngine("kernel_ascend")
+            engine.submit_host_to_device([first, second], transfer_layer_id_max=3)
+            # The same virtual page moves before the next submission.
+            offset = 4
+            engine.submit_host_to_device([first], transfer_layer_id_max=1)
+
+        calls = [call.kwargs for call in copy.call_args_list]
+        self.assertEqual(
+            [(c["host_indices"].tolist(), c["device_indices"].tolist()) for c in calls],
+            [
+                ([0, 1], [4, 5]),
+                ([2, 3], [6, 7]),
+                ([0], [2]),
+                ([1], [3]),
+                ([0, 1], [4, 5]),
+                ([2, 3], [6, 7]),
+                ([0, 1], [2, 3]),
+            ],
+        )
+        for key in ("host_indices", "device_indices"):
+            self.assertIs(calls[0][key], calls[4][key])
+            self.assertIs(calls[1][key], calls[5][key])
+        # Views follow the layer, independent of the transfer's physical rows.
+        for layer, call in enumerate(calls[:6:2]):
+            host = (
+                pool.kv_buffer[layer]
+                if layout == "layer_first"
+                else pool.kv_buffer[:, layer]
+            )
+            self.assertEqual(call["host_k"].data_ptr(), host.data_ptr())
+            self.assertEqual(
+                call["device_k"].data_ptr(), pool.device_buffers[layer].data_ptr()
+            )
+        for key in ("host_k", "device_k", "host_v", "device_v"):
+            self.assertIs(calls[0][key], calls[1][key])
+            self.assertIs(calls[0][key], calls[6][key])
 
     def test_packed_draft_load_is_flattened_into_l2_transfers(self):
         host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
