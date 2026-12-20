@@ -6,6 +6,9 @@ from __future__ import annotations
 import functools
 import inspect
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import torch
@@ -18,6 +21,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     trailing_padding_used_len,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 # FlashInfer Blackwell CuTe-DSL FMHA supports standard power-of-two / 192 head dims.
 _SUPPORTED_HEAD_SIZES = [64, 128, 192, 256]
@@ -28,6 +34,48 @@ _SUPPORTED_HEAD_SIZES = [64, 128, 192, 256]
 _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS = 4
 _SM100_FLASHINFER_CUTE_DSL_MIN_SEQ_LEN = 1024
 _SM100_FLASHINFER_CUTE_DSL_HEAD_DIM = 128
+
+# Active sequential head counts while dispatching Ulysses head-group slices so
+# every group selects the same kernel as the sequential call even when an
+# explicit group count splits heads below _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS.
+_PIPELINE_ROUTING_HEADS: ContextVar[tuple[int, int] | None] = ContextVar(
+    "flashinfer_cute_dsl_pipeline_routing_heads", default=None
+)
+
+
+@contextmanager
+def pipeline_head_group_routing(num_heads: int, num_kv_heads: int) -> Iterator[None]:
+    """Keep head-group splits on the sequential call's kernel choice."""
+    token = _PIPELINE_ROUTING_HEADS.set((num_heads, num_kv_heads))
+    try:
+        yield
+    finally:
+        _PIPELINE_ROUTING_HEADS.reset(token)
+
+
+def effective_routing_heads(num_heads: int, num_kv_heads: int) -> tuple[int, int]:
+    override = _PIPELINE_ROUTING_HEADS.get()
+    return (num_heads, num_kv_heads) if override is None else override
+
+
+def is_cuda_graph_capture_active() -> bool:
+    """Whether breakable CUDA graph warmup/capture or CUDA stream capture is active.
+
+    ``_WrapperPool`` uses non-graph ragged wrappers recycled by LRU eviction and
+    LRU-cached indptr buffers. Keeping captured attention segments and their
+    warmup on cuDNN SDPA prevents later eager resolutions from evicting or
+    replanning buffers referenced by a captured graph. Eager BCG replay breaks
+    run outside ``enable_breakable_cuda_graph()`` and stream capture, so they
+    continue to use FlashInfer cute-dsl.
+    """
+    if is_in_breakable_cuda_graph():
+        return True
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        return False
 
 
 def prefers_flashinfer_cute_dsl_on_sm100(
@@ -481,6 +529,42 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             )
         return self._cudnn_fallback
 
+    def _should_fallback_to_cudnn_for_shape(
+        self,
+        *,
+        sq: int,
+        skv: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        dtype: torch.dtype,
+        device_type: str,
+        use_routing_override: bool = True,
+    ) -> bool:
+        if device_type != "cuda":
+            return False
+        if is_cuda_graph_capture_active():
+            return True
+        if not self.enforce_sm100_guards:
+            return False
+        eff_heads, eff_kv_heads = (
+            effective_routing_heads(num_heads, num_kv_heads)
+            if use_routing_override
+            else (num_heads, num_kv_heads)
+        )
+        return not prefers_flashinfer_cute_dsl_on_sm100(
+            sq=sq,
+            skv=skv,
+            num_heads=eff_heads,
+            num_kv_heads=eff_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            dtype=dtype,
+            device_type=device_type,
+            causal=self.causal,
+        )
+
     def _should_fallback_to_cudnn(
         self,
         query: torch.Tensor,
@@ -492,9 +576,7 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         num_heads: int,
         num_kv_heads: int,
     ) -> bool:
-        if not self.enforce_sm100_guards or query.device.type != "cuda":
-            return False
-        return not prefers_flashinfer_cute_dsl_on_sm100(
+        return self._should_fallback_to_cudnn_for_shape(
             sq=sq,
             skv=skv,
             num_heads=num_heads,
@@ -503,8 +585,41 @@ class FlashInferCuteDSLImpl(AttentionImpl):
             value_head_dim=value.shape[-1],
             dtype=query.dtype,
             device_type=query.device.type,
-            causal=self.causal,
         )
+
+    def pipeline_routing_decision(
+        self,
+        *,
+        batch: int,
+        sq: int,
+        skv: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[str, int]:
+        """Return ``(effective_route, min_group_heads)`` for Ulysses pipelining."""
+        del batch
+        if self._should_fallback_to_cudnn_for_shape(
+            sq=sq,
+            skv=skv,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            dtype=dtype,
+            device_type=device.type,
+            use_routing_override=False,
+        ):
+            return ("cudnn", 1)
+        min_heads = (
+            _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS
+            if self.enforce_sm100_guards and device.type == "cuda"
+            else 1
+        )
+        return ("flashinfer_cute_dsl", min_heads)
 
     def _run_ragged(
         self,

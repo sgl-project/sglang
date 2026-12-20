@@ -140,6 +140,42 @@ def supports_pipelined_attention(
     return True
 
 
+def get_pipeline_routing_decision(
+    impl: AttentionImpl,
+    *,
+    batch: int,
+    sq: int,
+    skv: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[str | None, int]:
+    """Return ``(effective_route, min_group_heads)`` for Ulysses pipelining.
+
+    ``effective_route`` scopes pipeline verification and decline caches to the
+    sequential call's active kernel choice (for example exact vs lossless).
+    ``min_group_heads`` keeps automatic head-group splits inside that kernel's
+    head-count envelope.
+    """
+    resolver = getattr(impl, "pipeline_routing_decision", None)
+    if resolver is None:
+        return (None, 1)
+    return resolver(
+        batch=batch,
+        sq=sq,
+        skv=skv,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        value_head_dim=value_head_dim,
+        dtype=dtype,
+        device=device,
+    )
+
+
 def _resolve_sp_attention_mode(
     *, causal: bool, sparse_backend: bool
 ) -> tuple[str, bool]:
@@ -1783,6 +1819,28 @@ class USPAttention(nn.Module):
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
+        route, min_group_heads = (None, 1)
+        h_local = 0
+        h_kv_local = 0
+        if hasattr(self.attn_impl, "pipeline_routing_decision"):
+            world = get_ulysses_parallel_world_size()
+            if world > 0 and q.shape[2] % world == 0 and k.shape[2] % world == 0:
+                h_local = q.shape[2] // world
+                h_kv_local = k.shape[2] // world
+                rep_q = 0 if replicated[0] is None else replicated[0].shape[1]
+                rep_k = 0 if replicated[1] is None else replicated[1].shape[1]
+                route, min_group_heads = get_pipeline_routing_decision(
+                    self.attn_impl,
+                    batch=q.shape[0],
+                    sq=world * q.shape[1] + rep_q,
+                    skv=world * k.shape[1] + rep_k,
+                    num_heads=h_local,
+                    num_kv_heads=h_kv_local,
+                    head_dim=q.shape[3],
+                    value_head_dim=v.shape[3],
+                    dtype=q.dtype,
+                    device=q.device,
+                )
         # shapes the transport already turned down stay down (too short to
         # split, buffers that do not fit, a backend that failed the first-sight
         # check); skip straight to the sequential path for them
@@ -1790,6 +1848,8 @@ class USPAttention(nn.Module):
             layout,
             groups,
             self.backend,
+            route,
+            min_group_heads,
             q.shape,
             k.shape,
             v.shape,
@@ -1810,6 +1870,24 @@ class USPAttention(nn.Module):
             ulysses_pipelined_attention,
         )
 
+        if route == "flashinfer_cute_dsl":
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                pipeline_head_group_routing,
+            )
+
+            base_attend = attend
+
+            def attend(q_group, k_group, v_group):
+                with pipeline_head_group_routing(h_local, h_kv_local):
+                    return base_attend(q_group, k_group, v_group)
+
+            if attend_into is not None:
+                base_attend_into = attend_into
+
+                def attend_into(q_group, k_group, v_group, out):
+                    with pipeline_head_group_routing(h_local, h_kv_local):
+                        return base_attend_into(q_group, k_group, v_group, out)
+
         def reference():
             # once per shape: leave no staging behind that later calls never use
             with uncached_a2a_staging():
@@ -1827,11 +1905,13 @@ class USPAttention(nn.Module):
                 self.causal,
                 self.softmax_scale,
                 layout,
+                route,
             ),
             replicated=replicated,
             replicated_first=replicated_first,
             attend_into=attend_into,
             fill_all=fill_all,
+            min_group_heads=min_group_heads,
         )
         if out is None:
             self._pipeline_declined.add(key)
@@ -2672,10 +2752,15 @@ def _captures_cudnn_attention(
         return False
     if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
         return True
-    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup.
+    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup,
+    # and must only capture when cuDNN SDPA is actually the active route.
     return (
         layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
         and layer.attn_impl._use_cudnn_sdpa(q, k, v)
+        and not (
+            hasattr(layer.attn_impl, "_use_flashinfer_cute_dsl")
+            and layer.attn_impl._use_flashinfer_cute_dsl(q, k, v)
+        )
     )
 
 

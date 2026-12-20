@@ -181,7 +181,7 @@ class _PipelinePlan:
         return self.batch * self.out_rows * self.group_heads(0) * self.head_dim
 
 
-def _auto_pipeline_groups(plan: _PipelinePlan) -> int:
+def _auto_pipeline_groups(plan: _PipelinePlan, min_group_heads: int = 1) -> int:
     """The most head groups whose calls still fill the GPU, or 0 for none."""
     tiles = plan.batch * -(-plan.rows(0) // 128)
     floor = _MIN_GROUP_WAVES * _sm_count(torch.cuda.current_device())
@@ -189,6 +189,7 @@ def _auto_pipeline_groups(plan: _PipelinePlan) -> int:
         split = plan.world * n
         if (
             all(h % split == 0 for h in plan.heads)
+            and plan.heads[0] // split >= min_group_heads
             and plan.heads[0] // split * tiles >= floor
         ):
             return n
@@ -638,6 +639,7 @@ class IpcA2AMultiState:
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        min_group_heads: int = 1,
     ):
         """Ulysses attention with the head exchange pipelined against it.
 
@@ -700,6 +702,7 @@ class IpcA2AMultiState:
         replicated = tuple(replicated)
         batch, s_local, _, head_dim = q.shape
         auto = groups < 0
+        plan_min_group_heads = max(1, int(min_group_heads)) if auto else 1
         shapes = (
             q.shape,
             k.shape,
@@ -708,10 +711,18 @@ class IpcA2AMultiState:
             replicated_first,
             groups,
             filled,
+            plan_min_group_heads,
         )
         if shapes not in self.plans:
             self.plans[shapes] = self._plan(
-                q, k, v, replicated, replicated_first, groups, filled
+                q,
+                k,
+                v,
+                replicated,
+                replicated_first,
+                groups,
+                filled,
+                min_group_heads=plan_min_group_heads,
             )
         plan = self.plans[shapes]
         if plan is None:
@@ -1129,7 +1140,17 @@ class IpcA2AMultiState:
             prebuild_copy_head_groups(new, dtype, torch.cuda.current_device())
             self.prebuilt.update((dtype, w) for w in new)
 
-    def _plan(self, q, k, v, replicated, replicated_first, groups, filled):
+    def _plan(
+        self,
+        q,
+        k,
+        v,
+        replicated,
+        replicated_first,
+        groups,
+        filled,
+        min_group_heads: int = 1,
+    ):
         """The plan these shapes pipeline with, or None; rank-independent."""
         world = self.world
         batch, s_local, _, head_dim = q.shape
@@ -1160,7 +1181,10 @@ class IpcA2AMultiState:
         )
         self._prebuild_group_copies(plan, q.dtype)
         if groups < 0:
-            plan = dataclasses.replace(plan, groups=_auto_pipeline_groups(plan))
+            plan = dataclasses.replace(
+                plan,
+                groups=_auto_pipeline_groups(plan, min_group_heads=min_group_heads),
+            )
         if not plan.groups or any(h % (world * plan.groups) for h in plan.heads):
             return None
         return plan
@@ -1344,6 +1368,7 @@ def ulysses_pipelined_attention(
     replicated_first: bool = True,
     attend_into=None,
     fill_all=None,
+    min_group_heads: int = 1,
 ):
     """Pipelined Ulysses attention over the copy-engine transport, or None
     when the Ulysses group cannot use it (the caller keeps its NCCL path).
@@ -1366,4 +1391,5 @@ def ulysses_pipelined_attention(
         replicated_first=replicated_first,
         attend_into=attend_into,
         fill_all=fill_all,
+        min_group_heads=min_group_heads,
     )

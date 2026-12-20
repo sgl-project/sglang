@@ -722,3 +722,577 @@ def test_dynamic_cudnn_sdpa_hybrid_routing_sm100_quality_and_arch_isolation():
         "cudnn:37760x37760:H2",
         "cudnn:37760x37760:H3",
     ]
+
+
+def _make_b200_dynamic_impl(num_heads: int = 56, head_size: int = 128):
+    from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+        DynamicCudnnSDPAImpl,
+    )
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.get_device_capability", return_value=(10, 0)),
+        patch(
+            "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.set_fa_ver"
+        ),
+        patch.dict(sys.modules, _fake_flashinfer_modules()),
+    ):
+        return DynamicCudnnSDPAImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            causal=False,
+            softmax_scale=head_size**-0.5,
+        )
+
+
+def _fake_cuda_qkv(
+    sq: int,
+    skv: int,
+    heads: int,
+    *,
+    batch: int = 1,
+    kv_heads: int | None = None,
+    hd: int = 128,
+    dtype: torch.dtype = torch.bfloat16,
+):
+    from types import SimpleNamespace
+
+    kv_heads = heads if kv_heads is None else kv_heads
+
+    def _t(s: int, h: int):
+        return SimpleNamespace(
+            shape=(batch, s, h, hd),
+            dtype=dtype,
+            device=SimpleNamespace(type="cuda"),
+            ndim=4,
+        )
+
+    return _t(sq, heads), _t(skv, kv_heads), _t(skv, kv_heads)
+
+
+def test_ulysses_pipeline_56_heads_u4_consistent_routing_and_verification_isolation(
+    monkeypatch,
+):
+    """56 heads / Ulysses 4 (14 heads/rank) with alternating exact and lossless:
+    - Auto grouping picks 2 groups of 7 heads under lossless (FlashInfer) and
+      7 groups of 2 heads under exact (cuDNN), keeping both sequential and
+      grouped calls on the same kernel.
+    - Explicit 7 groups (2 heads/group) under lossless pins grouped calls to
+      FlashInfer to match sequential's 14-head FlashInfer route.
+    - Verification keys include the effective route so exact and lossless never
+      poison or skip each other's verification.
+    """
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        ipc_a2a_multi,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    # 1) _auto_pipeline_groups respects min_group_heads for 56h/u4, 40h/u4, 56h/u2, 56h/u8.
+    monkeypatch.setattr(ipc_a2a_multi, "_sm_count", lambda _dev: 148)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    plan_h3_u4 = ipc_a2a_multi._PipelinePlan(
+        batch=1,
+        s_local=9472,
+        heads=(56, 56, 56),
+        head_dim=128,
+        replicated=(0, 0, 0),
+        replicated_first=True,
+        world=4,
+        groups=-1,
+    )
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u4, min_group_heads=1) == 7
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u4, min_group_heads=4) == 2
+
+    plan_wan_u4 = ipc_a2a_multi._PipelinePlan(
+        batch=1,
+        s_local=18900,
+        heads=(40, 40, 40),
+        head_dim=128,
+        replicated=(0, 0, 0),
+        replicated_first=True,
+        world=4,
+        groups=-1,
+    )
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_wan_u4, min_group_heads=1) == 5
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_wan_u4, min_group_heads=4) == 2
+
+    plan_h3_u2 = ipc_a2a_multi._PipelinePlan(
+        batch=1,
+        s_local=18944,
+        heads=(56, 56, 56),
+        head_dim=128,
+        replicated=(0, 0, 0),
+        replicated_first=True,
+        world=2,
+        groups=-1,
+    )
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u2, min_group_heads=4) == 7
+
+    plan_h3_u8 = ipc_a2a_multi._PipelinePlan(
+        batch=1,
+        s_local=4736,
+        heads=(56, 56, 56),
+        head_dim=128,
+        replicated=(0, 0, 0),
+        replicated_first=True,
+        world=8,
+        groups=-1,
+    )
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u8, min_group_heads=1) == 7
+    assert ipc_a2a_multi._auto_pipeline_groups(plan_h3_u8, min_group_heads=4) == 0
+
+    # 2) MiniMax-H3 pipelined attention with 56 heads / Ulysses 4 alternating exact & lossless.
+    b200 = _make_b200_dynamic_impl(num_heads=56, head_size=128)
+    routed: list[tuple[str, int]] = []
+
+    def _fi_fwd(q, k, v, _meta):
+        routed.append(("fi", q.shape[2]))
+        return torch.ones((q.shape[0], q.shape[1], q.shape[2], q.shape[3]))
+
+    def _cudnn_fwd(q, k, v, _meta):
+        routed.append(("cudnn", q.shape[2]))
+        return torch.zeros((q.shape[0], q.shape[1], q.shape[2], q.shape[3]))
+
+    b200.flashinfer_cute_dsl_impl.forward = _fi_fwd
+    b200.cudnn_impl.forward = _cudnn_fwd
+
+    attention = SimpleNamespace(
+        _attention_backend_enum=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        _attention_impl=b200,
+    )
+
+    class _FakeCuda3D:
+        def __init__(self, shape):
+            self.shape = shape
+            self.dtype = torch.bfloat16
+            self.device = SimpleNamespace(type="cuda")
+            self.ndim = 3
+
+        def __getitem__(self, item):
+            if isinstance(item, slice):
+                stop = self.shape[0] if item.stop is None else item.stop
+                start = 0 if item.start is None else item.start
+                return _FakeCuda3D((stop - start, self.shape[1], self.shape[2]))
+            raise TypeError(item)
+
+        def unsqueeze(self, dim):
+            assert dim == 0
+            return SimpleNamespace(
+                shape=(1, *self.shape),
+                dtype=self.dtype,
+                device=self.device,
+                ndim=4,
+            )
+
+    monkeypatch.setattr(h3, "get_ulysses_ctx", lambda: (4, 0))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(
+        h3.torch,
+        "empty_like",
+        lambda t: torch.empty(t.shape, dtype=t.dtype),
+    )
+
+    captured_calls: list[dict] = []
+
+    def _fake_transport(q, k, v, attend, groups, **options):
+        min_gh = options["min_group_heads"]
+        chosen_groups = (
+            ipc_a2a_multi._auto_pipeline_groups(plan_h3_u4, min_group_heads=min_gh)
+            if groups < 0
+            else groups
+        )
+        group_heads = 56 // (4 * chosen_groups)
+        captured_calls.append(
+            {
+                "groups_arg": groups,
+                "chosen_groups": chosen_groups,
+                "group_heads": group_heads,
+                "min_group_heads": min_gh,
+                "signature": options["signature"],
+            }
+        )
+        # Sequential call sees 14 heads; grouped call sees group_heads.
+        q_seq, k_seq, v_seq = _fake_cuda_qkv(37760, 37760, 14)
+        b200.forward(q_seq, k_seq, v_seq, None)
+        q_grp = _FakeCuda3D((37888, group_heads, 128))
+        return attend(q_grp, q_grp, q_grp)
+
+    monkeypatch.setattr(ipc_a2a_multi, "ulysses_pipelined_attention", _fake_transport)
+
+    q_shard = _FakeCuda3D((9472, 56, 128))
+    cu = torch.tensor([0, 37760, 37888], dtype=torch.int32)
+    h3_lossless = SimpleNamespace(sampling_params=SimpleNamespace(quality="lossless"))
+    h3_exact = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+
+    # Auto mode (-1): alternating lossless -> exact -> lossless.
+    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    for batch_ctx in (h3_lossless, h3_exact, h3_lossless):
+        with set_forward_context(0, None, forward_batch=batch_ctx):
+            h3._minimax_h3_pipelined_attention(
+                attention,
+                q_shard,
+                q_shard,
+                q_shard,
+                cu_seqlens=cu,
+                cu_seqlens_host=(0, 37760, 37888),
+                max_seqlen=37760,
+                sequential=lambda: None,
+            )
+
+    assert [
+        (c["chosen_groups"], c["group_heads"], c["min_group_heads"], c["signature"][-1])
+        for c in captured_calls
+    ] == [
+        (2, 7, 4, "flashinfer_cute_dsl"),
+        (7, 2, 1, "cudnn"),
+        (2, 7, 4, "flashinfer_cute_dsl"),
+    ]
+    assert routed == [
+        ("fi", 14),
+        ("fi", 7),
+        ("cudnn", 14),
+        ("cudnn", 2),
+        ("fi", 14),
+        ("fi", 7),
+    ]
+
+    # Explicit groups=7 (2 heads/group): lossless STILL pins grouped H=2 to FlashInfer
+    # to match sequential H=14, and exact keeps a separate verification signature.
+    captured_calls.clear()
+    routed.clear()
+    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 7)
+    for batch_ctx in (h3_lossless, h3_exact):
+        with set_forward_context(0, None, forward_batch=batch_ctx):
+            h3._minimax_h3_pipelined_attention(
+                attention,
+                q_shard,
+                q_shard,
+                q_shard,
+                cu_seqlens=cu,
+                cu_seqlens_host=(0, 37760, 37888),
+                max_seqlen=37760,
+                sequential=lambda: None,
+            )
+
+    assert captured_calls[0]["chosen_groups"] == 7
+    assert captured_calls[0]["group_heads"] == 2
+    assert captured_calls[0]["signature"] != captured_calls[1]["signature"]
+    assert captured_calls[0]["signature"][-1] == "flashinfer_cute_dsl"
+    assert captured_calls[1]["signature"][-1] == "cudnn"
+    assert routed == [("fi", 14), ("fi", 2), ("cudnn", 14), ("cudnn", 2)]
+
+    # Verification key isolation inside IpcA2AMultiState: mismatching lossless
+    # must not disable exact, and verifying exact must not skip lossless.
+    plan_key_g7 = (
+        "pipeline",
+        ipc_a2a_multi._PipelinePlan(1, 9472, (56, 56, 56), 128, (0, 0, 0), True, 4, 7),
+        torch.bfloat16,
+    )
+    lossless_check = (plan_key_g7, captured_calls[0]["signature"])
+    exact_check = (plan_key_g7, captured_calls[1]["signature"])
+    assert lossless_check != exact_check
+    state = ipc_a2a_multi.IpcA2AMultiState()
+    state.mismatched.add(lossless_check)
+    assert exact_check not in state.mismatched
+    state.verified.add(exact_check)
+    assert lossless_check not in state.verified
+
+    # 3) USPAttention._pipelined_ulysses scopes _pipeline_declined & signature by route:
+    # declining lossless on 56h/u8 (where min_group_heads=4 cannot split 7 local heads)
+    # must NOT block subsequent exact requests of the same tensor shape.
+    usp = SimpleNamespace(
+        backend=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        attn_impl=b200,
+        causal=False,
+        softmax_scale=128**-0.5,
+        _pipeline_declined=set(),
+    )
+
+    q4 = SimpleNamespace(
+        shape=(1, 4736, 56, 128),
+        dtype=torch.bfloat16,
+        device=SimpleNamespace(type="cuda"),
+        is_cuda=True,
+        stride=lambda: (4736 * 56 * 128, 56 * 128, 128, 1),
+    )
+    usp_seen: list[tuple[str, int]] = []
+
+    def _usp_transport(_q, _k, _v, _attend, _groups, **options):
+        usp_seen.append((options["signature"][-1], options["min_group_heads"]))
+        return None if options["min_group_heads"] == 4 else "ok"
+
+    import sglang.multimodal_gen.runtime.layers.attention.layer as layer_mod
+
+    monkeypatch.setattr(layer_mod.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setattr(layer_mod, "get_ulysses_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(layer_mod, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(ipc_a2a_multi, "ulysses_pipelined_attention", _usp_transport)
+
+    with set_forward_context(0, None, quality="lossless"):
+        assert (
+            USPAttention._pipelined_ulysses(
+                usp, q4, q4, q4, lambda *a: None, None, layout="dense"
+            )
+            is None
+        )
+        # Second lossless call hits _pipeline_declined cache without invoking transport.
+        assert (
+            USPAttention._pipelined_ulysses(
+                usp, q4, q4, q4, lambda *a: None, None, layout="dense"
+            )
+            is None
+        )
+    with set_forward_context(0, None, quality="exact"):
+        assert (
+            USPAttention._pipelined_ulysses(
+                usp, q4, q4, q4, lambda *a: None, None, layout="dense"
+            )
+            == "ok"
+        )
+
+    assert usp_seen == [("flashinfer_cute_dsl", 4), ("cudnn", 1)]
+
+    # 4) Explicit FlashInferCuteDSLImpl reports consistent pipeline_routing_decision
+    # and keeps H=2 head groups on FlashInfer when pinned to sequential H=14.
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+        pipeline_head_group_routing,
+    )
+
+    explicit = FlashInferCuteDSLImpl(
+        num_heads=56, head_size=128, causal=False, softmax_scale=128**-0.5
+    )
+    assert explicit.pipeline_routing_decision(
+        batch=1,
+        sq=37760,
+        skv=37760,
+        num_heads=14,
+        num_kv_heads=14,
+        head_dim=128,
+        value_head_dim=128,
+        dtype=torch.bfloat16,
+        device=q_shard.device,
+    ) == ("flashinfer_cute_dsl", 4)
+    assert explicit.pipeline_routing_decision(
+        batch=1,
+        sq=37760,
+        skv=512,
+        num_heads=14,
+        num_kv_heads=14,
+        head_dim=128,
+        value_head_dim=128,
+        dtype=torch.bfloat16,
+        device=q_shard.device,
+    ) == ("cudnn", 1)
+    q2, k2, v2 = _fake_cuda_qkv(37760, 37760, 2)
+    assert (
+        explicit._should_fallback_to_cudnn(
+            q2, k2, v2, sq=37760, skv=37760, num_heads=2, num_kv_heads=2
+        )
+        is True
+    )
+    with pipeline_head_group_routing(14, 14):
+        assert (
+            explicit._should_fallback_to_cudnn(
+                q2, k2, v2, sq=37760, skv=37760, num_heads=2, num_kv_heads=2
+            )
+            is False
+        )
+
+    # 5) IpcA2AMultiState._plan caches distinct group counts for min_group_heads=4 vs 1.
+    plan_state = ipc_a2a_multi.IpcA2AMultiState()
+    plan_state.world = 4
+    monkeypatch.setattr(plan_state, "_prebuild_group_copies", lambda *_a: None)
+    q_plan = SimpleNamespace(shape=(1, 9472, 56, 128), dtype=torch.bfloat16)
+    p_lossless = plan_state._plan(
+        q_plan, q_plan, q_plan, (None, None, None), True, -1, False, min_group_heads=4
+    )
+    p_exact = plan_state._plan(
+        q_plan, q_plan, q_plan, (None, None, None), True, -1, False, min_group_heads=1
+    )
+    assert p_lossless is not None and p_lossless.groups == 2
+    assert p_exact is not None and p_exact.groups == 7
+
+
+def test_dynamic_cudnn_per_plan_fallback_and_transient_oom_recovery(caplog):
+    """Verify DynamicCudnnSDPAImpl scopes deterministic FlashInfer failures to the
+    failing plan key (bounded cache) and never caches transient OOM errors."""
+    import logging
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends import sdpa
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+
+    b200 = _make_b200_dynamic_impl(num_heads=56, head_size=128)
+    fi_attempts: list[int] = []
+    cudnn_calls: list[int] = []
+
+    def _fi_fail_large_only(q, k, v, _meta):
+        sq = q.shape[1]
+        fi_attempts.append(sq)
+        if sq == 75600:
+            raise RuntimeError("unsupported tile config for seq_len=75600")
+        return f"fi:{sq}"
+
+    b200.flashinfer_cute_dsl_impl.forward = _fi_fail_large_only
+    b200.cudnn_impl.forward = lambda q, k, v, _m: (
+        cudnn_calls.append(q.shape[1]) or f"cudnn:{q.shape[1]}"
+    )
+
+    q_big = _fake_cuda_qkv(75600, 75600, 14)
+    q_med = _fake_cuda_qkv(37760, 37760, 14)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        set_forward_context(0, None, quality="lossless"),
+    ):
+        # 1) Failing large shape falls back to cuDNN and caches only that plan key.
+        assert b200.forward(*q_big, None) == "cudnn:75600"
+        # 2) Second call of the failing shape skips FlashInfer directly.
+        assert b200.forward(*q_big, None) == "cudnn:75600"
+        # 3) Unrelated medium shape still routes to FlashInfer!
+        assert b200.forward(*q_med, None) == "fi:37760"
+        assert b200.pipeline_routing_decision(
+            batch=1,
+            sq=75600,
+            skv=75600,
+            num_heads=14,
+            num_kv_heads=14,
+            head_dim=128,
+            value_head_dim=128,
+            dtype=torch.bfloat16,
+            device=q_big[0].device,
+        ) == ("cudnn", 1)
+        assert b200.pipeline_routing_decision(
+            batch=1,
+            sq=37760,
+            skv=37760,
+            num_heads=14,
+            num_kv_heads=14,
+            head_dim=128,
+            value_head_dim=128,
+            dtype=torch.bfloat16,
+            device=q_med[0].device,
+        ) == ("flashinfer_cute_dsl", 4)
+
+    assert fi_attempts == [75600, 37760]
+    assert cudnn_calls == [75600, 75600]
+    assert any("Sq=75600, Skv=75600" in rec.getMessage() for rec in caplog.records)
+
+    # 4) Transient OOM / allocation failures must NOT cache the plan key; next call recovers.
+    oom_calls = 0
+    oom_exc_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+
+    def _fi_transient_oom(q, k, v, _meta):
+        nonlocal oom_calls
+        oom_calls += 1
+        if oom_calls == 1:
+            raise oom_exc_cls("CUDA out of memory. Tried to allocate 1.00 GiB")
+        if oom_calls == 2:
+            raise RuntimeError("cudaMalloc failed: cudaErrorMemoryAllocation")
+        return f"fi-recovered:{q.shape[1]}"
+
+    b200.flashinfer_cute_dsl_impl.forward = _fi_transient_oom
+    q_oom = _fake_cuda_qkv(16384, 16384, 14)
+    with set_forward_context(0, None, quality="lossless"):
+        assert b200.forward(*q_oom, None) == "cudnn:16384"
+        assert b200.forward(*q_oom, None) == "cudnn:16384"
+        assert b200.forward(*q_oom, None) == "fi-recovered:16384"
+    assert oom_calls == 3
+
+    # 5) Deterministic failure cache is bounded to _MAX_FAILED_FLASHINFER_PLANS.
+    b200.flashinfer_cute_dsl_impl.forward = lambda q, k, v, _m: (_ for _ in ()).throw(
+        RuntimeError("unsupported shape")
+    )
+    with set_forward_context(0, None, quality="lossless"):
+        for i in range(sdpa._MAX_FAILED_FLASHINFER_PLANS + 10):
+            sq = 2048 + i
+            assert b200.forward(*_fake_cuda_qkv(sq, sq, 14), None) == f"cudnn:{sq}"
+    assert len(b200._flashinfer_failed_plans) == sdpa._MAX_FAILED_FLASHINFER_PLANS
+
+
+def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkeypatch):
+    """During breakable CUDA graph warmup/capture or raw CUDA stream capture,
+    dense attention stays on cuDNN SDPA so later eager resolutions cannot evict
+    or replan captured FlashInfer wrapper/indptr buffers. Eager BCG replay
+    breaks (outside enable_breakable_cuda_graph) keep using FlashInfer."""
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
+        replay_token_scope,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention import layer as layer_mod
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        enable_breakable_cuda_graph,
+    )
+
+    b200 = _make_b200_dynamic_impl(num_heads=48, head_size=128)
+    routed: list[str] = []
+    b200.flashinfer_cute_dsl_impl.forward = lambda q, k, v, _m: (
+        routed.append("fi") or "fi"
+    )
+    b200.cudnn_impl.forward = lambda q, k, v, _m: routed.append("cudnn") or "cudnn"
+
+    q, k, v = _fake_cuda_qkv(4096, 4096, 48)
+    fake_layer = SimpleNamespace(
+        backend=AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        attn_impl=b200,
+    )
+
+    monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)
+
+    with set_forward_context(0, None, quality="lossless"):
+        # Plain eager: uses FlashInfer cute-dsl.
+        assert b200._use_flashinfer_cute_dsl(q, k, v) is True
+        assert b200.forward(q, k, v, None) == "fi"
+
+        # BCG warmup / capture: stays on cuDNN SDPA and _captures_cudnn_attention agrees.
+        with enable_breakable_cuda_graph():
+            assert b200._use_flashinfer_cute_dsl(q, k, v) is False
+            assert b200._use_cudnn_sdpa(q, k, v) is True
+            assert layer_mod._captures_cudnn_attention(fake_layer, q, k, v) is True
+            assert b200.forward(q, k, v, None) == "cudnn"
+
+        # Raw CUDA stream capture (even outside BCG): stays on cuDNN SDPA.
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        ):
+            assert b200._use_flashinfer_cute_dsl(q, k, v) is False
+            assert b200.forward(q, k, v, None) == "cudnn"
+
+        # BCG replay eager breaks (replay_token_scope, outside capture): still uses FlashInfer.
+        with replay_token_scope():
+            assert b200._use_flashinfer_cute_dsl(q, k, v) is True
+            assert b200.forward(q, k, v, None) == "fi"
+
+    assert routed == ["fi", "cudnn", "cudnn", "fi"]
+
+    # Explicit FlashInferCuteDSLImpl also falls back to cuDNN during graph capture.
+    explicit = FlashInferCuteDSLImpl(
+        num_heads=48, head_size=128, causal=False, softmax_scale=128**-0.5
+    )
+    with enable_breakable_cuda_graph():
+        assert (
+            explicit._should_fallback_to_cudnn(
+                q, k, v, sq=4096, skv=4096, num_heads=48, num_kv_heads=48
+            )
+            is True
+        )
+    assert (
+        explicit._should_fallback_to_cudnn(
+            q, k, v, sq=4096, skv=4096, num_heads=48, num_kv_heads=48
+        )
+        is False
+    )

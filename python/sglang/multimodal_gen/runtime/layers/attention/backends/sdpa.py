@@ -4,7 +4,9 @@
 
 import functools
 import math
+from collections import OrderedDict
 from contextlib import nullcontext
+from typing import Any
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -447,13 +449,121 @@ class CudnnSDPAImpl(SDPAImpl):
 # from 16K to 75.6K tokens; at 8K and below the two are even
 _SM103_FA4_MIN_SELF_ATTN_TOKENS = 16384
 
+# Bounded per-layer cache of plan keys where FlashInfer cute-dsl failed
+# deterministically, so one unsupported shape falls back without turning off
+# FlashInfer for unrelated shapes or growing unboundedly over server lifetime.
+_MAX_FAILED_FLASHINFER_PLANS = 64
+
+
+def _prefers_fa4_on_sm103_shape(sq: int, skv: int, head_dim: int) -> bool:
+    return head_dim == 128 and sq == skv and sq >= _SM103_FA4_MIN_SELF_ATTN_TOKENS
+
 
 def _prefers_fa4_on_sm103(query: torch.Tensor, key: torch.Tensor) -> bool:
+    return _prefers_fa4_on_sm103_shape(query.shape[1], key.shape[1], query.shape[-1])
+
+
+def _flashinfer_plan_key(
+    *,
+    batch: int,
+    sq: int,
+    skv: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+) -> tuple[Any, ...]:
     return (
-        query.shape[-1] == 128
-        and query.shape[1] == key.shape[1]
-        and query.shape[1] >= _SM103_FA4_MIN_SELF_ATTN_TOKENS
+        batch,
+        sq,
+        skv,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        value_head_dim,
+        q_dtype,
+        kv_dtype,
     )
+
+
+def _is_transient_allocation_error(exc: BaseException) -> bool:
+    """True for transient OOM / allocator failures that must not disable a plan."""
+    oom_types = tuple(
+        t
+        for t in (
+            MemoryError,
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(torch.cuda, "OutOfMemoryError", None),
+        )
+        if isinstance(t, type)
+    )
+    if oom_types and isinstance(exc, oom_types):
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "out of memory",
+            "cudaerrormemoryallocation",
+            "bad_alloc",
+            "alloc_failed",
+            "cannot allocate memory",
+            "failed to allocate",
+            "memory allocation failed",
+        )
+    )
+
+
+def _use_cudnn_sdpa_for_shape(
+    impl: Any,
+    *,
+    batch: int,
+    sq: int,
+    skv: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    device_type: str,
+) -> bool:
+    if impl.causal or impl._cudnn_failed:
+        return False
+    if device_type != "cuda":
+        return False
+    if dtype not in (torch.float16, torch.bfloat16):
+        return False
+    # sm_10x keeps GQA on cuDNN; CudnnSDPAImpl passes enable_gqa.
+    if num_heads != num_kv_heads and (not impl._is_sm100 or num_heads % num_kv_heads):
+        return False
+    if impl._is_sm103 and _prefers_fa4_on_sm103_shape(sq, skv, head_dim):
+        return False
+    if impl._is_sm100:
+        # B200/sm_100: cuDNN SDPA measured 1.25-1.5x faster than FA4 CuTe
+        # for dense non-causal diffusion attention, both self-attn
+        # (Sq == Skv, up to S=506K) and cross-attn (Skv = text len).
+        # FA4's faster sub-tile kernel pays off inside a graph: captured
+        # segments and the eager breaks of a replay. In plain eager its host
+        # dispatch loses to cuDNN.
+        # Keep exact requests on the reference route: cuDNN and FA4 differ
+        # in rounding. The BCG scope includes warmup, priming FA4 for capture.
+        if not is_in_breakable_cuda_graph() and get_current_replay_token() is None:
+            context = get_forward_context_or_none()
+            if context is not None and quality_allows(context.quality, "lossless"):
+                return True
+        short_side, long_side = sorted((sq, skv))
+        return short_side >= 128 or long_side < 128
+    if impl._is_sm120:
+        # SM12.x: cuDNN's sm120 SDPA kernel beats PyTorch's FA2 kernel on
+        # dense non-causal diffusion attention, self- and cross-attn (a
+        # MiniMax-H3 DiT step on 2x RTX PRO 6000 TP2 is 4.3% faster end to
+        # end). Like sm_100's tile-sized shapes, this does not depend on the
+        # request quality: there is no sub-tile kernel to keep apart here.
+        return True
+    if sq != skv:
+        return False
+    return head_dim == 64 and sq == 1024 and batch >= 4
 
 
 def _quality_allows_lossless() -> bool:
@@ -543,10 +653,14 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         self._is_sm100_b200 = capability == (10, 0)
         self._is_sm103 = capability == (10, 3)
         self._is_sm120 = capability is not None and capability[0] == 12
-        # Set once cuDNN SDPA / FlashInfer cute-dsl raised for this layer;
-        # permanently pins the fail-safe path so we do not retry every step.
+        # Set once cuDNN SDPA raised for this layer; permanently pins the
+        # fail-safe path so we do not retry every step. FlashInfer cute-dsl
+        # deterministic failures are instead scoped per plan key in a bounded
+        # cache so one failing shape never disables unrelated shapes.
         self._cudnn_failed = False
-        self._flashinfer_cute_dsl_failed = False
+        self._flashinfer_failed_plans: OrderedDict[tuple[Any, ...], None] = (
+            OrderedDict()
+        )
         self.flashinfer_cute_dsl_impl = (
             _build_sm100_flashinfer_cute_dsl_impl(
                 num_heads=num_heads,
@@ -584,54 +698,45 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             **extra_impl_args,
         )
 
+    def _record_flashinfer_failed_plan(self, plan_key: tuple[Any, ...]) -> None:
+        self._flashinfer_failed_plans[plan_key] = None
+        self._flashinfer_failed_plans.move_to_end(plan_key)
+        while len(self._flashinfer_failed_plans) > _MAX_FAILED_FLASHINFER_PLANS:
+            self._flashinfer_failed_plans.popitem(last=False)
+
     def _use_cudnn_sdpa(
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> bool:
-        if self.causal or self._cudnn_failed:
-            return False
-        if query.device.type != "cuda":
-            return False
-        if query.dtype not in (torch.float16, torch.bfloat16):
-            return False
-        # sm_10x keeps GQA on cuDNN; CudnnSDPAImpl passes enable_gqa.
-        if query.shape[2] != key.shape[2] and (
-            not self._is_sm100 or query.shape[2] % key.shape[2]
-        ):
-            return False
-        if self._is_sm103 and _prefers_fa4_on_sm103(query, key):
-            return False
-        if self._is_sm100:
-            # B200/sm_100: cuDNN SDPA measured 1.25-1.5x faster than FA4 CuTe
-            # for dense non-causal diffusion attention, both self-attn
-            # (Sq == Skv, up to S=506K) and cross-attn (Skv = text len).
-            # FA4's faster sub-tile kernel pays off inside a graph: captured
-            # segments and the eager breaks of a replay. In plain eager its host
-            # dispatch loses to cuDNN.
-            # Keep exact requests on the reference route: cuDNN and FA4 differ
-            # in rounding. The BCG scope includes warmup, priming FA4 for capture.
-            if not is_in_breakable_cuda_graph() and get_current_replay_token() is None:
-                context = get_forward_context_or_none()
-                if context is not None and quality_allows(context.quality, "lossless"):
-                    return True
-            short_side, long_side = sorted((query.shape[1], key.shape[1]))
-            return short_side >= 128 or long_side < 128
-        if self._is_sm120:
-            # SM12.x: cuDNN's sm120 SDPA kernel beats PyTorch's FA2 kernel on
-            # dense non-causal diffusion attention, self- and cross-attn (a
-            # MiniMax-H3 DiT step on 2x RTX PRO 6000 TP2 is 4.3% faster end to
-            # end). Like sm_100's tile-sized shapes, this does not depend on the
-            # request quality: there is no sub-tile kernel to keep apart here.
-            return True
-        if query.shape[1] != key.shape[1]:
-            return False
-        return query.shape[-1] == 64 and query.shape[1] == 1024 and query.shape[0] >= 4
+        del value
+        return _use_cudnn_sdpa_for_shape(
+            self,
+            batch=query.shape[0],
+            sq=query.shape[1],
+            skv=key.shape[1],
+            num_heads=query.shape[2],
+            num_kv_heads=key.shape[2],
+            head_dim=query.shape[-1],
+            dtype=query.dtype,
+            device_type=query.device.type,
+        )
 
-    def _use_flashinfer_cute_dsl(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    def _use_flashinfer_cute_dsl_for_shape(
+        self,
+        *,
+        batch: int,
+        sq: int,
+        skv: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+        device_type: str,
+        use_routing_override: bool = True,
     ) -> bool:
         if (
             not self._is_sm100_b200
-            or self._flashinfer_cute_dsl_failed
             or self.flashinfer_cute_dsl_impl is None
             or not envs.SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL
         ):
@@ -639,20 +744,105 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         if not _quality_allows_lossless():
             return False
         from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            effective_routing_heads,
+            is_cuda_graph_capture_active,
             prefers_flashinfer_cute_dsl_on_sm100,
         )
 
+        if is_cuda_graph_capture_active():
+            return False
+        if self._flashinfer_failed_plans:
+            plan_key = _flashinfer_plan_key(
+                batch=batch,
+                sq=sq,
+                skv=skv,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+            )
+            if plan_key in self._flashinfer_failed_plans:
+                return False
+        eff_heads, eff_kv_heads = (
+            effective_routing_heads(num_heads, num_kv_heads)
+            if use_routing_override
+            else (num_heads, num_kv_heads)
+        )
         return prefers_flashinfer_cute_dsl_on_sm100(
+            sq=sq,
+            skv=skv,
+            num_heads=eff_heads,
+            num_kv_heads=eff_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            dtype=q_dtype,
+            device_type=device_type,
+            causal=self.causal,
+        )
+
+    def _use_flashinfer_cute_dsl(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> bool:
+        return self._use_flashinfer_cute_dsl_for_shape(
+            batch=query.shape[0],
             sq=query.shape[1],
             skv=key.shape[1],
             num_heads=query.shape[2],
             num_kv_heads=key.shape[2],
             head_dim=query.shape[3],
             value_head_dim=value.shape[3],
-            dtype=query.dtype,
+            q_dtype=query.dtype,
+            kv_dtype=key.dtype,
             device_type=query.device.type,
-            causal=self.causal,
         )
+
+    def pipeline_routing_decision(
+        self,
+        *,
+        batch: int,
+        sq: int,
+        skv: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[str, int]:
+        """Return ``(effective_route, min_group_heads)`` for Ulysses pipelining."""
+        if self._use_flashinfer_cute_dsl_for_shape(
+            batch=batch,
+            sq=sq,
+            skv=skv,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            q_dtype=dtype,
+            kv_dtype=dtype,
+            device_type=device.type,
+            use_routing_override=False,
+        ):
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS,
+            )
+
+            return ("flashinfer_cute_dsl", _SM100_FLASHINFER_CUTE_DSL_MIN_HEADS)
+        if _use_cudnn_sdpa_for_shape(
+            self,
+            batch=batch,
+            sq=sq,
+            skv=skv,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            device_type=device.type,
+        ):
+            return ("cudnn", 1)
+        return (f"fa:{type(self.fa_impl).__name__}", 1)
 
     def forward_into(
         self,
@@ -685,12 +875,39 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                     query, key, value, attn_metadata
                 )
             except RuntimeError as e:
-                logger.warning_once(
-                    "FlashInfer cute-dsl attention failed (%s); falling back to cuDNN SDPA for %s.",
-                    e,
-                    type(self).__name__,
+                plan_key = _flashinfer_plan_key(
+                    batch=query.shape[0],
+                    sq=query.shape[1],
+                    skv=key.shape[1],
+                    num_heads=query.shape[2],
+                    num_kv_heads=key.shape[2],
+                    head_dim=query.shape[3],
+                    value_head_dim=value.shape[3],
+                    q_dtype=query.dtype,
+                    kv_dtype=key.dtype,
                 )
-                self._flashinfer_cute_dsl_failed = True
+                shape_desc = (
+                    f"B={query.shape[0]}, Sq={query.shape[1]}, Skv={key.shape[1]}, "
+                    f"H={query.shape[2]}, Hkv={key.shape[2]}, "
+                    f"D={query.shape[3]}/{value.shape[3]}, dtype={query.dtype}"
+                )
+                if _is_transient_allocation_error(e):
+                    logger.warning_once(
+                        "FlashInfer cute-dsl attention hit a transient allocation "
+                        "error for %s (%s); falling back to cuDNN SDPA for this "
+                        "call without disabling FlashInfer.",
+                        shape_desc,
+                        e,
+                    )
+                else:
+                    logger.warning_once(
+                        "FlashInfer cute-dsl attention failed for %s (%s); "
+                        "falling back to cuDNN SDPA for this plan key in %s.",
+                        shape_desc,
+                        e,
+                        type(self).__name__,
+                    )
+                    self._record_flashinfer_failed_plan(plan_key)
         if not kwargs.get("return_softmax_lse") and self._use_cudnn_sdpa(
             query, key, value
         ):
