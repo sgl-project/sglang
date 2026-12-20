@@ -31,7 +31,7 @@ from sglang.multimodal_gen.runtime.scheduler_client import (
     run_zeromq_broker,
 )
 from sglang.multimodal_gen.runtime.server_args import MAX_SCHEDULER_RPC_TIMEOUT_S
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.warmup.server import (
     run_async_client_warmup,
     run_sync_client_warmup,
 )
@@ -197,15 +197,15 @@ def test_server_warmup_reaches_every_replica_without_skewing_round_robin(
     endpoints = ["tcp://replica-0", "tcp://replica-1"]
     warmup_reqs = [Req(prompt=f"warmup-{i}", is_warmup=True) for i in range(2)]
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.build_warmup_reqs",
+        "sglang.multimodal_gen.runtime.warmup.server.build_warmup_reqs",
         lambda *args, **kwargs: warmup_reqs,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_image",
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_image",
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_audio",
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_audio",
         lambda *args, **kwargs: False,
     )
     server_args = SimpleNamespace(
@@ -698,3 +698,26 @@ def test_broker_serves_next_request_after_job_error(monkeypatch, failure):
             context.destroy(linger=0)
 
     asyncio.run(run_test())
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_stage_scheduler_rejects_non_result_replies(sync):
+    socket = MagicMock()
+    payload = pickle.dumps({"unexpected": True})
+    if sync:
+        socket.recv.return_value = payload
+        client = SchedulerClient()
+    else:
+        socket.send = AsyncMock()
+        socket.recv = AsyncMock(return_value=payload)
+        client = AsyncSchedulerClient()
+    client.context = SimpleNamespace(socket=lambda _: socket)
+    client.server_args = SimpleNamespace(
+        stage_deployment="plan.json", scheduler_rpc_timeout=1
+    )
+    with pytest.raises(ValueError, match="Invalid deployment scheduler reply"):
+        if sync:
+            client._forward_one("tcp://scheduler", object(), None)
+        else:
+            asyncio.run(client._forward_one("tcp://scheduler", object(), None))
+    socket.recv_pyobj.assert_not_called()

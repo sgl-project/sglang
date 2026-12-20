@@ -3,7 +3,9 @@
 
 import contextlib
 import ctypes
+import functools
 import gc
+import importlib.metadata
 import os
 import signal
 import sys
@@ -85,6 +87,26 @@ def hold_nvml() -> None:
         ctypes.CDLL("libnvidia-ml.so.1").nvmlInit_v2()
     except OSError:
         pass  # not an NVIDIA host
+
+
+@contextlib.contextmanager
+def cache_package_distributions() -> Iterator[None]:
+    """Share the expensive distribution scan during worker imports only."""
+    original = importlib.metadata.packages_distributions
+    cached = functools.cache(original)
+
+    def snapshot():
+        if cached is None:
+            # An importer may retain a direct reference to the temporary wrapper.
+            return original()
+        return {name: providers.copy() for name, providers in cached().items()}
+
+    importlib.metadata.packages_distributions = snapshot
+    try:
+        yield
+    finally:
+        importlib.metadata.packages_distributions = original
+        cached = None
 
 
 _full_gc_lock = threading.Lock()

@@ -18,7 +18,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def sizes(*, dp=1, cp=1, tp=1):
@@ -122,6 +122,119 @@ class ProbeRead:
         post_residual_addition=None,
     ):
         return self.read(update.update(hidden_states, residual), norm)
+
+
+class TestCpPolicyBinding(CustomTestCase):
+    def test_bound_cp_return_uses_contract_and_live_group_identity(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.layer_boundary import boundary
+        from sglang.srt.layers.layer_boundary.layout import CpTransportPolicy
+
+        full = Layout(frozenset())
+        shard = Layout(frozenset({TokenAxis.ATTN_CP}))
+        edge = EdgeContract(
+            OutputContract(full, group=SumGroup.TP, may_reduce_scatter=True),
+            InputContract(shard),
+            shard,
+            shard,
+            cp_policy=CpTransportPolicy.ATTN_CP_EQUAL,
+        )
+        tp = SimpleNamespace(ranks=[0, 1])
+        cp = SimpleNamespace(ranks=[0, 1])
+        with (
+            patch.object(
+                boundary,
+                "_sum_group",
+                side_effect=lambda g: cp if g is SumGroup.ATTN_CP else tp,
+            ),
+            patch(
+                "sglang.srt.layers.layer_boundary.layout._cp_gathers_over_attn_cp",
+                side_effect=AssertionError("binding reread configuration"),
+            ),
+        ):
+            move = bind_exit(edge)
+            self.assertIs(move.output_move, boundary.attn_cp_reduce_scatter_output)
+            self.assertTrue(move.output_move_completes_sum)
+            # Same size is insufficient, and the contract must not cache handles.
+            cp.ranks = [2, 3]
+            move = bind_exit(edge)
+            self.assertIs(move.output_move, boundary.attn_cp_take_back_output)
+            self.assertFalse(move.output_move_completes_sum)
+
+    def test_head_parallel_entry_keeps_symbolic_sum_restriction(self):
+        from sglang.srt.layers.layer_boundary.layout import CpTransportPolicy
+
+        full = Layout(frozenset())
+        shard = Layout(frozenset({TokenAxis.ATTN_CP}))
+        # Even equal TP/CP rank sets do not widen this entry's declared groups.
+        edge = EdgeContract(
+            OutputContract(full, group=SumGroup.TP, always_partial=True),
+            InputContract(shard),
+            shard,
+            shard,
+            cp_policy=CpTransportPolicy.ATTN_CP_EQUAL,
+        )
+        with self.assertRaises(NotImplementedError):
+            bind_entry(edge)
+
+    def test_runtime_moe_gate_does_not_read_an_unused_cp_policy(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.layer_boundary import layout
+
+        with (
+            patch.object(
+                layout, "is_moe_input_scattered_across_dp_ranks", return_value=True
+            ),
+            patch.object(
+                layout,
+                "resolve_cp_transport_policy",
+                side_effect=AssertionError("unused policy read"),
+            ),
+        ):
+            self.assertFalse(layout.moe_gathers_over_moe_cp())
+
+    def test_runtime_cp_classification_matches_resolved_policy(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.layer_boundary import layout
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for attn_cp in (False, True):
+            with (
+                self.subTest(attn_cp=attn_cp),
+                patch.object(layout, "_cp_gathers_over_attn_cp", return_value=attn_cp),
+                patch.object(
+                    layout, "is_moe_input_scattered_across_dp_ranks", return_value=False
+                ),
+                patch.object(layout, "is_enable_moe_cp_allgather", return_value=True),
+                patch.object(layout, "moe_cp_gathered_rows", return_value=[2, 2]),
+                patch.object(layout, "dsa_use_prefill_cp", return_value=True),
+            ):
+                policy = layout.resolve_cp_transport_policy()
+                self.assertEqual(layout.moe_gathers_over_moe_cp(policy), not attn_cp)
+                self.assertEqual(
+                    layout.batch_gathers_over_moe_cp(object()), not attn_cp
+                )
+                self.assertTrue(
+                    layout._batch_shards_over_cp(
+                        SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+                    )
+                )
+                with patch.object(
+                    layout,
+                    "_cp_gathers_over_attn_cp",
+                    side_effect=AssertionError("decode queried CP"),
+                ):
+                    self.assertFalse(
+                        layout._batch_shards_over_cp(
+                            SimpleNamespace(forward_mode=ForwardMode.DECODE)
+                        )
+                    )
+                    self.assertEqual(
+                        layout.moe_gathers_over_moe_cp(policy), not attn_cp
+                    )
 
 
 if __name__ == "__main__":

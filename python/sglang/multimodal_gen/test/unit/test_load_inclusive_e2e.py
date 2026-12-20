@@ -1,4 +1,5 @@
 import io
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -6,9 +7,10 @@ import pytest
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime import launch_server as launcher
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.scripts import gen_perf_baselines
+from sglang.multimodal_gen.test.server import test_server_common as server
 from sglang.multimodal_gen.test.server import test_server_utils as utils
 from sglang.multimodal_gen.test.server.test_server_utils import PerformanceValidator
 from sglang.multimodal_gen.test.server.testcase_configs import (
@@ -19,6 +21,30 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     ScenarioConfig,
     ToleranceConfig,
 )
+
+
+def test_ci_load_slots_limit_only_single_h100(monkeypatch, tmp_path):
+    monkeypatch.setenv("SGLANG_DIFFUSION_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("SUITE", "base-b-diffusion-test-1-gpu-large")
+    with ExitStack() as held:
+        for _ in range(3):
+            held.enter_context(server._server_start_slot())
+        clock = Mock()
+        monkeypatch.setattr(server, "time", clock)
+        with monkeypatch.context() as other:
+            other.setenv("SUITE", "base-b-diffusion-test-2-gpu-large")
+            with server._server_start_slot():
+                clock.monotonic.assert_not_called()
+
+        # A stuck runner must not block another job indefinitely.
+        clock.monotonic.side_effect = [0, 121]
+        with server._server_start_slot():
+            clock.sleep.assert_not_called()
+
+        clock.monotonic.side_effect = [0, 0, 0.25]
+        clock.sleep.side_effect = lambda delay: held.close()
+        with server._server_start_slot():
+            clock.sleep.assert_called_once()
 
 
 @pytest.fixture
@@ -160,8 +186,9 @@ def test_server_load_clock_excludes_warmup(
         (message % args) + "\n"
     )
 
-    def ready(payload, ranks, name_prefix, ulysses_peer_devices):
+    def ready(payload, ranks, name_prefix, ulysses_peer_devices, numa_node=None):
         assert ulysses_peer_devices == {}
+        assert numa_node is None
         restored_args = payload.materialize()
         assert isinstance(restored_args, ServerArgs)
         assert restored_args.num_gpus == workers

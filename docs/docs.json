@@ -347,7 +347,11 @@
     },
     {
       "source": "/developer_guide/bench_serving.html",
-      "destination": "/docs/developer_guide/bench_serving"
+      "destination": "/docs/developer_guide/server_traffic"
+    },
+    {
+      "source": "/docs/developer_guide/bench_serving",
+      "destination": "/docs/developer_guide/server_traffic"
     },
     {
       "source": "/developer_guide/benchmark_and_profiling.html",
@@ -395,7 +399,11 @@
     },
     {
       "source": "/diffusion/compatibility_matrix.html",
-      "destination": "/docs/sglang-diffusion/compatibility_matrix"
+      "destination": "/cookbook/diffusion/intro"
+    },
+    {
+      "source": "/docs/sglang-diffusion/compatibility_matrix",
+      "destination": "/cookbook/diffusion/intro"
     },
     {
       "source": "/diffusion/contributing.html",
@@ -911,9 +919,9 @@
     }
   ],
   "colors": {
-    "primary": "#d55816",
-    "light": "#d55816",
-    "dark": "#d55816"
+    "primary": "#b8440b",
+    "light": "#f0854e",
+    "dark": "#9e3908"
   },
   "background": {
     "decoration": "grid",
@@ -958,6 +966,7 @@
             "icon": "book-open",
             "pages": [
               "docs/basic_usage/overview",
+              "docs/basic_usage/cli_guide",
               "docs/basic_usage/send_request",
               {
                 "group": "OpenAI-Compatible APIs",
@@ -995,6 +1004,7 @@
               "docs/advanced_features/structured_outputs",
               "docs/advanced_features/structured_outputs_for_reasoning_models",
               "docs/advanced_features/tool_parser",
+              "docs/advanced_features/web_search",
               "docs/advanced_features/separate_reasoning",
               "docs/advanced_features/thinking_budget",
               "docs/advanced_features/quantization",
@@ -1096,14 +1106,15 @@
                   "docs/developer_guide/development_guide_using_docker",
                   "docs/developer_guide/development_jit_kernel_guide",
                   "docs/developer_guide/quantization_contribution_guide",
-                  "docs/developer_guide/layer_boundary"
+                  "docs/developer_guide/layer_boundary",
+                  "docs/developer_guide/per_model_execution"
                 ]
               },
               {
                 "group": "Benchmarking",
                 "pages": [
                   "docs/developer_guide/benchmark_and_profiling",
-                  "docs/developer_guide/bench_serving"
+                  "docs/developer_guide/server_traffic"
                 ]
               },
               "docs/developer_guide/evaluating_new_models",
@@ -1191,19 +1202,24 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_5_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b",
@@ -1295,8 +1311,7 @@
         "tab": "Cookbook",
         "groups": [
           {
-            "group": "Cookbook",
-            "icon": "book",
+            "group": "Overview",
             "pages": [
               "cookbook/intro",
               {
@@ -1307,6 +1322,12 @@
                     "group": "Amazon",
                     "pages": [
                       "cookbook/autoregressive/Amazon/Ergo"
+                    ]
+                  },
+                  {
+                    "group": "Answer.AI",
+                    "pages": [
+                      "cookbook/autoregressive/AnswerAI/ModernBERT"
                     ]
                   },
                   {
@@ -1404,6 +1425,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL",
@@ -1476,6 +1498,7 @@
                   {
                     "group": "Meta",
                     "pages": [
+                      "cookbook/autoregressive/Meta/MuseGlimmer1.5",
                       "cookbook/autoregressive/Meta/MuseSparkOpen",
                       "cookbook/autoregressive/Meta/MuseGlimmer",
                       "cookbook/autoregressive/Meta/Llama4",
@@ -1496,6 +1519,7 @@
                   {
                     "group": "Mistral",
                     "pages": [
+                      "cookbook/autoregressive/Mistral/Mistral-5",
                       "cookbook/autoregressive/Mistral/Mistral-Large-4",
                       "cookbook/autoregressive/Mistral/Ministral-3",
                       "cookbook/autoregressive/Mistral/Mistral-Small-4",
@@ -1506,6 +1530,9 @@
                   {
                     "group": "NVIDIA",
                     "pages": [
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision",
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank",
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Super",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning",
                       "cookbook/autoregressive/NVIDIA/Nemotron3-Ultra",
@@ -1547,6 +1574,7 @@
                   {
                     "group": "Qwen",
                     "pages": [
+                      "cookbook/autoregressive/Qwen/Qwen4-35B-A3B",
                       "cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
                       "cookbook/autoregressive/Qwen/Qwen3.8",
                       "cookbook/autoregressive/Qwen/Qwen3.8-27B",
@@ -1619,6 +1647,12 @@
                       "cookbook/autoregressive/Xiaomi/MiMo-V2.5",
                       "cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"
                     ]
+                  },
+                  {
+                    "group": "Zyphra",
+                    "pages": [
+                      "cookbook/autoregressive/Zyphra/Zaya1.5"
+                    ]
                   }
                 ]
               },
@@ -1656,6 +1690,7 @@
                     "group": "GensPI",
                     "tag": "NEW",
                     "pages": [
+                      "cookbook/diffusion/GensPI/Vidu-S3",
                       "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },
@@ -1760,6 +1795,7 @@
                     "group": "Robbyant",
                     "pages": [
                       "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
+                      "cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
                       "cookbook/diffusion/LingBot-World/LingBot-World",
                       "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
                     ]
@@ -1782,6 +1818,7 @@
                     "pages": [
                       "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
+                      "cookbook/diffusion/Tencent/HunyuanVideo-1.5",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
                   },
@@ -1800,28 +1837,28 @@
                     ]
                   }
                 ]
-              },
-              {
-                "group": "Browse",
-                "pages": [
-                  "cookbook/browse/by-modality",
-                  "cookbook/browse/by-use-case"
-                ]
-              },
-              {
-                "group": "SpecBundle",
-                "pages": [
-                  "cookbook/specbundle/supported_models",
-                  "cookbook/specbundle/specbundle_usage"
-                ]
-              },
-              {
-                "group": "Benchmarks",
-                "pages": [
-                  "cookbook/base/benchmarks/autoregressive_model_benchmark",
-                  "cookbook/base/benchmarks/diffusion_model_benchmark"
-                ]
               }
+            ]
+          },
+          {
+            "group": "SpecBundle",
+            "pages": [
+              "cookbook/specbundle/supported_models",
+              "cookbook/specbundle/specbundle_usage"
+            ]
+          },
+          {
+            "group": "Benchmarks",
+            "pages": [
+              "cookbook/base/benchmarks/autoregressive_model_benchmark",
+              "cookbook/base/benchmarks/diffusion_model_benchmark"
+            ]
+          },
+          {
+            "group": "Browse Models",
+            "pages": [
+              "cookbook/browse/by-modality",
+              "cookbook/browse/by-use-case"
             ]
           }
         ]
@@ -1835,15 +1872,6 @@
             "pages": [
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
-              "docs/sglang-diffusion/compatibility_matrix",
-              {
-                "group": "Disaggregated serving",
-                "pages": [
-                  "docs/sglang-diffusion/disaggregation",
-                  "docs/sglang-diffusion/disaggregation/stage-deployments",
-                  "docs/sglang-diffusion/disaggregation/stage-contracts"
-                ]
-              },
               {
                 "group": "Usage",
                 "pages": [
@@ -1854,6 +1882,14 @@
                   "docs/sglang-diffusion/models_with_ar",
                   "docs/sglang-diffusion/models_with_pe",
                   "docs/sglang-diffusion/api/post_processing"
+                ]
+              },
+              {
+                "group": "Disaggregated Serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
                 ]
               },
               {

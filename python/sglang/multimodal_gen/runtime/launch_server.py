@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.observability.metrics import (
     configure_metrics,
     start_role_metrics_server,
 )
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    init_diffusion_tracing,
+)
 from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.server_args import (
@@ -41,7 +44,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import configure_logger, 
 from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import init_diffusion_tracing
+from sglang.srt.utils.numa_utils import spawn_on_gpu_numa_node
 
 _SCHEDULER_SHUTDOWN_TIMEOUT_MS = 5000
 _WORKER_JOIN_TIMEOUT_S = 10
@@ -157,8 +160,13 @@ def _start_scheduler_processes(
     ranks: list[tuple[int, int]],
     name_prefix: str,
     ulysses_peer_devices: dict | None = None,
+    numa_node: list[int] | None = None,
 ) -> list[mp.Process]:
-    """Spawn a worker group, owning its pipes and children until all ranks are ready."""
+    """Spawn a worker group, owning its pipes and children until all ranks are ready.
+
+    Each rank starts on its GPU's NUMA node (``numa_node``, or the node NVML
+    reports), so its CPU work runs on local cores from the first import.
+    """
     context = mp.get_context("spawn")
     processes = []
     pending = {}
@@ -182,7 +190,8 @@ def _start_scheduler_processes(
                     name=f"{name_prefix}{rank}",
                     daemon=True,
                 )
-                process.start()
+                with spawn_on_gpu_numa_node(numa_node, local_rank):
+                    process.start()
                 processes.append(process)
                 writer.close()
                 pending[reader] = process
@@ -254,6 +263,7 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         ],
         "sglang-diffusionWorker-",
         _ulysses_peer_devices(server_args, local_num_gpus),
+        numa_node=server_args.numa_node,
     )
 
     logger.debug("All workers are ready")
@@ -350,7 +360,8 @@ def launch_pool_disagg_server(
         num_decoders,
     )
 
-    host = server_args.host or "127.0.0.1"
+    # All role processes run on this machine, regardless of the HTTP host.
+    host = "127.0.0.1"
 
     def find_port(start):
         return _find_available_port(start)
@@ -430,6 +441,7 @@ def launch_pool_disagg_server(
                         role_args_payload,
                         [(gpu_id, rank) for rank, gpu_id in enumerate(gpu_ids)],
                         f"sglang-pool-{role_type.value}-{inst_idx}-r",
+                        numa_node=role_args.numa_node,
                     )
                 )
 
@@ -444,7 +456,7 @@ def launch_pool_disagg_server(
         logger.info("All pool role instances ready")
 
         # Start DiffusionServer
-        frontend_endpoint = f"tcp://{host}:{server_args.scheduler_port}"
+        frontend_endpoint = server_args.scheduler_endpoint
 
         diffusion_server = DiffusionServer(
             sampling_params_cls=resolve_sampling_params_cls(server_args),
@@ -641,7 +653,7 @@ def launch_disagg_role(server_args: ServerArgs):
     """Launch a standalone disaggregated role instance (--disagg-role encoder/denoising/decoder).
 
     The instance:
-    1. Binds its work PULL socket on tcp://0.0.0.0:{scheduler_port}
+    1. Binds its work PULL socket on the configured P2P address and scheduler port
     2. Connects its result PUSH socket to the DiffusionServer head node
        (derived from --disagg-server-addr + role offset)
     3. Spawns GPU worker processes for the assigned role.
@@ -695,6 +707,7 @@ def launch_disagg_role(server_args: ServerArgs):
         role_args_payload,
         [(server_args.base_gpu_id + rank, rank) for rank in range(num_gpus)],
         f"sglang-{role_type.value}-r",
+        numa_node=role_args.numa_node,
     )
 
     logger.info(

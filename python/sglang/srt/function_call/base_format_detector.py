@@ -3,7 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
-import orjson
+import meteorjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -24,6 +24,7 @@ from sglang.srt.function_call.utils import (
     _find_common_prefix,
     _is_complete_json,
     _partial_json_loads,
+    localize_root_refs,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,9 @@ _MAX_STEPS_PER_CHUNK = 1024
 
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
+
+    # A missing or overridden native tag would break a requested constraint.
+    requires_native_tool_constraint = False
 
     def __init__(self):
         # Streaming state management
@@ -109,7 +113,7 @@ class BaseFormatDetector(ABC):
         Parses the text in one go. Returns success=True if the format matches, otherwise False.
         Note that leftover_text here represents "content that this parser will not consume further".
         """
-        action = orjson.loads(text)
+        action = meteorjson.loads(text)
         return StreamingParseResult(calls=self.parse_base_json(action, tools))
 
     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
@@ -472,7 +476,16 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tools = []
+        for tool in tools or []:
+            dumped = tool.model_dump()
+            function = dumped.get("function")
+            if isinstance(function, dict) and isinstance(
+                function.get("parameters"), dict
+            ):
+                parameters = function["parameters"]
+                function["parameters"] = localize_root_refs(parameters, parameters)
+            converted_tools.append(dumped)
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)
@@ -498,5 +511,45 @@ class BaseFormatDetector(ABC):
         ``tool_choice="auto"`` unless strict mode is requested. Formats with a
         token that unambiguously starts a tool payload can override this hook
         to constrain only the payload after that token.
+        """
+        return None
+
+    def get_inline_reasoning_format(self):
+        """Close the reasoning span opened by the prompt before the answer or calls."""
+        from xgrammar.structural_tag import AnyTextFormat, TagFormat
+
+        return TagFormat(
+            begin="",
+            content=AnyTextFormat(excludes=["<think>", "</think>"]),
+            end="</think>",
+        )
+
+    def supports_json_answer_or_tools(self) -> bool:
+        """Whether this detector's tool calls can be combined with a JSON
+        ``response_format`` in an ``OrFormat(json_answer, tool_calls)`` grammar.
+
+        Detectors whose tool syntax collides with bare JSON (e.g. Llama 3.2),
+        use explicit answer channels without a custom override (e.g. Harmony),
+        or use token-ID framing override this to ``False``.
+        """
+        return True
+
+    def get_answer_structural_tag(
+        self,
+        tools: List[Tool],
+        answer_format: Any,
+        *,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+        strict_arguments: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+    ) -> Optional[StructuralTag]:
+        """Return a model-native structural tag for automatic tool choice that
+        admits either tool calls or a final answer matching ``answer_format``.
+
+        Detectors with explicit answer channels (e.g. Kimi-K3) override this;
+        standard detectors return ``None`` and use generic ``OrFormat``
+        composition in ``FunctionCallParser``.
         """
         return None

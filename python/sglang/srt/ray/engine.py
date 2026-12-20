@@ -36,7 +36,12 @@ from sglang.srt.ray.scheduler_actor import SchedulerActor
 from sglang.srt.runtime_context import (
     get_parallel,
 )
-from sglang.srt.server_args import PortArgs, ServerArgs, compute_world_size
+from sglang.srt.server_args import (
+    PortArgs,
+    ServerArgs,
+    compute_world_size,
+    translate_renamed_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +238,8 @@ class RayEngine(Engine):
         # Set before super().__init__(): it launches the subprocesses, which need
         # the group to schedule the scheduler actors onto.
         self._placement_group = kwargs.pop("placement_group", None)
+        if kwargs.get("dllm_algorithm") == "NemotronFastDiffuser":
+            kwargs.setdefault("use_ray", True)
         if "log_level" not in kwargs:
             kwargs["log_level"] = "error"
         # Schedulers are separate Ray actors; default to the Ray-backed
@@ -241,6 +248,7 @@ class RayEngine(Engine):
             from sglang.srt.observability.ray_wrappers import build_ray_stat_loggers
 
             kwargs["stat_loggers"] = build_ray_stat_loggers()
+        translate_renamed_kwargs(kwargs)
         super().__init__(server_args=ServerArgs(**kwargs))
 
     def shutdown(self):
