@@ -74,11 +74,14 @@ def _run_fused_transformer_blocks(blocks, hidden_states, rotary_pos_emb):
             "MiniMax H3 video VAE decoder fuses each scaled residual add into the next RMSNorm"
         )
     # attn.to_qkv and ff.w1 take the normed rows straight into an autocast
-    # linear; storing them in its dtype skips a cast kernel (same rounding).
-    # Measured on ROCm only.
+    # linear; storing the fused scale-add rows in its dtype skips a cast
+    # kernel (same rounding). The first block's standalone RMSNorm keeps its
+    # FP32 rows on CUDA: that kernel's low-precision store rounds a few rows
+    # differently from FP32-then-cast, while the fused scale-add kernel is
+    # bit-equal on CUDA and ROCm.
     linear_dtype = None
     if (
-        current_platform.is_rocm()
+        (current_platform.is_rocm() or current_platform.is_cuda())
         and hidden_states.is_cuda
         and torch.is_autocast_enabled("cuda")
     ):
@@ -94,7 +97,9 @@ def _run_fused_transformer_blocks(blocks, hidden_states, rotary_pos_emb):
             fused_norm=True,
             pending=pending,
             pending_scale=pending_scale,
-            out_dtype=linear_dtype,
+            out_dtype=(
+                None if current_platform.is_cuda() and pending is None else linear_dtype
+            ),
         )
     return _scaled_residual_add(hidden_states, pending, pending_scale)
 
