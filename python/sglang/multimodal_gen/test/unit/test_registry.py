@@ -192,7 +192,8 @@ def test_model_id_with_a_shared_short_name(
         mirror,
         registered[repo if same_config else "Wan-AI/Wan2.2-I2V-A14B-Diffusers"],
     )
-    assert registry._get_config_info(path, model_id).pipeline_config_cls is expected
+    with caplog.at_level(logging.WARNING, logger="sglang.multimodal_gen.registry"):
+        assert registry._get_config_info(path, model_id).pipeline_config_cls is expected
     if expected is Wan_Animate_2_14B_Config:
         assert (
             "ambiguous" in caplog.text and repo in caplog.text and mirror in caplog.text
