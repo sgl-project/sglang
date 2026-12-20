@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import torch
 
+import sglang.srt.layers.attention.minimax_sparse.base as base_mod
+import sglang.srt.layers.attention.minimax_sparse.bf16_backend as bf16_mod
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse import (
     MiniMaxBF16SparseAttnBackend,
@@ -148,6 +150,98 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         self.assertIsNot(seen[0], batch)
         self.assertIs(seen[0].out_cache_loc, batch.out_cache_loc)
         self.assertEqual(batch.seq_lens.tolist(), [10, 20])
+
+
+class TestMiniMaxSparseFp8KvMsaWarning(CustomTestCase):
+    """An fp8_e4m3 main KV cache that cannot enter MSA (because the dense
+    backend is not trtllm_mha, so fp8 attn-GEMM mode is off) silently drops
+    to the Triton sparse path, which widens fp8 K/V to bf16 on every load —
+    a several-fold decode regression with no log line. The backend must
+    warn when fp8 is the *reason* MSA is off."""
+
+    _HF_CONFIG = SimpleNamespace(
+        text_config=None,
+        sparse_attention_config={
+            "sparse_index_dim": 128,
+            "sparse_block_size": 128,
+            "sparse_topk_blocks": 16,
+            "sparse_num_index_heads": 4,
+            "sparse_init_block": 0,
+            "sparse_local_block": 1,
+            "sparse_attention_freq": [1, 1, 1, 1],
+            "sparse_disable_index_value": [1, 1, 1, 1],
+            "sparse_score_type": "max",
+        },
+    )
+
+    def _make_backend(self, main_dtype, *, msa_fp8_variant=False):
+        pool = object.__new__(MiniMaxSparseKVPool)
+        pool.page_size = 128
+        pool.main_pool = SimpleNamespace(dtype=main_dtype, head_num=1)
+        runner = SimpleNamespace(
+            token_to_kv_pool=pool,
+            hisparse_coordinator=None,
+            req_to_token_pool=SimpleNamespace(
+                row_width=1024, req_to_token=torch.zeros(1, 128)
+            ),
+            model_config=SimpleNamespace(
+                context_len=1024,
+                num_attention_heads=64,
+                hf_config=self._HF_CONFIG,
+                quantization=None,
+                get_total_num_kv_heads=lambda: 4,
+            ),
+            server_args=SimpleNamespace(
+                # Non-trtllm_mha backend: fp8 attn-GEMM mode cannot engage.
+                attention_backend="fa4",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_draft_attention_backend=None,
+                kv_cache_dtype="fp8_e4m3",
+            ),
+        )
+        with (
+            get_context().override_server_args(
+                speculative_algorithm=None,
+                speculative_eagle_topk=None,
+                speculative_num_draft_tokens=None,
+            ),
+            envs.SGLANG_DISABLE_MSA.override(False),
+            envs.SGLANG_MINIMAX_M3_INDEXER_CP.override(True),
+            patch.object(bf16_mod, "msa_available", return_value=True),
+            patch.object(
+                base_mod, "m3_fp8_attn_gemm_enabled", return_value=msa_fp8_variant
+            ),
+        ):
+            return MiniMaxBF16SparseAttnBackend(runner)
+
+    def test_fp8_kv_without_msa_fp8_mode_warns(self):
+        with self.assertLogs(
+            "sglang.srt.layers.attention.minimax_sparse", level="WARNING"
+        ) as logs:
+            backend = self._make_backend(torch.float8_e4m3fn)
+        self.assertFalse(backend.use_msa)
+        self.assertTrue(
+            any("fp8" in w and "MSA" in w for w in logs.output),
+            msg=f"expected fp8/MSA warning, got {logs.output}",
+        )
+
+    def test_bf16_kv_enters_msa_silently(self):
+        # bf16 K/V is MSA's native path - use_msa True, no warning.
+        with self.assertNoLogs(
+            "sglang.srt.layers.attention.minimax_sparse", level="WARNING"
+        ):
+            backend = self._make_backend(torch.bfloat16)
+        self.assertTrue(backend.use_msa)
+
+    def test_fp8_kv_with_msa_fp8_mode_no_warning(self):
+        # fp8 K/V under fp8 attn-GEMM mode (trtllm_mha) legitimately stays
+        # in MSA's fp8 variant - no degradation warning.
+        with self.assertNoLogs(
+            "sglang.srt.layers.attention.minimax_sparse", level="WARNING"
+        ):
+            backend = self._make_backend(torch.float8_e4m3fn, msa_fp8_variant=True)
+        self.assertTrue(backend.use_msa)
 
 
 if __name__ == "__main__":
