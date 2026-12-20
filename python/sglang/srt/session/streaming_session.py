@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.session.session_controller import Session
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_npu
 
@@ -221,6 +222,8 @@ class StreamingSession:
             req.lock, slot.lock = slot.lock, None
             req.release_mm_inputs_on_abort()
             req.session.abort_req()
+            if isinstance(req.session, Session):
+                req.session.on_streaming_slot_released()
             return False
 
         finished_len = (
@@ -245,7 +248,14 @@ class StreamingSession:
         self._storage().park_row(slot)
 
         # Update turns to this successfully finished request.
-        req.session.finish_req(req)
+        session = req.session
+        session.finish_req(req)
+        # Only release committed historical media after an actual finish (not on
+        # retraction, where req.finished_reason is None and prefill will retry).
+        if req.finished_reason is not None and isinstance(session, Session):
+            session.release_committed_mm_features(
+                self._safe_committed_mm_prefix_len(slot.kv)
+            )
 
         return True
 
@@ -353,6 +363,22 @@ class StreamingSession:
         bonus token is not in it, and a draft accepted past the stop, or by
         the step in flight at the finish, is."""
         return kv.holds_mamba and get_spec().speculative_algorithm is not None
+
+    def _safe_committed_mm_prefix_len(self, kv: ReqKvInfo) -> int:
+        """Lower bound on the prefix length the next turn is guaranteed to reuse
+        from this slot without re-encoding historical media."""
+        if not kv.holds_kv:
+            return 0
+        safe_len = kv.kv_committed_len
+        if self._resumes_from_checkpoint(kv):
+            if kv.mamba_last_track_seqlen is None:
+                return 0
+            safe_len = min(safe_len, kv.mamba_last_track_seqlen)
+        if self.cache.page_size > 1:
+            safe_len = (safe_len // self.cache.page_size) * self.cache.page_size
+            if is_npu() and safe_len < kv.cache_protected_len:
+                return 0
+        return safe_len
 
     def _end_at_checkpoint(self, req: Req) -> None:
         """The record ends at its latest state checkpoint within the turn; the

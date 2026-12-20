@@ -21,22 +21,33 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.io_struct import CloseSessionReqInput
+from sglang.srt.managers.mm_schedule import _get_chunked_prefill_embedding
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
     MultimodalDataItem,
     MultimodalInputs,
 )
+from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    CudaIpcTensorTransportProxy,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.session.session_controller import Session, SessionController
+from sglang.srt.session.session_controller import (
+    Session,
+    SessionController,
+    _mm_items_retained_bytes,
+)
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB = 1 << 20
@@ -644,6 +655,232 @@ class TestSessionFork(CustomTestCase):
         with get_parallel().override(tp_rank=0):
             self.assertIsNone(self._fork([99], at="r1", offset=-2).to_finish)
             self.assertIsNotNone(self._fork([99], at="r1", offset=-3).to_finish)
+
+
+class TestStreamingSessionMmFeatureRelease(CustomTestCase):
+    def _append_packed_turn(
+        self,
+        session: Session,
+        rid: str,
+        num_tokens: int,
+        buf_bytes: int,
+        *,
+        with_copy_event: bool = False,
+        has_causal: bool = True,
+    ):
+        req = session.create_req(
+            _recv(rid, list(range(num_tokens))), tokenizer=None, vocab_size=VOCAB
+        )
+        start = len(req.origin_input_ids) - num_tokens
+        packed = torch.arange(buf_bytes, dtype=torch.uint8)
+        chunk = buf_bytes // 3
+        events = []
+        items = []
+        for cam in range(3):
+            feat = packed.narrow(0, cam * chunk, chunk)
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[(start + cam * 2, start + cam * 2 + 1)],
+                feature=feat,
+            )
+            item.set_pad_value()
+            if with_copy_event:
+                evt = MagicMock()
+                evt.query.return_value = False
+                item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = evt
+                events.append(evt)
+            items.append(item)
+        mm = MultimodalInputs(mm_items=items, has_causal_image_positions=has_causal)
+        req.extend_image_inputs(mm)
+        req.output_ids.extend([99, 100])
+        req.finished_reason = FINISH_LENGTH(length=2)
+        session.finish_req(req)
+        return req, items, events
+
+    def test_bounds_retained_bytes_deduplicates_packed_views_and_preserves_identity(
+        self,
+    ):
+        # 16 KiB cap with 10 KiB packed 3-camera turns keeps at most 1 turn live
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s",
+            streaming=True,
+            max_retained_mm_feature_bytes=16_384,
+        )
+        all_items = []
+        all_events = []
+        saved_identities = []
+        for step in range(5):
+            req, items, events = self._append_packed_turn(
+                session,
+                f"r{step}",
+                num_tokens=10,
+                buf_bytes=10_240,
+                with_copy_event=True,
+            )
+            self.assertEqual(req._session_mm_items, [])
+            all_items.append(items)
+            all_events.append(events)
+            saved_identities.append(
+                [(it.identity, it.hash, it.pad_value) for it in items]
+            )
+            committed = len(req.origin_input_ids) + len(req.output_ids)
+            session.release_committed_mm_features(committed)
+            retained = _mm_items_retained_bytes(req.multimodal_inputs.mm_items, 0)
+            self.assertLessEqual(retained, 16_384)
+
+        # turns 0..3 were evicted (all 3 sibling narrow views freed together), turn 4 kept
+        for step in range(4):
+            for item, (ident, h, pv), evt in zip(
+                all_items[step], saved_identities[step], all_events[step]
+            ):
+                self.assertIsNone(item.feature)
+                self.assertEqual(item.identity, ident)
+                self.assertEqual(item.hash, h)
+                self.assertEqual(item.pad_value, pv)
+                self.assertEqual(item.cache_key, ident)
+                evt.synchronize.assert_called_once()
+        for item in all_items[4]:
+            self.assertIsNotNone(item.feature)
+
+        # namespace hashing still works after earlier features were released
+        last_req = session.turns["r4"]
+        last_req.bind_multimodal_cache_namespace()
+        self.assertIsNotNone(last_req.cache_salt)
+
+        # forking across released media aborts cleanly instead of crashing
+        with get_parallel().override(tp_rank=0):
+            fork = session.create_req(
+                _recv("fork", [7], parent="r0", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+        self.assertIsInstance(fork.to_finish, FINISH_ABORT)
+        self.assertIn("features were released", fork.to_finish.message)
+
+    def test_non_streaming_and_non_causal_sessions_retain_mm_features(self):
+        non_streaming = Session(
+            capacity_of_str_len=0,
+            session_id="ns",
+            streaming=False,
+            max_retained_mm_feature_bytes=0,
+        )
+        req, items, _ = self._append_packed_turn(
+            non_streaming, "r0", num_tokens=10, buf_bytes=4096
+        )
+        self.assertEqual(non_streaming.release_committed_mm_features(100), 0)
+        self.assertTrue(all(it.feature is not None for it in items))
+
+        non_causal = Session(
+            capacity_of_str_len=0,
+            session_id="nc",
+            streaming=True,
+            max_retained_mm_feature_bytes=0,
+        )
+        req2, items2, _ = self._append_packed_turn(
+            non_causal, "r0", num_tokens=10, buf_bytes=4096, has_causal=False
+        )
+        self.assertEqual(non_causal.release_committed_mm_features(100), 0)
+        self.assertTrue(all(it.feature is not None for it in items2))
+
+    def test_committed_proxy_and_pool_lease_released_immediately(self):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s",
+            streaming=True,
+            max_retained_mm_feature_bytes=1024 * 1024,
+        )
+        req = session.create_req(
+            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        proxy = MagicMock(spec=CudaIpcTensorTransportProxy)
+        proxy.consumer_count = 1
+        proxy_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 2)],
+            feature=proxy,
+            hash=123,
+            pad_value=456,
+        )
+        proxy_item.set_identity(b"\x01" * 32)
+        lease_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(4, 5)],
+            feature=None,
+            precomputed_embeddings=torch.ones(2, 4),
+        )
+        lease_item.set_identity(b"\x02" * 32)
+        lease_item.set_embedding_pool_lease(object())
+        req.extend_image_inputs(MultimodalInputs(mm_items=[proxy_item, lease_item]))
+        req.output_ids.extend([99])
+        req.finished_reason = FINISH_LENGTH(length=1)
+        session.finish_req(req)
+
+        released = session.release_committed_mm_features(10)
+        self.assertEqual(released, 2)
+        proxy.release_without_reconstruction.assert_called_once_with(1)
+        self.assertIsNone(proxy_item.feature)
+        self.assertIsNone(lease_item.get_embedding_pool_lease())
+        self.assertIsNone(lease_item.precomputed_embeddings)
+
+    def test_mid_turn_abort_after_release_fails_cleanly_on_next_turn(self):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s",
+            streaming=True,
+            max_retained_mm_feature_bytes=1024,
+        )
+        req, _, _ = self._append_packed_turn(
+            session, "r0", num_tokens=10, buf_bytes=4096
+        )
+        session.release_committed_mm_features(len(req.origin_input_ids) + 2)
+        session.on_streaming_slot_released()
+        with get_parallel().override(tp_rank=0):
+            nxt = session.create_req(
+                _recv("r1", [1, 2]), tokenizer=None, vocab_size=VOCAB
+            )
+        self.assertIsInstance(nxt.to_finish, FINISH_ABORT)
+        self.assertIn("cannot resume after abort", nxt.to_finish.message)
+
+    def test_chunked_prefill_embedding_skips_released_pre_prefix_video_items(self):
+        # multi-span video item from turn 0 has feature=None before extend_prefix_len=10
+        released_video = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(2, 3), (5, 6)],
+            feature=None,
+        )
+        released_video.set_identity(b"\x10" * 32)
+        live_video = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(12, 13), (15, 16)],
+            feature=torch.ones(4, 8),
+        )
+        live_video.set_identity(b"\x20" * 32)
+
+        encoded_items = []
+
+        def fake_embed(items):
+            encoded_items.extend(items)
+            # 4 tokens for live_video's two 2-token spans
+            return torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
+
+        input_ids = torch.zeros(10, dtype=torch.long)
+        with patch.object(
+            mm_schedule, "embedding_cache", MultiModalStaticCache(max_size=0)
+        ):
+            emb, _ = _get_chunked_prefill_embedding(
+                data_embedding_func=fake_embed,
+                embedding_items=[released_video, live_video],
+                items_size=[0, 2],
+                prefix_length=[10],
+                extend_length=[10],
+                items_offset_list=[[(2, 3), (5, 6), (12, 13), (15, 16)]],
+                input_ids=input_ids,
+            )
+        self.assertEqual(encoded_items, [live_video])
+        torch.testing.assert_close(
+            emb, torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
+        )
 
 
 if __name__ == "__main__":

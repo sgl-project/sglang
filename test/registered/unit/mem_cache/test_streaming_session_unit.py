@@ -4,15 +4,23 @@ import pytest
 import torch
 
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     MatchResult,
 )
 from sglang.srt.mem_cache.common import drop_inflight_sampled_tail
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.session.session_controller import Session
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -422,6 +430,73 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         if component == "swa"
         else [list(range(32, 64))]
     )
+
+
+def test_streaming_session_releases_committed_mm_respecting_retract_and_page_floor(
+    monkeypatch,
+):
+    """Retraction and partial tail pages / untracked mamba never lose media features."""
+    req_to_token = torch.arange(128, dtype=torch.int32).reshape(1, 128)
+    tree_cache = _FakeInnerCache(
+        _FakeReqToTokenPool(req_to_token), _FakeAllocator(page_size=16), page_size=16
+    )
+    session = Session(
+        capacity_of_str_len=0,
+        session_id="session-mm",
+        streaming=True,
+        max_retained_mm_feature_bytes=0,
+    )
+    req = Req(
+        rid="r0",
+        origin_input_text=None,
+        origin_input_ids=list(range(20)),
+        sampling_params=SamplingParams(max_new_tokens=4),
+        session=session,
+        vocab_size=1024,
+    )
+    early = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(2, 12)], feature=torch.ones(1024)
+    )
+    tail = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(14, 18)], feature=torch.ones(1024)
+    )
+    req.extend_image_inputs(MultimodalInputs(mm_items=[early, tail]))
+    req.kv = ReqKvInfo(
+        req_pool_idx=0, kv_committed_len=20, kv_allocated_len=20, cache_protected_len=0
+    )
+    tree_cache.maybe_hand_to_session(req)
+
+    # retraction (finished_reason=None): neither item may be released
+    monkeypatch.setattr(
+        "sglang.srt.session.streaming_session.get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    assert tree_cache.session.try_cache_finished_req(req)
+    assert early.feature is not None and tail.feature is not None
+
+    # actual finish with page_size=16: safe floor is 16 -> early (end=12) freed, tail (end=18) kept
+    req.kv = tree_cache.session.slots["session-mm"].kv
+    req.finished_reason = FINISH_LENGTH(length=0)
+    assert tree_cache.session.try_cache_finished_req(req)
+    assert early.feature is None
+    assert tail.feature is not None
+
+    # speculative mamba with missing checkpoint returns 0, tracked checkpoint caps floor
+    kv_mamba = ReqKvInfo(
+        req_pool_idx=0,
+        kv_committed_len=20,
+        kv_allocated_len=20,
+        cache_protected_len=0,
+        mamba_pool_idx=torch.tensor(0),
+        mamba_last_track_seqlen=None,
+    )
+    monkeypatch.setattr(
+        "sglang.srt.session.streaming_session.get_spec",
+        lambda: SimpleNamespace(speculative_algorithm="EAGLE"),
+    )
+    assert tree_cache.session._safe_committed_mm_prefix_len(kv_mamba) == 0
+    kv_mamba.mamba_last_track_seqlen = 16
+    assert tree_cache.session._safe_committed_mm_prefix_len(kv_mamba) == 16
 
 
 if __name__ == "__main__":

@@ -1352,6 +1352,29 @@ def _get_chunked_prefill_embedding(
         ):
             continue
 
+        # drop pre-prefix items whose payloads were released by streaming sessions;
+        # spans strictly before extend_prefix_len contribute no rows to this chunk
+        if any(
+            item.offsets
+            and max(end for _, end in item.offsets) < extend_prefix_len
+            and item.feature is None
+            and item.precomputed_embeddings is None
+            for item in embedding_items_per_req
+        ):
+            embedding_items_per_req = [
+                item
+                for item in embedding_items_per_req
+                if not (
+                    item.offsets
+                    and max(end for _, end in item.offsets) < extend_prefix_len
+                    and item.feature is None
+                    and item.precomputed_embeddings is None
+                )
+            ]
+            items_offset = [
+                off for item in embedding_items_per_req for off in item.offsets
+            ]
+
         req_info = PerImageRequestInfo(
             req_idx=i,
             items=embedding_items_per_req,
