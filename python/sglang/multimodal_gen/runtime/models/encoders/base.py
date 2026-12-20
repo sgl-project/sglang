@@ -191,6 +191,9 @@ class EncoderTensorParallelMixin:
     def bind_encoder_tp_group(self, tp_group: GroupCoordinator) -> None:
         self._encoder_tp_group = tp_group
 
+    def _prepare_encoder_kwargs(self, kwargs):
+        return kwargs
+
     def __call__(self, *args, **kwargs):
         tp_group = self._encoder_tp_group
         forward = super().__call__
@@ -199,9 +202,10 @@ class EncoderTensorParallelMixin:
             cache_group = get_tp_group()
 
         def run():
-            return cached_encoder_call(
-                self, args, kwargs, lambda: forward(*args, **kwargs), cache_group
-            )
+            def compute():
+                return forward(*args, **self._prepare_encoder_kwargs(kwargs))
+
+            return cached_encoder_call(self, args, kwargs, compute, cache_group)
 
         if tp_group is None:
             return run()

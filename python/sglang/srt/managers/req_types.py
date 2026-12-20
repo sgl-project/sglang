@@ -12,6 +12,7 @@ import logging
 from array import array
 from functools import lru_cache
 from typing import (
+    Any,
     Callable,
     ClassVar,
     Dict,
@@ -34,6 +35,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
@@ -343,6 +345,25 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             )
         )
 
+    def set_embedding_pool_lease(self, lease: Any) -> None:
+        """Attach a non-serialized EmbeddingPool slot lease outside model_specific_data."""
+        self.__dict__["_embedding_pool_lease"] = lease
+
+    def get_embedding_pool_lease(self) -> Any:
+        """Return the attached EmbeddingPool slot lease, if any."""
+        return self.__dict__.get("_embedding_pool_lease")
+
+    def clear_embedding_pool_lease(self) -> bool:
+        """Drop this item's reference to any EmbeddingPool slot lease."""
+        return self.__dict__.pop("_embedding_pool_lease", None) is not None
+
+    def __copy__(self) -> MultimodalDataItem:
+        copied = msgspec.structs.replace(self)
+        lease = self.get_embedding_pool_lease()
+        if lease is not None:
+            copied.set_embedding_pool_lease(lease)
+        return copied
+
     def release_transport_proxies(self, consumer_count: int = 1) -> None:
         """Best-effort release of proxies left by an abandoned request."""
         retained_proxy = self.model_specific_data.pop(
@@ -362,6 +383,9 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
                     "Failed to release an abandoned multimodal transport proxy",
                     exc_info=True,
                 )
+        if self.clear_embedding_pool_lease():
+            # Drop the zero-copy view so a recycled pool segment cannot be read later.
+            self.precomputed_embeddings = None
 
     @staticmethod
     def _resolve_transport_consumer_count(proxy, requested_count: int) -> int:
@@ -522,8 +546,9 @@ class MultimodalProcessorOutput(
         if new_values is values:
             return self
         new_values = iter(new_values)
-        mm_items = [
-            msgspec.structs.replace(
+        mm_items = []
+        for item in self.mm_items:
+            new_item = msgspec.structs.replace(
                 item,
                 feature=next(new_values),
                 precomputed_embeddings=next(new_values),
@@ -531,9 +556,15 @@ class MultimodalProcessorOutput(
                     key: next(new_values) for key in item.model_specific_data
                 },
             )
-            for item in self.mm_items
-        ]
-        return msgspec.structs.replace(self, mm_items=mm_items)
+            lease = item.get_embedding_pool_lease()
+            if lease is not None:
+                new_item.set_embedding_pool_lease(lease)
+            mm_items.append(new_item)
+        new_output = msgspec.structs.replace(self, mm_items=mm_items)
+        wrapper_lease = self.__dict__.get("_embedding_pool_lease")
+        if wrapper_lease is not None:
+            new_output.__dict__["_embedding_pool_lease"] = wrapper_lease
+        return new_output
 
     @staticmethod
     def build_padded_input_ids(input_ids, mm_items: List[MultimodalDataItem]):
@@ -737,6 +768,18 @@ class MultimodalInputs:
             finally:
                 item.feature = None
 
+    def offload_embedding_pool_views(self) -> None:
+        """Copy pool-backed embeddings to host and free their EmbeddingPool slots."""
+        for item in self.mm_items:
+            if item.get_embedding_pool_lease() is None:
+                continue
+            precomputed = item.precomputed_embeddings
+            if isinstance(precomputed, torch.Tensor):
+                # Synchronous copy, so the slot is freed only after the bytes left it.
+                item.precomputed_embeddings = precomputed.to("cpu", copy=True)
+            item.keep_device_embedding = False
+            item.clear_embedding_pool_lease()
+
     @staticmethod
     def from_processor_output(
         obj: MultimodalProcessorOutput, *, requires_mm_token_modalities: bool = False
@@ -749,6 +792,8 @@ class MultimodalInputs:
         reconstruct_device = None
         try:
             for mm_item in mm_items:
+                # Only the encoder pins an item to a rank; drop a pin from the input.
+                mm_item.model_specific_data.pop(DP_ENCODER_RANK_KEY, None)
                 if (
                     mm_item.has_cuda_ipc_proxy()
                     and not mm_item.can_defer_cuda_ipc_feature_reconstruction()

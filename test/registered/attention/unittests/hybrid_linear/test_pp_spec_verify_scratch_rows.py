@@ -220,7 +220,7 @@ class _Lfm2(_Harness):
             n_groups=0,
             num_heads=1,
             head_dim=1,
-            state_size=1,
+            state_size=0,
             conv_kernel=3,
         )
         req_pool = HybridReqToTokenPool(
