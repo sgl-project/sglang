@@ -330,17 +330,21 @@ class LLaDAImageTextEncoderRunner:
             prefill_max_requests=len(reqs),
             dllm_config=None,
         )
-        for req in reqs:
-            req.init_next_round_input(self.tree_cache)
-            result = adder.add_one_req(
-                req, has_chunked_req=False, truncation_align_size=None
-            )
-            if not result.admitted:
-                raise RuntimeError(
-                    "Insufficient prefill capacity for LLaDA-Image conditioning"
-                )
-            if result.scan_verdict != AddReqResult.CONTINUE:
-                break
+        with self.tree_cache.prefill_scan(
+            adder.memory_budget, queue_size=len(reqs)
+        ) as match:
+            for req in reqs:
+                with match(req) as scope:
+                    outcome = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    if not outcome.admitted:
+                        raise RuntimeError(
+                            "Insufficient prefill capacity for LLaDA-Image conditioning"
+                        )
+                    scope.keep()
+                    if outcome.scan_verdict != AddReqResult.CONTINUE:
+                        break
 
         if len(adder.can_run_list) != len(reqs):
             raise RuntimeError("Could not batch all LLaDA-Image conditioning prompts")

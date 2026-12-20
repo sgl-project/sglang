@@ -13,6 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -326,6 +327,40 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertEqual(slots, [11, 12])
         self.assertEqual(req.kv.mamba_pool_idx.item(), 10)
         self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)
+
+    def test_dllm_stop_retains_only_admitted_matches(self):
+        """The same stop verdict can reject a row or admit the last row."""
+        for admitted in (False, True):
+            with self.subTest(admitted=admitted):
+                sched, req, slots, _ = self._build_fixture(trigger="no_token")
+                self.adder.add_one_req.return_value = PrefillOutcome(
+                    admitted=admitted, scan_verdict=AddReqResult.NO_TOKEN
+                )
+                verdict = sched.process_dllm_incoming_reqs(
+                    self.adder, [req], sched.running_batch
+                )
+                self.assertEqual(verdict, AddReqResult.NO_TOKEN)
+                self.assertTrue(sched.running_batch.batch_is_full)
+                self.assertEqual(req.kv.holds_mamba, admitted)
+                self.assertEqual(req.kv.mamba_cow_src_index is not None, admitted)
+                self.assertEqual(sorted(slots), [11, 12] if admitted else [10, 11, 12])
+
+    def test_unranked_tail_probes_without_reserving_state(self):
+        """A waiting row can carry a prefix length without owning a working copy."""
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        sched.tree_cache.supports_fast_match_prefix = lambda: True
+        planner = SchedulePlanner(
+            policy="lpm",
+            tree_cache=sched.tree_cache,
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=False,
+        )
+        planner._prepare_unranked_tail([req], ())
+        self.assertEqual(req.prefix_len, 128)
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertFalse(req.kv.holds_mamba)
+        self.assertEqual(slots, [10, 11, 12])
 
     def test_rejection_keeps_existing_destination_but_drops_copy(self):
         sched, req, slots, _ = self._build_fixture(trigger="no_token")

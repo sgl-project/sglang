@@ -462,37 +462,40 @@ class SchedulerDllmMixin:
         running_batch: ScheduleBatch,
     ) -> AddReqResult:
         """Process incoming DLLM requests with resource allocation and preemption."""
-        res = AddReqResult.CONTINUE
-        for req in reqs:
-            # Check if batch is full
-            running_bs = len(running_batch.reqs)
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs, num_held_rows=num_held_rows
-            ):
-                running_batch.batch_is_full = True
-
-            # Try preemption if batch is full
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
+        with self.tree_cache.prefill_scan(
+            adder.memory_budget, queue_size=len(reqs)
+        ) as match:
+            for req in reqs:
+                # Check if batch is full
+                running_bs = len(running_batch.reqs)
+                num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+                if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
+                    running_bs, num_held_rows=num_held_rows
                 ):
-                    break
-
-            # Prepare and add request
-            req.init_next_round_input(self.tree_cache)
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=True,
-                truncation_align_size=self.truncation_align_size,
-            ).scan_verdict
-
-            if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
                     running_batch.batch_is_full = True
-                break
 
-        return res
+                # Try preemption if batch is full
+                if running_batch.batch_is_full:
+                    if (
+                        not self.enable_priority_preemption
+                        or not adder.preempt_to_schedule(req, self.request_retirer)
+                    ):
+                        break
+
+                with match(req) as scope:
+                    outcome = adder.add_one_req(
+                        req,
+                        has_chunked_req=True,
+                        truncation_align_size=self.truncation_align_size,
+                    )
+                    if outcome.admitted:
+                        scope.keep()
+                    if outcome.scan_verdict == AddReqResult.NO_TOKEN:
+                        running_batch.batch_is_full = True
+                    if outcome.scan_verdict != AddReqResult.CONTINUE:
+                        return outcome.scan_verdict
+
+        return AddReqResult.CONTINUE
 
     def process_dllm_staging_reqs(
         self: Scheduler, adder: PrefillAdder, reqs: List[Req]
