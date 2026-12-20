@@ -41,6 +41,7 @@ from sglang.srt.configs.model_config import (
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
@@ -183,14 +184,17 @@ def _should_elide_dsa_index_k(
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse, MLA host backup, and PD transfer copy every latent layer, so
-    # they keep the consumers' latent buffers even where index keys are elided.
+    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
     memory_config = get_memory()
+    disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
-        and not memory_config.enable_hierarchical_cache
-        and get_disagg().disaggregation_mode == "null"
+        and memory_config.hicache_storage_key_scheme != "unified"
+        and (
+            disagg.disaggregation_mode == "null"
+            or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
+        )
     )
 
 
@@ -2580,12 +2584,31 @@ class KVCacheConfigurator:
                 "Choose another --kv-cache-dtype."
             )
 
+    def _kv_cache_dtype_skip_layers_swa_dtype(self) -> Optional[torch.dtype]:
+        """SWA sub-pool dtype under --kv-cache-dtype-skip-layers, else None."""
+        from sglang.srt.mem_cache.kv_cache_dtype import (
+            kv_cache_dtype_skip_layers_swa_dtype,
+        )
+
+        return kv_cache_dtype_skip_layers_swa_dtype(
+            kv_cache_dtype=self.kv_cache_dtype,
+            model_dtype=self.model_dtype,
+            is_draft_worker=self.is_draft_worker,
+        )
+
+    def _reject_kv_cache_dtype_skip_layers(self, *, pool: str) -> None:
+        if self._kv_cache_dtype_skip_layers_swa_dtype() is not None:
+            raise NotImplementedError(
+                f"--kv-cache-dtype-skip-layers does not support {pool}."
+            )
+
     def _build_ascend_swa_kv_pool(
         self,
         *,
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
     ) -> KVCache:
+        self._reject_kv_cache_dtype_skip_layers(pool="the Ascend KV pool")
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKVPool,
         )
@@ -2929,7 +2952,7 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+            fp8_cast_on_write=uses_dsa_fp8_cast_on_write(self.model_config.hf_config),
             use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             **pool_kwargs,
         )
@@ -2971,6 +2994,7 @@ class KVCacheConfigurator:
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
 
+        self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=swa_max_total_num_tokens,
@@ -3027,6 +3051,14 @@ class KVCacheConfigurator:
                     f"{mla_pool_class.__name__}."
                 )
             mla_pool_kwargs["post_capture_active"] = True
+        if (
+            _is_hip
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dflash()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            # Only draft keys may saturate on FP8 writes.
+            mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3069,6 +3101,20 @@ class KVCacheConfigurator:
             if self.kv_cache_dtype_str == "mxfp8"
             else mha_pool_class
         )
+        # --kv-cache-dtype-skip-layers: the sliding-window sub-pool keeps the
+        # model dtype while the full-attention sub-pool stores FP8.
+        swa_dtype = self._kv_cache_dtype_skip_layers_swa_dtype()
+        if swa_dtype is not None and (
+            self.is_hybrid_swa_compress or self.kv_cache_dtype != torch.float8_e4m3fn
+        ):
+            raise NotImplementedError(
+                "--kv-cache-dtype-skip-layers needs an FP8 E4M3 KV cache and "
+                "sliding-window layers with the full layers' head geometry."
+            )
+        if swa_dtype is not None:
+            # Passed only when set, so a custom hybrid_pool_class needs to
+            # accept it only when it supports the flag.
+            kwargs["swa_dtype"] = swa_dtype
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
         # The draft SWA ring must cover the target allocator's full token capacity.
@@ -3219,7 +3265,9 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+                    fp8_cast_on_write=uses_dsa_fp8_cast_on_write(
+                        self.model_config.hf_config
+                    ),
                     skip_topk_layers=(
                         None
                         if self.is_draft_worker
@@ -3701,6 +3749,37 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        if (
+            self.device == "npu"
+            and not self.is_draft_worker
+            and get_parallel().dcp_enabled
+            and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
+            and is_deepseek_dsa(self.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+                runtime_gather_reserve_bytes,
+            )
+
+            context_tokens = self.model_config.context_len
+            if (max_total_tokens := get_schedule().max_total_tokens) is not None:
+                context_tokens = min(
+                    context_tokens,
+                    self.logical_token_capacity(max_total_num_tokens=max_total_tokens),
+                )
+            gather_bytes = runtime_gather_reserve_bytes(
+                self.model,
+                max(
+                    get_schedule().chunked_prefill_size or 0,
+                    get_schedule().max_prefill_tokens or 0,
+                ),
+                context_tokens=context_tokens,
+                kv_element_size=self.kv_cache_dtype.itemsize,
+                page_size=get_schedule().page_size,
+            )
+            slack_gb += gather_bytes / (1 << 30)
+            logger.info(
+                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
+            )
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
