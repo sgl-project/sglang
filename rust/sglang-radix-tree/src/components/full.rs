@@ -542,6 +542,9 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                         let n_len = loaded.host_value_len(FULL) as i64;
                         loaded
                             .set_device_value(FULL, device_indices.narrow(0, offset, n_len).copy());
+                        if let Some(metrics) = &mut tree_core.page_metrics {
+                            metrics.adopt(loaded.id, loaded.key.atom_len() / tree_core.page_size);
+                        }
                         let locked = loaded.device_lock_ref(FULL) > 0;
                         let tokens = tree_core.component_reclaimable_value_len_(loaded_idx, FULL);
                         offset += n_len;

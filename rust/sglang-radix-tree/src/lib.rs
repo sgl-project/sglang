@@ -19,6 +19,7 @@
 mod cache_action;
 mod components;
 mod node;
+mod page_metrics;
 #[cfg(feature = "python-extension")]
 #[doc(hidden)]
 pub mod python_bindings;
