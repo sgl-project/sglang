@@ -367,6 +367,72 @@ class TestZayaCCA(CustomTestCase):
         self.assertIs(cca._packed_qkv_weight, packed)
         self._check_prefill_then_decode(cca, config)
 
+    def test_pack_conv_qk_cpu_fallback(self):
+        cca, _ = _make_tiny_cca(seed=3)
+        cca.pack_conv_qk()
+        self.assertIsNone(cca._conv_qk1_weight)
+        self.assertIsNone(cca._conv_qk1_bias)
+        x = torch.randn(2, cca.in_out_ch, cca.total_padding + 3, dtype=torch.float32)
+        torch.testing.assert_close(
+            cca._apply_conv_qk_blc(x), cca.conv_qk(x).transpose(1, 2)
+        )
+
+    def test_pack_conv_qk_cuda_parity_and_reload(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        cca, _ = _make_tiny_cca(seed=5)
+        cca.to(device="cuda", dtype=torch.bfloat16)
+        cca.pack_conv_qk()
+
+        w_buf = cca._conv_qk1_weight
+        b_buf = cca._conv_qk1_bias
+        self.assertIsNotNone(w_buf)
+        self.assertIsNotNone(b_buf)
+        self.assertNotEqual(b_buf.data_ptr(), cca.conv_qk[1].bias.data_ptr())
+
+        with torch.no_grad():
+            cca.conv_qk[1].weight.add_(0.05)
+            cca.conv_qk[1].bias.add_(0.01)
+            cca.pack_conv_qk()
+        self.assertIs(cca._conv_qk1_weight, w_buf)
+        self.assertIs(cca._conv_qk1_bias, b_buf)
+        self.assertEqual(cca._conv_qk1_weight.data_ptr(), w_buf.data_ptr())
+        self.assertEqual(cca._conv_qk1_bias.data_ptr(), b_buf.data_ptr())
+
+        # Grad-enabled calls fall back safely instead of calling baddbmm(..., out=).
+        x_grad = torch.randn(
+            2,
+            cca.in_out_ch,
+            cca.total_padding + 1,
+            device="cuda",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        self.assertTrue(cca._apply_conv_qk_blc(x_grad).requires_grad)
+
+        with torch.no_grad():
+            for bsz, l_out in [(0, 1), (1, 1), (4, 1), (2, 5)]:
+                x = torch.randn(
+                    bsz,
+                    cca.in_out_ch,
+                    cca.total_padding + l_out,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                out = cca._apply_conv_qk_blc(x)
+                ref = cca.conv_qk(x).transpose(1, 2)
+                self.assertEqual(out.shape, ref.shape)
+                self.assertEqual(out.dtype, ref.dtype)
+                if bsz > 0:
+                    y_dw = cca.conv_qk[0](x)
+                    fp32 = torch.nn.functional.conv1d(
+                        y_dw.float(),
+                        cca.conv_qk[1].weight.float(),
+                        cca.conv_qk[1].bias.float(),
+                        groups=cca.conv_qk[1].groups,
+                    ).transpose(1, 2)
+                    torch.testing.assert_close(out.float(), fp32, atol=2e-2, rtol=2e-2)
+
     def _check_prefill_then_decode(self, cca, config):
 
         S0, S1 = 4, 2
