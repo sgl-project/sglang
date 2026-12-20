@@ -1137,15 +1137,12 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         )
 
         # Prefill Mamba track end caps at bidir_prefix_len.
-        sb = ScheduleBatch.__new__(ScheduleBatch)
-        sb.model_config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(mamba_chunk_size=64)
+        from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+            encode_track_seqlen,
         )
-        sb.tree_cache = SimpleNamespace(page_size=1)
-        sb.req_to_token_pool = SimpleNamespace(
-            get_mamba_ping_pong_other_idx=lambda idx: 1 - idx
-        )
-        sb.token_to_kv_pool_allocator = SimpleNamespace()
+        from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
+
+        pool = SimpleNamespace(get_mamba_ping_pong_other_idx=lambda idx: 1 - idx)
         req_pref = Req(
             rid="pref",
             origin_input_text="",
@@ -1158,21 +1155,32 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         req_pref.kv.mamba_next_track_idx = 0
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_cache_chunk_size",
+                "sglang.srt.mem_cache.prefill_checkpoint.mamba_cache_chunk_size",
                 return_value=64,
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_checkpoint_grid",
+                "sglang.srt.mem_cache.prefill_checkpoint.mamba_checkpoint_grid",
                 return_value=64,
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.kv_storage_of",
+                "sglang.srt.mem_cache.prefill_checkpoint.kv_storage_of",
                 return_value=SimpleNamespace(advance=lambda *_a, **_kw: None),
             ),
         ):
-            entry = sb._mamba_radix_cache_v2_req_prepare_for_extend(req_pref)
-        self.assertTrue(entry.track_mask)
-        self.assertEqual(entry.track_seqlen, 65)
+            entry = prepare_checkpoint(
+                req_pref,
+                tree_page=1,
+                state_chunk_size=64,
+                pool=pool,
+                allocator=SimpleNamespace(),
+            )
+        self.assertEqual(entry.depth, 64)
+        self.assertEqual(
+            encode_track_seqlen(
+                entry, prefix_len=0, extend_len=140, state_chunk_size=64
+            ),
+            65,
+        )
 
         # Decode prepare_for_decode clears track masks on bidir requests only.
         dec_bidir = Req(

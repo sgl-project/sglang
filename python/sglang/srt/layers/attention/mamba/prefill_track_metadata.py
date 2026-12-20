@@ -6,6 +6,31 @@ before these row indices gather physical source and destination slots.
 
 from dataclasses import dataclass
 from itertools import accumulate
+from typing import TYPE_CHECKING
+
+from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.prefill_checkpoint import PrefillCheckpoint
+
+
+def encode_track_seqlen(
+    row: "PrefillCheckpoint", *, prefix_len: int, extend_len: int, state_chunk_size: int
+) -> int:
+    """Encode the cache depth for both the device and host row selectors."""
+    if row.depth is None:
+        return -1
+    if row.kind == "streaming":
+        return exact_track_seqlen(row.depth)
+
+    last_chunk = prefix_len + extend_len // state_chunk_size * state_chunk_size
+    if row.kind == "tail" and row.depth == last_chunk:
+        # An aligned end selects the final state. For a partial last chunk
+        # the same length selects its preceding snapshot.
+        return prefix_len + extend_len
+    # An aligned interior depth would select the final state too. Offset the
+    # selector into the following chunk to read the intermediate snapshot.
+    return row.depth + 1
 
 
 @dataclass
