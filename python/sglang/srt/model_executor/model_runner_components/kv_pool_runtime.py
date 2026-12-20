@@ -121,7 +121,9 @@ def compute_post_capture_kv_resize(
     )
     base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
-    decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
+    decode_max_bs = int(
+        model_runner.post_capture_decode_max_bs or decode_cuda_graph_config.max_bs or 0
+    )
     running_requests = int(model_runner.max_running_requests or decode_max_bs or 1)
     eager_decode_gap = (
         get_disagg().disaggregation_mode != "prefill"
