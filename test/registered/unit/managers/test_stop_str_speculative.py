@@ -54,8 +54,24 @@ class _FakeTokenizer:
     eos_token_id = -1
     additional_stop_token_ids = None
 
-    def decode(self, ids):
+    def decode(self, ids, **_kwargs):
         return "".join(ID_TO_TEXT[int(i)] for i in ids)
+
+
+class _VisibilityTokenizer(_FakeTokenizer):
+    """Models a real tokenizer: EOS renders as special text only when visible."""
+
+    eos_token_id = EOS_ID
+
+    # Mirrors HuggingFace's default: raw decode keeps special tokens. The
+    # scheduler must pass the detokenizer's visibility flags explicitly.
+    def decode(
+        self, ids, *, skip_special_tokens=False, spaces_between_special_tokens=True
+    ):
+        text = "".join(
+            "<|im_end|>" if int(i) == EOS_ID else ID_TO_TEXT[int(i)] for i in ids
+        )
+        return text.replace("<|im_end|>", "") if skip_special_tokens else text
 
 
 class _MockTokenizerForNormalize:
@@ -382,6 +398,30 @@ class TestStopStrSpeculative(unittest.TestCase):
             ),
             "",
         )
+
+    def test_zero_width_stop_regex_does_not_match_hidden_special_tokens(self):
+        """With default skip_special_tokens, a \\b inside a hidden EOS is not a
+        boundary in the visible text and must not delete the visible dots."""
+        from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+
+        DOT = 60
+        req = _make_req([DOT] * 8 + [EOS_ID], stop_regex=[r"\b"])
+        req.tokenizer = _VisibilityTokenizer()
+        req.update_finish_state(1)
+        self.assertTrue(req.finished())
+        finish_reason = req.finished_reason.to_json()
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        for no_stop_trim in (False, True):
+            self.assertEqual(
+                DetokenizerManager.trim_matched_stop(
+                    stub, "........", finish_reason, no_stop_trim
+                ),
+                "........",
+            )
+        # It finishes at the real EOS token instead of matching inside the hidden text.
+        self.assertEqual(finish_reason["matched"], EOS_ID)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ class _FakeTokenizer:
     eos_token_id = -1
     additional_stop_token_ids = None
 
-    def decode(self, ids):
+    def decode(self, ids, **_kwargs):
         return "".join(ID_TO_TEXT[int(i)] for i in ids)
 
 

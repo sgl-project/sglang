@@ -1310,6 +1310,16 @@ class Req(ReqDllmMixin):
         # when speculative decoding accepts multiple tokens per step.
         return min(max_len_tail_str + max(new_accepted_len - 1, 0), avail)
 
+    def _decode_stop_tokens(self, token_ids) -> str:
+        # Match the detokenizer's view of the output: by default special tokens
+        # are hidden, so a zero-width regex must not match inside a hidden EOS
+        # and count its characters as a suffix of the visible text.
+        return self.tokenizer.decode(
+            token_ids,
+            skip_special_tokens=self.sampling_params.skip_special_tokens,
+            spaces_between_special_tokens=self.sampling_params.spaces_between_special_tokens,
+        )
+
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
         if (
@@ -1321,7 +1331,7 @@ class Req(ReqDllmMixin):
         tail_len = self._stop_match_tail_len(new_accepted_len)
         if tail_len <= 0:
             return ""
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+        return self._decode_stop_tokens(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
@@ -1409,7 +1419,7 @@ class Req(ReqDllmMixin):
         for token_count in range(
             max(1, len(token_window) - new_accepted_len + 1), len(token_window)
         ):
-            hit = find_match(self.tokenizer.decode(token_window[:token_count]))
+            hit = find_match(self._decode_stop_tokens(token_window[:token_count]))
             if hit is not None:
                 matched_text, suffix_len = hit
                 return start + token_count, matched_text, suffix_len
