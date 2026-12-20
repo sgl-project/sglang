@@ -11,6 +11,9 @@ from sglang.srt.environ import envs
 from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
 m31_live_kernel = _require_amd_op("attention.minimax_m31.nvfp4.live_qkv_insert")
 m31_wr3_kernel = _require_amd_op("attention.minimax_m31.nvfp4.wr3_qkv_insert")
+m31_qkv_fused_pkg = _require_amd_op(
+    "attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128"
+)
 from sglang.srt.models.minimax_common.amd.m31_akr_qkv import AkrQkvInput
 from sglang.srt.models.minimax_common.amd.minimax_m3_hip import (
     MiniMaxM3Nvfp4KVPool, get_forward_context, nvfp4_layer_caches,
@@ -58,6 +61,8 @@ def index_pages(index, main):
 def constants(cs):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Missing BF16 rotary warmup")
+    if os.getenv("M31_V23_FUSED_QKV_INSERT", "1") != "0":
+        m31_qkv_fused_pkg.host.warmup_sglang(cs.device)
     if os.getenv("M31_V7_WR3", "1") != "0":
         m31_wr3_kernel.get_scratch(cs.device)
         m31_wr3_kernel.compile_ks4_qkv()
@@ -121,10 +126,35 @@ def try_prepare(attn, x, pos, batch):
     trig, unit = constants(cs)
     slots64 = slots if slots.dtype == torch.int64 else slots.to(torch.int64)
     pos64 = pos if pos.dtype == torch.int64 else pos.to(torch.int64)
+    iq = torch.empty((n, 128), device=device, dtype=torch.float8_e4m3fn)
+    if (
+        os.getenv("M31_V23_FUSED_QKV_INSERT", "1") != "0"
+        and isinstance(x, AkrQkvInput)
+        and 1 <= n <= 288
+        and x.codes.shape[0] >= 16
+        and x.codes.is_contiguous() and x.scales.is_contiguous()
+        and proj.weight.shape == (2560, 6144)
+        and proj.weight_scale_inv.shape == (2560, 192)
+        and proj.weight.is_contiguous() and proj.weight_scale_inv.is_contiguous()
+        and proj.weight.dtype == torch.float8_e4m3fn
+        and proj.weight_scale_inv.dtype == torch.uint8
+        and proj.weight.device == proj.weight_scale_inv.device == device
+        and attn.q_norm.variance_epsilon >= 2.0**-126
+    ):
+        q = torch.empty((n, 2048), dtype=BF, device=device)
+        ins_fused = (*weights, trig, pos64, slots64, slots64, main, index, unit, unit, q, iq)
+        if m31_qkv_fused_pkg.host.mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
+            x.codes, x.scales, proj.weight, proj.weight_scale_inv, n, ins_fused, attn.q_norm.variance_epsilon
+        ):
+            attn._mark_sparse_kv_cached_by_fusion(batch, lid)
+            if lid == 1 and ("fused", n) not in _LOGGED:
+                _LOGGED.add(("fused", n))
+                logger.info("M31_V23_FUSED_QKV_INSERT active rows=%d", n)
+            dummy = torch.empty((n, 128), dtype=BF, device=device)
+            return q, dummy, dummy, iq, dummy
     slab = torch.empty(n * 2432, dtype=BF, device=device)
     q = slab[:n * 2048].view(n, 2048)
     k, v, ik = slab[n * 2048:].view(3, n, 128).unbind(0)
-    iq = torch.empty((n, 128), device=device, dtype=torch.float8_e4m3fn)
     use_wr3 = os.getenv("M31_V7_WR3", "1") != "0"
     _ks4_min_rows = ((n + 63) // 64) * 64
     _used_ks4 = False
