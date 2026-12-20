@@ -41,9 +41,22 @@ GDN = LinearAttnModelFacts(
     linear_value_head_dim=128,
     state_dtype=torch.bfloat16,
 )
+GDN_FP32 = LinearAttnModelFacts(
+    family=LinearAttnFamily.GDN,
+    linear_key_head_dim=128,
+    linear_value_head_dim=128,
+    state_dtype=torch.float32,
+)
 # A registered model whose backend is GDNAttnBackend.
 REGISTERED_GDN = LinearAttnModelFacts(
-    family=LinearAttnFamily.OTHER, registered_gdn_backend=True
+    family=LinearAttnFamily.OTHER,
+    registered_gdn_backend=True,
+    state_dtype=torch.bfloat16,
+)
+REGISTERED_GDN_FP32 = LinearAttnModelFacts(
+    family=LinearAttnFamily.OTHER,
+    registered_gdn_backend=True,
+    state_dtype=torch.float32,
 )
 KDA = LinearAttnModelFacts(family=LinearAttnFamily.KDA)
 OTHER = LinearAttnModelFacts(family=LinearAttnFamily.OTHER)
@@ -112,8 +125,9 @@ GDN_TABLE = (
     ({"prefill_backend": "cutedsl"}, SM90, (B.TRITON, B.TRITON, B.TRITON)),
     # Off CUDA the dispatcher refuses CuTe DSL; nothing is substituted.
     ({"backend": "cutedsl"}, HIP, (B.CUTEDSL, B.CUTEDSL, B.TRITON)),
-    # An unset verify follows a FlashInfer decode where FlashInfer can verify.
-    ({"decode_backend": "flashinfer"}, SM90, (B.FLASHINFER, B.TRITON, B.FLASHINFER)),
+    # An unset verify follows a FlashInfer decode where FlashInfer can verify
+    # (SM90 needs float32 state; SM100 needs bfloat16 state).
+    ({"decode_backend": "flashinfer"}, SM90, (B.FLASHINFER, B.TRITON, B.TRITON)),
     ({"decode_backend": "flashinfer"}, SM100, (B.FLASHINFER, B.TRITON, B.FLASHINFER)),
     ({"decode_backend": "flashinfer"}, SM120, (B.FLASHINFER, B.TRITON, B.TRITON)),
     (
@@ -124,14 +138,19 @@ GDN_TABLE = (
     (
         {"backend": "flashinfer"},
         SM90,
-        (B.FLASHINFER, B.FLASHINFER, B.FLASHINFER),
+        (B.FLASHINFER, B.FLASHINFER, B.TRITON),
     ),
     # A FlashInfer prefill alone does not change an unset verify.
     ({"prefill_backend": "flashinfer"}, SM90, (B.TRITON, B.FLASHINFER, B.TRITON)),
-    # A FlashInfer verify reuses the decode or prefill FlashInfer kernel.
+    # A FlashInfer verify reuses the decode or prefill FlashInfer kernel when supported.
     (
         {"prefill_backend": "flashinfer", "verify_backend": "flashinfer"},
         SM90,
+        (B.TRITON, B.FLASHINFER, B.TRITON),
+    ),
+    (
+        {"prefill_backend": "flashinfer", "verify_backend": "flashinfer"},
+        SM100,
         (B.TRITON, B.FLASHINFER, B.FLASHINFER),
     ),
     (
@@ -172,6 +191,58 @@ class TestGDNKernelResolution(CustomTestCase):
                 ):
                     self.assertEqual(resolve(platform, model, **flags), expected)
 
+    def test_flashinfer_verify_follows_ssm_state_dtype(self):
+        cases = (
+            (
+                {"decode_backend": "flashinfer"},
+                SM90,
+                (B.FLASHINFER, B.TRITON, B.FLASHINFER),
+                False,
+            ),
+            (
+                {"backend": "flashinfer"},
+                SM90,
+                (B.FLASHINFER, B.FLASHINFER, B.FLASHINFER),
+                False,
+            ),
+            (
+                {"prefill_backend": "flashinfer", "verify_backend": "flashinfer"},
+                SM90,
+                (B.TRITON, B.FLASHINFER, B.FLASHINFER),
+                False,
+            ),
+            (
+                {"decode_backend": "flashinfer"},
+                SM100,
+                (B.FLASHINFER, B.TRITON, B.TRITON),
+                True,
+            ),
+            (
+                {"backend": "flashinfer"},
+                SM100,
+                (B.FLASHINFER, B.FLASHINFER, B.TRITON),
+                True,
+            ),
+            (
+                {"prefill_backend": "flashinfer", "verify_backend": "flashinfer"},
+                SM100,
+                (B.TRITON, B.FLASHINFER, B.TRITON),
+                True,
+            ),
+        )
+        for flags, platform, expected, substituted in cases:
+            for model in (GDN_FP32, REGISTERED_GDN_FP32):
+                with self.subTest(
+                    flags=flags, platform=_platform_name(platform), model=model
+                ):
+                    backends = select_linear_attn_backends(
+                        launch=launch(**flags), model=model, platform=platform
+                    )
+                    self.assertEqual(
+                        (backends.decode, backends.prefill, backends.verify), expected
+                    )
+                    self.assertIs(backends.verify_substituted, substituted)
+
     def test_other_families_keep_the_flags(self):
         # KDA and non-GDN mixers have their own dispatchers.
         for model in (KDA, OTHER):
@@ -186,13 +257,36 @@ class TestGDNKernelResolution(CustomTestCase):
                 )
 
     def test_kernel_support_matches_the_resolver(self):
-        cases = {(9, 0): (False, True), (10, 0): (True, True), (10, 3): (True, True)}
-        cases.update({(12, 0): (False, False), (8, 9): (False, False)})
-        cases[None] = (False, False)
-        for capability, (prefill, verify) in cases.items():
+        cases = {
+            (9, 0): (False, True, True, False, False),
+            (10, 0): (True, True, False, True, False),
+            (10, 3): (True, True, False, True, False),
+            (12, 0): (False, False, False, False, False),
+            (8, 9): (False, False, False, False, False),
+            None: (False, False, False, False, False),
+        }
+        for capability, (
+            prefill,
+            verify_any,
+            verify_fp32,
+            verify_bf16,
+            verify_fp16,
+        ) in cases.items():
             with self.subTest(capability=capability):
                 self.assertIs(cutedsl_gdn_prefill_supported(capability), prefill)
-                self.assertIs(flashinfer_gdn_verify_supported(capability), verify)
+                self.assertIs(flashinfer_gdn_verify_supported(capability), verify_any)
+                self.assertIs(
+                    flashinfer_gdn_verify_supported(capability, torch.float32),
+                    verify_fp32,
+                )
+                self.assertIs(
+                    flashinfer_gdn_verify_supported(capability, torch.bfloat16),
+                    verify_bf16,
+                )
+                self.assertIs(
+                    flashinfer_gdn_verify_supported(capability, torch.float16),
+                    verify_fp16,
+                )
 
     def test_registered_gdn_backend_is_named_by_its_class(self):
         self.assertEqual(
@@ -325,6 +419,178 @@ class TestGDNKernelResolution(CustomTestCase):
                 )
                 self.assertIs(facts.family, family)
                 self.assertIs(facts.runs_gdn_kernels, runs_gdn_kernels)
+                self.assertEqual(
+                    facts.state_dtype, torch.float32 if runs_gdn_kernels else None
+                )
+
+    def test_registered_gdn_execution_config_resolves_actual_pool_dtype(self):
+        """Registered GDN models (in-tree, plain external, and ``config_view``)
+        resolve their actual ``mamba2_cache_params`` pool dtype and agree with
+        ``_check_runner_linear_attn_facts``."""
+        from transformers.configuration_utils import PretrainedConfig
+
+        from sglang.srt.configs import linear_attn_model_registry as registry
+        from sglang.srt.configs.gigachat35 import GigaChat35Config
+        from sglang.srt.configs.mamba_utils import (
+            Mamba2CacheParams,
+            Mamba2StateShape,
+            mamba2_state_dtype,
+        )
+        from sglang.srt.configs.model_execution import resolve_model_execution_configs
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.attention_registry import (
+            _check_runner_linear_attn_facts,
+        )
+        from sglang.srt.runtime_context import get_context, get_model, get_parallel
+
+        def _make_shape():
+            return Mamba2StateShape.create(
+                tp_world_size=get_parallel().attn_tp_size,
+                intermediate_size=512,
+                n_groups=4,
+                num_heads=4,
+                head_dim=128,
+                state_size=128,
+                conv_kernel=4,
+            )
+
+        class _DefaultPoolGDNConfig(PretrainedConfig):
+            model_type = "default_pool_gdn_test"
+
+            def __init__(self, mamba_ssm_dtype="bfloat16", **kwargs):
+                self.mamba_ssm_dtype = mamba_ssm_dtype
+                self.num_attention_heads = 4
+                super().__init__(architectures=["DefaultPoolGDNForCausalLM"], **kwargs)
+
+            @property
+            def mamba2_cache_params(self):
+                return Mamba2CacheParams(shape=_make_shape(), layers=[0])
+
+        class _ViewBaseConfig(PretrainedConfig):
+            model_type = "view_gdn_test"
+
+            def __init__(self, mamba_ssm_dtype="bfloat16", **kwargs):
+                self.mamba_ssm_dtype = mamba_ssm_dtype
+                self.num_attention_heads = 4
+                super().__init__(architectures=["ViewGDNForCausalLM"], **kwargs)
+
+        class _CheckpointView:
+            def __init__(self, inner):
+                self.text_config = inner
+
+            @property
+            def mamba2_cache_params(self):
+                return Mamba2CacheParams(
+                    shape=_make_shape(),
+                    layers=[0],
+                    dtype=mamba2_state_dtype(self.text_config),
+                )
+
+        def _runner(model_config, pool_dtype):
+            part = types.SimpleNamespace(
+                mamba_cache=types.SimpleNamespace(
+                    temporal=types.SimpleNamespace(dtype=pool_dtype)
+                )
+            )
+            return types.SimpleNamespace(
+                model_role=ModelRole.TARGET,
+                model_config=model_config,
+                token_to_kv_pool=types.SimpleNamespace(
+                    layer_router=types.SimpleNamespace(part_view=lambda _part: part)
+                ),
+            )
+
+        extra_specs = [
+            registry.LinearAttnModelSpec(
+                config_class=_DefaultPoolGDNConfig,
+                backend_class_name=GDN_ATTN_BACKEND_CLASS,
+            ),
+            registry.LinearAttnModelSpec(
+                config_class=_ViewBaseConfig,
+                backend_class_name=GDN_ATTN_BACKEND_CLASS,
+                config_view=_CheckpointView,
+            ),
+        ]
+        cases = (
+            (
+                "gigachat35 bf16 checkpoint",
+                lambda: GigaChat35Config(
+                    num_hidden_layers=4, mamba_ssm_dtype="bfloat16"
+                ),
+                torch.bfloat16,
+                B.TRITON,
+                True,
+            ),
+            (
+                "plain registered default fp32 pool",
+                lambda: _DefaultPoolGDNConfig(mamba_ssm_dtype="bfloat16"),
+                torch.float32,
+                B.FLASHINFER,
+                False,
+            ),
+            (
+                "config_view bf16 pool",
+                lambda: _ViewBaseConfig(mamba_ssm_dtype="bfloat16"),
+                torch.bfloat16,
+                B.TRITON,
+                True,
+            ),
+        )
+
+        with (
+            get_context().override_server_args(linear_attn_decode_backend="flashinfer"),
+            envs.SGLANG_MAMBA_SSM_DTYPE.override(None),
+            mock.patch.object(
+                registry,
+                "_LINEAR_ATTN_MODEL_REGISTRY",
+                [*registry._LINEAR_ATTN_MODEL_REGISTRY, *extra_specs],
+            ),
+            mock.patch.object(LinearAttnPlatformFacts, "probe", return_value=SM90),
+            mock.patch(
+                "sglang.srt.configs.model_execution.resolve_role_shared_experts",
+                return_value=SharedExpertsConfig(),
+            ),
+            mock.patch("sglang.srt.utils.is_cuda", return_value=True),
+        ):
+            for label, make_cfg, expected_dtype, expected_verify, substituted in cases:
+                with self.subTest(case=label):
+                    hf_config = make_cfg()
+                    model_config = types.SimpleNamespace(
+                        hf_config=hf_config,
+                        hf_text_config=hf_config,
+                        linear_attn_registry_result=registry.get_linear_attn_config(
+                            hf_config
+                        ),
+                        is_draft_model=False,
+                        quantization=None,
+                    )
+                    table = resolve_model_execution_configs(
+                        {ModelRole.TARGET: model_config}
+                    )
+                    entry = table[ModelRole.TARGET]
+                    self.assertEqual(
+                        entry.linear_attn_facts.state_dtype, expected_dtype
+                    )
+                    self.assertIs(entry.linear_attn_backends.verify, expected_verify)
+                    self.assertIs(
+                        entry.linear_attn_backends.verify_substituted, substituted
+                    )
+                    with get_model().override(execution_configs=table):
+                        _check_runner_linear_attn_facts(
+                            _runner(model_config, expected_dtype)
+                        )
+                        wrong_dtype = (
+                            torch.float32
+                            if expected_dtype == torch.bfloat16
+                            else torch.bfloat16
+                        )
+                        with self.assertRaisesRegex(
+                            RuntimeError, "SSM state pool holds"
+                        ):
+                            _check_runner_linear_attn_facts(
+                                _runner(model_config, wrong_dtype)
+                            )
 
 
 class _InheritingGDNBackend(GDNAttnBackend):
@@ -365,11 +631,13 @@ class _FakeFlashInferKernel:
 
     capability = None
 
-    def __init__(self):
-        self.supports_target_verify = flashinfer_gdn_verify_supported(self.capability)
+    def __init__(self, ssm_state_dtype=None):
+        self.supports_target_verify = flashinfer_gdn_verify_supported(
+            self.capability, ssm_state_dtype
+        )
 
 
-def build_dispatcher(capability, decode, prefill, verify):
+def build_dispatcher(capability, decode, prefill, verify, *, ssm_state_dtype=None):
     """GDNKernelDispatcher on a CUDA GPU of ``capability``, with stand-ins for
     the kernels that need one."""
     cutedsl = types.ModuleType("gdn_cutedsl")
@@ -387,7 +655,9 @@ def build_dispatcher(capability, decode, prefill, verify):
         patch.object(gdn_flashinfer, "FlashInferGDNKernel", flashinfer),
         patch.object(gdn_backend, "is_cuda", return_value=True),
     ):
-        return GDNKernelDispatcher(decode, prefill, verify)
+        return GDNKernelDispatcher(
+            decode, prefill, verify, ssm_state_dtype=ssm_state_dtype
+        )
 
 
 def kernel_backend(kernel):
@@ -407,7 +677,9 @@ class TestGDNKernelDispatcher(CustomTestCase):
                 continue
             with self.subTest(flags=flags, platform=_platform_name(platform)):
                 dispatcher = build_dispatcher(
-                    platform.device_capability, *resolve(platform, **flags)
+                    platform.device_capability,
+                    *resolve(platform, **flags),
+                    ssm_state_dtype=GDN.state_dtype,
                 )
                 self.assertEqual(
                     tuple(
@@ -425,25 +697,50 @@ class TestGDNKernelDispatcher(CustomTestCase):
                     expected[2] is B.FLASHINFER,
                 )
 
+        # SM90 with float32 state keeps FlashInfer verify.
+        dispatcher = build_dispatcher(
+            SM90.device_capability,
+            *resolve(SM90, GDN_FP32, decode_backend="flashinfer"),
+            ssm_state_dtype=GDN_FP32.state_dtype,
+        )
+        self.assertIs(kernel_backend(dispatcher.verify_kernel), B.FLASHINFER)
+        self.assertTrue(dispatcher.verify_kernel_is_flashinfer)
+
     def test_raises_on_a_choice_it_cannot_run(self):
         cases = (
-            ("cutedsl prefill on SM90", (9, 0), (B.CUTEDSL, B.CUTEDSL, B.TRITON)),
+            ("cutedsl prefill on SM90", (9, 0), (B.CUTEDSL, B.CUTEDSL, B.TRITON), None),
             (
                 "flashinfer verify on SM120",
                 (12, 0),
                 (B.FLASHINFER, B.TRITON, B.FLASHINFER),
+                None,
+            ),
+            (
+                "flashinfer verify on SM90 with bf16 state",
+                (9, 0),
+                (B.FLASHINFER, B.TRITON, B.FLASHINFER),
+                torch.bfloat16,
+            ),
+            (
+                "flashinfer verify on SM100 with fp32 state",
+                (10, 0),
+                (B.FLASHINFER, B.TRITON, B.FLASHINFER),
+                torch.float32,
             ),
             (
                 "flashinfer verify without a FlashInfer kernel",
                 (9, 0),
                 (B.TRITON, B.TRITON, B.FLASHINFER),
+                torch.float32,
             ),
-            ("cutedsl verify", (10, 0), (B.CUTEDSL, B.CUTEDSL, B.CUTEDSL)),
+            ("cutedsl verify", (10, 0), (B.CUTEDSL, B.CUTEDSL, B.CUTEDSL), None),
         )
-        for name, capability, backends in cases:
+        for name, capability, backends, ssm_state_dtype in cases:
             with self.subTest(name):
                 with self.assertRaises(ValueError):
-                    build_dispatcher(capability, *backends)
+                    build_dispatcher(
+                        capability, *backends, ssm_state_dtype=ssm_state_dtype
+                    )
 
 
 class TestLosslessVerifyDefault(CustomTestCase):
@@ -457,6 +754,7 @@ class TestLosslessVerifyDefault(CustomTestCase):
         ragged="static",
         platform=None,
         capability=(9, 0),
+        model=GDN,
         **fields,
     ):
         from sglang.srt import runtime_context as rc
@@ -477,7 +775,7 @@ class TestLosslessVerifyDefault(CustomTestCase):
         ):
             backends = select_linear_attn_backends(
                 launch=LinearAttnLaunch.from_published(),
-                model=GDN,
+                model=model,
                 platform=cuda(capability) if platform["is_cuda"] else not_cuda(),
             )
             rc.install_model_execution_configs(
@@ -512,16 +810,45 @@ class TestLosslessVerifyDefault(CustomTestCase):
             ("tree verify", dict(speculative_eagle_topk=4), None),
             ("replayssm", dict(enable_linear_replayssm=True), None),
             ("replayssm spec", dict(enable_linear_replayssm_spec=True), None),
-            ("flashinfer decode", dict(linear_attn_decode_backend="flashinfer"), False),
             (
-                "flashinfer verify",
+                "flashinfer decode on SM100 bf16",
+                dict(linear_attn_decode_backend="flashinfer", capability=(10, 0)),
+                False,
+            ),
+            (
+                "flashinfer decode on SM90 fp32",
+                dict(
+                    linear_attn_decode_backend="flashinfer",
+                    capability=(9, 0),
+                    model=GDN_FP32,
+                ),
+                False,
+            ),
+            (
+                "flashinfer verify on SM100 bf16",
                 dict(
                     linear_attn_decode_backend="flashinfer",
                     linear_attn_verify_backend="flashinfer",
+                    capability=(10, 0),
+                ),
+                False,
+            ),
+            (
+                "flashinfer verify on SM90 fp32",
+                dict(
+                    linear_attn_decode_backend="flashinfer",
+                    linear_attn_verify_backend="flashinfer",
+                    capability=(9, 0),
+                    model=GDN_FP32,
                 ),
                 False,
             ),
             # A substituted Triton verify keeps the snapshots.
+            (
+                "triton in place of flashinfer verify on SM90 bf16",
+                dict(linear_attn_decode_backend="flashinfer", capability=(9, 0)),
+                True,
+            ),
             (
                 "triton in place of flashinfer verify",
                 dict(linear_attn_verify_backend="flashinfer"),

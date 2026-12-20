@@ -210,6 +210,50 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             resolution_result(server_args, "linear_attn_decode_backend"), "flashinfer"
         )
 
+    def test_sm90_flashinfer_admitted_for_bf16_and_fp32(self):
+        """SM90 admits FlashInfer flags for both fp32 and bf16 states; verify
+        substitution for non-fp32 state is handled by the kernel resolver."""
+        for flag_name in (
+            "linear_attn_backend",
+            "linear_attn_decode_backend",
+            "linear_attn_prefill_backend",
+            "linear_attn_verify_backend",
+        ):
+            for dtype_kwargs in (
+                {},
+                {"mamba_ssm_dtype": "bfloat16"},
+                {"checkpoint_dtype": "bfloat16"},
+                {"env_dtype": "bfloat16"},
+            ):
+                with self.subTest(flag=flag_name, dtype_kwargs=dtype_kwargs):
+                    hf_config = Qwen3NextConfig()
+                    if "checkpoint_dtype" in dtype_kwargs:
+                        hf_config.mamba_ssm_dtype = dtype_kwargs["checkpoint_dtype"]
+                    fields = {flag_name: "flashinfer"}
+                    if "mamba_ssm_dtype" in dtype_kwargs:
+                        fields["mamba_ssm_dtype"] = dtype_kwargs["mamba_ssm_dtype"]
+                    server_args = ServerArgs(model_path="dummy", **fields)
+                    with (
+                        override_platform(is_cuda=True, is_sm90=True, is_sm100=False),
+                        patch.object(
+                            torch.cuda, "get_device_capability", return_value=(9, 0)
+                        ),
+                        patch.object(torch.version, "cuda", "13.0"),
+                        patch.object(
+                            attention_hook,
+                            "model_config_of",
+                            return_value=SimpleNamespace(
+                                hf_config=hf_config,
+                                linear_attn_registry_result=None,
+                                is_draft_model=False,
+                            ),
+                        ),
+                        envs.SGLANG_MAMBA_SSM_DTYPE.override(
+                            dtype_kwargs.get("env_dtype")
+                        ),
+                    ):
+                        handle_linear_attn_backend(server_args)
+
 
 if __name__ == "__main__":
     unittest.main()
