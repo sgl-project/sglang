@@ -83,7 +83,17 @@ def check_scope(cfg):
         raise ValueError("Engine snapshot requires a non-disaggregated server")
 
 
-def initialize(config):
+def _disable_graph_capture(context):
+    from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+
+    # Keep the recorded sizing and the original ServerArgs used for validation.
+    graphs = context.config_leaf("cuda_graph_config")
+    for phase in Phase.ALL:
+        graphs = with_phase(graphs, phase, backend=Backend.DISABLED)
+    context.override("engine_snapshot.force_eager", cuda_graph_config=graphs)
+
+
+def initialize(config, *, force_eager=False):
     """Follow the native launcher through Scheduler construction, without serving."""
     from sglang.srt.entrypoints.engine import _set_envs_and_config
     from sglang.srt.environ import envs
@@ -106,9 +116,11 @@ def initialize(config):
     check_scope(actual)
     ports = PortArgs.init_new(args)
     activate_foundry(args)
-    publish(
+    context = publish(
         args, role="scheduler", ranks=SpawnRanks(world_rank=0, gpu_id=args.base_gpu_id)
     )
+    if force_eager:
+        _disable_graph_capture(context)
     scheduler = Scheduler(args, ports)
     validate_config(config["resolved"], _sanitize(args.resolved_dict()))
     return scheduler

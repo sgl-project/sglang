@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -11,20 +10,6 @@ from safetensors.torch import load_file
 from .config import initialize
 from .state import cpu_copy, outputs, restore, route, validate_pool
 from .storage import VERSION, atomic_write, read_json, steps
-
-
-@contextmanager
-def eager_override(runner, enabled):
-    if not enabled:
-        yield
-        return
-    decode, prefill = runner.decode_cuda_graph_runner, runner.prefill_cuda_graph_runner
-    try:
-        runner.decode_cuda_graph_runner = runner.prefill_cuda_graph_runner = None
-        yield
-    finally:
-        runner.decode_cuda_graph_runner = decode
-        runner.prefill_cuda_graph_runner = prefill
 
 
 def compare(reference, actual, token_rows, *, atol, rtol):
@@ -120,7 +105,11 @@ def main():
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--atol", type=float, default=1e-5)
     parser.add_argument("--rtol", type=float, default=1e-5)
-    parser.add_argument("--force-eager", action="store_true")
+    parser.add_argument(
+        "--force-eager",
+        action="store_true",
+        help="Skip graph capture and replay eagerly against the recorded reference.",
+    )
     parser.add_argument("--dump-layers", type=int, nargs="+")
     parser.add_argument("--dump-dir", type=Path, default=Path("engine-layer-dumps"))
     parser.add_argument("--report", type=Path)
@@ -133,7 +122,7 @@ def main():
     config = read_json(args.snapshot_dir / "engine.json")
     if config["version"] != VERSION:
         parser.error("Unsupported snapshot version")
-    scheduler = initialize(config)
+    scheduler = initialize(config, force_eager=args.force_eager)
     runner = scheduler.tp_worker.model_runner
     validate_pool(runner)
     if args.dump_layers:
@@ -150,11 +139,7 @@ def main():
             pp_rank=0,
         )
     reports = []
-    with (
-        torch.no_grad(),
-        torch.cuda.stream(scheduler.forward_stream),
-        eager_override(runner, args.force_eager),
-    ):
+    with torch.no_grad(), torch.cuda.stream(scheduler.forward_stream):
         for path in paths:
             print(f"Replaying {path.name}", flush=True)
             report = replay_step(runner, path, args)

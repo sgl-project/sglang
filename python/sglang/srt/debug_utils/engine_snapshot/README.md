@@ -42,10 +42,16 @@ cuda-gdb --args python -m "$MODULE" --snapshot-dir "$RUN" --step 42
 Replay initializes the native scheduler once without running its event loop.
 It resolves the recorded input arguments, checks the resolved settings and
 restores the batch and KV before each execution. The default requires the
-recorded dispatch path and bucket when available. Use `--force-eager` for
-Python layer hooks. A mismatch exits with an error. A step with no server
-output reports `NO_REFERENCE`. Logits use `--atol` and `--rtol` (both default
-to `1e-5`). Greedy and seeded tokens must also match exactly.
+recorded dispatch path and bucket when available. A mismatch exits with an
+error. A step with no server output reports `NO_REFERENCE`. Logits use
+`--atol` and `--rtol` (both default to `1e-5`). Greedy and seeded tokens
+must also match exactly.
+
+Replay on the recorded path first, including under cuda-gdb. CUDA graph
+replay bypasses Python forward hooks, so `--dump-layers` requires
+`--force-eager`. This skips prefill and decode graph capture at startup.
+Eager replay still compares against the original server outputs, so a
+mismatch can reflect numerical differences between execution paths.
 
 This first version excludes speculative decoding, distributed execution,
 hybrid pools, two-batch overlap and stateful sampling. Unsupported batches

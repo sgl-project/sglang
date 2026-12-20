@@ -7,20 +7,29 @@ import tempfile
 import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 import torch
 from safetensors.torch import load_file
 
 from sglang.srt.debug_utils.engine_snapshot import replay
-from sglang.srt.debug_utils.engine_snapshot.config import replay_kwargs, validate_config
+from sglang.srt.debug_utils.engine_snapshot.config import (
+    _disable_graph_capture,
+    replay_kwargs,
+    validate_config,
+)
 from sglang.srt.debug_utils.engine_snapshot.state import capture, capture_kv, restore_kv
 from sglang.srt.debug_utils.engine_snapshot.storage import (
     Store,
     atomic_write,
     read_json,
     steps,
+)
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -168,6 +177,22 @@ os.kill(os.getpid(), signal.SIGKILL)
         with self.assertRaisesRegex(ValueError, "attention_backend"):
             validate_config(resolved, dict(resolved, attention_backend="triton"))
 
+    def test_force_eager_preserves_recorded_graph_settings(self):
+        original = CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.FULL, bs=[1, 2, 4]),
+            prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=128),
+        )
+        context = Mock()
+        context.config_leaf.return_value = original
+        _disable_graph_capture(context)
+        actual = context.override.call_args.kwargs["cuda_graph_config"]
+        self.assertEqual(actual.decode.backend, Backend.DISABLED)
+        self.assertEqual(actual.prefill.backend, Backend.DISABLED)
+        self.assertEqual(actual.decode.bs, [1, 2, 4])
+        self.assertEqual(actual.prefill.max_bs, 128)
+        self.assertEqual(original.decode.backend, Backend.FULL)
+        self.assertEqual(original.prefill.backend, Backend.BREAKABLE)
+
     def test_unseeded_rows_use_logits(self):
         self.metadata["facts"]["all_greedy"] = False
         inputs = {"sampling.top_ks": torch.tensor([1, 20])}
@@ -218,6 +243,11 @@ os.kill(os.getpid(), signal.SIGKILL)
                 path / "route.json", {"kind": "decode_graph", "key": {"size": 4}}
             )
             with self.assertRaisesRegex(ValueError, "Execution path"):
+                replay.replay_step(runner, path, args)
+            args.force_eager = True
+            self.assertEqual(replay.replay_step(runner, path, args)["status"], "PASS")
+            runner.sample = lambda *_: torch.tensor([1, 3])
+            with self.assertRaises(AssertionError):
                 replay.replay_step(runner, path, args)
 
 
