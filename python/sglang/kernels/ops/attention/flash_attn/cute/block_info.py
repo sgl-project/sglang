@@ -23,6 +23,10 @@ class BlockInfo:
     window_size_right: Optional[Int32] = None
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1
     batch_invariant: cutlass.Constexpr[bool] = False
+    # > 0: split i covers absolute key blocks [i * n, (i + 1) * n), so a row's
+    # splits depend on neither the batch nor its query tile (decode == prefill).
+    # 0: each row's block range is divided evenly over num_splits.
+    split_kv_n_blocks: cutlass.Constexpr[int] = 0
 
     @cute.jit
     def get_n_idx_left_right(
@@ -86,7 +90,13 @@ class BlockInfo:
             n_idx = m_idx_min + seqlen_info.seqlen_k - seqlen_info.seqlen_q
             n_idx_left = n_idx - self.window_size_left
             n_block_min = cutlass.max(n_idx_left // tile_n, 0)
-        if cutlass.const_expr(self.is_split_kv and not absolute):
+        if cutlass.const_expr(
+            self.is_split_kv and not absolute and self.split_kv_n_blocks > 0
+        ):
+            split_n = self.split_kv_n_blocks * (2 if const_expr(half_tile_n) else 1)
+            n_block_min = cutlass.max(n_block_min, split_idx * split_n)
+            n_block_max = cutlass.min(n_block_max, (split_idx + 1) * split_n)
+        elif cutlass.const_expr(self.is_split_kv and not absolute):
             num_n_blocks_per_split = (
                 Int32(0)
                 if n_block_max <= n_block_min
