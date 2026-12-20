@@ -404,6 +404,188 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                 self._verify(cute, layers, batch, rounds[1])
             self.assertEqual(run_eager.call_count, 0)
 
+    def test_nv_cutedsl_verify_trims_padded_onorm_gate(self):
+        """MoE token padding in forward_extend trims mixed_qkv/a/b; fused ONORM
+        must slice its local 2D gate view (including non-contiguous projection
+        splits) to logical_num_tokens without mutating the caller's gate."""
+        if importlib.util.find_spec("cutlass") is None:
+            self.skipTest("nvidia-cutlass-dsl is required")
+        if torch.cuda.get_device_capability()[0] not in (9, 10):
+            self.skipTest("the CuTe KDA verify kernel targets SM90 and SM100")
+
+        logical_tokens, physical_tokens, heads, head_dim = 6, 8, 12, 128
+        layers, initial, slots, batch, _ = self._make_case(
+            batch_size=1, heads=heads, v_heads=heads, lower_bound=-5.0
+        )
+        batch.spec_info.draft_token_num = logical_tokens
+        dim = 3 * heads * head_dim
+        initial = MambaPool.SpeculativeState(
+            conv=[initial.conv[0]],
+            temporal=initial.temporal,
+            intermediate_ssm=None,
+            intermediate_conv_window=[
+                torch.zeros(
+                    len(layers),
+                    1,
+                    logical_tokens,
+                    3,
+                    dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+            ],
+            replayssm_rawv=initial.replayssm_rawv,
+            replayssm_rawk=initial.replayssm_rawk,
+            replayssm_g=initial.replayssm_g,
+            replayssm_beta=initial.replayssm_beta,
+        )
+        layer = layers[0]
+        layer.bias = None
+        layer.conv_weights = layer.conv_weights.float()
+        onorm_weight = torch.randn(head_dim, device="cuda", dtype=torch.float32)
+        layer._k3_fused_decode_args = (None, None, None, None, None, onorm_weight, 1e-6)
+
+        torch.manual_seed(43271)
+        # Mirror Kimi-K3's fused projection split so gate_phys is non-contiguous.
+        projection = (
+            torch.randn(
+                physical_tokens,
+                4 * heads * head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            * 0.2
+        )
+        mixed_phys, gate_phys = projection.split([dim, heads * head_dim], dim=-1)
+        self.assertFalse(gate_phys.is_contiguous())
+        a_phys = (
+            torch.randn(
+                1,
+                physical_tokens,
+                heads * head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            * 0.2
+        )
+        b_phys = (
+            torch.randn(1, physical_tokens, heads, device="cuda", dtype=torch.bfloat16)
+            * 0.2
+        )
+
+        # Unpadded control (physical == logical == 6).
+        ref_backend, _, _ = self._make_backend(
+            initial,
+            slots,
+            logical_tokens,
+            fused=False,
+            ring=True,
+            verify_backend=LinearAttnKernelBackend.NV_CUTEDSL,
+        )
+        layer._k3_onorm_gate = gate_phys[:logical_tokens].contiguous()
+        layer._k3_onorm_consumed = False
+        with model_capture_mode():
+            out_ref = ref_backend.forward_extend(
+                layer,
+                batch,
+                mixed_phys[:logical_tokens].contiguous(),
+                a_phys[:, :logical_tokens].contiguous(),
+                b_phys[:, :logical_tokens].contiguous(),
+            )
+        self.assertTrue(layer._k3_onorm_consumed)
+
+        # Padded verify with non-contiguous split gate: verify dispatch, bitwise
+        # valid-row match, zeroed padding rows, and unmutated caller gate identity.
+        pad_backend, _, _ = self._make_backend(
+            initial,
+            slots,
+            logical_tokens,
+            fused=False,
+            ring=True,
+            verify_backend=LinearAttnKernelBackend.NV_CUTEDSL,
+        )
+        gate_orig = gate_phys.clone()
+        layer._k3_onorm_gate = gate_phys
+        layer._k3_onorm_consumed = False
+        with (
+            patch.object(
+                KDAAttnBackend,
+                "_run_dspark_cutedsl_mtp",
+                wraps=KDAAttnBackend._run_dspark_cutedsl_mtp,
+            ) as run_cute,
+            model_capture_mode(),
+        ):
+            out_pad = pad_backend.forward_extend(
+                layer, batch, mixed_phys, a_phys, b_phys
+            )
+        self.assertEqual(run_cute.call_count, 1)
+        self.assertTrue(layer._k3_onorm_consumed)
+        self.assertEqual(tuple(out_pad.shape), (1, physical_tokens, heads, head_dim))
+        self.assertIs(layer._k3_onorm_gate, gate_phys)
+        torch.testing.assert_close(layer._k3_onorm_gate, gate_orig, rtol=0, atol=0)
+        torch.testing.assert_close(out_pad[:, :logical_tokens], out_ref, rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(out_pad[:, logical_tokens:]).item(), 0)
+
+        # Perturbing padded rows must not affect valid rows or zeroed padding.
+        proj_pert = projection.clone()
+        proj_pert[logical_tokens:, :dim] = -55.25
+        proj_pert[logical_tokens:, dim:] = 77.5
+        mixed_pert, gate_pert = proj_pert.split([dim, heads * head_dim], dim=-1)
+        pad_backend2, _, _ = self._make_backend(
+            initial,
+            slots,
+            logical_tokens,
+            fused=False,
+            ring=True,
+            verify_backend=LinearAttnKernelBackend.NV_CUTEDSL,
+        )
+        layer._k3_onorm_gate = gate_pert
+        layer._k3_onorm_consumed = False
+        with model_capture_mode():
+            out_pert = pad_backend2.forward_extend(
+                layer, batch, mixed_pert, a_phys, b_phys
+            )
+        self.assertTrue(layer._k3_onorm_consumed)
+        torch.testing.assert_close(
+            out_pert[:, :logical_tokens], out_ref, rtol=0, atol=0
+        )
+        self.assertEqual(torch.count_nonzero(out_pert[:, logical_tokens:]).item(), 0)
+
+        # Preserve compatibility with pre-reshaped 4D unpadded gates.
+        layer._k3_onorm_gate = gate_phys[:logical_tokens].reshape(
+            1, logical_tokens, heads, head_dim
+        )
+        layer._k3_onorm_consumed = False
+        with model_capture_mode():
+            out_4d = ref_backend.forward_extend(
+                layer,
+                batch,
+                mixed_phys[:logical_tokens].contiguous(),
+                a_phys[:, :logical_tokens].contiguous(),
+                b_phys[:, :logical_tokens].contiguous(),
+            )
+        self.assertTrue(layer._k3_onorm_consumed)
+        torch.testing.assert_close(out_4d, out_ref, rtol=0, atol=0)
+
+        # Short 2D gate and wrong-width 2D gate must fail explicitly before consuming.
+        layer._k3_onorm_gate = gate_phys[:4].clone()
+        layer._k3_onorm_consumed = False
+        with (
+            model_capture_mode(),
+            self.assertRaisesRegex(ValueError, "fewer than logical verify seq_len"),
+        ):
+            pad_backend2.forward_extend(layer, batch, mixed_phys, a_phys, b_phys)
+        self.assertFalse(layer._k3_onorm_consumed)
+
+        layer._k3_onorm_gate = gate_phys[:, :head_dim].clone()
+        layer._k3_onorm_consumed = False
+        with (
+            model_capture_mode(),
+            self.assertRaisesRegex(ValueError, "expected KDA output gate width"),
+        ):
+            pad_backend2.forward_extend(layer, batch, mixed_phys, a_phys, b_phys)
+        self.assertFalse(layer._k3_onorm_consumed)
+
 
 if __name__ == "__main__":
     unittest.main()

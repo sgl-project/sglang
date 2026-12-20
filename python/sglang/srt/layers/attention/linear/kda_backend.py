@@ -2320,6 +2320,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if apply_onorm:
             onorm_weight = fused_static[5]
             onorm_eps = fused_static[6]
+            if onorm_gate.ndim == 2:
+                if onorm_gate.shape[1] != h * layer.head_v_dim:
+                    raise ValueError(
+                        f"expected KDA output gate width {h * layer.head_v_dim}, "
+                        f"got {onorm_gate.shape[1]}"
+                    )
+                if onorm_gate.shape[0] < seq_len:
+                    raise ValueError(
+                        f"KDA output gate has {onorm_gate.shape[0]} rows, "
+                        f"fewer than logical verify seq_len={seq_len}"
+                    )
+                onorm_gate = onorm_gate[:seq_len]
             onorm_gate = onorm_gate.reshape(1, seq_len, h, layer.head_v_dim)
         else:
             onorm_weight = None
