@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import triton
-from torch import nn
 
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.inkling2_sconv import (
@@ -168,7 +167,12 @@ class _AllRowsMoE:
 
 
 def _mlp_sconv(layer_id, weight, cache, meta, window):
-    """Inkling2's ShortConvolution, its conv state (attention backend) stubbed."""
+    """Inkling2's ShortConvolution, its conv state (attention backend) stubbed with
+    the backend's own metadata: no tracking, and verify windows at batch positions
+    (verify_scratch_rows None), which is how window is laid out."""
+    from sglang.srt.layers.attention.linear.inkling_sconv_backend import (
+        InklingShortConvMetadata,
+    )
     from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
     from sglang.srt.models.inkling_common.sconv import SconvType
 
@@ -177,36 +181,65 @@ def _mlp_sconv(layer_id, weight, cache, meta, window):
         d, W, SconvType.MLP, layer_id=layer_id, tp_rank=0, tp_size=1
     )
     conv.weight.data = weight.view(d, 1, W)
-    conv._conv_state = lambda forward_batch: SimpleNamespace(
+    conv._conv_state = lambda forward_batch: InklingShortConvMetadata(
         precomputed=meta,
         cache_indices=meta["safe_idx"],
         has_initial_state=meta["cache_mask"].view(-1),
         query_start_loc=meta["cu"],
         track_conv_indices=None,
         track_cache_indices=None,
+        verify_scratch_rows=None,
     )
     conv._sconv_cache = lambda: cache
     conv._intermediate_window = lambda: window
     return conv
 
 
-def _decoder_layer(layer_id, attention, conv_input, mlp_sconv, sconv_residual):
-    """Inkling2DecoderLayer with all but mlp_sconv stubbed: the attention (and its
-    convolution) returns attention and the MoE conv_input. No routed epilogue (ROCm
-    deterministic inference), so MTP verify reaches the MLP convolution too."""
-    from sglang.srt.models.inkling2 import Inkling2DecoderLayer
+def _decoder_layer(
+    monkeypatch, layer_id, attention, conv_input, mlp_sconv, sconv_residual
+):
+    """Inkling2DecoderLayer built by its constructor with all but mlp_sconv stubbed:
+    the attention (and its convolution) returns attention and the MoE conv_input. No
+    routed epilogue (ROCm deterministic inference), so MTP verify reaches the MLP
+    convolution too."""
+    from sglang.srt.configs.inkling2 import Inkling2ModelConfig
+    from sglang.srt.models import inkling2
+    from sglang.srt.models.inkling_common.sconv import SconvType
 
-    layer = Inkling2DecoderLayer.__new__(Inkling2DecoderLayer)
-    nn.Module.__init__(layer)
-    layer.layer_id = layer_id
-    layer.fused_norms = layer.routed_epilogue = False
+    convs = {
+        SconvType.ATTN: lambda hidden, positions, forward_batch: hidden,
+        SconvType.MLP: mlp_sconv,
+    }
+    monkeypatch.setattr(
+        inkling2, "ShortConvolution", lambda d, w, sconv_type, **_: convs[sconv_type]
+    )
+    monkeypatch.setattr(
+        inkling2,
+        "Inkling2Attention",
+        lambda *_, **__: (
+            lambda attn_input, positions, forward_batch, pass_idx: attn_input
+        ),
+    )
+    monkeypatch.setattr(
+        inkling2, "Inkling2MoE", lambda *_, **__: _AllRowsMoE(conv_input)
+    )
+    deterministic = SimpleNamespace(enable_deterministic_inference=True)
+    monkeypatch.setattr(
+        inkling2, "get_exec", lambda: SimpleNamespace(deterministic=deterministic)
+    )
+    config = Inkling2ModelConfig(
+        hidden_size=mlp_sconv.weight.shape[0],
+        num_hidden_layers=4,
+        n_layers_per_attn_res_block=2,
+        sconv_kernel_size=W,
+    )
+    layer = inkling2.Inkling2DecoderLayer(config, layer_id, None, prefix="")
+    assert layer.fused_norms and not layer.routed_epilogue and layer.sconv_residual
+    # The norms are stubbed out below rather than run through the fused ROCm ones.
+    layer.fused_norms = False
     layer.sconv_residual = sconv_residual
     layer._attention_input_sm120 = lambda state, messages: (attention, None)
-    layer.attn = lambda attn_input, positions, forward_batch, pass_idx: attn_input
-    layer.attn_sconv = lambda hidden, positions, forward_batch: hidden
     layer._mlp_input_sm120 = lambda state, attention, messages, mlp_msg: conv_input
-    layer.mlp = _AllRowsMoE(conv_input)
-    layer.mlp_sconv = mlp_sconv
     return layer
 
 
@@ -245,7 +278,9 @@ def test_decoder_layer_sconv_residual(monkeypatch, layer, mode, min_programs):
         state = Inkling2AttnResState(
             attn_res=attn_res, partial=start.clone(), blocks=[]
         )
-        layer_module = _decoder_layer(layer, attention, x, conv, sconv_residual)
+        layer_module = _decoder_layer(
+            monkeypatch, layer, attention, x, conv, sconv_residual
+        )
         layer_module._forward(state, None, forward_batch, 0, None)
         runs.append((state, conv_state))
     (want, want_conv_state), (got, got_conv_state) = runs
