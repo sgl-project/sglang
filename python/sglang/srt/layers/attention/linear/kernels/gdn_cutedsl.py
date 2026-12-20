@@ -146,6 +146,25 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             cu_seqlens, total_seq_len, chunk_size=64
         )
 
+        needs_h = bool(kwargs.get("needs_track_state", False))
+        if needs_h:
+            # reuse the per-chunk entering states already computed by h_cutedsl
+            # for mamba radix-cache extra_buffer tracking (zero extra kernel work)
+            output, _, h = self._extend_fn(
+                q=q_norm,
+                k=k_norm,
+                v=v_in,
+                g=g_in,
+                beta=beta_in,
+                initial_state=ssm_states,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                initial_state_indices=ssm_cache_indices,
+                return_intermediate_states=True,
+            )
+            return output, None, h
+
         output, _ = self._extend_fn(
             q=q_norm,
             k=k_norm,
