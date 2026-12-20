@@ -81,6 +81,7 @@ class TestBalancedPacking(CustomTestCase):
             torch.rand(7, 24, generator=gen),
             torch.randint(0, 4, (5, 32), generator=gen).float(),  # many ties
             torch.zeros(3, 16),
+            torch.empty(9, 0),
             # Exercise both sides of the heap / batched crossover. Zeros
             # fill the lowest available pack before moving to the next.
             torch.zeros(8, 32),

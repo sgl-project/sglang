@@ -25,7 +25,7 @@ def balanced_packing(
     assert num_groups % num_packs == 0
     groups_per_pack = num_groups // num_packs
 
-    if groups_per_pack == 1:
+    if groups_per_pack <= 1:
         pack_index = torch.arange(
             weight.size(-1), dtype=torch.int64, device=weight.device
         ).expand(weight.shape)
@@ -59,17 +59,18 @@ def _greedy_packing(
     flat_loads = loads.ravel()
     counts = np.zeros(loads.size, dtype=np.int64)
     offsets = layers * num_packs
+
+    # A full pack must never win argmin again. Index by the slot just
+    # assigned so only the last slot adds infinity to the pack load.
+    slot_penalty = np.zeros(groups_per_pack, dtype=np.float64)
+    slot_penalty[-1] = np.inf
     for values, pack, slot in zip(sorted_weights, packs, slots, strict=True):
         loads.argmin(axis=1, out=pack)
         selected = offsets + pack
-        slot[:] = counts[selected]
-        count = slot + 1
-        counts[selected] = count
-        # Mark a pack full on its last assignment. All other loads stay
-        # valid, so the next step needs no full capacity mask.
-        flat_loads[selected] = np.where(
-            count == groups_per_pack, np.inf, flat_loads[selected] + values
-        )
+        used = counts[selected]
+        slot[:] = used
+        counts[selected] = used + 1
+        flat_loads[selected] += values + slot_penalty[used]
 
     pack_index = np.empty_like(order)
     rank_in_pack = np.empty_like(order)
