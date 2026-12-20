@@ -59,7 +59,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_lora,
-    get_model,
     get_parallel,
     get_schedule,
     get_spec,
@@ -1009,6 +1008,13 @@ def register_fake_ops(tp_size: int):
         use_qk_l2norm_in_kernel,
         softplus_beta=1.0,
         softplus_threshold=20.0,
+        is_kda=False,
+        lower_bound=None,
+        disable_state_update=False,
+        intermediate_states_buffer=None,
+        intermediate_state_indices=None,
+        cache_steps=None,
+        retrieve_parent_token=None,
     ):
         assert q.dim() == 4
         assert v.dim() == 4
@@ -1016,6 +1022,8 @@ def register_fake_ops(tp_size: int):
         seq_len = q.shape[0]
         v_num_heads = v.shape[2]
         v_head_dim = v.shape[3]
+        if is_kda:
+            return q.new_empty(seq_len, batch_size, v_num_heads, v_head_dim)
         return q.new_empty(batch_size, seq_len, v_num_heads, v_head_dim)
 
     @register_cpu_compile_fake("fused_gdn_gating_cpu")
@@ -1362,9 +1370,7 @@ class CPUGraphRunner:
         )
 
     def capture(self) -> None:
-        with get_model().override(
-            shared_experts=self.model_runner.model.shared_experts_config
-        ):
+        with self.model_runner.model_context():
             self._capture()
 
     def _capture(self) -> None:
@@ -1605,6 +1611,9 @@ class CPUGraphRunner:
             )
             dynamic_forward_batch.top_logprobs_nums = copy.copy(
                 forward_batch.top_logprobs_nums
+            )
+            dynamic_forward_batch.input_candidate_selectors = copy.copy(
+                forward_batch.input_candidate_selectors
             )
             dynamic_forward_batch.token_ids_logprobs = copy.copy(
                 forward_batch.token_ids_logprobs

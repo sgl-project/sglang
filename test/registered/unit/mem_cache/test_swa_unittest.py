@@ -1,12 +1,15 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
 import torch
+from triton import knobs
 
+from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages_kernel
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
@@ -50,7 +53,7 @@ def _build_swa_allocator(
 
     req_to_token_pool = ReqToTokenPool(
         size=req_size,
-        max_context_len=max_context_len,
+        row_width=max_context_len,
         device=device,
         enable_memory_saver=False,
     )
@@ -825,6 +828,49 @@ class TestSWAPageRepsFree(CustomTestCase):
                     ),
                 ):
                     allocator.free_swa_segment(full_indices[:num_tokens], start_pos=0)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and hasattr(getattr(knobs, "compilation", None), "listener"),
+        "needs CUDA and Triton's compilation listener",
+    )
+    def test_segment_free_compiles_nothing_after_init(self):
+        # The listener sees every compile and every load from Triton's disk cache.
+        compiles = []
+        previous = knobs.compilation.listener
+
+        def listener(*, src, **kwargs):
+            if src.name == get_and_clear_swa_pages_kernel.__name__:
+                compiles.append(src.name)
+
+        knobs.compilation.listener = listener
+        self.addCleanup(setattr, knobs.compilation, "listener", previous)
+        # Earlier tests in this process may have compiled the variants already.
+        get_and_clear_swa_pages_kernel.device_caches.clear()
+
+        for page_size in (1, self.PS):
+            compiles.clear()
+            allocator, _ = _build_swa_allocator(page_size=page_size)
+            self.assertTrue(compiles, "allocator init did not compile the kernel")
+            for dtype, step in itertools.product((torch.int32, torch.int64), (1, 2)):
+                with self.subTest(page_size=page_size, dtype=dtype, step=step):
+                    compiles.clear()
+                    full_indices = _swa_alloc(allocator, 2 * page_size)
+                    indices = torch.empty(
+                        full_indices.numel() * step,
+                        dtype=dtype,
+                        device=full_indices.device,
+                    )[::step]
+                    indices.copy_(full_indices)
+
+                    allocator.free_segment(indices, start_pos=0)
+
+                    self.assertTrue(
+                        torch.all(
+                            allocator.full_to_swa_index_mapping[full_indices] == 0
+                        )
+                    )
+                    self.assertEqual(compiles, [])
 
     def test_segment_free_releases_the_mapped_pages_for_every_tail(self):
         ps = self.PS

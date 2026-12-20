@@ -3,6 +3,8 @@
 import argparse
 from typing import Any, Callable, Optional
 
+from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
+
 LOAD_FORMAT_CHOICES = [
     "auto",
     "pt",
@@ -76,8 +78,10 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "mxfp8",
     "bf16",
     "bfloat16",
+    "int8",
     "nvfp4",
     "fp4_mx_block16",
+    "fp4_e4m3_block16",
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
@@ -110,6 +114,7 @@ ATTENTION_BACKEND_CHOICES = [
     "intel_amx",
     "ascend",
     "intel_xpu",
+    "mlu",
 ]
 
 _REMOVED_ATTENTION_BACKENDS = {
@@ -193,6 +198,9 @@ GRAMMAR_BACKEND_CHOICES = ["xgrammar", "outlines", "llguidance", "none"]
 BUILT_IN_SAMPLING_BACKENDS = frozenset({"flashinfer", "pytorch", "ascend", "intel_xpu"})
 SAMPLING_BACKEND_CHOICES = set(BUILT_IN_SAMPLING_BACKENDS)
 
+# Each name has an adapter in sampling/watermarking/runtime.py.
+WATERMARK_ALGORITHM_CHOICES = list(ALGORITHM_CONFIG_FIELDS)
+
 MOE_RUNNER_BACKEND_CHOICES = [
     "auto",
     "deep_gemm",
@@ -204,6 +212,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "cutlass",
     "aiter",
     "marlin",
@@ -221,7 +230,9 @@ MOE_RUNNER_BACKEND_CHOICES = [
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "cutlass",
     "deep_gemm",
+    "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
 ]
@@ -275,6 +286,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "cutedsl",
     "flashinfer",
     "flashkda",
+    "flydsl",
     "nvidia_kda",
     "ptx_kda",
     "helion",
@@ -319,6 +331,7 @@ CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS = [
     "flashmla",
     "cutedsl_mla",
     "trtllm_mla",
+    "mlu",
 ]
 add_chunked_prefix_cache_attention_backend = (
     CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS.append

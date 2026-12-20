@@ -11,6 +11,7 @@ mod handle;
 mod health;
 mod hicache;
 mod info;
+mod multimodal;
 mod parsers;
 #[cfg(test)]
 mod test_utils;
@@ -22,6 +23,9 @@ pub(crate) use corpus::CorpusSource;
 pub use generate::{AbortEnding, Aborted};
 pub(crate) use generate::{CoreCall, PendingGeneration, recv_indexed};
 pub(crate) use handle::{CoreConfig, CoreHandle, CoreMetadata, GRACEFUL_CLOSE_TIMEOUT};
+#[cfg(test)]
+pub(crate) use health::health_probe_request;
+pub(crate) use health::{VlmWarmup, VlmWarmupPrompt};
 pub(crate) use hicache::{ADMIN_KEY_MISSING, HiCacheError, HiCacheManager};
 pub(crate) use info::ElasticEpState;
 pub(crate) use parsers::{ToolSpec, parse_function_call, separate_reasoning};

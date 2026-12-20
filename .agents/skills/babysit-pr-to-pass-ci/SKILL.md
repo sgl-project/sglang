@@ -21,7 +21,7 @@ $babysit-pr-to-pass-ci [PR_NUMBER|PR_URL] --only WORKFLOW [WORKFLOW ...]
 - Without `--only`, add named workflows to the two defaults.
 - With `--only`, monitor exactly the named workflows.
 - Accept a workflow basename such as `pr-test-extra.yml`, a repository path such as `.github/workflows/pr-test-extra.yml`, or an unambiguous workflow display name.
-- Treat `extra` as `pr-test-extra.yml`.
+- Treat `extra` as `pr-test-extra.yml`. The NVIDIA Extra PR opt-in is deprecated. If selected, report the blocker and suggest `/rerun-test <test-file>` before starting a goal.
 - Accept natural-language equivalents, such as “PR 12345 plus extra and AMD.” Resolve “AMD” to an exact workflow file from the user's wording or repository context; do not guess when multiple AMD workflows fit.
 
 Examples:
@@ -29,7 +29,7 @@ Examples:
 ```text
 $babysit-pr-to-pass-ci
 $babysit-pr-to-pass-ci 12345
-$babysit-pr-to-pass-ci https://github.com/sgl-project/sglang/pull/12345 pr-test-extra.yml
+$babysit-pr-to-pass-ci https://github.com/sgl-project/sglang/pull/12345 pr-test-amd-extra.yml
 $babysit-pr-to-pass-ci 12345 --only pr-test-amd.yml
 ```
 
@@ -71,9 +71,13 @@ Do not mark the goal complete until the completion check at the end of this skil
 Known SGLang gates:
 
 - Every workflow that uses `pr-gate.yml` skips its tests on a draft PR or without the `run-ci` label; only `pr-test-finish` in `pr-test.yml` fails then. Add `run-ci` when authorized (`/tag-and-rerun-ci`), or use `/rerun-failed-ci` once it is there: both fully rerun the runs whose tests were skipped and can now run. Rerunning only failed jobs reruns just `pr-test-finish`. Adding the label alone does not create a new run.
-- `pr-test-extra.yml` and `pr-test-amd-extra.yml` require `run-ci` plus `run-ci-nv-extra` or `run-ci-amd-extra`; every other hardware workflow (`pr-test-<hw>.yml` for xeon, npu, xpu, musa, arm64, mlx, mlu, ppu) requires `run-ci` plus `run-ci-<hw>-extra`. Without the label such a run passes with its tests skipped, so it is green, not failed. These workflows do not trigger on label events. Use `/run-extra-ci <hw> [...]` (or `/run-ci <hw>` for hardware other than nv and amd) to add the labels and rerun the selected current-head workflows.
+- `pr-test.yml`, `pr-test-extra.yml`, `pr-test-sgl-router.yml`, and `pr-test-mlu.yml` run on `pull_request_target` and also need an approval of the PR's head commit, unless the PR's author can approve (`scripts/ci/utils/run_ci_approval.py`). Without it the run starts but skips its tests, as for a missing label. Every push needs a new approval, including a push this skill makes. `/tag-and-rerun-ci` adds `run-ci` and approves the current commit; `/approve-ci` approves the current commit of a PR that already has `run-ci`, then reruns the skipped runs. Adding `run-ci` in the UI approves nothing, and `/rerun-failed-ci` never approves.
+- Workflows still on `pull_request`, `lint.yml` among them, stay at `action_required` on a fork PR until GitHub's own fork approval ("Approve and run workflows", or `gh api -X POST repos/<OWNER/REPO>/actions/runs/<RUN_ID>/approve`). No slash command gives it, and `/rerun-failed-ci` leaves `action_required` runs alone. Treat `action_required` as blocked on that approval, not as active or failed.
+- When `check-changes` fails with "Rebase Required Before CI Can Run", `main` carries a `MIN_BASE_SHA` the PR head does not contain, and every test job is skipped. A rerun cannot pass. Merge the latest `main` into the PR branch and push (non-forced, under the push rules below), then approve the new head; if the push is not possible, stop and report it.
+- The `run-ci-nv-extra` opt-in intentionally fails the NVIDIA Extra gate before testing. Do not add this label or retry that failure. Use `/rerun-test` for affected tests.
+- `pr-test-amd-extra.yml` requires `run-ci` plus `run-ci-amd-extra`; every other hardware workflow (`pr-test-<hw>.yml` for xeon, npu, xpu, musa, arm64, mlx, mlu, ppu) requires `run-ci` plus `run-ci-<hw>-extra`. Without the label such a run passes with its tests skipped, so it is green, not failed. These workflows do not trigger on label events. Use `/run-extra-ci <hw> [...]` (or `/run-ci <hw>` for hardware other than nv and amd) to add the labels and rerun the selected current-head workflows.
 - The shared `run-ci-extra` label is retired and does not pass updated gates. Older workflow runs retain their original revision; update the branch and push to create a fresh run before using the dedicated label. Verify the actual selected workflow file.
-- Treat draft and missing-label skips, and cooldown and maintenance failures, as gate/infrastructure conditions, not code regressions. Fix only the safe gate condition in scope; wait for cooldown or maintenance windows rather than burning retries immediately.
+- Treat draft and missing-label skips, and cooldown and maintenance failures, as gate/infrastructure conditions, not code regressions. Fix only the safe gate condition in scope; wait for cooldown or maintenance windows rather than burning retries immediately. A missing commit approval and the rebase-required gate are gates too, but waiting does not clear them.
 
 Adding the known CI opt-in labels is within scope. Do not add unrelated labels, mark the PR ready, alter reviewers, merge, or mutate other PR metadata.
 

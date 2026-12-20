@@ -45,10 +45,7 @@ def cleanup_owned_process_group():
         cleanup_dist_env_and_memory()
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("batch_size", [1, 2])
-@torch.no_grad()
-def test_transformer_matches_cosmos(dtype, batch_size, monkeypatch):
+def _transformers(dtype, monkeypatch):
     kwargs = dict(
         in_channels=4,
         out_channels=4,
@@ -80,6 +77,50 @@ def test_transformer_matches_cosmos(dtype, batch_size, monkeypatch):
     reference = CosmosTransformer3DModel(**kwargs).cuda().to(dtype).eval()
     model = AnimaTransformer3DModel(config, kwargs).cuda().to(dtype).eval()
     model.load_state_dict(reference.state_dict(), strict=True)
+    return model, reference, kwargs
+
+
+@torch.no_grad()
+def test_anima_lora_text_kv(monkeypatch):
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    model, _, _ = _transformers(torch.bfloat16, monkeypatch)
+    attn = model.transformer_blocks[0].attn2
+    context = torch.randn(1, 7, 32, device="cuda", dtype=torch.bfloat16)
+    attn.to_v = wrap_with_lora_layer(attn.to_v, lora_rank=4, lora_alpha=4)
+    attn.to_v.set_lora_weights(
+        torch.randn(4, 32, device="cuda", dtype=context.dtype),
+        torch.randn(128, 4, device="cuda", dtype=context.dtype),
+        merge_weights=False,
+    )
+    negative = -context
+    req = SimpleNamespace(
+        extra={},
+        do_classifier_free_guidance=True,
+        prompt_embeds=[context],
+        negative_prompt_embeds=[negative],
+        runtime_lora_scale=1.0,
+    )
+    with set_forward_context(0, None, forward_batch=req):
+        active = model._text_kvs(context, context)
+        assert model._text_kvs(context, context) is active
+        assert model._text_kvs(negative, negative) is not active
+        assert model._text_kvs(context.clone(), context) is None
+        for scale in (0.0, 0.5, 1.0):
+            req.runtime_lora_scale = scale
+            kvs = model._text_kvs(context, context)
+            torch.testing.assert_close(
+                kvs[0], attn.project_context_kv(context), rtol=0, atol=0
+            )
+            assert torch.equal(kvs[0][1], active[0][1]) == (scale == 1.0)
+            assert len(req.extra[DENOISING_LOOP_STATE]["anima_kv"]) == 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@torch.no_grad()
+def test_transformer_matches_cosmos(dtype, batch_size, monkeypatch):
+    model, reference, kwargs = _transformers(dtype, monkeypatch)
     x = torch.randn(batch_size, 4, 1, 8, 12, device="cuda", dtype=dtype)
     context = torch.randn(batch_size, 7, 32, device="cuda", dtype=dtype)
     t = torch.linspace(600, 900, batch_size, device="cuda")
@@ -110,12 +151,19 @@ def test_transformer_matches_cosmos(dtype, batch_size, monkeypatch):
         calls.append(norm)
         return project(norm, embedded_timestep, temb)
 
-    req = SimpleNamespace(extra={}, do_classifier_free_guidance=True)
+    negative = -context
+    req = SimpleNamespace(
+        extra={},
+        do_classifier_free_guidance=True,
+        runtime_lora_scale=1.0,
+        prompt_embeds=[context],
+        negative_prompt_embeds=[negative],
+    )
     next_t = t / 2
     norms_per_forward = 3 * kwargs["num_layers"] + 1
     with patch.object(anima.AnimaAdaLayerNorm, "project_modulation", counted):
         for i, (conditioning, timestep) in enumerate(
-            ((context, t), (-context, t), (context, next_t), (-context, next_t))
+            ((context, t), (negative, t), (context, next_t), (negative, next_t))
         ):
             expected = reference(
                 x, timestep.to(dtype) / 1000, conditioning, padding_mask=padding

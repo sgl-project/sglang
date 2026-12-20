@@ -8,13 +8,10 @@ import test_declared_decoder_boundary as fixture
 import torch
 
 from sglang.srt.layers.layer_boundary import (
-    ProducerReduction,
-    ReadoutFusion,
     append_stages,
     declare_attn,
     declare_ffn,
     layer_stack,
-    prepare,
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.output import SumImplementation, UnreducedOutput
@@ -33,7 +30,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestShortConvBoundary(unittest.TestCase):
@@ -117,52 +114,6 @@ class TestShortConvBoundary(unittest.TestCase):
             self.assertIsNone(hidden.contribution.value)
             self.assertIsNone(hidden.contribution.owed)
 
-    def test_fusion_receives_the_actual_update_and_rejects_before_mutation(self):
-        update = ShortConvUpdate(
-            lambda *args: self.fail("unfused conv"), None, SumGroup.TP
-        )
-        actual = bind_update(update, SimpleNamespace(positions=None))
-        events = []
-        expected = (torch.ones(2, 4), torch.zeros(2, 4))
-
-        def run(*args, update):
-            events.append(update)
-            return expected
-
-        rejected = ReadoutFusion(
-            SumGroup.TP,
-            lambda *args, **kwargs: self.fail("rejected fusion ran"),
-            accepts_update=lambda u: False,
-        )
-        accepted = ReadoutFusion(
-            SumGroup.TP, run, reads=True, accepts_update=lambda u: u is actual
-        )
-        result = prepare._run_read_fusions(
-            (rejected, accepted),
-            torch.ones(2, 4),
-            torch.zeros(2, 4),
-            None,
-            None,
-            read=ShortConvRead(),
-            update=actual,
-        )
-        self.assertIs(result, expected)
-        self.assertEqual(events, [actual])
-
-    def test_explicit_positions_belong_to_the_producer_invocation(self):
-        batch = SimpleNamespace(positions=torch.tensor([2, 4]))
-        positions = torch.tensor([17, 23])
-        update = bind_update(
-            ShortConvUpdate(lambda h, p, fb: h + p[:, None], None, SumGroup.TP),
-            batch,
-            positions,
-        )
-        value = torch.zeros(2, 4)
-        batch.positions = torch.tensor([101, 103])
-        torch.testing.assert_close(
-            update.contribution(value), positions[:, None].expand_as(value).to(value)
-        )
-
     def test_final_read_requires_explicit_acceptance_and_releases_on_failure(self):
         update = bind_update(
             ShortConvUpdate(lambda *args: self.fail("conv"), None, SumGroup.TP),
@@ -207,103 +158,6 @@ class TestShortConvBoundary(unittest.TestCase):
             )
         self.assertEqual(calls, [])
         torch.testing.assert_close(batch.residual_stream.pending.value, value)
-
-    def test_inkling_keeps_unpadded_batches_on_declared_dense_and_moe_rows(self):
-        from sglang.srt.arg_groups.parallel_hook import _boundary_parallelism_overrides
-        from sglang.srt.layers.layer_boundary import BatchVariant
-        from sglang.srt.layers.layer_boundary.residual.add_norm import (
-            PLAIN_RESIDUAL_OPS,
-        )
-        from sglang.srt.models import inkling
-
-        for architecture in (
-            "InklingForConditionalGeneration",
-            "InklingForConditionalGenerationMTP",
-        ):
-            parallel = fixture.parallel_of(
-                attn_dp=1,
-                attn_tp=2,
-                moe_dense_tp_size=1,
-                disable_attn_tp_gather=True,
-                enable_attn_tp_input_scattered=True,
-            )
-            overrides = _boundary_parallelism_overrides(
-                parallel, "inkling", architecture
-            )
-            self.assertEqual(
-                overrides,
-                {"enable_attn_tp_input_scattered": False},
-            )
-            parallel = SimpleNamespace(**(vars(parallel) | overrides))
-            self.assertTrue(parallel.disable_attn_tp_gather)
-            self.assertEqual(parallel.moe_dense_tp_size, 1)
-            config = SimpleNamespace(dense_mlp_idx=1, use_sconv=False)
-            custom = SumImplementation(lambda value, batch: value)
-            with (
-                fixture.planning(parallel),
-                patch.object(inkling, "get_parallel", return_value=parallel),
-                layer_stack(),
-            ):
-                stages = []
-                for layer_id in (0, 1):
-                    declarations = inkling.inkling_stages(
-                        config, layer_id, ops=PLAIN_RESIDUAL_OPS, sums=(custom, custom)
-                    )
-                    stages.extend(
-                        append_stages(
-                            *(
-                                (declaration, fixture.Norm())
-                                for declaration in declarations
-                            )
-                        )
-                    )
-            batch = SimpleNamespace(
-                input_ids=torch.ones(3, dtype=torch.long),
-                forward_mode=ForwardMode.EXTEND,
-                attn_cp_metadata=None,
-            )
-            with fixture.planning(parallel):
-                for stage in stages:
-                    self.assertIs(stage.plan.variant_for(batch), BatchVariant.ORDINARY)
-
-    def test_custom_sums_reject_unimplemented_rows_and_mixer_exits(self):
-        custom = SumImplementation(lambda value, batch: value)
-        cases = (
-            (fixture.parallel_of(attn_dp=2, attn_tp=2), declare_ffn, False),
-            (
-                fixture.parallel_of(
-                    attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True
-                ),
-                declare_ffn,
-                False,
-            ),
-            (fixture.parallel_of(attn_dp=1, attn_tp=2), declare_ffn, True),
-            (
-                fixture.parallel_of(attn_dp=1, attn_tp=2),
-                lambda **kw: declare_attn(
-                    reduction=ProducerReduction.EXIT_SCOPED, **kw
-                ),
-                False,
-            ),
-        )
-        from sglang.srt.layers import layernorm_sp
-
-        for parallel, declare, sp in cases:
-            with self.subTest(
-                dp=parallel.attn_dp_size,
-                scattered=parallel.enable_attn_tp_input_scattered,
-                sp=sp,
-                declare=declare,
-            ):
-                with (
-                    fixture.planning(parallel),
-                    patch.object(layernorm_sp, "layernorm_sp_enabled", lambda: sp),
-                ):
-                    with self.assertRaisesRegex(
-                        NotImplementedError, "custom output sums"
-                    ):
-                        with layer_stack():
-                            append_stages((declare(sum_impl=custom), fixture.Norm()))
 
     def test_replay_handoff_rejects_tensor_with_declared_debt(self):
         batch = SimpleNamespace(residual_stream=ResidualStream(torch.ones(2, 4)))

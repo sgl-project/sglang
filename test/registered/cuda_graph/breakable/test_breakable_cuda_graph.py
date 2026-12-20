@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -144,6 +145,49 @@ class TestBreakableCUDAGraphBasic(CustomTestCase):
         graph.replay()
         torch.cuda.synchronize()
         self.assertTrue(torch.allclose(y, torch.full((4,), 16.0, device=self.device)))
+
+    def test_segment_capture_wraps_every_segment(self):
+        """Memory saver mode captures through segment_capture; a segment that
+        bypasses it would keep pool memory the saver cannot pause."""
+        x = torch.zeros(4, device=self.device)
+        y = torch.zeros(4, device=self.device)
+        entered = []
+
+        @contextlib.contextmanager
+        def segment_capture(*, cuda_graph, pool, stream, capture_error_mode):
+            entered.append(cuda_graph)
+            with torch.cuda.graph(
+                cuda_graph,
+                pool=pool,
+                stream=stream,
+                capture_error_mode=capture_error_mode,
+            ):
+                yield
+
+        @self.eager_on_graph(enable=True)
+        def add_one(src, out):
+            out.copy_(src + 1.0)
+
+        graph = self.BreakableCUDAGraph()
+        stream = torch.cuda.Stream(self.device)
+        with self.BreakableCUDAGraphCapture(
+            graph,
+            pool=torch.cuda.graph_pool_handle(),
+            stream=stream,
+            segment_capture=segment_capture,
+        ):
+            t1 = x + 1.0
+            t2 = torch.empty_like(t1)
+            add_one(t1, t2)
+            y.copy_(t2 * 2.0)
+
+        self.assertEqual(len(entered), 2)
+        self.assertTrue(all(a is b for a, b in zip(entered, graph._segments)))
+        # Replay: x=5 -> +1=6 -> add_one=7 -> *2=14
+        x.fill_(5.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.allclose(y, torch.full((4,), 14.0, device=self.device)))
 
     def test_eager_on_graph_disabled(self):
         """@eager_on_graph(enable=False) should be a no-op passthrough."""
@@ -376,6 +420,80 @@ class TestBreakGraphHelper(CustomTestCase):
         torch.cuda.synchronize()
         # x=10 -> +1=11 -> break -> +2=13
         self.assertTrue(torch.allclose(y, torch.full((4,), 13.0, device=self.device)))
+
+
+class TestBreakableCudaGraphRecapture(CustomTestCase):
+    """Recapture with a drained pool or a surviving workspace."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA not available")
+        cls.device = torch.device("cuda:0")
+
+    def test_reset_graph_recaptures_into_its_drained_pool(self):
+        """A graph whose segments were all reset captures into the same pool."""
+        x = torch.zeros(4, device=self.device)
+        y = torch.zeros(4, device=self.device)
+        pool = torch.cuda.graph_pool_handle()
+        graph = bcg.BreakableCUDAGraph()
+        for n in (2, 5):
+            with bcg.BreakableCUDAGraphCapture(
+                graph, pool=pool, stream=torch.cuda.Stream(self.device)
+            ):
+                t = x + 1.0
+                bcg.break_graph()
+                y.copy_(t * 2.0)
+                del t
+            x.fill_(n)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(y, torch.full_like(y, 2.0 * (n + 1)))
+            graph.reset()
+
+    def test_backend_recaptures_after_cleanup_with_a_live_pool_tensor(self):
+        from sglang.srt.model_executor.runner_backend import BreakableCudaGraphBackend
+
+        self._check_recapture(BreakableCudaGraphBackend)
+
+    def test_full_backend_recaptures_after_cleanup_with_a_live_pool_tensor(self):
+        from sglang.srt.model_executor.runner_backend import FullCudaGraphBackend
+
+        self._check_recapture(FullCudaGraphBackend)
+
+    def _check_recapture(self, backend_cls):
+        from sglang.srt.model_executor.runner.shape_key import ShapeKey
+        from sglang.srt.runtime_context import get_parallel
+
+        x = torch.zeros(4, device=self.device)
+        workspace = []
+
+        def forward():
+            # A first-use attention workspace can outlive the graph that allocated it.
+            if torch.cuda.is_current_stream_capturing() and not workspace:
+                workspace.append(torch.empty(1024, device=self.device))
+            t = x + 1.0
+            bcg.break_graph()  # No-op outside breakable capture.
+            return t * 2.0
+
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(),
+            device_module=torch.cuda,
+            cuda_graph_output_capacity_rows=lambda output: None,
+            cuda_graph_output_rows=lambda output: None,
+        )
+        shape = ShapeKey(size=4)
+        with get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)):
+            for n in (2, 5):
+                backend = backend_cls(runner)
+                with backend.capture_session(torch.cuda.Stream(self.device)):
+                    backend.capture_one(shape, forward)
+                self.assertEqual(len(workspace), 1)
+                x.fill_(n)
+                out = backend.replay(shape, None)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(out, torch.full_like(out, 2.0 * (n + 1)))
+                backend.cleanup()
 
 
 class TestBreakableCudaGraph(CustomTestCase):

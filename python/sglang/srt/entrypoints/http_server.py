@@ -18,6 +18,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import copy
 import dataclasses
 import errno
 import inspect
@@ -31,8 +32,8 @@ import tempfile
 import threading
 import time
 import traceback
-import uuid
-from contextlib import asynccontextmanager
+import weakref
+from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -43,13 +44,14 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     Optional,
     Union,
 )
 
 import aiohttp
+import meteorjson
 import numpy as np
-import orjson
 import requests
 import setproctitle
 import torch
@@ -70,13 +72,13 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
+from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -84,6 +86,15 @@ from sglang.srt.entrypoints.anthropic.protocol import (
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.cohere.protocol import (
+    CohereEmbedRequest,
+    CohereEmbedResponse,
+    CohereErrorResponse,
+)
+from sglang.srt.entrypoints.cohere.serving_embedding import (
+    CohereServingEmbedding,
+    render_request_errors,
+)
 from sglang.srt.entrypoints.engine import (
     Engine,
     init_tokenizer_manager,
@@ -129,19 +140,30 @@ from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
     build_model_info_fields,
     build_server_info,
+    dedicated_metrics_server,
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
-from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
+from sglang.srt.entrypoints.systemone.protocol import (
+    NemotronDecisionRequest,
+    NemotronDecisionsRequest,
+    SystemOneRequest,
+)
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+from sglang.srt.entrypoints.uvicorn_worker_spawn import (
+    skip_main_reimport_in_spawned_workers,
+)
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortReq,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
+    CheckpointReqOutput,
+    CheckpointState,
     CheckWeightsReqInput,
     CloseSessionReqInput,
     ConfigureLoggingReq,
@@ -177,6 +199,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -203,7 +226,8 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
-from sglang.srt.sampling.watermarking.core import redact_watermark_secrets
+from sglang.srt.plugins import load_plugins
+from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     delete_directory,
@@ -212,14 +236,17 @@ from sglang.srt.utils import (
     is_mps,
     kill_process_tree,
 )
-from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
+    ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
     orjson_response,
 )
+from sglang.srt.utils.log_utils import suppress_noisy_warnings
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.process import available_cpu_count
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -256,6 +283,9 @@ async def init_multi_tokenizer() -> ServerArgs:
     Initialization function for multi-process tokenizer mode.
     It read args information from shm and inits tokenizer manager for current process.
     """
+    # Fresh HTTP workers do not re-run the launcher module.
+    suppress_noisy_warnings()
+    load_plugins()
 
     # Read configuration from shared memory
     main_pid = get_main_process_id()
@@ -289,6 +319,7 @@ async def init_multi_tokenizer() -> ServerArgs:
         completion_template=get_serving().completion_template,
     )
 
+    tokenizer_manager.max_req_len = scheduler_info["max_req_len"]
     tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
     tokenizer_manager.set_startup_time(scheduler_info["startup_time"])
 
@@ -305,9 +336,8 @@ async def init_multi_tokenizer() -> ServerArgs:
 
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
-    grpc_handle = None
-    sidecar = None
     warmup_thread = None
+    metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
@@ -322,7 +352,8 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        if get_observability().metrics_server_port is None:
+            metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -349,6 +380,9 @@ async def lifespan(fast_api_app: FastAPI):
         )
     )
     fast_api_app.state.openai_serving_embedding = OpenAIServingEmbedding(
+        _global_state.tokenizer_manager, _global_state.template_manager
+    )
+    fast_api_app.state.cohere_serving_embedding = CohereServingEmbedding(
         _global_state.tokenizer_manager, _global_state.template_manager
     )
     fast_api_app.state.openai_serving_classify = OpenAIServingClassify(
@@ -383,7 +417,12 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Initialize System One compatible decision handler
     fast_api_app.state.systemone_serving = SystemOneServing(
-        fast_api_app.state.openai_serving_chat
+        fast_api_app.state.openai_serving_chat,
+        question_encoder=fast_api_app.state.openai_serving_decisions.question_encoder,
+    )
+    configure_decision_openapi_schemas(
+        fast_api_app,
+        fast_api_app.state.systemone_serving.question_encoder is not None,
     )
 
     # Launch tool server
@@ -397,10 +436,21 @@ async def lifespan(fast_api_app: FastAPI):
 
         tool_server = MCPToolServer()
         await tool_server.add_tool_server(get_serving().tool_server)
-    elif envs.EXA_API_KEY.get():
-        from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+    else:
+        from sglang.srt.entrypoints.search.backend import native_web_search_enabled
 
-        tool_server = NativeToolServer()
+        if native_web_search_enabled():
+            from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+
+            tool_server = NativeToolServer()
+
+    # Built-in web tools on /v1/chat/completions and /v1/responses serve any
+    # tool-calling model, so they run the configured backend directly instead of
+    # the harmony tool server, and this lifespan owns that client's lifetime.
+    from sglang.srt.entrypoints.search.backend import create_web_search_backend
+
+    web_search_backend = create_web_search_backend()
+    fast_api_app.state.openai_serving_chat.web_search_backend = web_search_backend
 
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (
@@ -412,6 +462,9 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.template_manager,
             enable_prompt_tokens_details=True,
             tool_server=tool_server,
+        )
+        fast_api_app.state.openai_serving_responses.web_search_backend = (
+            web_search_backend
         )
     except Exception as e:
         # Optional endpoint; a load failure (e.g. the gpt-oss harmony vocab
@@ -434,27 +487,10 @@ async def lifespan(fast_api_app: FastAPI):
         )
         logger.info("Warmup ended")
 
-    # Start the native gRPC server and warmup inside the try so a failure in
-    # either still runs the finally cleanup below. Native gRPC is enabled via
-    # --grpc-port / SGLANG_GRPC_PORT; only the single-tokenizer process is
-    # gRPC-capable (__post_init__ rejects --tokenizer-worker-num > 1).
+    # Start the warmup inside the try so a failure still runs the finally
+    # cleanup below. Native gRPC (--grpc-port / SGLANG_GRPC_PORT) is served by
+    # the Rust server only; __post_init__ rejects it without SGLANG_RUST_SERVER.
     try:
-        if (
-            getattr(fast_api_app, "is_single_tokenizer_mode", False)
-            and get_serving().grpc_port is not None
-        ):
-            grpc_handle = _start_native_grpc_server_for_runtime(
-                server_args=server_args,
-                tokenizer_manager=_global_state.tokenizer_manager,
-                template_manager=_global_state.template_manager,
-                scheduler_info=_global_state.scheduler_info,
-                grpc_port=get_serving().grpc_port,
-            )
-            if get_serving().sidecar is not None:
-                from sglang.srt.entrypoints.sidecar import start_sidecar
-
-                sidecar = start_sidecar()
-
         # Execute the general warmup
         warmup_thread = threading.Thread(
             target=_wait_and_warmup,
@@ -465,28 +501,30 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if sidecar is not None:
-            try:
-                sidecar.stop()
-            except Exception:
-                logger.exception("Failed to stop sidecar")
-        _shutdown_native_grpc_server(grpc_handle)
-        if tool_server is not None and hasattr(tool_server, "aclose"):
-            await tool_server.aclose()
+        try:
+            if tool_server is not None and hasattr(tool_server, "aclose"):
+                await tool_server.aclose()
+        finally:
+            # One client's close must not leave the other's socket open.
+            if web_search_backend is not None:
+                await web_search_backend.close()
         if warmup_thread is not None:
             warmup_thread.join()
+        if metrics_renderer is not None:
+            await metrics_renderer.aclose()
 
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses orjson, for the tens-of-MB multimodal
+    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
+    on bare NaN/Infinity and on numbers past the float64 range: those now 400
+    instead of parsing. Integers past 64 bits decode as floats, not ints.
     """
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = orjson.loads(await self.body())
+            self._json = meteorjson.loads(await self.body())
         return self._json
 
 
@@ -796,9 +834,8 @@ async def health_generate(request: Request) -> Response:
         return Response(status_code=200)
 
     sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
-    # uuid keeps rids unique across tokenizer workers (a bare time.time() can
-    # collide, and colliding rids overwrite each other's detokenize state).
-    rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    # The manager admits the health-check prefix only on a rid it minted.
+    rid = _global_state.tokenizer_manager.create_health_check_rid()
 
     if _global_state.tokenizer_manager.is_generation:
         gri = GenerateReqInput(
@@ -827,7 +864,7 @@ async def health_generate(request: Request) -> Response:
         await asyncio.sleep(1)
         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
             task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+            _global_state.tokenizer_manager.finish_health_check(rid)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
             return Response(status_code=200)
 
@@ -841,7 +878,7 @@ async def health_generate(request: Request) -> Response:
         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
         f"last_heartbeat time: {last_receive_time}"
     )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+    _global_state.tokenizer_manager.finish_health_check(rid)
     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 
@@ -917,6 +954,7 @@ async def server_info(request: Request):
 
     server_args = _global_state.tokenizer_manager.server_args
 
+    chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
@@ -926,7 +964,8 @@ async def server_info(request: Request):
                 "version": __version__,
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
-                "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                "supports_inline_system": chat.supports_inline_system,
+                "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
             }
         )
     )
@@ -934,6 +973,7 @@ async def server_info(request: Request):
 
 # example usage:
 # curl -s -X POST http://localhost:30000/set_internal_state -H "Content-Type: application/json" -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"server_args": {"pp_max_micro_batch_size": 8}}'
+# curl -s -X POST http://localhost:30000/set_internal_state -H "Content-Type: application/json" -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"server_args": {"max_running_requests_cap": 32}}'
 @app.api_route("/set_internal_state", methods=["POST", "PUT"])
 async def set_internal_state(
     obj: Annotated[SetInternalStateReq, Body()], request: Request
@@ -975,6 +1015,8 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     contract_error = generate_contract_error(await request.json())
     if contract_error is not None:
         return ORJSONResponse(status_code=400, content={"error": contract_error})
+    # The streaming response holds `request` until the request finishes.
+    request.__dict__.pop("_json", None)
     return await serve_generate_request(obj, request)
 
 
@@ -987,11 +1029,26 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
+            # A client may stop reading at a request's finishing event; a proxy
+            # that has not read [DONE] by then sees a cancelled stream. So a
+            # single request's last event, and an error event, go out in one
+            # write with [DONE]. A batch (several prompts, or n > 1) still
+            # writes [DONE] on its own. The tokenizer manager sets is_single
+            # when it normalizes obj, before the first output; one that
+            # normalizes a copy leaves it unset, which reads as a batch.
+            done_sent = False
             try:
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
-                    yield b"data: " + dumps_json(out) + b"\n\n"
+                    event = b"data: " + dumps_json(out) + b"\n\n"
+                    if (
+                        getattr(obj, "is_single", False)
+                        and out["meta_info"]["finish_reason"] is not None
+                    ):
+                        event += b"data: [DONE]\n\n"
+                        done_sent = True
+                    yield event
             except ValueError as e:
                 # A client disconnect also surfaces here. It's a client-side
                 # cancellation, not a server error or bad input -- log it and
@@ -1008,9 +1065,12 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
+                _add_error_param(out["error"], e)
                 logger.error(f"[http_server] Error: {e}")
-                yield b"data: " + dumps_json(out) + b"\n\n"
-            yield b"data: [DONE]\n\n"
+                yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
+                done_sent = True
+            if not done_sent:
+                yield b"data: [DONE]\n\n"
 
         return StreamingResponse(
             stream_results(),
@@ -1219,6 +1279,18 @@ async def hicache_storage_backend_status():
             "hicache_write_policy",
         )
     }
+
+
+@app.api_route("/unified-cache/external-linker", methods=["PUT", "DELETE"])
+async def update_cache_linker(request: Request):
+    """Re-attach (PUT) or detach (DELETE) the launch-time external linker while all schedulers are idle."""
+    ret = await _global_state.tokenizer_manager.update_cache_linker(
+        attach=request.method == "PUT"
+    )
+    return ORJSONResponse(
+        msgspec_to_builtins(ret),
+        status_code=200 if ret.success else HTTPStatus.BAD_REQUEST,
+    )
 
 
 # example usage:
@@ -1688,7 +1760,7 @@ async def load_lora_adapter_from_tensors(
 async def unload_lora_adapter(
     obj: Annotated[UnloadLoRAAdapterReqInput, Body()], request: Request
 ):
-    """Load a new LoRA adapter without re-launching the server."""
+    """Unload a LoRA adapter without re-launching the server."""
     result = await _global_state.tokenizer_manager.unload_lora_adapter(obj, request)
     status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
@@ -1853,10 +1925,57 @@ async def continue_generation(
     obj: Annotated[ContinueGenerationReqInput, Body()], request: Request
 ):
     """Continue generation."""
-    await _global_state.tokenizer_manager.continue_generation(obj)
+    try:
+        await _global_state.tokenizer_manager.continue_generation(obj)
+    except ValueError as e:
+        return _create_error_response(e)
     return ORJSONResponse(
         content={"message": "Generation continued successfully.", "status": "ok"},
         status_code=200,
+    )
+
+
+@app.post("/checkpoint/prepare")
+async def checkpoint_prepare(mode: Literal["abort", "retract"] = "abort"):
+    """Pause generation with `mode` and release the KV cache for an external
+    process checkpoint. Returns once started. Poll /checkpoint/status."""
+    out = await _global_state.tokenizer_manager.checkpoint_prepare(mode)
+    return _checkpoint_response(out)
+
+
+@app.post("/checkpoint/restore")
+async def checkpoint_restore():
+    """Bring the KV cache back and continue generation, in a process started
+    from the capture or in place. Orchestrators redeliver it, so a restore
+    already done returns 200."""
+    out = await _global_state.tokenizer_manager.checkpoint_restore()
+    return _checkpoint_response(out)
+
+
+@app.get("/checkpoint/status")
+async def checkpoint_status():
+    """200 once safe to capture, 503 until then and 500 if that cannot happen."""
+    out = await _global_state.tokenizer_manager.checkpoint_state()
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    if out.state == CheckpointState.PREPARED:
+        status_code = HTTPStatus.OK
+    elif out.state == CheckpointState.FAILED:
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    return _checkpoint_response(out, status_code)
+
+
+def _checkpoint_response(
+    out: CheckpointReqOutput, status_code: Optional[HTTPStatus] = None
+) -> ORJSONResponse:
+    if status_code is None:
+        status_code = HTTPStatus.OK
+        if not out.success:
+            status_code = HTTPStatus.BAD_REQUEST
+        elif out.state == CheckpointState.FAILED:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    return ORJSONResponse(
+        content={"state": out.state.value, "message": out.message},
+        status_code=status_code,
     )
 
 
@@ -1897,6 +2016,37 @@ async def openai_v1_embeddings(request: EmbeddingRequest, raw_request: Request):
             request, raw_request
         )
     )
+
+
+class CohereRoute(ORJSONRoute):
+    """Keeps /v2/embed failures in the Cohere error envelope at the route itself,
+    so the app-wide exception handlers need no knowledge of this endpoint."""
+
+    def get_route_handler(self):
+        return render_request_errors(super().get_route_handler())
+
+
+async def cohere_v2_embed(request: CohereEmbedRequest, raw_request: Request):
+    """Cohere-compatible embeddings endpoint."""
+    return await raw_request.app.state.cohere_serving_embedding.handle_request(
+        request, raw_request
+    )
+
+
+app.router.add_api_route(
+    "/v2/embed",
+    cohere_v2_embed,
+    methods=["POST"],
+    route_class_override=CohereRoute,
+    dependencies=[Depends(validate_json_request)],
+    response_model=CohereEmbedResponse,
+    response_model_exclude_none=True,
+    responses={
+        400: {"model": CohereErrorResponse},
+        404: {"model": CohereErrorResponse},
+        500: {"model": CohereErrorResponse},
+    },
+)
 
 
 @app.post(
@@ -1998,6 +2148,15 @@ async def openai_v1_realtime_transcription(ws: WebSocket):
     await ws.app.state.openai_serving_transcription.handle_websocket(ws)
 
 
+def _lora_model_card(lora_ref: LoRARef, parent: str) -> ModelCard:
+    return ModelCard(
+        id=lora_ref.lora_name,
+        root=lora_ref.lora_path,
+        parent=parent,
+        max_model_len=None,
+    )
+
+
 @app.get("/v1/models", response_class=ORJSONResponse)
 async def available_models():
     """Show available models. OpenAI-compatible endpoint."""
@@ -2018,14 +2177,7 @@ async def available_models():
     if get_lora().enable_lora:
         lora_registry = _global_state.tokenizer_manager.lora_registry
         for _, lora_ref in lora_registry.get_all_adapters().items():
-            model_cards.append(
-                ModelCard(
-                    id=lora_ref.lora_name,
-                    root=lora_ref.lora_path,
-                    parent=served_model_names[0],
-                    max_model_len=None,
-                )
-            )
+            model_cards.append(_lora_model_card(lora_ref, served_model_names[0]))
 
     return ModelList(data=model_cards)
 
@@ -2036,6 +2188,13 @@ async def retrieve_model(model: str):
     served_model_names = [_global_state.tokenizer_manager.served_model_name]
 
     if model not in served_model_names:
+        lora_ref = (
+            _global_state.tokenizer_manager.lora_registry.get_all_adapters().get(model)
+            if get_lora().enable_lora
+            else None
+        )
+        if lora_ref is not None:
+            return _lora_model_card(lora_ref, served_model_names[0])
         return ORJSONResponse(
             status_code=404,
             content={
@@ -2064,10 +2223,18 @@ async def v1_score_request(request: ScoringRequest, raw_request: Request):
 
 
 @app.post("/v1/decisions", dependencies=[Depends(validate_json_request)])
-async def v1_decisions_request(request: DecisionRequest, raw_request: Request):
+async def v1_decisions_request(
+    request: SkipValidation[DecisionRequest], raw_request: Request
+):
     """Answer typed choice, score, and yes or no questions about an input by scoring single-token answer labels through the scoring API, without generation."""
-    return await raw_request.app.state.openai_serving_decisions.handle_request(
-        request, raw_request
+    serving = raw_request.app.state.openai_serving_decisions
+    request_type = (
+        DecisionRequest
+        if serving.question_encoder is None
+        else NemotronDecisionsRequest
+    )
+    return await serving.handle_request(
+        _validate_decision_body(request, request_type), raw_request
     )
 
 
@@ -2185,12 +2352,72 @@ async def anthropic_v1_count_tokens(
     )
 
 
+_BASE_DECISION_OPENAPI: weakref.WeakKeyDictionary[FastAPI, Any] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> None:
+    base_openapi = _BASE_DECISION_OPENAPI.setdefault(fast_api_app, fast_api_app.openapi)
+    fast_api_app.openapi_schema = None
+    if not native:
+        fast_api_app.openapi = base_openapi
+        return
+
+    def _nemotron_decision_openapi():
+        if fast_api_app.openapi_schema is not None:
+            return fast_api_app.openapi_schema
+        schema = copy.deepcopy(base_openapi())
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        paths = schema.get("paths", {})
+        for route_path, model_cls in (
+            ("/v1/systemone", NemotronDecisionRequest),
+            ("/v1/decisions", NemotronDecisionsRequest),
+        ):
+            post = paths.get(route_path, {}).get("post")
+            if not post or "requestBody" not in post:
+                continue
+            model_schema = model_cls.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            components.update(model_schema.pop("$defs", {}))
+            components[model_cls.__name__] = model_schema
+            post["requestBody"]["content"]["application/json"]["schema"] = {
+                "$ref": f"#/components/schemas/{model_cls.__name__}"
+            }
+        fast_api_app.openapi_schema = schema
+        return schema
+
+    fast_api_app.openapi = _nemotron_decision_openapi
+
+
+def _validate_decision_body(body, request_type):
+    # Choose the checkpoint schema before validation, without an OpenAPI union.
+    try:
+        return request_type.model_validate(body)
+    except ValidationError as error:
+        raise RequestValidationError(
+            errors=[
+                {**item, "loc": ("body", *item["loc"])}
+                for item in error.errors(include_url=False)
+            ]
+        ) from error
+
+
 ## System One compatible decision API
 @app.post("/v1/systemone", dependencies=[Depends(validate_json_request)])
-async def systemone_decisions(request: SystemOneRequest, raw_request: Request):
+async def systemone_decisions(
+    request: SkipValidation[SystemOneRequest], raw_request: Request
+):
     """System One compatible decisions, answered by candidate scoring without generation."""
-    return await raw_request.app.state.systemone_serving.handle_request(
-        request, raw_request
+    serving = raw_request.app.state.systemone_serving
+    request_type = (
+        SystemOneRequest
+        if serving.question_encoder is None
+        else NemotronDecisionRequest
+    )
+    return await serving.handle_request(
+        _validate_decision_body(request, request_type), raw_request
     )
 
 
@@ -2281,17 +2508,26 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": orjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
     return ret
-
-    return ORJSONResponse({"predictions": ret})
 
 
 def _create_error_response(e):
+    error = {"message": str(e)}
+    _add_error_param(error, e)
     return ORJSONResponse(
-        {"error": {"message": str(e)}},
+        {"error": error},
         status_code=getattr(e, "status_code", HTTPStatus.BAD_REQUEST),
     )
+
+
+def _add_error_param(error: dict, e: Exception) -> None:
+    """Add the request field a refusal names (`e.param`, when the error carries
+    one) to its error body, so a client can tell which field was refused
+    without reading the message."""
+    param = getattr(e, "param", None)
+    if param is not None:
+        error["param"] = param
 
 
 # Minimal 32x32 black PNG (base64, GLM4v requires at least 32x32 sized image)
@@ -2339,11 +2575,60 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
     return MINIMUM_PNG_PICTURE_BASE64
 
 
+def _vlm_warmup_generate_request(
+    model_info: dict, max_new_tokens: int
+) -> Dict[str, Any]:
+    """The VLM startup warmup as a ``/generate`` request: its image, and the
+    prompt the chat path renders for a user message with that image and
+    "Describe the image.". A P/D prefill server adds its fake bootstrap."""
+    image_url = f"data:image/png;base64,{_get_vlm_warmup_image_base64(model_info)}"
+    tokenizer_manager = _global_state.tokenizer_manager
+    serving_chat = tokenizer_manager.serving_chat_class(
+        tokenizer_manager, _global_state.template_manager
+    )
+    chat_request = ChatCompletionRequest(
+        model=tokenizer_manager.served_model_name,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                    {"type": "text", "text": "Describe the image."},
+                ],
+            }
+        ],
+    )
+    rendered, _ = serving_chat._convert_to_internal_request(chat_request)
+    prompt = (
+        {"text": rendered.text}
+        if rendered.text is not None
+        else {"input_ids": rendered.input_ids}
+    )
+    return {
+        **prompt,
+        "image_data": [image_url],
+        "sampling_params": {"temperature": 0, "max_new_tokens": max_new_tokens},
+    }
+
+
+def _is_vlm_warmup_model(model_info: dict) -> bool:
+    # A language-only worker may advertise VLM capability for encoder
+    # disaggregation, but its local warmup must stay on the text path.
+    return (
+        bool(model_info.get("has_image_understanding", False))
+        and not get_disagg().language_only
+        and not get_disagg().language_model_only
+        and not get_exec().features.enable_encoder_swa_bounded_replay
+        and not is_mps()
+    )
+
+
 async def _send_disaggregation_warmup_requests(
     url: str,
     headers: Dict[str, str],
     ssl_verify: Union[bool, str],
     timeout: int,
+    vlm_warmup: Optional[Dict[str, Any]] = None,
 ) -> List[int]:
     ssl_context = (
         ssl_verify
@@ -2363,6 +2648,13 @@ async def _send_disaggregation_warmup_requests(
             "input_ids": [10, 11, 12, 13],
             "routed_dp_rank": dp_rank,
         }
+        if vlm_warmup is not None:
+            json_data = {
+                **vlm_warmup,
+                "bootstrap_host": FAKE_BOOTSTRAP_HOST,
+                "bootstrap_room": dp_rank,
+                "routed_dp_rank": dp_rank,
+            }
         async with session.post(
             url + "/generate", json=json_data, ssl=ssl_context
         ) as response:
@@ -2412,23 +2704,29 @@ def _execute_server_warmup(server_args: ServerArgs):
     model_info = res.json()
 
     # Construct a warmup request (MLX: text warmup for VLM-advertising models; TODO: enable image warmup).
-    # A language-only worker may advertise VLM capability for encoder
-    # disaggregation, but its local warmup must stay on the text path.
-    is_vlm = (
-        bool(model_info.get("has_image_understanding", False))
-        and not get_disagg().language_only
-        and not get_disagg().language_model_only
-        and not get_exec().features.enable_encoder_swa_bounded_replay
-        and not is_mps()
-    )
-    if model_info["is_generation"]:
-        if is_vlm and not get_serving().skip_tokenizer_init:
-            request_name = "/v1/chat/completions"
-        else:
-            request_name = "/generate"
-    else:
-        request_name = "/encode"
+    is_vlm = _is_vlm_warmup_model(model_info)
+    request_name = "/generate" if model_info["is_generation"] else "/encode"
     max_new_tokens = 8 if model_info["is_generation"] else 1
+    if is_nemotron_decision(_global_state.tokenizer_manager.model_config.hf_config):
+        max_new_tokens = 1
+    # A P/D decode server never runs the vision encoder.
+    vlm_warmup = None
+    if (
+        is_vlm
+        and model_info["is_generation"]
+        and not get_serving().skip_tokenizer_init
+        and get_disagg().disaggregation_mode != "decode"
+    ):
+        try:
+            vlm_warmup = _vlm_warmup_generate_request(model_info, max_new_tokens)
+        except Exception:
+            # A warmup prompt the chat template cannot render fails the
+            # startup, P/D included: the server is misconfigured.
+            logger.error(
+                f"Initialization failed. warmup error: {traceback.format_exc()}"
+            )
+            kill_process_tree(os.getpid())
+            return False
     json_data = {
         "sampling_params": {
             "temperature": 0,
@@ -2442,38 +2740,8 @@ def _execute_server_warmup(server_args: ServerArgs):
         # TODO Workaround the bug that embedding errors for list of size 1
         if get_parallel().num_dp_ranks == 1:
             json_data["input_ids"] = json_data["input_ids"][0]
-    elif (
-        is_vlm
-        and get_disagg().disaggregation_mode == "null"
-        and model_info["is_generation"]
-    ):
-        served_model_name = _global_state.tokenizer_manager.served_model_name
-        # TODO: ChatCompletionRequest does not have bootstrap info required by disaggregation mode, disable image-warmup for now
-        # Only use chat completions format for generation models, not embedding models
-        json_data = {
-            "model": served_model_name,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": "data:image/png;base64,"
-                                f"{_get_vlm_warmup_image_base64(model_info)}"
-                            },
-                        },
-                        {
-                            "type": "text",
-                            "text": "Describe the image.",
-                        },
-                    ],
-                }
-            ],
-            "max_tokens": max_new_tokens,
-            "stream": False,
-            "temperature": 0.0,
-        }
+    elif vlm_warmup is not None and get_disagg().disaggregation_mode == "null":
+        json_data = vlm_warmup
     else:
         json_data["text"] = [
             "The capital city of France is"
@@ -2523,7 +2791,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
+            _mark_server_up(server_args)
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")
@@ -2533,6 +2801,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                     headers=headers,
                     ssl_verify=ssl_verify,
                     timeout=warmup_timeout if warmup_timeout > 0 else 1800,
+                    vlm_warmup=vlm_warmup,
                 )
             )
             failed_status_codes = [code for code in status_codes if code != 200]
@@ -2548,9 +2817,10 @@ def _execute_server_warmup(server_args: ServerArgs):
                     get_disagg().disaggregation_mode,
                     failed_status_codes,
                 )
-            _global_state.tokenizer_manager.server_status = (
-                ServerStatus.Up if not failed_status_codes else ServerStatus.UnHealthy
-            )
+            if failed_status_codes:
+                _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+            else:
+                _mark_server_up(server_args)
 
     except Exception:
         last_traceback = traceback.format_exc()
@@ -2593,6 +2863,39 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
         logger.warning("post-warmup freeze_gc failed", exc_info=True)
 
 
+def _mark_server_up(server_args: ServerArgs):
+    # Prepare before marking the server Up, so no request starts in between.
+    if get_serving().checkpoint_prepare_on_startup and not _prepare_on_startup(
+        server_args
+    ):
+        kill_process_tree(os.getpid())
+        return
+    _global_state.tokenizer_manager.server_status = ServerStatus.Up
+
+
+def _prepare_on_startup(server_args: ServerArgs) -> bool:
+    # Without warmup this runs before the server listens, so retry like warmup.
+    for _ in range(120):
+        try:
+            res = requests.post(
+                server_args.url() + "/checkpoint/prepare",
+                headers=admin_auth_headers(get_serving().admin_api_key),
+                timeout=60,
+                verify=ssl_verify_of(server_args),
+            )
+        except requests.exceptions.ConnectionError:
+            time.sleep(1)
+            continue
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Checkpoint prepare on startup failed: {e}")
+            return False
+        if res.status_code != 200:
+            logger.error(f"Checkpoint prepare on startup failed: {res.text}")
+        return res.status_code == 200
+    logger.error("Checkpoint prepare on startup could not reach the server")
+    return False
+
+
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,
@@ -2603,7 +2906,7 @@ def _wait_and_warmup(
         _wait_weights_ready()
 
     # Joiner schedulers are served through the primary after adoption.
-    skip_elastic_joiner_warmup = get_exec().moe.is_ep_scale_joiner
+    skip_elastic_joiner_warmup = get_exec().moe.is_ep_offset_joiner
     if skip_elastic_joiner_warmup:
         logger.debug(
             "[Elastic EP] Skipping server warmup for elastic joiner (ep_join_mode=%s)",
@@ -2614,7 +2917,7 @@ def _wait_and_warmup(
         if not execute_warmup_func(server_args):
             return
     else:
-        _global_state.tokenizer_manager.server_status = ServerStatus.Up
+        _mark_server_up(server_args)
 
     if post_warmup_callback is not None:
         post_warmup_callback()
@@ -2930,6 +3233,38 @@ def _run_granian_server(
         server.serve()
 
 
+# Measured on Qwen3-VL preprocessing of one 1080p to 8K image with 64-128 CPUs:
+# 48 threads are at least as fast as torch's default; 24 are up to 7% slower on 4K.
+_MAX_TOKENIZER_INTRA_OP_THREADS = 48
+
+
+def _tokenizer_intra_op_threads(*, default: int, cpus: int) -> int:
+    return min(default, cpus, _MAX_TOKENIZER_INTRA_OP_THREADS)
+
+
+def _limit_tokenizer_intra_op_threads() -> None:
+    """Cap torch's intra-op thread pool in the process that runs the tokenizer.
+
+    torch defaults to one OpenMP thread per CPU, and after every parallel op
+    each of them spins before it sleeps, so on a large host the tokenizer's
+    feature copies and preprocessing burn many cores. Every thread that runs a
+    parallel op gets its own pool of this size, including processor and I/O
+    worker threads. The cap is 48 threads and the CPU quota on the process's own
+    cgroup; below both, torch's default stays. Both HTTP launchers call this
+    before starting the engine; Engine leaves the caller's setting.
+    Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or
+    MKL_NUM_THREADS, when set, still decide.
+    """
+    if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
+        return
+    default = torch.get_num_threads()
+    threads = _tokenizer_intra_op_threads(default=default, cpus=available_cpu_count())
+    if threads == default:
+        return
+    torch.set_num_threads(threads)
+    logger.info("Tokenizer process: %d torch intra-op threads.", threads)
+
+
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     """Bind host:port before the model load, for the HTTP server to listen on.
 
@@ -2991,6 +3326,7 @@ def _setup_and_run_http_server(
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
+    reserved_metrics_socket: Optional[socket.socket] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3035,9 +3371,20 @@ def _setup_and_run_http_server(
             },
         )
 
+    metrics_stack = ExitStack()
     try:
         # Update logging configs
         set_uvicorn_logging_configs(server_args)
+
+        obs = get_observability()
+        if obs.enable_metrics and obs.metrics_server_port is not None:
+            metrics_stack.enter_context(
+                dedicated_metrics_server(
+                    get_serving().host,
+                    obs.metrics_server_port,
+                    reserved_socket=reserved_metrics_socket,
+                )
+            )
 
         if get_serving().ssl_certfile:
             logger.info(
@@ -3197,68 +3544,37 @@ def _setup_and_run_http_server(
                     "ssl_ca_certs": get_serving().ssl_ca_certs,
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
                 }
-                if get_serving().enable_http_worker_reuseport:
-                    if reserved_socket is not None:
-                        reserved_socket.close()
-                    config = uvicorn.Config(app_path, **uvicorn_options)
-                    supervisor = _ReusePortMultiprocess(config)
-                    logger.info(
-                        f"Uvicorn running on {config.host}:{config.port} "
-                        f"with {config.workers} SO_REUSEPORT workers"
-                    )
-                    supervisor.run()
-                else:
-                    _run_uvicorn_workers(
-                        app_path, reserved_socket=reserved_socket, **uvicorn_options
-                    )
+                with skip_main_reimport_in_spawned_workers():
+                    if get_serving().enable_http_worker_reuseport:
+                        if reserved_socket is not None:
+                            reserved_socket.close()
+                        config = uvicorn.Config(app_path, **uvicorn_options)
+                        supervisor = _ReusePortMultiprocess(config)
+                        logger.info(
+                            f"Uvicorn running on {config.host}:{config.port} "
+                            f"with {config.workers} SO_REUSEPORT workers"
+                        )
+                        supervisor.run()
+                    else:
+                        _run_uvicorn_workers(
+                            app_path, reserved_socket=reserved_socket, **uvicorn_options
+                        )
+            # Close the dedicated metrics server (and its exposition helper) before
+            # _shutdown_schedulers_after_http_workers sweeps descendant processes.
+            metrics_stack.close()
             _shutdown_schedulers_after_http_workers(
                 router=tokenizer_manager, subprocess_watchdog=subprocess_watchdog
             )
     finally:
-        if get_serving().tokenizer_worker_num > 1:
-            if multi_tokenizer_args_shm is not None:
-                multi_tokenizer_args_shm.unlink()
-            if _global_state is not None:
-                _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
-
-
-def _start_native_grpc_server_for_runtime(
-    server_args,
-    tokenizer_manager,
-    template_manager,
-    scheduler_info,
-    grpc_port,
-):
-    from sglang.srt.entrypoints.grpc_bridge import RuntimeHandle
-    from sglang.srt.rust_extensions import load_rust_extension
-
-    grpc_native = load_rust_extension("sglang.srt.rust_extensions._grpc")
-
-    runtime_handle = RuntimeHandle(
-        tokenizer_manager=tokenizer_manager,
-        template_manager=template_manager,
-        server_args=server_args,
-        scheduler_info=scheduler_info or {},
-    )
-
-    grpc_handle = grpc_native.start_server(
-        host=get_serving().host,
-        port=grpc_port,
-        runtime_handle=runtime_handle,
-        worker_threads=get_serving().grpc_worker_threads,
-        response_timeout_secs=get_serving().grpc_response_timeout_secs,
-    )
-    logger.info(f"Native gRPC server started on {get_serving().host}:{grpc_port}")
-    return grpc_handle
-
-
-def _shutdown_native_grpc_server(grpc_handle) -> None:
-    if grpc_handle is None:
-        return
-    try:
-        grpc_handle.shutdown()
-    except Exception as e:
-        logger.warning(f"Failed to shut down native gRPC server: {e}")
+        try:
+            if get_serving().tokenizer_worker_num > 1:
+                if multi_tokenizer_args_shm is not None:
+                    multi_tokenizer_args_shm.unlink()
+                unlink_pushed_counts(port_args.instance_id)
+                if _global_state is not None:
+                    _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        finally:
+            metrics_stack.close()
 
 
 def launch_server(
@@ -3285,6 +3601,8 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    reserved_metrics_socket = None
+    _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
         (
@@ -3300,6 +3618,7 @@ def launch_server(
             run_scheduler_process_func=run_scheduler_process_func,
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
+        reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
 
         if get_parallel().node_rank >= 1:
             # _launch_subprocesses already blocked until the schedulers exited.
@@ -3328,13 +3647,25 @@ def launch_server(
                 drain.install()
             # Every listener is bound before its scheduler reports ready, so the
             # sidecar can connect at once.
-            with rust_server_sidecar(node_hosts_rust_server()):
-                if launch_callback is not None:
-                    launch_callback()
-                if drain is not None:
-                    drain.wait()
-                else:
-                    scheduler_init_result.block_until_scheduler_exits()
+            obs = get_observability()
+            with ExitStack() as metrics_stack:
+                if obs.enable_metrics and obs.metrics_server_port is not None:
+                    metrics_sock = reserved_metrics_socket
+                    reserved_metrics_socket = None
+                    metrics_stack.enter_context(
+                        dedicated_metrics_server(
+                            get_serving().host,
+                            obs.metrics_server_port,
+                            reserved_socket=metrics_sock,
+                        )
+                    )
+                with rust_server_sidecar(node_hosts_rust_server()):
+                    if launch_callback is not None:
+                        launch_callback()
+                    if drain is not None:
+                        drain.wait()
+                    else:
+                        scheduler_init_result.block_until_scheduler_exits()
         else:
             _setup_and_run_http_server(
                 server_args,
@@ -3346,7 +3677,10 @@ def launch_server(
                 execute_warmup_func=execute_warmup_func,
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
+                reserved_metrics_socket=reserved_metrics_socket,
             )
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if reserved_metrics_socket is not None:
+            reserved_metrics_socket.close()

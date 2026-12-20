@@ -694,7 +694,7 @@ pub struct AnthropicSignatureDelta {
 /// `/set_internal_state`: numeric scheduler knobs to override at runtime.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetInternalStateRequest {
-    /// Python's `SetInternalStateReq.server_args: Dict\[str, int | float\]`. The
+    /// Python's `SetInternalStateReq.server_args: Dict\[str, int | float | None\]`. The
     /// key set is the scheduler's (`Scheduler.set_internal_state` rejects
     /// unknown keys), so the object passes through as JSON text.
     #[prost(string, optional, tag = "1")]
@@ -1051,11 +1051,19 @@ pub struct FinishStop {
     #[prost(message, optional, tag = "1")]
     pub matched: ::core::option::Option<Matched>,
 }
+/// `ignore_eos`: the output length its first stop token would have ended at.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IgnoredStop {
+    #[prost(uint64, tag = "1")]
+    pub position: u64,
+}
 /// `FINISH_LENGTH` — hit `max_new_tokens` (or the context limit).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FinishLength {
     #[prost(uint64, optional, tag = "1")]
     pub length: ::core::option::Option<u64>,
+    #[prost(message, optional, tag = "2")]
+    pub ignored_stop: ::core::option::Option<IgnoredStop>,
 }
 /// The `FINISH_ABORT` payload. Python emits all three keys, nulls included.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1091,7 +1099,7 @@ pub mod finish_reason {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SamplingParams {
     /// JSON: absent = 128, explicit null = no limit (Python `Optional\[int\] =  128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
-    /// gRPC entry); no limit needs an explicit large value.
+    /// gRPC entry), and no limit is `use_remaining_context`.
     #[prost(int64, optional, tag = "1")]
     pub max_new_tokens: ::core::option::Option<i64>,
     #[prost(message, optional, tag = "2")]
@@ -1155,6 +1163,16 @@ pub struct SamplingParams {
     /// grammar compilation, matching the legacy native gRPC contract.
     #[prost(string, repeated, tag = "28")]
     pub choice: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Protobuf's `"max_new_tokens": null`: no limit when max_new_tokens is unset,
+    /// so generation runs to a stop condition or the context limit. An explicit
+    /// max_new_tokens wins.
+    #[prost(bool, optional, tag = "29")]
+    pub use_remaining_context: ::core::option::Option<bool>,
+    /// Exempt reasoning tokens from string/regex stop matching; stops only apply
+    /// once reasoning closes (default false for OpenAI parity; enabled on Anthropic
+    /// /v1/messages when thinking is active).
+    #[prost(bool, optional, tag = "30")]
+    pub ignore_stop_in_reasoning: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {
@@ -1275,6 +1293,15 @@ pub struct GenerateRequest {
     pub return_sampling_mask: ::core::option::Option<BoolOrList>,
     #[prost(message, optional, tag = "40")]
     pub modalities: ::core::option::Option<OptionalStringList>,
+    /// Private language-only ingress. Names the encoder an external router has
+    /// already asked to encode this request's media, so the worker only registers
+    /// its receive address there. Requires unexpanded input_ids and a rid.
+    #[prost(string, optional, tag = "41")]
+    pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
+    /// Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
+    /// kept separate from `require_reasoning` (grammar gate).
+    #[prost(string, optional, tag = "42")]
+    pub initial_reasoning_state: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.
@@ -1477,14 +1504,15 @@ pub struct CachedTokensDetails {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenerateResponse {
-    /// JSON key order is FIELD-NUMBER order: text, meta_info, then the
-    /// conditionally-present output_ids and index — matching frame_value's
+    /// JSON key order is FIELD-NUMBER order: text, meta_info, then output_ids
+    /// and the conditionally-present index — matching frame_value's
     /// insertion order byte-for-byte.
     #[prost(string, tag = "1")]
     pub text: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
     pub meta_info: ::core::option::Option<GenerateMetaInfo>,
-    /// Omitted while empty (a text-only frame).
+    /// Set on every frame, as Python's output_ids is: empty when the frame
+    /// carries no tokens (a zero-token finish, a text-only delta).
     #[prost(message, optional, tag = "3")]
     pub output_ids: ::core::option::Option<TokenIds>,
     /// Batch position; only on batch responses/frames.
@@ -1670,6 +1698,127 @@ pub struct HiCacheStorageResponse {
     pub success: bool,
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubscribeKvEventsRequest {}
+/// Mirrors the engine's EventBatch: \[ts, events, attn_dp_rank\], plus the ZMQ sequence frame.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvEventBatch {
+    /// the engine publisher's own number, same as on ZMQ
+    #[prost(uint64, tag = "1")]
+    pub sequence_number: u64,
+    #[prost(double, tag = "2")]
+    pub ts: f64,
+    #[prost(uint32, optional, tag = "3")]
+    pub attn_dp_rank: ::core::option::Option<u32>,
+    #[prost(message, repeated, tag = "4")]
+    pub events: ::prost::alloc::vec::Vec<KvCacheEvent>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvCacheEvent {
+    #[prost(oneof = "kv_cache_event::Event", tags = "1, 2, 3")]
+    pub event: ::core::option::Option<kv_cache_event::Event>,
+}
+/// Nested message and enum types in `KvCacheEvent`.
+pub mod kv_cache_event {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "1")]
+        BlockStored(super::BlockStored),
+        #[prost(message, tag = "2")]
+        BlockRemoved(super::BlockRemoved),
+        #[prost(message, tag = "3")]
+        AllBlocksCleared(super::AllBlocksCleared),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlockStored {
+    /// Block hashes are uniformly random 64-bit values, so fixed width is smaller
+    /// and cheaper to encode than a varint.
+    #[prost(sfixed64, repeated, tag = "1")]
+    pub block_hashes: ::prost::alloc::vec::Vec<i64>,
+    /// unset for a root block
+    #[prost(sfixed64, optional, tag = "2")]
+    pub parent_block_hash: ::core::option::Option<i64>,
+    #[prost(uint32, tag = "5")]
+    pub block_size: u32,
+    #[prost(string, optional, tag = "7")]
+    pub medium: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "8")]
+    pub cache_salt: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "9")]
+    pub session_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub lora_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// one per block
+    #[prost(message, repeated, tag = "11")]
+    pub mm_routing_spans: ::prost::alloc::vec::Vec<BlockMmRoutingSpans>,
+    /// Neither request_cache_salt nor request_unsalted set: the request's
+    /// namespace is cache_salt.
+    /// The namespace the request supplied, when it differs from cache_salt;
+    /// never set together with request_unsalted.
+    #[prost(string, optional, tag = "12")]
+    pub request_cache_salt: ::core::option::Option<::prost::alloc::string::String>,
+    /// The request supplied no namespace, whatever cache_salt is.
+    #[prost(bool, tag = "13")]
+    pub request_unsalted: bool,
+    /// Unset for the server's own GPU/host memory; a storage backend that owns
+    /// the blocks names itself. Skip events whose owner you do not know.
+    #[prost(string, optional, tag = "14")]
+    pub ownership: ::core::option::Option<::prost::alloc::string::String>,
+    /// flat across all blocks in the event
+    #[prost(oneof = "block_stored::TokenIds", tags = "3, 4")]
+    pub token_ids: ::core::option::Option<block_stored::TokenIds>,
+}
+/// Nested message and enum types in `BlockStored`.
+pub mod block_stored {
+    /// flat across all blocks in the event
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum TokenIds {
+        #[prost(message, tag = "3")]
+        Single(super::TokenIdList),
+        /// EAGLE pages: \[token, next token\]
+        #[prost(message, tag = "4")]
+        Pairs(super::TokenIdPairList),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TokenIdList {
+    #[prost(uint64, repeated, tag = "1")]
+    pub token_ids: ::prost::alloc::vec::Vec<u64>,
+}
+/// \[token, next token\] pairs flattened: token_ids\[2i\], token_ids\[2i + 1\].
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TokenIdPairList {
+    #[prost(uint64, repeated, tag = "1")]
+    pub token_ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BlockRemoved {
+    /// fixed width, as in BlockStored
+    #[prost(sfixed64, repeated, tag = "1")]
+    pub block_hashes: ::prost::alloc::vec::Vec<i64>,
+    #[prost(string, optional, tag = "2")]
+    pub medium: ::core::option::Option<::prost::alloc::string::String>,
+    /// as in BlockStored
+    #[prost(string, optional, tag = "3")]
+    pub ownership: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AllBlocksCleared {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlockMmRoutingSpans {
+    #[prost(message, repeated, tag = "1")]
+    pub spans: ::prost::alloc::vec::Vec<MmRoutingSpan>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MmRoutingSpan {
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    #[prost(uint64, tag = "2")]
+    pub length: u64,
+    #[prost(string, tag = "3")]
+    pub label: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OllamaMessage {
@@ -2952,13 +3101,34 @@ pub struct OpenAiClassifyRequest {
     pub priority: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpenAiClassifyProbabilityRows {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<DoubleList>,
+}
+/// Sequence probabilities are flat; token classifiers add one row per token.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpenAiClassifyProbabilities {
+    #[prost(oneof = "open_ai_classify_probabilities::Value", tags = "1, 2")]
+    pub value: ::core::option::Option<open_ai_classify_probabilities::Value>,
+}
+/// Nested message and enum types in `OpenAiClassifyProbabilities`.
+pub mod open_ai_classify_probabilities {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Value {
+        #[prost(message, tag = "1")]
+        Sequence(super::DoubleList),
+        #[prost(message, tag = "2")]
+        PerToken(super::OpenAiClassifyProbabilityRows),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenAiClassifyData {
     #[prost(int64, tag = "1")]
     pub index: i64,
-    #[prost(string, tag = "2")]
-    pub label: ::prost::alloc::string::String,
-    #[prost(double, repeated, tag = "3")]
-    pub probs: ::prost::alloc::vec::Vec<f64>,
+    #[prost(message, optional, tag = "2")]
+    pub label: ::core::option::Option<StringOrList>,
+    #[prost(message, optional, tag = "3")]
+    pub probs: ::core::option::Option<OpenAiClassifyProbabilities>,
     #[prost(int64, tag = "4")]
     pub num_classes: i64,
 }
@@ -3912,6 +4082,11 @@ pub struct GetServerInfoResponse {
     /// cluster-wide epoch, health check, or request-cleanup proof.
     #[prost(string, tag = "16")]
     pub instance_id: ::prost::alloc::string::String,
+    /// Schema version of the sglang.api.v1 proto (the sglang-api-types crate
+    /// version) the server was built with, independent of the SGLang release in
+    /// `version`.
+    #[prost(string, tag = "17")]
+    pub proto_version: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeploymentInfo {
@@ -3961,6 +4136,10 @@ pub struct DeploymentInfo {
     /// Each of them reports the same list, so one connection finds the rest.
     #[prost(message, repeated, tag = "20")]
     pub node_listeners: ::prost::alloc::vec::Vec<NodeRustListener>,
+    /// Set when this listener streams its own rank's (dp_rank's) events over
+    /// `KvEvents`: the block size, in tokens, of their block hashes.
+    #[prost(uint32, optional, tag = "21")]
+    pub grpc_kv_events_block_size: ::core::option::Option<u32>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.

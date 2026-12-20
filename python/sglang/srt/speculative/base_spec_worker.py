@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -28,7 +29,10 @@ if TYPE_CHECKING:
         ModelRunner,
         SamplingPrewarmResult,
     )
+    from sglang.srt.model_executor.runner import BaseRunner
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
 
 
 class HiCacheDraftMode(str, Enum):
@@ -47,6 +51,8 @@ class HiCacheDraftPlan:
 def _can_pack_hicache_mtp(
     spec_algorithm: SpeculativeAlgorithm,
     draft_runners: tuple[ModelRunner, ...],
+    *,
+    target_pool,
 ) -> bool:
     is_nextn_mtp = (
         spec_algorithm.is_eagle()
@@ -59,7 +65,46 @@ def _can_pack_hicache_mtp(
         spec_algorithm.is_dspark()
         and uses_compressed_kv_attention(draft_runners[0].model_config.hf_config)
     )
-    return is_nextn_mtp or is_dspark_compressed_kv
+    if not (is_nextn_mtp or is_dspark_compressed_kv):
+        return False
+    memory = get_memory()
+    uses_host_pool = memory.enable_hierarchical_cache or (
+        not memory.enable_unified_cache_external_linker
+        and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+    )
+    if not uses_host_pool:
+        return True
+    draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+    if _packed_swa_rows_match_target(target_pool, draft_pools):
+        return True
+    logger.info("HiCache draft SWA page size differs from target; using DRAFT_SWA.")
+    return False
+
+
+def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
+    """Whether every packed draft SWA row fits the target SWA host pages.
+
+    A DSpark draft keeps its own architecture: a V4 draft under a V4.1 target
+    has 608 B rows against the target's 544 B pages, so it needs a DRAFT_SWA
+    sidecar instead of the target's packed SWA rows.
+    """
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if not isinstance(target_pool, DeepSeekV4TokenToKVPool):
+        return True
+    target_swa = target_pool.swa_kv_pool
+    if target_swa is None:
+        return True
+    target_row_bytes = target_swa.paged_buffer_info().page_bytes
+    for draft in draft_pools:
+        if not isinstance(draft, DeepSeekV4TokenToKVPool):
+            continue
+        draft_swa = draft.swa_kv_pool
+        if draft_swa is None:
+            continue
+        if draft_swa.paged_buffer_info().page_bytes != target_row_bytes:
+            return False
+    return True
 
 
 def _check_hicache_draft_dcp_layout(
@@ -93,10 +138,17 @@ class EagleDraftWorkerBase(ABC):
     # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    # Set by _capture_cuda_graphs(); None while nothing is captured.
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     def __init__(self) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
+
+    def refresh_weight_copies(self) -> None:
+        """Re-derive weights the draft copied from the target, after an online update."""
+        return
 
     @abstractmethod
     def draft():
@@ -139,7 +191,7 @@ class EagleDraftWorkerBase(ABC):
 
     def init_attention_backends(self):
         """Subclasses wrap this with their context managers (draft_tp_context,
-        speculative_moe_backend_context, etc.) rather than reimplementing it."""
+        draft_model_scope, etc.) rather than reimplementing it."""
         self.draft_worker.init_attention_backends()
         self.init_attention_backend()
 
@@ -147,6 +199,14 @@ class EagleDraftWorkerBase(ABC):
         """Capture draft graphs (decode disabled on the draft TpModelWorker)."""
         self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
         self._capture_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            *self.draft_worker.cuda_graph_runners(),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
 
     def _rebuild_topk1_chain_buffers(self) -> None:
         # For topk=1 the draft tree degenerates to a chain, so parent_list and
@@ -326,7 +386,11 @@ class BaseSpecWorker(ABC):
             return HiCacheDraftPlan(
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
-        if _can_pack_hicache_mtp(spec_algorithm, draft_runners):
+        if _can_pack_hicache_mtp(
+            spec_algorithm,
+            draft_runners,
+            target_pool=target_model_runner.token_to_kv_pool,
+        ):
             _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
             target_model_runner.mtp_draft_device_pools = draft_pools
             target_mamba_pool = (
@@ -387,15 +451,37 @@ class BaseSpecWorker(ABC):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if self.draft_worker is not None:
             self.draft_worker.alloc_memory_pool(
                 memory_pool_config=memory_pool_config,
                 req_to_token_pool=req_to_token_pool,
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
             )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
+
+        disagg = get_disagg()
+        # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
+        # pool recomputes it instead. DFlash keeps its own draft-pool registry.
+        if (
+            disagg.disaggregation_mode == "decode"
+            and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
+            and not self.target_worker.model_runner.spec_algorithm.is_dflash_family()
+            and not get_memory().enable_unified_memory
+            and not retraction_needs_rebootstrap(token_to_kv_pool_allocator)
+        ):
+            # Multi-layer EAGLE needs every runner.
+            draft_pools = tuple(
+                runner.token_to_kv_pool for runner in self._draft_model_runners()
+            )
+            if draft_pools:
+                token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(
+                    draft_pools
+                )
 
     def init_attention_backends(self):
         if self.draft_worker is not None:
@@ -404,6 +490,14 @@ class BaseSpecWorker(ABC):
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown.
+        The target's are the scheduler's to release; a worker that captures more
+        in init_cuda_graphs() adds those runners here."""
+        if self.draft_worker is None:
+            return []
+        return self.draft_worker.cuda_graph_runners()
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
@@ -414,6 +508,12 @@ class BaseSpecWorker(ABC):
         controller without forcing a GPU→CPU sync in the worker hot path.
         """
         pass
+
+    @property
+    def has_bound_runtime(self) -> bool:
+        """Whether a kernel build's runtime runs the decode round in place of
+        this worker's own round."""
+        return False
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.
