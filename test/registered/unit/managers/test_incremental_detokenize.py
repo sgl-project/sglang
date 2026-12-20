@@ -1,6 +1,11 @@
+import copy
+import pickle
+import threading
 import unittest
 from array import array
 from unittest import mock
+
+import numpy as np
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -8,7 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
-from sglang.srt.managers import multi_tokenizer_mixin
+from sglang.srt.managers import detokenizer_manager, multi_tokenizer_mixin
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import (
     DetokenizeHeader,
@@ -21,7 +26,7 @@ from sglang.srt.managers.io_struct import (
     flatten_output_ids,
 )
 from sglang.srt.runtime_context import get_context
-from sglang.srt.state_capturer.indexer_topk_codec import IndexerTopkEncoder
+from sglang.srt.state_capturer.indexer_topk_codec import ZSTD, IndexerTopkEncoder
 from sglang.srt.state_capturer.routed_experts_codec import (
     BASE64_INT32,
     RoutedExpertsEncoder,
@@ -326,6 +331,133 @@ class TestDetokenizeState(CustomTestCase):
                 self.assertEqual(out.output_strs, ["7."])
                 out = detok.handle_batch_token_id_out(beam)
             self.assertEqual(out.output_strs, ["8."])
+
+
+def _indexer_rows(seed, num_rows):
+    """int32 [num_rows, 3, 16]: each row's ids distinct and unsorted, the last four -1."""
+    rng = np.random.default_rng(seed)
+    rows = np.argsort(rng.random((num_rows, 3, 512)), axis=-1)[..., :16]
+    rows[..., 12:] = -1
+    return rows.astype(np.int32)
+
+
+def _row_outputs(sent, rows_per_output):
+    """One finished request an output, in order, with the rows given for each; None
+    for an output without rows."""
+    outputs = []
+    for i, rows in enumerate(rows_per_output):
+        output = _output(sent, [(f"r{i}", [i], _header([1]), True)])
+        output.indexer_topk = None if rows is None else [rows]
+        outputs.append(output)
+    return outputs
+
+
+def _handled(detok, outputs):
+    """What handle_batch_token_id_out returns for each output, pickled."""
+    return [pickle.dumps(detok.handle_batch_token_id_out(output)) for output in outputs]
+
+
+def _sent_by_event_loop(detok, outputs):
+    """Run the event loop over outputs. Returns the outputs it sends, pickled, and
+    how many it held unsent as it took each one."""
+    queue = list(outputs)
+    sent, unsent = [], []
+
+    def recv(_socket):
+        if not queue:
+            raise _Drained
+        unsent.append(len(outputs) - len(queue) - len(sent))
+        return queue.pop(0)
+
+    detok.recv_from_scheduler = mock.Mock(poll=lambda _timeout: bool(queue))
+    detok.send_to_tokenizer = None
+    detok.soft_watchdog = mock.MagicMock()
+    detok.init_request_dispatcher()
+    with (
+        mock.patch.object(detokenizer_manager, "sock_recv", side_effect=recv),
+        mock.patch.object(
+            detokenizer_manager,
+            "sock_send",
+            side_effect=lambda _socket, out: sent.append(pickle.dumps(out)),
+        ),
+    ):
+        try:
+            detok.event_loop()
+        except _Drained:
+            pass
+    return sent, unsent
+
+
+class TestEventLoopRowEncoding(CustomTestCase):
+    """The event loop encodes indexer top-k rows off its thread; what it sends, and
+    in which order, is what encoding them in the loop sent."""
+
+    def setUp(self) -> None:
+        self.enterContext(get_context().override_server_args(kv_canary="none"))
+
+    def _detokenizer(self, encoding):
+        detok = _detokenizer()
+        detok.indexer_topk_encoder = IndexerTopkEncoder(encoding)
+        return detok
+
+    def _hold_first_encode_until(self, detok, release_on):
+        """Makes the first output's rows finish encoding only once those of output
+        ``release_on`` start to."""
+        encode = detok.indexer_topk_encoder.encode_per_request
+        released = threading.Event()
+        calls = []
+
+        def held(rows_list):
+            calls.append(None)
+            if len(calls) == 1:
+                self.assertTrue(released.wait(timeout=60))
+            elif len(calls) == release_on:
+                released.set()
+            return encode(rows_list)
+
+        detok.indexer_topk_encoder.encode_per_request = held
+
+    def test_sends_the_bytes_of_the_handler_in_arrival_order(self):
+        # A long first encode, three chunks of rows, then outputs that are ready
+        # before it: one chunk, no rows, a row-less request next to one with rows.
+        rows_per_output = [_indexer_rows(0, 130), _indexer_rows(1, 5), None]
+        rows_per_output += [_indexer_rows(2, 70), _indexer_rows(3, 1)]
+        for encoding in (BASE64_INT32, ZSTD):
+            with self.subTest(encoding=encoding):
+                outputs = _row_outputs({}, rows_per_output)
+                outputs[3].indexer_topk = [None] + outputs[3].indexer_topk
+                expected = _handled(self._detokenizer(encoding), copy.deepcopy(outputs))
+                detok = self._detokenizer(encoding)
+                self._hold_first_encode_until(detok, release_on=4)
+
+                sent, _ = _sent_by_event_loop(detok, outputs)
+
+                self.assertEqual(sent, expected)
+                # The handler alone, as the multi-worker loop calls it, still encodes.
+                self.assertIsInstance(pickle.loads(expected[0]).indexer_topk[0], str)
+
+    def test_holds_a_bounded_number_of_outputs_unsent(self):
+        outputs = _row_outputs({}, [_indexer_rows(i, 2) for i in range(7)])
+        expected = _handled(self._detokenizer(ZSTD), copy.deepcopy(outputs))
+        detok = self._detokenizer(ZSTD)
+        # The loop takes output 4 with three unsent, then waits for the first.
+        self._hold_first_encode_until(detok, release_on=4)
+
+        with mock.patch.object(detokenizer_manager, "_MAX_UNSENT_OUTPUTS", 3):
+            sent, unsent = _sent_by_event_loop(detok, outputs)
+
+        self.assertEqual(sent, expected)
+        self.assertEqual(max(unsent), 3)
+
+    def test_raises_a_row_encode_error(self):
+        """run_detokenizer_process reports what the loop raises and stops the server."""
+        rows = _indexer_rows(0, 2)
+        rows[1, 0, 1] = rows[1, 0, 0]  # A repeated id, which the zstd format refuses.
+        outputs = _row_outputs({}, [_indexer_rows(1, 2), rows])
+        detok = self._detokenizer(ZSTD)
+
+        with self.assertRaisesRegex(ValueError, "duplicate valid indices"):
+            _sent_by_event_loop(detok, outputs)
 
 
 if __name__ == "__main__":

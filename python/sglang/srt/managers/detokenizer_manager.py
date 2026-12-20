@@ -16,8 +16,9 @@
 import logging
 import signal
 import traceback
-from collections import defaultdict
-from typing import Dict, List, Optional, Tuple, Union
+from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Deque, Dict, List, Optional, Tuple, Union
 
 import psutil
 import pybase64
@@ -79,9 +80,22 @@ from sglang.srt.utils.watchdog import Watchdog
 
 logger = logging.getLogger(__name__)
 
+# Batches whose indexer top-k rows encode at once. The encoder's chunk threads
+# already contend for the GIL, so more gains nothing.
+_ROW_ENCODE_THREADS = 2
+# Outputs the event loop holds unsent before it waits for the oldest; each can
+# hold a finished request's rows.
+_MAX_UNSENT_OUTPUTS = 8
+# How often the event loop looks for a finished row encode while no batch arrives.
+_UNSENT_POLL_MS = 2
+
 
 class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     """DetokenizerManager is a process that detokenizes the token ids."""
+
+    # Set by event_loop, which sends a batch once its rows are encoded; any other
+    # caller of handle_batch_token_id_out gets them encoded.
+    _row_encode_pool: Optional[ThreadPoolExecutor] = None
 
     def __init__(
         self,
@@ -177,13 +191,49 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
     def event_loop(self):
         """The event loop that handles requests"""
+        # A finished request's indexer top-k rows take long enough to encode that
+        # the loop takes the batches behind it meanwhile. Outputs still leave in
+        # the order their batches arrived.
+        self._row_encode_pool = ThreadPoolExecutor(
+            _ROW_ENCODE_THREADS, thread_name_prefix="detokenizer-row-encode"
+        )
+        unsent: Deque = deque()
         while True:
             with self.soft_watchdog.disable():
+                while unsent and not self.recv_from_scheduler.poll(_UNSENT_POLL_MS):
+                    self._send_encoded(unsent)
                 recv_obj = sock_recv(self.recv_from_scheduler)
             output = self._request_dispatcher(recv_obj)
             if output is not None:
-                sock_send(self.send_to_tokenizer, output)
+                unsent.append(output)
+            self._send_encoded(unsent, wait_above=_MAX_UNSENT_OUTPUTS)
             self.soft_watchdog.feed()
+
+    def _send_encoded(self, unsent: Deque, wait_above: Optional[int] = None):
+        """Sends the oldest outputs whose rows are encoded, and waits for the
+        oldest while more than ``wait_above`` are unsent."""
+        while unsent:
+            rows = getattr(unsent[0], "indexer_topk", None)
+            if isinstance(rows, Future):
+                if not rows.done() and (
+                    wait_above is None or len(unsent) <= wait_above
+                ):
+                    return
+                unsent[0].indexer_topk = rows.result()
+            sock_send(self.send_to_tokenizer, unsent.popleft())
+
+    def _encode_indexer_topk(
+        self, rows_list: Optional[list]
+    ) -> Union[Optional[List[Optional[str]]], Future]:
+        """The encoded rows of a batch, or under ``event_loop`` a future of them."""
+        encode = self.indexer_topk_encoder.encode_per_request
+        if (
+            self._row_encode_pool is None
+            or not rows_list
+            or not any(rows is not None for rows in rows_list)
+        ):
+            return encode(rows_list)
+        return self._row_encode_pool.submit(encode, rows_list)
 
     def trim_matched_stop(
         self, output: Union[str, List[int]], finished_reason: Dict, no_stop_trim: bool
@@ -447,9 +497,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             routed_experts = self.routed_experts_encoder.encode_per_request(
                 recv_obj.routed_experts
             )
-            indexer_topk = self.indexer_topk_encoder.encode_per_request(
-                recv_obj.indexer_topk
-            )
+            indexer_topk = self._encode_indexer_topk(recv_obj.indexer_topk)
             routed_experts_raw = indexer_topk_raw = None
         return BatchStrOutput(
             rids=recv_obj.rids,
