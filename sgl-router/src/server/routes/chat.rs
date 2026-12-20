@@ -194,7 +194,8 @@ pub(super) async fn serve_http(
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
-    let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
 

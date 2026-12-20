@@ -6,7 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from threading import Lock
-from typing import Any
+from typing import Any, Callable, Optional
 
 # same encoded ingress allowance as sglang-mm's MAX_REQUEST_BYTES
 MAX_REQUEST_BYTES = 1280 << 20
@@ -81,9 +81,66 @@ def charge_base64(encoded: str | bytes | bytearray):
     charge_media_bytes(max(0, ((len(encoded) + 3) // 4) * 3 - padding))
 
 
+_cpu_only_tasks = ContextVar("cpu_only_media_tasks", default=False)
+
+
+@contextmanager
+def cpu_only_media_tasks(enabled: bool = True):
+    """Tasks submitted inside touch no GPU, so their pool skips its `prepare_task`."""
+    token = _cpu_only_tasks.set(enabled)
+    try:
+        yield
+    finally:
+        _cpu_only_tasks.reset(token)
+
+
 class MediaThreadPool(ThreadPoolExecutor):
+    def __init__(
+        self, *args, prepare_task: Optional[Callable[[], None]] = None, **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self._prepare_task = prepare_task
+
     def submit(self, fn, /, *args, **kwargs):
-        return super().submit(copy_context().run, fn, *args, **kwargs)
+        prepare = None if _cpu_only_tasks.get() else self._prepare_task
+        return super().submit(
+            copy_context().run, _run_task, prepare, fn, *args, **kwargs
+        )
+
+    async def run_to_completion(self, fn, /, *args):
+        """Run ``fn`` on a worker and return its result.
+
+        Cancelling the caller drops a job that has not started, and otherwise
+        resumes the caller only after the worker returns, so whatever the job
+        holds is released before the caller's cleanup runs.
+        """
+        job = self.submit(fn, *args)
+        try:
+            # what run_in_executor awaits, so the uncancelled path costs nothing more
+            return await asyncio.wrap_future(job)
+        except asyncio.CancelledError:
+            # the cancelled wrapper already dropped the job if it had not started
+            if not job.done():
+                running = asyncio.wrap_future(job)
+                while not running.done():
+                    try:
+                        await asyncio.wait((running,))
+                    except asyncio.CancelledError:
+                        pass
+                if not running.cancelled():
+                    running.exception()
+            raise
+        finally:
+            # an error's traceback holds this frame, so the frame must not hold the
+            # job: the job holds the error, and the cycle would keep the worker's
+            # frames, decoded media included, until a cyclic collection
+            job = running = None
+
+
+def _run_task(prepare, fn, /, *args, **kwargs):
+    if prepare is not None:
+        prepare()
+    return fn(*args, **kwargs)
 
 
 def _failed(future: Future) -> bool:
