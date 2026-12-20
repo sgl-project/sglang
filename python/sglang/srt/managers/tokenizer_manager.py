@@ -148,11 +148,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
-    unwrap_object_fields_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -2456,7 +2456,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError("token_ids_logprob must be a flat list of integers.")
         vocab_size = self.model_config.token_id_vocab_size
         for token_id in token_ids_logprob:
-            if not isinstance(token_id, int):
+            if type(token_id) is not int:
                 raise ValueError("token_ids_logprob must be a flat list of integers.")
             if token_id < 0 or token_id >= vocab_size:
                 raise ValueError(
@@ -2537,6 +2537,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
+            )
+        if not (isinstance(obj, GenerateReqInput) and self.is_generation):
+            return
+        # A rank without anchors skips the LM head. A shared head would
+        # strand peers in a collective, even on a non-empty local extend.
+        parallel = get_parallel()
+        if parallel.attn_dp_size > 1:
+            from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
+
+            if not parallel.enable_dp_lm_head or lm_head_vp_spans_replicas():
+                raise ValueError(
+                    "token_indices_to_pool requires an independent LM head "
+                    "per attention replica."
+                )
+        if parallel.pp_size > 1 or self.disaggregation_mode != DisaggregationMode.NULL:
+            raise ValueError(
+                "token_indices_to_pool does not support pipeline parallelism "
+                "or disaggregated serving on generation models."
+            )
+        # Only return_logprob caps prefix-cache reuse at logprob_start_len
+        # (Req._compute_max_prefix_len); without it, positions can sit in cached KV.
+        if not obj.return_logprob:
+            raise ValueError(
+                "token_indices_to_pool on a generation model requires return_logprob."
+            )
+        start = obj.logprob_start_len
+        # Default -1 starts after the prompt; earlier positions are unscored or cached.
+        if type(start) is not int or not 0 <= start <= min(indices):
+            raise ValueError(
+                "token_indices_to_pool on a generation model requires "
+                f"logprob_start_len in [0, {min(indices)}], up to its first "
+                f"position, got {start!r}."
+            )
+        # Chunked prefill emits rows chunk by chunk, matching only sorted positions.
+        if any(a > b for a, b in zip(indices, indices[1:])):
+            raise ValueError(
+                "token_indices_to_pool on a generation model must be in "
+                f"ascending order, got {indices!r}."
             )
 
     def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:
@@ -3036,7 +3074,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for tokenized_obj in tokenized_objs:
             if tokenized_obj.mm_inputs is None:
                 continue
-            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
+            mm_inputs = decode_object_fields(tokenized_obj.mm_inputs)
             for item in mm_inputs.mm_items:
                 for tensor in (item.feature, item.precomputed_embeddings):
                     if isinstance(tensor, CudaIpcTensorTransportProxy):
@@ -3914,10 +3952,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         freeze_gc("Tokenizer Manager", gc_threshold)
         return None
 
-    def create_abort_task(self, obj: GenerateReqInput):
-        # Abort the request if the client is disconnected.
+    def create_abort_task(
+        self,
+        obj: GenerateReqInput,
+        *,
+        live_request: Optional[Callable[[], Optional[GenerateReqInput]]] = None,
+    ):
+        # Abort the request if the client is disconnected. ``live_request``
+        # returns the generation a response running several of them in turn,
+        # such as the web-search loop, is on right now, or None when it is
+        # between turns or done: only a state that generation still owns is
+        # aborted, never a request the caller sent next under the same rid.
         async def abort_request():
             await asyncio.sleep(2)
+            if live_request is not None:
+                live = live_request()
+                state = self.rid_to_state.get(live.rid) if live is not None else None
+                if state is not None and state.obj is live:
+                    self.abort_request(live.rid)
+                return
             rids = [obj.rid] if obj.is_single else obj.rid
             for rid in rids:
                 if rid in self.rid_to_state:
