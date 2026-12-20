@@ -26,8 +26,17 @@ from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
 )
+from sglang.srt.elastic_ep.topology import (
+    attn_replica_size,
+    physical_ep_rank_to_dp_rank,
+    physical_ep_size_to_dp_size,
+)
 from sglang.srt.environ import envs
-from sglang.srt.managers.incremental_detokenize import build_detokenize_header
+from sglang.srt.managers.incremental_detokenize import (
+    DETOKENIZER_MAX_STATES,
+    build_detokenize_header,
+    detokenizer_worker_index,
+)
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchTokenIDOutput,
@@ -85,6 +94,49 @@ def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[flo
     return None
 
 
+class _DetokenizeSlots:
+    """Track this scheduler's share of each detokenizer's resident states."""
+
+    def __init__(self):
+        parallel = get_parallel()
+        num_senders = parallel.num_dp_ranks
+        num_workers = get_serving().detokenizer_worker_num
+        sender_rank = parallel.dp_rank
+        if sender_rank is None:
+            sender_rank = parallel.attn_dp_rank
+        if parallel.max_ep_size is not None and parallel.max_ep_size > parallel.tp_size:
+            replica_size = attn_replica_size()
+            num_senders = max(
+                num_senders,
+                physical_ep_size_to_dp_size(parallel.max_ep_size, replica_size),
+            )
+            sender_rank += physical_ep_rank_to_dp_rank(
+                parallel.ep_join_rank_offset, replica_size
+            )
+            # Joiners can use a different local detokenizer topology.
+            # Use one bucket to bound their total sends to the primary.
+            num_workers = 1
+        # Each sender's ZMQ messages arrive in order. Partition each
+        # worker's slots across all senders, including elastic joiners.
+        share, remainder = divmod(DETOKENIZER_MAX_STATES, num_senders)
+        self.capacity = share + (sender_rank < remainder)
+        self.counts = [0] * num_workers
+
+    def try_acquire(self, req: Req) -> bool:
+        worker = detokenizer_worker_index(req.rid, len(self.counts))
+        if self.counts[worker] >= self.capacity:
+            return False
+        self.counts[worker] += 1
+        req.detokenize_worker_slot = worker
+        return True
+
+    def release(self, req: Req) -> None:
+        worker = req.detokenize_worker_slot
+        if worker is not None:
+            self.counts[worker] -= 1
+            req.detokenize_worker_slot = None
+
+
 @dataclass(kw_only=True, slots=True)
 class SchedulerOutputStreamer:
     has_additional_customized_info: ClassVar[bool] = False
@@ -105,6 +157,7 @@ class SchedulerOutputStreamer:
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
+    _detokenize_slots: Optional[_DetokenizeSlots] = field(init=False, default=None)
 
     def __post_init__(self, skip_tokenizer_init: bool) -> None:
         if self.rust_server is not None:
@@ -113,6 +166,8 @@ class SchedulerOutputStreamer:
             self.output_sink = OutputSink.TOKENIZER
         else:
             self.output_sink = OutputSink.DETOKENIZER
+            if self.is_generation:
+                self._detokenize_slots = _DetokenizeSlots()
         if self.has_additional_customized_info and self.output_sink is OutputSink.RUST:
             raise ValueError(
                 "a streamer's additional customized_info needs TokenizerManager "
@@ -207,8 +262,12 @@ class SchedulerOutputStreamer:
         )
 
     def release_detokenize_state(self, req: Req) -> None:
-        if req.detokenize_header_sent:
-            self.send_to_detokenizer.send_output(DetokenizeReleaseReq(rid=req.rid))
+        if req.detokenize_worker_slot is not None:
+            assert self._detokenize_slots is not None
+            self.send_to_detokenizer.send_output(
+                DetokenizeReleaseReq(rid=req.rid, http_worker_ipc=req.http_worker_ipc)
+            )
+            self._detokenize_slots.release(req)
 
     def get_request_stats(self, req: Req, completion_tokens: int) -> Dict[str, Any]:
         """A finished request's ``meta_info`` keys that Python's
@@ -298,6 +357,7 @@ class SchedulerOutputStreamer:
                 self.is_request_level_customized_info_key
             ),
             output_sink=self.output_sink,
+            detokenize_slots=self._detokenize_slots,
             current_weight_version=get_serving().weight_version,
             uocr_runtime=self.uocr_runtime,
             cached_tokens_split=(
@@ -478,6 +538,7 @@ class _GenerationStreamAccumulator:
     output_ids_flat: array = field(default_factory=lambda: array("q"))
     output_ids_offsets: list = field(default_factory=lambda: [0])
     # OutputSink.DETOKENIZER only.
+    detokenize_slots: Optional[_DetokenizeSlots] = None
     detokenize_headers: list = field(default_factory=list)
     has_detokenize_header: bool = False
     reasoning_tokens: list = field(default_factory=list)
@@ -588,6 +649,10 @@ class _GenerationStreamAccumulator:
             assert not req.finished_output
             req.finished_output = True
             record_send(req, "stream")
+            # The detokenizer consumes rows in order, so the next row in
+            # this batch can reuse a slot freed by this terminal row.
+            if self.detokenize_slots is not None:
+                self.detokenize_slots.release(req)
             if req.finished_len is None:
                 req.finished_len = len(req.output_ids)
             should_output = True
@@ -619,6 +684,16 @@ class _GenerationStreamAccumulator:
 
         if not should_output:
             return
+        if (
+            self.detokenize_slots is not None
+            and not req.finished_output
+            and not req.detokenize_header_sent
+            and not self.detokenize_slots.try_acquire(req)
+        ):
+            # Do not advance any offsets. The next eligible row (at the
+            # latest, the terminal row) carries the header and all unsent IDs.
+            req.detokenize_output_held = req.stream
+            return
 
         send_token_offset = req.send_token_offset
         send_output_token_logprobs_offset = req.send_output_token_logprobs_offset
@@ -644,15 +719,15 @@ class _GenerationStreamAccumulator:
 
         if self.output_sink is OutputSink.DETOKENIZER:
             if req.take_detokenize_header_due():
+                req.detokenize_output_held = False
                 self.detokenize_headers.append(
                     build_detokenize_header(req, output_prefix_len=send_token_offset)
                 )
                 self.has_detokenize_header = True
             else:
                 self.detokenize_headers.append(None)
-            # A finished row carries its http_worker_ipc, so it reaches its
-            # tokenizer worker even with no stored state.
-            ipc = req.http_worker_ipc if req.finished() else None
+            # Different tokenizer workers can have requests with the same rid.
+            ipc = req.http_worker_ipc
             self.http_worker_ipcs.append(ipc)
             self.has_http_worker_ipc = self.has_http_worker_ipc or ipc is not None
         elif self.output_sink is OutputSink.TOKENIZER:

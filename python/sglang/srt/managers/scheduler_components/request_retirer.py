@@ -155,7 +155,7 @@ class RequestRetirer:
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
 
-        req.reset_for_retract()
+        req.reset_for_retract(resumable=resumable)
         return resumable
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:

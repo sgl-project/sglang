@@ -40,6 +40,8 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    detokenize_worker_slot = None
+    detokenize_output_held = False
     kv_sent_on_transfer_info = False
     finished_len = None
     sampling_params = SimpleNamespace(custom_params=None)

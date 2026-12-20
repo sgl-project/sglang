@@ -420,7 +420,7 @@ def build_rust_frame_metadata_fixture() -> dict:
             patch(
                 f"{streamer_module}.get_serving",
                 return_value=SimpleNamespace(
-                    stream_interval=1, weight_version="launch"
+                    stream_interval=1, weight_version="launch", detokenizer_worker_num=1
                 ),
             ),
             patch(
@@ -431,7 +431,9 @@ def build_rust_frame_metadata_fixture() -> dict:
             ),
             patch(
                 f"{streamer_module}.get_parallel",
-                return_value=SimpleNamespace(dp_rank=0, attn_tp_rank=0),
+                return_value=SimpleNamespace(
+                    dp_rank=0, attn_tp_rank=0, num_dp_ranks=1, max_ep_size=None
+                ),
             ),
             patch(f"{streamer_module}.get_spec", return_value=spec),
             patch("sglang.srt.managers.tokenizer_manager.get_spec", return_value=spec),

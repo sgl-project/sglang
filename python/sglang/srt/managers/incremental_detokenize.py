@@ -1,12 +1,12 @@
 """The detokenizer's incremental decoding: the DetokenizeHeader the scheduler
-builds and sends on a request's first output, and the per-request state, kept
-by rid, that turns each row's output ids into text."""
+builds and sends on a request's first output, and the state that turns each row's
+output ids into text, keyed by request ID and tokenizer worker."""
 
 from __future__ import annotations
 
 import logging
+import zlib
 from array import array
-from collections import OrderedDict
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import msgspec
@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 PROMPT_TAIL_LEN = 5
 
 DETOKENIZER_MAX_STATES = envs.SGLANG_DETOKENIZER_MAX_STATES.get()
+
+
+def detokenizer_worker_index(rid: str, num_workers: int) -> int:
+    """Use the same worker for slot accounting and message routing."""
+    return zlib.crc32(rid.encode()) % num_workers if num_workers > 1 else 0
 
 
 def _is_chinese_char(cp: int):
@@ -257,38 +262,26 @@ class DetokenizeState(msgspec.Struct):
         return self.decoded_text
 
 
-class LimitedCapacityDict(OrderedDict):
-    def __init__(self, capacity: int, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.capacity = capacity
-
-    def __setitem__(self, key, value):
-        if len(self) >= self.capacity:
-            # Remove the oldest element (first item in the dict)
-            self.popitem(last=False)
-        # Set the new item
-        super().__setitem__(key, value)
-
-
 class DetokenizeStateTable:
-    """The detokenizer's DetokenizeState by rid: started by a request's
-    DetokenizeHeader, released by its finished row or a DetokenizeReleaseReq;
-    past capacity, the oldest is evicted."""
+    """Keep a bounded number of active streams, keyed by request and worker."""
 
     def __init__(self, capacity: int):
-        self._states = LimitedCapacityDict(capacity=capacity)
+        self._capacity = capacity
+        self._states: Dict[Tuple[str, Optional[str]], DetokenizeState] = {}
 
     def start(
         self, *, rid: str, header: DetokenizeHeader, vocab_size: Optional[int]
-    ) -> DetokenizeState:
-        # A request's first output; it replaces any stale state of a reused rid.
-        self._states.pop(rid, None)
+    ) -> Optional[DetokenizeState]:
+        key = (rid, header.http_worker_ipc)
+        if len(self._states) >= self._capacity and key not in self._states:
+            return None
+        # A new header replaces any stale state under the same key.
         s = DetokenizeState.from_header(header=header, vocab_size=vocab_size)
-        self._states[rid] = s
+        self._states[key] = s
         return s
 
-    def get(self, rid: str) -> Optional[DetokenizeState]:
-        return self._states.get(rid)
+    def get(self, rid: str, worker_ipc: Optional[str]) -> Optional[DetokenizeState]:
+        return self._states.get((rid, worker_ipc))
 
-    def release(self, rid: str) -> None:
-        self._states.pop(rid, None)
+    def release(self, rid: str, worker_ipc: Optional[str]) -> Optional[DetokenizeState]:
+        return self._states.pop((rid, worker_ipc), None)

@@ -5151,7 +5151,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             _add_sampling_mask_to_meta_info(meta_info, state, None, finished=True)
 
         output_ids = state.output_ids
-        text = state.get_text()
+        # A direct abort supplies no new text. Pending incremental chunks
+        # are still joined by _coalesce_streaming_chunks.
+        incremental = is_stream and self.incremental_streaming_output
+        text = "" if incremental else state.get_text()
         if drop_output:
             output_ids, text = [], ""
             meta_info["routed_experts"] = ""
@@ -5180,7 +5183,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     meta_info["output_token_sampling_mask_length"] = 0
         meta_info["completion_tokens"] = len(output_ids)
-        if is_stream and self.incremental_streaming_output:
+        if incremental:
             output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
         out = {
             "text": text,

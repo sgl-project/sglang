@@ -73,11 +73,10 @@ def _output(sent, rows, *, ipc="worker-a"):
         output_ids_flat=output_ids_flat,
         output_ids_offsets=output_ids_offsets,
         detokenize_headers=headers if any(headers) else None,
-        http_worker_ipcs=(
-            [ipc if finished else None for *_, finished in rows]
-            if any(finished for *_, finished in rows)
-            else None
-        ),
+        http_worker_ipcs=[
+            header.http_worker_ipc if header else ipc for header in headers
+        ]
+        or None,
         reasoning_tokens=[0] * n,
         completion_tokens=completion_tokens,
         input_token_logprobs_val=None,
@@ -178,22 +177,21 @@ class TestDetokenizeState(CustomTestCase):
             texts += out.output_strs
 
         self.assertEqual(texts, ["3.", f"<{SPECIAL}>4.", "5."])
-        self.assertIsNone(detok.detokenize_state_table.get("r"))
+        self.assertIsNone(detok.detokenize_state_table.get("r", "worker-a"))
 
     def test_new_header_replaces_the_state_of_a_reused_rid(self):
-        detok = _detokenizer()
+        detok = _detokenizer(capacity=1)
         sent = {}
         detok.handle_batch_token_id_out(
             _output(sent, [("r", [3], _header([1]), False)])
         )
-
         out = detok.handle_batch_token_id_out(
-            _output(sent, [("r", [7], _header([6], ipc="worker-b"), False)])
+            _output(sent, [("r", [7], _header([6]), False)])
         )
-
         self.assertEqual(out.output_strs, ["7."])
-        self.assertEqual(out.http_worker_ipcs, ["worker-b"])
-        self.assertEqual(list(detok.detokenize_state_table.get("r").decode_ids), [6, 7])
+        self.assertEqual(
+            detok.detokenize_state_table.get("r", "worker-a").decode_ids, [6, 7]
+        )
 
     def test_a_row_without_state_drops_only_its_text(self):
         """A row still in flight when its request was released (overlap scheduling)
@@ -211,8 +209,10 @@ class TestDetokenizeState(CustomTestCase):
         )
 
         detok.init_request_dispatcher()
-        detok._request_dispatcher(DetokenizeReleaseReq(rid="gone"))
-        self.assertIsNone(detok.detokenize_state_table.get("gone"))
+        detok._request_dispatcher(
+            DetokenizeReleaseReq(rid="gone", http_worker_ipc="worker-a")
+        )
+        self.assertIsNone(detok.detokenize_state_table.get("gone", "worker-a"))
         with self.assertLogs(
             "sglang.srt.managers.detokenizer_manager", level="WARNING"
         ) as logs:
@@ -225,43 +225,41 @@ class TestDetokenizeState(CustomTestCase):
         self.assertEqual(out.http_worker_ipcs, [None, "worker-a"])
 
     def test_a_finished_row_without_state_reaches_its_tokenizer_worker(self):
-        detok = _detokenizer(capacity=1)
+        detok = _detokenizer()
         sent = {}
         outputs = [
             _output(sent, [("a", [3], _header([1]), False)]),
-            _output(sent, [("b", [4], _header([2], ipc="worker-b"), False)]),
+            DetokenizeReleaseReq(rid="a", http_worker_ipc="worker-a"),
             _output(sent, [("a", [5], None, True)]),
         ]
-
         with self.assertLogs(
             "sglang.srt.managers.detokenizer_manager", level="WARNING"
         ):
             delivered = _deliver(detok, outputs)
-
         self.assertEqual(
             delivered,
-            [
-                ("worker-a", "a", "3.", False),
-                ("worker-b", "b", "4.", False),
-                ("worker-a", "a", "", True),
-            ],
+            [("worker-a", "a", "3.", False), ("worker-a", "a", "", True)],
         )
 
-    def test_a_finished_row_routes_by_its_ipc_not_the_stored_headers(self):
-        """One rid is in flight on two tokenizer workers at once."""
+    def test_same_rid_on_two_workers_has_independent_state(self):
+        """A release on one worker must not discard the other worker's stream."""
         detok = _detokenizer()
-        sent = {}
+        a, b = {}, {}
         outputs = [
-            _output(sent, [("r", [3], _header([1]), False)]),
-            _output(sent, [("r", [4], _header([2], ipc="worker-b"), False)]),
-            _output(sent, [("r", [5], None, True)], ipc="worker-a"),
+            _output(a, [("r", [3], _header([1]), False)]),
+            _output(b, [("r", [4], _header([2], ipc="worker-b"), False)]),
+            _output(a, [("r", [5], None, False)]),
+            DetokenizeReleaseReq(rid="r", http_worker_ipc="worker-a"),
+            _output(b, [("r", [6], None, True)], ipc="worker-b"),
         ]
-
-        delivered = _deliver(detok, outputs)
-
         self.assertEqual(
-            [(worker, finished) for worker, _, _, finished in delivered],
-            [("worker-a", False), ("worker-b", False), ("worker-a", True)],
+            _deliver(detok, outputs),
+            [
+                ("worker-a", "r", "3.", False),
+                ("worker-b", "r", "4.", False),
+                ("worker-a", "r", "5.", False),
+                ("worker-b", "r", "6.", True),
+            ],
         )
 
     def test_an_idle_batch_reaches_no_worker(self):
@@ -284,6 +282,51 @@ class TestDetokenizeState(CustomTestCase):
         s = table.start(rid="r", header=_header([-101, 3, 12]), vocab_size=10)
 
         self.assertEqual(s.decode_ids, [0, 3, 0])
+
+    def test_capacity_does_not_evict_an_active_stream(self):
+        table = DetokenizeStateTable(capacity=1)
+        active = table.start(rid="active", header=_header([1]), vocab_size=None)
+
+        self.assertIsNotNone(active)
+        self.assertIsNone(table.start(rid="new", header=_header([2]), vocab_size=None))
+        self.assertIs(table.get("active", "worker-a"), active)
+
+        table.release("active", "worker-a")
+        self.assertIsNotNone(
+            table.start(rid="new", header=_header([2]), vocab_size=None)
+        )
+
+    def test_complete_row_at_capacity_preserves_active_stream_and_stop_trim(self):
+        """A held request finishes in one row without evicting its neighbor."""
+        for per_row in (False, True):
+            with self.subTest(per_row=per_row):
+                detok = _detokenizer(capacity=1)
+                detok.disable_tokenizer_batch_decode = per_row
+                sent = {}
+                first = _output(sent, [("a", [3], _header([1]), False)])
+                held = _output(sent, [("b", [7, SPECIAL, 4, 7, 8], _header([]), True)])
+                held.finished_reasons = [
+                    {
+                        "type": "stop",
+                        "matched": "[0-9]\\.",
+                        "_trim_str": "7.",
+                        "_trim_suffix_len": 2,
+                    }
+                ]
+                last = _output(
+                    sent, [("a", [5], None, True), ("c", [6], _header([]), False)]
+                )
+                self.assertEqual(
+                    detok.handle_batch_token_id_out(first).output_strs, ["3."]
+                )
+                out = detok.handle_batch_token_id_out(held)
+                self.assertEqual(out.output_strs, ["7.4."])
+                self.assertEqual(
+                    out.finished_reasons, [{"type": "stop", "matched": "[0-9]\\."}]
+                )
+                self.assertEqual(
+                    detok.handle_batch_token_id_out(last).output_strs, ["5.", "6."]
+                )
 
     def test_a_row_that_does_not_continue_the_received_ids_raises_an_alarm(self):
         """A break warns (raises in CI) and still decodes; beam rows are exempt."""
@@ -319,17 +362,17 @@ class TestDetokenizeState(CustomTestCase):
                 out = detok.handle_batch_token_id_out(beam)
             self.assertEqual(out.output_strs, ["8."])
 
-    def test_evicted_row_still_scrubs_internal_trim_fields(self):
-        detok = _detokenizer(capacity=1)
+    def test_released_row_still_scrubs_internal_trim_fields(self):
+        detok = _detokenizer()
         sent = {}
         detok.handle_batch_token_id_out(
             _output(sent, [("a", [3], _header([1]), False)])
         )
-        detok.handle_batch_token_id_out(
-            _output(sent, [("b", [4], _header([2]), False)])
+        detok.handle_detokenize_release_req(
+            DetokenizeReleaseReq(rid="a", http_worker_ipc="worker-a")
         )
-        evicted_finish = _output(sent, [("a", [5], None, True)])
-        evicted_finish.finished_reasons = [
+        released_finish = _output(sent, [("a", [5], None, True)])
+        released_finish.finished_reasons = [
             {
                 "type": "stop",
                 "matched": "E[0-9]",
@@ -340,7 +383,7 @@ class TestDetokenizeState(CustomTestCase):
         with self.assertLogs(
             "sglang.srt.managers.detokenizer_manager", level="WARNING"
         ):
-            out = detok.handle_batch_token_id_out(evicted_finish)
+            out = detok.handle_batch_token_id_out(released_finish)
         self.assertEqual(out.finished_reasons[0], {"type": "stop", "matched": "E[0-9]"})
 
 
