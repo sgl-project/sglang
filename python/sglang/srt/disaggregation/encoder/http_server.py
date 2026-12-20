@@ -45,13 +45,9 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     MMError,
 )
+from sglang.srt.disaggregation.encoder.wire import sock_send
 from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
-from sglang.srt.managers.io_struct import (
-    ProfileReq,
-    ProfileReqType,
-    sock_send,
-    wrap_as_pickle,
-)
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 from sglang.srt.runtime_context import (
@@ -617,7 +613,7 @@ async def health_generate():
         if encoder.has_pending_embeddings():
             return Response(status_code=200)
         for socket in send_sockets:
-            sock_send(socket, wrap_as_pickle(dummy_request))
+            sock_send(socket, dummy_request)
 
         encode_task = asyncio.create_task(
             encoder.encode(
