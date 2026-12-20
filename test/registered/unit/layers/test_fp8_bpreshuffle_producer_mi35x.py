@@ -17,30 +17,38 @@ scale *values* after relayout, with the no-copy path landing on the bpreshuffle
 materialize-only fallback (``emit_transposed_bpreshuffle_scale`` gates the
 transposed emit on M >= 2); we pin that its materialized scale is well-formed.
 
-Requires a gfx95 (MI35X) GPU with aiter; skips otherwise.
+On gfx942 (MI300X) the same no-copy scale feeds a down_proj whose weight was
+preshuffled for the CK GEMM; the ``fused_clamp_act_mul`` producer check runs there
+too, plus the GEMM output through ``aiter_w8a8_block_fp8_linear(bpreshuffled=True)``.
+
+Requires a gfx95 (MI35X) or gfx942 (MI300X) GPU with aiter; skips otherwise.
 """
 
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
     view_aiter_fused_rms_transposed_fp8_scale,
 )
-from sglang.srt.utils.device import is_gfx95_supported, is_hip
+from sglang.srt.utils.device import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 _GROUP_SIZE = 128
 
 
 @unittest.skipUnless(
-    is_hip() and is_gfx95_supported(),
-    "bpreshuffle fp8-scale no-copy is a gfx95 (MI35X) + aiter optimization",
+    is_hip() and (is_gfx95_supported() or is_gfx942_supported()),
+    "bpreshuffle fp8-scale no-copy is a gfx95 (MI35X) / gfx942 (MI300X) + aiter "
+    "optimization",
 )
 class TestBpreshuffleProducerScaleNoCopy(CustomTestCase):
     @classmethod
@@ -146,10 +154,57 @@ class TestBpreshuffleProducerScaleNoCopy(CustomTestCase):
             self._run_fused_clamp_act_mul, "fused_clamp_act_mul"
         )
 
+    @unittest.skipUnless(is_gfx95_supported(), "gfx95 (MI35X) producer only")
     def test_fused_flatten_fp8_group_quant_producer_paths_equivalent(self):
         self._assert_producer_paths_equivalent(
             self._run_fused_flatten_fp8_group_quant, "fused_flatten_fp8_group_quant"
         )
+
+    @unittest.skipUnless(is_gfx942_supported(), "gfx942 preshuffled CK GEMM")
+    def test_gfx942_preshuffled_linear_reads_the_no_copy_scale(self):
+        from aiter import dtypes
+        from aiter.ops.shuffle import shuffle_weight
+
+        n, k = 512, 4 * _GROUP_SIZE
+        # Magnitudes below 200 fit both e4m3fn and the e4m3fnuz gfx942 quantizes to.
+        w = (torch.rand(n, k, device=self.device) - 0.5) * 400
+        weight = shuffle_weight(w.to(dtypes.fp8), (16, 16))
+        weight_scale = (
+            torch.rand(n // _GROUP_SIZE, k // _GROUP_SIZE, device=self.device) * 1e-2
+            + 1e-3
+        )
+
+        def linear(q, scale):
+            return fp8_utils.aiter_w8a8_block_fp8_linear(
+                q,
+                weight,
+                [_GROUP_SIZE, _GROUP_SIZE],
+                weight_scale,
+                input_scale=scale,
+                bpreshuffled=True,
+            )
+
+        for m in (2, 6, 24, 300):
+            with self.subTest(m=m):
+                torch.manual_seed(m)
+                q_f, s_f, _ = self._run_fused_clamp_act_mul(m, transpose_scale=False)
+                torch.manual_seed(m)
+                q_t, s_t, _ = self._run_fused_clamp_act_mul(m, transpose_scale=True)
+                # Pin the CK GEMM: on Triton the scale takes no relayout at all.
+                with mock.patch.object(
+                    fp8_utils,
+                    "gemm_a8w8_blockscale_bpreshuffle",
+                    wraps=fp8_utils.gemm_a8w8_blockscale_bpreshuffle,
+                ) as spy_bpreshuffle:
+                    out_copy = linear(q_f, s_f)
+                    out_no_copy = linear(
+                        q_t, view_aiter_fused_rms_transposed_fp8_scale(s_t)
+                    )
+                self.assertEqual(spy_bpreshuffle.call_count, 2)
+                self.assertTrue(
+                    torch.equal(out_no_copy, out_copy),
+                    f"down_proj output differs between scale-layout paths (M={m})",
+                )
 
 
 if __name__ == "__main__":
