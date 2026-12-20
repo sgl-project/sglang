@@ -54,12 +54,10 @@ _MM_WIDE_PAD_MASK = (1 << 62) - 1
 # across PP relay and stay identical across TP ranks under DP vision encoding
 SESSION_MM_RELEASED_KEY = "_sglang_session_mm_released"
 SESSION_MM_ACCOUNTED_BYTES_KEY = "_sglang_session_mm_accounted_bytes"
-SESSION_MM_IMMEDIATE_EVICT_KEY = "_sglang_session_mm_immediate_evict"
 _SESSION_MM_INTERNAL_KEYS = frozenset(
     (
         SESSION_MM_RELEASED_KEY,
         SESSION_MM_ACCOUNTED_BYTES_KEY,
-        SESSION_MM_IMMEDIATE_EVICT_KEY,
     )
 )
 _EVICTABLE_MODEL_SPECIFIC_KEYS = frozenset(
@@ -80,7 +78,7 @@ def tensor_like_nbytes(value: Any, seen_storages: set) -> int:
     if value is None:
         return 0
     if isinstance(value, CudaIpcTensorTransportProxy):
-        key = ("ipc_proxy", id(value))
+        key = value.storage_accounting_key
         if key in seen_storages:
             return 0
         seen_storages.add(key)
@@ -128,21 +126,14 @@ def mm_item_payload_nbytes(
     return total
 
 
-def mm_item_needs_immediate_evict(item: MultimodalDataItem) -> bool:
-    return (
-        item.can_defer_cuda_ipc_feature_reconstruction()
-        or item.get_embedding_pool_lease() is not None
-    )
-
-
 def stamp_mm_item_accounting(items: Sequence[MultimodalDataItem]) -> None:
-    """Record arrival payload size and immediate-eviction flag before any
-    rank- or stage-specific reconstruction, pinning, or feature stripping.
+    """Record arrival payload size before any rank- or stage-specific
+    reconstruction, host staging, pinning, or feature stripping.
 
     Scanning in reverse order attributes shared tensor storages (e.g. narrow
-    views of a packed multi-camera buffer) to the last sibling in FIFO order,
-    so FIFO eviction frees all sibling views together before deducting the
-    backing storage.
+    views of a packed multi-camera buffer or packed VMM owner) to the last
+    sibling in FIFO order, so FIFO eviction frees all sibling views together
+    before deducting the backing storage.
     """
     seen_storages: set = set()
     for item in reversed(items):
@@ -151,8 +142,6 @@ def stamp_mm_item_accounting(items: Sequence[MultimodalDataItem]) -> None:
             data[SESSION_MM_ACCOUNTED_BYTES_KEY] = mm_item_payload_nbytes(
                 item, seen_storages
             )
-        if SESSION_MM_IMMEDIATE_EVICT_KEY not in data:
-            data[SESSION_MM_IMMEDIATE_EVICT_KEY] = mm_item_needs_immediate_evict(item)
 
 
 logger = logging.getLogger(__name__)
@@ -924,6 +913,7 @@ class MultimodalInputs:
                 mm_item.release_transport_proxies()
             raise
 
+        buffered_originals: List[Tuple[MultimodalDataItem, torch.Tensor]] = []
         if envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0:
             # Multi-modal feature hashing optimization:
             # When SGLANG_MM_BUFFER_SIZE_MB > 0, we temporarily move feature tensors to GPU
@@ -942,7 +932,10 @@ class MultimodalInputs:
             for item in mm_items:
                 if item.feature is not None:
                     if isinstance(item.feature, torch.Tensor):
-                        item.feature = try_add_to_buffer(item.feature)
+                        buffered = try_add_to_buffer(item.feature)
+                        if buffered is not item.feature:
+                            buffered_originals.append((item, item.feature))
+                            item.feature = buffered
 
         if requires_mm_token_modalities:
             MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
@@ -955,8 +948,20 @@ class MultimodalInputs:
         register_mm_routing_labels(mm_items)
 
         if envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0:
+            restored_items = set()
+            for item, orig_feature in buffered_originals:
+                restored_items.add(id(item))
+                # keep the original CPU tensor or restore its original dtype
+                # so the float32 hashing buffer does not inflate retained memory
+                if orig_feature.is_cpu:
+                    item.feature = orig_feature
+                else:
+                    item.feature = orig_feature.to("cpu", non_blocking=True)
             for item in mm_items:
-                if item.feature is not None:
+                if (
+                    isinstance(item.feature, torch.Tensor)
+                    and id(item) not in restored_items
+                ):
                     item.feature = item.feature.to("cpu", non_blocking=True)
 
         mm_inputs = MultimodalInputs(

@@ -916,6 +916,10 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
     def nbytes(self) -> int:
         return int(self.data_nbytes)
 
+    @property
+    def storage_accounting_key(self) -> tuple[str, int]:
+        return ("vmm_proxy", id(self))
+
     def _pool(self, device_index: int) -> _ImportedCudaVmmPool:
         return _get_imported_pool(
             fabric_handle=self.fabric_handle,
@@ -1086,6 +1090,16 @@ class CudaVmmPackedTensorTransportProxy(CudaVmmTensorTransportProxy):
         )
         self._packed_owner = owner
         self._packed_relative_offset = layout.relative_offset
+
+    @property
+    def nbytes(self) -> int:
+        # packed children pin the full shared owner buffer until the last view
+        # is released, matching host-staged narrow views of the packed copy
+        return int(self._packed_owner.data_nbytes)
+
+    @property
+    def storage_accounting_key(self) -> tuple[str, int]:
+        return ("vmm_packed_owner", id(self._packed_owner))
 
     def acknowledge_consumption(self, consumer_count: int | None = None) -> None:
         raise RuntimeError(

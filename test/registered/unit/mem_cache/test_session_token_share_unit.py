@@ -25,7 +25,8 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.managers import mm_schedule
+from sglang.srt.environ import envs
+from sglang.srt.managers import mm_schedule, mm_utils
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
     OpenSessionReqInput,
@@ -40,18 +41,27 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
+    SESSION_MM_ACCOUNTED_BYTES_KEY,
     SESSION_MM_RELEASED_KEY,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
+    stamp_mm_item_accounting,
 )
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.transport.cuda_vmm import (
+    CudaVmmPackedTensorTransportProxy,
+    _CudaVmmPackedTensorLayout,
+    _CudaVmmPackedTransportOwner,
+)
+from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import (
@@ -794,7 +804,12 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         self.assertEqual(non_causal.release_committed_mm_features(100), 0)
         self.assertTrue(all(it.feature is not None for it in items2))
 
-    def test_committed_proxy_and_pool_lease_released_immediately(self):
+    def test_committed_proxy_and_pool_lease_released_without_evicting_under_budget(
+        self,
+    ):
+        # under budget: unconsumed proxies materialize to owned host copies,
+        # embedding-pool leases offload to owned host copies, and already-copied
+        # deferred IPC items stay retained so single-image sessions stay forkable
         session = Session(
             capacity_of_str_len=0,
             session_id="s",
@@ -802,10 +817,14 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             max_retained_mm_feature_bytes=1024 * 1024,
         )
         req = session.create_req(
-            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+            _recv("r0", list(range(12))), tokenizer=None, vocab_size=VOCAB
         )
         proxy = MagicMock(spec=CudaIpcTensorTransportProxy)
         proxy.consumer_count = 1
+        proxy.nbytes = 4096
+        proxy.storage_accounting_key = ("ipc_proxy", id(proxy))
+        materialized = torch.ones(1024, dtype=torch.float32)
+        proxy.reconstruct_on_target_device.return_value = materialized
         proxy_item = MultimodalDataItem(
             modality=Modality.IMAGE,
             offsets=[(1, 2)],
@@ -814,25 +833,134 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
             pad_value=456,
         )
         proxy_item.set_identity(b"\x01" * 32)
+        pooled_emb = torch.ones(2, 4)
         lease_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(4, 5)],
+            feature=None,
+            precomputed_embeddings=pooled_emb,
+        )
+        lease_item.set_identity(b"\x02" * 32)
+        lease_item.set_embedding_pool_lease(object())
+        owned_ipc_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(7, 8)],
+            feature=torch.ones(4096, dtype=torch.uint8),
+            hash=789,
+            pad_value=999,
+            model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True},
+        )
+        owned_ipc_item.set_identity(b"\x03" * 32)
+        req.extend_image_inputs(
+            MultimodalInputs(mm_items=[proxy_item, lease_item, owned_ipc_item])
+        )
+        req.output_ids.extend([99])
+        req.finished_reason = FINISH_LENGTH(length=1)
+        session.finish_req(req)
+
+        released = session.release_committed_mm_features(12)
+        self.assertEqual(released, 0)
+        self.assertEqual(session._released_mm_before_pos, 0)
+        proxy.reconstruct_on_target_device.assert_called_once_with(0)
+        self.assertIs(proxy_item.feature, materialized)
+        self.assertIsNone(lease_item.get_embedding_pool_lease())
+        self.assertIsNotNone(lease_item.precomputed_embeddings)
+        self.assertIsNot(lease_item.precomputed_embeddings, pooled_emb)
+        torch.testing.assert_close(lease_item.precomputed_embeddings, pooled_emb)
+        self.assertIsNotNone(owned_ipc_item.feature)
+        with get_parallel().override(tp_rank=0):
+            fork = session.create_req(
+                _recv("fork-ok", [7], parent="r0", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+        self.assertIsNone(fork.to_finish)
+
+        # over budget: proxies and leases drop immediately without copying
+        over_session = Session(
+            capacity_of_str_len=0,
+            session_id="s-over",
+            streaming=True,
+            max_retained_mm_feature_bytes=0,
+        )
+        req2 = over_session.create_req(
+            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        proxy2 = MagicMock(spec=CudaIpcTensorTransportProxy)
+        proxy2.consumer_count = 1
+        proxy2.nbytes = 4096
+        proxy2.storage_accounting_key = ("ipc_proxy", id(proxy2))
+        proxy_item2 = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 2)],
+            feature=proxy2,
+            hash=123,
+            pad_value=456,
+        )
+        proxy_item2.set_identity(b"\x04" * 32)
+        lease_item2 = MultimodalDataItem(
             modality=Modality.IMAGE,
             offsets=[(4, 5)],
             feature=None,
             precomputed_embeddings=torch.ones(2, 4),
         )
-        lease_item.set_identity(b"\x02" * 32)
-        lease_item.set_embedding_pool_lease(object())
-        req.extend_image_inputs(MultimodalInputs(mm_items=[proxy_item, lease_item]))
-        req.output_ids.extend([99])
-        req.finished_reason = FINISH_LENGTH(length=1)
-        session.finish_req(req)
+        lease_item2.set_identity(b"\x05" * 32)
+        lease_item2.set_embedding_pool_lease(object())
+        req2.extend_image_inputs(MultimodalInputs(mm_items=[proxy_item2, lease_item2]))
+        req2.output_ids.extend([99])
+        req2.finished_reason = FINISH_LENGTH(length=1)
+        over_session.finish_req(req2)
 
-        released = session.release_committed_mm_features(10)
-        self.assertEqual(released, 2)
-        proxy.release_without_reconstruction.assert_called_once_with(1)
-        self.assertIsNone(proxy_item.feature)
-        self.assertIsNone(lease_item.get_embedding_pool_lease())
-        self.assertIsNone(lease_item.precomputed_embeddings)
+        self.assertEqual(over_session.release_committed_mm_features(10), 2)
+        proxy2.release_without_reconstruction.assert_called_once_with(1)
+        proxy2.reconstruct_on_target_device.assert_not_called()
+        self.assertIsNone(proxy_item2.feature)
+        self.assertIsNone(lease_item2.get_embedding_pool_lease())
+        self.assertIsNone(lease_item2.precomputed_embeddings)
+
+    def test_tp_ranks_agree_when_one_rank_falls_back_from_embedding_pool(self):
+        # rank 0 gets an EmbeddingPool lease while rank 1 falls back to unpooled
+        # receive; under budget both ranks must retain the item and allow forks
+        forks = []
+        for has_lease in (True, False):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[(1, 4)],
+                feature=None,
+                precomputed_embeddings=torch.ones(4, 16, dtype=torch.float32),
+            )
+            if has_lease:
+                item.set_embedding_pool_lease(object())
+            mm = MultimodalInputs.from_processor_output(
+                MultimodalProcessorOutput(input_ids=list(range(10)), mm_items=[item])
+            )
+            session = Session(
+                capacity_of_str_len=0,
+                session_id=f"tp-{int(has_lease)}",
+                streaming=True,
+                max_retained_mm_feature_bytes=1024 * 1024,
+            )
+            req = session.create_req(
+                _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+            )
+            req.extend_image_inputs(mm)
+            req.output_ids.extend([99, 100])
+            req.finished_reason = FINISH_LENGTH(length=2)
+            session.finish_req(req)
+            self.assertEqual(session.release_committed_mm_features(12), 0)
+            self.assertEqual(session._released_mm_before_pos, 0)
+            self.assertIsNone(item.get_embedding_pool_lease())
+            self.assertIsNotNone(item.precomputed_embeddings)
+            with get_parallel().override(tp_rank=0):
+                forks.append(
+                    session.create_req(
+                        _recv("fork", [7], parent="r0", offset=-1),
+                        tokenizer=None,
+                        vocab_size=VOCAB,
+                    )
+                )
+        self.assertIsNone(forks[0].to_finish)
+        self.assertIsNone(forks[1].to_finish)
 
     def test_mid_turn_abort_after_release_fails_cleanly_on_next_turn(self):
         session = Session(
@@ -1072,6 +1200,7 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         proxy = MagicMock(spec=CudaIpcTensorTransportProxy)
         proxy.consumer_count = 1
         proxy.nbytes = 4096
+        proxy.storage_accounting_key = ("ipc_proxy", id(proxy))
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
             offsets=[(1, 2)],
@@ -1277,6 +1406,403 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         self.assertEqual(encoded_items, [live_video])
         torch.testing.assert_close(out[2:4], expected[:2])
         torch.testing.assert_close(out[5:7], expected[2:])
+
+    def test_pp_appended_turn_relays_turn_local_offsets_for_stage1(self):
+        # Stage 0 ingests and shifts offsets for an appended image turn BEFORE
+        # relaying recv_reqs to Stage 1; Stage 1 must receive turn-local offsets
+        # so it shifts once and agrees on eviction and fork admission.
+        stages = [
+            Session(
+                capacity_of_str_len=0,
+                session_id=f"pp-{rank}",
+                streaming=True,
+                max_retained_mm_feature_bytes=4096,
+            )
+            for rank in (0, 1)
+        ]
+        # Turn 0: 100 text tokens + 2 output tokens -> prefix_len = 102
+        for session in stages:
+            req0 = session.create_req(
+                _recv("r0", list(range(100))), tokenizer=None, vocab_size=VOCAB
+            )
+            req0.output_ids.extend([200, 201])
+            req0.finished_reason = FINISH_LENGTH(length=2)
+            session.finish_req(req0)
+
+        # Turn 1 arrives on Stage 0 with an 8 KiB image at turn-local offsets [(1, 4)]
+        stage0_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 4)],
+            feature=torch.ones(8192, dtype=torch.uint8),
+            hash=77777,
+        )
+        stage0_item.set_pad_value()
+        wire_req = TokenizedGenerateReqInput(
+            rid="r1",
+            input_text="",
+            input_ids=list(range(10)),
+            mm_inputs=MultimodalProcessorOutput(
+                input_ids=list(range(10)), mm_items=[stage0_item]
+            ),
+            sampling_params=SamplingParams(max_new_tokens=2),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            input_embeds=None,
+            token_type_ids=None,
+        )
+
+        # Stage 0 ingest: create_req -> from_processor_output -> adjust_mm_offsets
+        req1_stage0 = stages[0].create_req(
+            _recv("r1", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        prefix_len = len(req1_stage0.origin_input_ids) - len(wire_req.input_ids)
+        self.assertEqual(prefix_len, 102)
+        mm_stage0 = MultimodalInputs.from_processor_output(wire_req.mm_inputs)
+        SessionController.adjust_mm_offsets(
+            prefix_len, mm_stage0, req1_stage0.origin_input_ids
+        )
+        req1_stage0.extend_image_inputs(mm_stage0)
+        self.assertEqual(mm_stage0.mm_items[0].offsets, [(103, 106)])
+
+        # PP relay runs AFTER Stage 0 ingest and must see turn-local offsets
+        [stage1_wire_req] = strip_mm_features_for_pp_relay([wire_req])
+        self.assertIsNone(stage1_wire_req.mm_inputs.mm_items[0].feature)
+        self.assertEqual(stage1_wire_req.mm_inputs.mm_items[0].offsets, [(1, 4)])
+
+        # Stage 1 ingest shifts turn-local offsets once to match Stage 0
+        req1_stage1 = stages[1].create_req(
+            _recv("r1", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        mm_stage1 = MultimodalInputs.from_processor_output(stage1_wire_req.mm_inputs)
+        SessionController.adjust_mm_offsets(
+            prefix_len, mm_stage1, req1_stage1.origin_input_ids
+        )
+        req1_stage1.extend_image_inputs(mm_stage1)
+        self.assertEqual(mm_stage1.mm_items[0].offsets, [(103, 106)])
+
+        committed = len(req1_stage0.origin_input_ids) + 2
+        for session, req in ((stages[0], req1_stage0), (stages[1], req1_stage1)):
+            req.output_ids.extend([300, 301])
+            req.finished_reason = FINISH_LENGTH(length=2)
+            session.finish_req(req)
+            self.assertEqual(session.release_committed_mm_features(committed), 1)
+        self.assertEqual(
+            stages[0]._released_mm_before_pos, stages[1]._released_mm_before_pos
+        )
+        self.assertEqual(stages[0]._released_mm_before_pos, 107)
+        with get_parallel().override(tp_rank=0):
+            fork0 = stages[0].create_req(
+                _recv("f0", [7], parent="r1", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            fork1 = stages[1].create_req(
+                _recv("f1", [7], parent="r1", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+        self.assertIsInstance(fork0.to_finish, FINISH_ABORT)
+        self.assertIsInstance(fork1.to_finish, FINISH_ABORT)
+
+    def test_packed_vmm_proxies_match_host_staged_storage_accounting(self):
+        # Two 20 KiB packed VMM clips share one 40 KiB owner. A rank that still
+        # sees proxies and a rank that host-stages into a shared 40 KiB buffer
+        # must both stamp [0, 40 KiB] and evict the exact same clips.
+        def _make_packed_items():
+            owner = _CudaVmmPackedTransportOwner(
+                fabric_handle=b"h",
+                posix_socket_path=None,
+                allocation_size=65536,
+                data_offset=0,
+                data_nbytes=40_960,
+                control_offset=0,
+                consumer_count=1,
+            )
+            items = []
+            for idx in range(2):
+                proxy = CudaVmmPackedTensorTransportProxy(
+                    owner=owner,
+                    layout=_CudaVmmPackedTensorLayout(
+                        relative_offset=idx * 20_480,
+                        data_nbytes=20_480,
+                        shape=(20_480,),
+                        dtype=torch.uint8,
+                    ),
+                )
+                item = MultimodalDataItem(
+                    modality=Modality.VIDEO,
+                    offsets=[(idx * 3 + 1, idx * 3 + 2)],
+                    feature=proxy,
+                    hash=1000 + idx,
+                    pad_value=2000 + idx,
+                )
+                item.set_identity(bytes([idx + 1]) * 32)
+                items.append(item)
+            return items
+
+        proxy_items = _make_packed_items()
+        stamp_mm_item_accounting(proxy_items)
+        self.assertEqual(
+            [
+                it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
+                for it in proxy_items
+            ],
+            [0, 40_960],
+        )
+
+        # Host-staged narrow views of one 40 KiB packed buffer get identical charges
+        packed_host = torch.zeros(40_960, dtype=torch.uint8)
+        staged_items = [
+            MultimodalDataItem(
+                modality=Modality.VIDEO,
+                offsets=[(idx * 3 + 1, idx * 3 + 2)],
+                feature=packed_host.narrow(0, idx * 20_480, 20_480),
+                hash=1000 + idx,
+                pad_value=2000 + idx,
+            )
+            for idx in range(2)
+        ]
+        stamp_mm_item_accounting(staged_items)
+        self.assertEqual(
+            [
+                it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
+                for it in staged_items
+            ],
+            [0, 40_960],
+        )
+
+        # ReceiveFeatureBudget.materialize stamps before calling _stage_on_host
+        budget_items = _make_packed_items()
+        budget_out = MultimodalProcessorOutput(
+            input_ids=list(range(10)), mm_items=budget_items
+        )
+        budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=1)
+        staged_bytes_seen = []
+
+        def fake_stage(items):
+            staged_bytes_seen.extend(
+                it.model_specific_data.get(SESSION_MM_ACCOUNTED_BYTES_KEY)
+                for it in items
+            )
+            buf = torch.zeros(40_960, dtype=torch.uint8)
+            for idx, it in enumerate(items):
+                it.feature = buf.narrow(0, idx * 20_480, 20_480)
+
+        with (
+            patch.object(budget, "_check_host_room"),
+            patch.object(budget, "_stage_on_host", side_effect=fake_stage),
+            patch.object(budget, "_track_gpu_copies"),
+        ):
+            mm_budget = budget.materialize(
+                budget_out, requires_mm_token_modalities=False
+            )
+        self.assertEqual(staged_bytes_seen, [0, 40_960])
+        self.assertEqual(
+            [
+                it.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
+                for it in mm_budget.mm_items
+            ],
+            [0, 40_960],
+        )
+
+        # Under a 32 KiB cap, both ranks evict both clips (zero surviving clips)
+        for label, items in (
+            ("proxy_rank", proxy_items),
+            ("staged_rank", staged_items),
+        ):
+            with self.subTest(label):
+                for it in items:
+                    if isinstance(it.feature, CudaVmmPackedTensorTransportProxy):
+                        it.feature = MagicMock(
+                            spec=CudaIpcTensorTransportProxy,
+                            consumer_count=1,
+                            nbytes=40_960,
+                        )
+                s = Session(
+                    capacity_of_str_len=0,
+                    session_id=label,
+                    streaming=True,
+                    max_retained_mm_feature_bytes=32_768,
+                )
+                req = s.create_req(
+                    _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+                )
+                req.extend_image_inputs(MultimodalInputs(mm_items=items))
+                req.output_ids.extend([99])
+                req.finished_reason = FINISH_LENGTH(length=1)
+                s.finish_req(req)
+                self.assertEqual(s.release_committed_mm_features(11), 2)
+                self.assertTrue(
+                    all(
+                        it.model_specific_data.get(SESSION_MM_RELEASED_KEY, False)
+                        for it in items
+                    )
+                )
+
+    def test_fork_before_released_image_resets_released_mm_before_pos(self):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s-fork-reset",
+            streaming=True,
+            max_retained_mm_feature_bytes=1024 * 1024,
+        )
+        # Turn 0 has a retained image at [1, 3]; Turn 1 has a later released
+        # image at [14, 17] setting parent released_mm_before_pos = 18.
+        req0 = session.create_req(
+            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        kept_img = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 3)],
+            feature=torch.ones(1024, dtype=torch.uint8),
+        )
+        kept_img.set_pad_value()
+        req0.extend_image_inputs(MultimodalInputs(mm_items=[kept_img]))
+        req0.output_ids.extend([99, 100])
+        req0.finished_reason = FINISH_LENGTH(length=2)
+        session.finish_req(req0)
+
+        req1 = session.create_req(
+            _recv("r1", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        released_img = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(14, 17)],
+            feature=None,
+            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+        )
+        released_img.set_identity(b"\x55" * 32)
+        req1.extend_image_inputs(
+            MultimodalInputs(mm_items=[released_img], released_mm_before_pos=18)
+        )
+        req1.multimodal_inputs.released_mm_before_pos = 18
+        req1.output_ids.extend([101, 102])
+        req1.finished_reason = FINISH_LENGTH(length=2)
+        session.finish_req(req1)
+
+        # Fork from r0 (length 12 < parent's 18): all kept media are live, so
+        # the fork view must reset released_mm_before_pos to 0
+        with get_parallel().override(tp_rank=0):
+            fork0 = session.create_req(
+                _recv("fork-r0", [7], parent="r0", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            fork1 = session.create_req(
+                _recv("fork-r1", [7], parent="r1", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+        self.assertIsNone(fork0.to_finish)
+        self.assertEqual(len(fork0.multimodal_inputs.mm_items), 1)
+        self.assertEqual(fork0.multimodal_inputs.released_mm_before_pos, 0)
+        # Fork from r1 includes the released image and still aborts
+        self.assertIsInstance(fork1.to_finish, FINISH_ABORT)
+
+    def test_mm_feature_buffer_restores_original_dtype_and_bytes(self):
+        bf16_pixels = torch.ones((64, 16), dtype=torch.bfloat16)
+        self.assertEqual(bf16_pixels.nbytes, 2048)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 4)],
+            feature=bf16_pixels,
+        )
+        out = MultimodalProcessorOutput(input_ids=list(range(10)), mm_items=[item])
+
+        def fake_try_add_to_buffer(tensor):
+            # mimics _GPU_FEATURE_BUFFER which is float32
+            return tensor.to(dtype=torch.float32)
+
+        with (
+            envs.SGLANG_MM_BUFFER_SIZE_MB.override(1),
+            patch.object(mm_utils, "is_feature_buffer_initialized", return_value=True),
+            patch.object(mm_utils, "reset_buffer_offset"),
+            patch.object(
+                mm_utils, "try_add_to_buffer", side_effect=fake_try_add_to_buffer
+            ),
+        ):
+            mm = MultimodalInputs.from_processor_output(out)
+
+        retained = mm.mm_items[0]
+        self.assertEqual(retained.feature.dtype, torch.bfloat16)
+        self.assertEqual(retained.feature.nbytes, 2048)
+        self.assertEqual(
+            retained.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY], 2048
+        )
+
+    def test_embed_mm_inputs_with_split_filters_active_items_once_per_req(self):
+        emb_layer = torch.nn.Embedding(16, 8)
+        precomp_tensor = torch.arange(2 * 8, dtype=torch.float32).reshape(2, 8)
+        precomp_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(2, 3)],
+            feature=None,
+            precomputed_embeddings=precomp_tensor,
+        )
+        precomp_item.set_identity(b"\x60" * 32)
+        raw_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(2, 3)],
+            feature=torch.ones(2, 8),
+        )
+        raw_item.set_identity(b"\x61" * 32)
+
+        mm_precomp = MultimodalInputs(
+            mm_items=[precomp_item], im_token_id=9, released_mm_before_pos=1
+        )
+        mm_raw = MultimodalInputs(
+            mm_items=[raw_item], im_token_id=9, released_mm_before_pos=1
+        )
+        ids_precomp = torch.tensor(
+            [1, 2, *precomp_item.padding_sequence(2), 3, 4], dtype=torch.long
+        )
+        ids_raw = torch.tensor(
+            [1, 2, *raw_item.padding_sequence(2), 3, 4], dtype=torch.long
+        )
+
+        # Uniform precomputed batch: 1 req -> 1 _active_mm_items call
+        with patch.object(
+            mm_utils, "_active_mm_items", wraps=mm_utils._active_mm_items
+        ) as spy_uniform:
+            _embed_mm_inputs_with_split(
+                mm_inputs_list=[mm_precomp],
+                extend_prefix_lens=[0],
+                extend_seq_lens=[6],
+                input_ids=ids_precomp.clone(),
+                forward_batch=SimpleNamespace(
+                    extend_seq_lens_cpu=[6], mm_inputs=[mm_precomp]
+                ),
+                input_embedding=emb_layer,
+                data_embedding_func_mapping={Modality.IMAGE: lambda _items: None},
+            )
+        self.assertEqual(spy_uniform.call_count, 1)
+
+        # Mixed batch (1 precomputed + 1 raw): 2 reqs -> 2 _active_mm_items calls
+        with (
+            patch.object(
+                mm_schedule, "embedding_cache", MultiModalStaticCache(max_size=0)
+            ),
+            patch.object(
+                mm_utils, "_active_mm_items", wraps=mm_utils._active_mm_items
+            ) as spy_mixed,
+        ):
+            _embed_mm_inputs_with_split(
+                mm_inputs_list=[mm_precomp, mm_raw],
+                extend_prefix_lens=[0, 0],
+                extend_seq_lens=[6, 6],
+                input_ids=torch.cat([ids_precomp, ids_raw]),
+                forward_batch=SimpleNamespace(
+                    extend_seq_lens_cpu=[6, 6], mm_inputs=[mm_precomp, mm_raw]
+                ),
+                input_embedding=emb_layer,
+                data_embedding_func_mapping={
+                    Modality.IMAGE: lambda items: torch.ones(2 * len(items), 8)
+                },
+            )
+        self.assertEqual(spy_mixed.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -258,7 +258,14 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
 
     @property
     def nbytes(self) -> int:
-        return int(self.proxy_state["ipc_extra"]["nbytes"])
+        proxy_state = self.__dict__.get("proxy_state")
+        if not proxy_state:
+            return 0
+        return int(proxy_state["ipc_extra"]["nbytes"])
+
+    @property
+    def storage_accounting_key(self) -> tuple[str, int]:
+        return ("ipc_proxy", id(self))
 
     def _reconstruct_from_ipc_extra(
         self, ipc_extra, *, use_cache: bool, rebuild_device_idx: int

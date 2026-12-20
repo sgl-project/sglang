@@ -21,6 +21,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
+import torch
+
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
@@ -32,7 +34,6 @@ from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     SESSION_MM_ACCOUNTED_BYTES_KEY,
-    SESSION_MM_IMMEDIATE_EVICT_KEY,
     SESSION_MM_RELEASED_KEY,
     is_evictable_model_specific_entry,
     stamp_mm_item_accounting,
@@ -40,7 +41,10 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
+    CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -57,11 +61,62 @@ MAX_FORKABLE_TURNS = 1024
 MAX_STREAMING_SESSION_MM_FEATURE_BYTES = 32 * 1024 * 1024
 
 
-def _item_needs_immediate_evict(item) -> bool:
-    stamped = item.model_specific_data.get(SESSION_MM_IMMEDIATE_EVICT_KEY)
-    if stamped is not None:
-        return bool(stamped)
-    return item.has_cuda_ipc_proxy() or item.get_embedding_pool_lease() is not None
+def _materialize_proxy_to_host(
+    item, proxy: CudaIpcTensorTransportProxy
+) -> torch.Tensor:
+    device_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    consumer_count = item._resolve_transport_consumer_count(proxy, 1)
+    if isinstance(proxy, CudaVmmTensorTransportProxy):
+        tensor = proxy.reconstruct_on_target_device(
+            device_idx,
+            consumer_count=consumer_count,
+            to_host=True,
+        )
+        if torch.cuda.is_available():
+            torch.cuda.current_stream(device_idx).synchronize()
+        return tensor
+    if consumer_count == 1:
+        tensor = proxy.reconstruct_on_target_device(device_idx)
+    else:
+        tensor = proxy.reconstruct_on_target_device(
+            device_idx, consumer_count=consumer_count
+        )
+    if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
+        return tensor.to("cpu", copy=True)
+    return tensor
+
+
+def _release_committed_pool_leases(item) -> None:
+    # free local pool leases and unconsumed transport proxies on retained
+    # committed items without marking the item evicted, so TP ranks and PP
+    # stages stay aligned strictly on the arrival byte budget
+    if item.get_embedding_pool_lease() is not None:
+        precomputed = item.precomputed_embeddings
+        if isinstance(precomputed, torch.Tensor):
+            # synchronous copy so the pool slot is freed only after bytes leave it
+            item.precomputed_embeddings = precomputed.to("cpu", copy=True)
+        item.keep_device_embedding = False
+        item.clear_embedding_pool_lease()
+
+    retained_proxy = item.model_specific_data.pop(
+        RETAINED_CUDA_IPC_FEATURE_PROXY_KEY, None
+    )
+    if isinstance(retained_proxy, CudaIpcTensorTransportProxy):
+        copy_event = item.model_specific_data.pop(CUDA_IPC_FEATURE_COPY_EVENT_KEY, None)
+        if copy_event is not None and not copy_event.query():
+            copy_event.synchronize()
+        count = item._resolve_transport_consumer_count(retained_proxy, 1)
+        retained_proxy.release_without_reconstruction(count)
+
+    if isinstance(item.feature, CudaIpcTensorTransportProxy):
+        item.feature = _materialize_proxy_to_host(item, item.feature)
+    if isinstance(item.precomputed_embeddings, CudaIpcTensorTransportProxy):
+        item.precomputed_embeddings = _materialize_proxy_to_host(
+            item, item.precomputed_embeddings
+        )
+    for key, value in list(item.model_specific_data.items()):
+        if isinstance(value, CudaIpcTensorTransportProxy):
+            item.model_specific_data[key] = _materialize_proxy_to_host(item, value)
 
 
 def _ensure_mm_items_accounted(mm_items, start_idx: int) -> None:
@@ -560,6 +615,7 @@ class Session:
         view = replace(
             kept,
             mm_items=items,
+            released_mm_before_pos=0,
             mrope_position_delta_repeated_cache=None,
             mrope_position_delta_device_cache=None,
         )
@@ -700,8 +756,9 @@ class Session:
         """Evict committed historical media payloads above this session's byte cap.
 
         Only items strictly before ``committed_prefix_len`` (guaranteed to stay
-        in session-owned KV on the next turn) are eligible. Transport proxies
-        and embedding-pool leases on committed items are released immediately.
+        in session-owned KV on the next turn) are eligible. Retained committed
+        items still release local transport proxies and embedding-pool leases
+        into owned host buffers without marking the item evicted.
         """
         if (
             not self.streaming
@@ -733,24 +790,6 @@ class Session:
                 self._next_unreleased_mm_idx += 1
 
         _advance_cursor()
-
-        # release committed transport proxies / pool leases immediately so
-        # shared IPC/VMM/embedding pools never fill up across turns
-        for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
-            item = mm_items[idx]
-            if _is_released(item) or not item.offsets:
-                continue
-            item_end = max(stop for _, stop in item.offsets)
-            if item_end >= committed_prefix_len:
-                continue
-            if _item_needs_immediate_evict(item):
-                _release_mm_item_payload(item)
-                self._released_mm_before_pos = max(
-                    self._released_mm_before_pos, item_end + 1
-                )
-                released += 1
-
-        _advance_cursor()
         live_bytes = _mm_items_retained_bytes(mm_items, self._next_unreleased_mm_idx)
         if live_bytes > self.max_retained_mm_feature_bytes:
             for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
@@ -773,6 +812,18 @@ class Session:
                 released += 1
 
             _advance_cursor()
+
+        # release local pool leases / unconsumed transport proxies on retained
+        # committed items so shared pools never fill up while keeping items
+        # under budget forkable and consistent across TP ranks / PP stages
+        for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
+            item = mm_items[idx]
+            if _is_released(item) or not item.offsets:
+                continue
+            item_end = max(stop for _, stop in item.offsets)
+            if item_end >= committed_prefix_len:
+                continue
+            _release_committed_pool_leases(item)
 
         if self._released_mm_before_pos > mm_inputs.released_mm_before_pos:
             mm_inputs.released_mm_before_pos = self._released_mm_before_pos
@@ -929,27 +980,34 @@ class SessionController:
             image_inputs.image_offsets = [
                 x + prefix_len for x in image_inputs.image_offsets
             ]
+        # copy items before shifting so recv_req.mm_inputs keeps turn-local
+        # offsets when PP stage 0 relays recv_reqs to the next stage
+        adjusted_items = []
         for mm_item in image_inputs.mm_items:
+            copied = copy.copy(mm_item)
+            copied.model_specific_data = dict(mm_item.model_specific_data)
             if (
-                mm_item.is_video()
-                and "pre_chunked_input_ids" in mm_item.model_specific_data
+                copied.is_video()
+                and "pre_chunked_input_ids" in copied.model_specific_data
             ):
                 old_bytes = tensor_like_nbytes(
-                    mm_item.model_specific_data.get("pre_chunked_input_ids"), set()
+                    copied.model_specific_data.get("pre_chunked_input_ids"), set()
                 )
                 # EVS indexes this snapshot with the absolute frame offsets below.
                 new_snapshot = padded_prompt[:]
-                mm_item.set("pre_chunked_input_ids", new_snapshot)
-                if SESSION_MM_ACCOUNTED_BYTES_KEY in mm_item.model_specific_data:
+                copied.set("pre_chunked_input_ids", new_snapshot)
+                if SESSION_MM_ACCOUNTED_BYTES_KEY in copied.model_specific_data:
                     new_bytes = tensor_like_nbytes(new_snapshot, set())
-                    mm_item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] = max(
+                    copied.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] = max(
                         0,
-                        int(mm_item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY])
+                        int(copied.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY])
                         - old_bytes
                         + new_bytes,
                     )
-            if mm_item.offsets:
-                mm_item.offsets = [
+            if copied.offsets:
+                copied.offsets = [
                     (start + prefix_len, end + prefix_len)
-                    for start, end in mm_item.offsets
+                    for start, end in copied.offsets
                 ]
+            adjusted_items.append(copied)
+        image_inputs.mm_items = adjusted_items

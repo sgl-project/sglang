@@ -35,12 +35,10 @@ from sglang.srt.managers.mm_schedule import (
 )
 from sglang.srt.managers.req_types import (
     SESSION_MM_ACCOUNTED_BYTES_KEY,
-    SESSION_MM_IMMEDIATE_EVICT_KEY,
     SESSION_MM_RELEASED_KEY,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
-    mm_item_needs_immediate_evict,
     mm_item_payload_nbytes,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -450,6 +448,7 @@ def embed_mm_inputs(
     placeholder_tokens: dict[Modality, List[int]] = None,
     use_deepstack: Dict[Modality, bool] = {},
     owner_rids: Optional[List[str]] = None,
+    per_req_items: Optional[List[List[MultimodalDataItem]]] = None,
 ) -> Optional[torch.Tensor]:
     """
     Embed multimodal inputs and integrate them with text token embeddings.
@@ -472,11 +471,16 @@ def embed_mm_inputs(
 
     # 1. Calculate the multimodal data which exists in input_ids, with the help of pad_values
     # we assume that multimodal data are represented with its pad_values in input_ids
-    per_req_items = [
-        _active_mm_items(mm_inputs, prefix_len)
-        for mm_inputs, prefix_len in zip(mm_inputs_list, extend_prefix_lens)
-    ]
-    item_flatten_list = [item for req_items in per_req_items for item in req_items]
+    item_flatten_list = []
+    if per_req_items is None:
+        per_req_items = []
+        for mm_inputs, prefix_len in zip(mm_inputs_list, extend_prefix_lens):
+            req_items = _active_mm_items(mm_inputs, prefix_len)
+            per_req_items.append(req_items)
+            item_flatten_list.extend(req_items)
+    else:
+        for req_items in per_req_items:
+            item_flatten_list.extend(req_items)
 
     # deepstack_embeddings: per-modality
     modalities, embeddings, masks, deepstack_embeddings = [], [], [], []
@@ -603,8 +607,11 @@ def _embed_mm_inputs_with_split(
     """Split batch into precomputed vs non-precomputed, embed each group, merge back."""
     precomputed_req_indices = []
     non_precomputed_req_indices = []
-    for idx, mm_input in enumerate(mm_inputs_list):
-        items = _active_mm_items(mm_input, extend_prefix_lens[idx])
+    active_items_per_req = [
+        _active_mm_items(mm_input, extend_prefix_lens[idx])
+        for idx, mm_input in enumerate(mm_inputs_list)
+    ]
+    for idx, items in enumerate(active_items_per_req):
         if items and all(
             getattr(item, "precomputed_embeddings", None) is not None for item in items
         ):
@@ -627,6 +634,7 @@ def _embed_mm_inputs_with_split(
             extend_seq_lens=extend_seq_lens,
             input_ids=input_ids,
             owner_rids=owner_rids,
+            per_req_items=active_items_per_req,
             **embed_kwargs,
         )
 
@@ -676,6 +684,7 @@ def _embed_mm_inputs_with_split(
                 if owner_rids is None
                 else [owner_rids[i] for i in group_req_indices]
             ),
+            per_req_items=[active_items_per_req[i] for i in group_req_indices],
             **embed_kwargs,
         )
 
@@ -1913,11 +1922,7 @@ def _strip_mm_features(req):
     if not isinstance(req.mm_inputs, MultimodalProcessorOutput):
         return req
     items = req.mm_inputs.mm_items
-    if not any(
-        (item.hash is not None and item.feature is not None)
-        or item.get_embedding_pool_lease() is not None
-        for item in items
-    ):
+    if not any(item.hash is not None and item.feature is not None for item in items):
         return req
     # An unhashed item keeps its feature: the next stage hashes it to derive the pad value.
     # Stamp arrival payload accounting in reverse order (matching
@@ -1935,18 +1940,16 @@ def _strip_mm_features(req):
             item_bytes[idx] = mm_item_payload_nbytes(item, seen_storages)
     stripped_items = []
     for idx, item in enumerate(items):
-        if item.hash is None and item.get_embedding_pool_lease() is None:
+        if item.hash is None:
             stripped_items.append(item)
             continue
         data = dict(item.model_specific_data)
         if SESSION_MM_ACCOUNTED_BYTES_KEY not in data:
             data[SESSION_MM_ACCOUNTED_BYTES_KEY] = item_bytes[idx]
-        if SESSION_MM_IMMEDIATE_EVICT_KEY not in data:
-            data[SESSION_MM_IMMEDIATE_EVICT_KEY] = mm_item_needs_immediate_evict(item)
         stripped_items.append(
             msgspec.structs.replace(
                 item,
-                feature=None if item.hash is not None else item.feature,
+                feature=None,
                 model_specific_data=data,
             )
         )
