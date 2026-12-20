@@ -1409,6 +1409,29 @@ class PrefillAdder:
                 return cut
         return None
 
+    def _first_chunk_length(
+        self,
+        prefix_len: int,
+        chunk_tokens_limit: int,
+        truncation_align_size: int | None,
+    ) -> int:
+        if self.exact_chunk_fill:
+            # Take the remainder verbatim so the batch hits exactly
+            # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`
+            # here, so this never runs past the end of the prompt. Uses the
+            # limit rather than rem_chunk_tokens so an SWA-capped chunk stays
+            # capped.
+            extend_len = chunk_tokens_limit
+            if truncation_align_size is not None:
+                extend_len = extend_len // truncation_align_size * truncation_align_size
+        else:
+            extend_len = chunk_tokens_limit // self.page_size * self.page_size
+            if truncation_align_size is not None:
+                extend_len = extend_len // truncation_align_size * truncation_align_size
+            end = (prefix_len + extend_len) // self.page_size * self.page_size
+            extend_len = end - prefix_len
+        return extend_len
+
     def _select_prefill_admission(
         self,
         req: Req,
@@ -1491,25 +1514,9 @@ class PrefillAdder:
                 # continuation cut short by memory or a branch cut, or
                 # skipped, leaves chunk budget to spare.
                 return AddReqResult.OTHER
-            if self.exact_chunk_fill:
-                # Take the remainder verbatim so the batch hits exactly
-                # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`
-                # here, so this never runs past the end of the prompt. Uses the
-                # limit rather than rem_chunk_tokens so an SWA-capped chunk stays
-                # capped.
-                extend_len = chunk_tokens_limit
-                if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-            else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
-                if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-                end = (prefix_len + extend_len) // self.page_size * self.page_size
-                extend_len = end - prefix_len
+            extend_len = self._first_chunk_length(
+                prefix_len, chunk_tokens_limit, truncation_align_size
+            )
             if extend_len <= 0 or self._cuts_bidir_prompt(
                 req=req, cut=prefix_len + extend_len
             ):

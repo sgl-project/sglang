@@ -1162,6 +1162,32 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_logprob_start_lens = extend_logprob_start_lens
         self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
 
+        self._upload_prefill_tracking(
+            mamba_track_mask_cpu,
+            mamba_track_positions_cpu,
+            mamba_track_seqlens_cpu,
+            _pin,
+        )
+
+        self.pending_state_init = take_pending_state_init(
+            reqs, previous=self.pending_state_init
+        )
+
+        if self.model_config.is_encoder_decoder:
+            self.prepare_encoder_info_extend(input_ids, seq_lens)
+
+        # Per-request sampling state is built at each launch.
+        self.sampling_info = SamplingBatchInfo(
+            vocab_size=self.model_config.vocab_size, device=self.device
+        )
+
+    def _upload_prefill_tracking(
+        self,
+        mamba_track_mask_cpu,
+        mamba_track_positions_cpu,
+        mamba_track_seqlens_cpu,
+        _pin,
+    ):
         if get_exec().mamba.enable_mamba_extra_buffer:
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
             self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
@@ -1180,18 +1206,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_seqlens = torch.tensor(
                 mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
             ).to(self.device, non_blocking=True)
-
-        self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init
-        )
-
-        if self.model_config.is_encoder_decoder:
-            self.prepare_encoder_info_extend(input_ids, seq_lens)
-
-        # Per-request sampling state is built at each launch.
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
 
     def _mamba_radix_cache_v2_req_prepare_for_extend(
         self,
