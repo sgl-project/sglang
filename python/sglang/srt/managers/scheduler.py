@@ -594,6 +594,7 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    step_trace = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
@@ -1620,6 +1621,20 @@ class Scheduler(
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
+        if path := get_observability().engine_step_trace:
+            from sglang.srt.debug_utils.engine_step_trace import StepTrace
+
+            parallel = get_parallel()
+            if (
+                parallel.max_world_size != 1
+                or parallel.dp_size != 1
+                or not self.spec_algorithm.is_none()
+                or not self.is_generation
+            ):
+                raise ValueError(
+                    "Step tracing requires single-GPU, non-speculative generation"
+                )
+            self.step_trace = StepTrace(path)
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
         # Requests merged into a running batch, until they finish or a retract,
@@ -2443,6 +2458,8 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
+        if self.step_trace is not None:
+            self.step_trace.close()
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
@@ -3914,6 +3931,8 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if self.step_trace is not None:
+            self.step_trace.request(recv_req)
         with ExitStack() as mm_cleanup:
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
@@ -6717,6 +6736,10 @@ class Scheduler(
 
         self._maybe_report_active_ranks()
 
+        if self.step_trace is not None and ret.can_run_cuda_graph:
+            ret.trace_graph_size = self.step_trace.graph_size(
+                batch, self.tp_worker.model_runner
+            )
         ret.forward_launch = launch
         return ret
 
@@ -6900,6 +6923,8 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
+        if self.step_trace is not None:
+            self.step_trace.step(batch, result.trace_graph_size)
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.

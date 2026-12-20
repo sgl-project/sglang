@@ -262,6 +262,8 @@ class GenerationBatchResult:
     # `EAGLEWorkerV2._forward_prefill_batch` (`pp_size == 1`) or
     # `copy_pp_prefill_result_to_host` (`pp_size > 1`).
     prefill_draft_host: Optional[PrefillDraftHostRows] = None
+    # Save the bucket before an overlapping forward changes the runner's state.
+    trace_graph_size: Optional[int] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:
