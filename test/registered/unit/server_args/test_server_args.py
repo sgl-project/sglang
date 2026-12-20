@@ -6846,11 +6846,13 @@ class TestDeterministicNcclChannels(CustomTestCase):
 
         self.addCleanup(restore)
 
+    @override_platform(is_cuda=True, is_hip=False, is_xpu=False)
     def _apply(self, tp_size: int):
         args = ServerArgs(
             model_path="dummy",
             tp_size=tp_size,
             enable_deterministic_inference=True,
+            attention_backend="triton",
         )
         args._model_config = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])
