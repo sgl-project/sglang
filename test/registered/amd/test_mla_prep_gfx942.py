@@ -97,6 +97,27 @@ class TestMlaPrepGfx942(CustomTestCase):
                 )
                 self.assertTrue(torch.equal(kv, kv_ref), (b, scale))
 
+    def test_consecutive_steps(self):
+        args = list(self._inputs(64, 1.0))
+        kv_ref, kv = args[4].clone(), args[4].clone()
+        for step, b in enumerate((8, 1, 64)):
+            step_args = [a[:b] for a in args[:4]] + [
+                None,
+                (args[5][:b] + step) % 163840,
+            ]
+            step_args.append(args[6][64 - b :] if step % 2 else args[6][:b])
+            step_args[4] = kv_ref
+            q_ref, kv_ref = self._reference(*step_args)
+            q = self.M.try_mla_prep(
+                *step_args[:4],
+                kv,
+                self.rope.cos_cache,
+                self.rope.sin_cache,
+                *step_args[5:],
+            )
+            self.assertTrue(torch.equal(q.view(torch.int16), q_ref.view(torch.int16)))
+            self.assertTrue(torch.equal(kv, kv_ref), step)
+
     def test_fallback(self):
         args = list(self._inputs(4, 1.0))
         cos, sin = self.rope.cos_cache, self.rope.sin_cache
@@ -113,6 +134,13 @@ class TestMlaPrepGfx942(CustomTestCase):
             call = dict(zip(names, args))
             call[name] = value
             self.assertIsNone(self._fused(*call.values())[0], name)
+        for name in names:
+            call = dict(zip(names, args))
+            call[name] = call[name].cpu()
+            q, kv = self._fused(*call.values())
+            self.assertIsNone(q, name)
+            self.assertTrue(torch.equal(kv.cpu(), args[4].cpu()), name)
+        self.assertIsNone(self._fused(*args, cos=cos.cpu())[0])
         empty = (a[:0] for a in args[:4])
         q = self.M.try_mla_prep(*empty, args[4], cos, sin, args[5][:0], args[6][:0])
         self.assertEqual(q.shape, (0, 16, 576))

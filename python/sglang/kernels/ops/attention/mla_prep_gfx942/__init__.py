@@ -48,10 +48,12 @@ def _kernel(device):
         ):
             return None
         mod = ctypes.c_void_p()
-        check_hip(
-            hip_lib().hipModuleLoad(ctypes.byref(mod), _CO.encode()), "hipModuleLoad"
-        )
-        return HipKernel(mod, "mla_prep_gfx942")
+        with torch.cuda.device(device):
+            check_hip(
+                hip_lib().hipModuleLoad(ctypes.byref(mod), _CO.encode()),
+                "hipModuleLoad",
+            )
+            return HipKernel(mod, "mla_prep_gfx942")
     except (OSError, RuntimeError) as e:
         logger.warning("mla_prep_gfx942 disabled: %s", e)
         return None
@@ -75,8 +77,13 @@ def layer_supported(attn):
 
 def _supported(q_nope_out, q_pe, k_nope, k_pe, kv, cos, sin, positions, loc):
     bf16 = torch.bfloat16
+    dev = q_nope_out.device
     return (
-        q_nope_out.dtype == bf16
+        q_nope_out.is_cuda
+        and all(
+            t.device == dev for t in (q_pe, k_nope, k_pe, kv, cos, sin, positions, loc)
+        )
+        and q_nope_out.dtype == bf16
         and q_pe.dtype == bf16
         and k_nope.dtype == bf16
         and k_pe.dtype == bf16
