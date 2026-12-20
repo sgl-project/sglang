@@ -3,14 +3,18 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Sequence
 
 import tabulate
 
 _MAX_JOB_RETRIES = 3
+_RETRY_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
 
 
 def collect_test_items(
@@ -101,21 +105,43 @@ def parse_junit_xml_for_case_results(xml_path: str) -> dict[str, str]:
     return case_results
 
 
-def _run_pytest_attempt(cmd: list[str]) -> tuple[int, str]:
+def _server_log_chunks(lines: Iterable[bytes]) -> Iterator[bytes]:
+    # CI associates measurements with the most recent Performance Log header.
+    # Keep one request together while streaming other server output immediately.
+    block = bytearray()
+    for line in lines:
+        if block or line.startswith(b"--- Performance Log: "):
+            block.extend(line)
+            if line.startswith(b"--- End Performance Log: "):
+                yield bytes(block)
+                block.clear()
+        else:
+            yield line
+    if block:
+        yield bytes(block)
+
+
+def _run_pytest_attempt(
+    cmd: list[str], env: dict[str, str] | None = None
+) -> tuple[int, str]:
     sys.stdout.flush()
     process = subprocess.Popen(
         cmd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        bufsize=0,
+        bufsize=-1 if env else 0,
     )
     output_bytes = bytearray()
-    while True:
-        chunk = process.stdout.read(4096)
-        if not chunk:
-            break
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
+    chunks = (
+        _server_log_chunks(process.stdout)
+        if env
+        else iter(lambda: process.stdout.read(4096), b"")
+    )
+    for chunk in chunks:
+        with _LOG_LOCK:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
         output_bytes.extend(chunk)
 
     process.wait()
@@ -289,12 +315,19 @@ def _retry_budget_file() -> Path | None:
     return None
 
 
+def _remaining_retries(path: Path | None) -> int:
+    if path is None or not path.exists():
+        return _MAX_JOB_RETRIES
+    return max(0, int(path.read_text().strip()))
+
+
 def run_pytest(
     files: Sequence[str],
     filter_expr: str | None = None,
     junit_xml_path: str | None = None,
     exitfirst: bool = False,
     failure_summary: list[str] | None = None,
+    env: dict[str, str] | None = None,
     faulthandler_timeout: int | None = None,
 ) -> tuple[int, list[str], dict[str, str]]:
     if not files:
@@ -323,14 +356,11 @@ def run_pytest(
     if filter_expr:
         base_cmd.extend(["-k", filter_expr])
 
-    # each job runs its pytest groups sequentially, sometimes in separate
-    # processes (/rerun-test, LLaDA metrics check, AMD docker exec steps).
-    # Actions clears RUNNER_TEMP between jobs, and container jobs pass
-    # DIFFUSION_RETRY_DIR inside the per-job container.
-    max_retries = _MAX_JOB_RETRIES
+    # separate docker exec calls share the job's budget on disk
+    # concurrent B200 workers reserve retries under the same process lock
     retry_file = _retry_budget_file()
-    if retry_file is not None and retry_file.exists():
-        max_retries = max(0, int(retry_file.read_text().strip()))
+    with _RETRY_LOCK:
+        max_retries = _remaining_retries(retry_file)
     retry_deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")
     retry_deadline = float(retry_deadline) if retry_deadline else None
     attempt_reports = []
@@ -339,8 +369,13 @@ def run_pytest(
         cmd = list(base_cmd)
         if is_retry:
             if retry_file is not None:
-                retry_file.parent.mkdir(parents=True, exist_ok=True)
-                retry_file.write_text(str(max_retries - i))
+                with _RETRY_LOCK:
+                    remaining = _remaining_retries(retry_file)
+                    if not remaining:
+                        print("Job retry limit reached by another worker.")
+                        break
+                    retry_file.parent.mkdir(parents=True, exist_ok=True)
+                    retry_file.write_text(str(remaining - 1))
             cmd.append("--last-failed")
         cmd.extend(files)
 
@@ -351,7 +386,7 @@ def run_pytest(
         )
 
         attempt_start = time.monotonic()
-        returncode, full_output = _run_pytest_attempt(cmd)
+        returncode, full_output = _run_pytest_attempt(cmd, env)
         attempt_time = time.monotonic() - attempt_start
         retryable = returncode not in (0, 5) and _is_retryable_failure(full_output)
         attempt_reports.append(
