@@ -256,7 +256,7 @@ All six target GPUs run single-GPU (`TP=1`). Choose the checkpoint precision and
 </table>
 
 <Note>
-**Workstation and consumer VRAM envelopes (32 GB RTX 5090 and 24 GB RTX 4090):** Measured SM120 peak VRAM at 131K context on RTX PRO 6000 Blackwell is **20.4–21.3 GB** (`18.99–19.85 GiB`) for standalone `Ora-NVFP4` and **27.6 GB** (`25.73 GiB`) with `Ora-DFlash2-NVFP4` (**22.4–23.3 GB** / **29.5 GB** for `Ora-FP8` standalone / with `Ora-DFlash2-FP8`), confirming comfortable headroom inside a 32 GB RTX 5090 (especially at `--context-length 65536`). On a 24 GB RTX 4090, `Amazon-FAR/Ora-BF16` weights occupy 18.88 GB on disk and peak near 19.9 GiB even under serial loading; use `Amazon-FAR/Ora-FP8` (12.01 GB) without DFlash2.
+**Workstation and consumer VRAM envelopes (32 GB RTX 5090 and 24 GB RTX 4090):** Measured SM120 peak VRAM (`nvidia-smi` `memory.used`, including weights, vision encoder, full 131K KV pool capped with `--max-total-tokens 131072`, 24 GDN state pools, CUDA graphs, and activations) on RTX PRO 6000 Blackwell is **20.4–21.3 GB** (`18.99–19.85 GiB`) for standalone `Ora-NVFP4` and **27.6 GB** (`25.73 GiB`) with `Ora-DFlash2-NVFP4` (**22.4–23.3 GB** / **29.5 GB** for `Ora-FP8` standalone / with `Ora-DFlash2-FP8`), confirming comfortable headroom inside a 32 GB RTX 5090 (especially at `--context-length 65536`). On a 24 GB RTX 4090, `Amazon-FAR/Ora-BF16` weights occupy 18.88 GB on disk and peak near 19.9 GiB even under serial loading; use `Amazon-FAR/Ora-FP8` (12.01 GB) without DFlash2.
 </Note>
 
 ### Checkpoint auto-detection and quantization formats
@@ -529,6 +529,12 @@ Every Ora policy repository ships `action_tokenizer.pt` (101.1 MB, `FSQTokenizer
 
 - **20-D action layout:** `[left_xyz(3), left_rot6d(6), left_gripper(1), right_xyz(3), right_rot6d(6), right_gripper(1)]`, anchored to the measured end-effector pose at time `t` (`R_goal = delta_R @ R_anchor`, gripper `0 = open`, `1 = closed`).
 - **Post-processing:** The decoder applies `4 * tanh(motion / 4)`, `sigmoid` on gripper dims `9` and `19`, inverse μ-law companding (`μ = 30.0`, `clip_value = 4.0`), and quantile denormalization using `norm_stats.json`.
+- **Prerequisite:** `ora.models.tokenizers.fsq` comes from the upstream [`amazon-far/Ora`](https://github.com/amazon-far/Ora) repository rather than `sglang`. Clone it alongside your SGLang environment and expose it on `PYTHONPATH` (or install it with `pip install --no-deps -e ./Ora`) before running the example:
+
+```bash Command
+git clone https://github.com/amazon-far/Ora.git
+export PYTHONPATH="$PWD/Ora:${PYTHONPATH:-}"
+```
 
 <Accordion title="Decode Ora action tokens with action_tokenizer.pt (Python)">
 
@@ -688,7 +694,11 @@ Measured over 35 steady-state action turns and 12 reasoning turns. Published B20
 
 ### Single-robot latency and 131K-context VRAM (RTX PRO 6000 Blackwell SM120)
 
-Measured at `131,072` context length with `--attention-backend flashinfer`, `--mm-attention-backend fa4`, `--mm-feature-transport cuda_vmm`, and `--fp4-gemm-backend flashinfer_cutedsl` (NVFP4). SGLang beats Ora's published RTX PRO 6000 TensorRT-LLM reference (`135 ms` / `41 GB` FP8, `97 ms` / `30 GB` NVFP4) on both latency and peak VRAM across every precision; even unquantized `Ora-BF16` (`129.75 ms` standalone, `118.02 ms` with DFlash2) beats TRT-LLM FP8 (`135 ms`).
+Measured with `SGLANG_VIT_ENABLE_CUDA_GRAPH=1`, `SGLANG_VLM_CACHE_SIZE_MB=0`, `--attention-backend flashinfer`, `--linear-attn-prefill-backend triton`, `--linear-attn-decode-backend triton`, `--mm-attention-backend fa4`, `--mm-preprocessing-device cuda`, `--mm-feature-transport cuda_vmm`, `--mm-preprocess-cache-size-mb 0`, `--context-length 131072`, `--max-total-tokens 131072`, `--cuda-graph-max-bs-decode 16`, and `--fp4-gemm-backend flashinfer_cutedsl` (NVFP4).
+
+- **Pool sizing and VRAM accounting:** The Deployment panel's 96 GB RTX PRO 6000 recipe sets `--mem-fraction-static 0.85` without `--max-total-tokens` so SGLang can claim up to 85% of the 96 GB card (~81.6 GB) for multi-robot concurrency. To compare 131K-context memory directly against Ora's published 131K-context TensorRT-LLM benchmark (`41 GB` FP8, `30 GB` NVFP4) and size smaller 32 GB GPUs, the runs below cap the KV pool with `--max-total-tokens 131072`. Peak VRAM is `nvidia-smi --query-gpu=memory.used` during steady-state inference and includes target weights, the BF16 vision encoder, the full 131K-token full-attention KV pool, all 24 Gated DeltaNet recurrent state pools, draft weights and draft KV pools (when DFlash2 is enabled), captured CUDA graphs, and runtime activations.
+
+SGLang beats Ora's published RTX PRO 6000 TensorRT-LLM reference (`135 ms` / `41 GB` FP8, `97 ms` / `30 GB` NVFP4) on both latency and peak VRAM across every precision; even unquantized `Ora-BF16` (`129.75 ms` standalone, `118.02 ms` with DFlash2) beats TRT-LLM FP8 (`135 ms`).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>

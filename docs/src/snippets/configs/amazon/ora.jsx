@@ -206,8 +206,9 @@ export const config = {
           {
             id: "cutedsl",
             label: "CuteDSL (SM100 Blackwell)",
-            disable: { hw: ["h200", "h100", "rtx4090"] },
-            disableReason: "CuteDSL GDN kernels target Blackwell GPUs.",
+            disable: { hw: ["rtxpro6000", "rtx5090", "h200", "h100", "rtx4090"] },
+            disableReason:
+              "CuTe DSL GDN prefill uses tcgen05 and requires SM10x (B200); on SM120 (RTX PRO 6000 / RTX 5090), SM90, and SM89 it falls back to Triton.",
             flags: ["--linear-attn-prefill-backend cutedsl"],
           },
           {
