@@ -204,9 +204,13 @@ class _RowLayout:
         self.lengths = lengths
         self.positions = (lengths - 1).contiguous()
         self.seq_lens_cpu = forward_batch.seq_lens_cpu
-        self.row_to_batch = row_to_batch
+        self.row_to_batch = row_to_batch.contiguous()
         self.metadata = metadata
         self.num_rows = num_rows
+        self._ragged_offsets: Optional[torch.Tensor] = None
+        self.window_indices: dict[
+            tuple[int, int, int, bool], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
 
     @property
     def max_tokens(self) -> int:
@@ -241,14 +245,19 @@ def _row_layout(forward_batch: ForwardBatch, metadata, num_rows: int) -> _RowLay
     layout = cache.get(key)
     if layout is None:
         layout = cache[key] = _RowLayout(forward_batch, metadata, num_rows)
+    else:
+        layout.metadata = metadata
     return layout
 
 
 def _ragged_offsets(layout: "_RowLayout") -> Optional[torch.Tensor]:
     if layout.metadata.topk_transform_method != TopkTransformMethod.RAGGED:
         return None
-    offsets = layout.metadata.attn_metadata.topk_indices_offset[: layout.num_rows]
-    return offsets.to(torch.int64).contiguous()
+    offsets = layout._ragged_offsets
+    if offsets is None:
+        raw = layout.metadata.attn_metadata.topk_indices_offset[: layout.num_rows]
+        offsets = layout._ragged_offsets = raw.to(torch.int64).contiguous()
+    return offsets
 
 
 class FlashWindowIndexer(nn.Module):
@@ -267,14 +276,24 @@ class FlashWindowIndexer(nn.Module):
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         layout = _row_layout(forward_batch, metadata, num_rows)
-        return indexpool_kernels.window_indices(
-            layout.positions.contiguous(),
-            metadata.get_page_table_64(),
-            layout.row_to_batch.contiguous(),
-            _ragged_offsets(layout),
+        pages = metadata.get_page_table_64()
+        offsets = _ragged_offsets(layout)
+        # Views can share a storage address but differ in width or stride.
+        # Keep each view alive so its identity stays unique within the pass.
+        key = (self.window, self.index_topk, id(pages), offsets is not None)
+        cached = layout.window_indices.get(key)
+        if cached is not None:
+            return cached[1]
+        indices = indexpool_kernels.window_indices(
+            layout.positions,
+            pages,
+            layout.row_to_batch,
+            offsets,
             self.window,
             self.index_topk,
         )
+        layout.window_indices[key] = (pages, indices)
+        return indices
 
 
 class FlashIndexPool(nn.Module):
@@ -1593,6 +1612,7 @@ class HYV4FlashModel(nn.Module):
                 layer_hashes,
                 pending,
             )
+        forward_batch.hy4f_layouts.clear()
         hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
         return self.hc_head(hidden_states, self.norm)
 
