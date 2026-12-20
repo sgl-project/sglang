@@ -1474,6 +1474,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, frozen=True):
     watermark: Optional[WatermarkRequestConfig] = None
     choice: List[str] = []
     use_remaining_context: Optional[bool] = None
+    ignore_stop_in_reasoning: Optional[bool] = False
 
     @classmethod
     def from_json_value(cls, value: Any) -> "SamplingParams":
@@ -1545,6 +1546,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    initial_reasoning_state: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -6860,7 +6862,7 @@ def encode_FinishReason(v: FinishReason) -> Any:
     raise TypeError(f"FinishReason: unsupported value {type(v).__name__}")
 
 
-_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context",)
+_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context", "ignore_stop_in_reasoning",)
 
 
 def decode_SamplingParams(value: Any) -> SamplingParams:
@@ -6925,6 +6927,8 @@ def decode_SamplingParams(value: Any) -> SamplingParams:
             kw["choice"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
         elif key == "use_remaining_context":
             kw["use_remaining_context"] = None if x is None else _expect_bool(x, expected="a boolean")
+        elif key == "ignore_stop_in_reasoning":
+            kw["ignore_stop_in_reasoning"] = False if x is None else _expect_bool(x, expected="a boolean")
         else:
             raise _unknown_field(key, fields=_FIELDS_SamplingParams)
     return SamplingParams(**kw)
@@ -6989,6 +6993,8 @@ def encode_SamplingParams(v: SamplingParams) -> Dict[str, Any]:
         d["choice"] = list(v.choice)
     if v.use_remaining_context is not None:
         d["use_remaining_context"] = v.use_remaining_context
+    if v.ignore_stop_in_reasoning is not None:
+        d["ignore_stop_in_reasoning"] = v.ignore_stop_in_reasoning
     return d
 
 
@@ -7105,6 +7111,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "initial_reasoning_state":
+            kw["initial_reasoning_state"] = None if x is None else _expect_str(x, expected="a string")
     return GenerateRequest(**kw)
 
 
@@ -7188,6 +7196,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.initial_reasoning_state is not None:
+        d["initial_reasoning_state"] = v.initial_reasoning_state
     return d
 
 

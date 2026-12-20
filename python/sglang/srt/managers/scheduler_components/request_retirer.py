@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
 from sglang.srt.managers.utils import make_abort_req
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
-    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
@@ -118,9 +118,25 @@ class RequestRetirer:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
-        """Free a retracted request's memory without a checkpoint and reset it
-        for re-admission; return whether it can resume. Also evicts tree cache
-        for `evict_for_req_count` requests' next decode steps."""
+        """Release the row, make room for pending decode steps and report resumability."""
+        self._prepare_retraction(req)
+        action = self._prepare_resume(req=req, offload_kv=offload_kv)
+        self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
+        if action is RetractionAction.RESTART_GENERATION:
+            req.discard_unsent_output()
+        req.reset_for_retract()
+        return action is not RetractionAction.ABORT
+
+    def retract_to_abort(
+        self, req: Req, *, reason: FINISH_ABORT, evict_for_req_count: int
+    ) -> None:
+        # The caller sends the abort after filtering the batch. No backup is needed.
+        req.request_finish(reason)
+        self._prepare_retraction(req)
+        self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
+        req.reset_for_retract()
+
+    def _prepare_retraction(self, req: Req) -> None:
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.
@@ -134,22 +150,33 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
+    def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
         if req.to_finish is not None:
-            resumable = False
-        # PD decode backs the KV up to host to restore it without recompute; a caller
-        # that will rebootstrap passes offload_kv=False to skip the copy.
-        elif get_disagg().disaggregation_mode != "decode":
-            resumable = req.resumable_by_reprefill
-        elif offload_kv:
+            return RetractionAction.ABORT
+        disagg = get_disagg()
+        if disagg.disaggregation_mode != "decode":
+            action = req.reprefill_action()
+            if (
+                action is RetractionAction.RESTART_GENERATION
+                and not req.try_restore_grammar()
+            ):
+                return RetractionAction.ABORT
+            return action
+
+        # Both restore paths need the last output as the next decode input.
+        if offload_kv:
             resumable = backup_kv_cache(
                 req,
                 self.tree_cache,
                 self.tree_cache.req_to_token_pool,
                 self.tree_cache.token_to_kv_pool_allocator,
-                get_disagg().disaggregation_decode_retraction_backup,
+                disagg.disaggregation_decode_retraction_backup,
             )
         else:
             resumable = req.resumable_by_rebootstrap
+        return RetractionAction.KEEP_OUTPUT if resumable else RetractionAction.ABORT
+
+    def _release_for_retraction(self, req: Req, *, evict_for_req_count: int) -> None:
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
@@ -157,12 +184,8 @@ class RequestRetirer:
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
 
-        req.reset_for_retract()
-        return resumable
-
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
-        """Abort a retracted request that will not be requeued. Not finished in place:
-        a step launched before the retraction may still carry it and report it again."""
+        """Send the abort without finishing a row that an in-flight step still holds."""
         _leave_owner_list(req)
         record_exit(req, "abort_retracted")
         # retract kept the penalty index for the re-admission.
