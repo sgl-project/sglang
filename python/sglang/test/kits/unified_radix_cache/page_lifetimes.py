@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 from prometheus_client import CollectorRegistry, Counter, Histogram
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -214,6 +215,23 @@ class PageScenarios(UnifiedRadixCacheFixtures):
         node = self.insert(tokens)
         self.expected.adopt(0, 0)
         self.now = 3
+        planner = SchedulePlanner(
+            policy="lpm",
+            tree_cache=self.cache,
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        probe = Req(
+            rid="probe",
+            origin_input_text="",
+            origin_input_ids=array("q", tokens + [1010]),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        planner.calc_priority([probe])
+        self.assertEqual(probe.prefix_len, 4)
+        self.check()
+        self.now = 4
         req = self.request("first", tokens)
         self.assertEqual(req.prefix_len, 4)
         delay = SimpleNamespace(negotiate_should_allow_prefill=lambda **kwargs: False)
