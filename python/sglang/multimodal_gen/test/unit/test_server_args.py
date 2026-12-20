@@ -569,6 +569,10 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                 return_value=80,
             ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                return_value=80,
+            ),
         ):
             args, unknown_args = parser.parse_known_args(argv)
             server_args = ServerArgs.from_cli_args(args, unknown_args)
@@ -1012,6 +1016,10 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                     ),
                     patch(
                         "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+                        return_value=80,
+                    ),
+                    patch(
+                        "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
                         return_value=80,
                     ),
                 ):
@@ -1634,6 +1642,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                 side_effect=get_available_gpu_memory,
             ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                side_effect=get_available_gpu_memory,
+            ),
         ):
             return ServerArgs.from_dict({"model_path": "/fake", **(kwargs or {})})
 
@@ -1662,6 +1674,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+                return_value=memory_gb,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
                 return_value=memory_gb,
             ),
         ):
@@ -2576,13 +2592,17 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         def sizer_call(pipeline_config, **kwargs):
             sizer = Mock(return_value=None)
-            self._from_dict_with_pipeline_config(
-                pipeline_config,
-                memory_gb=288,
-                available_memory_gb=280,
-                checkpoint_sizes=sizer,
-                kwargs={"performance_mode": "auto", **kwargs},
-            )
+            # Sizing does not depend on which attention kernels this host has.
+            with patch(
+                "sglang.multimodal_gen.runtime.layers.attention.selector.get_attn_backend"
+            ):
+                self._from_dict_with_pipeline_config(
+                    pipeline_config,
+                    memory_gb=288,
+                    available_memory_gb=280,
+                    checkpoint_sizes=sizer,
+                    kwargs={"performance_mode": "auto", **kwargs},
+                )
             return sizer.call_args.kwargs
 
         h3 = "MiniMaxAI/MiniMax-H3"
@@ -4260,6 +4280,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                 return_value=80,
             ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                return_value=80,
+            ),
         ):
             args, unknown_args = parser.parse_known_args(argv)
             server_args = ServerArgs.from_cli_args(args, unknown_args)
@@ -5003,6 +5027,37 @@ class TestNcclNvlsArgs(unittest.TestCase):
         self.assertFalse(disabled_args.enable_nccl_nvls)
 
 
+class TestAutoResidencyOverlay(_CudaPlatformTestCase):
+    def _args(self) -> ServerArgs:
+        return _from_dict_without_model_resolution(
+            {"model_path": "test/model", "vae_cpu_offload": True}
+        )
+
+    def test_overlay_overrides_and_clears_without_touching_configured_mode(self):
+        args = self._args()
+        self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
+
+        args.set_auto_residency_mode("vae", RESIDENT)
+        self.assertEqual(args.residency_mode("vae"), RESIDENT)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
+        args.clear_auto_residency_mode("vae")
+        self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
+        with self.assertRaises(ValueError):
+            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+
+    def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
+        args = self._args()
+        args.set_auto_residency_mode("transformer", LAYERWISE_OFFLOAD)
+        args.require_component_resident("transformer", feature_name="fp8")
+        args.require_component_resident("transformer", feature_name="lora")
+
+        self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(args.component_residency_requirement("transformer"), "fp8")
+        with self.assertRaisesRegex(ValueError, "fp8 requires it resident"):
+            args.set_auto_residency_mode("transformer", COMPONENT_OFFLOAD)
+
+
 class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
     def _args(self) -> ServerArgs:
         args = ServerArgs.__new__(ServerArgs)
@@ -5019,7 +5074,7 @@ class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
         args.use_fsdp_inference = False
         args.tp_size = 1
         args._explicit_arg_names = set()
-        args._required_resident_components = set()
+        args._required_resident_components = {}
         args._component_layerwise_capabilities = {}
         return args
 

@@ -70,6 +70,12 @@ class Observability(msgspec.Struct):
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
+    metrics_server_port: A[
+        Optional[int],
+        "Dedicated HTTP port for serving Prometheus /metrics. When set (with "
+        "--enable-metrics), /metrics is served only on this port and not on the "
+        "main API port. Unset by default (serves /metrics on --port).",
+    ] = None
     enable_mfu_metrics: A[
         bool,
         "Enable estimated MFU-related prometheus metrics.",
