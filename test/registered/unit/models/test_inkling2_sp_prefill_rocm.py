@@ -66,14 +66,14 @@ def _run(rank, world, port):
 
 
 def _check(rank, world):
+    from sglang.kernels.ops.mamba.inkling_sconv_triton import (
+        HIS_PREFIX,
+        fused_extend_sconv_metadata,
+    )
     from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.models.inkling_common import inkling2_sp_hip as sp_hip
     from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
-    from sglang.srt.models.inkling_common.kernels.sconv import (
-        HIS_PREFIX,
-        fused_extend_sconv_metadata,
-    )
     from sglang.srt.models.inkling_common.sconv import SconvType
 
     dev = torch.device("cuda", rank)
