@@ -3069,6 +3069,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
+                # Overlap small verification stats with sparse attention after Q/K projection.
+                mhc.run_deferred_attn_stats_fork()
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
