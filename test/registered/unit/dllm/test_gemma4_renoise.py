@@ -12,6 +12,7 @@ from sglang.srt.dllm.algorithm.gemma4_renoise import (
     _shard_statistics,
 )
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.overlap import needs_batch_result, run_overlap
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -288,6 +289,114 @@ class TestGemma4Renoise(unittest.TestCase):
         runner.model.get_input_embeddings = lambda: runner.embedding
         algorithm.prepare_inputs(runner, batch, states)
         return states
+
+    def test_overlap_preserves_renoise_state_across_reorder_and_early_exit(self):
+        # Row a runs once, row b joins it, then a finishes one step before b.
+        for confidence, steps in [(1.0, 2), (0.0, 4)]:
+            config = _config(
+                fdfo=True, max_denoising_steps=4, confidence_threshold=confidence
+            )
+            ref, opt = Gemma4Renoise(config), Gemma4Renoise(config)
+            serial, async_runner = _FakeRunner(), _FakeRunner()
+            reqs = {
+                rid: SimpleNamespace(
+                    dllm_block=None,
+                    get_extend_ids=lambda: [0] * 3,
+                    inflight_steps=1,
+                    finished=lambda: False,
+                )
+                for rid in ("a", "b")
+            }
+            carried = {}
+            for i in range(steps + 1):
+                ids = ["a"] if i == 0 else ["b"] if i == steps else ["b", "a"]
+                batch = SimpleNamespace(reqs=[reqs[r] for r in ids], dllm_config=config)
+                _, outputs, lengths, state, _ = ref.run(
+                    serial, _batch(ids, 3), [carried.get(r) for r in ids]
+                )
+                with (
+                    patch.object(
+                        torch.Tensor, "tolist", side_effect=AssertionError("early D2H")
+                    ),
+                    patch.object(
+                        torch.Tensor, "item", side_effect=AssertionError("early scalar")
+                    ),
+                ):
+                    result = run_overlap(opt, async_runner, _batch(ids, 3), batch)
+                self.assertEqual(
+                    result.dllm_block_done.tolist(), [n > 0 for n in lengths]
+                )
+                self.assertEqual(needs_batch_result(batch), any(lengths))
+                for j, rid in enumerate(ids):
+                    block = reqs[rid].dllm_block
+                    self.assertEqual(block.can_launch(reqs[rid]), not lengths[j])
+                    if lengths[j]:
+                        self.assertEqual(result.next_token_ids[j].tolist(), outputs[j])
+                        self.assertTrue(block.consume(reqs[rid], outputs[j], True))
+                        self.assertIsNone(block.canvas)
+                    else:
+                        self.assertEqual(block.canvas["step"], state[j]["step"])
+                        for name in (
+                            "current",
+                            "argmax",
+                            "history",
+                            "self_conditioning",
+                        ):
+                            torch.testing.assert_close(
+                                block.canvas[name], state[j][name], rtol=0, atol=0
+                            )
+                        torch.testing.assert_close(
+                            block.canvas["generator"].get_state(),
+                            state[j]["generator"].get_state(),
+                        )
+                        carried[rid] = state[j]
+                torch.testing.assert_close(
+                    serial.records[-1], async_runner.records[-1], rtol=0, atol=0
+                )
+
+    def test_overlap_uses_owner_results_after_small_batch_gather(self):
+        # Rank 1 has full logits but rank 0 owns the only remaining canvas.
+        alg = Gemma4Renoise(_config(fdfo=True, max_denoising_steps=2))
+        runner = _FakeRunner()
+        runner.model.logits_processor = SimpleNamespace(shard_renoise_rows=True)
+        req = SimpleNamespace(dllm_block=None, get_extend_ids=lambda: [0] * 3)
+        batch = SimpleNamespace(reqs=[req])
+        group = SimpleNamespace(world_size=2, rank_in_group=1)
+        module = "sglang.srt.dllm.algorithm.gemma4_renoise"
+        argmax = torch.tensor([[1, 3, 2]])
+        sampled = torch.tensor([[2, 1, 1]])
+        entropy = torch.zeros(1)
+        with (
+            patch(
+                f"{module}.get_parallel", return_value=SimpleNamespace(tp_group=group)
+            ),
+            patch(
+                f"{module}.tensor_model_parallel_all_reduce",
+                side_effect=[entropy, argmax, sampled, entropy, argmax],
+            ),
+            patch(
+                f"{module}._sample_denoiser", side_effect=AssertionError("not owner")
+            ),
+        ):
+            first = alg.run_overlap(runner, _batch(["a"], 3), batch)
+            self.assertEqual(first.dllm_block_done.tolist(), [False])
+            last = alg.run_overlap(runner, _batch(["a"], 3), batch)
+        torch.testing.assert_close(runner.records[-1]["input_ids"], sampled.flatten())
+        self.assertEqual(last.dllm_block_done.tolist(), [True])
+        torch.testing.assert_close(last.next_token_ids, argmax)
+
+    def test_overlap_never_queues_past_first_step_stop(self):
+        for kwargs in (
+            dict(max_denoising_steps=1),
+            dict(stability_threshold=0, confidence_threshold=1.0),
+        ):
+            alg = Gemma4Renoise(_config(fdfo=True, **kwargs))
+            req = SimpleNamespace(dllm_block=None, get_extend_ids=lambda: [0] * 3)
+            result = alg.run_overlap(
+                _FakeRunner(), _batch(["a"], 3), SimpleNamespace(reqs=[req])
+            )
+            self.assertTrue(req.dllm_block.may_finish)
+            self.assertEqual(result.dllm_block_done.tolist(), [True])
 
     def test_sampling_matches_multinomial_and_advances_request_rng(self):
         probabilities = torch.randn(64, 128).softmax(dim=-1)

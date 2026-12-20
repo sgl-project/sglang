@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.dllm.algorithm.base import DllmAlgorithm, DllmRunOutput
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.overlap import DllmBlock
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -22,6 +23,8 @@ from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.server_args import ServerArgs
 
 
@@ -172,9 +175,21 @@ class _CanvasExchange:
         return tensor_model_parallel_all_reduce(out)
 
 
+class _RenoiseBlock(DllmBlock):
+    """A request owns its canvas until the final argmax IDs commit."""
+
+    canvas: Optional[dict[str, Any]] = None
+
+    def consume(self, req: Req, tokens: list[int], done: bool) -> bool:
+        if not done or not super().consume(req, tokens, done):
+            return False
+        self.canvas = None
+        return True
+
+
 class Gemma4Renoise(DllmAlgorithm):
-    supported_architectures = ("DiffusionGemmaForBlockDiffusion",)
     requires_separate_context_encoding = True
+    supported_architectures = ("DiffusionGemmaForBlockDiffusion",)
     required_attention_backend = "triton"
     reuse_forward_metadata = True
     supported_attention_backends = ("triton", "fa4")
@@ -336,12 +351,68 @@ class Gemma4Renoise(DllmAlgorithm):
             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
             return out.logits_output, [], None, None, out.can_run_graph
 
+        self._bind_model(model_runner)
+        return super().run(model_runner, forward_batch, algo_states)
+
+    def _bind_model(self, model_runner: ModelRunner) -> None:
         self.vocab_size = model_runner.model_config.hf_config.text_config.vocab_size
         self.embed_tokens = model_runner.model.get_input_embeddings()
         processor = getattr(model_runner.model, "logits_processor", None)
         self.softcap = getattr(processor, "final_logit_softcapping", None)
-        self.shard_rows = getattr(processor, "shard_renoise_rows", False)
-        return super().run(model_runner, forward_batch, algo_states)
+        self.shard_rows = getattr(processor, "shard_renoise_rows", False) is True
+
+    def run_overlap(
+        self,
+        model_runner: ModelRunner,
+        forward_batch: ForwardBatch,
+        batch: ScheduleBatch,
+    ) -> GenerationBatchResult:
+        """Keep the noisy canvas with its request until its argmax can commit."""
+        from sglang.srt.managers.utils import GenerationBatchResult
+
+        if not forward_batch.forward_mode.is_dllm_extend():
+            # A causal context pass only populates KV for the next canvas.
+            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            for req in batch.reqs:
+                req.dllm_block = DllmBlock(done=True)
+            return GenerationBatchResult(
+                logits_output=out.logits_output,
+                next_token_ids=forward_batch.input_ids.new_empty(0),
+                dllm_blocks=(),
+                can_run_cuda_graph=out.can_run_graph,
+            )
+
+        self._bind_model(model_runner)
+        blocks = []
+        states = []
+        for i, req in enumerate(batch.reqs):
+            block = req.dllm_block
+            if block is None:
+                req.dllm_incomplete_ids = req.get_extend_ids()
+                req.dllm_block = block = _RenoiseBlock(
+                    canvas=self._new_state(forward_batch, i)
+                )
+            state = block.canvas
+            # The proof is valid for this input only. Re-evaluate it every step.
+            block.may_finish = state["step"] <= 1 or (
+                self.confidence_threshold > 0
+                and len(state["history"]) >= self.stability_threshold
+            )
+            blocks.append(block)
+            states.append(state)
+        self.prepare_inputs(model_runner, forward_batch, states)
+        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+        done, tokens, ready = self._denoise(
+            forward_batch, out.logits_output.full_logits, states, overlap=True
+        )
+        return GenerationBatchResult(
+            logits_output=out.logits_output,
+            next_token_ids=tokens,
+            dllm_blocks=tuple(blocks),
+            dllm_block_done=done,
+            dllm_output_ready=ready,
+            can_run_cuda_graph=out.can_run_graph,
+        )
 
     def _block_start_list(self, forward_batch: ForwardBatch) -> List[int]:
         return [0] * forward_batch.batch_size
@@ -363,29 +434,29 @@ class Gemma4Renoise(DllmAlgorithm):
         )
 
     def init_step_state(self, forward_batch: ForwardBatch) -> List[Any]:
+        return [
+            self._new_state(forward_batch, i) for i in range(forward_batch.batch_size)
+        ]
+
+    def _new_state(self, forward_batch: ForwardBatch, index: int) -> dict[str, Any]:
         device = forward_batch.input_ids.device
-        states = []
-        for index in range(forward_batch.batch_size):
-            generator = torch.Generator(device=device)
-            generator.manual_seed(self._request_seed(forward_batch, index))
-            current = torch.randint(
-                self.vocab_size,
-                (self.block_size,),
-                device=device,
-                generator=generator,
-            )
-            states.append(
-                {
-                    "step": self.max_denoising_steps,
-                    "current": current,
-                    "argmax": current,
-                    "history": [],
-                    "self_conditioning": None,
-                    "generator": generator,
-                    "finished": False,
-                }
-            )
-        return states
+        generator = torch.Generator(device=device)
+        generator.manual_seed(self._request_seed(forward_batch, index))
+        current = torch.randint(
+            self.vocab_size,
+            (self.block_size,),
+            device=device,
+            generator=generator,
+        )
+        return {
+            "step": self.max_denoising_steps,
+            "current": current,
+            "argmax": current,
+            "history": [],
+            "self_conditioning": None,
+            "generator": generator,
+            "finished": False,
+        }
 
     @torch.no_grad()
     def prepare_inputs(
@@ -505,6 +576,110 @@ class Gemma4Renoise(DllmAlgorithm):
             ),
         )
 
+    def step(
+        self,
+        forward_batch: ForwardBatch,
+        full_logits: torch.Tensor,
+        states: List[Any],
+    ) -> List[bool]:
+        if all(state["finished"] for state in states):
+            self._write_input_ids(forward_batch, states)
+            return [True] * len(states)
+
+        return self._denoise(forward_batch, full_logits, states, overlap=False)
+
+    def _denoise(self, forward_batch, logits, states, *, overlap):
+        logits = logits.view(len(states), self.block_size, -1)
+        layout = (
+            _CanvasExchange(states, get_parallel().tp_group)
+            if self.shard_rows
+            else None
+        )
+        partitioned = layout is not None and logits.shape[-1] != self.vocab_size
+        local_states = states
+        if partitioned:
+            logits = layout.gather_logits(logits, self.softcap)
+            local_states = [states[i] for i in layout.rows]
+        probabilities, token_entropies, argmax_tokens, soft_probabilities = (
+            self._statistics(logits, local_states, len(states))
+        )
+        mean_entropy = token_entropies.mean(dim=-1)
+        if layout is not None:
+            # Keep one authority for each stop decision even after a gather.
+            # A divergent stop would desynchronize subsequent collectives.
+            mean_entropy = layout.replicate(mean_entropy, partitioned=partitioned)
+            argmax_tokens = layout.replicate(argmax_tokens, partitioned=partitioned)
+        confident = mean_entropy < self.confidence_threshold
+        finished = []
+        active = []
+        for index, state in enumerate(states):
+            if state["finished"]:
+                continue
+            active.append(index)
+            argmax = argmax_tokens[index]
+            history = state["history"]
+            if self.stability_threshold == 0:
+                stable = torch.ones((), dtype=torch.bool, device=logits.device)
+            elif len(history) == self.stability_threshold:
+                previous = history[0] if len(history) == 1 else torch.stack(history)
+                stable = (previous == argmax).all()
+            else:
+                stable = torch.zeros((), dtype=torch.bool, device=logits.device)
+            history.append(argmax)
+            if len(history) > self.stability_threshold:
+                history.pop(0)
+            state["step"] -= 1
+            state["argmax"] = argmax
+            finished.append((stable & confident[index]) | (state["step"] == 0))
+
+        # Only argmax IDs can commit. Read them and the stop bits on the
+        # copy stream while the forward stream builds the next noisy canvas.
+        ready = None
+        if overlap:
+            done_device = torch.stack(finished)
+            if logits.is_cuda:
+                ready = torch.cuda.Event()
+                ready.record()
+            # All ranks enqueue the same collectives, even for rows that may
+            # finish. A later host decision only controls the next admission.
+            needs_signal = any(row["step"] > 0 for row in states)
+            if not needs_signal:
+                return done_device, argmax_tokens, ready
+
+        self._sample_canvas(
+            states, token_entropies, probabilities, layout, partitioned=partitioned
+        )
+        if not overlap:
+            done = [state["finished"] for state in states]
+            for index, value in zip(active, torch.stack(finished).tolist()):
+                states[index]["finished"] = value
+                done[index] = value
+            needs_signal = not all(done)
+
+        soft_embeds = None
+        if needs_signal:
+            if partitioned:
+                soft_probabilities = layout.scatter_probs(
+                    probabilities, self.embed_tokens.weight.dtype
+                )
+            soft = (
+                soft_probabilities if soft_probabilities is not None else probabilities
+            )
+            soft_embeds = self._soft_embeddings(soft.flatten(0, 1)).view(
+                len(states), self.block_size, -1
+            )
+        for index in active:
+            state = states[index]
+            if state["finished"]:
+                state["current"] = state["argmax"]
+                state["self_conditioning"] = None
+            elif soft_embeds is not None:
+                state["self_conditioning"] = soft_embeds[index]
+        if overlap:
+            return done_device, argmax_tokens, ready
+        self._write_input_ids(forward_batch, states)
+        return done
+
     def _sample_canvas(
         self, states, token_entropies, probabilities, layout=None, *, partitioned=False
     ):
@@ -543,91 +718,6 @@ class Gemma4Renoise(DllmAlgorithm):
                 # Finished rows skipped sampling and have only zeros in ids.
                 if not state["finished"]:
                     state["current"] = row
-
-    def step(
-        self,
-        forward_batch: ForwardBatch,
-        full_logits: torch.Tensor,
-        states: List[Any],
-    ) -> List[bool]:
-        if all(state["finished"] for state in states):
-            self._write_input_ids(forward_batch, states)
-            return [True] * len(states)
-
-        logits = full_logits.view(len(states), self.block_size, -1)
-        layout = (
-            _CanvasExchange(states, get_parallel().tp_group)
-            if self.shard_rows
-            else None
-        )
-        partitioned = layout is not None and logits.shape[-1] != self.vocab_size
-        local_states = states
-        if partitioned:
-            logits = layout.gather_logits(logits, self.softcap)
-            local_states = [states[i] for i in layout.rows]
-        probabilities, token_entropies, argmax_tokens, soft_probabilities = (
-            self._statistics(logits, local_states, len(states))
-        )
-        self._sample_canvas(
-            states, token_entropies, probabilities, layout, partitioned=partitioned
-        )
-        mean_entropy = token_entropies.mean(dim=-1)
-        if layout is not None:
-            # Keep one authority for each stop decision even after a gather.
-            # A divergent stop would desynchronize subsequent collectives.
-            mean_entropy = layout.replicate(mean_entropy, partitioned=partitioned)
-            argmax_tokens = layout.replicate(argmax_tokens, partitioned=partitioned)
-        confident = mean_entropy < self.confidence_threshold
-        finished = []
-        active = []
-        for index, state in enumerate(states):
-            if state["finished"]:
-                continue
-            active.append(index)
-            argmax = argmax_tokens[index]
-            history = state["history"]
-            if self.stability_threshold == 0:
-                stable = torch.ones((), dtype=torch.bool, device=logits.device)
-            elif len(history) == self.stability_threshold:
-                previous = history[0] if len(history) == 1 else torch.stack(history)
-                stable = (previous == argmax).all()
-            else:
-                stable = torch.zeros((), dtype=torch.bool, device=logits.device)
-            history.append(argmax)
-            if len(history) > self.stability_threshold:
-                history.pop(0)
-            state["step"] -= 1
-            state["argmax"] = argmax
-            finished.append((stable & confident[index]) | (state["step"] == 0))
-
-        # One device-to-host synchronization for the whole batch. In particular,
-        # stability checks must not call torch.equal once per request/history.
-        done = [state["finished"] for state in states]
-        for index, value in zip(active, torch.stack(finished).tolist()):
-            states[index]["finished"] = value
-            done[index] = value
-
-        soft_embeds = None
-        if not all(done):
-            if partitioned:
-                soft_probabilities = layout.scatter_probs(
-                    probabilities, self.embed_tokens.weight.dtype
-                )
-            soft = (
-                soft_probabilities if soft_probabilities is not None else probabilities
-            )
-            soft_embeds = self._soft_embeddings(soft.flatten(0, 1)).view(
-                len(states), self.block_size, -1
-            )
-        for index in active:
-            state = states[index]
-            if state["finished"]:
-                state["current"] = state["argmax"]
-                state["self_conditioning"] = None
-            else:
-                state["self_conditioning"] = soft_embeds[index]
-        self._write_input_ids(forward_batch, states)
-        return done
 
 
 Algorithm = Gemma4Renoise
