@@ -99,7 +99,7 @@ tests belong in `test/registered/unit/kernels/`.
 When moving an operator, update its callers, lazy `KernelSpec` targets and op
 ids, tests, benchmark imports, and tuning-data paths together. Preserve CI
 stage/runner registrations and test cases when splitting files. See the
-[kernel organization skill](../../../.claude/skills/kernel-organization/SKILL.md)
+[kernel organization skill](../../../.agents/skills/kernel-organization/SKILL.md)
 for the review checklist.
 
 ## Agent-generated kernel backends: `kda_kernels/` and `cake_kernels/`
@@ -214,9 +214,18 @@ backend, and every backend is described by a `KernelSpec` in the registry so
 alternatives can be inventoried and compared:
 
 - `register_kernel(KernelSpec(...))` records metadata only — an operator id
-  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). No
-  `torch` or kernel backend is imported, and no JIT compilation is triggered,
-  until a kernel is actually called.
+  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). Registration
+  does not resolve the target or trigger a JIT build.
+- Import `register_op` from `sglang.kernels.registry` for group-local
+  functions. Calling `register_op("group.name", backend)`
+  constructs the target `sglang.kernels.ops.group.name:name`. Pass
+  `module="submodule"` when the file and function names differ. Pass
+  `target="package.module:attr"` for aliases, bound methods and external targets.
+  Import `spec` from `sglang.kernels` for shared capability sets, e.g.
+  `register_op("group.name", KernelBackend.JIT, spec.CUDA_ONLY)`.
+- For a fused class or instance with a native reference and CUDA variants,
+  `register_cuda_fused_op` in `sglang.kernels.fused_op` takes the op id, the
+  class or instance target, and the CUDA backends in registration order.
 - `select_kernel(op, backend=None)` resolves an op to its fixed call path.
   There is **no** priority ranking or heuristic auto-selection: an op with a
   single backend resolves to it; an op with several backends must be resolved
@@ -249,7 +258,7 @@ with interchangeable implementations along **two independent dimensions**:
     `torch.compile(forward_native)`.
   - `forward_triton` / `forward_jit` / `forward_aot` / `forward_cute_dsl` /
     `forward_helion` / `forward_tlx` / `forward_kda` / `forward_cake` / `forward_plugin` /
-    `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` /
+    `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` / `forward_halops` /
     `forward_torch_npu` — opt-in overrides. A backend is *available* iff its
     method is overridden; it joins **auto-selection** only when also declared
     in `capabilities` (device support is metadata, not guesswork).

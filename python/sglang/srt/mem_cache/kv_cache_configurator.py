@@ -14,6 +14,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_wid
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
+from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
@@ -40,6 +41,7 @@ from sglang.srt.configs.model_config import (
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
@@ -147,13 +149,28 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
-def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
+def _should_elide_dsa_index_k(
+    *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
+) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Ascend PD slices the KV list positionally (index-K rides in it, not in
-    # StateType.DSA), so a compact layout would mis-slice PP>1 against PP=1.
-    if _is_npu and get_disagg().disaggregation_mode != "null":
-        return False
+    # Both PD peers use the same owners even when only decode enables offload.
+    if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        parallel = get_parallel()
+        # Mooncake pairs each stage's packed KV, index keys and scales by global layer ID.
+        if parallel.pp_size != 1 and not (
+            disagg.disaggregation_mode == "prefill"
+            and disagg.disaggregation_transfer_backend == "mooncake"
+        ):
+            return False
+        if not (
+            kv_cache_dtype == torch.float8_e4m3fn
+            and is_npu_arch35()
+            and parallel.attn_dcp_size == 1
+        ):
+            return False
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
@@ -167,14 +184,17 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse, MLA host backup, and PD transfer copy every latent layer, so
-    # they keep the consumers' latent buffers even where index keys are elided.
+    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
     memory_config = get_memory()
+    disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
-        and not memory_config.enable_hierarchical_cache
-        and get_disagg().disaggregation_mode == "null"
+        and memory_config.hicache_storage_key_scheme != "unified"
+        and (
+            disagg.disaggregation_mode == "null"
+            or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
+        )
     )
 
 
@@ -210,6 +230,10 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
 
 
 _is_hip = is_hip()
+# Window bands discard older slots; only these backends honor window_left.
+_WINDOW_DRAFT_BACKENDS = ("trtllm_mha", "fa4")
+# Block-scaled KV dtypes stay on the full band.
+_PLAIN_KV_DTYPES = ("auto", "bf16", "bfloat16", "fp8_e4m3", "fp8_e5m2")
 
 
 def _get_dsv4_compress_state_dtypes() -> tuple[torch.dtype, torch.dtype]:
@@ -1009,6 +1033,13 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+        if self.post_capture_kv_active and not token_to_kv_pool.post_capture_active:
+            # The fraction was chosen for post-capture sizing; a pool that
+            # allocates its whole size now would exhaust the device before capture.
+            raise ValueError(
+                "Post-capture KV sizing is planned, but the "
+                f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
+            )
 
         budget = self.sparse_kv_budget_plan
         if budget is not None and not self.is_draft_worker:
@@ -1091,7 +1122,7 @@ class KVCacheConfigurator:
                 "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
                 "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
-                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
         return _InitializedPools(
             req_to_token_pool=req_to_token_pool,
@@ -1112,13 +1143,15 @@ class KVCacheConfigurator:
                 "The unified target storage plan must declare the draft payload "
                 "before the draft runner binds its KV views."
             )
+        from sglang.srt.mem_cache.kv.decl import StateGeometry
+
         # The draft's resolved dtype must match its region, which can differ
         # from the target's rows. Compare logical KV dtypes, not their storage:
         # every fp8 flavor is stored as uint8.
-        for host in placement.hosts():
-            if placement.host_kind(host).family != "dense":
+        for part in placement.parts.values():
+            if isinstance(part.geometry, StateGeometry):
                 continue
-            region_kv_dtype = placement.region(host).resolved_kv_dtype()
+            region_kv_dtype = part.geometry.kv_cache_dtype
             if self.kv_cache_dtype != region_kv_dtype:
                 raise ValueError(
                     f"Fused draft KV: the draft resolved its KV cache dtype to "
@@ -1439,28 +1472,21 @@ class KVCacheConfigurator:
             swa_v_head_dim=mc.swa_v_head_dim,
         )
 
-    def _unified_host_names(self) -> tuple:
-        """The sub-pools this runner's unified plan holds, by name, owner first."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
+    def _placement_context(self):
+        """What the fused-draft placement reads of this runner's unified plan:
+        the lifetimes its layers declare, which name the plan's sub-pools."""
+        from sglang.srt.mem_cache.kv.decl import target_lifetimes
+        from sglang.srt.mem_cache.layout.fused_draft import PlacementContext
 
-        return sub_pool_names(self._kv_layer_decls())
+        return PlacementContext(
+            target_lifetimes=target_lifetimes(self._kv_layer_decls()),
+            dcp_size=get_parallel().attn_dcp_size,
+        )
 
     def _unified_target_windows(self) -> tuple:
         """The windows this runner's layers declare, as the plan names its
         window sub-pools by them."""
-        from sglang.srt.mem_cache.kv.decl import WindowLifetime
-
-        return tuple(
-            sorted(
-                {
-                    part.lifetime.window
-                    for decl in self._kv_layer_decls()
-                    for part in decl.parts
-                    if isinstance(part.lifetime, WindowLifetime)
-                },
-                key=lambda window: WindowLifetime(window=window).retention(),
-            )
-        )
+        return self._placement_context().target_windows
 
     @staticmethod
     def _draft_sliding_layer_window(draft_model_config):
@@ -1478,19 +1504,133 @@ class KVCacheConfigurator:
         model_cls, _ = get_model_architecture(draft_model_config)
         return resolve_sliding_layer_window_size(model_cls, draft_model_config)
 
+    def _all_window_dflash_miss(self, draft_model_config, *, draft_backend):
+        from sglang.srt.mem_cache.layout.fused_draft import WindowMiss
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        mc = draft_model_config
+        spec = get_spec()
+        parallel = get_parallel()
+        if not get_platform().is_cuda:
+            return WindowMiss(reason="window placement needs CUDA")
+        if not self.spec_algorithm.is_dflash():
+            return WindowMiss(reason="window placement needs DFLASH")
+        if not self._unified_window_and_state()[0]:
+            return WindowMiss(reason="the target has no sliding-window sub-pool")
+        if self.is_hybrid_swa_compress:
+            return WindowMiss(
+                reason="window placement does not support a compressed hybrid-SWA "
+                "target"
+            )
+        if self.use_mla_backend or mc.attention_arch == AttentionArch.MLA:
+            return WindowMiss(reason="window placement does not support MLA")
+        if mc.disable_hybrid_swa_memory:
+            return WindowMiss(reason="hybrid SWA memory is disabled")
+        if spec.speculative_draft_window_size is not None:
+            return WindowMiss(
+                reason="--speculative-draft-window-size="
+                f"{spec.speculative_draft_window_size} is set"
+            )
+        if get_model().kv_cache_dtype not in _PLAIN_KV_DTYPES:
+            return WindowMiss(
+                reason=f"--kv-cache-dtype={get_model().kv_cache_dtype} is not one "
+                f"of {list(_PLAIN_KV_DTYPES)}"
+            )
+        if spec.speculative_draft_kv_cache_dtype not in (None, *_PLAIN_KV_DTYPES):
+            return WindowMiss(
+                reason="--speculative-draft-kv-cache-dtype="
+                f"{spec.speculative_draft_kv_cache_dtype} is not one of "
+                f"{list(_PLAIN_KV_DTYPES)}"
+            )
+        if parallel.attn_dp_enabled:
+            return WindowMiss(reason="attention DP is enabled")
+        if parallel.attn_cp_size != 1:
+            return WindowMiss(reason=f"attention CP size is {parallel.attn_cp_size}")
+        if parallel.attn_dcp_size != 1:
+            return WindowMiss(reason=f"attention DCP size is {parallel.attn_dcp_size}")
+        if draft_backend not in _WINDOW_DRAFT_BACKENDS:
+            return WindowMiss(
+                reason=f"the draft attention backend {draft_backend!r} is not one "
+                f"of {list(_WINDOW_DRAFT_BACKENDS)}"
+            )
+        # DFlashAttention sizes K/V from the regular geometry; a window band
+        # sizes its rows from the swa_* one.
+        if mc.get_swa_num_kv_heads(1) != mc.get_num_kv_heads(1) or (
+            mc.swa_head_dim,
+            mc.swa_v_head_dim,
+        ) != (mc.head_dim, mc.v_head_dim):
+            return WindowMiss(
+                reason="the draft's sliding-window KV geometry differs from its "
+                "regular one"
+            )
+        layer_types = get_dflash_layer_types(mc.hf_config)
+        if layer_types is None:
+            return WindowMiss(
+                reason="the draft declares no layer_types", fixable_by_draft=True
+            )
+        if not len(layer_types) == mc.num_hidden_layers > 0:
+            return WindowMiss(
+                reason=f"the draft declares {len(layer_types)} layer types for "
+                f"{mc.num_hidden_layers} layers",
+                fixable_by_draft=True,
+            )
+        if not all(kind == "sliding_attention" for kind in layer_types):
+            return WindowMiss(
+                reason="not every draft layer declares sliding_attention",
+                fixable_by_draft=True,
+            )
+        return None
+
+    def _draft_window_layers(self, draft_model_config, *, draft_backend) -> tuple:
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            WindowMiss,
+            draft_swa_layer_ids,
+        )
+
+        swa_ids = draft_swa_layer_ids(draft_model_config)
+        if swa_ids:
+            return (
+                swa_ids,
+                self._draft_sliding_layer_window(draft_model_config),
+                None,
+            )
+        miss = self._all_window_dflash_miss(
+            draft_model_config, draft_backend=draft_backend
+        )
+        if miss is not None:
+            return (), None, miss
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            resolve_sliding_layer_window_size,
+        )
+        from sglang.srt.model_loader.utils import get_model_architecture
+
+        model_cls, _ = get_model_architecture(draft_model_config)
+        window = resolve_sliding_layer_window_size(model_cls, draft_model_config)
+        # sliding_window 1 resolves to window_left 0, which no window band holds.
+        if window is None or window <= 0:
+            return (
+                (),
+                None,
+                WindowMiss(
+                    reason=f"the draft's sliding window resolves to {window}",
+                    fixable_by_draft=True,
+                ),
+            )
+        return tuple(range(draft_model_config.num_hidden_layers)), window, None
+
     def _fused_draft_decision(self):
         """Place each draft kind by lifetime and price its own row geometry.
 
         An empty decision means this worker has no target-owned draft storage.
         Invalid declarations are reported before the unified arena is built.
         """
-        from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
             FusedDraftDecision,
-            PlacementContext,
             draft_kv_profile,
             place_fused_draft,
+            window_sharing_refusal,
         )
+        from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
         aux = self.spec_aux_config
         host_has_fusable_full_pool = (
@@ -1547,6 +1687,9 @@ class KVCacheConfigurator:
             return FusedDraftDecision(
                 declined="draft prefill and decode backends use different DCP widths"
             )
+        window_layer_ids, window, window_miss = self._draft_window_layers(
+            aux.draft_model_config, draft_backend=draft_backend
+        )
         profile = draft_kv_profile(
             aux.draft_model_config,
             num_layers=int(aux.draft_kv_num_layers),
@@ -1555,7 +1698,8 @@ class KVCacheConfigurator:
             # A DFLASH-family draft config inherits the target's NEXTN depth
             # count; its draft is one block, replicated per runner.
             num_depths=None if self.spec_algorithm.is_eagle() else 1,
-            window=self._draft_sliding_layer_window(aux.draft_model_config),
+            window=window,
+            window_layer_ids=window_layer_ids,
         )
         num_runners = (
             int(get_spec().speculative_num_steps)
@@ -1572,7 +1716,7 @@ class KVCacheConfigurator:
         resolves_auto = (
             draft_kv_cache_dtype if draft_kv_cache_dtype is not None else kv_cache_dtype
         ) == "auto"
-        _, region_kv_dtype = configure_kv_cache_dtype(
+        region_kv_label, region_kv_dtype = configure_kv_cache_dtype(
             server_args_kv_cache_dtype=kv_cache_dtype,
             quant_config=(
                 _draft_quant_config(aux.draft_model_config) if resolves_auto else None
@@ -1584,20 +1728,46 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
+        if region_kv_label == "mxfp8":
+            # A draft region stores no block scales, and a draft view reads none.
+            return FusedDraftDecision(
+                declined=(
+                    "the draft would store its KV cache as mxfp8, which a fused draft "
+                    "region does not hold; pass --speculative-draft-kv-cache-dtype "
+                    "bf16 or fp8_e4m3"
+                )
+            )
+        ctx = self._placement_context()
         decision = place_fused_draft(
             profile=profile,
             num_runners=num_runners,
-            ctx=PlacementContext(
-                host_names=self._unified_host_names(),
-                target_windows=self._unified_target_windows(),
-                dcp_size=get_parallel().attn_dcp_size,
-            ),
-            store_dtype=_store_dtype_for(region_kv_dtype),
+            ctx=ctx,
+            store_dtype=store_dtype_for(region_kv_dtype),
             kv_dtype=region_kv_dtype,
         )
 
         if decision.placement is None:
             return decision
+        # PD transfer of a fused draft is validated only for drafts riding in
+        # the target's window sub-pools.
+        refusal = (
+            window_sharing_refusal(
+                placement=decision.placement,
+                profile=profile,
+                ctx=ctx,
+                window_miss=window_miss,
+            )
+            if get_disagg().disaggregation_mode != "null"
+            else None
+        )
+        if refusal is not None:
+            return FusedDraftDecision(
+                declined=(
+                    "PD disaggregation with unified memory supports a speculative "
+                    "draft only when all its layers share the target's "
+                    f"sliding-window sub-pools; {refusal}"
+                )
+            )
         draft = aux.draft_model_config
         return msgspec.structs.replace(
             decision,
@@ -1605,6 +1775,22 @@ class KVCacheConfigurator:
                 decision.placement,
                 source=(draft.model_path, draft.revision),
             ),
+        )
+
+    def _replayssm_spec_model(self) -> bool:
+        if not get_exec().mamba.enable_linear_replayssm_spec:
+            return False
+        return (
+            self.hybrid_gdn_config is not None
+            or self.hybrid_kda_config is not None
+            or self._mamba2_replayssm_spec()
+        )
+
+    def _mamba2_replayssm_spec(self) -> bool:
+        return (
+            get_exec().mamba.enable_linear_replayssm_spec
+            and self.mambaish_config is not None
+            and self.mambaish_config.mamba2_cache_params.is_mamba2_ssd
         )
 
     def fused_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
@@ -1617,8 +1803,7 @@ class KVCacheConfigurator:
         placement = self._fused_draft_decision().placement
         if placement is None:
             return None
-        region = placement.region(sub_pool_name)
-        if region is None:
+        if sub_pool_name not in placement.parts:
             return None
         plan = plan_kv_storage(
             self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
@@ -1639,6 +1824,7 @@ class KVCacheConfigurator:
     def _fused_draft_for_pool_factory(self, decision):
         """The placement a pool factory is handed. It logs the decision it
         returns, so the boot log shows whether fusion engaged or why not."""
+        from sglang.srt.mem_cache.layout.fused_draft import describe_draft_parts
 
         if decision.placement is None:
             if decision.declined is not None:
@@ -1654,9 +1840,10 @@ class KVCacheConfigurator:
         for host in placement.hosts():
             logger.info(
                 "[unified-memory-pool] %s",
-                placement.host_kind(host).describe(
-                    region=placement.region(host),
-                    lanes=[
+                describe_draft_parts(
+                    host,
+                    placement.parts[host],
+                    [
                         tuple(placement.lanes_for(r, host))
                         for r in range(len(placement.runners))
                     ],
@@ -1707,7 +1894,7 @@ class KVCacheConfigurator:
                 "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
                 "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
                 "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
-                "{nvfp4, fp4_mx_block16}."
+                "{nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -1818,17 +2005,9 @@ class KVCacheConfigurator:
             **self._get_ple_req_pool_kwargs(),
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
-            # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
-            # fold); activate the pool machinery only for those, so any other
-            # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
-            # flag set stays byte-identical to flag-off.
-            enable_linear_replayssm_spec=(
-                get_exec().mamba.enable_linear_replayssm_spec
-                and (
-                    self.hybrid_gdn_config is not None
-                    or self.hybrid_kda_config is not None
-                )
-            ),
+            # Other mamba-ish models (lightning, ...) run with the flag set
+            # stay byte-identical to flag-off.
+            enable_linear_replayssm_spec=self._replayssm_spec_model(),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
@@ -1890,17 +2069,9 @@ class KVCacheConfigurator:
             enable_linear_replayssm=get_exec().mamba.enable_linear_replayssm,
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
-            # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
-            # fold); activate the pool machinery only for those, so any other
-            # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
-            # flag set stays byte-identical to flag-off.
-            enable_linear_replayssm_spec=(
-                get_exec().mamba.enable_linear_replayssm_spec
-                and (
-                    self.hybrid_gdn_config is not None
-                    or self.hybrid_kda_config is not None
-                )
-            ),
+            # Other mamba-ish models (lightning, ...) run with the flag set
+            # stay byte-identical to flag-off.
+            enable_linear_replayssm_spec=self._replayssm_spec_model(),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
@@ -2262,10 +2433,6 @@ class KVCacheConfigurator:
             assert swa_page_size == 256, "In paged swa mode, page_size must be 256."
 
         if self.is_draft_worker:
-            from sglang.srt.models.deepseek_v4_nextn import (
-                COMPRESS_RATIO_NEXTN_LAYER,
-            )
-
             compression_ratios = [
                 COMPRESS_RATIO_NEXTN_LAYER
             ] * self.layer_info.num_effective_layers
@@ -2417,12 +2584,31 @@ class KVCacheConfigurator:
                 "Choose another --kv-cache-dtype."
             )
 
+    def _kv_cache_dtype_skip_layers_swa_dtype(self) -> Optional[torch.dtype]:
+        """SWA sub-pool dtype under --kv-cache-dtype-skip-layers, else None."""
+        from sglang.srt.mem_cache.kv_cache_dtype import (
+            kv_cache_dtype_skip_layers_swa_dtype,
+        )
+
+        return kv_cache_dtype_skip_layers_swa_dtype(
+            kv_cache_dtype=self.kv_cache_dtype,
+            model_dtype=self.model_dtype,
+            is_draft_worker=self.is_draft_worker,
+        )
+
+    def _reject_kv_cache_dtype_skip_layers(self, *, pool: str) -> None:
+        if self._kv_cache_dtype_skip_layers_swa_dtype() is not None:
+            raise NotImplementedError(
+                f"--kv-cache-dtype-skip-layers does not support {pool}."
+            )
+
     def _build_ascend_swa_kv_pool(
         self,
         *,
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
     ) -> KVCache:
+        self._reject_kv_cache_dtype_skip_layers(pool="the Ascend KV pool")
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKVPool,
         )
@@ -2522,7 +2708,7 @@ class KVCacheConfigurator:
         # Shared layers never access the indexer; pool sizing uses the same gate
         # so the saved indexer memory can be used for additional KV tokens.
         use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
-            is_draft_worker=self.is_draft_worker
+            is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
         )
         indexer_layer_ids = None
         if use_compact_indexer_layout:
@@ -2566,14 +2752,29 @@ class KVCacheConfigurator:
             )
         main_kv_packed = kv_capability is not None and kv_capability.main_kv_packed
         if main_kv_packed and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
-            # The sparse KV offload reads the main KV as separate unquantized
-            # latent and rope buffers; it has no packed-record path.
-            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
-            raise ValueError(
-                f"--kv-cache-dtype {requested} stores the DSA MLA KV as a packed "
-                "quantized record, which SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
-                "cannot read. Disable it or use --kv-cache-dtype bf16."
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+                get_sparse_kv_offload_mode,
             )
+
+            sparse_kv_offload_mode = get_sparse_kv_offload_mode(
+                model_config=self.model_config,
+                use_mla_backend=self.use_mla_backend,
+                is_draft_worker=self.is_draft_worker,
+            )
+            # Fused PD prefill and draft workers keep full FP8 KV (mode None).
+            # Legacy offload requires separate unquantized KV buffers.
+            if (
+                self.kv_cache_dtype != torch.float8_e4m3fn
+                or sparse_kv_offload_mode == "legacy"
+            ):
+                requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+                raise ValueError(
+                    f"--kv-cache-dtype {requested} stores the DSA MLA KV as a "
+                    "packed quantized record. SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
+                    "supports only the arch35 fp8_e4m3 KV record with fused "
+                    "LIM/Copy-SFA; disable sparse KV offload or use "
+                    "--kv-cache-dtype bf16."
+                )
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8
@@ -2722,6 +2923,12 @@ class KVCacheConfigurator:
         skip_kv_layers = dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
+        if self.post_capture_kv_active:
+            if PoolCls is not dsa_pool_class:
+                raise ValueError(
+                    f"Post-capture KV sizing does not support {PoolCls.__name__}."
+                )
+            pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2745,7 +2952,7 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+            fp8_cast_on_write=uses_dsa_fp8_cast_on_write(self.model_config.hf_config),
             use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             **pool_kwargs,
         )
@@ -2787,6 +2994,7 @@ class KVCacheConfigurator:
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
 
+        self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=swa_max_total_num_tokens,
@@ -2836,6 +3044,21 @@ class KVCacheConfigurator:
             mla_pool_class = PageInterleaveMLATokenToKVPool
             mla_pool_kwargs["shard_spec"] = self.kv_shard_spec
             mla_pool_kwargs["shard_group"] = self.kv_shard_group
+        if self.post_capture_kv_active:
+            if mla_pool_class is not MLATokenToKVPool:
+                raise ValueError(
+                    "Post-capture KV sizing does not support "
+                    f"{mla_pool_class.__name__}."
+                )
+            mla_pool_kwargs["post_capture_active"] = True
+        if (
+            _is_hip
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dflash()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            # Only draft keys may saturate on FP8 writes.
+            mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2857,7 +3080,10 @@ class KVCacheConfigurator:
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
         mha_pool_class: type,
+        hybrid_pool_class: Optional[type] = None,
     ) -> KVCache:
+        """``hybrid_pool_class`` replaces ``SWAKVPool``, e.g. with a subclass
+        that picks its own full and SWA sub-pool classes."""
         kwargs = {}
         if self.is_hybrid_swa_compress:
             kwargs = {
@@ -2875,6 +3101,20 @@ class KVCacheConfigurator:
             if self.kv_cache_dtype_str == "mxfp8"
             else mha_pool_class
         )
+        # --kv-cache-dtype-skip-layers: the sliding-window sub-pool keeps the
+        # model dtype while the full-attention sub-pool stores FP8.
+        swa_dtype = self._kv_cache_dtype_skip_layers_swa_dtype()
+        if swa_dtype is not None and (
+            self.is_hybrid_swa_compress or self.kv_cache_dtype != torch.float8_e4m3fn
+        ):
+            raise NotImplementedError(
+                "--kv-cache-dtype-skip-layers needs an FP8 E4M3 KV cache and "
+                "sliding-window layers with the full layers' head geometry."
+            )
+        if swa_dtype is not None:
+            # Passed only when set, so a custom hybrid_pool_class needs to
+            # accept it only when it supports the flag.
+            kwargs["swa_dtype"] = swa_dtype
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
         # The draft SWA ring must cover the target allocator's full token capacity.
@@ -2883,7 +3123,7 @@ class KVCacheConfigurator:
             if self.draft_swa_full_capacity
             else swa_max_total_num_tokens
         )
-        token_to_kv_pool = SWAKVPool(
+        token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
             size=full_max_total_num_tokens,
             size_swa=size_swa,
             page_size=self.pool_page_size,
@@ -3025,7 +3265,9 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+                    fp8_cast_on_write=uses_dsa_fp8_cast_on_write(
+                        self.model_config.hf_config
+                    ),
                     skip_topk_layers=(
                         None
                         if self.is_draft_worker
@@ -3103,7 +3345,15 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        if qsa_profile is None:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+
+        sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
+        if sdsa_head_dim is not None:
+            from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+            pool_class = SdsaTokenToKVPool
+            extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+        elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
         else:
@@ -3115,6 +3365,7 @@ class KVCacheConfigurator:
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
@@ -3498,6 +3749,37 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        if (
+            self.device == "npu"
+            and not self.is_draft_worker
+            and get_parallel().dcp_enabled
+            and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
+            and is_deepseek_dsa(self.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+                runtime_gather_reserve_bytes,
+            )
+
+            context_tokens = self.model_config.context_len
+            if (max_total_tokens := get_schedule().max_total_tokens) is not None:
+                context_tokens = min(
+                    context_tokens,
+                    self.logical_token_capacity(max_total_num_tokens=max_total_tokens),
+                )
+            gather_bytes = runtime_gather_reserve_bytes(
+                self.model,
+                max(
+                    get_schedule().chunked_prefill_size or 0,
+                    get_schedule().max_prefill_tokens or 0,
+                ),
+                context_tokens=context_tokens,
+                kv_element_size=self.kv_cache_dtype.itemsize,
+                page_size=get_schedule().page_size,
+            )
+            slack_gb += gather_bytes / (1 << 30)
+            logger.info(
+                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
+            )
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -3511,19 +3793,22 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        mamba_slack_raise_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
-            slack_gb = max(
+            raised_slack_gb = max(
                 slack_gb,
                 pre_capture_activation_reserve_mb(
                     get_device_memory_capacity(self.device)
                 )
                 / 1024,
             )
+            mamba_slack_raise_gb = raised_slack_gb - slack_gb
+            slack_gb = raised_slack_gb
         mm_reservation_gb = mm_runtime_reservation_gb(
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
@@ -3531,6 +3816,8 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+            # The KV pool is backed after capture; keep the slack in its bound.
+            rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= draft_kv_ring_gb
 
@@ -3627,6 +3914,20 @@ class KVCacheConfigurator:
 
         return token_capacity
 
+    def _post_capture_decode_graph_max_bs(self) -> Optional[int]:
+        """Largest captured decode batch when post-capture sizing relies on it.
+
+        Post-capture sizing keeps no eager activation headroom, so an unset
+        running limit must not exceed the captured decode batch sizes."""
+        if not self.post_capture_kv_active:
+            return None
+        if get_disagg().disaggregation_mode == "prefill":
+            return None
+        decode_config = get_exec().graph.cuda_graph_config.decode
+        if decode_config.backend == Backend.DISABLED or not decode_config.max_bs:
+            return None
+        return int(decode_config.max_bs)
+
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
@@ -3643,6 +3944,15 @@ class KVCacheConfigurator:
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
+            decode_graph_max_bs = self._post_capture_decode_graph_max_bs()
+            if decode_graph_max_bs is not None and decode_graph_max_bs < max_num_reqs:
+                logger.info(
+                    "Post-capture KV sizing: capping max_running_requests %d -> %d "
+                    "(decode CUDA graph max_bs)",
+                    max_num_reqs,
+                    decode_graph_max_bs,
+                )
+                max_num_reqs = decode_graph_max_bs
 
         capped_by_mamba = False
         if self.mambaish_config is not None:
@@ -3932,7 +4242,7 @@ class KVCacheConfigurator:
             sized = size_plan(
                 self._unified_plan,
                 msgspec.structs.replace(
-                    inp, max_total_tokens=full, max_running_requests=running
+                    inp, max_total_tokens=full, running_cap=running
                 ),
                 frozen=frozen,
             )
@@ -4019,11 +4329,19 @@ class KVCacheConfigurator:
         # The ring is not part of mamba_cache_per_req. GDN replay is fixed-size
         # request scratch. KDA replay stays on each mamba slot unless host-only
         # checkpoints are on, in which case it follows live requests too.
-        replayssm_active = get_exec().mamba.enable_linear_replayssm_spec and (
-            self.hybrid_gdn_config is not None or self.hybrid_kda_config is not None
-        )
+        replayssm_active = self._replayssm_spec_model()
+        mamba2_replay = self._mamba2_replayssm_spec()
         if replayssm_active:
-            record_len = get_exec().mamba.linear_replayssm_cache_len
+            if mamba2_replay:
+                from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+                    mamba2_replayssm_ring_len,
+                )
+
+                record_len = mamba2_replayssm_ring_len(
+                    max_speculative_num_draft_tokens()
+                )
+            else:
+                record_len = get_exec().mamba.linear_replayssm_cache_len
             replayssm_ring_per_req = (
                 config.mamba2_cache_params.replayssm_ring_bytes_per_req(
                     record_len=record_len
@@ -4032,8 +4350,10 @@ class KVCacheConfigurator:
         else:
             replayssm_ring_per_req = 0
         replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
-        request_scoped = replayssm_active and (
-            self.hybrid_kda_config is None or host_only_mamba_checkpoint()
+        request_scoped = (
+            replayssm_active
+            and not mamba2_replay
+            and (self.hybrid_kda_config is None or host_only_mamba_checkpoint())
         )
         disagg = get_disagg()
         is_pd_decode = (

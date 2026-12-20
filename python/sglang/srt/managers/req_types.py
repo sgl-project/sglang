@@ -12,6 +12,7 @@ import logging
 from array import array
 from functools import lru_cache
 from typing import (
+    Any,
     Callable,
     ClassVar,
     Dict,
@@ -34,6 +35,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
@@ -343,6 +345,25 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             )
         )
 
+    def set_embedding_pool_lease(self, lease: Any) -> None:
+        """Attach a non-serialized EmbeddingPool slot lease outside model_specific_data."""
+        self.__dict__["_embedding_pool_lease"] = lease
+
+    def get_embedding_pool_lease(self) -> Any:
+        """Return the attached EmbeddingPool slot lease, if any."""
+        return self.__dict__.get("_embedding_pool_lease")
+
+    def clear_embedding_pool_lease(self) -> bool:
+        """Drop this item's reference to any EmbeddingPool slot lease."""
+        return self.__dict__.pop("_embedding_pool_lease", None) is not None
+
+    def __copy__(self) -> MultimodalDataItem:
+        copied = msgspec.structs.replace(self)
+        lease = self.get_embedding_pool_lease()
+        if lease is not None:
+            copied.set_embedding_pool_lease(lease)
+        return copied
+
     def release_transport_proxies(self, consumer_count: int = 1) -> None:
         """Best-effort release of proxies left by an abandoned request."""
         retained_proxy = self.model_specific_data.pop(
@@ -362,6 +383,9 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
                     "Failed to release an abandoned multimodal transport proxy",
                     exc_info=True,
                 )
+        if self.clear_embedding_pool_lease():
+            # Drop the zero-copy view so a recycled pool segment cannot be read later.
+            self.precomputed_embeddings = None
 
     @staticmethod
     def _resolve_transport_consumer_count(proxy, requested_count: int) -> int:
@@ -522,8 +546,9 @@ class MultimodalProcessorOutput(
         if new_values is values:
             return self
         new_values = iter(new_values)
-        mm_items = [
-            msgspec.structs.replace(
+        mm_items = []
+        for item in self.mm_items:
+            new_item = msgspec.structs.replace(
                 item,
                 feature=next(new_values),
                 precomputed_embeddings=next(new_values),
@@ -531,9 +556,15 @@ class MultimodalProcessorOutput(
                     key: next(new_values) for key in item.model_specific_data
                 },
             )
-            for item in self.mm_items
-        ]
-        return msgspec.structs.replace(self, mm_items=mm_items)
+            lease = item.get_embedding_pool_lease()
+            if lease is not None:
+                new_item.set_embedding_pool_lease(lease)
+            mm_items.append(new_item)
+        new_output = msgspec.structs.replace(self, mm_items=mm_items)
+        wrapper_lease = self.__dict__.get("_embedding_pool_lease")
+        if wrapper_lease is not None:
+            new_output.__dict__["_embedding_pool_lease"] = wrapper_lease
+        return new_output
 
     @staticmethod
     def build_padded_input_ids(input_ids, mm_items: List[MultimodalDataItem]):
@@ -558,33 +589,40 @@ class MultimodalProcessorOutput(
         return padded_input_ids
 
     @staticmethod
-    def build_token_modalities(
-        input_ids, mm_items: List[MultimodalDataItem]
-    ) -> Optional[List[int]]:
-        """Build the pre-padding token modality map from item offsets."""
+    def check_token_offsets(input_ids, mm_items: List[MultimodalDataItem]) -> None:
+        """Check that item offsets lie inside the pre-padding ids and do not
+        overlap: the forward reads each token's modality from them."""
         if input_ids is None or not mm_items:
-            return None
+            return
         if isinstance(input_ids, torch.Tensor):
             num_tokens = input_ids.numel()
         else:
             num_tokens = len(flatten_nested_list(input_ids))
-        token_modalities = [0] * num_tokens
+        covered = bytearray(num_tokens)
         for item in mm_items:
-            if not item.offsets:
-                continue
-            modality = item.modality.value
-            for start, end in item.offsets:
+            for start, end in item.offsets or ():
                 if start < 0 or end < start or end >= num_tokens:
                     raise ValueError(
                         "Invalid multimodal token offsets: "
                         f"offset=({start}, {end}), num_tokens={num_tokens}"
                     )
-                if any(token_modalities[index] for index in range(start, end + 1)):
+                if any(covered[start : end + 1]):
                     raise ValueError(
                         f"Overlapping multimodal token offsets at ({start}, {end})"
                     )
-                token_modalities[start : end + 1] = [modality] * (end - start + 1)
-        return token_modalities
+                covered[start : end + 1] = b"\x01" * (end - start + 1)
+
+
+class InitialReasoningState:
+    """Single-source 3-state initial reasoning boundary computed at serving ingress."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    SELF_OPENED = "self_opened"
+    ALL = (CLOSED, OPEN, SELF_OPENED)
+
+
+InitialReasoningStateType: TypeAlias = Literal["closed", "open", "self_opened"]
 
 
 class BaseFinishReason:
@@ -605,27 +643,43 @@ class FINISH_MATCHED_TOKEN(BaseFinishReason):
 
 
 class FINISH_MATCHED_STR(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(self, matched: str, trim_suffix_len: Optional[int] = None):
         super().__init__()
         self.matched = matched
+        self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
-        return {
+        data: Dict[str, Any] = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.trim_suffix_len is not None:
+            data["_trim_suffix_len"] = self.trim_suffix_len
+        return data
 
 
 class FINISHED_MATCHED_REGEX(BaseFinishReason):
-    def __init__(self, matched: str):
+    def __init__(
+        self,
+        matched: str,
+        matched_text: Optional[str] = None,
+        trim_suffix_len: Optional[int] = None,
+    ):
         super().__init__()
         self.matched = matched
+        self.matched_text = matched_text
+        self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
-        return {
+        data: Dict[str, Any] = {
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        if self.matched_text is not None:
+            data["_trim_str"] = self.matched_text
+        if self.trim_suffix_len is not None:
+            data["_trim_suffix_len"] = self.trim_suffix_len
+        return data
 
 
 class FINISH_LENGTH(BaseFinishReason):
@@ -675,7 +729,6 @@ class MultimodalInputs:
     padded_input_ids: Optional[List[int]] = None
     image_pad_len: Optional[list] = None
     num_image_tokens: Optional[int] = None
-    token_modalities: Optional[List[int]] = None
 
     # image
     im_token_id: Optional[int] = None
@@ -706,6 +759,9 @@ class MultimodalInputs:
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
 
+    # LLaVA models: the start position of each padded image
+    image_offsets: Optional[List[int]] = None
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -713,6 +769,17 @@ class MultimodalInputs:
                 1
             ).to(device=device, dtype=torch.int64)
         return self.mrope_position_delta_device_cache
+
+    @staticmethod
+    def fit_mrope_positions(positions: torch.Tensor, length: int) -> torch.Tensor:
+        """``positions`` cut to ``length`` tokens, or extended to it with text
+        positions after its last."""
+        positions = positions[:, :length]
+        start = positions.max() + 1 if positions.numel() else 0
+        text = torch.arange(
+            length - positions.shape[1], dtype=positions.dtype, device=positions.device
+        ).expand(3, -1)
+        return torch.cat([positions, text + start], dim=1)
 
     def release_features(self):
         """Release feature tensors to free GPU memory."""
@@ -729,6 +796,18 @@ class MultimodalInputs:
             finally:
                 item.feature = None
 
+    def offload_embedding_pool_views(self) -> None:
+        """Copy pool-backed embeddings to host and free their EmbeddingPool slots."""
+        for item in self.mm_items:
+            if item.get_embedding_pool_lease() is None:
+                continue
+            precomputed = item.precomputed_embeddings
+            if isinstance(precomputed, torch.Tensor):
+                # Synchronous copy, so the slot is freed only after the bytes left it.
+                item.precomputed_embeddings = precomputed.to("cpu", copy=True)
+            item.keep_device_embedding = False
+            item.clear_embedding_pool_lease()
+
     @staticmethod
     def from_processor_output(
         obj: MultimodalProcessorOutput, *, requires_mm_token_modalities: bool = False
@@ -741,6 +820,8 @@ class MultimodalInputs:
         reconstruct_device = None
         try:
             for mm_item in mm_items:
+                # Only the encoder pins an item to a rank; drop a pin from the input.
+                mm_item.model_specific_data.pop(DP_ENCODER_RANK_KEY, None)
                 if (
                     mm_item.has_cuda_ipc_proxy()
                     and not mm_item.can_defer_cuda_ipc_feature_reconstruction()
@@ -773,11 +854,8 @@ class MultimodalInputs:
                     if isinstance(item.feature, torch.Tensor):
                         item.feature = try_add_to_buffer(item.feature)
 
-        token_modalities = (
-            MultimodalProcessorOutput.build_token_modalities(obj.input_ids, mm_items)
-            if requires_mm_token_modalities
-            else None
-        )
+        if requires_mm_token_modalities:
+            MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
 
         for item in mm_items:
             item.set_pad_value()
@@ -794,7 +872,6 @@ class MultimodalInputs:
         mm_inputs = MultimodalInputs(
             mm_items=mm_items,
             padded_input_ids=obj.padded_input_ids,
-            token_modalities=token_modalities,
             has_causal_image_positions=obj.has_causal_image_positions,
         )
         optional_args = [
@@ -856,6 +933,9 @@ class MultimodalInputs:
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
 
+        if other.image_offsets is not None:
+            self.image_offsets = (self.image_offsets or []) + other.image_offsets
+
         # args needed to be merged
         optional_args = [
             "mm_items",
@@ -865,12 +945,6 @@ class MultimodalInputs:
             self_arg = getattr(self, arg, None)
             if self_arg is not None:
                 setattr(self, arg, self_arg + getattr(other, arg))
-
-        if other.token_modalities is not None:
-            if self.token_modalities is None:
-                self.token_modalities = list(other.token_modalities)
-            else:
-                self.token_modalities += other.token_modalities
 
         mrope_positions = self.mrope_positions
         if mrope_positions is not None:

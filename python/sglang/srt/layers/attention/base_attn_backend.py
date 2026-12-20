@@ -122,6 +122,10 @@ class AttentionBackend(ABC):
         window capacity binds in its place; none for a leaf."""
         return []
 
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        """The full-attention backend that serves a forward in this mode."""
+        return self
+
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
@@ -179,10 +183,8 @@ class AttentionBackend(ABC):
         """Whether metadata preparation has host work required on every replay."""
         return False
 
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self.requires_eager_metadata
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host

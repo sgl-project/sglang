@@ -255,14 +255,20 @@ class L2TransferEngine:
                 transfers, primary, transfer_layer_id_max
             )
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
+            # Bind after physical translation. Each transfer owns its loader
+            # even if several transfers use the same host pool.
+            layer_loads = [
+                (transfer, transfer.host_pool.make_host_to_device_layer_loader())
+                for transfer in per_layer
+            ]
             for layer_id in range(transfer_layer_id_max):
                 if delay_cycles:
                     torch.cuda._sleep(delay_cycles)
-                for transfer in per_layer:
+                for transfer, load in layer_loads:
                     local_layer_id = self._local_layer_id(transfer, primary, layer_id)
                     if local_layer_id is None:
                         continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
+                    load(
                         transfer.device_pool,
                         transfer.host_indices,
                         transfer.device_indices,

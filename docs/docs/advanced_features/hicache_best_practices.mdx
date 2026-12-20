@@ -31,6 +31,81 @@ Notes:
 - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
 - Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
 
+## HiCache on Ascend NPU
+
+When you enable HiCache on Ascend NPU, platform initialization selects `kernel_ascend` for I/O and resolves the host-memory layout by model. The generic CLI defaults are `kernel` for `--hicache-io-backend` and `page_first` for `--hicache-mem-layout`.
+
+| Model | Layout when you omit `--hicache-mem-layout` | Layout when you specify `--hicache-mem-layout` |
+| --- | --- | --- |
+| DeepSeek-V4 | `page_first` | Keeps `layer_first`. All other values resolve to `page_first`. |
+| Other models using the MLA backend | `page_first_kv_split` | `layer_first` and `layer_first_kv_split` resolve to `layer_first_kv_split`. All other values resolve to `page_first_kv_split`. |
+| Other models | `page_first_direct` | All values resolve to `page_first_direct`. |
+
+### Storage and Mamba state caching
+
+The layout and storage backend combinations depend on the model and the features enabled. Leave `--hicache-storage-backend` unset for local L2 caching. For L3, see the configuration for the [local file backend](#deployment-with-local-filesystem-backends) or [Mooncake Store on Ascend](#deployment-with-mooncake-on-ascend-npu).
+
+For Mamba state caching, SGLang includes an [NPU L2 test for Kimi-K3](https://github.com/sgl-project/sglang/blob/main/test/manual/hicache/test_npu_kimi_k3_hicache.py) and an [A3 file-backed L3 test for Qwen3.5-0.8B](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/basic_function/HiCache/test_npu_hicache_mamba.py).
+
+### Deployment with Mooncake on Ascend NPU
+
+This example adds Mooncake Store as the L3 tier for a colocated SGLang service on A3 Series hardware. It uses a dedicated Store transfer engine with TENT and MemFabric `device_sdma`. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) for the Mooncake MemFabric build, MemFabric-Hybrid, and the kernels for your device. Make sure each worker can load `libmf_smem.so` and `mooncake_master` is available on the master host.
+
+When TENT is enabled, its configuration selects the active transport. For the 950PR/DT Series (A5) L3 configuration, see [HiCache with Mooncake storage in the DeepSeek-V4.1-Flash tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#hicache-with-mooncake-storage).
+
+If SGLang is already running with HiCache and the Store transport environment configured, wait until the service is idle and the Store master is reachable, then [attach the L3 backend at runtime](./hicache_storage_runtime_attach_detach#3-2-attach-enable-a-storage-backend).
+
+1. To enable L3 at SGLang startup, start the Store master before launching the workers. The address in `--rpc_address` is the listen address. Configure each worker with a reachable IP or hostname for the master and the same RPC port.
+
+   ```bash
+   mooncake_master --rpc_address=0.0.0.0 --rpc_port=50051
+   ```
+
+2. Before launching each SGLang worker, configure its Store transport. The A3 Series example uses `device_sdma`.
+
+   ```bash
+   export MC_USE_TENT=1
+   export MC_TENT_CONF="/etc/sglang/memfabric_tent.json"
+   export MF_PROTOCOL=device_sdma
+   export MF_STORE_PROTOCOL=device_sdma
+   export MF_TRANSFER_TIMEOUT=10000
+   export SGLANG_HICACHE_MOONCAKE_REUSE_TE=0
+   ```
+
+   For a 950PR/DT Series (A5) deployment using URMA, replace the two protocol exports above.
+
+   ```bash
+   export MF_PROTOCOL=device_urma
+   export MF_STORE_PROTOCOL=device_urma
+   ```
+
+   Both MemFabric configurations use `protocol` set to `ascend` in the Store JSON in step 3.
+
+   Copy the [TENT JSON from the Mooncake transfer setup](/docs/advanced_features/pd_disaggregation#mooncake-backend-with-tent-and-memfabric) to `MC_TENT_CONF`. Set `rpc_server_hostname` to the worker's own reachable node or pod IP and make the file readable inside its runtime environment. For a colocated service, the JSON is the only part you need from that PD setup. `MF_STORE_PROTOCOL` selects the Store protocol and falls back to `MF_PROTOCOL` when unset. See the [Store environment variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables#mooncake-store-for-hicache-l3).
+
+3. Configure the Store connection and launch SGLang on each worker. Replace the model path, the master address, and the worker's own reachable IP with your deployment values. With `P2PHANDSHAKE`, clients exchange metadata directly. A nonzero `global_segment_size` lets SGLang workers contribute Store memory. SGLang divides this value by TP size × PP size for each scheduler rank, so size it for your parallelism and available host memory.
+
+   ```bash
+   L3_CONFIG='{"master_server_address":"192.0.2.10:50051","metadata_server":"P2PHANDSHAKE","protocol":"ascend","global_segment_size":"32gb","local_hostname":"192.0.2.11"}'
+
+   sglang serve --model-path /path/to/model \
+     --enable-hierarchical-cache \
+     --hicache-io-backend kernel_ascend \
+     --hicache-ratio 1.2 \
+     --hicache-write-policy write_through \
+     --hicache-storage-backend mooncake \
+     --hicache-storage-prefetch-policy wait_complete \
+     --hicache-storage-backend-extra-config "$L3_CONFIG" \
+     --enable-cache-report \
+     --enable-metrics
+   ```
+
+   The [colocated Kimi-K3 W4A8 test](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/accuracy/kimi_k3/test_npu_kimi_k3_w4a8_32p_gpqa.py) uses these Store settings. The test sets `--hicache-mem-layout page_first` for Kimi-K3. Keep the layout and parallelism for your model and size `--hicache-ratio` and `global_segment_size` for your memory budget.
+
+   SGLang selects the extra-config JSON if it sets `master_server_address` or `client_server_address`. Otherwise it loads the JSON file at `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` if set, then falls back to environment configuration such as `MOONCAKE_MASTER`. When the selected JSON omits `protocol`, SGLang reads `MOONCAKE_PROTOCOL`. For `local_hostname`, `MOONCAKE_LOCAL_HOSTNAME` takes priority, then `LOCAL_HOSTNAME`, then the JSON value.
+
+4. Check the worker logs for `Mooncake store setup successfully` and `data_op_type=device_sdma`. On an idle test instance, warm a long shared prefix with repeated requests and wait for `sglang:backuped_tokens_total` to increase in `/metrics`. Call `POST /flush_cache?timeout=30` to clear the local cache, then send the same prefix to `/generate`. A positive `meta_info.cached_tokens_details.storage` confirms that the request restored tokens from L3.
+
 ## Key Configurations with Storage Backends Enabled
 
 ### Host Pool Sizing
@@ -58,7 +133,8 @@ Guidelines:
 # Layer-first
 --hicache-mem-layout layer_first
 ```
-**Layout Compatibility:**
+**Layout compatibility for the `kernel` and `direct` I/O backends**
+
 - `page_first`: Only compatible with `kernel` I/O backend, automatically switches to `page_first_direct` with `direct` backend
 - `page_first_direct`: Specifically designed for `direct` I/O backend with optimized memory organization
 
