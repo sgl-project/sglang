@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Callable, Iterator, List, Union
+from typing import Any, Callable, Iterator, List, Mapping, Union
 
 import numpy as np
 import torch
@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
 globally_suppress_loggers()
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     get_sp_group,
@@ -64,10 +65,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     estimate_default_workload_peak_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    WarmupPhasePeak,
     get_global_component_residency_manager,
     peek_global_component_residency_manager,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseUsageTracker,
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
@@ -118,6 +121,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
 from sglang.multimodal_gen.runtime.utils.perf_logger import (
     PerformanceLogger,
+    RequestMetrics,
     capture_memory_snapshot,
 )
 from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
@@ -329,7 +333,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self.cfg_cpu_group = self.cfg_group.cpu_group
         self.pp_group = get_pp_group()
         self.pp_cpu_group = self.pp_group.cpu_group
-        self._realtime_sessions = RealtimeSessionCache(max_sessions=1)
+        # keep video streams single-session; action policies share the Praxis LRU limit
+        budget = server_args.action_session_gpu_budget_mib
+        self._realtime_sessions = RealtimeSessionCache(
+            max_sessions=32
+            if server_args.pipeline_config.task_type.is_action_gen()
+            else 1,
+            max_bytes=budget * 1024**2 if budget is not None else None,
+        )
         self.memory_occupation: MemoryOccupationController | None = None
         self._async_output_save = (
             server_args.async_output_save
@@ -514,12 +525,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # apply layerwise offload after lora is applied while building LoRAPipeline
         # otherwise empty offloaded weights could fail lora converting
         if self.server_args.has_layerwise_offload_components():
+            residency_manager = get_global_component_residency_manager(
+                self.pipeline, self.server_args
+            )
             configure_layerwise_offload_modules(
                 self.pipeline.modules,
                 self.server_args,
-                pin_budget=get_global_component_residency_manager(
-                    self.pipeline, self.server_args
-                ).host_pin_budget,
+                pin_budget=residency_manager.host_pin_budget,
+                use_dtypes=residency_manager.declared_use_dtypes(),
                 component_names=(
                     None
                     if self.server_args.component_residency is not None
@@ -631,7 +644,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._fit_auto_residency_probe(req)
         result = self._execute_forward_common(
             req,
-            forward_fn=lambda: self.pipeline.forward(req, self.server_args),
+            forward_fn=lambda: self.forward_request(req),
             log_reqs=[req],
             return_req=return_req,
             save_output_paths=lambda output_batch: self._save_output_paths(
@@ -658,6 +671,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # Each rank checks the same requests, so the check stays a collective.
         cancel_errors = [self._cancel_error(req) for req in batch]
         live_reqs = [req for req, e in zip(batch, cancel_errors) if e is None]
+        if live_reqs:
+            self._mount_request_lora(live_reqs)
         results = (
             self.pipeline.forward_batch_sequentially(live_reqs, self.server_args)
             if live_reqs
@@ -717,6 +732,33 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 close()
             if failed:
                 request_gc.collect_after_warmup()
+
+    def forward_request(self, req: Req) -> OutputBatch | Req:
+        """Run the pipeline on ``req`` with its request LoRA adapters mounted."""
+        self._mount_request_lora([req])
+        return self.pipeline.forward(req, self.server_args)
+
+    def _mount_request_lora(self, reqs: list[Req]) -> None:
+        """Give the layers the batch's request LoRA adapters (or the server's)."""
+
+        def request_adapters(req: Req):
+            params = req.sampling_params
+            return params.lora if isinstance(params, SamplingParams) else None
+
+        adapters = request_adapters(reqs[0])
+        if any(request_adapters(req) != adapters for req in reqs[1:]):
+            raise ValueError("Requests with different LoRA adapters share a batch")
+        if isinstance(self.pipeline, LoRAPipeline):
+            self.pipeline.apply_request_lora(adapters)
+        elif adapters is not None:
+            raise ValueError(
+                f"{type(self.pipeline).__name__} does not support LoRA adapters"
+            )
+
+    def _restore_server_lora(self) -> None:
+        """Admin and weight updates act on the server's LoRA state."""
+        if isinstance(self.pipeline, LoRAPipeline):
+            self.pipeline.apply_request_lora(None)
 
     @staticmethod
     def _cancel_error(req: Req) -> RequestCancelledError | None:
@@ -794,11 +836,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 int(req.width or 0),
                 int(req.height or 0),
                 int(req.num_frames or 1),
+                int(req.num_inference_steps or 1),
             )
             if measure_server_warmup
             else None
         )
         warmup_baseline_allocated_bytes = 0
+        warmup_baseline_reserved_bytes = 0
+        layerwise_usage_tracker: LayerwiseUsageTracker | None = None
         try:
             if measure_server_warmup:
                 # Drop the previous request's allocator pool so each probe
@@ -812,6 +857,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 warmup_baseline_allocated_bytes = (
                     torch.get_device_module().memory_allocated()
                 )
+                warmup_baseline_reserved_bytes = (
+                    torch.get_device_module().memory_reserved()
+                )
+                layerwise_usage_tracker = self._layerwise_usage_tracker(req)
 
             start_time = (
                 execution_start_time
@@ -881,7 +930,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             for metrics in output_metrics:
                 metrics.total_duration_ms = duration_ms
 
-            if defer_finalize and self._can_defer_finalize(req):
+            if (
+                defer_finalize
+                and not req.extra.get("action_session")
+                and self._can_defer_finalize(req)
+            ):
                 done_event = torch.get_device_module().Event()
                 done_event.record()
                 self._deferred_finalize = partial(
@@ -900,6 +953,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     output_metrics=output_metrics,
                     deferred=False,
                 )
+                if req.extra.get("action_session") and not output_batch.error:
+                    self._realtime_sessions.commit_actions(log_reqs)
         except RequestCancelledError as e:
             if propagate_forward_errors and forward_failed:
                 raise
@@ -954,15 +1009,24 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if not current_platform.is_cpu():
                 torch.get_device_module().empty_cache()
         finally:
+            layerwise_layer_uses, layerwise_layer_uses_by_stage = (
+                layerwise_usage_tracker.finish_with_stages()
+                if layerwise_usage_tracker is not None
+                else ({}, {})
+            )
             # also runs on the propagate_forward_errors re-raise: a warmup
             # forward that never completed must still leave a failed record,
             # or the estimator would plan from the remaining partial data
             if measure_server_warmup:
                 assert warmup_workload is not None
                 self._record_server_warmup_memory(
+                    req=req,
                     workload=warmup_workload,
                     baseline_allocated_bytes=warmup_baseline_allocated_bytes,
+                    baseline_reserved_bytes=warmup_baseline_reserved_bytes,
                     succeeded=output_batch is not None and output_batch.error is None,
+                    layerwise_layer_uses=layerwise_layer_uses,
+                    layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
                 )
         return output_batch
 
@@ -1029,8 +1093,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._async_output_save
             and not req.is_warmup
             and not req.extra.get("server_internal_prewarm")
-            and not req.return_raw_frames
-            and self._encodes_on_output_rank(req)
+            # Realtime chunks of adapters that opt in convert their frames to
+            # RGB24 bytes and reply from the finalize thread.
+            and (
+                req.extra.get("async_raw_frames", False)
+                if req.return_raw_frames
+                else self._encodes_on_output_rank(req)
+            )
             and req.perf_dump_path is None
             and not envs.SGLANG_DIFFUSION_STAGE_LOGGING
         )
@@ -1092,23 +1161,57 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def _record_server_warmup_memory(
         self,
         *,
-        workload: tuple[int, int, int],
+        req: Req,
+        workload: tuple[int, int, int, int],
         baseline_allocated_bytes: int,
+        baseline_reserved_bytes: int,
         succeeded: bool,
+        layerwise_layer_uses: dict[str, dict[str, tuple[int, ...]]] | None = None,
+        layerwise_layer_uses_by_stage: (
+            dict[str, dict[str, dict[str, tuple[int, ...]]]] | None
+        ) = None,
     ) -> None:
         # Warmup phases reset the device peak at every boundary, so the request
         # peak is the largest per-phase peak or what ran after the last phase.
         residency_manager = peek_global_component_residency_manager()
-        phase_allocated_peaks = (
+        phase_peaks: dict[str, WarmupPhasePeak] = (
             residency_manager.take_warmup_phase_peaks()
             if residency_manager is not None
             else {}
         )
-        request_allocated_peak = max(
-            int(torch.get_device_module().max_memory_allocated()),
-            max(phase_allocated_peaks.values(), default=0),
+        device_module = torch.get_device_module()
+        tracked_peak = max(
+            (peak.allocated_bytes for peak in phase_peaks.values()), default=0
         )
-        width, height, num_frames = workload
+        final_allocated_peak = int(device_module.max_memory_allocated())
+        final_reserved_peak = int(device_module.max_memory_reserved())
+        request_allocated_peak = max(final_allocated_peak, tracked_peak)
+        request_reserved_peak = max(
+            final_reserved_peak,
+            max((peak.reserved_bytes for peak in phase_peaks.values()), default=0),
+        )
+        if request_allocated_peak > tracked_peak:
+            # work after the managed stage timeline (e.g. output
+            # materialization) still constrains placement
+            phase_peaks["request:untracked"] = WarmupPhasePeak(
+                (
+                    residency_manager.current_device_components()
+                    if residency_manager is not None
+                    else ()
+                ),
+                request_allocated_peak,
+                reserved_bytes=final_reserved_peak,
+            )
+        metrics = req.metrics if req.metrics is not None else RequestMetrics("")
+        # metrics are keyed by profiler stage name, phases by registered name
+        stage_names = self._registered_stage_names()
+
+        def by_stage(values: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                stage_names.get(name, name): value for name, value in values.items()
+            }
+
+        width, height, num_frames, num_inference_steps = workload
         self._auto_residency_warmup_records.append(
             WarmupMemoryRecord(
                 width=width,
@@ -1117,8 +1220,63 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 baseline_allocated_bytes=int(baseline_allocated_bytes),
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
+                baseline_reserved_bytes=int(baseline_reserved_bytes),
+                peak_reserved_bytes=request_reserved_peak,
+                phase_peak_allocated_bytes={
+                    phase: peak.allocated_bytes for phase, peak in phase_peaks.items()
+                },
+                phase_active_components={
+                    phase: peak.active_components for phase, peak in phase_peaks.items()
+                },
+                phase_used_components={
+                    phase: peak.used_components for phase, peak in phase_peaks.items()
+                },
+                phase_prefetched_components={
+                    phase: peak.prefetched_components
+                    for phase, peak in phase_peaks.items()
+                },
+                phase_full_weight_transition_components={
+                    phase: peak.full_weight_transition_components
+                    for phase, peak in phase_peaks.items()
+                },
+                layerwise_layer_uses=layerwise_layer_uses or {},
+                layerwise_layer_uses_by_stage=by_stage(
+                    layerwise_layer_uses_by_stage or {}
+                ),
+                num_inference_steps=num_inference_steps,
+                total_duration_ms=float(metrics.total_duration_ms),
+                stage_duration_ms=by_stage(metrics.stages),
+                step_duration_ms=tuple(metrics.steps),
+                step_duration_ms_by_stage=by_stage(
+                    {
+                        name: tuple(durations)
+                        for name, durations in metrics.steps_by_stage.items()
+                    }
+                ),
             )
         )
+
+    def _layerwise_usage_tracker(self, req: Req) -> LayerwiseUsageTracker | None:
+        # the global hook only runs while residency is being calibrated
+        metrics = req.metrics
+        if (
+            metrics is None
+            or not metrics.auto_residency_calibration
+            or self.pipeline is None
+        ):
+            return None
+        return LayerwiseUsageTracker(
+            self.pipeline.modules,
+            stage_name_provider=lambda: metrics.active_stage_name,
+        )
+
+    def _registered_stage_names(self) -> dict[str, str]:
+        if self.pipeline is None:
+            return {}
+        return {
+            stage._active_profile_stage_name(): stage._component_stage_name()
+            for stage in self.pipeline.stages
+        }
 
     def _materialize_output_transport(
         self,
@@ -1407,6 +1565,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     def _forward_group(self, batch: list[Req]) -> OutputBatch:
         assert self.pipeline is not None
+        self._mount_request_lora(batch)
         results = self.pipeline.forward_batch(batch, self.server_args)
         output_batches = [self._to_output_batch(result) for result in results]
         return self._merge_expanded_output_batches(output_batches)
@@ -1742,6 +1901,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.set_lora(
                 lora_nickname,
                 lora_path,
@@ -1749,6 +1909,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 strength,
                 merge_mode=merge_mode,
                 lora_alpha=lora_alpha,
+            )
+            self.pipeline.claim_server_adapters(
+                [lora_nickname] if isinstance(lora_nickname, str) else lora_nickname
             )
         finally:
             self._update_lora_metrics()
@@ -1768,6 +1931,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.merge_lora_weights(target, strength)
         finally:
             self._update_lora_metrics()
@@ -1784,6 +1948,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.unmerge_lora_weights(target)
         finally:
             self._update_lora_metrics()
@@ -1805,7 +1970,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
+        self._restore_server_lora()
         status = self.pipeline.get_lora_status()
+        status.update(self.pipeline.request_lora_status())
         return OutputBatch(output=status)
 
     def start_profile(

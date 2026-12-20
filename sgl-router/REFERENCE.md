@@ -228,7 +228,12 @@ client sent. The router picks the first of these that applies:
 
 1. A hash of the sticky routing key or session id, so a conversation keeps
    its rank and router replicas agree.
-2. The rank with the deepest cached prefix in the local KV tree.
+2. The rank with the deepest cached prefix in the local KV tree. Under
+   `--policy cache_aware`, a rank's prefix counts only when it passes the
+   same hit thresholds worker selection uses
+   (`--cache-affinity-min-matched-tokens`, default 1024, and
+   `--cache-affinity-min-match-ratio`), so a short shared system or tool
+   preamble does not pin every new session onto the one rank that holds it.
 3. The rank with the fewest requests this router has in flight on it; with
    `--dp-rank-policy round_robin`, the worker's ranks in turn; or with
    `--dp-rank-policy least_tokens`, the rank expected to hold the fewest KV
@@ -266,7 +271,7 @@ and fan-out requests go to decode at once.
 
 ### Retries
 
-`--retry-max-attempts N` (default 1, which disables retries; 3 is typical) lets
+`--retry-max-attempts N` (default 2; 1 disables retries) lets
 a request that fails before any response reaches the client be sent again to a
 worker it has not tried yet. A failure is a transport error, an open circuit
 breaker, a 5xx, a 429, or a timeout: `--request-timeout-secs` bounds a whole
@@ -285,12 +290,31 @@ Each retry first waits out a jittered exponential backoff: a random delay in
 `[d/2, d]`, where `d` starts at `--retry-initial-backoff-ms` (default 50),
 doubles per retry, and is capped at `--retry-max-backoff-ms` (default 2000).
 Set the initial backoff to 0 to retry immediately. A backoff never waits past
-the request's stale deadline.
+the request's stale deadline, and none is taken when no untried worker is
+registered: the last failure returns at once.
 
-Separately, a send whose pooled HTTP/1.1 connection the worker closed before
-answering (reset, broken pipe or EOF) is repeated once, immediately, on the same
-worker: an engine closing an idle connection never read the request. Idle
-connections leave the pool after 3 s, under SGLang's default 5 s keep-alive.
+Separately, a plain send whose pooled HTTP/1.1 connection the worker closed
+before answering (reset, broken pipe or EOF) is repeated once, immediately, on
+the same worker: an engine closing an idle connection never read the request. A
+PD leg is never repeated as is: the engine may have taken the request in before
+its HTTP worker died, and a second copy with the same bootstrap room would
+register a second receiver on the decode, which crashes its scheduler once the
+KV arrives. Instead the pair is sent again at once, to the same workers, with a
+new bootstrap room and rid, and the closed copy is aborted; this costs no retry
+attempt and does not count against the circuit breaker. A second closed
+connection on that pair is an ordinary failure for the retries above, and so is
+the first when the caller set `rid`: the other side may still hold that rid,
+which an engine refuses twice and the router cannot abort, so the retry avoids
+the whole pair as above. Once decode's 2xx has reached the client no pair can
+be re-sent, so a prefill connection closed after that fails the request as any
+prefill failure does; `--pd-stream-after-prefill` holds the response until
+prefill completes. Every closed connection logs a warning and counts in
+`sgl_router_worker_closed_connections_total{worker_url,action}` with `action`
+`resent`, `redispatched` or `failed`. All of this is HTTP/1.1 only: on h2c one
+connection carries many requests, so a closed one is an ordinary failure. Idle
+connections leave the pool after 3 s, under the engine's keep-alive
+(`SGLANG_TIMEOUT_KEEP_ALIVE`, 75 s by default).
+
 
 ### Circuit breaker
 
@@ -324,6 +348,120 @@ suffix) keeps the default and logs a warning. The router logs the effective cap
 at startup. The cap does not change the native gRPC server's inbound message
 limit (half of the 64 MiB engine channel), or the 32 MiB cap on a buffered
 non-streaming Anthropic Messages reply.
+
+### Image prefetch
+
+The router downloads each `http(s)` `image_url` of a chat request
+(`/v1/chat/completions`, and `/v1/messages`, which converts to one) once,
+rewrites it to a `data:<mime>;base64,...` URL, and sends that body to every
+engine. In PD mode, prefill and decode would otherwise each download the image,
+and a slow or flaky image host could fail one of them while the other
+succeeds. The download runs before worker selection. If an image cannot be
+loaded, the request gets a 400 `media_load_failed`
+(`Could not load media <url without its query>: <cause>`) and nothing is
+dispatched. The client sees only the class of the failure (`timed out`,
+`connection failed`, `HTTP 403`, ...); the router log has the full error.
+
+Routing sees the original URLs. The engine identifies an image by its bytes,
+not its URL, so its prefix cache matches the same image whichever side
+downloaded it. A response that is not a recognizable image is inlined as
+`application/octet-stream`, so an engine never downloads a URL the router
+checked. A chat body that may name an image but that the router cannot parse
+as JSON (for example a number literal outside the f64 range, which the engine
+accepts) is forwarded unchanged, and the engines download its images.
+
+Prefetch is on by default; `--disable-mm-prefetch` turns it off, and then the
+router forwards bodies unchanged. The settings:
+
+- `--mm-prefetch-timeout-secs` (20): one download attempt, from connect to the
+  end of the body, across all of its redirects.
+- `--mm-prefetch-retries` (3): more attempts after connection, timeout and body
+  errors and HTTP 5xx, 408 and 429. Each retry uses a new connection. First
+  attempts reuse idle connections (HTTP/2 when the host offers it). The router
+  asks for an uncompressed response; a gzip or deflate response is decompressed,
+  and the size limit applies to the decompressed bytes. Other content encodings
+  are refused.
+- `--mm-prefetch-max-image-bytes` (64 MiB) and
+  `--mm-prefetch-max-request-bytes` (64 MiB): the largest image, and the largest
+  total of prefetched images per request, measured before base64 encoding.
+  A smaller positive engine `--media-url-max-file-size-mb` lowers the image
+  limit. Setting it to 0 leaves both router limits in place. To prefetch a
+  single image larger than 64 MiB, raise both router limits and ensure the
+  engines allow it. The total counts every reference, including cache hits
+  and repeated URLs, because the body carries each copy.
+- `--mm-prefetch-max-images` (256): the most distinct uncached images one
+  request may download; cache hits and repeated URLs do not count toward this
+  limit. Raw http(s) image references in a single request are also capped at
+  `max(--mm-prefetch-max-images, 4096)` before URL parsing and cache lookup.
+- `--mm-prefetch-concurrency` (8): parallel downloads per request.
+- `--mm-prefetch-global-concurrency` (256): downloads in flight across the
+  router. One image host can hold at most a quarter of them, so a host that
+  hangs cannot stall the downloads from other hosts. A redirect counts against
+  the host it goes to.
+- `--mm-prefetch-total-timeout-secs` (90): the whole prefetch of one request,
+  including slot waits, retries and backoff. A shorter budget can cut off
+  later attempts. With the defaults, a stalled image host can take four
+  20-second attempts plus 0.7 seconds of backoff
+  before the router returns 400. The Python engine's standard image loader
+  defaults to one 3-second download attempt when neither `--media-url-timeout`
+  nor `REQUEST_TIMEOUT` is set. The router uses its own timeouts.
+- `--mm-prefetch-cache-bytes` (512 MiB, 0 turns the cache off) and
+  `--mm-prefetch-cache-ttl-secs` (3600) control reuse across requests. The
+  budget counts base64 data URLs and their keys. Allow additional memory for
+  cache metadata, concurrent downloads and rewritten request bodies. On
+  small pods, consider disabling the cache and reducing download concurrency.
+  The cache key is the whole URL without its fragment. A signed URL
+  that changes on every turn therefore misses the cache and downloads again;
+  the engine still matches the image by its bytes. The image host's
+  `Cache-Control` applies: `no-store`, `no-cache`, `private` and
+  `Pragma: no-cache` keep a response out of the cache, and `s-maxage` or
+  `max-age` (less `Age`) shortens its lifetime. Every redirect on the way
+  counts: the shortest lifetime of the chain applies to the requested URL. A response without these
+  headers is kept for the TTL, so an image that changes under the same URL
+  must send one of them.
+
+The image URLs come from clients, and the router runs inside the cluster
+network, so the router applies the engines' own media URL policy. It reads
+`allowed_media_domains` and `allow_private_media_hosts` from each engine's
+`/server_info`, and prefetches only when every engine of the model reports the
+same values; otherwise it forwards the request unchanged and the engines
+download the images themselves, as before. The workers are checked again when a
+request is dispatched: a worker that joined during the download, with another
+policy or none, gets the original request. A worker whose `/server_info` did not
+answer is asked again on the next reconcile pass. There is no router flag for the
+policy: `--allowed-media-domains` and `--allow-private-media-hosts` on the
+engines decide it for both. The address table is a copy of
+`python/sglang/srt/multimodal/media_networks.json`, which a router test keeps
+equal.
+
+- By default, an image host must resolve only to public addresses. Loopback,
+  private, link-local and other non-public ranges are refused, also for an IPv4
+  address inside IPv6. The check applies to an IP literal, to every DNS answer
+  and to every redirect (at most 5), which the router follows itself.
+- With `--allowed-media-domains` (exact host names or IP literals), only the
+  listed hosts are downloaded, and a listed host may resolve to a private
+  address.
+- With `--allow-private-media-hosts`, private addresses are allowed for all
+  hosts.
+
+A refused image gets a 400
+(`Could not load media <url without its query>: URL not allowed`), and the
+message does not say which check refused it. Downloads do not use
+`HTTP(S)_PROXY`, because a proxy resolves the name itself, after the address
+check; the engines also refuse media through a proxy. The router checks chat
+`image_url` parts only. Video and audio parts, `/generate` `image_data` and
+local paths reach the engines unchanged, and the engines apply their own
+policy to them. Cached images are kept apart by policy.
+
+The rewritten body is larger than the original: base64 adds a third to each
+image.
+
+Metrics: `sgl_router_mm_prefetch_total{outcome}`,
+`sgl_router_mm_prefetch_bytes_total`,
+`sgl_router_mm_prefetch_duration_seconds` (per request; it adds to TTFT),
+`sgl_router_mm_prefetch_attempt_duration_seconds{attempt,result}`,
+`sgl_router_mm_prefetch_dials_total{client}`, and the
+`sgl_router_mm_prefetch_cache_*` gauges and evictions.
 
 ### Engines with `--api-key`
 
@@ -450,11 +588,12 @@ Some chats additionally forward the rendered tokens to the engine as
 re-tokenizing. How many depends on the model's renderer. DeepSeek-V4's, V4.1's
 and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's, Qwen3.8's and StepFun's
 templates are fixture-verified against SGLang's request normalization, so they forward every
-chat except multimodal ones and those with caller-provided `input_ids`. Renderers
+chat except multimodal ones, those with caller-provided `input_ids`, and those
+whose assistant history carries a `reasoning` alias or thinking content parts. Renderers
 without that verification (HF Jinja templates)
 forward only plain text chat requests (string `content`, no tools, no template
-kwargs or reasoning controls or historical `reasoning_content`, no assistant
-continuation, no consecutive users or non-leading system turns) and warn
+kwargs or reasoning controls or historical `reasoning_content` or `reasoning`, no
+assistant continuation, no consecutive users or non-leading system turns) and warn
 `UNVERIFIED` at startup; every other request shape is rendered for routing
 only. A `continue_final_message` prefix is tokenized on its own with the special
 tokens the tokenizer adds around a text, less one leading BOS, as SGLang's
@@ -690,22 +829,28 @@ Every error uses the Anthropic error envelope; 5xx messages are replaced with a
 generic one, and a failed stream still closes its open block and ends with
 `message_stop`.
 
-A `system` turn inside `messages`, as Claude Code sends, stays in place only
-when every worker of the model reports `supports_inline_system` in
-`/server_info`: its chat template renders a system message after the first.
-Otherwise its text joins the leading system message, where the engine's own
-`/v1/messages` puts it, and the turns either side of it stay apart. An engine
-that predates the field counts as not supporting it, and a request that ends
-with a system turn is never a prefill.
+A `system` turn inside `messages`, as Claude Code sends, stays in place as a
+system message only when every worker of the model reports
+`supports_inline_system` in `/server_info`: its chat template renders a system
+message after the first. Otherwise, as in the engine's own `/v1/messages`, the
+system turns before the first user or assistant turn join the leading system
+message, and a later one stays where it is, wrapped in `<system>` tags: at the
+end of the user or tool message before it, or in a user message of its own
+after an assistant turn. Earlier turns then convert the same way on every
+request, so the prefix cache keeps matching them. The turns either side of a
+system turn stay apart. An engine that predates the field counts as not
+supporting it, and a request that ends with a system turn is never a prefill.
 
 `/v1/messages/count_tokens` is answered by the router from the model's chat
 template, without calling an engine. Image tokens are not counted, and a model
 without a chat template answers 500 rather than a raw-text estimate.
 
-`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. The
-engine's own `/v1/messages` also adapts it per reasoning parser (for example
-`reasoning_effort` for Hunyuan), which the router cannot see; on such models
-use `output_config.effort` or `chat_template_kwargs` directly.
+`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. When
+every worker for the model reports `supports_mistral_common_thinking` in
+`/server_info`, the router also maps `enabled` and `adaptive` to
+`reasoning_effort: high` and `disabled` to `none`, unless `output_config.effort`
+or `chat_template_kwargs.reasoning_effort` is non-null. For other parsers that
+need an effort, such as Hunyuan, set it explicitly.
 
 ## DeepSeek V4 and V4.1
 
@@ -869,3 +1014,22 @@ The legacy `--cache-threshold`, `--balance-abs-threshold`, and
 `--balance-rel-threshold` flags have also been removed. They do not have
 one-to-one replacements; remove them and review the current `sgl-router
 --help` output when tuning Cache-Aware routing.
+
+## Upgrading from the legacy routing path
+
+The bucket routing path that [ARCHITECTURE.md](ARCHITECTURE.md) describes is
+the default; `--chat-routing reorg` is accepted and redundant. Two things
+change for a launch that passed no `--chat-routing`:
+
+- `--policy` defaults to `power_of_two` instead of `round_robin`.
+- Flags only the previous path supports fail at startup, and the error names
+  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
+  `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
+  `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
+  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
+  other than 2; the pressure-guard flags; `--worker-queue-limit`,
+  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
+
+`--chat-routing legacy` restores the previous path with all of the above, and
+logs a warning at startup. A later release removes it.

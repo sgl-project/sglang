@@ -6,7 +6,7 @@ import hashlib
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import fastapi
 
@@ -14,18 +14,24 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
+    TENSOR_LORA_PATH,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
+    CheckpointReqInput,
+    CheckpointReqOutput,
+    CheckpointReqType,
+    CheckpointState,
     ChecksumInfo,
     CheckWeightsReqInput,
     CheckWeightsReqOutput,
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
     CloseSessionReqInput,
+    ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
     DestroyWeightsUpdateGroupReqOutput,
     DetachHiCacheStorageReqInput,
@@ -58,6 +64,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
     OpenSessionReqInput,
+    PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PdRoleSwitchReqOutput,
     PluginWeightUpdateReqInput,
@@ -140,6 +147,7 @@ _COMMUNICATOR_SPECS = [
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
     ("flush_cache", FlushCacheReqOutput),
+    ("checkpoint", CheckpointReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
     ("list_external_corpora", ListExternalCorporaReqOutput),
@@ -190,6 +198,17 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
         result.success or lora_name in (result.loaded_adapters or {})
         for result in results
     )
+
+
+def _check_lora_update_supported() -> None:
+    if not get_lora().enable_lora:
+        raise ValueError(
+            "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
+        )
+    if get_parallel().dp_size != 1:
+        raise ValueError(
+            "data-parallel replicas are not supported for dynamic lora loading"
+        )
 
 
 def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
@@ -755,7 +774,6 @@ class TokenizerControlMixin:
                 "Retry the unload before loading it again."
             )
 
-        # Generate new uniquely identifiable LoRARef object.
         new_adapter = LoRARef(
             lora_name=obj.lora_name,
             lora_path=lora_path,
@@ -775,8 +793,8 @@ class TokenizerControlMixin:
         ):
             self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
 
-        if get_lora().max_loaded_loras is not None:
-            while self.lora_registry.num_registered_loras > get_lora().max_loaded_loras:
+        if get_lora().max_host_loras is not None:
+            while self.lora_registry.num_registered_loras > get_lora().max_host_loras:
                 lru_lora_name = await self.lora_registry.lru_lora_name(
                     exclude_pinned=True
                 )
@@ -789,7 +807,7 @@ class TokenizerControlMixin:
                 logger.info(
                     f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
                     f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                    f"max allowed: {get_lora().max_loaded_loras})"
+                    f"max allowed: {get_lora().max_host_loras})"
                 )
 
                 unload_result = await self._unload_lora_adapter_locked(
@@ -800,7 +818,7 @@ class TokenizerControlMixin:
                         f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
                         f"{unload_result.error_message}"
                     )
-                del result.loaded_adapters[lru_lora_name]
+                result.loaded_adapters.pop(lru_lora_name, None)
 
         return result
 
@@ -812,14 +830,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
-
-            assert get_parallel().dp_size == 1, (
-                "data-parallel replicas are not supported for dynamic lora loading"
-            )
+            _check_lora_update_supported()
             logger.info(
                 "Start load Lora adapter. Lora name=%s, path=%s",
                 obj.lora_name,
@@ -844,14 +855,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
-
-            assert get_parallel().dp_size == 1, (
-                "data-parallel replicas are not supported for dynamic lora loading"
-            )
+            _check_lora_update_supported()
             logger.info(
                 "Start load Lora adapter from tensors. Lora name=%s",
                 obj.lora_name,
@@ -863,7 +867,9 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             async with self.lora_update_lock:
-                return await self._load_lora_adapter_locked(obj, lora_path="__tensor__")
+                return await self._load_lora_adapter_locked(
+                    obj, lora_path=TENSOR_LORA_PATH
+                )
         except ValueError as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
@@ -878,18 +884,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
-
-            assert obj.lora_name is not None, (
-                "lora_name must be provided to unload LoRA adapter"
-            )
-
-            assert get_parallel().dp_size == 1, (
-                "data-parallel replicas are not supported for dynamic lora loading"
-            )
+            _check_lora_update_supported()
             logger.info(
                 "Start unload Lora adapter. Lora name=%s",
                 obj.lora_name,
@@ -937,6 +932,74 @@ class TokenizerControlMixin:
         results = await self.rpc_communicator(obj)
         errors = dict.fromkeys(r.message for r in results if not r.success)
         return RpcReqOutput(success=not errors, message="; ".join(errors))
+
+    async def checkpoint_state(self: TokenizerManager) -> CheckpointReqOutput:
+        """The process checkpoint state of every DP rank, and whether prepare
+        would be refused. See scheduler_components/checkpoint_manager.py."""
+        self.auto_create_handle_loop()
+        return await self._call_checkpoint(CheckpointReqType.STATE)
+
+    async def checkpoint_prepare(
+        self: TokenizerManager, mode: Literal["abort", "retract"]
+    ) -> CheckpointReqOutput:
+        """Pause generation as /pause_generation does, then release the KV
+        cache once the scheduler drains. Clients see a paused server."""
+        self.auto_create_handle_loop()
+        async with self.checkpoint_lock:
+            out = await self._call_checkpoint(CheckpointReqType.STATE)
+            if not out.success or out.state != CheckpointState.RUNNING:
+                return out
+            if self.is_pause:
+                return CheckpointReqOutput(
+                    success=False,
+                    message="Preparing for a checkpoint requires unpaused generation",
+                    state=out.state,
+                )
+            await self.pause_generation(PauseGenerationReqInput(mode=mode))
+            # Check again while every DP rank is still running: a retract pause
+            # may leave a rank unable to drain.
+            out = await self._call_checkpoint(CheckpointReqType.STATE)
+            if out.success:
+                out = await self._call_checkpoint(CheckpointReqType.PREPARE)
+            if not out.success and out.state == CheckpointState.RUNNING:
+                await self.continue_generation(ContinueGenerationReqInput())
+            return out
+
+    async def checkpoint_restore(self: TokenizerManager) -> CheckpointReqOutput:
+        """Bring the KV cache back and continue generation."""
+        self.auto_create_handle_loop()
+        async with self.checkpoint_lock:
+            before = await self._call_checkpoint(CheckpointReqType.STATE)
+            out = await self._call_checkpoint(CheckpointReqType.RESTORE)
+            # Continue only the pause this cycle started, not a later user pause.
+            # With DP ranks restored by an earlier call, `before` is mixed.
+            if (
+                before.state != CheckpointState.RUNNING
+                and out.state == CheckpointState.RUNNING
+            ):
+                await self.continue_generation(ContinueGenerationReqInput())
+            return out
+
+    async def _call_checkpoint(
+        self: TokenizerManager, req_type: CheckpointReqType
+    ) -> CheckpointReqOutput:
+        results = await self.checkpoint_communicator(
+            CheckpointReqInput(req_type=req_type)
+        )
+        # DP ranks move independently.
+        out = CheckpointReqOutput.merge(results)
+        self.checkpoint_active = out.state != CheckpointState.RUNNING
+        return out
+
+    async def _refuse_continue_during_checkpoint(self: TokenizerManager) -> None:
+        # Continuing while the KV cache is released would schedule requests
+        # without one. A prepare issued through another tokenizer worker is
+        # not seen here.
+        if not self.checkpoint_active:
+            return
+        out = await self._call_checkpoint(CheckpointReqType.STATE)
+        if out.state != CheckpointState.RUNNING:
+            raise ValueError("Cannot continue generation during a process checkpoint")
 
     async def check_weights(
         self: TokenizerManager,
@@ -1077,7 +1140,15 @@ class TokenizerControlMixin:
         else:
             results = reader.read_all()
 
-        return results
+        # Each snapshot plus what was accepted toward its rank that it has not
+        # taken in: the requests that sit in the scheduler's input while it is
+        # busy, and those not sent to it yet.
+        pushed = self.all_pushed_to_ranks
+        if pushed is None:
+            return results
+        unsent = self.unsent_to_ranks
+        unsent_totals = None if unsent is None else unsent.totals()
+        return [pushed.fill(load, unsent_totals) for load in results]
 
     async def open_session(
         self: TokenizerManager,

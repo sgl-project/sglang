@@ -464,7 +464,10 @@ async fn forward_control_req(
     // so only a request sent straight to this route carries their message;
     // refuse it too, or the peer route would bypass that refusal.
     if state.server_args.api_keys.admin_api_key.is_none()
-        && routes.iter().copied().any(super::auth::is_admin_force)
+        && routes
+            .iter()
+            .copied()
+            .any(|route| super::auth::is_admin_force(route, &state.server_args.api_keys))
     {
         return super::auth::admin_key_missing();
     }
@@ -1178,6 +1181,7 @@ mod tests {
                 server_args,
                 chat_formatter: None,
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             }),
             intake_rx,
@@ -2575,6 +2579,23 @@ mod tests {
         let response = tokio::spawn(post(state, &forced[1]));
         let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap() else {
             panic!("the detach must reach the scheduler");
+        };
+        assert!(admission.try_accept());
+        drop(request);
+        let _ = response.await;
+
+        // An embedding package declared the profile routes optional: without
+        // an admin key, the relayed profile stop reaches the scheduler.
+        let mut args = rank0_args();
+        for route in ["/start_profile", "/stop_profile"] {
+            args.api_keys
+                .declared_levels
+                .insert(route.into(), crate::AuthLevel::AdminOptional);
+        }
+        let (state, intake_rx, _abort_rx) = test_state(args);
+        let response = tokio::spawn(post(state, &forced[3]));
+        let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap() else {
+            panic!("the profile stop must reach the scheduler");
         };
         assert!(admission.try_accept());
         drop(request);

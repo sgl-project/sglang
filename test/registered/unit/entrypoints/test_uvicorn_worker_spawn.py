@@ -105,7 +105,9 @@ class TestUvicornWorkerSpawn(CustomTestCase):
             mock.patch.object(
                 http_server,
                 "get_observability",
-                return_value=SimpleNamespace(log_level_http=None, log_level="error"),
+                return_value=SimpleNamespace(
+                    log_level_http=None, log_level="error", enable_metrics=False
+                ),
             ),
             mock.patch.object(http_server, "set_global_state"),
             mock.patch.object(http_server, "_global_state", None),
@@ -123,7 +125,8 @@ class TestUvicornWorkerSpawn(CustomTestCase):
                 server_args=None,
                 tokenizer_manager=mock.Mock(),
                 template_manager=None,
-                port_args=None,
+                # Workers > 1 removes the pushed-counts file on the way out.
+                port_args=SimpleNamespace(instance_id=f"uvicorn-spawn-{os.getpid()}"),
                 scheduler_infos=[{}],
                 subprocess_watchdog=None,
             )

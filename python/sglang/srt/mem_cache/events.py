@@ -31,6 +31,7 @@ from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
+    _is_bidir_extra_key,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
@@ -53,6 +54,13 @@ logger = logging.getLogger(__name__)
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.
 _LORA_ID_LEN = 32
+
+
+def _normalize_lora_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if not _is_bidir_extra_key(extra_key):
+        return extra_key
+    parts = extra_key.split("|", 2)
+    return parts[2] if len(parts) == 3 and parts[1].isdigit() else extra_key
 
 
 class _StorageEventSpan(msgspec.Struct):
@@ -152,17 +160,17 @@ class KvEventLoraNames(LoRANameTable):
         lora_name = lora_name or self._adapter_names.get(req.lora_id)
         if not lora_name:
             return
-        self._names[req.extra_key] = lora_name
+        self._names[_normalize_lora_extra_key(req.extra_key)] = lora_name
 
     def get(self, extra_key: Optional[str]) -> Optional[str]:
-        return self._names.get(extra_key)
+        return self._names.get(_normalize_lora_extra_key(extra_key))
 
     def resolve(self, extra_key: Optional[str]) -> Optional[str]:
         if not extra_key:
             return None
-        return self._names.get(extra_key) or self._adapter_names.get(
-            extra_key[-_LORA_ID_LEN:]
-        )
+        return self._names.get(
+            _normalize_lora_extra_key(extra_key)
+        ) or self._adapter_names.get(extra_key[-_LORA_ID_LEN:])
 
 
 class MmRoutingLabels:
@@ -306,7 +314,11 @@ def event_namespace_seed(
     if dynamo_format:
         return kv_event_namespace_seed(extra_key=extra_key, cache_salt=cache_salt)
     return kv_event_namespace_seed(
-        extra_key=extra_key if lora_names.get(extra_key) is not None else None,
+        extra_key=(
+            extra_key
+            if lora_names.get(extra_key) is not None or _is_bidir_extra_key(extra_key)
+            else None
+        ),
         cache_salt=None,
     )
 

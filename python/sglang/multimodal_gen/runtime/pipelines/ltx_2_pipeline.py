@@ -520,13 +520,14 @@ class LTX2TwoStageResidencyStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
-            return
+            return False
         phase = self._phase(use)
         if phase != self.manager._active_phase:
             self.enter_phase(phase)
+        return phase == self.manager._active_phase
 
     def enter_phase(self, phase: str) -> bool:
         return False
@@ -665,6 +666,8 @@ class LTX2TwoStageResidencyController:
 
 class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
     pipeline_name = "LTX2TwoStagePipeline"
+    # stage 2 mounts its own distilled LoRA
+    supports_request_lora = False
     STAGE_2_DISTILLED_SIGMA_VALUES = list(_SHARED_STAGE_2_DISTILLED_SIGMA_VALUES)
     STAGE_1_DISTILLED_LORA_STRENGTH = 0.0
     STAGE_2_DISTILLED_LORA_STRENGTH = 1.0

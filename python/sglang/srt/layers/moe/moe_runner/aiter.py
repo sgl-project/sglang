@@ -110,6 +110,7 @@ _AITER_ACTIVATIONS = {
     "silu": "Silu",
     "swiglu": "Swiglu",
     "situ": "Situv2",
+    "relu2": "Relu2",
 }
 
 
@@ -183,6 +184,13 @@ class AiterRunnerCore(MoeRunnerCore):
         running_state: dict,
         hooks: Optional[Any] = None,
     ) -> AiterRunnerOutput:
+        if (
+            self.config.activation == "relu2"
+            and not self.config.is_gated
+            and quant_info.quant_type == AiterQuantType.PER_1X32
+        ):
+            return self._run_relu2_routes(runner_input, quant_info)
+
         if self.config.no_combine and not _aiter_fused_moe_supports_no_combine():
             raise NotImplementedError(
                 "no_combine=True requested but the installed aiter.fused_moe does "
@@ -357,6 +365,51 @@ class AiterRunnerCore(MoeRunnerCore):
             **extra,
         )
         return AiterRunnerOutput(hidden_states=output)
+
+    def _run_relu2_routes(
+        self, runner_input: AiterRunnerInput, quant_info: AiterMoeQuantInfo
+    ) -> AiterRunnerOutput:
+        """Non-gated ReLU² MXFP4 experts (Ergo): one unweighted row per route.
+
+        The caller normalizes every route with its expert's scale before the weighted
+        top-k sum, so the sum cannot happen inside the GEMM and ``no_combine`` is required.
+        """
+        if not self.config.no_combine:
+            raise NotImplementedError(
+                "AITER ReLU² MXFP4 experts return one row per route; the model must "
+                "combine them (no_combine=True)."
+            )
+        hidden_states = runner_input.hidden_states
+        if hidden_states.shape[0] == 0:
+            return AiterRunnerOutput(
+                hidden_states=hidden_states.new_empty(
+                    (0, runner_input.topk_ids.shape[-1], hidden_states.shape[-1])
+                )
+            )
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or quant_info.b13 is not None
+            or quant_info.b2 is not None
+            or runner_input.a1_scale is not None
+            or quant_info.hidden_pad
+            or quant_info.intermediate_pad
+        ):
+            raise NotImplementedError(
+                "AITER ReLU² MXFP4 experts need bf16 activations, no bias and no "
+                "hidden/intermediate padding."
+            )
+        from sglang.kernels.ops.moe.ergo_relu2_routes import relu2_mxfp4_routes
+
+        routes = relu2_mxfp4_routes(
+            hidden_states.contiguous(),
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            quant_info.w13_scale,
+            quant_info.w2_scale,
+            runner_input.topk_ids,
+            quant_info.expert_mask,
+        )
+        return AiterRunnerOutput(hidden_states=routes)
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -616,11 +669,15 @@ def _pre_permute_deepep_to_aiter(
         is_w4a4 = weight_quant == AiterQuantType.PER_1X32
         is_fp4_dispatch = hidden_states.dtype == torch.float4_e2m1fn_x2
 
-        # AITER fused_moe Clamped-SwiGLU is dispatched with
-        # gate_mode=INTERLEAVE, for which AITER picks a bf16/fp8 `q_dtype_a`
-        # Refer to https://github.com/ROCm/aiter/blob/a2617c366dc7271a1662ecda2023d19f6ccefcec/aiter/fused_moe.py#L406-L412
-        swiglu_interleave = quant_info.swiglu_limit > 0 and get_bool_env_var(
-            "SGLANG_USE_AITER_MOE_GU_ITLV", "true"
+        # INTERLEAVE makes AITER consume bf16/fp8 activations instead of the
+        # packed FP4 payload, including unclamped models whose quant method
+        # supplies the effective gate mode explicitly.
+        gate_mode = (quant_info.fused_moe_kwargs or {}).get("gate_mode")
+        swiglu_interleave = (
+            str(getattr(gate_mode, "value", gate_mode)).lower() == "interleave"
+            if gate_mode is not None
+            else quant_info.swiglu_limit > 0
+            and get_bool_env_var("SGLANG_USE_AITER_MOE_GU_ITLV", "true")
         )
 
         # MXFP8 dispatch already carries fp8 data with group-32 e8m0 scales,

@@ -1,13 +1,17 @@
 """CPU checks of --enable-nvidia-megakernel's startup resolution."""
 
 import os
+import pickle
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
+from msgspec.structs import replace
+
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -17,7 +21,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, ISA, REPLICATION, server_args  # noqa: E402
+from _fakes import ARCH, ISA, REPLICATION, SPEC, server_args  # noqa: E402
 
 register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
@@ -38,6 +42,68 @@ class TestMegakernelGuards(CustomTestCase):
                 model=model, hf_config=None, capture_tail_hooks=[], is_draft=False
             )
         self.assertEqual(vars(model), {})
+
+    def test_launch_checks_use_resolved_settings_and_provider_support(self):
+        registry.register(architecture=ARCH, path="_fakes:SPEC")
+        args = server_args(enable_nvidia_megakernel=True, speculative_algorithm=None)
+        declare_resolution(
+            args, "test", pp_size=2, enable_lora=True, speculative_algorithm="DSPARK"
+        )
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH]), dtype="bfloat16"
+        )
+        with (
+            patch.object(binding, "plugin_reasons", return_value=[]),
+            patch.object(binding, "get_device_target", return_value=ISA),
+            patch.object(binding, "model_config_of", return_value=model_config),
+            self.assertRaises(ValueError) as error,
+        ):
+            binding.handle_nvidia_megakernel(args)
+        self.assertIn("pp_size=2 is in use", str(error.exception))
+        self.assertIn("enable_lora=True is in use", str(error.exception))
+        self.assertNotIn("speculative_algorithm", str(error.exception))
+
+    def test_lora_paths_implicitly_enable_lora_even_if_the_provider_accepts_paths(self):
+        spec = replace(
+            SPEC,
+            requires=replace(SPEC.requires, server_args={"lora_paths": frozenset()}),
+        )
+        args = server_args(lora_paths=["adapter"], speculative_algorithm=None)
+        reasons = binding.megakernel_launch_disable_reasons(args, spec)
+        self.assertEqual(
+            reasons, ["enable_lora=True is in use and fake does not accept it"]
+        )
+        self.assertEqual(
+            binding.megakernel_launch_disable_reasons(
+                server_args(
+                    enable_lora=False,
+                    lora_paths=["adapter"],
+                    speculative_algorithm=None,
+                ),
+                spec,
+            ),
+            [],
+        )
+
+    def test_provider_enable_lora_constraint_uses_the_implicit_value(self):
+        spec = replace(
+            SPEC,
+            requires=replace(
+                SPEC.requires,
+                server_args={
+                    "enable_lora": frozenset({True}),
+                    "lora_paths": frozenset(),
+                },
+            ),
+        )
+        registry.register(architecture=ARCH, path="_fakes:SPEC")
+        with patch.object(binding, "find_spec", return_value=(spec, "")):
+            _, reasons = megakernel_disable_reasons(
+                cfg=server_args(lora_paths=["adapter"], speculative_algorithm=None),
+                hf_config=SimpleNamespace(architectures=[ARCH]),
+                isa=ISA,
+            )
+        self.assertEqual(reasons, [])
 
     def test_an_unmet_tp_size_is_refused_and_an_empty_field_accepts_any(self):
         hf_config = SimpleNamespace(architectures=[ARCH], model_type="fake")
@@ -74,7 +140,7 @@ class TestFlagSetsEnv(CustomTestCase):
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
         with (
             patch.object(binding, "plugin_reasons", return_value=[]),
-            patch.object(binding, "device_isa", return_value=ISA),
+            patch.object(binding, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
             binding.handle_nvidia_megakernel(
@@ -86,6 +152,47 @@ class TestFlagSetsEnv(CustomTestCase):
             self.resolve()
         self.assertTrue(envs.SGLANG_ENABLE_EMBED_REPLICATION.get())
         self.assertIn(f"set {REPLICATION}=True for fake", "\n".join(logs.output))
+
+    def test_validation_probes_the_assigned_gpu_and_records_the_exact_provider(self):
+        registry.register(architecture=ARCH, path="_fakes:SPEC")
+        registry.register(architecture=ARCH, target=ISA, path="_fakes:REPLICATED")
+        hf_config = SimpleNamespace(architectures=[ARCH])
+        model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
+        args = server_args(enable_nvidia_megakernel=True, base_gpu_id=1)
+
+        def device_target(gpu_id=None):
+            return ISA if gpu_id == 1 else "sm_100"
+
+        with (
+            patch.object(binding, "plugin_reasons", return_value=[]),
+            patch.object(
+                binding, "get_device_target", side_effect=device_target
+            ) as target,
+            patch.object(binding, "model_config_of", return_value=model_config),
+        ):
+            binding.handle_nvidia_megakernel(args)
+
+        target.assert_called_once_with(1)
+        self.assertTrue(envs.SGLANG_ENABLE_EMBED_REPLICATION.get())
+        child_args = pickle.loads(pickle.dumps(args))
+        provider = child_args._nvidia_megakernel_provider
+        self.assertEqual(provider, ("_fakes:REPLICATED", SPEC.name, SPEC.api_version))
+        with (
+            patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=0)),
+            patch.object(binding, "get_device_target", return_value=ISA),
+            patch.object(binding, "_gather_tp", side_effect=lambda value: [value]),
+        ):
+            selected = binding._find_spec_on_every_rank(
+                hf_config=hf_config, is_draft=False, launch_provider=provider
+            )
+            self.assertEqual(selected.requires.env, {REPLICATION: True})
+
+            # Same name and API, but the worker has fallen back to another path.
+            del registry._REGISTRY[ARCH, ISA]
+            with self.assertRaisesRegex(ValueError, "rank 0:.*but launch validated"):
+                binding._find_spec_on_every_rank(
+                    hf_config=hf_config, is_draft=False, launch_provider=provider
+                )
 
     def test_a_set_value_is_kept_and_checked(self):
         os.environ[REPLICATION] = "1"
@@ -114,7 +221,7 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertNotIn("SGLANG_DSA_TOPK_BROADCAST", os.environ)
 
     def test_the_flag_sets_only_variables_read_when_a_model_is_built(self):
-        self.assertEqual(registry.FLAG_SETS_ENV, {REPLICATION})
+        self.assertEqual(binding.FLAG_SETS_ENV, {REPLICATION})
 
 
 if __name__ == "__main__":
