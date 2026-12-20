@@ -2024,7 +2024,7 @@ def _build_pool_entries(
                 device_pool=config.root,
                 layer_mapping=sidecar.layer_mapping,
                 transfer_layer_id_max=config.transfer_layer_id_max,
-                packed_draft_device_pools=config.packed_draft_device_pools,
+                packed_draft_device_pools=sidecar.packed_draft_device_pools,
                 device_translate=device_translate,
             )
         )

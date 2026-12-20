@@ -515,14 +515,15 @@ def _get_processor(
         else:
             raise
     except OSError:
-        # Bare-tekken Mistral3 repos (e.g. Mistral-Small-3.2) ship no HF processor files.
-        if config.model_type != "mistral3" or not is_bare_tekken_checkpoint(
-            tokenizer_name, revision
-        ):
+        # Bare-tekken Mistral3 / Mistral5 repos ship no HF processor files.
+        if config.model_type not in (
+            "mistral3",
+            "mistral5",
+        ) or not is_bare_tekken_checkpoint(tokenizer_name, revision):
             raise
         logger.info(
             "No HF processor files for bare-tekken %s; building PixtralProcessor "
-            "from config.json",
+            "from config",
             tokenizer_name,
         )
         processor = wrap_as_pixtral(
@@ -530,7 +531,7 @@ def _get_processor(
                 tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
             ),
             config,
-            spatial_merge_size=config.spatial_merge_size,
+            spatial_merge_size=getattr(config, "spatial_merge_size", None),
         )
 
     processor = _apply_image_processor_backend(
@@ -542,10 +543,9 @@ def _get_processor(
         image_processor_backend,
         kwargs,
     )
-    if (
-        isinstance(processor, PreTrainedTokenizerBase)
-        and getattr(config, "model_type", None) == "pixtral"
-    ):
+    if isinstance(processor, PreTrainedTokenizerBase) and getattr(
+        config, "model_type", None
+    ) in ("pixtral", "mistral5"):
         processor = wrap_as_pixtral(processor, config)
 
     tokenizer = get_tokenizer_from_processor(processor)

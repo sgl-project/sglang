@@ -407,6 +407,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc,
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
+        # Mistral 5 DSA allocates one extra spare page of FP8+FP32 index keys
+        # (plus 4x FP32 block-128 KV scales when running fp8_e4m3 KV cache).
+        mistral5_index_cell = self._compute_mistral5_dsa_cell_size(
+            hf_config=kvc.model_config.hf_config,
+            num_layers=self._num_layers,
+            kv_cache_dtype=kvc.kv_cache_dtype,
+        )
+        if mistral5_index_cell:
+            self._fixed_overhead_bytes += kvc.page_size * mistral5_index_cell
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             is_fused_sparse_kv_offload_enabled,
         )
@@ -500,14 +509,29 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # Under DCP a non-DSA draft pool spans the allocator's widened
                     # ids (KVCacheConfigurator.loc_space_scale) but keeps its KV
                     # heads unreplicated (ModelConfig.get_num_kv_heads).
-                    draft_cell_size = (
-                        self._compute_cell_size(kvc, num_layers, dcp_size=1)
-                        if dcp_size > 1
-                        else self._cell_size
-                    )
-                    draft_kv_size = int(
-                        draft_cell_size * draft_num_layers / int(num_layers)
-                    )
+                    draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
+                    if (
+                        not kvc.use_mla_backend
+                        and draft_kv_cache_dtype != kvc.kv_cache_dtype
+                    ):
+                        n_draft_kv = kvc.model_config.get_num_kv_heads(
+                            get_parallel().attn_tp_size
+                        )
+                        draft_kv_size = (
+                            n_draft_kv
+                            * (kvc.model_config.head_dim + kvc.model_config.v_head_dim)
+                            * draft_num_layers
+                            * torch._utils._element_size(draft_kv_cache_dtype)
+                        )
+                    else:
+                        draft_cell_size = (
+                            self._compute_cell_size(kvc, num_layers, dcp_size=1)
+                            if dcp_size > 1
+                            else self._cell_size
+                        )
+                        draft_kv_size = int(
+                            draft_cell_size * draft_num_layers / int(num_layers)
+                        )
                     self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
 
         # DFLASH/DSPARK: the draft's per-token KV cost can differ from the target's
@@ -791,7 +815,31 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         cell_size += self._compute_sdsa_cell_size(
             hf_config=model_config.hf_config, num_layers=num_layers
         )
+        cell_size += self._compute_mistral5_dsa_cell_size(
+            hf_config=model_config.hf_config,
+            num_layers=num_layers,
+            kv_cache_dtype=kvc.kv_cache_dtype,
+        )
         return cell_size
+
+    @staticmethod
+    def _compute_mistral5_dsa_cell_size(
+        *,
+        hf_config,
+        num_layers: int,
+        kv_cache_dtype: Optional[torch.dtype] = None,
+    ) -> int:
+        from sglang.srt.configs.mistral5 import mistral5_dsa_index_head_dim
+
+        index_head_dim = mistral5_dsa_index_head_dim(hf_config)
+        if index_head_dim is None or num_layers == 0:
+            return 0
+        # Mistral5DsaTokenToKVPool.index_k_packed stores FP8 index keys
+        # (index_head_dim bytes) + one FP32 scale (4 bytes) per token per
+        # full-attention layer, replicated on every rank. When fp8_e4m3 KV
+        # cache is active, kv_scales adds 4x FP32 (16 bytes) per token-layer.
+        kv_scale_bytes = 16 if kv_cache_dtype == torch.float8_e4m3fn else 0
+        return (index_head_dim + 4 + kv_scale_bytes) * num_layers
 
     @staticmethod
     def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:

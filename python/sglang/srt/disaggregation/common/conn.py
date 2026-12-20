@@ -2153,11 +2153,13 @@ class CommonKVManager(BaseKVManager):
 
         # Every send path rejects head-sharded KV block scales (MXFP8, FP4)
         # across attention TP sizes, so each request would fail at its first
-        # transfer.
+        # transfer. MQA (total_kv_head_num == 1) scales are replicated across
+        # attention-TP ranks and transfer via single-sender election.
         if (
             info.attn_tp_size != self.attn_tp_size
             and not self.is_mla_backend
             and not self.is_hybrid_mla_backend
+            and getattr(self.kv_args, "total_kv_head_num", None) != 1
         ):
             block_scale_states = [
                 st

@@ -740,8 +740,13 @@ def capture_prefill_graph(
     # level (e.g. DeepSeek-OCR: OCR wrapper -> Deepseek*ForCausalLM ->
     # text model -> `.layers`). Descend the `.model` chain until we find it.
     layer_model = language_model
-    while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
-        layer_model = layer_model.model
+    while not hasattr(layer_model, "layers"):
+        next_model = getattr(layer_model, "model", None) or getattr(
+            layer_model, "language_model", None
+        )
+        if next_model is None:
+            break
+        layer_model = next_model
 
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(
@@ -781,6 +786,14 @@ def capture_prefill_graph(
                 else ()
             ),
         )
+    ) or (
+        # Mistral 5 interleaves standalone dense MLP blocks (no attn/MoE) with
+        # RadixLinearAttention (GDP) and RadixAttention (DSA) blocks that break
+        # cleanly under BCG.
+        getattr(getattr(layer_model, "config", None), "model_type", None)
+        == "mistral5_text"
+        and prefill_backend == Backend.BREAKABLE
+        and any(layer is not None for layer in model_runner.attention_layers)
     )
     # A decoder may own fewer attention layers than the runner's layer range,
     # e.g. looped passes that share KV cache layers but keep per-visit states.

@@ -25,6 +25,7 @@ class HostPoolConfig(msgspec.Struct, frozen=True, kw_only=True):
     buffer_info: IndexKeyBufferInfo
     device_to_host_layer: dict[int, int]
     layer_mapping: dict[int, int]
+    packed_draft_device_pools: tuple[Any, ...] = ()
 
     def sidecar_spec(self) -> SidecarPoolSpec:
         return SidecarPoolSpec(pool_name=self.pool_name, indices_from_pool=PoolName.KV)
@@ -99,6 +100,7 @@ def _prepare_sidecar(
     model_layer_ids: tuple[int, ...],
     owned_layer_range: tuple[int, int],
     layer_mapping: dict[int, int],
+    packed_draft_device_pools: tuple[Any, ...] = (),
 ) -> HostPoolConfig:
     buffers = target.buffer_info
     if not isinstance(buffers, IndexKeyBufferInfo):
@@ -171,6 +173,7 @@ def _prepare_sidecar(
             for transfer, layer in layer_mapping.items()
             if layer in transfer_layers
         },
+        packed_draft_device_pools=packed_draft_device_pools,
     )
 
 
@@ -183,7 +186,10 @@ def prepare_host_pool_config(
     packed_draft_device_pools: tuple[Any, ...] = (),
 ) -> HostPoolGroupConfig:
     """Capture each provider once, check packing, and bind before allocating host memory."""
+    from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+
     # Hybrid pools pack their full-attention KV child into the KV host.
+    allow_draft_sidecar_subset = isinstance(root, Mistral5DsaTokenToKVPool)
     root, targets = _host_pool_infos(root)
     packed_drafts = tuple(_host_pool_infos(pool) for pool in packed_draft_device_pools)
     packed_draft_device_pools = tuple(pool for pool, _ in packed_drafts)
@@ -196,7 +202,12 @@ def prepare_host_pool_config(
         if not 0 <= device_id < root.layer_num:
             raise ValueError(f"device layer {device_id} outside [0, {root.layer_num})")
     for pool, pools in zip(packed_draft_device_pools, drafts):
-        if set(pools) != set(targets):
+        valid_pools = (
+            set(pools) <= set(targets)
+            if allow_draft_sidecar_subset
+            else set(pools) == set(targets)
+        )
+        if not valid_pools:
             raise ValueError(
                 f"packed draft pools {tuple(pools)} differ from target {tuple(targets)}"
             )
@@ -218,10 +229,15 @@ def prepare_host_pool_config(
     sidecars = tuple(
         _prepare_sidecar(
             info,
-            tuple(pools[name] for pools in drafts),
+            tuple(pools[name] for pools in drafts if name in pools),
             model_layer_ids=root.model_layer_ids,
             owned_layer_range=owned_range,
             layer_mapping=mapping,
+            packed_draft_device_pools=tuple(
+                pool
+                for pool, pools in zip(packed_draft_device_pools, drafts)
+                if name in pools
+            ),
         )
         for name, info in targets.items()
         if name != PoolName.KV

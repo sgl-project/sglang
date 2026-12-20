@@ -3347,14 +3347,23 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
+        from sglang.srt.configs.mistral5 import mistral5_dsa_index_head_dim
         from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
 
         sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
+        mistral5_head_dim = mistral5_dsa_index_head_dim(self.model_config.hf_config)
         if sdsa_head_dim is not None:
             from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
 
             pool_class = SdsaTokenToKVPool
             extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+        elif mistral5_head_dim is not None:
+            from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
+                Mistral5DsaTokenToKVPool,
+            )
+
+            pool_class = Mistral5DsaTokenToKVPool
+            extra_args["mistral5_index_head_dim"] = mistral5_head_dim
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
