@@ -2195,7 +2195,7 @@ def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
 
 
 class DecodePressure(msgspec.Struct, frozen=True):
-    """This selection may need retraction. Choose victims after pending results settle."""
+    """Provisional decode pressure before victim selection."""
 
     batch: ScheduleBatch
     initial_bs: int

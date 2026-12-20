@@ -6038,7 +6038,6 @@ class Scheduler(
     def _try_update_running_batch(
         self, batch: ScheduleBatch
     ) -> ScheduleBatch | DecodePressure | None:
-        # Defer with None or return pressure before selecting any victims.
         initial_bs = batch.batch_size()
 
         finishing_reqs = self._reqs_finishing_inflight(batch)
@@ -6077,16 +6076,14 @@ class Scheduler(
 
         offload = self.decode_offload_manager
         if offload is not None:
-            # Processing the previous result can submit new copies. Completed
-            # copies can in turn release the KV needed by the remaining rows.
+            # A finished request may release its KV when its final copy completes.
             offload.check_offload_progress()
 
+        # retract_decode always takes a first victim from a multi-row batch.
         kv_full = pressure.kv_full
         if result_processed or offload is not None:
             kv_full = not batch.check_decode_mem()
 
-        # retract_decode takes its first victim unconditionally for a multi-row
-        # batch. Recheck before entering it, even if the first check failed.
         return self._finish_running_batch(
             batch=batch,
             initial_bs=pressure.initial_bs,

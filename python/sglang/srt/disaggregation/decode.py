@@ -4279,7 +4279,7 @@ class SchedulerDisaggregationDecodeMixin:
                 plan = self.get_next_disagg_decode_batch_to_run(
                     running_batch=self.running_batch, overlap=True
                 )
-                # Only an old step can be owed. The next push is for this turn.
+                # Selection may have consumed the previous step.
                 process_after_launch = bool(self.inflight_steps)
                 self.running_batch = plan.running_batch
                 batch = plan.batch_to_run
@@ -4341,10 +4341,7 @@ class SchedulerDisaggregationDecodeMixin:
     def get_next_disagg_decode_batch_to_run(
         self: Scheduler, running_batch: ScheduleBatch, *, overlap: bool = False
     ) -> NextBatchPlan:
-        """Merge prebuilt requests and select the next decode batch.
-
-        Only the overlap loop can settle a pending result during selection.
-        """
+        """Merge prebuilt requests and select the next decode batch."""
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4375,8 +4372,7 @@ class SchedulerDisaggregationDecodeMixin:
         if not running_batch.is_empty():
             ret = self._try_update_running_batch(running_batch)
             if isinstance(ret, DecodePressure):
-                # A live recurrent slot may already have consumed the last
-                # output. Commit the sample before choosing snapshot victims.
+                # Snapshot recurrent state and token history at the same step.
                 settle = False
                 if overlap and self.inflight_steps:
                     backend = get_disagg().disaggregation_decode_retraction_backup

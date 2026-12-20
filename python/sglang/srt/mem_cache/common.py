@@ -387,7 +387,6 @@ def backup_kv_cache(
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
-    # The live recurrent slot must describe the same prefix as output_ids.
     assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)

@@ -211,7 +211,7 @@ class DecodeKVCacheOffloadManager:
 
     @contextmanager
     def defer_incremental_offloads(self, running_reqs: ReqList):
-        # Final copies still go directly to offload_kv_cache before release.
+        """Defer incremental writes until retraction has selected survivors."""
         assert self._deferred_offloads is None
         self._deferred_offloads = pending = []
         try:
@@ -323,7 +323,7 @@ class DecodeKVCacheOffloadManager:
         self.require_no_pending_offload()
 
     def require_no_pending_offload(self):
-        """Check all peers before releasing pages still read by device copies."""
+        """Refuse retraction on every rank if any device copy is pending."""
         cc = self.cache_controller
         # Retraction frees the device KV these copies read. Storage backups read only
         # host memory, so they do not count.

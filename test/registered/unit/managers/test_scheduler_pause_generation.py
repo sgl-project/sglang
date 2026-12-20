@@ -52,6 +52,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import (
     idle_sampling_params_pool,
+    make_inflight_steps,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -257,6 +258,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             req_to_token=torch.arange(8).unsqueeze(0)
         )
         manager.page_size = 1
+        manager._deferred_offloads = None
         manager.offload_stride = 1
         manager.request_counter = 0
         manager.tp_world_size = tp_world_size
@@ -529,6 +531,185 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self._retract_by_kv_full(scheduler, req)
 
         self.assertEqual(frees, [("run", True)])
+
+    def _pd_decode_scheduler(self, backend="cpu_tensor"):
+        scheduler = self._new_scheduler()
+        self.enterContext(
+            get_context().override_server_args(
+                disable_overlap_schedule=False,
+                disaggregation_mode="decode",
+                disaggregation_decode_retraction_backup=backend,
+            )
+        )
+        scheduler.scheduler_stage_metrics = None
+        scheduler.forward_ct = 2
+        scheduler.token_to_kv_pool_allocator.state = None
+        scheduler.tree_cache.token_to_kv_pool_allocator.state_slots = None
+        scheduler.new_token_ratio_tracker = MagicMock(current=0.5)
+        scheduler.get_new_prebuilt_batch = MagicMock(return_value=None)
+        scheduler.dp_attn_adapter = MagicMock()
+        scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = lambda b: b
+        scheduler.request_retirer = MagicMock()
+        self._spy_requeue(scheduler)
+
+        reqs = [self._make_req(rid) for rid in ("first", "second")]
+        move(reqs, scheduler.running_reqs)
+        batch = scheduler.running_batch = self._make_batch(
+            scheduler, reqs, forward_mode=ForwardMode.DECODE, with_tensors=True
+        )
+        batch.prepare_for_decode = MagicMock()
+        batch.check_decode_mem = lambda selected_indices=None: (
+            len(selected_indices if selected_indices is not None else batch.reqs) < 2
+        )
+        scheduler.inflight_steps = make_inflight_steps((batch.copy(), [2, 3]))
+
+        def commit(previous, tokens):
+            for req in previous.reqs:
+                req.output_ids.extend(tokens)
+                if scheduler.decode_offload_manager is not None and not req.finished():
+                    scheduler.decode_offload_manager.offload_incremental(req)
+
+        scheduler.process_batch_result = MagicMock(side_effect=commit)
+        return scheduler
+
+    def test_pd_overlap_commits_only_the_previous_result(self):
+        for backend, rebootstrap, early, expected in (
+            ("cpu_tensor", False, False, [2, 3]),
+            ("host_pool", False, False, [2, 3]),
+            ("cpu_tensor", False, True, [2, 3]),
+            ("none", False, False, []),
+            ("cpu_tensor", True, False, []),
+        ):
+            with self.subTest(backend=backend, rebootstrap=rebootstrap, early=early):
+                scheduler = self._pd_decode_scheduler(backend)
+                scheduler.gracefully_exit = False
+
+                def stop_after_iteration():
+                    scheduler.gracefully_exit = True
+
+                scheduler.ingest_requests = stop_after_iteration
+                scheduler.increment_scheduler_iterations = MagicMock()
+                scheduler.disagg_decode_prealloc_queue = MagicMock()
+                scheduler.process_decode_queue = MagicMock(return_value=False)
+                scheduler.should_process_last_batch_early = lambda last: early
+                scheduler.ngram_embedding_manager = MagicMock()
+                scheduler.ngram_embedding_manager.prepare_for_forward.side_effect = (
+                    lambda batch, **kw: batch
+                )
+                scheduler._flush_staging_scatters = MagicMock()
+                scheduler._apply_war_barrier = MagicMock()
+                scheduler.run_batch = MagicMock(return_value="next")
+
+                def retract(req, **kwargs):
+                    self.assertEqual(list(req.output_ids), expected)
+                    return True
+
+                scheduler.request_retirer.retract.side_effect = retract
+                with patch(
+                    "sglang.srt.mem_cache.common.retraction_needs_rebootstrap",
+                    return_value=rebootstrap,
+                ):
+                    scheduler.event_loop_overlap_disagg_decode()
+                scheduler.request_retirer.retract.assert_called_once()
+                scheduler.process_batch_result.assert_called_once()
+                self.assertEqual(
+                    [step.result for step in scheduler.inflight_steps], ["next"]
+                )
+
+    def test_pd_selection_only_settles_under_pressure(self):
+        scheduler = self._pd_decode_scheduler()
+        scheduler.running_batch.check_decode_mem = MagicMock(return_value=True)
+        scheduler.get_next_disagg_decode_batch_to_run(
+            scheduler.running_batch, overlap=True
+        )
+        scheduler.process_batch_result.assert_not_called()
+        with (
+            patch("sglang.srt.managers.scheduler.TEST_RETRACT", True),
+            patch("sglang.srt.managers.scheduler.TEST_RETRACT_INTERVAL", 2),
+        ):
+            scheduler.get_next_disagg_decode_batch_to_run(
+                scheduler.running_batch, overlap=True
+            )
+        scheduler.process_batch_result.assert_called_once()
+        scheduler.request_retirer.retract.assert_called_once()
+
+    def test_pd_selection_preserves_other_pipeline_steps(self):
+        scheduler = self._pd_decode_scheduler()
+        pending = scheduler.inflight_steps.oldest()
+        scheduler.get_next_disagg_decode_batch_to_run(scheduler.running_batch)
+        self.assertIs(scheduler.inflight_steps.oldest(), pending)
+        scheduler.process_batch_result.assert_not_called()
+
+    def test_pd_pressure_writes_only_surviving_rows(self):
+        scheduler = self._pd_decode_scheduler()
+        _, manager, _ = self._pending_offload(offload=False)
+        scheduler.decode_offload_manager = manager
+        manager.offload_kv_cache = MagicMock()
+        manager.require_no_pending_offload = MagicMock(
+            wraps=manager.require_no_pending_offload
+        )
+
+        def retract(req, **kwargs):
+            manager.require_no_pending_offload.assert_called_once()
+            manager.offload_kv_cache.assert_not_called()
+            return True
+
+        scheduler.request_retirer.retract.side_effect = retract
+        plan = scheduler.get_next_disagg_decode_batch_to_run(
+            scheduler.running_batch, overlap=True
+        )
+        scheduler.request_retirer.retract.assert_called_once()
+        self.assertEqual(plan.batch_to_run.batch_size(), 1)
+        manager.offload_kv_cache.assert_called_once_with(plan.batch_to_run.reqs[0])
+
+    @staticmethod
+    def _finish_pd_batch(previous, tokens):
+        for req in previous.reqs:
+            req.finished_reason = FINISH_LENGTH(1)
+
+    def test_pd_completion_rechecks_capacity_after_merge(self):
+        scheduler = self._pd_decode_scheduler()
+        new = self._make_req("new")
+        scheduler.req_to_token_pool.resident_row_lifecycle = None
+        scheduler.batch_result_processor = MagicMock()
+        scheduler.get_new_prebuilt_batch.return_value = self._make_batch(
+            scheduler, [new], with_tensors=True
+        )
+
+        scheduler.process_batch_result.side_effect = self._finish_pd_batch
+        plan = scheduler.get_next_disagg_decode_batch_to_run(
+            scheduler.running_batch, overlap=True
+        )
+        self.assertEqual(plan.batch_to_run.reqs, [new])
+        self.assertFalse(new.output_ids)
+        scheduler.request_retirer.retract.assert_not_called()
+
+    def test_pd_completion_allows_idle_sync(self):
+        scheduler = self._pd_decode_scheduler()
+        idle = ScheduleBatch(reqs=[], forward_mode=ForwardMode.IDLE)
+        scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch = MagicMock(
+            return_value=idle
+        )
+
+        scheduler.process_batch_result.side_effect = self._finish_pd_batch
+        plan = scheduler.get_next_disagg_decode_batch_to_run(
+            scheduler.running_batch, overlap=True
+        )
+        scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.assert_called_once_with(
+            None
+        )
+        self.assertIs(plan.batch_to_run, idle)
+        scheduler.request_retirer.retract.assert_not_called()
+
+    def test_failed_selection_discards_pending_writes(self):
+        req, manager, _ = self._pending_offload(offload=False)
+        with self.assertRaisesRegex(RuntimeError, "selection failed"):
+            with manager.defer_incremental_offloads([req]):
+                manager.offload_incremental(req)
+                raise RuntimeError("selection failed")
+        manager.cache_controller.write.assert_not_called()
+        manager.offload_incremental(req)
+        manager.cache_controller.write.assert_called_once()
 
     def test_retraction_refused_while_any_rank_tracks_an_offload_copy(self):
         """Retraction must be refused on every rank while any rank still tracks a
