@@ -1,6 +1,8 @@
 """XPU wo_a front end: one Triton launch does the inverse RoPE and the MXFP8
 quantization that apply_rotary_emb_triton + xpu_mxfp8_quantize did per group."""
 
+import sys
+
 import pytest
 import torch
 
@@ -97,3 +99,7 @@ def test_hw_convert_stays_within_one_code():
     assert torch.equal(hw_scales.view(torch.uint8), scales.view(torch.uint8))
     delta = (hw_codes.view(torch.uint8).int() - codes.view(torch.uint8).int()).abs()
     assert int(delta.max()) <= 1 and (delta > 0).float().mean().item() < 0.01
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

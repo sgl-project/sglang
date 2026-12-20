@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.engram_config import EngramConfig, EngramLookup
 from sglang.srt.layers import engram
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -29,7 +30,12 @@ def _rank_tables(bounds, tp_size, seed=0):
     tables = []
     for rank in range(tp_size):
         parallel = SimpleNamespace(tp_size=tp_size, tp_rank=rank, tp_group=None)
-        with patch.object(engram, "get_parallel", return_value=parallel):
+        # The lookup the XPU server resolves (no published exec config here).
+        config = EngramConfig(lookup=EngramLookup.ALL_REDUCE)
+        with (
+            patch.object(engram, "get_parallel", return_value=parallel),
+            patch.object(engram, "resolve_engram_config", return_value=config),
+        ):
             table = engram.EngramEmbedding(rows, DIM, 1, column_bounds=bounds)
         table._load_rows(table.weight, weight)
         table._load_rows(table.scale, scale)

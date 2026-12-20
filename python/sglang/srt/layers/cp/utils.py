@@ -435,8 +435,10 @@ def cp_gather_last_tokens(x: Any, forward_batch) -> Optional[Any]:
     rows zero), for a logits step that reads nothing else; None when the strategy
     cannot (the caller then gathers everything)."""
     strategy = get_cp_strategy()
-    gather_rows = getattr(strategy, "gather_token_rows", None)
-    if gather_rows is None or forward_batch.extend_seq_lens_cpu is None:
+    if (
+        not isinstance(strategy, InterleaveCPStrategy)
+        or forward_batch.extend_seq_lens_cpu is None
+    ):
         return None
     last, end = [], 0
     for n in forward_batch.extend_seq_lens_cpu:
@@ -448,7 +450,7 @@ def cp_gather_last_tokens(x: Any, forward_batch) -> Optional[Any]:
         if item is None:
             out.append(None)
             continue
-        rows = gather_rows(item, forward_batch, last)
+        rows = strategy.gather_token_rows(item, forward_batch, last)
         if rows is None:
             return None
         out.append(rows)

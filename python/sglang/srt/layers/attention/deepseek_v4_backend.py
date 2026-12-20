@@ -3993,12 +3993,12 @@ class DeepseekV4AttnBackend(
         """Decode or target-verify; an extend batch passes ``extend_offsets``, the int32
         (first row, row count) of each request. ``projected`` is the compressor's
         projection of ``x`` when the caller already has it."""
-        if _is_xpu:
-            from sgl_kernel import index_k_norm_rope_pack_store
-        else:
+        if not _is_xpu:
             from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
                 index_k_norm_rope_pack_store,
             )
+        else:
+            from sgl_kernel import index_k_norm_rope_pack_store
 
         from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
             c1_decode_norm_rope_store,
@@ -4272,21 +4272,7 @@ class DeepseekV4AttnBackend(
         # Index keys come from the pre-RoPE latent, so publish them first. Stored
         # as fp4 (per-32 ue8m0, no hadamard), matching the reference indexer.
         if layer.indexer is not None and layer.indexer.owns_k:
-            if _is_xpu:
-                from sgl_kernel import index_k_norm_rope_pack_store
-
-                indexer = layer.indexer
-                index_k_norm_rope_pack_store(
-                    indexer.forward_wk(latent),
-                    indexer.k_norm.weight,
-                    indexer.k_norm.eps,
-                    torch.view_as_real(layer.freqs_cis).flatten(-2),
-                    group_pos,
-                    slots,
-                    pool.get_index_k_with_scale_buffer(layer.layer_id),
-                    ratio=layer.compress_ratio,
-                )
-            elif (
+            if (
                 fuse_index_store
                 and latent.is_cuda
                 and torch.version.cuda is not None
@@ -4305,6 +4291,20 @@ class DeepseekV4AttnBackend(
                     indexer.rope_head_dim,
                     cache=pool.get_index_k_with_scale_buffer(layer.layer_id),
                     loc=slots,
+                )
+            elif _is_xpu:
+                from sgl_kernel import index_k_norm_rope_pack_store
+
+                indexer = layer.indexer
+                index_k_norm_rope_pack_store(
+                    indexer.forward_wk(latent),
+                    indexer.k_norm.weight,
+                    indexer.k_norm.eps,
+                    torch.view_as_real(layer.freqs_cis).flatten(-2),
+                    group_pos,
+                    slots,
+                    pool.get_index_k_with_scale_buffer(layer.layer_id),
+                    ratio=layer.compress_ratio,
                 )
             else:
                 pool.set_index_k_fp4(
@@ -4942,7 +4942,7 @@ class DeepseekV4AttnBackend(
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
                 if (
-                    is_cuda()
+                    not _is_xpu
                     and self.is_dsv41
                     and (
                         not self._swa_interleaved

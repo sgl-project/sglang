@@ -703,9 +703,6 @@ def dspark_v4_ckpt_name_to_param(name: str) -> Optional[str]:
         return None
     mapped_rest = mapped_rest.replace(".gate.bias", ".gate.e_score_correction_bias")
     mapped_rest = mapped_rest.replace(".scale", ".weight_scale_inv")
-    # compressed-tensors packs 4-bit weights under `weight_packed`; sglang
-    # registers them as `weight` (as the target's loader maps them).
-    mapped_rest = mapped_rest.replace(".weight_packed", ".weight")
     return f"stages.{stage_id}.{mapped_rest}"
 
 
@@ -731,8 +728,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
+        # XPU runs the compressed-tensors draft on its per-layer schemes.
         quantization_config = getattr(config, "quantization_config", None) or {}
-        if quantization_config.get("quant_method") != "compressed-tensors":
+        if (
+            not _is_xpu
+            or quantization_config.get("quant_method") != "compressed-tensors"
+        ):
             return None
         return _DSparkV4QuantNameMapper()
 
@@ -1150,10 +1151,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     if weight_name not in mapped:
                         continue
                     candidate = mapped.replace(weight_name, param_name)
-                    # The split-expert compressed-tensors MoE scheme keeps the
-                    # checkpoint's `weight_packed` name (w13_weight_packed).
-                    if candidate not in params_dict:
-                        candidate = f"{candidate}_packed"
                     if candidate not in params_dict:
                         continue
                     param = params_dict[candidate]

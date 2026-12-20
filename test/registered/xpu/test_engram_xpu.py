@@ -1,6 +1,8 @@
 """XPU runs the Engram device-table gather and the gate as Triton kernels (not the
 torch fallbacks); both must reproduce the torch lookup and gate."""
 
+import sys
+
 import pytest
 import torch
 
@@ -75,3 +77,7 @@ def test_gate_matches_torch_fallback():
     torch.testing.assert_close(got, want, rtol=2**-7, atol=1e-6)
     image_rows = input_ids == image_id
     assert torch.equal(got[image_rows], x[image_rows])
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

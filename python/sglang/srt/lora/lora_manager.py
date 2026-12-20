@@ -787,8 +787,9 @@ class LoRAManager:
                     "DeepSeek-V4.1 attention LoRA requires --lora-backend triton_v2 "
                     "without CP or flashmla_mega. Use --dsv4-attn-backend flashmla."
                 )
-            if "self_attn.wo_a" in self.target_modules and getattr(
-                self.base_model, "wo_a_fp8", False
+            if "self_attn.wo_a" in self.target_modules and (
+                getattr(self.base_model, "wo_a_fp8", False)
+                or getattr(self.base_model, "use_xpu_mxfp8_wo_a", False)
             ):
                 raise ValueError(
                     "DeepSeek-V4.1 wo_a LoRA requires a BF16 base projection"

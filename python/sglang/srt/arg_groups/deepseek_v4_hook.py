@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import os
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.engram_config import (
@@ -134,25 +133,20 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
 
 
 def _apply_dsv41_xpu_env_defaults(server_args: ServerArgs) -> None:
-    """DeepSeek-V4.1 on XPU: environment defaults the worker processes inherit;
-    an explicit setting wins. The in-process ones live in models/deepseek_common/
-    dsv41_xpu.py."""
+    """DeepSeek-V4.1 on XPU under prefill CP: the replicated shared expert, read
+    before the model is built; an explicit setting wins. The in-process switches
+    live in models/deepseek_common/dsv41_xpu.py."""
     cfg = resolving_view(server_args)
     if not (
         get_platform().is_xpu
+        and cfg.enable_prefill_cp
         and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
     ):
         return
-    # The workers take V41_NEW when their sgl-kernel-xpu reads it, else V4
-    # (select_dsv4_kv_layout).
-    if not envs.SGLANG_DSV4_KV_LAYOUT.is_set():
-        envs.SGLANG_DSV4_KV_LAYOUT.set("auto")
     # The CP MoE prequant runs the replicated shared expert on the local shard;
     # without CP it costs decode ~1 ms per step and breaks DSpark.
-    if cfg.enable_prefill_cp and not envs.SGLANG_SHARED_EXPERT_TP1.is_set():
+    if not envs.SGLANG_SHARED_EXPERT_TP1.is_set():
         envs.SGLANG_SHARED_EXPERT_TP1.set(True)
-    # oneCCL reads it when the first communicator is created, in the workers.
-    os.environ.setdefault("CCL_SYCL_COPY_ENGINE", "1")
 
 
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
@@ -292,20 +286,22 @@ def _xpu_interleave_cp_replays_tail(cfg) -> bool:
 
 
 def _resolve_v41_cp_text_only(server_args: ServerArgs) -> None:
-    """A V4.1 checkpoint with a vision tower serves text only under prefill CP:
-    DeepseekV4ForCausalLM refuses to build the tower with CP. Without this, the
-    server fails at model construction, after the weights start loading."""
+    """On XPU, a V4.1 checkpoint with a vision tower serves text only under
+    prefill CP: the XPU path does not run the vision tower with CP. Other
+    platforms keep the tower (DeepseekV4ForCausalLM checks PP and the MoE A2A
+    backend)."""
     cfg = resolving_view(server_args)
     hf_config = model_config_of(server_args).hf_config
     if (
-        hf_config.model_type != "deepseek_v41"
+        not get_platform().is_xpu
+        or hf_config.model_type != "deepseek_v41"
         or hf_config.vision_n_layers <= 0
         or cfg.language_model_only
         or hf_config.language_model_only
     ):
         return
     logger.warning(
-        "DeepSeek-V4.1 prefill CP does not run the vision tower; serving text "
+        "DeepSeek-V4.1 prefill CP on XPU does not run the vision tower; serving text "
         "only (--language-model-only). Multimodal requests are rejected."
     )
     declare_resolution(server_args, "validate_deepseek_v4_cp", language_model_only=True)

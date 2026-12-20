@@ -9,10 +9,10 @@ from sglang.srt.arg_groups.deepseek_v4_hook import (
     _xpu_interleave_cp_replays_tail,
     validate_deepseek_v4_cp,
 )
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.layers.attention import deepseek_v4_backend as backend
 from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -99,6 +99,8 @@ def _v41_cp_args(vision_n_layers, **overrides):
             "cp_strategy": "interleave",
             "tp_size": 2,
             "attention_backend": "dsv4",
+            # What the MoE arg resolution publishes before this hook runs.
+            "moe_a2a_backend": "none",
             **overrides,
         }
     )
@@ -117,13 +119,22 @@ def _v41_cp_args(vision_n_layers, **overrides):
 
 
 class TestV41CpTextOnly(CustomTestCase):
-    @override_platform(is_hip=False, is_npu=False, is_musa=False)
+    @override_platform(is_xpu=True, is_hip=False, is_npu=False, is_musa=False)
     def test_vision_checkpoint_serves_text_only_under_cp(self):
         args = _v41_cp_args(vision_n_layers=27)
         validate_deepseek_v4_cp(args)
         self.assertTrue(resolving_view(args).language_model_only)
 
-    @override_platform(is_hip=False, is_npu=False, is_musa=False)
+    @override_platform(is_xpu=False, is_hip=False, is_npu=False, is_musa=False)
+    def test_vision_checkpoint_keeps_the_tower_off_xpu(self):
+        """Other platforms build the vision tower under prefill CP
+        (DeepseekV4ForCausalLM checks PP and the MoE A2A backend), so the
+        XPU text-only fallback must not strip their multimodal serving."""
+        args = _v41_cp_args(vision_n_layers=27)
+        validate_deepseek_v4_cp(args)
+        self.assertFalse(resolving_view(args).language_model_only)
+
+    @override_platform(is_xpu=True, is_hip=False, is_npu=False, is_musa=False)
     def test_text_checkpoint_and_no_cp_are_left_alone(self):
         for args in (
             _v41_cp_args(vision_n_layers=0),

@@ -186,31 +186,37 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
     ) -> torch.Tensor:
         if not self.use_native:
             return torch.nn.functional.linear(x, layer.dequantized_weight, bias)
-        if _is_xpu:
-            if (
-                layer.weight_prepacked is not None
-                and bias is None
-                and layer.orig_dtype == torch.bfloat16
-                and _num_rows(x) >= XPU_MXFP8_PREPACKED_LINEAR_MIN_M
-            ):
-                from sgl_kernel import mxfp8_linear
-
-                return mxfp8_linear(
-                    x,
-                    weight_packed=layer.weight_prepacked,
-                    weight_scale=layer.weight_scale,
-                )
-            return xpu_mxfp8_scaled_mm_linear_kmajor(
+        if not _is_xpu:
+            return self.w8a8_mxfp8_linear(
                 input=x,
                 weight=layer.weight,
                 weight_scale=layer.weight_scale,
+                input_scale=None,
                 bias=bias,
-                output_dtype=layer.orig_dtype,
             )
-        return self.w8a8_mxfp8_linear(
-            input=x,
-            weight=layer.weight,
+        return _apply_weights_xpu(layer, x, bias)
+
+
+def _apply_weights_xpu(
+    layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
+) -> torch.Tensor:
+    if (
+        layer.weight_prepacked is not None
+        and bias is None
+        and layer.orig_dtype == torch.bfloat16
+        and _num_rows(x) >= XPU_MXFP8_PREPACKED_LINEAR_MIN_M
+    ):
+        from sgl_kernel import mxfp8_linear
+
+        return mxfp8_linear(
+            x,
+            weight_packed=layer.weight_prepacked,
             weight_scale=layer.weight_scale,
-            input_scale=None,
-            bias=bias,
         )
+    return xpu_mxfp8_scaled_mm_linear_kmajor(
+        input=x,
+        weight=layer.weight,
+        weight_scale=layer.weight_scale,
+        bias=bias,
+        output_dtype=layer.orig_dtype,
+    )

@@ -2364,6 +2364,7 @@ class Envs:
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
     # FlashMLA's 2026.09.30 kernels) or "auto" (v41 on SM100, v4 elsewhere).
+    # Unset on XPU with DeepSeek-V4.1: auto (v41_new when the build reads it).
     SGLANG_DSV4_KV_LAYOUT = EnvStr("v4")
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
@@ -2460,21 +2461,6 @@ class Envs:
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
-    # XPU DeepSeek-V4.1 prefill CP: the MoE combine writes e4m3 blocks and the
-    # sgl-kernel-xpu reduce-scatter pushes them, half the bytes of bf16
-    # (lossy, ~2% relative error).
-    SGLANG_OPT_DSV41_XPU_CP_FP8_COMM = EnvBool(True)
-    # XPU DeepSeek-V4.1 sparse prefill: the sparse MLA kernel reads the MXFP8 paged
-    # caches directly (dequant inside the kernel) instead of a bf16 workspace; under
-    # prefill CP it reads an MXFP8 copy of the gathered rows. Needs
-    # flash_mla_features().fp8_paged_prefill.
-    # Unset: on for DeepSeek-V4.1 on XPU.
-    SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL = EnvBool(None)
-    # XPU: MXFP8 dense linears on sgl_kernel.mxfp8_linear instead of oneDNN
-    # _scaled_mm for M >= 2048 (decode keeps oneDNN); keeps a prepacked copy of
-    # each weight (~5 GB per rank on DeepSeek-V4.1). Unset: on for DeepSeek-V4.1
-    # on XPU, off elsewhere.
-    SGLANG_OPT_XPU_MXFP8_PREPACKED_LINEAR = EnvBool(None)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16

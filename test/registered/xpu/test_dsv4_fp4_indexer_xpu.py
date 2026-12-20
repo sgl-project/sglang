@@ -1,5 +1,6 @@
 """XPU FP4 indexer, full top-k, and candidate-indexer contracts."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -402,3 +403,7 @@ def test_fp4_index_q_layout_matches_consumers():
     # gaussian inputs, and the fused weights must be finite.
     assert q_scale.view(torch.uint8).count_nonzero() > 0
     assert torch.isfinite(weights).all()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

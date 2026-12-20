@@ -57,20 +57,17 @@ class TestDsv41XpuGate(CustomTestCase):
         self.assertTrue(dsv41_xpu.cp_fp8_comm_enabled())
         # Under CP the workspace holds MXFP8 rows for the same kernel.
         self.assertTrue(dsv41_xpu.fp8_direct_prefill_enabled())
-        with envs.SGLANG_OPT_DSV41_XPU_CP_FP8_COMM.override(False):
-            self.assertFalse(dsv41_xpu.cp_fp8_comm_enabled())
 
-    def test_explicit_setting_wins(self):
+    def test_explicit_indexer_setting_wins(self):
         self._configure(V41)
-        with envs.SGLANG_OPT_XPU_MXFP8_PREPACKED_LINEAR.override(False):
-            self.assertFalse(dsv41_xpu.mxfp8_prepacked_linear_enabled())
-        self._state.stop()
-        self._state.start()
+        with envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.override(False):
+            self.assertFalse(dsv41_xpu.indexer_tp_shard_enabled())
+        self._configure(OTHER)
         with envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.override(True):
             self.assertTrue(dsv41_xpu.indexer_tp_shard_enabled())
 
     @staticmethod
-    def _kernel(calls, *, mxfp4_act_input=True):
+    def _kernel(calls, *, mxfp4_act_input=True, push_reduce_scatter=True):
         kernel = types.ModuleType("sgl_kernel")
         kernel.fused_experts_features = lambda: SimpleNamespace(
             mxfp4_act_input=mxfp4_act_input
@@ -83,7 +80,7 @@ class TestDsv41XpuGate(CustomTestCase):
             set_triton_combine=lambda on: calls.append(("combine", on))
         )
         kernel.ccl = SimpleNamespace(
-            push_reduce_scatter_supported=lambda: True,
+            push_reduce_scatter_supported=lambda: push_reduce_scatter,
             set_push_reduce_scatter=lambda on, fp8: calls.append(("rs", on, fp8)),
         )
         return kernel
@@ -106,6 +103,19 @@ class TestDsv41XpuGate(CustomTestCase):
         self.assertIn(("combine", False), calls)
         self.assertIn(("fused", False), calls)
         self.assertIn(("no_sync", False), calls)
+
+    def test_fp8_reduce_scatter_follows_push_reduce_scatter(self):
+        """Where ccl.push_reduce_scatter_supported() is False every rank must take
+        the bf16 oneCCL reduce-scatter: the FP8 switch follows the push one, so no
+        rank pushes e4m3 blocks the others do not expect."""
+        calls = []
+        kernel = self._kernel(calls, push_reduce_scatter=False)
+        with (
+            patch.object(dsv41_xpu, "is_xpu", return_value=True),
+            patch.dict("sys.modules", {"sgl_kernel": kernel}),
+        ):
+            dsv41_xpu.configure(hf_config=V41, enable_prefill_cp=True)
+        self.assertIn(("rs", False, False), calls)
 
     def test_next_engine_resets_kernel_switches(self):
         """A process that builds DSv4.1 + CP, then another DSv4 model, must not

@@ -100,15 +100,15 @@ def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
     """Map global expert ids while preserving the ``-1`` drop sentinel."""
-    if _is_xpu:
-        from sglang.kernels.ops.moe.xpu_routing_fused import map_local_experts_xpu
+    if not _is_xpu:
+        return torch.where(
+            topk_ids < 0,
+            -1,
+            local_expert_mapping[topk_ids.clamp_min(0)],
+        )
+    from sglang.kernels.ops.moe.xpu_routing_fused import map_local_experts_xpu
 
-        return map_local_experts_xpu(topk_ids, local_expert_mapping)
-    return torch.where(
-        topk_ids < 0,
-        -1,
-        local_expert_mapping[topk_ids.clamp_min(0)],
-    )
+    return map_local_experts_xpu(topk_ids, local_expert_mapping)
 
 
 def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:

@@ -7,9 +7,11 @@ DeepSeek-V4.1 on XPU and off for every other model, which keeps its current
 behavior: ``configure`` runs when a DeepseekV4ForCausalLM is built, before its
 layers, and the gated code asks ``enabled()`` / ``cp_enabled()``.
 
-Environment defaults that the worker processes must inherit (KV layout, the
-replicated shared expert under CP, ``CCL_SYCL_COPY_ENGINE``) are set by
-``arg_groups/deepseek_v4_hook.py`` instead.
+Each path also needs its sgl-kernel-xpu kernel (``flash_mla_features()``,
+``fused_experts_features()``, ``mxfp8_linear_supported``,
+``ccl.push_reduce_scatter_supported``) and falls back without it. The replicated
+shared expert under CP is read before the model is built, so
+``arg_groups/deepseek_v4_hook.py`` sets it instead.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ _moe_mxfp4_input = False
 
 
 def is_dsv41_xpu_model(hf_config) -> bool:
-    return is_xpu() and getattr(hf_config, "model_type", None) == "deepseek_v41"
+    return is_xpu() and hf_config.model_type == "deepseek_v41"
 
 
 def enabled() -> bool:
@@ -48,27 +50,27 @@ def moe_mxfp4_input_enabled() -> bool:
 
 
 def cp_fp8_comm_enabled() -> bool:
-    """The lossy FP8 CP MoE combine + reduce-scatter (SGLANG_OPT_DSV41_XPU_CP_FP8_COMM)."""
-    return _cp_enabled and envs.SGLANG_OPT_DSV41_XPU_CP_FP8_COMM.get()
-
-
-def _default_on(flag) -> bool:
-    """An optimization with a cost keeps its flag: an explicit setting wins,
-    unset means on for DeepSeek-V4.1 on XPU and off elsewhere."""
-    value = flag.get()
-    return _enabled if value is None else bool(value)
+    """The FP8 CP MoE combine + reduce-scatter (e4m3 blocks, ~2% relative error),
+    wherever the push reduce-scatter runs (``ccl.fp8_reduce_scatter_enabled``)."""
+    return _cp_enabled
 
 
 def mxfp8_prepacked_linear_enabled() -> bool:
-    return _default_on(envs.SGLANG_OPT_XPU_MXFP8_PREPACKED_LINEAR)
+    """MXFP8 dense linears keep a prepacked weight copy (~5 GB per rank) for
+    ``sgl_kernel.mxfp8_linear`` where ``mxfp8_linear_supported`` says so."""
+    return _enabled
 
 
 def indexer_tp_shard_enabled() -> bool:
-    return _default_on(envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD)
+    """SGLANG_OPT_DSV4_INDEXER_TP_SHARD; unset means on for DeepSeek-V4.1 on XPU."""
+    value = envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
+    return _enabled if value is None else bool(value)
 
 
 def fp8_direct_prefill_enabled() -> bool:
-    return _default_on(envs.SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL)
+    """Sparse prefill reads the MXFP8 paged caches directly where
+    ``flash_mla_features().fp8_paged_prefill`` says so."""
+    return _enabled
 
 
 def configure(hf_config, enable_prefill_cp: bool) -> None:

@@ -99,7 +99,14 @@ def fused_store_cache(
         before the MXFP8 store.
     """
     layout = KVLayout.parse(layout)
-    if _is_xpu and type == "flashmla":
+    if is_hip_runtime() and layout is KVLayout.V4:
+        assert freqs_cis is None, "the V4 store receives already-rotated inputs"
+        from sglang.kernels.ops.kvcache.triton_store_cache import (
+            triton_fused_store_cache,
+        )
+
+        triton_fused_store_cache(input, cache, indices, page_size=page_size, type=type)
+    elif _is_xpu and type == "flashmla":
         if layout is KVLayout.V41_NEW:
             # sgl-kernel-xpu stores the block-split V41 only.
             from sglang.kernels.ops.attention.dsv4.store_v41_triton import (
@@ -121,13 +128,6 @@ def fused_store_cache(
 
         # Byte-exact port of the V4 / V41 FlashMLA stores.
         fused_store_cache_flashmla(input, cache, indices, page_size, layout.value)
-    elif is_hip_runtime() and layout is KVLayout.V4:
-        assert freqs_cis is None, "the V4 store receives already-rotated inputs"
-        from sglang.kernels.ops.kvcache.triton_store_cache import (
-            triton_fused_store_cache,
-        )
-
-        triton_fused_store_cache(input, cache, indices, page_size=page_size, type=type)
     else:
         assert not is_hip_runtime() or is_gfx95_supported(), (
             "V4.1 KV stores on HIP require gfx950"

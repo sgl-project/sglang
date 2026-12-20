@@ -226,11 +226,21 @@ def _xpu_reads_v41_new_cache() -> bool:
     return flash_mla_features().v41_new_cache
 
 
+def _dsv4_kv_layout_mode() -> str:
+    if _is_xpu and not envs.SGLANG_DSV4_KV_LAYOUT.is_set():
+        from sglang.srt.models.deepseek_common import dsv41_xpu
+
+        # DeepSeek-V4.1 on XPU: V41_NEW when the sgl-kernel-xpu reads it, else V4.
+        if dsv41_xpu.enabled():
+            return "auto"
+    return envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+
+
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
-    mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+    mode = _dsv4_kv_layout_mode()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
     if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
         mode = "v41"
