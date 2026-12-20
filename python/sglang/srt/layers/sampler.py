@@ -22,6 +22,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
+    compute_scaled_logprobs,
 )
 from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
@@ -119,6 +120,13 @@ def _select_sampling_mask_rows(
     return tensor.index_select(0, batch_indices)
 
 
+def _on_policy_logprobs(
+    logits: torch.Tensor, temperatures: torch.Tensor
+) -> torch.Tensor:
+    # Match the trainer's BF16 rounding both before and after scaling.
+    return torch.log_softmax(logits.bfloat16().div(temperatures).bfloat16(), dim=-1)
+
+
 class Sampler(nn.Module):
     def __init__(self):
         super().__init__()
@@ -180,16 +188,13 @@ class Sampler(nn.Module):
             return torch.empty((0,), dtype=torch.int64, device=logits.device)
 
         target_logprobs = None
-        if logprob_logits is not None:
-            if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
-                target_logprobs = torch.nn.functional.log_softmax(
-                    logprob_logits, dim=-1
-                )
-            else:
-                target_logprobs = torch.nn.functional.log_softmax(
-                    logprob_logits / sampling_info.temperatures, dim=-1
-                )
-            target_logprobs.clamp_(min=torch.finfo(target_logprobs.dtype).min)
+        if return_logprob and SGLANG_RETURN_ORIGINAL_LOGPROB:
+            # Preserve pre-watermark, unscaled scores before sampling edits logits.
+            target_logprobs = torch.log_softmax(
+                logprob_logits if logprob_logits is not None else logits, dim=-1
+            )
+        elif return_logprob and logprob_logits is not None:
+            target_logprobs = compute_scaled_logprobs(logprob_logits, sampling_info)
         sampling_mask_batch_indices = sampling_info.sampling_mask_batch_indices
         return_sampling_mask = sampling_mask_batch_indices is not None
         sampling_support_logprobs_capture_indices = (
@@ -209,32 +214,22 @@ class Sampler(nn.Module):
             _trace_e2e_sampler(
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
-            if return_logprob:
-                original_logprobs = logprobs = torch.nn.functional.log_softmax(
-                    logits, dim=-1
-                )
+            if return_logprob and target_logprobs is None:
+                # Argmax ignores temperature, but its reported score must match
+                # the same row in a mixed batch.
+                if self.rl_on_policy_target is not None and not self.use_ascend_backend:
+                    logprobs = _on_policy_logprobs(logits, sampling_info.temperatures)
+                else:
+                    logprobs = compute_scaled_logprobs(logits, sampling_info)
         else:
             simple_sampling_case = not sampling_info.facts.truncates
-
-            # If requested, cache original logprobs before temperature scaling.
-            if (
-                return_logprob
-                and SGLANG_RETURN_ORIGINAL_LOGPROB
-                and target_logprobs is None
-            ):
-                original_logprobs = torch.log_softmax(logits, dim=-1)
 
             # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
             logprobs_via_logsoftmax_kernel = None
             if self.rl_on_policy_target is not None:
-                # TODO: use more inplace ops to save memory
-                logits_div_temperature = (
-                    logits.bfloat16().div(sampling_info.temperatures).bfloat16()
+                logprobs_via_logsoftmax_kernel = _on_policy_logprobs(
+                    logits, sampling_info.temperatures
                 )
-                logprobs_via_logsoftmax_kernel = torch.log_softmax(
-                    logits_div_temperature, dim=-1
-                )
-                del logits_div_temperature
 
             if self.use_ascend_backend:
                 # Ascend backend: sample from logits directly.
@@ -258,14 +253,13 @@ class Sampler(nn.Module):
                     sampling_info,
                     positions,
                 )
-                if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
+                if return_logprob and target_logprobs is None:
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
                     return_logprob
                     and logprobs_via_logsoftmax_kernel is None
-                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
                     and target_logprobs is None
                 )
                 if self.enable_deterministic:
@@ -286,10 +280,8 @@ class Sampler(nn.Module):
                         # scaled tensor before sampler_softmax overwrites logits
                         # in-place, keeping the fused temperature path for the draw
                         # so requesting logprobs cannot perturb sampled tokens.
-                        logprobs_via_logsoftmax_kernel = (
-                            torch.nn.functional.log_softmax(
-                                logits / sampling_info.temperatures, dim=-1
-                            )
+                        logprobs_via_logsoftmax_kernel = compute_scaled_logprobs(
+                            logits, sampling_info
                         )
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
@@ -301,11 +293,7 @@ class Sampler(nn.Module):
                     positions,
                     simple_sampling_case,
                 )
-                if (
-                    return_logprob
-                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                    and target_logprobs is None
-                ):
+                if return_logprob and target_logprobs is None:
                     assert logprobs_via_logsoftmax_kernel is not None
                     logprobs = logprobs_via_logsoftmax_kernel
                 del probs
@@ -313,8 +301,6 @@ class Sampler(nn.Module):
         if return_logprob:
             if target_logprobs is not None:
                 logprobs = target_logprobs
-            elif SGLANG_RETURN_ORIGINAL_LOGPROB:
-                logprobs = original_logprobs
             logprob_result = self.output_logprob_processor.compute_logprobs(
                 logprobs,
                 top_logprobs_nums,

@@ -6,11 +6,15 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
+from sglang.srt.layers.logprob_processor import (
+    OutputLogprobProcessor,
+    compute_spec_logprobs,
+)
 from sglang.srt.layers.sampler import Sampler
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -54,7 +58,133 @@ def _make_sampling_info(
     )
 
 
+def _top_k_batch(temperature, mixed):
+    # Explicit top_k=1 keeps the caller's positive temperature, unlike T=0.
+    if not mixed and temperature == 1.0:
+        return SamplingBatchInfo.greedy(1, vocab_size=2, device="cpu")
+    ks = [1, 2] if mixed else [1]
+    return SamplingBatchInfo(
+        vocab_size=2,
+        device="cpu",
+        temperatures=torch.tensor([[temperature], [1.0]])[: len(ks)],
+        top_ks=torch.tensor(ks, dtype=torch.int32),
+        top_ps=torch.ones(len(ks)),
+        min_ps=torch.zeros(len(ks)),
+        facts=SamplingFacts.from_top_ks(1, max(ks), need_top_p=False, need_min_p=False),
+    )
+
+
 class TestSamplerLogprobs(unittest.TestCase):
+    def test_top_k_one_logprobs_are_independent_of_batchmates(self):
+        logits = torch.tensor([[2.0, 1.0], [1.0, 2.0]])
+        with (
+            mock.patch.object(sampler_module, "get_exec") as config,
+            torch.random.fork_rng(devices=[]),
+        ):
+            config.return_value.kernel.sampling_backend = "pytorch"
+            for temp in (0.5, 1.0, 1.5):
+                expected = torch.log_softmax(logits[0] / temp, dim=-1)
+                for mixed in (True, False):
+                    with self.subTest(temp=temp, mixed=mixed):
+                        n = 2 if mixed else 1
+                        out = LogitsProcessorOutput(
+                            next_token_logits=logits[:n].clone()
+                        )
+                        tokens = _make_sampler().forward(
+                            out,
+                            _top_k_batch(temp, mixed),
+                            return_logprob=True,
+                            top_logprobs_nums=[2] * n,
+                            token_ids_logprobs=[[1, 0]] * n,
+                            positions=torch.zeros(n, dtype=torch.int64),
+                        )
+                        self.assertEqual(tokens[0].item(), 0)
+                        torch.testing.assert_close(
+                            out.next_token_logprobs[0], expected[0]
+                        )
+                        torch.testing.assert_close(
+                            out.next_token_top_logprobs_val[0], expected
+                        )
+                        torch.testing.assert_close(
+                            out.next_token_token_ids_logprobs_val[0], expected.flip(0)
+                        )
+
+    def test_greedy_logprob_modes_keep_argmax(self):
+        logits = torch.tensor([[2.01, 1.03]])
+        info = _top_k_batch(0.7, False)
+        before_watermark = logits.flip(1)
+        for mode in ("original", "watermark", "fsdp", "no_logprob"):
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(
+                    sampler_module, "SGLANG_RETURN_ORIGINAL_LOGPROB", mode == "original"
+                ),
+            ):
+                out = LogitsProcessorOutput(next_token_logits=logits.clone())
+                sampler = _make_sampler(
+                    enable_deterministic=True,
+                    rl_on_policy_target="fsdp" if mode == "fsdp" else None,
+                )
+                tokens = sampler.forward(
+                    out,
+                    info,
+                    return_logprob=mode != "no_logprob",
+                    top_logprobs_nums=[0],
+                    token_ids_logprobs=[None],
+                    positions=torch.zeros(1, dtype=torch.int64),
+                    logprob_logits=before_watermark if mode == "watermark" else None,
+                )
+                self.assertEqual(tokens.item(), 0)
+                if mode == "no_logprob":
+                    self.assertIsNone(out.next_token_logprobs)
+                    continue
+                if mode == "fsdp":
+                    source = (logits.bfloat16() / info.temperatures).bfloat16()
+                elif mode == "watermark":
+                    source = before_watermark / info.temperatures
+                else:
+                    source = logits
+                torch.testing.assert_close(
+                    out.next_token_logprobs, torch.log_softmax(source, dim=-1)[:, 0]
+                )
+
+    def test_spec_top_k_one_uses_request_temperature_for_each_position(self):
+        logits = torch.tensor([[2.0, 1.0], [1.0, 3.0]])
+        for mixed in (True, False):
+            n = 2 if mixed else 1
+            batch = SimpleNamespace(
+                seq_lens=[4] * n,
+                sampling_info=_top_k_batch(0.5, mixed),
+                top_logprobs_nums=[2] * n,
+                token_ids_logprobs=[[1, 0]] * n,
+            )
+            for original in (True, False):
+                with (
+                    self.subTest(mixed=mixed, original=original),
+                    envs.SGLANG_RETURN_ORIGINAL_LOGPROB.override(original),
+                ):
+                    out = LogitsProcessorOutput(next_token_logits=logits.repeat(n, 1))
+                    compute_spec_logprobs(
+                        batch,
+                        out,
+                        out.next_token_logits,
+                        torch.tensor([0, 1] * n),
+                        width=2,
+                    )
+                    expected = torch.log_softmax(
+                        logits if original else logits / 0.5, dim=-1
+                    )
+                    torch.testing.assert_close(
+                        out.next_token_logprobs[0], expected.diagonal()
+                    )
+                    torch.testing.assert_close(
+                        out.next_token_top_logprobs_val[:2], expected.topk(2).values
+                    )
+                    torch.testing.assert_close(
+                        torch.stack(out.next_token_token_ids_logprobs_val[:2]),
+                        expected.flip(1),
+                    )
+
     def test_nondeterministic_t1_matches_log_softmax_and_greedy_bit_exact(self):
         gen = torch.Generator().manual_seed(0)
         # Include large dynamic range across rows to expose log(softmax(x)) vs F.log_softmax drift.

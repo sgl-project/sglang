@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +485,19 @@ def get_token_ids_logprobs_chunk(
     return next_split_pruned_len
 
 
+def compute_scaled_logprobs(
+    logits: torch.Tensor, sampling_info: SamplingBatchInfo, *, width: int = 1
+) -> torch.Tensor:
+    """Score each request at its own temperature, including explicit top_k=1."""
+    # Dividing by FP32 temperatures also promotes low-precision logits.
+    if not sampling_info.facts.all_unit_temperature or logits.dtype != torch.float32:
+        temperatures = sampling_info.temperatures
+        if width != 1:
+            temperatures = temperatures.repeat_interleave(width, dim=0)
+        logits = logits / temperatures
+    return torch.nn.functional.log_softmax(logits, dim=-1)
+
+
 def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
@@ -496,19 +510,11 @@ def compute_spec_logprobs(
     token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
 
-    if (
-        batch.sampling_info.facts.all_greedy
-        or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
-    ):
+    if envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
         gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
     else:
-        temperatures = torch.repeat_interleave(
-            batch.sampling_info.temperatures,
-            width,
-            dim=0,
-        )
-        gathered_logprobs = torch.nn.functional.log_softmax(
-            gathered_logits / temperatures, dim=-1
+        gathered_logprobs = compute_scaled_logprobs(
+            gathered_logits, batch.sampling_info, width=width
         )
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
