@@ -862,6 +862,192 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertEqual(mla_pf.wait_issued_calls, 1)
         self.assertEqual(shared_pf.wait_issued_calls, 3)
 
+    def test_heterogeneous_layers_precheck_slot_sizing_and_memory_savings(self):
+        # 1. Non-saving 2-layer heterogeneous family (Layer 0=[128,128], Layer 1=[256,128],
+        # group_size=2): must skip cleanly with zero partial binding and materialize meta weights.
+        w_small = DwdpWeights(
+            "hetero_small",
+            [0, 1],
+            group=None,
+            group_rank=0,
+            group_size=2,
+            device=torch.device("cpu"),
+            dummy_load=False,
+        )
+        p0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod())
+        p1 = _FakeLinear(256, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod())
+        p0.weight = nn.Parameter(
+            torch.empty((128, 128), dtype=torch.bfloat16, device="meta"),
+            requires_grad=False,
+        )
+        p1.weight = nn.Parameter(
+            torch.empty((256, 128), dtype=torch.bfloat16, device="meta"),
+            requires_grad=False,
+        )
+        on_bind_calls = []
+        w_small.register(
+            0, owner=nn.Module(), projs=[("proj", "replicated", p0)], on_bind=on_bind_calls.append
+        )
+        w_small.register(
+            1, owner=nn.Module(), projs=[("proj", "replicated", p1)], on_bind=on_bind_calls.append
+        )
+        w_small.commit_registered()
+        self.assertFalse(w_small.is_bound)
+        self.assertEqual(on_bind_calls, [])
+        self.assertFalse(p0.weight.is_meta)
+        self.assertFalse(p1.weight.is_meta)
+
+        # 2. Outlier heterogeneous family where count-based saves_memory(10, 2) is True,
+        # yet actual max-slot HBM exceeds replication -> must also skip cleanly.
+        self.assertTrue(DenseDwdp.saves_memory(10, 2))
+        w_outlier = DwdpWeights(
+            "hetero_outlier",
+            list(range(10)),
+            group=None,
+            group_rank=0,
+            group_size=2,
+            device=torch.device("cpu"),
+            dummy_load=False,
+        )
+        for li in range(10):
+            rows = 2048 if li == 9 else 128
+            proj = _FakeLinear(
+                rows, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod()
+            )
+            w_outlier.register(li, owner=nn.Module(), projs=[("proj", "replicated", proj)])
+        w_outlier.commit_registered()
+        self.assertFalse(w_outlier.is_bound)
+
+        # 3. Heterogeneous FP8 family that DOES save HBM (Layer 0=[256,256],
+        # Layers 1..5=[512,256], group_size=2): slots sized to max(slot_numel)=512*256,
+        # all 6 layers bind, load, and gather bit-exact with scales preserved.
+        with (
+            patch(
+                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+                return_value=False,
+            ),
+        ):
+            layers = list(range(6))
+            shapes = [(256, 256)] + [(512, 256)] * 5
+            rank_stores = []
+            rank_projs = []
+            rng = torch.Generator().manual_seed(99)
+            refs = [
+                (torch.randn(r, c, generator=rng) * 0.5).to(torch.float8_e4m3fn)
+                for r, c in shapes
+            ]
+            ref_scales = [
+                torch.rand((r // 128, c // 128), generator=rng) + 0.1
+                for r, c in shapes
+            ]
+            for rank in range(2):
+                w_fp8 = DwdpWeights(
+                    "hetero_fp8",
+                    layers,
+                    group=None,
+                    group_rank=rank,
+                    group_size=2,
+                    device=torch.device("cpu"),
+                    dummy_load=False,
+                )
+                projs = []
+                for li, (r, c) in enumerate(shapes):
+                    proj = _FakeLinear(
+                        r,
+                        c,
+                        dtype=torch.float8_e4m3fn,
+                        quant_method=_FakeFp8Method(),
+                        with_scale=True,
+                    )
+                    proj.weight_scale_inv.data.copy_(ref_scales[li])
+                    w_fp8.register(
+                        li, owner=nn.Module(), projs=[("proj", "replicated", proj)]
+                    )
+                    projs.append(proj)
+                w_fp8.commit_registered()
+                self.assertTrue(w_fp8.is_bound)
+                store = w_fp8._store
+                self.assertEqual(store.slots.shape[1], 512 * 256)
+                store.group_rank = rank
+                store._unit_offset = []
+                off = 0
+                for lay in store.layouts:
+                    store._unit_offset.append(off)
+                    off += lay.shard_numel
+                store.shard = torch.zeros(off, dtype=torch.float8_e4m3fn)
+                for li, proj in enumerate(projs):
+                    proj.weight.weight_loader(proj.weight, refs[li])
+                    self.assertTrue(torch.equal(proj.weight_scale_inv, ref_scales[li]))
+                store.check_loaded()
+                rank_stores.append(store)
+                rank_projs.append(projs)
+
+            # Verify bit-exact rotated gather for BOTH small layer 0 and large layer 3.
+            for u in (0, 3):
+                lay = rank_stores[0].layouts[u]
+                slot = torch.zeros(rank_stores[0].slots.shape[1], dtype=torch.float8_e4m3fn)
+                for op in lay.copy_ops(rank=1):
+                    base = rank_stores[op.src_rank]._unit_offset[u]
+                    src = rank_stores[op.src_rank].shard[
+                        base + op.src_offset : base + op.src_offset + op.rows * op.cols
+                    ]
+                    slot[op.dst_offset : op.dst_offset + op.rows * op.cols].copy_(src)
+                spec = lay.specs[0]
+                got = slot[
+                    spec.slot_offset : spec.slot_offset + spec.shape[0] * spec.shape[1]
+                ].view(*spec.shape)
+                self.assertTrue(torch.equal(got.view(torch.uint8), refs[u].view(torch.uint8)))
+
+    def test_commit_registered_is_atomic_when_later_layer_scale_is_meta(self):
+        with (
+            patch(
+                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+                return_value=False,
+            ),
+        ):
+            w = DwdpWeights(
+                "atomic_test",
+                [0, 1],
+                group=None,
+                group_rank=0,
+                group_size=2,
+                device=torch.device("cpu"),
+                dummy_load=False,
+            )
+            p0 = _FakeLinear(
+                256,
+                256,
+                dtype=torch.float8_e4m3fn,
+                quant_method=_FakeFp8Method(),
+                with_scale=True,
+                scale_meta=False,
+            )
+            p1 = _FakeLinear(
+                256,
+                256,
+                dtype=torch.float8_e4m3fn,
+                quant_method=_FakeFp8Method(),
+                with_scale=True,
+                scale_meta=True,
+            )
+            orig_ptr0 = p0.weight.data_ptr()
+            w.register(0, owner=nn.Module(), projs=[("proj", "replicated", p0)])
+            w.register(1, owner=nn.Module(), projs=[("proj", "replicated", p1)])
+            with self.assertRaisesRegex(ValueError, "must be materialized"):
+                w.commit_registered()
+            # Layer 0 must remain completely untouched (zero partial binding).
+            self.assertFalse(w.is_bound)
+            self.assertEqual(p0.weight.data_ptr(), orig_ptr0)
+            self.assertFalse(getattr(p0, "_dwdp_managed_weight", False))
+
 
 if __name__ == "__main__":
     unittest.main()

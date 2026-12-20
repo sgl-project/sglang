@@ -375,6 +375,18 @@ class DwdpWeights:
         if not committed_indices:
             return
         committed_labels = tuple(slot_schema[idx][0] for idx in committed_indices)
+
+        # Validate every layer's layout and non-meta FP8 scales across the entire
+        # family before allocating ShardStore or mutating any layer parameter.
+        planned: List[
+            Tuple[
+                int,
+                object,
+                List[Tuple[str, object, int]],
+                UnitLayout,
+                Optional[Callable],
+            ]
+        ] = []
         for li in self.layers:
             owner, projs, on_bind = self._candidates[li]
             entries = [
@@ -385,7 +397,50 @@ class DwdpWeights:
                 )
                 for idx in committed_indices
             ]
-            self._bind_entries(li, owner=owner, entries=entries)
+            for _kind, proj, _blocks in entries:
+                if _block_fp8_block_size(proj) is not None:
+                    scale = getattr(proj, "weight_scale_inv", None)
+                    if isinstance(scale, torch.Tensor) and scale.is_meta:
+                        raise ValueError(
+                            f"DWDP {self.name}: layer {li} block-FP8 weight_scale_inv "
+                            "must be materialized on the target device (not meta)"
+                        )
+            layout = UnitLayout(
+                [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
+                self._group_size,
+            )
+            planned.append((li, owner, entries, layout, on_bind))
+
+        planned_layouts = [layout for _, _, _, layout, _ in planned]
+        max_slot_numel = max(layout.slot_numel for layout in planned_layouts)
+        is_heterogeneous = len({layout.slot_numel for layout in planned_layouts}) > 1
+        if is_heterogeneous and not DenseDwdp.layouts_save_memory(planned_layouts):
+            total_shard = sum(layout.shard_numel for layout in planned_layouts)
+            total_replicated = sum(
+                spec.shape[0] * spec.shape[1]
+                for layout in planned_layouts
+                for spec in layout.specs
+            )
+            logger.info(
+                "Dense DWDP %s: skipping heterogeneous family (shard %d + %d slots x %d "
+                "does not save memory over %d replicated elements)",
+                self.name,
+                total_shard,
+                NUM_SLOTS,
+                max_slot_numel,
+                total_replicated,
+            )
+            self._materialize_skipped_candidates()
+            return
+
+        for li, owner, entries, layout, on_bind in planned:
+            self._bind_entries(
+                li,
+                owner=owner,
+                entries=entries,
+                layout=layout,
+                slot_numel=max_slot_numel,
+            )
             if on_bind is not None:
                 on_bind(committed_labels)
 
@@ -442,21 +497,24 @@ class DwdpWeights:
         *,
         owner,
         entries: Sequence[Tuple[str, object, int]],
+        layout: Optional[UnitLayout] = None,
+        slot_numel: Optional[int] = None,
     ) -> None:
         """Bind validated ``(kind, proj, row_blocks)`` entries into one layer unit."""
         if not entries:
             return
 
         u = self._unit_index[layer_idx]
-        layout = UnitLayout(
-            [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
-            self._group_size,
-        )
+        if layout is None:
+            layout = UnitLayout(
+                [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
+                self._group_size,
+            )
         first_w = entries[0][1].weight
         if self._store is None:
             self._store = ShardStore(
                 unit_layers=self.layers,
-                slot_numel=layout.slot_numel,
+                slot_numel=layout.slot_numel if slot_numel is None else slot_numel,
                 num_slots=NUM_SLOTS,
                 dtype=first_w.dtype,
                 device=self._device,
@@ -695,6 +753,20 @@ class DenseDwdp:
             and group_size > 1
             and (num_layers * (group_size - 1) > NUM_SLOTS * group_size)
         )
+
+    @staticmethod
+    def layouts_save_memory(layouts: Sequence[UnitLayout]) -> bool:
+        """Whether sharding ``layouts`` saves HBM when rotating slots hold the largest layer."""
+        if not layouts:
+            return False
+        total_replicated = sum(
+            spec.shape[0] * spec.shape[1]
+            for layout in layouts
+            for spec in layout.specs
+        )
+        total_shard = sum(layout.shard_numel for layout in layouts)
+        max_slot = max(layout.slot_numel for layout in layouts)
+        return (total_shard + NUM_SLOTS * max_slot) < total_replicated
 
     @property
     def families(self) -> Mapping[str, DwdpWeights]:
