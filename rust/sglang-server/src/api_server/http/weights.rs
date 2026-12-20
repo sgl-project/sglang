@@ -444,9 +444,16 @@ async fn update_weights_from_ipc(
     )
 }
 
+#[derive(serde::Deserialize)]
+struct BeginWeightUpdateBody {
+    selector: Option<String>,
+    #[serde(default, alias = "weightVersion")]
+    weight_version: Option<String>,
+}
+
 async fn begin_weight_update(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<api::BeginWeightUpdateRequest>, JsonRejection>,
+    body: Result<Json<BeginWeightUpdateBody>, JsonRejection>,
 ) -> Response {
     let request = match self::body(body) {
         Ok(request) => request,
@@ -455,7 +462,10 @@ async fn begin_weight_update(
     update_response(
         state
             .core
-            .begin_weight_update(request.selector.unwrap_or_else(|| "all".into()))
+            .begin_weight_update(
+                request.selector.unwrap_or_else(|| "all".into()),
+                request.weight_version,
+            )
             .await,
     )
 }
@@ -785,6 +795,22 @@ mod tests {
             serde_json::json!({"success": false, "message": "already open"})
         );
         assert_eq!(items[3].as_str(), Some("all"), "selector defaults to all");
+        assert!(items[4].is_nil());
+        assert_eq!(items[5].as_str(), Some("execute"));
+        for input in [r#"{"weight_version":"v2"}"#, r#"{"weightVersion":"v2"}"#] {
+            let (status, _, items) = call(
+                "/begin_weight_update",
+                input,
+                serde_json::json!({"success":true,"message":"Success"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                items[4].as_str(),
+                Some("v2"),
+                "HTTP must preserve the version preflight"
+            );
+        }
 
         let (status, body, _) = call(
             "/end_weight_update",

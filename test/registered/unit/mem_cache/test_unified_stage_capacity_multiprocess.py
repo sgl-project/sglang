@@ -316,6 +316,10 @@ def _loop_worker(rank, path, level, drift_round):
                 may_launch=lambda: True,
             )
             self.request_receiver = NS(recv_requests=self._recv_requests)
+            self.weight_updater = NS(
+                take_held_control_requests=lambda received: received,
+                _pending_session_control=None,
+            )
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
             self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)

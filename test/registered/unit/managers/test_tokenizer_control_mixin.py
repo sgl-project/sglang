@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import msgspec
+import torch
 
 from sglang.srt.managers import tokenizer_control_mixin
 from sglang.srt.managers.communicator import FanOutCommunicator
@@ -97,6 +98,149 @@ class TestStartProfilePlatformDefaults(CustomTestCase):
 
 
 class TestGlobalNativeWeightVersion(CustomTestCase):
+    def test_session_preparation_refusal_leaves_all_shards_retryable(self):
+        """A late local-control shard may refuse begin or end without
+        leaving a successful shard opened or closed ahead of the retry."""
+
+        async def scenario():
+            manager, _, state, _, _ = self._manager("tensor")
+            natives = state.native_updates
+            restored, closed = [0, 0], [0, 0]
+            busy = [False, True]
+            for rank, native in enumerate(natives):
+                native._session = None
+                native.is_fully_idle = lambda rank=rank, **kwargs: not busy[rank]
+                updater = native.tp_worker.model_runner.weight_updater
+                updater.get_model = lambda: torch.nn.Module()
+                updater.load_rejection = lambda op: None
+                updater.begin_weight_update = lambda rank=rank: restored.__setitem__(
+                    rank, restored[rank] + 1
+                )
+                updater.end_weight_update = lambda rank=rank, **kwargs: (
+                    closed.__setitem__(rank, closed[rank] + 1)
+                )
+
+            async def communicate(request):
+                method = (
+                    "begin_weight_update"
+                    if isinstance(request, BeginWeightUpdateReqInput)
+                    else "end_weight_update"
+                )
+                return [getattr(native, method)(request) for native in natives]
+
+            manager.begin_weight_update_communicator = communicate
+            manager.end_weight_update_communicator = communicate
+            self.assertFalse(
+                (await manager.begin_weight_update(BeginWeightUpdateReqInput()))[0]
+            )
+            self.assertEqual(restored, [0, 0])
+            self.assertTrue(
+                all(
+                    native._session is None and native._prepared_session_control is None
+                    for native in natives
+                )
+            )
+            busy[1] = False
+            self.assertTrue(
+                (await manager.begin_weight_update(BeginWeightUpdateReqInput()))[0]
+            )
+            busy[1] = True
+            self.assertFalse(
+                (await manager.end_weight_update(EndWeightUpdateReqInput()))[0]
+            )
+            self.assertEqual(closed, [0, 0])
+            self.assertTrue(
+                all(
+                    native._session is not None
+                    and native._prepared_session_control is None
+                    for native in natives
+                )
+            )
+            busy[1] = False
+            self.assertTrue(
+                (await manager.end_weight_update(EndWeightUpdateReqInput()))[0]
+            )
+            self.assertEqual(restored, [1, 1])
+            self.assertEqual(closed, [1, 1])
+            self.assertTrue(all(native._session is None for native in natives))
+
+        for attention_dp in (True, False):
+            with (
+                get_context().override_server_args(pp_size=2),
+                get_parallel().override(
+                    pp_size=2,
+                    tp_size=1,
+                    num_dp_ranks=2,
+                    tp_group=SimpleNamespace(cpu_group=None, world_size=1),
+                    attn_dp_enabled=attention_dp,
+                    enable_dp_attention_local_control_broadcast=True,
+                    attn_tp_group=SimpleNamespace(world_size=1),
+                    attn_cp_group=SimpleNamespace(world_size=1),
+                ),
+            ):
+                asyncio.run(scenario())
+
+    def test_cancelled_session_caller_keeps_the_lock_through_its_decision(self):
+        """Disconnecting during preparation cannot release generation
+        admission while workers still hold a prepared transaction."""
+
+        async def scenario():
+            manager = TokenizerControlMixin()
+            manager.auto_create_handle_loop = lambda: None
+            manager.is_pause_cond = asyncio.Condition()
+            manager.is_pause = False
+            manager.model_update_lock = RWLock()
+            prepared, release = asyncio.Event(), asyncio.Event()
+            phases, admitted = [], []
+
+            async def communicate(request):
+                phases.append(getattr(request, "phase", "execute"))
+                if phases[-1] == "prepare":
+                    prepared.set()
+                    await release.wait()
+                return [
+                    BeginWeightUpdateReqOutput(success=True, message="Success")
+                    for _ in range(2)
+                ]
+
+            manager.begin_weight_update_communicator = communicate
+            update = asyncio.create_task(
+                manager.begin_weight_update(BeginWeightUpdateReqInput())
+            )
+            while not prepared.is_set() and not update.done():
+                await asyncio.sleep(0)
+            self.assertFalse(update.done(), "preparation must precede opening")
+            update.cancel()
+
+            async def competing_writer():
+                async with manager.model_update_lock.writer_lock:
+                    admitted.append(True)
+
+            other = asyncio.create_task(competing_writer())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            update.cancel()  # Repeated cancellation must retain the writer hold too.
+            await asyncio.sleep(0)
+            self.assertEqual(admitted, [])
+            self.assertFalse(update.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await update
+            await other
+            self.assertEqual(phases, ["prepare", "commit"])
+            self.assertEqual(admitted, [True])
+
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(
+                pp_size=2,
+                num_dp_ranks=2,
+                attn_dp_enabled=True,
+                enable_dp_attention_local_control_broadcast=True,
+            ),
+        ):
+            asyncio.run(scenario())
+
     def test_local_dp_recapture_rejects_before_abort_or_dispatch(self):
         """One shard cannot enter full-TP graph warmup while another is in
         batch sync. Reject the unsupported control scope before side effects."""
@@ -329,6 +473,90 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                 for failed_rank in (0, 1):
                     with self.subTest(route=route, failed_rank=failed_rank):
                         asyncio.run(scenario(route, failed_rank))
+
+    def test_cancelled_disk_caller_keeps_admission_until_metadata_and_cache_finish(
+        self,
+    ):
+        # A disconnect after loading cannot admit generation while version/path
+        # publication or multimodal cache invalidation still belongs to that load.
+        async def scenario(paused):
+            gate = asyncio.Event()
+            manager, residents, state, tasks, started = self._manager(
+                "disk", paused=paused, commit_gate=gate
+            )
+            manager.model_path = manager.served_model_name = "old"
+            manager._update_model_path_info = (
+                TokenizerManager._update_model_path_info.__get__(manager)
+            )
+            manager.mm_processor = MagicMock()
+            if paused:
+                await manager.model_update_lock.acquire_writer()
+            update = asyncio.create_task(
+                manager.update_weights_from_disk(self._requests["disk"]("v2"))
+            )
+            waiter = None
+            admitted = []
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                update.cancel()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertFalse(update.done())
+
+                async def resume_or_generate():
+                    lock = (
+                        manager.is_pause_cond
+                        if paused
+                        else manager.model_update_lock.reader_lock
+                    )
+                    async with lock:
+                        admitted.append(
+                            (manager.model_path, manager.config_value("weight_version"))
+                        )
+
+                waiter = asyncio.create_task(resume_or_generate())
+                await asyncio.sleep(0)
+                update.cancel()
+                await asyncio.sleep(0)
+                self.assertEqual(admitted, [])
+                self.assertFalse(update.done())
+                gate.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await update
+                await asyncio.wait_for(waiter, timeout=5)
+                self.assertEqual(admitted, [("checkpoint", "v2")])
+                self.assertTrue(all(s.version == "v2" for s in residents))
+                manager.mm_processor.clear_preprocess_cache.assert_called_once_with()
+            finally:
+                gate.set()
+                await asyncio.gather(
+                    update,
+                    *tasks,
+                    *([waiter] if waiter else []),
+                    return_exceptions=True,
+                )
+                if paused:
+                    await manager.model_update_lock.release_writer()
+
+        for paused in (False, True):
+            with (
+                self.subTest(paused=paused),
+                get_context().override_server_args(
+                    weight_version="v1", tp_size=2, attn_dp_size=2
+                ),
+                get_parallel().override(
+                    tp_rank=0,
+                    tp_size=2,
+                    dp_size=1,
+                    num_dp_ranks=2,
+                    attn_dp_enabled=True,
+                    enable_dp_attention_local_control_broadcast=True,
+                    tp_group=SimpleNamespace(cpu_group=None),
+                    attn_tp_group=SimpleNamespace(world_size=1),
+                    attn_cp_group=SimpleNamespace(world_size=1),
+                ),
+            ):
+                asyncio.run(scenario(paused))
 
     def test_success_waits_for_version_commit_before_unlocking_or_resuming(self):
         """The frontend must keep generation excluded through the second phase,

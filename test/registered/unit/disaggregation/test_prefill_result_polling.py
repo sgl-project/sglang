@@ -1540,6 +1540,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         local_result=False,
     ):
         # Iteration -> (rid, input ids) of the request that arrives in it.
+        self.weight_updater = SimpleNamespace(_pending_session_control=None)
         self.arrivals = dict(arrivals)
         self.chunk_tokens = chunk_tokens
         self.read_done_fastpath = read_done_fastpath

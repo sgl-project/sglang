@@ -3840,8 +3840,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._update_weights_from_disk_and_commit, obj
         )
 
-        if success and obj.flush_cache and self.mm_processor is not None:
-            self.mm_processor.clear_preprocess_cache()
         if success and obj.weight_version is not None:
             message += f" Weight version updated to {obj.weight_version}."
 
