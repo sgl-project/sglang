@@ -690,7 +690,11 @@ class Prefill:
         )
         dbo6_attn = dbo6 and (os.getenv("M31_V18_SP_DBO6_ATTN", "0") != "0")
         dbo6_moe = dbo6 and (os.getenv("M31_V18_SP_DBO6_MOE", "1") != "0")
-        default_shift = "4" if (dbo6_attn and dbo6_moe) else ("3" if (dbo6_attn or dbo6_moe) else "1")
+        default_shift = (
+            "4" if (dbo6_attn and dbo6_moe)
+            else ("3" if (dbo6_attn or dbo6_moe)
+            else ("2" if (n_lanes == 2 and self._use_local_shared) else "1"))
+        )
         shift = max(0, min(5, int(os.getenv("M31_V5_SP_SHIFT", os.getenv("M31_V4_SP_PHASE_SHIFT", default_shift)))))
         use_pack_out = os.getenv("M31_V6_SP_PACK_OUT", "1") != "0"
         if ("full_dbo", n_lanes, shift, use_pack_out, dbo6) not in self.seen:
