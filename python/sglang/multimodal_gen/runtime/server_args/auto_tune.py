@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
@@ -122,6 +122,34 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
         return "requires CUDA"
     # nothing applies calibrated placements yet, so warmup skips the probe and step floor
     return "residency planner not available"
+
+
+def fixed_loading_residency_components(
+    server_args: ServerArgs, component_names: Iterable[str]
+) -> set[str]:
+    """Components whose loading path pins their residency, so auto placement skips them.
+
+    Quantized or direct-GPU-loaded DiTs, and LTX-2 two-stage ``original`` mode
+    (which swaps the stage LoRA on an offloaded DiT), stay as loaded; unrelated
+    encoders and VAEs are still calibrated.
+    """
+    fixed = set(server_args.component_quantizations)
+    nunchaku = server_args.nunchaku_config
+    fixed_dit_loading = (
+        server_args.quantization is not None
+        or server_args.direct_gpu_weight_loading
+        or server_args.ltx2_two_stage_device_mode == "original"
+        or (
+            nunchaku is not None
+            and (
+                not isinstance(nunchaku, NunchakuSVDQuantArgs)
+                or nunchaku.enable_svdquant
+            )
+        )
+    )
+    if fixed_dit_loading:
+        fixed.update(name for name in component_names if is_dit_component_name(name))
+    return fixed
 
 
 PERFORMANCE_MODES = ("manual", "auto", "speed", "memory")
@@ -332,11 +360,8 @@ class ServerArgsAutoTuner:
             )
             components.update(
                 component
-                for component, device_gb in (
-                    args.pipeline_config.resident_component_gb(args).items()
-                )
-                if min_available_gb is not None
-                and min_available_gb >= disable_threshold_gb + device_gb
+                for component in args.pipeline_config.resident_component_gb(args)
+                if self._resident_component_fits(component)
             )
             if args.pipeline_config.task_type.is_image_gen():
                 components.add(LAYERWISE_OFFLOAD_DIT_GROUP)
@@ -876,9 +901,26 @@ class ServerArgsAutoTuner:
         if args.dit_cpu_offload is None:
             args.dit_cpu_offload = True
         if args.text_encoder_cpu_offload is None:
-            args.text_encoder_cpu_offload = False
+            args.text_encoder_cpu_offload = not self._resident_component_fits(
+                "text_encoder"
+            )
         if args.image_encoder_cpu_offload is None:
             args.image_encoder_cpu_offload = False
+
+    def _resident_component_fits(self, component: str) -> bool:
+        """Whether a component sized by resident_component_gb fits on the GPU
+        next to the rest; an unsized one is assumed to fit."""
+        args = self.server_args
+        device_gb = args.pipeline_config.resident_component_gb(args).get(component)
+        if not device_gb:
+            return True
+        min_available_gb = self._get_min_available_device_memory_gb()
+        if min_available_gb is None:
+            return True
+        threshold_gb = self._resolve_keep_resident_min_available_gb(
+            self._deployment_config()
+        )
+        return min_available_gb >= threshold_gb + device_gb
 
     def _can_apply_default_layerwise_offload_policy(self) -> bool:
         return current_platform.is_cuda()
@@ -1176,22 +1218,24 @@ class ServerArgsAutoTuner:
 
     def _local_device_ids(self) -> range:
         args = self.server_args
-        # num_gpus is the total across nodes; probe only this node's GPUs.
-        return range(
-            args.base_gpu_id,
-            args.base_gpu_id + max(1, args.num_gpus // max(1, args.nnodes)),
+        # The GPUs launch_server gives this node's workers: a monolithic server
+        # starts at GPU 0, a stage or disaggregated role at base_gpu_id.
+        first = (
+            args.base_gpu_id
+            if args.stage_role or args.disagg_role != RoleType.MONOLITHIC
+            else 0
         )
+        # num_gpus is the total across nodes; probe only this node's GPUs.
+        return range(first, first + max(1, args.num_gpus // max(1, args.nnodes)))
 
     def _get_min_available_device_memory_gb(self) -> float | None:
         if current_platform.is_cpu():
             return None
 
-        # Multi-GPU defaults are limited by the least-free selected GPU.
+        # Multi-GPU defaults are limited by the least-free selected GPU. A CUDA
+        # context created here would stay on every GPU for the server's life.
         return min(
-            current_platform.get_available_gpu_memory(
-                device_id=device_id,
-                empty_cache=False,
-            )
+            current_platform.get_available_gpu_memory_without_context(device_id)
             for device_id in self._local_device_ids()
         )
 

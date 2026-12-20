@@ -43,9 +43,10 @@ Ling-2.5-1T is also supported via the **nightly PyPI builds**. See the [SGLang I
 
 Ling-2.5-1T is a trillion-parameter BF16 model that requires multi-node deployment (at least 2 nodes). Use the configuration selector below to generate the deployment command for your hardware platform.
 
-import { Ling251TDeployment } from '/src/snippets/autoregressive/ling-25-1t-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/ling-25-1t.jsx";
 
-<Ling251TDeployment />
+<Deployment config={config} />
 
 ### Configuration Tips
 
