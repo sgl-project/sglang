@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.moe_hook import handle_moe_kernel_config
 from sglang.srt.layers.moe.paged_experts.residency import (
     MIN_PRIORITY,
     PRIORITY_REBASE_LOG2,
+    STEP_RENORM_THRESHOLD,
     DecayedLFUPolicy,
     DeviceResidency,
     LRUPolicy,
@@ -63,17 +64,31 @@ def _simulate_decide_decayed_lfu_kernel(
 ) -> list[tuple[int, int]]:
     """Bit-faithful float32 CPU simulation of ``paged_experts_decide_kernel<true>``."""
     inv_hl = _f32(1.0 / half_life)
-    now = step[0] + 1
-    step[0] = now
-    u = _f32(float(now - priority_base[0]) * inv_hl)
-    if u >= _f32(PRIORITY_REBASE_LOG2):
-        shift = u
-        priority_base[0] = now
-        u = 0.0
+    next_step = step[0] + 1
+    u = _f32(_f32(float(next_step - priority_base[0])) * inv_hl)
+    if next_step >= STEP_RENORM_THRESHOLD:
+        if u > 0.0:
+            for s in range(num_slots):
+                slot_priority[s] = _f32(
+                    max(_f32(slot_priority[s] - u), _f32(MIN_PRIORITY))
+                )
         for s in range(num_slots):
-            slot_priority[s] = _f32(
-                max(_f32(slot_priority[s] - shift), _f32(MIN_PRIORITY))
-            )
+            slot_lastuse[s] = 0
+        now = 1
+        step[0] = 1
+        priority_base[0] = 1
+        u = 0.0
+    else:
+        now = next_step
+        step[0] = now
+        if u >= _f32(PRIORITY_REBASE_LOG2):
+            shift = u
+            priority_base[0] = now
+            u = 0.0
+            for s in range(num_slots):
+                slot_priority[s] = _f32(
+                    max(_f32(slot_priority[s] - shift), _f32(MIN_PRIORITY))
+                )
 
     for e in topk:
         if 0 <= e < num_experts:
@@ -543,6 +558,137 @@ class TestDecayedLFUPolicy(CustomTestCase):
         self.assertEqual(loads_after_rebase, [])
         self.assertEqual(priority_base[0], rebase_step)
         self.assertEqual(slot_priority[2], 0.0)
+
+    def test_cpu_and_fp32_device_residency_exact_parity_on_near_equal_priorities(self):
+        """Regression: FP32 canonical arithmetic keeps CPU policy, DeviceResidency handoff,
+        and GPU kernel simulator 100% aligned on near-equal priority tie-breaks."""
+        half_life = 16.0
+        num_experts, num_slots = 8, 3
+
+        p_cpu = DecayedLFUPolicy(num_slots, half_life=half_life)
+        p_handoff = DecayedLFUPolicy(num_slots, half_life=half_life)
+        dr = DeviceResidency(
+            num_experts=num_experts,
+            num_slots=num_slots,
+            device=torch.device("cpu"),
+            replacement_policy="decayed_lfu",
+            decay_half_life=half_life,
+        )
+        # Simulator mirrors paged_experts_decide_kernel<true> in FP32.
+        sim_step = [0]
+        sim_base = [0]
+        sim_slot_expert = list(range(num_slots))
+        sim_expert_slot = [0, 1, 2] + [-1] * (num_experts - num_slots)
+        sim_slot_lastuse = [0] * num_slots
+        sim_slot_priority = [0.0] * num_slots
+
+        trace = [[0]] + [[2]] * 384 + [[0, 1], [3]]
+        for step_idx, batch in enumerate(trace, start=1):
+            w_cpu = p_cpu.place(batch)
+            w_ho = p_handoff.place(batch)
+            # Perform host<->DeviceResidency roundtrip right before the critical eviction step.
+            if step_idx == 386:
+                dr.store_from(p_handoff)
+                dr.load_into(p_handoff, torch.zeros(num_experts, dtype=torch.int32))
+            sim_loads = _simulate_decide_decayed_lfu_kernel(
+                topk=batch,
+                num_experts=num_experts,
+                num_slots=num_slots,
+                step=sim_step,
+                slot_expert=sim_slot_expert,
+                expert_slot=sim_expert_slot,
+                slot_lastuse=sim_slot_lastuse,
+                slot_priority=sim_slot_priority,
+                priority_base=sim_base,
+                half_life=half_life,
+            )
+            self.assertEqual(w_cpu.loads, w_ho.loads)
+            self.assertEqual(w_cpu.loads, sim_loads)
+            self.assertEqual(p_cpu.slot_expert, p_handoff.slot_expert)
+            self.assertEqual(p_cpu.slot_expert, sim_slot_expert)
+            self.assertEqual(p_cpu.slot_priority, p_handoff.slot_priority)
+            self.assertEqual(p_cpu.slot_priority, sim_slot_priority)
+
+        # At step 386 both slots 0 and 1 round to 24.125f in IEEE-754 float32,
+        # so lowest-slot tie-break deterministically evicts slot 0 on step 387.
+        self.assertEqual(p_cpu.slot_expert[0], 3)
+
+    def test_synthetic_near_int32_max_overflow_renormalizes_cleanly_on_cpu(self):
+        """Regression: crossing STEP_RENORM_THRESHOLD and INT32_MAX preserves relative
+        priorities and never overflows int32 in DeviceResidency.store_from."""
+        int32_max = (1 << 31) - 1
+        half_life = 16.0
+        for init_step, init_base, expect_clamped_tie in (
+            (STEP_RENORM_THRESHOLD - 2, STEP_RENORM_THRESHOLD - 10, False),
+            (int32_max - 1, int32_max - 8, False),
+            (int32_max, int32_max - 8, False),
+            (int32_max, int32_max - 8190, False),
+            # Extreme synthetic delta (2^31 steps without prior rebase): all slots decay
+            # past MIN_PRIORITY and tie cleanly at MIN_PRIORITY without overflow.
+            (int32_max, 0, True),
+        ):
+            with self.subTest(init_step=init_step, init_base=init_base):
+                policy = DecayedLFUPolicy(4, half_life=half_life)
+                # Slot 0 hottest, slot 3 coldest, slot 2 second coldest.
+                policy.load_state(
+                    slot_expert=[0, 1, 2, 3],
+                    slot_lastuse=[init_step, init_step - 1, init_step - 2, init_step - 3],
+                    slot_priority=[10.0, 6.0, 2.0, -1.0],
+                    step=init_step,
+                    priority_base=init_base,
+                )
+                dr = DeviceResidency(
+                    num_experts=16,
+                    num_slots=4,
+                    device=torch.device("cpu"),
+                    replacement_policy="decayed_lfu",
+                    decay_half_life=half_life,
+                )
+                # Advance across the boundary including a miss.
+                wave1 = policy.place([0, 4])
+                if expect_clamped_tie:
+                    self.assertEqual(wave1.loads, [(4, 1)])
+                else:
+                    # Coldest slot 3 must be evicted while hot slots 0, 1 survive.
+                    self.assertEqual(wave1.loads, [(4, 3)])
+                self.assertLess(policy.step, STEP_RENORM_THRESHOLD)
+                self.assertLess(policy.priority_base, STEP_RENORM_THRESHOLD)
+                self.assertGreaterEqual(policy.step, 1)
+                self.assertGreaterEqual(policy.priority_base, 1)
+                # DeviceResidency.store_from / load_into must succeed without int32 overflow.
+                dr.store_from(policy)
+                reloaded = DecayedLFUPolicy(4, half_life=half_life)
+                dr.load_into(reloaded, torch.zeros(16, dtype=torch.int32))
+                self.assertEqual(reloaded.step, policy.step)
+                self.assertEqual(reloaded.priority_base, policy.priority_base)
+                self.assertEqual(reloaded.slot_expert, policy.slot_expert)
+                self.assertEqual(reloaded.slot_priority, policy.slot_priority)
+
+                # Multi-wave across boundary also stays consistent (wave 1 advance_step=False).
+                policy.load_state(
+                    slot_expert=[0, 1, 2, 3],
+                    slot_lastuse=[int32_max, int32_max, int32_max, int32_max],
+                    slot_priority=[10.0, 6.0, 2.0, -1.0],
+                    step=int32_max,
+                    priority_base=int32_max - 4,
+                )
+                waves = plan_waves(policy, [0, 1, 2, 3, 5, 6])
+                self.assertEqual(len(waves), 2)
+                self.assertEqual(policy.step, 1)
+                self.assertEqual(policy.priority_base, 1)
+                dr.store_from(policy)
+
+        # LRU DeviceResidency.store_from also handles near-INT32_MAX _step safely.
+        lru_dr = DeviceResidency(
+            num_experts=16,
+            num_slots=4,
+            device=torch.device("cpu"),
+            replacement_policy="lru",
+        )
+        lru_policy = LRUPolicy(4)
+        lru_dr._step = int32_max - 1
+        lru_dr.store_from(lru_policy)
+        self.assertLess(int(lru_dr.step.item()), STEP_RENORM_THRESHOLD)
 
     def test_validation_and_factory_guards(self):
         with self.assertRaises(ValueError):
@@ -1275,6 +1421,145 @@ class TestDecayedLFUCudaKernels(CustomTestCase):
         self.assertAlmostEqual(
             float(state.slot_priority[3].item()), 11.0 / 16.0, places=5
         )
+
+    def test_gpu_decide_exact_parity_on_near_equal_and_near_int32_max(self):
+        """Real CUDA kernel regression for near-equal tie-breaks and INT32_MAX renormalization."""
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_decide,
+            paged_experts_decide_decayed_lfu,
+        )
+
+        # 1. Exact Codex near-equal priority trace: GPU kernel matches CPU DecayedLFUPolicy.
+        half_life = 16.0
+        num_experts, num_slots = 8, 3
+        state = DeviceResidency(
+            num_experts=num_experts,
+            num_slots=num_slots,
+            device="cuda",
+            replacement_policy="decayed_lfu",
+            decay_half_life=half_life,
+        )
+        host_policy = DecayedLFUPolicy(num_slots, half_life=half_life)
+        trace = [[0]] + [[2]] * 384 + [[0, 1], [3]]
+        for batch in trace:
+            topk = torch.tensor(batch, dtype=torch.int32, device="cuda")
+            weights = torch.ones(len(batch), dtype=torch.float32, device="cuda")
+            run_ids = torch.empty(len(batch), dtype=torch.int32, device="cuda")
+            run_w = torch.empty(len(batch), dtype=torch.float32, device="cuda")
+            paged_experts_decide_decayed_lfu(
+                topk,
+                weights,
+                state.step,
+                state.slot_expert,
+                state.expert_slot,
+                state.slot_lastuse,
+                state.slot_priority,
+                state.priority_base,
+                half_life,
+                state.src,
+                state.dst,
+                state.count,
+                run_ids,
+                run_w,
+            )
+            wave = host_policy.place(batch)
+            n = int(state.count.item())
+            gpu_loads = list(zip(state.src[:n].tolist(), state.dst[:n].tolist()))
+            self.assertEqual(gpu_loads, wave.loads)
+            self.assertEqual(state.slot_expert.tolist(), host_policy.slot_expert)
+        self.assertEqual(state.slot_expert[0].item(), 3)
+
+        # 2. Synthetic near-INT32_MAX state on GPU (Decayed-LFU): zero overflow, exact victim & CPU parity.
+        int32_max = (1 << 31) - 1
+        ov_state = DeviceResidency(
+            num_experts=16,
+            num_slots=4,
+            device="cuda",
+            replacement_policy="decayed_lfu",
+            decay_half_life=half_life,
+        )
+        ov_host = DecayedLFUPolicy(4, half_life=half_life)
+        ov_host.load_state(
+            slot_expert=[0, 1, 2, 3],
+            slot_lastuse=[int32_max, int32_max - 1, int32_max - 2, int32_max - 3],
+            slot_priority=[10.0, 6.0, 2.0, -1.0],
+            step=int32_max,
+            priority_base=int32_max - 8,
+        )
+        ov_state.store_from(ov_host)
+        for batch in ([0, 4], [1, 5], [0, 4, 1, 6]):
+            topk = torch.tensor(batch, dtype=torch.int32, device="cuda")
+            weights = torch.ones(len(batch), dtype=torch.float32, device="cuda")
+            run_ids = torch.empty(len(batch), dtype=torch.int32, device="cuda")
+            run_w = torch.empty(len(batch), dtype=torch.float32, device="cuda")
+            paged_experts_decide_decayed_lfu(
+                topk,
+                weights,
+                ov_state.step,
+                ov_state.slot_expert,
+                ov_state.expert_slot,
+                ov_state.slot_lastuse,
+                ov_state.slot_priority,
+                ov_state.priority_base,
+                half_life,
+                ov_state.src,
+                ov_state.dst,
+                ov_state.count,
+                run_ids,
+                run_w,
+            )
+            wave = ov_host.place(batch)
+            n = int(ov_state.count.item())
+            gpu_loads = list(zip(ov_state.src[:n].tolist(), ov_state.dst[:n].tolist()))
+            self.assertEqual(gpu_loads, wave.loads)
+            self.assertEqual(ov_state.slot_expert.tolist(), ov_host.slot_expert)
+            self.assertEqual(int(ov_state.step.item()), ov_host.step)
+            self.assertEqual(int(ov_state.priority_base.item()), ov_host.priority_base)
+            self.assertGreaterEqual(int(ov_state.step.item()), 1)
+            self.assertLess(int(ov_state.step.item()), STEP_RENORM_THRESHOLD)
+            torch.testing.assert_close(
+                ov_state.slot_priority.cpu(),
+                torch.tensor(ov_host.slot_priority, dtype=torch.float32),
+                atol=1e-5,
+                rtol=1e-5,
+            )
+
+        # 3. Synthetic near-INT32_MAX state on GPU (LRU): no signed wrap, oldest slot evicted.
+        lru_state = DeviceResidency(
+            num_experts=16,
+            num_slots=4,
+            device="cuda",
+            replacement_policy="lru",
+        )
+        lru_state.step.fill_(int32_max)
+        lru_state.slot_lastuse.copy_(
+            torch.tensor(
+                [int32_max, int32_max - 1, int32_max - 2, int32_max - 3],
+                dtype=torch.int32,
+                device="cuda",
+            )
+        )
+        topk = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+        weights = torch.ones(2, dtype=torch.float32, device="cuda")
+        run_ids = torch.empty(2, dtype=torch.int32, device="cuda")
+        run_w = torch.empty(2, dtype=torch.float32, device="cuda")
+        paged_experts_decide(
+            topk,
+            weights,
+            lru_state.step,
+            lru_state.slot_expert,
+            lru_state.expert_slot,
+            lru_state.slot_lastuse,
+            lru_state.src,
+            lru_state.dst,
+            lru_state.count,
+            run_ids,
+            run_w,
+        )
+        self.assertEqual(int(lru_state.count.item()), 1)
+        self.assertEqual(int(lru_state.dst[0].item()), 3)  # oldest slot 3 evicted
+        self.assertGreater(int(lru_state.step.item()), 0)
+        self.assertLess(int(lru_state.step.item()), STEP_RENORM_THRESHOLD)
 
 
 if __name__ == "__main__":

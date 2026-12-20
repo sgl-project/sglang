@@ -24,15 +24,30 @@ PRIORITY_REBASE_LOG2 = 512.0
 _LOG2_ADD_CUTOFF = 25.0
 # Floor after rebases / cold pre-copy insertion; strictly below any live priority.
 MIN_PRIORITY = -1e6
+# Renormalize int32 step / priority_base counters before approaching INT32_MAX (2^31 - 1),
+# preventing signed int32 overflow in both DeviceResidency.store_from and GPU decide kernels.
+STEP_RENORM_THRESHOLD = 1 << 30
+
+
+def _f32(value: float) -> float:
+    """Round a Python float to IEEE-754 binary32 to match GPU ``float`` semantics."""
+    return struct.unpack("=f", struct.pack("=f", value))[0]
 
 
 def _log2_add_one(priority: float, u: float) -> float:
-    """Numerically stable ``log2(2**priority + 2**u)`` without overflow."""
-    hi = priority if priority >= u else u
-    diff = abs(priority - u)
+    """Numerically stable IEEE-754 float32 ``log2(2**priority + 2**u)`` without overflow.
+
+    Computes in float32 to match ``paged_experts_decide_kernel`` and ``DeviceResidency.slot_priority``
+    so host/device handoffs never introduce FP64-vs-FP32 tie-breaking divergence.
+    """
+    p = _f32(priority)
+    u32 = _f32(u)
+    hi = p if p >= u32 else u32
+    diff = _f32(abs(_f32(p - u32)))
     if diff >= _LOG2_ADD_CUTOFF:
         return hi
-    return hi + math.log2(1.0 + math.pow(2.0, -diff))
+    add = _f32(math.log2(_f32(1.0 + _f32(math.pow(2.0, -diff)))))
+    return _f32(hi + add)
 
 
 def _int32_to_float32(bits: int) -> float:
@@ -127,6 +142,15 @@ class DecayedLFUPolicy:
     used in a step adds 1 to its decayed count; a missing expert evicts the lowest-priority slot
     unused in this wave (lowest slot index on ties) and enters with frequency 1.
 
+    CPU/GPU precision contract:
+    Both ``DecayedLFUPolicy`` (CPU) and ``paged_experts_decide_kernel`` (GPU) store and update
+    log2 priorities in IEEE-754 ``float32`` with identical epoch rebasing (``PRIORITY_REBASE_LOG2``)
+    and int32 clock renormalization (``STEP_RENORM_THRESHOLD``). Host-device handoffs via
+    ``DeviceResidency.store_from`` / ``load_into`` are therefore bit-exact. Residual libm vs CUDA
+    ``log2f``/``exp2f`` differences are at most 1-2 ULP on the log-sum-exp delta term and only
+    affect tie-breaking between slots whose decayed frequencies already agree to ``< 1e-6``
+    relative error (affecting residency slot choice only, never MoE output values).
+
     Recommended ``half_life`` range is ``8``-``32`` steps (default ``16.0``); half-lives
     ``>= 64`` steps (and plain LFU) can retain stale experts and regress significantly vs LRU
     at large cache sizes ``K``.
@@ -140,7 +164,7 @@ class DecayedLFUPolicy:
     ):
         self.num_slots = num_slots
         self.half_life = validate_decay_half_life(half_life)
-        self._inv_half_life = 1.0 / self.half_life
+        self._inv_half_life = _f32(1.0 / self.half_life)
         self._step = 0
         self._priority_base = 0
         self._slot_expert = list(range(num_slots))
@@ -184,18 +208,32 @@ class DecayedLFUPolicy:
     ) -> None:
         self._slot_expert = list(slot_expert)
         self._slot_lastuse = list(slot_lastuse)
-        self._slot_priority = list(slot_priority)
+        self._slot_priority = [_f32(p) for p in slot_priority]
         self._step = int(step)
         self._priority_base = int(priority_base)
         self._rebuild_resident()
 
     def _advance_step(self) -> float:
-        self._step += 1
-        u = (self._step - self._priority_base) * self._inv_half_life
-        if u >= PRIORITY_REBASE_LOG2:
+        next_step = self._step + 1
+        u = _f32(_f32(float(next_step - self._priority_base)) * self._inv_half_life)
+        if next_step >= STEP_RENORM_THRESHOLD:
+            # Renormalize int32 step/priority_base before approaching INT32_MAX while
+            # preserving exact relative log2 decayed priorities.
+            if u > 0.0:
+                min_p = _f32(MIN_PRIORITY)
+                self._slot_priority = [
+                    max(_f32(p - u), min_p) for p in self._slot_priority
+                ]
+            self._step = 1
+            self._priority_base = 1
+            self._slot_lastuse = [0] * self.num_slots
+            return 0.0
+        self._step = next_step
+        if u >= _f32(PRIORITY_REBASE_LOG2):
             shift = u
+            min_p = _f32(MIN_PRIORITY)
             self._slot_priority = [
-                max(p - shift, MIN_PRIORITY) for p in self._slot_priority
+                max(_f32(p - shift), min_p) for p in self._slot_priority
             ]
             self._priority_base = self._step
             u = 0.0
@@ -206,7 +244,9 @@ class DecayedLFUPolicy:
         if advance_step:
             u = self._advance_step()
         else:
-            u = (self._step - self._priority_base) * self._inv_half_life
+            u = _f32(
+                _f32(float(self._step - self._priority_base)) * self._inv_half_life
+            )
         now = self._step
 
         distinct = list(dict.fromkeys(experts))
@@ -406,6 +446,9 @@ class DeviceResidency:
             return
 
         base = self._step
+        if base < 0 or base + k >= STEP_RENORM_THRESHOLD:
+            base = 0
+            self._step = 0
         slot_expert, lastuse, expert_slot = [0] * k, [0] * k, [-1] * e
         for rank, (expert, slot) in enumerate(policy.resident.items(), start=1):
             slot_expert[slot] = expert

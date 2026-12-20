@@ -50,6 +50,10 @@ static_assert(
     "kPriorityRebaseLog2 must prevent float32 overflow for any int32 step delta");
 constexpr float kLog2AddCutoff = 25.0f;
 constexpr float kMinPriority = -1e6f;
+// Renormalize int32 step / priority_base counters before approaching INT32_MAX (2^31 - 1)
+// so signed int32 overflow / UB is impossible even in indefinitely running serving engines.
+constexpr int32_t kStepRenormThreshold = 1 << 30;
+constexpr int32_t kLruRenormTargetStep = kStepRenormThreshold >> 2;
 
 // Marks a staged routed id whose expert the step pages in (``host_ids`` below).
 constexpr int kPagedIn = 1 << 30;
@@ -106,19 +110,47 @@ __global__ void paged_experts_decide_kernel(
     s_topk[i] = topk[i];
   __syncthreads();
 
+  __shared__ int32_t s_reset_lastuse;
+  __shared__ int64_t s_lastuse_delta;
   if (tid == 0) {
-    const int now_val = ++(*step);
-    *s_now = now_val;
+    const int64_t next_step = static_cast<int64_t>(*step) + 1;
     if constexpr (kDecayedLfu) {
-      const int base = *priority_base;
-      const float u = static_cast<float>(static_cast<int64_t>(now_val) - static_cast<int64_t>(base)) * inv_half_life;
-      if (u >= kPriorityRebaseLog2) {
-        *s_rebase_shift = u;
-        *priority_base = now_val;
+      const int64_t base = static_cast<int64_t>(*priority_base);
+      const float u = static_cast<float>(next_step - base) * inv_half_life;
+      if (next_step >= kStepRenormThreshold) {
+        *step = 1;
+        *s_now = 1;
+        *priority_base = 1;
+        *s_rebase_shift = u > 0.0f ? u : 0.0f;
         *s_u = 0.0f;
+        s_reset_lastuse = 1;
       } else {
-        *s_rebase_shift = 0.0f;
-        *s_u = u;
+        const int32_t now_val = static_cast<int32_t>(next_step);
+        *step = now_val;
+        *s_now = now_val;
+        s_reset_lastuse = 0;
+        if (u >= kPriorityRebaseLog2) {
+          *s_rebase_shift = u;
+          *priority_base = now_val;
+          *s_u = 0.0f;
+        } else {
+          *s_rebase_shift = 0.0f;
+          *s_u = u;
+        }
+      }
+      s_lastuse_delta = 0;
+    } else {
+      if (next_step >= kStepRenormThreshold) {
+        s_lastuse_delta = next_step - static_cast<int64_t>(kLruRenormTargetStep);
+        *step = kLruRenormTargetStep;
+        *s_now = kLruRenormTargetStep;
+        s_reset_lastuse = 1;
+      } else {
+        const int32_t now_val = static_cast<int32_t>(next_step);
+        *step = now_val;
+        *s_now = now_val;
+        s_reset_lastuse = 0;
+        s_lastuse_delta = 0;
       }
     }
   }
@@ -126,11 +158,25 @@ __global__ void paged_experts_decide_kernel(
   const int now = *s_now;
   if constexpr (kDecayedLfu) {
     const float shift = *s_rebase_shift;
-    if (shift > 0.0f) {
+    const bool reset_lastuse = (s_reset_lastuse != 0);
+    if (shift > 0.0f || reset_lastuse) {
       for (int s = tid; s < K; s += blockDim.x) {
-        s_priority[s] = fmaxf(s_priority[s] - shift, kMinPriority);
+        if (shift > 0.0f) {
+          s_priority[s] = fmaxf(s_priority[s] - shift, kMinPriority);
+        }
+        if (reset_lastuse) {
+          s_lastuse[s] = 0;
+        }
       }
+      __syncthreads();
     }
+  } else if (s_reset_lastuse != 0) {
+    const int64_t delta = s_lastuse_delta;
+    for (int s = tid; s < K; s += blockDim.x) {
+      const int64_t shifted = static_cast<int64_t>(s_lastuse[s]) - delta;
+      s_lastuse[s] = shifted > 0 ? static_cast<int32_t>(shifted) : 0;
+    }
+    __syncthreads();
   }
   for (int i = tid; i < T; i += blockDim.x) {
     const int e = s_topk[i];
