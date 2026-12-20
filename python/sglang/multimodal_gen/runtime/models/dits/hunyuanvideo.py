@@ -12,6 +12,7 @@ from sglang.kernels.ops.diffusion import (
     HUNYUAN_QKNORM,
     BitExactFusionGate,
     can_use_linear_gelu,
+    fused_gelu_tanh_cat,
     fused_linear_gelu_tanh,
     hunyuan_qkv_rope_pack,
     tensors_equal,
@@ -85,6 +86,35 @@ logger = init_logger(__name__)
 _HUNYUAN_QKV_PACK = BitExactFusionGate("HunyuanVideo QKV RoPE pack", per_signature=True)
 _HUNYUAN_QKV_PACK_SIGS = _HUNYUAN_QKV_PACK.verified_sigs
 assert _HUNYUAN_QKV_PACK_SIGS is not None
+_HUNYUAN_GELU_CAT = BitExactFusionGate("HunyuanVideo fused GELU+cat")
+
+
+def _hunyuan_gelu_cat(
+    attn: torch.Tensor, mlp: torch.Tensor, activation: nn.Module
+) -> torch.Tensor:
+    """``cat((attn, gelu_tanh(mlp)), dim=-1)`` read straight from the strided slice.
+
+    The single-stream block splits its fused QKV+MLP projection into a row-strided
+    MLP view; the fused kernel reads that view and the attention output into the
+    combined buffer, removing the standalone GELU pass and its intermediate.
+    """
+    if (
+        type(activation) is nn.GELU
+        and activation.approximate == "tanh"
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and attn.is_cuda
+        and attn.dtype is torch.bfloat16
+        and mlp.dtype is torch.bfloat16
+        and attn.numel() > 0
+        and mlp.numel() > 0
+    ):
+        return _HUNYUAN_GELU_CAT.run(
+            lambda: fused_gelu_tanh_cat(attn, mlp),
+            lambda: torch.cat((attn, activation(mlp)), dim=-1),
+            logger=logger,
+        )
+    return torch.cat((attn, activation(mlp)), dim=-1)
 
 
 def _hunyuan_qknorm(
@@ -638,11 +668,8 @@ class MMSingleStreamBlock(nn.Module):
                 num_replicated_suffix=txt_len,
             )
         attn_output = attn_output.view(batch_size, seq_len, -1)
-        # Process MLP activation
-        mlp_output = self.mlp_act(mlp)
-
-        # Combine attention and MLP outputs
-        combined = torch.cat((attn_output, mlp_output), dim=-1)
+        # Combine attention and GELU-activated MLP outputs
+        combined = _hunyuan_gelu_cat(attn_output, mlp, self.mlp_act)
 
         # Final projection
         output, _ = self.linear2(combined)

@@ -22,7 +22,9 @@ __global__ void gelu_tanh_cat_kernel(
     T* __restrict__ output,
     uint32_t num_vecs,
     uint32_t attn_vecs,
-    uint32_t mlp_vecs) {
+    uint32_t mlp_vecs,
+    uint32_t attn_row_vecs,
+    uint32_t mlp_row_vecs) {
   using vec_t = device::AlignedVector<T, kVecN>;
   const uint32_t row_vecs = attn_vecs + mlp_vecs;
   const uint32_t stride = blockDim.x * gridDim.x;
@@ -31,9 +33,9 @@ __global__ void gelu_tanh_cat_kernel(
     const uint32_t col = i % row_vecs;
     vec_t value;
     if (col < attn_vecs) {
-      value.load(attn, row * attn_vecs + col);
+      value.load(attn, row * attn_row_vecs + col);
     } else {
-      value.load(mlp, row * mlp_vecs + col - attn_vecs);
+      value.load(mlp, row * mlp_row_vecs + col - attn_vecs);
 #pragma unroll
       for (int j = 0; j < kVecN; ++j) {
         const float x = device::cast<fp32_t>(value[j]);
@@ -54,18 +56,34 @@ void gelu_tanh_cat(tvm::ffi::TensorView attn, tvm::ffi::TensorView mlp, tvm::ffi
   // Any number of leading dimensions, equal across the three tensors, so the rank check is by hand.
   const int64_t rank = attn.ndim();
   CHECK_HOST(rank >= 2) << "gelu_tanh_cat: expected at least two dimensions";
-  const auto verify = [&](const tvm::ffi::TensorView t) {
-    CHECK_HOST(t.ndim() == rank && is_type<T>(t.dtype()) && t.is_contiguous())
-        << "gelu_tanh_cat: expected contiguous tensors of equal rank and dtype";
+  // Row-aligned 2D matrix view: inner dim contiguous, leading dims packed. The
+  // last two dims may be a slice of a wider row (e.g. a fused-QKV/MLP split).
+  const auto row_stride = [&](const tvm::ffi::TensorView t) {
+    CHECK_HOST(t.ndim() == rank && is_type<T>(t.dtype()))
+        << "gelu_tanh_cat: expected tensors of equal rank and dtype";
     for (int64_t dim = 0; dim < rank - 1; ++dim) {
       CHECK_HOST(t.size(dim) == attn.size(dim)) << "gelu_tanh_cat: leading dimensions must match";
     }
+    CHECK_HOST(t.stride(rank - 1) == 1) << "gelu_tanh_cat: innermost dimension must be contiguous";
+    for (int64_t dim = 0; dim < rank - 2; ++dim) {
+      CHECK_HOST(t.stride(dim) == t.size(dim + 1) * t.stride(dim + 1))
+          << "gelu_tanh_cat: leading dimensions must be packed";
+    }
+    const int64_t s = t.stride(rank - 2);
+    CHECK_HOST(s > 0 && s % kVecN == 0) << "gelu_tanh_cat: row stride must be a positive multiple of " << kVecN;
     device_.verify(t.device());
     CHECK_HOST(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0) << "gelu_tanh_cat: tensors must be 16-byte aligned";
+    return s;
   };
-  verify(attn);
-  verify(mlp);
-  verify(output);
+  const int64_t attn_stride = row_stride(attn);
+  const int64_t mlp_stride = row_stride(mlp);
+  CHECK_HOST(output.ndim() == rank && is_type<T>(output.dtype()) && output.is_contiguous())
+      << "gelu_tanh_cat: expected a contiguous output tensor of equal rank and dtype";
+  for (int64_t dim = 0; dim < rank - 1; ++dim) {
+    CHECK_HOST(output.size(dim) == attn.size(dim)) << "gelu_tanh_cat: leading dimensions must match";
+  }
+  device_.verify(output.device());
+  CHECK_HOST(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0) << "gelu_tanh_cat: tensors must be 16-byte aligned";
   const int64_t a = attn.size(-1);
   const int64_t m = mlp.size(-1);
   CHECK_HOST(output.size(-1) == a + m) << "gelu_tanh_cat: incorrect output width";
@@ -87,7 +105,9 @@ void gelu_tanh_cat(tvm::ffi::TensorView attn, tvm::ffi::TensorView mlp, tvm::ffi
       static_cast<T*>(output.data_ptr()),
       static_cast<uint32_t>(n),
       static_cast<uint32_t>(a / kVecN),
-      static_cast<uint32_t>(m / kVecN));
+      static_cast<uint32_t>(m / kVecN),
+      static_cast<uint32_t>(attn_stride / kVecN),
+      static_cast<uint32_t>(mlp_stride / kVecN));
 }
 
 }  // namespace sglang
