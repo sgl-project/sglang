@@ -98,7 +98,7 @@
 //   dockerImages       optional — `docker run` image, keyed by
 //                      `hw|variant|quant` then `variant|quant` then
 //                      `hw|quant|strategy` then `hw|quant` then `hw`;
-//                      falls back to `lmsysorg/sglang:dev`
+//                      falls back to `lmsysorg/sglang-nightly:dev`
 //   dockerHostNetworkWhen optional — `(selection, {flags, env}) => boolean`
 //   dockerMounts       optional — additional `-v` mount specs, as an array or
 //                      `(selection) => array`
@@ -1204,7 +1204,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const image = (cell.pd && cell.dockerImage) || di[`${sel.hw}|${sel.variant}|${sel.quant}`]
         || di[`${sel.variant}|${sel.quant}`]
         || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
-        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang:dev";
+        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang-nightly:dev";
       const dockerRunCommand = typeof config.dockerRunCommand === "function"
         ? config.dockerRunCommand(sel)
         : (config.dockerRunCommand || "sglang serve");

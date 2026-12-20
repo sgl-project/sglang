@@ -59,6 +59,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
 from sglang.srt.managers.req_types import (
+    InitialReasoningStateType,
     MultimodalProcessorOutput,
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
@@ -67,19 +68,34 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.mm_utils import batch_single_media_input, has_valid_data
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.observability.req_time_stats import SchedulerOutputTimeStats
+from sglang.srt.observability.req_time_stats import (
+    APIServerReqTimeStats,
+    DPControllerReqTimeStats,
+    SchedulerOutputTimeStats,
+)
+from sglang.srt.runtime_context import uses_multimodal_ipc
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
     validate_optional_list_i64_1d_2d,
 )
+from sglang.srt.utils.media_wire import (
+    MediaDecoder,
+)
+from sglang.srt.utils.media_wire import _decoder as _media_wire_decoder
+from sglang.srt.utils.media_wire import _encoder as _media_wire_encoder
+from sglang.srt.utils.media_wire import _Message as _MediaWireMessage
+from sglang.srt.utils.media_wire import (
+    encode_media,
+)
 from sglang.srt.utils.msgpack_utils import (
+    _MSGPACK_EXT_MM_INPUTS_ERROR,
     dec_hook,
+    decode_object_values,
     enc_hook,
+    encode_object_values,
     ext_hook,
-    pickle_unfaithful_values,
-    unpickle_values,
 )
 from sglang.srt.utils.msgspec_utils import (
     Base64Bytes,
@@ -133,13 +149,10 @@ class BeamSearchOutput(BaseBatchReq, kw_only=True):
 
 
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
-    """Wraps an arbitrary Python object as pickle-serialized bytes for msgpack IPC.
+    """Keep the historical IPC tag for opaque fields.
 
-    In msgpack mode, fields that carry opaque or non-msgspec-typed payloads
-    (e.g. multimodal inputs, time stats, customized info) are stored as
-    PickleWrapper so the outer struct can still be msgpack-encoded.  In pickle
-    mode (_USE_PICKLE_IPC=True), wrap_as_pickle / unwrap_from_pickle are no-ops
-    and this class is not used on the wire.
+    Multimodal workers carry versioned MessagePack bytes here regardless of
+    SGLANG_USE_PICKLE_IPC. Only text-only deployments retain legacy decoding.
     """
 
     data: bytes
@@ -392,6 +405,9 @@ class GenerateReqInput:
     background: bool = False
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
+    # Single-source initial reasoning state computed at serving ingress
+    # ("closed" | "open" | "self_opened"); None falls back to require_reasoning.
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
@@ -1246,6 +1262,7 @@ class GenerateReqInput:
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
+            initial_reasoning_state=self.initial_reasoning_state,
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
@@ -1280,7 +1297,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # The input embeds
     input_embeds: Optional[List[List[float]]]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     token_type_ids: Optional[List[int]]
     # The sampling parameters
     sampling_params: SamplingParams
@@ -1407,17 +1424,18 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
     def wrap_pickle_fields(self):
-        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
-        self.positional_embed_overrides = wrap_object_fields_as_pickle(
+        self.mm_inputs = encode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = encode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = wrap_as_pickle(self.time_stats)
 
     def unwrap_pickle_fields(self):
-        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
-        self.positional_embed_overrides = unwrap_object_fields_from_pickle(
+        self.mm_inputs = decode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = decode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = unwrap_from_pickle(self.time_stats)
@@ -1783,7 +1801,7 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     # The input token ids
     input_ids: Optional[array]  # array[int]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     # The token type ids
     token_type_ids: Optional[List[int]]
     # Dummy sampling params for compatibility
@@ -1815,15 +1833,15 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     lora_name: Optional[str] = None
 
     def wrap_pickle_fields(self):
-        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
-        self.positional_embed_overrides = wrap_object_fields_as_pickle(
+        self.mm_inputs = encode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = encode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = wrap_as_pickle(self.time_stats)
 
     def unwrap_pickle_fields(self):
-        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
-        self.positional_embed_overrides = unwrap_object_fields_from_pickle(
+        self.mm_inputs = decode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = decode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = unwrap_from_pickle(self.time_stats)
@@ -3124,42 +3142,141 @@ def _check_all_req_types():
 _check_all_req_types()
 
 
+@dataclass(frozen=True)
+class WorkerPortHandshake:
+    worker_ports: list[int]
+    attn_tp_size: int
+    attn_cp_size: int
+
+
+_TIME_STATS_TYPES = {
+    APIServerReqTimeStats.__name__: APIServerReqTimeStats,
+    DPControllerReqTimeStats.__name__: DPControllerReqTimeStats,
+}
+_WRAPPER_RECORD_TYPES = (WorkerPortHandshake,)
+_PLAIN_STATS_SCALARS = (float, bool, str, bytes, type(None))
+
+
+def _is_plain_stats_value(value: object) -> bool:
+    t = type(value)
+    if t in _PLAIN_STATS_SCALARS:
+        return True
+    if t is int:
+        return -(2**63) <= value < 2**64
+    if t is dict:
+        return all(
+            type(k) is str and _is_plain_stats_value(v) for k, v in value.items()
+        )
+    return False
+
+
 def wrap_as_pickle(obj: object) -> object:
     if obj is None:
         return None
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return obj
+    if uses_multimodal_ipc():
+        # Keep the positional wrapper layout used by the IPC structs.
+        obj_type = type(obj)
+        if obj_type is APIServerReqTimeStats or obj_type is DPControllerReqTimeStats:
+            state = obj.encode_json()
+            if _is_plain_stats_value(state):
+                return PickleWrapper(
+                    _media_wire_encoder.encode(
+                        _MediaWireMessage(
+                            1, ["tuple", ["stats", obj_type.__name__, state]]
+                        )
+                    )
+                )
+            return PickleWrapper(encode_media(("stats", obj_type.__name__, state)))
+        if isinstance(obj, (BaseReq, BaseBatchReq)):
+            return PickleWrapper(
+                _media_wire_encoder.encode(
+                    _MediaWireMessage(1, ["tuple", ["message", msgpack_encode(obj)]])
+                )
+            )
+        return PickleWrapper(encode_media(("data", obj)))
     return PickleWrapper(pickle.dumps(obj))
 
 
 def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
     if obj is None:
         return None
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return obj
-    if not isinstance(obj, PickleWrapper):
+    if type(obj) is not PickleWrapper and not isinstance(obj, PickleWrapper):
         # Already materialized: the embedded Rust server attaches in-process
         # objects (native-MM `mm_inputs`) without a pickle hop.
         return obj
+    if uses_multimodal_ipc():
+        raw = _media_wire_decoder.decode(obj.data).value
+        if type(raw) is list and len(raw) == 2 and raw[0] == "tuple":
+            items = raw[1]
+            if type(items) is list and items:
+                tag = items[0]
+                if tag == "stats" and len(items) == 3 and type(items[1]) is str:
+                    cls = _TIME_STATS_TYPES.get(items[1])
+                    if cls is None:
+                        raise ValueError("Invalid multimodal IPC field")
+                    raw_state = items[2]
+                    state = (
+                        raw_state
+                        if _is_plain_stats_value(raw_state)
+                        else MediaDecoder(_WRAPPER_RECORD_TYPES).unpack(raw_state)
+                    )
+                    stats = object.__new__(cls)
+                    stats.decode_json(state)
+                    return stats
+                if tag == "message" and len(items) == 2 and type(items[1]) is bytes:
+                    return _msgpack_decoder.decode(items[1])
+                if tag == "data" and len(items) == 2:
+                    return MediaDecoder(_WRAPPER_RECORD_TYPES).unpack(items[1])
+        raise ValueError("Invalid multimodal IPC field")
     return pickle.loads(obj.data)
 
 
-def wrap_object_fields_as_pickle(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+def encode_object_fields(
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
-    """Pickle the object-typed values in obj that msgpack would not round-trip."""
-    if obj is None or _USE_PICKLE_IPC:
+    """Encode the object-typed values in obj that msgpack would not round-trip."""
+    if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
         return obj
-    return obj.map_object_fields(pickle_unfaithful_values)
+    if isinstance(obj, MMInputsProcessError):
+        return msgspec.msgpack.Ext(
+            _MSGPACK_EXT_MM_INPUTS_ERROR, msgspec.msgpack.encode(obj.message)
+        )
+    if isinstance(obj, msgspec.msgpack.Ext):
+        return obj
+    return obj.map_object_fields(encode_object_values)
 
 
-def unwrap_object_fields_from_pickle(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+def decode_object_fields(
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
-    """Inverse of wrap_object_fields_as_pickle."""
-    if obj is None or _USE_PICKLE_IPC:
+    """Inverse of encode_object_fields."""
+    if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
         return obj
-    return obj.map_object_fields(unpickle_values)
+    if isinstance(obj, msgspec.msgpack.Ext):
+        if obj.code != _MSGPACK_EXT_MM_INPUTS_ERROR:
+            raise ValueError("Unknown multimodal input extension")
+        return MMInputsProcessError(msgspec.msgpack.decode(obj.data, type=str))
+    if isinstance(obj, MMInputsProcessError):
+        return obj
+    return obj.map_object_fields(decode_object_values)
 
 
 _struct_types = tuple(
@@ -3173,25 +3290,32 @@ _struct_types = tuple(
 # as multiple str-like arms. Top-level strings use PickleWrapper; string fields
 # inside typed structs are still decoded by their struct schemas.
 _primitive_types = (int, float, bool, bytes)
+_ipc_top_level_types = (msgspec.Struct, *_primitive_types)
 _all_types = _struct_types + _primitive_types
 
 _msgpack_encoder = msgspec.msgpack.Encoder(enc_hook=enc_hook)
 _msgpack_decoder = msgspec.msgpack.Decoder(
     Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
 )
+_msgpack_batch_decoder = msgspec.msgpack.Decoder(
+    list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
+)
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
 
 
 def hook_custom_types(*new_types: Type):
-    global _msgpack_decoder, _all_types
+    global _msgpack_decoder, _msgpack_batch_decoder, _all_types
     _all_types = tuple(dict.fromkeys(_all_types + new_types))
     _msgpack_decoder = msgspec.msgpack.Decoder(
         Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
     )
+    _msgpack_batch_decoder = msgspec.msgpack.Decoder(
+        list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
+    )
 
 
 def _maybe_wrap_pickle(obj: Any) -> Any:
-    if isinstance(obj, (msgspec.Struct, *_primitive_types)):
+    if isinstance(obj, _ipc_top_level_types):
         return obj
 
     raise TypeError(
@@ -3202,8 +3326,10 @@ def _maybe_wrap_pickle(obj: Any) -> Any:
 
 
 def _maybe_unwrap_pickle(obj: Any) -> Any:
-    if isinstance(obj, PickleWrapper):
-        obj = pickle.loads(obj.data)
+    if type(obj) is PickleWrapper:
+        obj = (
+            unwrap_from_pickle(obj) if uses_multimodal_ipc() else pickle.loads(obj.data)
+        )
         if envs.SGLANG_LOG_PICKLE_IPC_OBJECTS.get():
             logger.info(f"Object of type {type(obj)} is unwrapped from PickleWrapper.")
         return obj
@@ -3221,14 +3347,14 @@ def msgpack_decode(data: bytes) -> Any:
 
 def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):
     """Return enqueue completion for async sockets; sync sockets return None."""
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
 
     return socket.send(msgpack_encode(obj), flags=flags)
 
 
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return socket.recv_pyobj(flags=flags)
 
     data = socket.recv(flags=flags)
@@ -3236,7 +3362,7 @@ def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
 
 
 async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) -> None:
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         await socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
         return
 
@@ -3244,8 +3370,72 @@ async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) 
 
 
 async def async_sock_recv(socket: zmq.asyncio.Socket, flags: int = 0) -> Any:
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return await socket.recv_pyobj(flags=flags)
 
     data = await socket.recv(flags=flags)
     return msgpack_decode(data)
+
+
+class RequestBatchWire:
+    """Keep request framing across tensor, attention and pipeline rank hops."""
+
+    @staticmethod
+    def _wire_copy(req):
+        if isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            batch = [RequestBatchWire._wire_copy(x) for x in req.batch]
+            if all(new is old for new, old in zip(batch, req.batch)):
+                return req
+            return msgspec.structs.replace(req, batch=batch)
+        if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+            # Rust may supply native fields. PP relays may already have unpacked them.
+            mm_inputs = encode_object_fields(req.mm_inputs)
+            pos_overrides = encode_object_fields(req.positional_embed_overrides)
+            time_stats = (
+                req.time_stats
+                if req.time_stats is None or isinstance(req.time_stats, PickleWrapper)
+                else wrap_as_pickle(req.time_stats)
+            )
+            if (
+                mm_inputs is req.mm_inputs
+                and pos_overrides is req.positional_embed_overrides
+                and time_stats is req.time_stats
+            ):
+                return req
+            return msgspec.structs.replace(
+                req,
+                mm_inputs=mm_inputs,
+                positional_embed_overrides=pos_overrides,
+                time_stats=time_stats,
+            )
+        return req
+
+    @staticmethod
+    def dumps(reqs):
+        return _msgpack_encoder.encode(
+            [_maybe_wrap_pickle(RequestBatchWire._wire_copy(req)) for req in reqs]
+        )
+
+    @staticmethod
+    def loads(data):
+        return [
+            _maybe_unwrap_pickle(req) for req in _msgpack_batch_decoder.decode(data)
+        ]
+
+
+class PreparedRequestBatchWire:
+    """Fast path for requests already wrapped by TokenizerManager or a prior wire hop."""
+
+    @staticmethod
+    def dumps(reqs):
+        return _msgpack_encoder.encode([_maybe_wrap_pickle(req) for req in reqs])
+
+    loads = staticmethod(RequestBatchWire.loads)
+
+
+def request_batch_wire(*, prepared: bool = False):
+    if not uses_multimodal_ipc():
+        return pickle
+    return PreparedRequestBatchWire if prepared else RequestBatchWire
