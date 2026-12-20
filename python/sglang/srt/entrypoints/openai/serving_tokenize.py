@@ -244,7 +244,7 @@ class OpenAIServingDetokenize(OpenAIServingBase):
             )
 
     def _out_of_vocab_error(self, token_ids: List[int]) -> Optional[ErrorResponse]:
-        vocab_size = self.tokenizer_manager.model_config.vocab_size
+        vocab_size = self.tokenizer_manager.model_config.token_id_vocab_size
         for token_id in token_ids:
             if token_id < 0 or token_id >= vocab_size:
                 return self.create_error_response(

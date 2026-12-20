@@ -136,7 +136,11 @@ class TestDetokenize(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        tm = Mock(tokenizer=_tokenizer(), model_config=Mock(vocab_size=len(WORDS)))
+        # Some models pad the output head beyond the valid token ID range.
+        tm = Mock(
+            tokenizer=_tokenizer(),
+            model_config=Mock(vocab_size=16, token_id_vocab_size=len(WORDS)),
+        )
         serving = OpenAIServingDetokenize(tm)
 
         def detokenize(tokens):
@@ -146,7 +150,8 @@ class TestDetokenize(CustomTestCase):
             )
 
         self.assertEqual(detokenize(_ids("hi hello")).text, "hi hello")
-        for tokens in ([len(WORDS)], [[8], [2**40]]):
+        self.assertEqual(detokenize([[len(WORDS) - 1]]).text, ["hello"])
+        for tokens in ([len(WORDS)], [[8], [15]], [-1], [[8], [2**40]]):
             with self.subTest(tokens=tokens):
                 self.assertEqual(detokenize(tokens).status_code, 400)
 
