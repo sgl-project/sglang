@@ -178,6 +178,52 @@ class TestForwardBatchPositions(CustomTestCase):
 
 
 class TestPrefillLogprobAssembly(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_two_in_flight_copies_wait_for_their_own_event(self):
+        pending = []
+        for i in range(2):
+            batch = ScheduleBatch(
+                reqs=[_read(f"{i}-{j}", [777]) for j in range(2)],
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                return_logprob=True,
+                prefix_lens=[256, 256],
+            )
+            with torch.cuda.stream(torch.cuda.Stream()):
+                rows = torch.arange(2, device="cuda", dtype=torch.float32) + 2 * i
+                result = GenerationBatchResult(
+                    logits_output=LogitsProcessorOutput(
+                        next_token_logits=None,
+                        input_token_logprobs=rows,
+                        input_token_ids_logprobs_val=list(rows.view(2, 1, 1)),
+                        input_token_ids_logprobs_idx=[[[5]], [[5]]],
+                    ),
+                    next_token_ids=torch.zeros(2, dtype=torch.long, device="cuda"),
+                    extend_input_len_per_req=[544, 544],
+                    extend_logprob_start_len_per_req=[44, 44],
+                    copy_done=Mock(wraps=torch.cuda.Event()),
+                )
+                result.copy_to_cpu(return_logprob=True)
+                pending.append((batch, result))
+
+        # Check ordering even if the actual copies completed before the host
+        # reached the first batch. No sleep or dependence on GPU speed.
+        for i, (batch, result) in enumerate(pending):
+            output = result.logits_output
+            self.assertTrue(all(t.is_cpu for t in output.input_token_ids_logprobs_val))
+            finalize = output.finalize_input_logprobs
+
+            def check_ready(result=result, finalize=finalize, **kwargs):
+                result.copy_done.synchronize.assert_called_once()
+                self.assertTrue(result.copy_done.query())
+                finalize(**kwargs)
+
+            output.finalize_input_logprobs = check_ready
+            _process_prefill(batch, result)
+            for j, req in enumerate(batch.reqs):
+                self.assertEqual(
+                    req.logprob.input_token_ids_logprobs_val, [[2 * i + j]]
+                )
+
     def test_last_chunk_without_anchors_finalizes_earlier_rows(self):
         """A zero-anchor final chunk finalizes, rather than wipes, earlier rows."""
         req = _read("r", [3, 9])
@@ -245,7 +291,9 @@ class TestPrefillLogprobAssembly(CustomTestCase):
             logits_output=LogitsProcessorOutput(
                 next_token_logits=None,
                 input_token_logprobs=torch.tensor([-1.0, -2.0]),
-                input_token_ids_logprobs_val=[[[-1.0], [-2.0]]],
+                input_token_ids_logprobs_val=[
+                    torch.tensor([[-1.0], [-2.0], [0.0]])[:2]
+                ],
                 input_token_ids_logprobs_idx=[[[5], [5]]],
             ),
             next_token_ids=torch.tensor([0]),
@@ -254,6 +302,7 @@ class TestPrefillLogprobAssembly(CustomTestCase):
         )
         _process_prefill(middle_batch, middle_result, logprobs=proc)
         self.assertEqual(req.input_token_logprobs, [-1.0, -2.0])
+        self.assertEqual(req.temp_input_token_ids_logprobs_val, [[[-1.0], [-2.0]]])
         self.assertIsNone(req.logprob.input_token_logprobs_val)
 
         final_batch = ScheduleBatch(
