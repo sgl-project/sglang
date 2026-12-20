@@ -35,7 +35,15 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 SUGGESTION = re.compile(r"Raise --mem-fraction-static above (\d+\.\d+)")
 
 
-def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
+def profile(
+    mem_fraction_static,
+    *,
+    available,
+    pre,
+    mm_reservation,
+    draft_ring,
+    dfly_buffer=0.0,
+):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
     configurator.gpu_id = 0
@@ -67,6 +75,11 @@ def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
             "_dflash_draft_kv_ring_bytes",
             new=lambda self: int(draft_ring * (1 << 30)),
         ),
+        patch.object(
+            kcc.KVCacheConfigurator,
+            "_hyv4_dfly_buffer_bytes",
+            new=lambda self: int(dfly_buffer * (1 << 30)),
+        ),
     ):
         return configurator._profile_available_bytes(pre)
 
@@ -91,6 +104,16 @@ class TestBudgetHint(CustomTestCase):
     def test_draft_kv_ring(self):
         self.assert_hint_is_the_minimum(
             0.10, available=40.0, pre=45.0, mm_reservation=0.0, draft_ring=0.5
+        )
+
+    def test_hyv4_dfly_buffer(self):
+        self.assert_hint_is_the_minimum(
+            0.10,
+            available=40.0,
+            pre=45.0,
+            mm_reservation=0.0,
+            draft_ring=0.0,
+            dfly_buffer=0.5,
         )
 
 
