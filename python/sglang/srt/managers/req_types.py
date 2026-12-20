@@ -398,6 +398,45 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         return min(requested_count, proxy_count)
 
 
+def set_mm_item_pad_values(
+    items: Sequence[MultimodalDataItem],
+    *,
+    preprocess_cache_enabled: Optional[bool] = None,
+) -> None:
+    """Populate identity and pad sentinels across items with one batched GPU hash sync."""
+    pending: list[tuple[MultimodalDataItem, Optional[int]]] = []
+    for item in items:
+        if item.identity is not None:
+            if item.pad_value is None:
+                item.set_identity(item.identity)
+            continue
+        pending.append((item, item.hash))
+    if not pending:
+        return
+
+    from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identities
+
+    identities = resolve_multimodal_item_identities(
+        [
+            {
+                "existing_hash": hash_hint,
+                "feature": item.feature,
+                "precomputed_embeddings": item.precomputed_embeddings,
+                "modality": item.modality.name,
+                "input_format": item.format.name,
+                "metadata": item.model_specific_data,
+                "namespace": item.processor_fingerprint,
+            }
+            for item, hash_hint in pending
+        ],
+        preprocess_cache_enabled=preprocess_cache_enabled,
+    )
+    for (item, hash_hint), identity in zip(pending, identities):
+        item.set_identity(identity)
+        if hash_hint is not None:
+            item.hash = hash_hint
+
+
 def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
     if not isinstance(item.identity, bytes) or len(item.identity) != 32:
         return False
@@ -829,8 +868,7 @@ class MultimodalInputs:
         if requires_mm_token_modalities:
             MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
 
-        for item in mm_items:
-            item.set_pad_value()
+        set_mm_item_pad_values(mm_items)
 
         from sglang.srt.mem_cache.events import register_mm_routing_labels
 

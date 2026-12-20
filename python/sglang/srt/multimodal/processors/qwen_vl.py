@@ -33,7 +33,11 @@ from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneratio
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.cache.identity import (
+    next_uncached_identity,
+    resolve_multimodal_item_hashes,
+    should_skip_mm_content_hash,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
@@ -41,6 +45,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -262,9 +267,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         self.model_type = hf_config.model_type
+        # image-only requests expand placeholders directly in token-id space instead of
+        # re-tokenizing repeated <|image_pad|> substrings through HF AutoProcessor
         self.uses_media_artifacts_without_cache = self.model_type in (
+            "qwen2_vl",
+            "qwen2_5_vl",
             "qwen3_vl",
             "qwen3_vl_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
         )
         if self.model_type in (
             "qwen2_vl",
@@ -923,22 +934,38 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             processor, entries, image_kwargs, processor_device
         )
 
-        artifacts = []
-        for entry, feature, grid in zip(entries, features, image_grid_thw):
-            # hash typed encoder inputs once on a miss; retain the complete
-            # digest even when cache_value drops the device feature
-            feature_hash = resolve_multimodal_item_hash(
-                feature=(feature, grid), namespace=entry.artifact_key
+        preprocess_cache_enabled = self.mm_preprocess_cache.enabled
+        if should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        ):
+            feature_hashes = [
+                int.from_bytes(next_uncached_identity(), "big") for _ in entries
+            ]
+        else:
+            # batch GPU BLAKE3 digests across all images in one host sync
+            feature_hashes = resolve_multimodal_item_hashes(
+                [
+                    {
+                        "feature": (feature, grid),
+                        "namespace": entry.artifact_key,
+                    }
+                    for entry, feature, grid in zip(entries, features, image_grid_thw)
+                ],
+                preprocess_cache_enabled=preprocess_cache_enabled,
             )
-            artifacts.append(
-                QwenVLImagePreprocessArtifact(
-                    content_digest=entry.content_digest,
-                    artifact_key=entry.artifact_key,
-                    feature_hash=feature_hash,
-                    feature=feature,
-                    model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
-                )
+
+        artifacts = [
+            QwenVLImagePreprocessArtifact(
+                content_digest=entry.content_digest,
+                artifact_key=entry.artifact_key,
+                feature_hash=feature_hash,
+                feature=feature,
+                model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
             )
+            for entry, feature, grid, feature_hash in zip(
+                entries, features, image_grid_thw, feature_hashes
+            )
+        ]
         return artifacts
 
     def compose_image_artifacts(
@@ -981,14 +1008,26 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             return None
 
+        cache_enabled = self.mm_preprocess_cache.enabled
+        prebind_uncached = (
+            not cache_enabled
+            and self.processor_fingerprint is not None
+            and should_skip_mm_content_hash(preprocess_cache_enabled=False)
+        )
         mm_items = []
         for artifact, offset in zip(artifacts, offsets):
             item = MultimodalDataItem(
                 modality=Modality.IMAGE,
                 feature=artifact.feature,
                 offsets=[offset],
-                model_specific_data=deepcopy(artifact.model_specific_data),
+                model_specific_data=(
+                    deepcopy(artifact.model_specific_data)
+                    if cache_enabled
+                    else dict(artifact.model_specific_data)
+                ),
             )
+            if prebind_uncached:
+                item.processor_fingerprint = self.processor_fingerprint
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             mm_items.append(item)
 
@@ -1043,18 +1082,63 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if not isinstance(normalized_text, str):
             return normalized_text
         if add_special_tokens is None:
+            if self._prompt_starts_with_added_bos(
+                self._image_prompt_tokenizer, normalized_text
+            ):
+                return self._image_prompt_tokenizer.encode(
+                    normalized_text, add_special_tokens=False
+                )
             return self._image_prompt_tokenizer.encode(normalized_text)
         return self._image_prompt_tokenizer.encode(
             normalized_text, add_special_tokens=add_special_tokens
         )
 
-    def _build_image_prompt_template(self, prompt_ids: list[int], grid_key: tuple):
-        image_grid_thw = torch.tensor(grid_key, dtype=torch.long)
-        input_ids_list, offsets, modalities = self.build_input_ids(
-            prompt_ids, img_grid_thw=image_grid_thw
-        )
-        if modalities != [Modality.IMAGE] * len(grid_key):
+    def _expand_image_prompt_ids(
+        self, prompt_ids: list[int], grid_key: tuple
+    ) -> tuple[list[int], list[tuple[int, int]]]:
+        """Expand single image placeholders directly in token-id space."""
+        img_token_id = self.IM_TOKEN_ID
+        video_token_id = self.VIDEO_TOKEN_ID
+        audio_token_id = self.audio_token_id
+        vision_start_token_id = self.vision_start_token_id
+        merge_length = self._spatial_merge_size**2
+        counts = [(t * h * w) // merge_length for t, h, w in grid_key]
+
+        placeholder_positions = []
+        for idx, token_id in enumerate(prompt_ids):
+            if token_id == img_token_id:
+                if vision_start_token_id is not None and (
+                    idx == 0 or prompt_ids[idx - 1] != vision_start_token_id
+                ):
+                    raise ValueError(
+                        "Qwen-VL image artifacts do not match prompt placeholders"
+                    )
+                placeholder_positions.append(idx)
+            elif (video_token_id is not None and token_id == video_token_id) or (
+                audio_token_id is not None and token_id == audio_token_id
+            ):
+                raise ValueError(
+                    "Qwen-VL image artifacts do not match prompt placeholders"
+                )
+
+        if len(placeholder_positions) != len(counts):
             raise ValueError("Qwen-VL image artifacts do not match prompt placeholders")
+
+        input_ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        cur = 0
+        for pos, count in zip(placeholder_positions, counts):
+            input_ids.extend(prompt_ids[cur:pos])
+            start = len(input_ids)
+            input_ids.extend([img_token_id] * count)
+            offsets.append((start, len(input_ids) - 1))
+            cur = pos + 1
+        input_ids.extend(prompt_ids[cur:])
+        return input_ids, offsets
+
+    def _build_image_prompt_template(self, prompt_ids: list[int], grid_key: tuple):
+        input_ids_list, offsets = self._expand_image_prompt_ids(prompt_ids, grid_key)
+        image_grid_thw = torch.tensor(grid_key, dtype=torch.long)
 
         template_items = [
             MultimodalDataItem(
@@ -1320,16 +1404,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
         # A multi-turn prompt takes tens of milliseconds to tokenize;
         # do it in a thread while the images are loaded and preprocessed.
-        prompt_ids_future = self.io_executor.submit(
-            self._tokenize_image_prompt,
-            input_text,
-            image_count=len(image_data),
-            add_special_tokens=(
-                request_obj.embedding_add_special_tokens
-                if isinstance(request_obj, EmbeddingReqInput)
-                else None
-            ),
-        )
+        with cpu_only_media_tasks():
+            prompt_ids_future = self.io_executor.submit(
+                self._tokenize_image_prompt,
+                input_text,
+                image_count=len(image_data),
+                add_special_tokens=(
+                    request_obj.embedding_add_special_tokens
+                    if isinstance(request_obj, EmbeddingReqInput)
+                    else None
+                ),
+            )
         try:
             artifacts = await prepare_artifacts(
                 image_data,

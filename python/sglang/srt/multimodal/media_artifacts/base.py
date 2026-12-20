@@ -50,6 +50,8 @@ from sglang.srt.multimodal.media_budget import (
 )
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
+    ImageData,
+    is_jpeg_with_cuda,
     load_image,
     smart_to_rgb,
 )
@@ -515,6 +517,85 @@ class MediaArtifactCacheMixin:
                     abandoned_generation = result.generation
         return abandoned_keys, abandoned_generation
 
+    @staticmethod
+    def _unwrap_image_source(source: Any) -> Any:
+        data = source
+        if isinstance(data, ImageData):
+            data = data.url
+        elif isinstance(data, Mapping) and "format" not in data:
+            if "url" in data:
+                data = data["url"]
+            elif "image" in data:
+                data = data["image"]
+        return data
+
+    def _is_in_memory_gpu_jpeg(self, source: Any) -> bool:
+        data = self._unwrap_image_source(source)
+        return isinstance(data, bytes) and is_jpeg_with_cuda(
+            data, self.gpu_image_decode
+        )
+
+    def _uncached_image_artifact_key(self, source: Any, modality: Modality) -> str:
+        if self.processor_fingerprint is None:
+            raise RuntimeError("Artifact caching requires a processor fingerprint")
+        preprocess_kwargs = self.artifact_preprocess_kwargs(source, modality)
+        if not preprocess_kwargs:
+            return self.processor_fingerprint
+        return self._artifact_key("sha256:" + "0" * 64, source, modality=modality)
+
+    def _decode_media_without_snapshot(self, source: Any, modality: Modality) -> Any:
+        """Decode one image directly when no content snapshot or hash check is needed."""
+        if modality != Modality.IMAGE:
+            raise NotImplementedError(
+                f"{modality.name.lower()} artifact decoding requires a model adapter"
+            )
+        data = self._unwrap_image_source(source)
+        if isinstance(data, torch.Tensor):
+            return data
+        if isinstance(data, np.ndarray):
+            return torch.from_numpy(data)
+        try:
+            image, _ = load_image(
+                data,
+                self.gpu_image_decode,
+                apply_exif_orientation=self.apply_exif_orientation,
+            )
+            if isinstance(image, Image.Image):
+                image.load()
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            raise ValueError(f"Could not load image: {e}") from e
+        return self._ensure_rgb_image(image)
+
+    def _decode_and_prepare_artifact_batch(
+        self,
+        sources: Sequence[Any],
+        artifact_keys: Sequence[str],
+        modality: Modality,
+        **kwargs,
+    ) -> list[MediaArtifact]:
+        """Decode in-memory GPU JPEGs and preprocess them on one worker thread.
+
+        Avoids multi-thread nvJPEG CUDA context contention and an extra
+        executor/event-loop hop between decode and image preprocessing.
+        """
+        entries = [
+            MediaArtifactInput(
+                content_digest="",
+                artifact_key=artifact_key,
+                modality=modality,
+                media=self._decode_media_without_snapshot(source, modality),
+            )
+            for source, artifact_key in zip(sources, artifact_keys)
+        ]
+        artifacts = self.prepare_artifact_batch(entries, **kwargs)
+        if len(artifacts) != len(entries):
+            raise RuntimeError(
+                "prepare_artifact_batch must return one artifact per media input"
+            )
+        for artifact, entry in zip(artifacts, entries):
+            self.validate_artifact(artifact, entry)
+        return artifacts
+
     async def prepare_media_artifacts_without_cache(
         self,
         media_data: Sequence[Any],
@@ -534,28 +615,81 @@ class MediaArtifactCacheMixin:
             )
         content_hashes = [parse_content_hash(value) for value in content_hashes]
 
-        load_futures = [
-            self.io_executor.submit(
-                self._snapshot_and_decode,
-                index=index,
-                source=source,
-                modality=modality,
-                caller_hash=caller_hash,
+        custom_hooks = (
+            type(self).decode_media_snapshot
+            is not MediaArtifactCacheMixin.decode_media_snapshot
+            or type(self).snapshot_media_source
+            is not MediaArtifactCacheMixin.snapshot_media_source
+        )
+        can_skip_snapshot = not custom_hooks and modality == Modality.IMAGE
+        # skip raw-byte SHA-256 snapshotting when preprocess caching is off and no caller hash needs verification;
+        # radix and embedding caches still hash preprocessed features with the processor config namespace
+        needs_snapshot = [
+            not can_skip_snapshot or caller_hash is not None
+            for caller_hash in content_hashes
+        ]
+        if (
+            can_skip_snapshot
+            and media_data
+            and not any(needs_snapshot)
+            and all(self._is_in_memory_gpu_jpeg(source) for source in media_data)
+        ):
+            artifact_keys = [
+                self._uncached_image_artifact_key(source, modality)
+                for source in media_data
+            ]
+            if self.mm_processor_executor is None:
+                return self._decode_and_prepare_artifact_batch(
+                    media_data, artifact_keys, modality
+                )
+            return await self.mm_processor_executor.run(
+                self._decode_and_prepare_artifact_batch,
+                media_data,
+                artifact_keys,
+                modality,
             )
-            for index, (source, caller_hash) in enumerate(
-                zip(media_data, content_hashes)
+
+        load_futures = [
+            (
+                self.io_executor.submit(
+                    self._snapshot_and_decode,
+                    index=index,
+                    source=source,
+                    modality=modality,
+                    caller_hash=caller_hash,
+                )
+                if snapshot_needed
+                else self.io_executor.submit(
+                    self._decode_media_without_snapshot,
+                    source,
+                    modality,
+                )
+            )
+            for index, (source, caller_hash, snapshot_needed) in enumerate(
+                zip(media_data, content_hashes, needs_snapshot)
             )
         ]
         await wait_for_all(load_futures)
         entries = []
-        for source, future in zip(media_data, load_futures):
-            snapshot, media = await worker_result(future, load_futures)
+        for source, snapshot_needed, future in zip(
+            media_data, needs_snapshot, load_futures
+        ):
+            if snapshot_needed:
+                snapshot, media = await worker_result(future, load_futures)
+                content_digest = snapshot.content_digest
+                artifact_key = (
+                    self._uncached_image_artifact_key(source, modality)
+                    if can_skip_snapshot
+                    else self._artifact_key(content_digest, source, modality=modality)
+                )
+            else:
+                media = await worker_result(future, load_futures)
+                content_digest = ""
+                artifact_key = self._uncached_image_artifact_key(source, modality)
             entries.append(
                 MediaArtifactInput(
-                    content_digest=snapshot.content_digest,
-                    artifact_key=self._artifact_key(
-                        snapshot.content_digest, source, modality=modality
-                    ),
+                    content_digest=content_digest,
+                    artifact_key=artifact_key,
                     modality=modality,
                     media=media,
                 )

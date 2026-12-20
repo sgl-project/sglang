@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import itertools
 import json
+import os
 import struct
-import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -19,14 +21,75 @@ import transformers
 from PIL import Image
 
 from sglang.srt.environ import envs
-from sglang.srt.multimodal.cache.digest import dataclass_items, structured_digest
-from sglang.srt.runtime_context import get_mm, get_model
+from sglang.srt.multimodal.cache.digest import dataclass_items
+from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
+    get_memory,
+    get_mm,
+    get_model,
+    get_observability,
+)
 
 CONTENT_HASH_PREFIX = "sha256:"
 _SHA256_HEX_LENGTH = 64
 _MEDIA_ENVELOPE_FIELDS = frozenset(
     {"type", "format", "url", "image", "video", "audio", "content_hash"}
 )
+# per-process random nonce plus monotonic counter for unique 256-bit uncached ids
+_UNCACHED_IDENTITY_PID = os.getpid()
+_UNCACHED_IDENTITY_NONCE = os.urandom(16)
+_UNCACHED_IDENTITY_COUNTER = itertools.count(1)
+
+
+def next_uncached_identity() -> bytes:
+    """Return a unique 32-byte identity without hashing feature contents."""
+    global _UNCACHED_IDENTITY_PID, _UNCACHED_IDENTITY_NONCE
+    pid = os.getpid()
+    if pid != _UNCACHED_IDENTITY_PID:
+        _UNCACHED_IDENTITY_NONCE = os.urandom(16)
+        _UNCACHED_IDENTITY_PID = pid
+    return _UNCACHED_IDENTITY_NONCE + next(_UNCACHED_IDENTITY_COUNTER).to_bytes(
+        16, "big"
+    )
+
+
+def should_skip_mm_content_hash(
+    *, preprocess_cache_enabled: Optional[bool] = None
+) -> bool:
+    """Whether multimodal content hashing can be skipped because no cache consumes it."""
+    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+        return True
+    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.is_set():
+        return False
+    if (
+        envs.SGLANG_VLM_CACHE_SIZE_MB.get() > 0
+        or envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get() > 0
+    ):
+        return False
+    ctx = get_context()
+    if not (
+        ctx.is_config_namespace_published("memory")
+        and ctx.is_config_namespace_published("mm")
+        and ctx.is_config_namespace_published("disagg")
+        and ctx.is_config_namespace_published("observability")
+    ):
+        return False
+    disagg = get_disagg()
+    if (
+        disagg.disaggregation_mode != "null"
+        or disagg.encoder_only
+        or disagg.language_only
+    ):
+        return False
+    if get_observability().kv_events_config is not None:
+        return False
+    if not get_memory().disable_radix_cache:
+        return False
+    if preprocess_cache_enabled is not None:
+        return not preprocess_cache_enabled
+    preprocess_cache_mb = get_mm().mm_preprocess_cache_size_mb
+    return preprocess_cache_mb is not None and preprocess_cache_mb == 0
 
 
 @runtime_checkable
@@ -343,6 +406,32 @@ def build_artifact_key(
     return _digest_bytes(_canonical_json(payload))
 
 
+def _multimodal_item_identity_payload(
+    *,
+    feature: Any = None,
+    precomputed_embeddings: Any = None,
+    modality: str = "",
+    input_format: str = "",
+    metadata: Any = None,
+    namespace: Optional[str] = None,
+    existing_hash: Optional[int] = None,
+) -> tuple[Any, ...]:
+    if namespace is not None:
+        namespace = parse_content_hash(namespace)
+        if existing_hash is not None and existing_hash < 0:
+            raise ValueError("Artifact feature hashes must be nonnegative")
+    return (
+        "multimodal-item-v2",
+        modality,
+        input_format,
+        namespace,
+        existing_hash,
+        feature,
+        precomputed_embeddings,
+        metadata,
+    )
+
+
 def resolve_multimodal_item_identity(
     *,
     feature: Any = None,
@@ -361,24 +450,36 @@ def resolve_multimodal_item_identity(
     """
     from sglang.srt.managers.mm_utils import hash_feature_digest
 
-    if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-        return structured_digest(("uncached-mm", uuid.uuid4().bytes))
-    if namespace is not None:
-        namespace = parse_content_hash(namespace)
-        if existing_hash is not None and existing_hash < 0:
-            raise ValueError("Artifact feature hashes must be nonnegative")
+    if should_skip_mm_content_hash():
+        return next_uncached_identity()
     return hash_feature_digest(
-        (
-            "multimodal-item-v2",
-            modality,
-            input_format,
-            namespace,
-            existing_hash,
-            feature,
-            precomputed_embeddings,
-            metadata,
+        _multimodal_item_identity_payload(
+            feature=feature,
+            precomputed_embeddings=precomputed_embeddings,
+            modality=modality,
+            input_format=input_format,
+            metadata=metadata,
+            namespace=namespace,
+            existing_hash=existing_hash,
         )
     )
+
+
+def resolve_multimodal_item_identities(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    preprocess_cache_enabled: Optional[bool] = None,
+) -> list[bytes]:
+    """Resolve multiple item identities with one batched GPU digest sync."""
+    if not specs:
+        return []
+    if should_skip_mm_content_hash(preprocess_cache_enabled=preprocess_cache_enabled):
+        return [next_uncached_identity() for _ in specs]
+
+    from sglang.srt.managers.mm_utils import hash_feature_digests
+
+    payloads = [_multimodal_item_identity_payload(**spec) for spec in specs]
+    return hash_feature_digests(payloads)
 
 
 def resolve_multimodal_item_hash(
@@ -402,6 +503,20 @@ def resolve_multimodal_item_hash(
         ),
         "big",
     )
+
+
+def resolve_multimodal_item_hashes(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    preprocess_cache_enabled: Optional[bool] = None,
+) -> list[int]:
+    """Resolve full-width 256-bit artifact fingerprints in one batched pass."""
+    return [
+        int.from_bytes(identity, "big")
+        for identity in resolve_multimodal_item_identities(
+            specs, preprocess_cache_enabled=preprocess_cache_enabled
+        )
+    ]
 
 
 def build_processor_fingerprint(

@@ -29,6 +29,10 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.cache.identity import (
+    next_uncached_identity,
+    should_skip_mm_content_hash,
+)
 from sglang.srt.multimodal.cache.prefix_identity import (
     supports_causal_media_architectures,
 )
@@ -281,6 +285,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Models opt in by assigning a non-zero default. A user-provided server
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
+    mm_preprocess_cache: Optional[MultimodalPreprocessCache] = None
+    processor_fingerprint: Optional[str] = None
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
     # when artifact retention is disabled.
     uses_media_artifacts_without_cache = False
@@ -1722,6 +1728,24 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             item.modality in self.causal_media_prefix_modalities
             for item in output.mm_items
         )
+        preprocess_cache_enabled = (
+            self.mm_preprocess_cache.enabled
+            if self.mm_preprocess_cache is not None
+            else None
+        )
+        if should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        ):
+            # assign unique ids on the frontend so all TP/PP ranks share identical pad values
+            if self.processor_fingerprint is None:
+                self.processor_fingerprint = build_processor_fingerprint(
+                    self, self.hf_config
+                )
+            for item in output.mm_items:
+                if item.identity is None:
+                    if item.processor_fingerprint is None:
+                        item.processor_fingerprint = self.processor_fingerprint
+                    item.set_identity(next_uncached_identity())
         if (
             self._bind_cache_namespaces(output.mm_items)
             and output.padded_input_ids is not None
