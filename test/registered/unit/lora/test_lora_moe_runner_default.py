@@ -134,6 +134,29 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 )
                 self.assert_runner(backend, hf_text_config=config, lora_paths=[adapter])
 
+    def test_shared_preloads_keep_native_fp8_runner(self):
+        """A shared down list and shared gate regex must keep the native runner for DeepEP."""
+        for shared, fields in (
+            ("shared_experts", dict(n_shared_experts=1)),
+            ("shared_expert", dict(shared_expert_intermediate_size=64)),
+        ):
+            config = PretrainedConfig(num_hidden_layers=2, num_experts=8, **fields)
+            with tempfile.TemporaryDirectory() as directory:
+                gate = _adapter(directory, "gate", rf".*\.{shared}\.(gate|up)_proj")
+                for parent, runner in (
+                    (shared, None),
+                    (f"model.layers.1.mlp.{shared}", None),
+                    ("experts", "lora_marlin"),
+                ):
+                    with self.subTest(parent=parent, shared=shared):
+                        down = _adapter(directory, parent, [f"{parent}.down_proj"])
+                        self.assert_runner(
+                            runner,
+                            quantization="fp8",
+                            hf_text_config=config,
+                            lora_paths=[down, gate],
+                        )
+
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(
             num_hidden_layers=2, num_experts=8, moe_layer_freq=None

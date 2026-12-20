@@ -269,27 +269,27 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
     if cfg.lora_target_modules:
         names = get_normalized_target_modules(cfg.lora_target_modules)
     else:
-        names = set()
+        targets = set()
         shared = set()
         for path in _adapter_paths(cfg.lora_paths):
             target = load_adapter_config(path).get("target_modules") or []
-            if isinstance(target, str) and target not in ("all", "all-linear"):
-                # A wildcard for a shared expert can also match a packed expert
-                # name. Only numbered experts identify routed weights on their own.
-                packed = set()
-                for name in _matching_expert_names(target, model_config):
-                    _, parent, proj = name.rsplit(".", 2)
-                    if parent == "experts":
-                        packed.add(proj)
-                    elif parent in ("shared_experts", "shared_expert"):
-                        shared.add(proj)
-                    else:
-                        return True
-                names |= get_normalized_target_modules(packed)
-                continue
-            names |= get_normalized_target_modules(target)
-        # Shared projections can complete the manager's MLP target set, but a
-        # shared-only regex must leave routed experts on their native runner.
+            is_regex = isinstance(target, str)
+            if is_regex:
+                if target in ("all", "all-linear"):
+                    return True
+                target = _matching_expert_names(target, model_config)
+            for name in target:
+                parts = name.rsplit(".", 2)
+                parent = parts[-2] if len(parts) > 1 else ""
+                if parent in ("shared_experts", "shared_expert"):
+                    shared.add(parts[-1])
+                elif is_regex and parent.isdigit():
+                    return True
+                else:
+                    targets.add(parts[-1] if is_regex else name)
+        # Normalization drops the shared qualifier. Shared projections can
+        # complete a routed pair, but cannot select a routed runner alone.
+        names = get_normalized_target_modules(targets)
         if names & {"gate_up_proj", "down_proj"}:
             names |= get_normalized_target_modules(shared)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
