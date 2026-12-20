@@ -484,8 +484,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def _fill_evict_result(self, binding_result, result):
         """Map a binding eviction step into an interface step result; both carry
         this step's deltas, frees, and actions."""
-        if self._page_metrics_observe is not None and binding_result.new_device_frees.get(
-            self._ids.core(BASE_COMPONENT_TYPE)
+        if (
+            self._page_metrics_observe is not None
+            and binding_result.new_device_frees.get(self._ids.core(BASE_COMPONENT_TYPE))
         ):
             self._observe_page_metrics(self._binding.take_page_metrics())
         for component, delta in binding_result.tracker.items():
