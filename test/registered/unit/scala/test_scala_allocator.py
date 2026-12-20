@@ -53,7 +53,7 @@ def _allocator(
         page_size=PAGE,
         dtype=torch.bfloat16,
         device="cpu",
-        kvcache=None,
+        kvcache=SimpleNamespace(page_size=PAGE),
         need_sort=need_sort,
     )
     # CPU tensors: take the torch-native allocation kernels on every platform.

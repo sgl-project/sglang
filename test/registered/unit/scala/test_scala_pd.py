@@ -20,11 +20,11 @@ import torch
 from sglang.srt.arg_groups.scala_hook import _validate_final_runtime
 from sglang.srt.configs.mamba_utils import KimiLinearStateShape
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.utils import (
+from sglang.srt.disaggregation.common.dcp.plan import (
     DCPTokenTransferPlan,
-    TransferKVChunk,
     build_dcp_token_transfer_plan,
 )
+from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.conn import (
@@ -1668,12 +1668,12 @@ class TestScalaPD(CustomTestCase):
         with patch("sglang.srt.disaggregation.decode.set_schedule_time_batch") as stamp:
             # None is the scheduler's "skip decode this step": nothing is
             # launched and the running batch stays bound.
-            scheduler.update_running_batch = Mock(return_value=None)
+            scheduler._try_update_running_batch = Mock(return_value=None)
             plan = build(scheduler, running)
             self.assertIsNone(plan.batch_to_run)
             self.assertIs(plan.running_batch, running)
             stamp.assert_not_called()
-            scheduler.update_running_batch = Mock(return_value=running)
+            scheduler._try_update_running_batch = Mock(return_value=running)
             plan = build(scheduler, running)
             self.assertIs(plan.batch_to_run, running)
             self.assertIs(plan.running_batch, running)

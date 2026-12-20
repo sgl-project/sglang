@@ -231,8 +231,8 @@ def unresumable_abort_message(*, is_bidir: bool = False) -> str:
             "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
         )
     return (
-        "Retracted request aborted: an input_embeds request that has sent output "
-        "cannot be recomputed. Retry later."
+        "Retracted input_embeds request cannot restart after sending output "
+        "or failing to restore its grammar. Retry later."
     )
 
 
@@ -257,14 +257,13 @@ def retract_all(
     reqs_to_abort = []
     for idx, req in enumerate(reqs):
         if req.beam_group is not None:
-            _retract_to_abort(
+            request_retirer.retract_to_abort(
                 req,
-                FINISH_ABORT(
+                reason=FINISH_ABORT(
                     "Beam search group aborted: beam groups cannot be retracted, "
                     "so they are aborted instead of being requeued.",
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 ),
-                request_retirer=request_retirer,
                 evict_for_req_count=len(reqs) - idx,
             )
             reqs_to_abort.append(req)
@@ -284,22 +283,7 @@ def retract_all(
     return reqs_to_abort
 
 
-def _retract_to_abort(
-    req: Req,
-    reason: FINISH_ABORT,
-    *,
-    request_retirer: RequestRetirer,
-    evict_for_req_count: int,
-) -> None:
-    """Record `reason` and retract without a host backup; the caller ends the
-    request with `RequestRetirer.abort_retracted`."""
-    req.request_finish(reason)
-    request_retirer.retract(
-        req, evict_for_req_count=evict_for_req_count, offload_kv=False
-    )
-
-
-def _retract_victim(
+def retract_victim(
     req: Req,
     *,
     request_retirer: RequestRetirer,
@@ -308,15 +292,14 @@ def _retract_victim(
     """Retract one victim; return whether it can resume, else it is aborted
     with its reason recorded."""
     if req.beam_group is not None:
-        _retract_to_abort(
+        request_retirer.retract_to_abort(
             req,
-            FINISH_ABORT(
+            reason=FINISH_ABORT(
                 "Beam search group aborted: KV cache pool is full. Beam "
                 "groups cannot be retracted, so they are aborted instead "
                 "of being requeued.",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             ),
-            request_retirer=request_retirer,
             evict_for_req_count=evict_for_req_count,
         )
         return False
@@ -337,7 +320,7 @@ def _retract_victim(
         )
         status_code = HTTPStatus.SERVICE_UNAVAILABLE
     req.request_finish(FINISH_ABORT(message, status_code=status_code))
-    logger.warning("retract_decode: aborted request %s: %s", req.rid, message)
+    logger.warning("retract_victim: aborted request %s: %s", req.rid, message)
     return False
 
 
@@ -399,7 +382,7 @@ def retract_decode(
         first_iter = False
         idx = sorted_indices.pop()
         req = batch.reqs[idx]
-        if _retract_victim(
+        if retract_victim(
             req,
             request_retirer=request_retirer,
             evict_for_req_count=len(sorted_indices),
@@ -415,14 +398,13 @@ def retract_decode(
         # Instead of crashing the scheduler, gracefully abort it.
         last_idx = sorted_indices.pop()
         last_req = batch.reqs[last_idx]
-        _retract_to_abort(
+        request_retirer.retract_to_abort(
             last_req,
-            FINISH_ABORT(
+            reason=FINISH_ABORT(
                 "Out of memory even after retracting all other requests "
                 "in the decode batch. Aborting the last request.",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             ),
-            request_retirer=request_retirer,
             evict_for_req_count=0,
         )
         reqs_to_abort.append(last_req)
@@ -2247,6 +2229,15 @@ def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
         fields = batch.__dict__
         names = schedule_batch_field_names(type(batch))
         return tuple(fields.get(name) for name in names)
+
+
+class DecodePressure(msgspec.Struct, frozen=True):
+    """Provisional decode pressure before victim selection."""
+
+    batch: ScheduleBatch
+    initial_bs: int
+    kv_full: bool
+    forced: bool
 
 
 class NextBatchPlan(msgspec.Struct):

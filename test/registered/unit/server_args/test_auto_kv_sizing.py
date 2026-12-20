@@ -184,8 +184,20 @@ class TestAutoKVSizingDecision(CustomTestCase):
         self.assertFalse(_decide(env_switch=True, caller_set_mem_fraction=True).active)
 
     def test_unified_memory_capabilities_under_env_on(self):
-        # DCP needs the unified pool; NIXL cannot register a unified arena.
-        self.assertFalse(_decide(env_switch=True, dcp_size=2).active)
+        # DCP is outside the allowlist but supported once the env opts in;
+        # NIXL cannot register a unified arena.
+        self.assertFalse(_decide(dcp_size=2).active)
+        self.assertTrue(_decide(env_switch=True, dcp_size=2).active)
+        # SCALA still fixes pool addresses before capture, including under DCP.
+        for check_graphs in (False, True):
+            decision = _decide(
+                check_graphs=check_graphs,
+                env_switch=True,
+                dcp_size=2,
+                enable_scala=True,
+            )
+            self.assertFalse(decision.active)
+            self.assertIn("SCALA", decision.reason)
         self.assertTrue(
             _decide(env_switch=True, dcp_size=2, enable_unified_memory=True).active
         )

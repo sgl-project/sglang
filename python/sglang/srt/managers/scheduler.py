@@ -276,6 +276,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.managers.schedule_batch import (
+    DecodePressure,
     NextBatchPlan,
     ScheduleBatch,
     retract_all,
@@ -443,7 +444,11 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+)
+from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.rust_server.server import (
@@ -553,6 +558,18 @@ def _accumulate_decode_moment(
     totals[3] += b * b
     totals[4] += b * t
     totals[5] += g
+
+
+def _defer_decode_for_scala_pages(
+    allocator, batch: ScheduleBatch, initial_bs: int
+) -> bool:
+    """Skip decode if retiring quarantined pages will cover the shortfall."""
+    if scala_ledger_of(allocator) is None or not batch.needs_decode_mem_scala_retire():
+        return False
+    if batch.batch_size() < initial_bs:
+        batch.batch_is_full = False
+    batch.scala_decode_waits = True
+    return True
 
 
 _is_npu = is_npu()
@@ -1099,15 +1116,56 @@ class Scheduler(
                 self.tokenizer
             )
             if think_end_ids:
+                detector = reasoning_parser.detector
                 self.model_config.think_end_ids = think_end_ids
                 self.model_config.think_end_lookahead_id = (
-                    reasoning_parser.detector.get_think_end_lookahead_id(self.tokenizer)
+                    detector.get_think_end_lookahead_id(self.tokenizer)
                 )
                 self.model_config.self_opened_think_start_ids = (
-                    reasoning_parser.detector.get_self_opened_think_start_token_ids(
-                        self.tokenizer
+                    detector.get_self_opened_think_start_token_ids(self.tokenizer)
+                )
+                optional_start_ids = (
+                    [optional_id]
+                    if isinstance(detector, BaseReasoningFormatDetector)
+                    and (
+                        optional_id := detector.get_optional_think_start_token_id(
+                            self.tokenizer
+                        )
+                    )
+                    is not None
+                    else (
+                        detector.get_think_start_token_ids(self.tokenizer)
+                        if isinstance(detector, ResponseTemplateReasoningDetector)
+                        else None
                     )
                 )
+                self.model_config.think_start_ids = (
+                    self.model_config.self_opened_think_start_ids or optional_start_ids
+                )
+                implicit_end_tokens = (
+                    detector.get_think_implicit_end_tokens()
+                    if isinstance(detector, BaseReasoningFormatDetector)
+                    else (
+                        ((detector.tool_start_token, False),)
+                        if detector.tool_start_token
+                        else ()
+                    )
+                )
+                lookahead_id = self.model_config.think_end_lookahead_id
+                seen_implicit: set[tuple[int, ...]] = set()
+                implicit_end_sequences: list[tuple[list[int], bool]] = []
+                for marker, skip_in_stop in implicit_end_tokens:
+                    encoded = self.tokenizer.encode(marker, add_special_tokens=False)
+                    if not encoded or (
+                        lookahead_id is not None and encoded == [lookahead_id]
+                    ):
+                        continue
+                    key = tuple(encoded)
+                    if key not in seen_implicit:
+                        seen_implicit.add(key)
+                        implicit_end_sequences.append((encoded, skip_in_stop))
+                if implicit_end_sequences:
+                    self.model_config.think_implicit_end_ids = implicit_end_sequences
             else:
                 logger.warning(
                     "Reasoning parser think_end_token %r (tool_start_token %r) has "
@@ -3941,6 +3999,7 @@ class Scheduler(
                 custom_logit_processor=recv_req.custom_logit_processor,
                 bidir_prefix_len=recv_req.bidir_prefix_len,
                 require_reasoning=recv_req.require_reasoning,
+                initial_reasoning_state=recv_req.initial_reasoning_state,
                 return_hidden_states=recv_req.return_hidden_states,
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
@@ -5623,6 +5682,7 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        enable_mis = get_exec().features.enable_mis
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
@@ -5639,11 +5699,17 @@ class Scheduler(
 
             # A forward batch runs one pooling mode, so setwise readout requests
             # (token_indices_to_pool) cannot share a batch with last-token ones.
-            # Admit only the first request's mode; the other stays queued.
+            # Multi-item scoring also requires delimiters on every row. An
+            # aborted request loses its delimiters along with the prompt.
             # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
+                or (
+                    enable_mis
+                    and (req.multi_item_delimiter_indices is not None)
+                    != (adder.can_run_list[0].multi_item_delimiter_indices is not None)
+                )
                 or (req.bidir_prefix_len >= 0 and batch_has_embeds)
                 or (req.input_embeds is not None and batch_has_bidir)
             ):
@@ -6111,6 +6177,16 @@ class Scheduler(
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
+        update = self._try_update_running_batch(batch)
+        if isinstance(update, DecodePressure):
+            return self._resolve_decode_pressure(
+                pressure=update, result_processed=False
+            )
+        return update
+
+    def _try_update_running_batch(
+        self, batch: ScheduleBatch
+    ) -> ScheduleBatch | DecodePressure | None:
         initial_bs = batch.batch_size()
 
         finishing_reqs = self._reqs_finishing_inflight(batch)
@@ -6122,31 +6198,69 @@ class Scheduler(
         if self.uocr_runtime is not None:
             # Retained document windows yield to running requests before retraction.
             self.uocr_runtime.free_for_decode(batch)
-        kv_full_retract_flag = not batch.check_decode_mem()
-        if kv_full_retract_flag and finishing_reqs:
+        kv_full = not batch.check_decode_mem()
+        if kv_full and finishing_reqs:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.
             batch.batch_is_full = False
             return None
-        if (
-            kv_full_retract_flag
-            and scala_ledger_of(self.token_to_kv_pool_allocator) is not None
-            and batch.needs_decode_mem_scala_retire()
+        if kv_full and _defer_decode_for_scala_pages(
+            self.token_to_kv_pool_allocator, batch, initial_bs
         ):
-            # The SCALA page quarantine covers the shortfall: skip decode this
-            # step, which retires it, instead of retracting.
-            if batch.batch_size() < initial_bs:
-                batch.batch_is_full = False
-            batch.scala_decode_waits = True
             return None
 
-        # Check if decode out of memory
-        if kv_full_retract_flag or (
-            TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
-        ):
+        forced = TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
+        if kv_full or forced:
+            return DecodePressure(
+                batch=batch, initial_bs=initial_bs, kv_full=kv_full, forced=forced
+            )
+
+        return self._finish_running_batch(batch=batch, initial_bs=initial_bs)
+
+    def _resolve_decode_pressure(
+        self, pressure: DecodePressure, *, result_processed: bool
+    ) -> Optional[ScheduleBatch]:
+        batch = pressure.batch
+        if result_processed:
+            batch.filter_batch()
+            if batch.is_empty():
+                batch.batch_is_full = False
+                return batch
+
+        offload = self.decode_offload_manager
+        if offload is not None:
+            # A finished request may release its KV when its final copy completes.
+            offload.check_offload_progress()
+
+        # retract_decode always takes a first victim from a multi-row batch.
+        kv_full = pressure.kv_full
+        if result_processed or offload is not None:
+            kv_full = not batch.check_decode_mem()
+            # Check the surviving rows against the current quarantine before
+            # retract_decode unconditionally takes its first victim.
+            if kv_full and _defer_decode_for_scala_pages(
+                self.token_to_kv_pool_allocator, batch, pressure.initial_bs
+            ):
+                return None
+
+        return self._finish_running_batch(
+            batch=batch,
+            initial_bs=pressure.initial_bs,
+            kv_full=kv_full,
+            forced=pressure.forced,
+        )
+
+    def _finish_running_batch(
+        self,
+        batch: ScheduleBatch,
+        initial_bs: int,
+        *,
+        kv_full: bool = False,
+        forced: bool = False,
+    ) -> Optional[ScheduleBatch]:
+        if kv_full or forced:
             if self.decode_offload_manager is not None:
-                # Pending offload copies may still read the device KV that retraction frees.
-                self.decode_offload_manager.drain_before_retraction()
+                self.decode_offload_manager.require_no_pending_offload()
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
             old_ratio = self.new_token_ratio_tracker.current
             mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
@@ -6193,13 +6307,13 @@ class Scheduler(
 
             msg_prefix = (
                 "KV cache pool is full. Retract requests. "
-                if kv_full_retract_flag
+                if kv_full
                 else "Testing retraction. "
             )
             msg_details = f"#retracted_reqs: {len(retracted_reqs)}, #new_tokens_gained: {new_token_gained}"
             if mamba_num_gained is not None:
                 msg_details += f", #mamba_num_gained: {mamba_num_gained}"
-            if kv_full_retract_flag:
+            if kv_full:
                 msg_details += (
                     f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
                 )
@@ -6207,14 +6321,9 @@ class Scheduler(
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
-            if (
-                scala_ledger_of(self.token_to_kv_pool_allocator) is not None
-                and batch.needs_decode_mem_scala_retire()
+            if _defer_decode_for_scala_pages(
+                self.token_to_kv_pool_allocator, batch, initial_bs
             ):
-                # The retracted pages are quarantined until a step retires them.
-                if batch.batch_size() < initial_bs:
-                    batch.batch_is_full = False
-                batch.scala_decode_waits = True
                 return None
         else:
             self.new_token_ratio_tracker.decay_step()

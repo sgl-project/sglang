@@ -467,7 +467,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         batch.release_req.assert_not_called()
 
     def test_retraction_bubble_reopens_full_batch_for_requeued_request(self):
-        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.test.scala.scheduler import DecodeScheduler
 
         retracted = SimpleNamespace(
             rid="retracted", origin_input_ids=[1, 2], output_ids=[3]
@@ -502,22 +502,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
                 return [retracted], 0.5, []
 
         batch = Batch()
-        scheduler = SimpleNamespace(
-            forward_ct=1,
-            uocr_runtime=None,
-            decode_offload_manager=None,
-            token_to_kv_pool_allocator=_ScalaAllocator(quarantined=4),
-            tree_cache=SimpleNamespace(
-                token_to_kv_pool_allocator=SimpleNamespace(state_slots=None)
-            ),
-            new_token_ratio_tracker=SimpleNamespace(current=1.0),
-            metrics_reporter=SimpleNamespace(
-                num_retracted_reqs=0, enable_metrics=False
-            ),
-            request_retirer=Mock(),
-            _reqs_finishing_inflight=lambda batch: [],
-            _add_request_to_queue=Mock(),
-        )
+        scheduler = DecodeScheduler(_ScalaAllocator(quarantined=4))
 
         with patch(
             "sglang.srt.managers.scheduler.retract_decode",
@@ -525,7 +510,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
                 request_retirer
             ),
         ):
-            self.assertIsNone(Scheduler.update_running_batch(scheduler, batch))
+            self.assertIsNone(scheduler.update_running_batch(batch))
         self.assertFalse(batch.batch_is_full)
         scheduler._add_request_to_queue.assert_called_once_with(
             retracted, is_retracted=True

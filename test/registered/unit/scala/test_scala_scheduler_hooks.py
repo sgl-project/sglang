@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.test.scala.scheduler import DecodeScheduler
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -94,7 +95,7 @@ def _update_batch(scheduler, batch):
             request_retirer
         ),
     ):
-        return Scheduler.update_running_batch(scheduler, batch)
+        return scheduler.update_running_batch(batch)
 
 
 # What upstream's tests hand to the hooks where a real scheduler has its
@@ -438,23 +439,11 @@ class _DecodeBatch:
 
 
 def _decode_scheduler(allocator):
-    """A stand-in shaped like the one upstream's retraction test hands to
-    `Scheduler.update_running_batch`: a namespace with upstream's attributes
-    and no SCALA method."""
-    return SimpleNamespace(
-        forward_ct=1,
-        uocr_runtime=None,
-        decode_offload_manager=SimpleNamespace(drain_before_retraction=Mock()),
-        token_to_kv_pool_allocator=allocator,
-        tree_cache=SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(state_slots=None)
-        ),
-        new_token_ratio_tracker=SimpleNamespace(current=1.0, decay_step=Mock()),
-        metrics_reporter=SimpleNamespace(num_retracted_reqs=0, enable_metrics=False),
-        request_retirer=Mock(),
-        _reqs_finishing_inflight=lambda batch: [],
-        _add_request_to_queue=Mock(),
+    scheduler = DecodeScheduler(allocator)
+    scheduler.decode_offload_manager = Mock(
+        spec=["check_offload_progress", "require_no_pending_offload"]
     )
+    return scheduler
 
 
 class TestUpdateRunningBatch(CustomTestCase):
@@ -474,7 +463,7 @@ class TestUpdateRunningBatch(CustomTestCase):
         batch.needs_decode_mem_scala_retire.assert_called_once_with()
         batch.retract_decode.assert_not_called()
         batch.prepare_for_decode.assert_not_called()
-        scheduler.decode_offload_manager.drain_before_retraction.assert_not_called()
+        self.assertEqual(scheduler.decode_offload_manager.method_calls, [])
         scheduler._add_request_to_queue.assert_not_called()
         self.assertEqual(batch.batch_size(), 2)
         # Nothing left the batch, so it stays closed to new requests.
@@ -498,8 +487,8 @@ class TestUpdateRunningBatch(CustomTestCase):
         self.assertIs(_update_batch(scheduler, batch), batch)
 
         batch.retract_decode.assert_called_once_with(scheduler.request_retirer)
-        # Asked before the retraction and again after the requeue.
-        self.assertEqual(batch.needs_decode_mem_scala_retire.call_count, 2)
+        # Initial check, capacity recheck after offload progress, then requeue.
+        self.assertEqual(batch.needs_decode_mem_scala_retire.call_count, 3)
         scheduler._add_request_to_queue.assert_called_once()
         batch.prepare_for_decode.assert_called_once_with()
         self.assertFalse(batch.batch_is_full)
@@ -516,8 +505,7 @@ class TestUpdateRunningBatch(CustomTestCase):
         batch.prepare_for_decode.assert_called_once_with()
 
     def test_stand_in_over_a_native_allocator_takes_the_retraction_path(self):
-        """Upstream's stand-in scheduler binds no SCALA method and its batch
-        has no SCALA predicate: the retraction runs as in upstream."""
+        """A native scheduler and batch need no SCALA methods to retract safely."""
         for allocator in (_native_allocator(), MagicMock()):
             with self.subTest(allocator=type(allocator).__name__):
                 batch = _DecodeBatch(self._reqs(2))
@@ -526,7 +514,10 @@ class TestUpdateRunningBatch(CustomTestCase):
                 self.assertIs(_update_batch(scheduler, batch), batch)
 
                 batch.retract_decode.assert_called_once_with(scheduler.request_retirer)
-                scheduler.decode_offload_manager.drain_before_retraction.assert_called_once_with()
+                self.assertEqual(
+                    scheduler.decode_offload_manager.method_calls,
+                    [call.check_offload_progress(), call.require_no_pending_offload()],
+                )
                 scheduler._add_request_to_queue.assert_called_once()
                 batch.prepare_for_decode.assert_called_once_with()
                 self.assertEqual(batch.batch_size(), 1)

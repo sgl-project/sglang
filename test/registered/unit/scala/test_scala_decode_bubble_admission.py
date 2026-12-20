@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import reset_context
+from sglang.srt.runtime_context import get_context, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -58,6 +58,8 @@ from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 from sglang.srt.scala.membership import MembershipLedger
 from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.test.scala.scheduler import DecodeScheduler
+from sglang.test.scheduler_test_utils import make_inflight_steps
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -129,6 +131,9 @@ class _LoopScheduler:
     get_new_batch_prefill = Scheduler.get_new_batch_prefill
     _get_new_batch_prefill_raw = Scheduler._get_new_batch_prefill_raw
     update_running_batch = Scheduler.update_running_batch
+    _try_update_running_batch = Scheduler._try_update_running_batch
+    _resolve_decode_pressure = Scheduler._resolve_decode_pressure
+    _finish_running_batch = Scheduler._finish_running_batch
     _reqs_finishing_inflight = Scheduler._reqs_finishing_inflight
 
     def tick_elastic_scale(self):
@@ -536,22 +541,8 @@ def _decode_batch(*, fits, covered=(), latched=False):
 
 
 def _update_running_batch(allocator, batch, *, finishing=()):
-    """`Scheduler.update_running_batch` on the namespace upstream's retraction
-    test drives it with: upstream's attributes and no SCALA method."""
-    scheduler = SimpleNamespace(
-        forward_ct=1,
-        uocr_runtime=None,
-        decode_offload_manager=None,
-        token_to_kv_pool_allocator=allocator,
-        tree_cache=SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(state_slots=None)
-        ),
-        new_token_ratio_tracker=SimpleNamespace(current=1.0, decay_step=Mock()),
-        metrics_reporter=SimpleNamespace(num_retracted_reqs=0, enable_metrics=False),
-        request_retirer=Mock(),
-        _reqs_finishing_inflight=lambda batch: list(finishing),
-        _add_request_to_queue=Mock(),
-    )
+    scheduler = DecodeScheduler(allocator)
+    scheduler._reqs_finishing_inflight = lambda batch: list(finishing)
     with (
         patch("sglang.srt.managers.scheduler.TEST_RETRACT", False),
         patch(
@@ -561,10 +552,87 @@ def _update_running_batch(allocator, batch, *, finishing=()):
             ),
         ),
     ):
-        return Scheduler.update_running_batch(scheduler, batch)
+        return scheduler.update_running_batch(batch)
 
 
 class TestDecodeWaitLatch(CustomTestCase):
+    def test_pd_overlap_settles_before_retraction_then_waits_for_the_freed_page(self):
+        self.enterContext(
+            get_context().override_server_args(
+                disaggregation_mode="decode",
+                disaggregation_decode_retraction_backup="cpu_tensor",
+                disable_radix_cache=True,
+            )
+        )
+        allocator = _allocator(scala=True, num_pages=2)
+        scheduler = DecodeScheduler(allocator)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.get_new_prebuilt_batch = lambda batch: None
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            maybe_prepare_mlp_sync_batch=lambda batch: batch
+        )
+        # Both requests have filled their first page with a step still in flight.
+        reqs = _long_reqs()[:2]
+        rows = {}
+        for req in reqs:
+            rows[req.rid] = allocator.alloc(PAGE)
+            req.kv.set_row_len(PAGE)
+            allocator.scala_ledger.import_pd_decode_preallocation(
+                req, allocator, fill_len=PAGE
+            )
+            req.output_ids.append(SAMPLED_TOKEN)
+        running = ScheduleBatch(
+            reqs=reqs,
+            token_to_kv_pool_allocator=allocator,
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+            device="cpu",
+            req_pool_indices=torch.arange(2),
+            req_pool_indices_cpu=torch.arange(2),
+            seq_lens=torch.full((2,), PAGE),
+            orig_seq_lens=torch.full((2,), PAGE),
+            batch_is_full=True,
+            forward_iter=1,
+        )
+        running.prepare_for_decode = Mock()
+        running.add_inflight_step()
+        scheduler.inflight_steps = make_inflight_steps((running.copy(), 42))
+
+        def commit(previous, token):
+            for req in previous.reqs:
+                req.output_ids.append(token)
+            previous.drop_inflight_step()
+
+        def retract(req, *, evict_for_req_count, offload_kv):
+            self.assertTrue(offload_kv)
+            self.assertEqual(req.inflight_steps, 0)
+            self.assertEqual(list(req.output_ids), [SAMPLED_TOKEN, 42])
+            allocator.free(rows[req.rid], host_page_ids=req.kv.scala_kv_pages)
+            return True
+
+        scheduler.process_batch_result = commit
+        scheduler.request_retirer.retract.side_effect = retract
+        select = scheduler.get_next_disagg_decode_batch_to_run
+        with patch("sglang.srt.disaggregation.decode.set_schedule_time_batch") as stamp:
+            plan = select(running, overlap=True)
+            self.assertFalse(scheduler.inflight_steps)
+            self.assertIsNone(plan.batch_to_run)
+            self.assertIs(plan.running_batch, running)
+            self.assertTrue(running.scala_decode_waits)
+            self.assertFalse(running.batch_is_full)
+            self.assertEqual(running.batch_size(), 1)
+            self.assertEqual(allocator.scala_quarantined_size, PAGE)
+            self.assertEqual(allocator.available_size(), 0)
+            running.prepare_for_decode.assert_not_called()
+            stamp.assert_not_called()
+
+            allocator.retire_scala_pages(has_inflight_consumer=False)
+            plan = select(running, overlap=True)
+            self.assertIs(plan.batch_to_run, running)
+            self.assertFalse(running.scala_decode_waits)
+            scheduler.request_retirer.retract.assert_called_once()
+            running.prepare_for_decode.assert_called_once_with()
+            stamp.assert_called_once_with(running)
+
     def test_both_scala_skips_set_the_latch(self):
         cases = [
             # the quarantine covers the need: before retracting, after it
