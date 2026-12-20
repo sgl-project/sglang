@@ -207,8 +207,7 @@ def inv_rope_mxfp8_quantize_grouped(
         E4M3_MAX=_E4M3_MAX,
         SCALE_MIN=_SCALE_MIN,
         HW_CONVERT=hw_convert,
-        # Defaults are a guess (2048 values per program), not tuned on CRI yet;
-        # benchmark/kernels/deepseek/benchmark_wo_a_xpu.py sweeps both.
+        # Defaults are a guess (2048 values per program), not tuned yet.
         num_warps=num_warps,
     )
     return codes, scales

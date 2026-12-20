@@ -8,11 +8,13 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks, full_topk
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
     DenseBlocksBackend,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.full_topk import FullTopKIndexer
+from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
 from sglang.srt.layers.attention.dsv4.v41_indexer.types import (
     RowShard,
     request_row_segments,
@@ -24,6 +26,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 TOPK = 4
 TOPK_BLOCKS = 3
+POOL = SimpleNamespace(page_size=64, get_index_k_page_size=lambda ratio: 16)
 
 
 class ThreadGroup:
@@ -66,7 +69,10 @@ def _inputs(rows_per_request, *, shard=None):
         seq_lens_cpu=[4 * n for n in rows_per_request],
         rows_per_request=list(rows_per_request),
         req_pool_indices=torch.arange(len(rows_per_request)),
-        kv_page_table=torch.arange(len(rows_per_request))[:, None] * 100,
+        # The extend page table has one row per query row.
+        kv_page_table=torch.repeat_interleave(
+            torch.arange(len(rows_per_request)) * 100, torch.tensor(rows_per_request)
+        )[:, None],
         layer_id=0,
         out_raw_indices=out_raw,
         out_page_indices=out_pages,
@@ -122,9 +128,12 @@ class TestRequestRowSegments(CustomTestCase):
 
 class TestXpuFullTopKRowShard(CustomTestCase):
     def run_indexer(self, inputs):
-        indexer = object.__new__(FullTopKIndexer)
-        indexer.token_to_kv_pool = SimpleNamespace(
-            page_size=64, get_index_k_page_size=lambda ratio: 16
+        indexer = FullTopKIndexer(
+            token_to_kv_pool=POOL,
+            req_to_token=None,
+            use_deep_gemm_prefill=False,
+            use_deep_gemm_decode=False,
+            selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
         )
 
         def fake_topk(q, scales, weights, lens, cache, pages, max_len, size, po, ro):
@@ -138,7 +147,7 @@ class TestXpuFullTopKRowShard(CustomTestCase):
 
     @patch.object(full_topk, "get_index_k_cache", lambda **kw: None)
     @patch.object(full_topk, "expand_index_page_table", lambda t, **kw: t)
-    @patch.object(full_topk, "_index_q_and_weights", _fake_q)
+    @patch.object(full_topk, "index_q_and_weights", _fake_q)
     def test_sharded_selections_match_replicated(self):
         for world, rows_per_request in [(2, [5, 6]), (4, [9, 1, 7]), (4, [3])]:
             with self.subTest(world=world, rows=rows_per_request):
@@ -150,12 +159,15 @@ class TestXpuFullTopKRowShard(CustomTestCase):
 
 class TestXpuDenseBlocksRowShard(CustomTestCase):
     def backend(self):
-        backend = object.__new__(DenseBlocksBackend)
-        backend.token_to_kv_pool = SimpleNamespace(
-            page_size=64, get_index_k_page_size=lambda ratio: 16
+        backend = DenseBlocksBackend(
+            token_to_kv_pool=POOL,
+            req_to_token=None,
+            candidate_topk_blocks=TOPK_BLOCKS,
+            candidate_block_size=8,
+            use_deep_gemm_publish=False,
+            use_deep_gemm_consume=False,
+            selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
         )
-        backend.topk_blocks = TOPK_BLOCKS
-        backend.block_size = 8
 
         def fake_rows(q, s, w, lens, cache, pages, max_len, size, po, ro, pub):
             selection = _row_selection(q, pages, lens)
@@ -185,7 +197,7 @@ class TestXpuDenseBlocksRowShard(CustomTestCase):
 
     @patch.object(dense_blocks, "get_index_k_cache", lambda **kw: None)
     @patch.object(dense_blocks, "expand_index_page_table", lambda t, **kw: t)
-    @patch.object(dense_blocks, "_index_q_and_weights", _fake_q)
+    @patch.object(dense_blocks, "index_q_and_weights", _fake_q)
     def test_sharded_publish_and_consume_match_replicated(self):
         for world, rows_per_request in [(2, [5, 6]), (4, [9, 1, 7])]:
             with self.subTest(world=world, rows=rows_per_request):

@@ -52,7 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.common import get_device_module
+from sglang.srt.utils.device import get_device_module
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):

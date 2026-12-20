@@ -143,10 +143,10 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     rebind_eager_tail_moe_counts,
 )
-from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -3127,7 +3127,7 @@ class DeepseekV4AttnBackend(
         cp_sparse_prefill = (
             cp_active
             and self.is_dsv41
-            # XPU's prefill already runs this sparse kernel (deepklox) on full rows.
+            # XPU's prefill already runs this sparse kernel on full rows.
             and (get_platform().is_sm90 or _is_xpu)
             and not self.mega_attn
             and self.token_to_kv_pool.request_window is None
@@ -4526,9 +4526,9 @@ class DeepseekV4AttnBackend(
         )
 
     def _xpu_fp8_direct_prefill(self, forward_batch: ForwardBatch) -> bool:
-        """Sparse prefill on XPU through deepklox's paged MXFP8 kernel. Prefill
-        CP keeps the bf16 workspace: its gathered compressed prefix is shared by
-        layers through that workspace."""
+        """Sparse prefill on XPU through sgl-kernel-xpu's paged MXFP8 kernel
+        (``flash_mla_with_kvcache(is_prefill=True)``). Prefill CP keeps the bf16
+        workspace: its gathered compressed prefix is shared by layers through it."""
         if not (
             _is_xpu
             and self.is_dsv41
@@ -4536,9 +4536,9 @@ class DeepseekV4AttnBackend(
             and not is_cp_active(forward_batch)
         ):
             return False
-        from sgl_kernel.deepklox_flag import use_deepklox_api
+        from sgl_kernel import flash_mla_features
 
-        return use_deepklox_api()
+        return flash_mla_features().fp8_paged_prefill
 
     def _forward_prefill_fp8_direct_xpu(
         self,

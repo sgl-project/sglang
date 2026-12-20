@@ -19,7 +19,6 @@ from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
 from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_bool_env_var
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -29,14 +28,13 @@ _MXFP4_GROUP = 32
 
 def xpu_cp_prequant_moe_enabled(moe) -> bool:
     """Static half of the gate: DeepSeek-V4.1 XPU CP, parallel layout and MoE shape."""
-    if not dsv41_xpu.cp_enabled():
+    if not (dsv41_xpu.cp_enabled() and dsv41_xpu.moe_mxfp4_input_enabled()):
         return False
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     parallel = get_parallel()
     return (
         isinstance(moe.experts.quant_method, Mxfp4MoEMethod)
-        and get_bool_env_var("USE_DEEPKLOX")
         and parallel.attn_cp_size > 1
         and parallel.attn_cp_size == parallel.tp_size
         and get_moe_a2a_backend().is_none()
@@ -78,12 +76,12 @@ def run_xpu_cp_prequant_moe(
     """MoE output for this CP rank's rows, or None when the batch must take the
     bf16 path (top-k in a non-standard format). ``reduce_to_local`` sums the
     rank-major routed output over TP and returns this rank's rows."""
-    from sgl_kernel.deepklox_moe_act_quant import quantize_mxfp4_rows
+    from sgl_kernel.mxfp4_act_quant import quantize_mxfp4_rows
 
-    from sglang.srt.models.deepseek_common.moe_transport import _every_row_routed
+    from sglang.srt.models.deepseek_common.moe_transport import every_row_routed
 
     num_local, hidden = hidden_states.shape
-    with _every_row_routed(forward_batch, num_local):
+    with every_row_routed(forward_batch, num_local):
         router_logits = moe.gate(hidden_states, None)
         topk_output = moe.topk(hidden_states, router_logits)
     if not TopKOutputChecker.format_is_standard(topk_output):
@@ -161,7 +159,7 @@ def _run_experts(moe, gathered, hidden, topk, forward_batch) -> torch.Tensor:
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         maybe_fuse_routed_scale_and_shared_add,
     )
-    from sglang.srt.models.deepseek_common.moe_transport import _every_row_routed
+    from sglang.srt.models.deepseek_common.moe_transport import every_row_routed
 
     q_all, s_all, weights_all, ids_all = _unpack_rows(gathered, hidden, topk)
     num_rows = gathered.shape[0]
@@ -169,7 +167,7 @@ def _run_experts(moe, gathered, hidden, topk, forward_batch) -> torch.Tensor:
     placeholder = q_all.new_empty((1, hidden), dtype=torch.bfloat16).expand(
         num_rows, hidden
     )
-    with _every_row_routed(forward_batch, num_rows):
+    with every_row_routed(forward_batch, num_rows):
         routed = moe.experts(
             placeholder,
             StandardTopKOutput(weights_all, ids_all, None),

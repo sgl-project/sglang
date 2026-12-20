@@ -9,12 +9,19 @@ import torch
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_xpu_ci
 
-register_xpu_ci(est_time=10, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="XPU required")
 
 DEVICE = "xpu"
 ROWS, HEADS, HEAD_DIM, MAX_POS = 3, 4, 128, 16
+
+
+def _selector():
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
+
+    return TopKSelector(DSATopKBackend.SGL_KERNEL)
 
 
 class TestXpuFullTopK:
@@ -31,6 +38,7 @@ class TestXpuFullTopK:
             req_to_token=torch.empty((1, 1), dtype=torch.int64),
             use_deep_gemm_prefill=True,
             use_deep_gemm_decode=True,
+            selector=_selector(),
         )
         self.kernel_calls = []
 
@@ -69,7 +77,8 @@ class TestXpuFullTopK:
             rows_per_request=[2, 3],
             row_shard=None,
             req_pool_indices=torch.tensor([10, 11]),
-            kv_page_table=torch.tensor([[0], [1]], dtype=torch.int32),
+            # The extend page table has one row per query row.
+            kv_page_table=torch.tensor([[0], [0], [1], [1], [1]], dtype=torch.int32),
             layer_id=0,
             out_page_indices=torch.full((rows, 4), -1, dtype=torch.int32),
             out_raw_indices=torch.full((rows, 4), -1, dtype=torch.int32),
@@ -82,7 +91,7 @@ class TestXpuFullTopK:
             patch.object(self.full_topk, "is_xpu", return_value=True),
             patch.object(
                 self.full_topk,
-                "_index_q_and_weights",
+                "index_q_and_weights",
                 return_value=(packed, scales, weights),
             ),
             patch.object(self.full_topk, "get_index_k_cache", return_value=object()),
@@ -163,7 +172,9 @@ def test_xpu_candidate_prefill_and_decode(monkeypatch):
         req_to_token=None,
         candidate_topk_blocks=2,
         candidate_block_size=4,
-        use_deep_gemm_prefill=False,
+        use_deep_gemm_publish=False,
+        use_deep_gemm_consume=False,
+        selector=_selector(),
     )
     prefill = SimpleNamespace(
         positions=positions,
@@ -197,7 +208,7 @@ def test_xpu_candidate_prefill_and_decode(monkeypatch):
     prepared = SimpleNamespace(q_fp4=query, q_sf=scales, weights=weights, k_cache=cache)
     monkeypatch.setattr(
         dense_blocks,
-        "_index_q_and_weights",
+        "index_q_and_weights",
         lambda **kwargs: (query.squeeze(1), scales.squeeze(1), weights),
     )
     monkeypatch.setattr(dense_blocks, "get_index_k_cache", lambda **kwargs: cache)
@@ -327,7 +338,9 @@ def test_xpu_sparse_candidate_consumer_matches_dense(monkeypatch):
         req_to_token=None,
         candidate_topk_blocks=topk_blocks,
         candidate_block_size=block_size,
-        use_deep_gemm_prefill=False,
+        use_deep_gemm_publish=False,
+        use_deep_gemm_consume=False,
+        selector=_selector(),
     )
     out_pages = torch.full((rows, topk), -2, dtype=torch.int32, device=DEVICE)
     out_raw = torch.full_like(out_pages, -2)
@@ -359,25 +372,23 @@ def test_xpu_sparse_candidate_consumer_matches_dense(monkeypatch):
         assert out_pages[row].tolist() == slots + [-1] * (topk - count), row
 
 
-def test_compute_q_fp4_allocations_accepted_by_kernel():
-    from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+def test_fp4_index_q_layout_matches_consumers():
+    """C4Indexer.compute_q on XPU returns this op's outputs; the indexer consumers
+    take an int8 payload and one packed int32 ue8m0 scale per (token, head)."""
+    from sgl_kernel import fused_q_indexer_rope_hadamard_fp4_quant
 
     torch.manual_seed(0)
-    indexer = object.__new__(C4Indexer)
-    indexer.use_fp4_indexer = True
-    indexer.n_local_heads = HEADS
-    indexer.head_dim = HEAD_DIM
-    indexer.weight_scale = 0.25
     # The kernel reads the rope cache as real float32 [MAX_POS, 64].
-    indexer.freqs_cis = torch.randn(MAX_POS, 32, dtype=torch.complex64, device=DEVICE)
-    q = torch.randn(ROWS, HEADS * HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
-    indexer.wq_b = lambda q_lora: (q, None)
+    freqs_cis = torch.randn(MAX_POS, 32, dtype=torch.complex64, device=DEVICE)
+    q = torch.randn(ROWS, HEADS, HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
     weight = torch.randn(ROWS, HEADS, dtype=torch.bfloat16, device=DEVICE)
     positions = torch.randint(0, MAX_POS, (ROWS,), device=DEVICE)
 
-    # The real kernel wrapper allocates the outputs and TORCH_CHECKs dtypes;
-    # with the earlier uint8 q_fp4 regression this raised "q_fp4 must be int8".
-    (q_fp4, q_scale), weights = indexer.compute_q(object(), positions, weight)
+    # The wrapper allocates the outputs; a uint8 q_fp4 once failed the
+    # consumers' "q_fp4 must be int8" check.
+    (q_fp4, q_scale), weights = fused_q_indexer_rope_hadamard_fp4_quant(
+        q, weight, 0.25, freqs_cis, positions
+    )
 
     # Callers consume the CUDA kernel's layout: int8 payload and one packed
     # int32 ue8m0 scale per (token, head).

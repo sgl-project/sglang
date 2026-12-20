@@ -13,7 +13,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
-    XPU_MXFP8_DEEPKLOX_MIN_M,
+    XPU_MXFP8_PREPACKED_LINEAR_MIN_M,
     dispatch_w8a8_mxfp8_linear,
     resolve_mxfp8_dense_gemm_backend,
     xpu_mxfp8_scaled_mm_linear_kmajor,
@@ -165,18 +165,18 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
             layer.weight_scale.data.view(torch.float8_e8m0fnu).t().contiguous()
         )
         layer.weight_scale = torch.nn.Parameter(weight_scale_e8m0, requires_grad=False)
-        # sgl_kernel.mxfp8_linear (deepklox) for large M: it reads a prepacked
+        # sgl_kernel.mxfp8_linear for large M: it reads a prepacked
         # copy of the weight and the [K/32, N] scale above.
-        layer.weight_deepklox = None
+        layer.weight_prepacked = None
         if (
             layer.weight.device.type == "xpu"
-            and dsv41_xpu.mxfp8_deepklox_gemm_enabled()
+            and dsv41_xpu.mxfp8_prepacked_linear_enabled()
         ):
             from sgl_kernel import mxfp8_linear_supported, prepack_mxfp8_linear_weight
 
             n, k = layer.weight.shape
             if mxfp8_linear_supported(n, k):
-                layer.weight_deepklox = prepack_mxfp8_linear_weight(layer.weight.data)
+                layer.weight_prepacked = prepack_mxfp8_linear_weight(layer.weight.data)
 
     def apply_weights(
         self,
@@ -188,16 +188,16 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
             return torch.nn.functional.linear(x, layer.dequantized_weight, bias)
         if _is_xpu:
             if (
-                layer.weight_deepklox is not None
+                layer.weight_prepacked is not None
                 and bias is None
                 and layer.orig_dtype == torch.bfloat16
-                and _num_rows(x) >= XPU_MXFP8_DEEPKLOX_MIN_M
+                and _num_rows(x) >= XPU_MXFP8_PREPACKED_LINEAR_MIN_M
             ):
                 from sgl_kernel import mxfp8_linear
 
                 return mxfp8_linear(
                     x,
-                    weight_packed=layer.weight_deepklox,
+                    weight_packed=layer.weight_prepacked,
                     weight_scale=layer.weight_scale,
                 )
             return xpu_mxfp8_scaled_mm_linear_kmajor(

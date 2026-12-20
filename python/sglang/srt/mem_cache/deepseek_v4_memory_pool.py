@@ -220,10 +220,10 @@ def resolve_compressed_kv_layout(
     return encoding.with_interleaved(kv_layout.is_interleaved)
 
 
-def _xpu_uses_deepklox() -> bool:
-    from sgl_kernel.deepklox_flag import use_deepklox_api
+def _xpu_reads_v41_new_cache() -> bool:
+    from sgl_kernel import flash_mla_features
 
-    return use_deepklox_api()
+    return flash_mla_features().v41_new_cache
 
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
@@ -243,22 +243,24 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
     if _is_xpu:
-        # XPU decodes V4.1 through deepklox's sparse MLA (sgl-kernel-xpu's reads 584 B
-        # V4 only), and deepklox reads the interleaved fp8 V4.1 layout only; the
-        # compressed caches stay fp8. auto keeps V4. A pool with C4 / C128 caches
-        # rejects V4.1 on XPU (DeepSeekV4TokenToKVPool).
+        # The XPU FlashMLA reads V4.1 only as the interleaved fp8 layout, and only
+        # when the build says so; the compressed caches stay fp8. auto takes V41_NEW
+        # when it can, else V4. A pool with C4 / C128 caches rejects V4.1 on XPU
+        # (DeepSeekV4TokenToKVPool).
         if mode == "auto":
-            return KVLayout.V4, None
+            if not _xpu_reads_v41_new_cache():
+                return KVLayout.V4, None
+            mode = "v41_new"
         assert mode == "v41_new", (
-            "on XPU the V4.1 KV cache must be interleaved for deepklox: set "
+            "on XPU the V4.1 KV cache must be interleaved: set "
             "SGLANG_DSV4_KV_LAYOUT=v41_new (or v4)"
         )
         assert option in ("auto", "fp8"), (
             "the fp4 compressed KV layout is not supported on XPU"
         )
-        assert _xpu_uses_deepklox(), (
-            "the V4.1 KV layout on XPU needs USE_DEEPKLOX=1; sgl-kernel-xpu's "
-            "sparse MLA decode reads the 584 B V4 layout only (SGLANG_DSV4_KV_LAYOUT=v4)"
+        assert _xpu_reads_v41_new_cache(), (
+            "this sgl-kernel-xpu's FlashMLA reads the 584 B V4 layout only "
+            "(flash_mla_features().v41_new_cache is False): set SGLANG_DSV4_KV_LAYOUT=v4"
         )
         return KVLayout.V41_NEW, "fp8"
     is_sm100 = current_arch().is_sm(10)
@@ -589,7 +591,7 @@ def dsv41_index_page_size() -> int:
 
     if DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
         return 128
-    # deepklox's paged sparse MQA logits need a page stride of a multiple of 512 B.
+    # XPU's paged sparse MQA logits need a page stride of a multiple of 512 B.
     if _is_xpu:
         return 128
     return 64

@@ -1,12 +1,13 @@
 """The DeepSeek-V4 / V4.1 FlashMLA KV cache paths on XPU.
 
 The V4 / V41 stores are sgl-kernel-xpu's ``fused_store_cache_flashmla`` and
-``fused_k_norm_rope_flashmla``; the interleaved V41_NEW store (the layout deepklox
-reads) of already rotated rows or, for compressed KV, of the un-rotated latent with
+``fused_k_norm_rope_flashmla``; the interleaved V41_NEW store (the layout the XPU
+sparse MLA reads) of already rotated rows or, for compressed KV, of the un-rotated latent with
 RoPE + FP4 fake quantization in the same launch, and the V4.1 dequant run Triton
 kernels on Triton-XPU; they are checked byte for byte against the pure-torch quantizers the
-CUDA tests use. The V41_NEW RMSNorm + RoPE + store is deepklox's fused KV insert
-behind sgl-kernel-xpu's ``fused_k_norm_rope_flashmla`` (``USE_DEEPKLOX=1``). Also
+CUDA tests use. The V41_NEW RMSNorm + RoPE + store is a fused KV insert
+behind sgl-kernel-xpu's ``fused_k_norm_rope_flashmla``, on a build whose FlashMLA
+reads V41_NEW (``flash_mla_features().v41_new_cache``). Also
 covers the V4.1 query RoPE and the XPU KV layout selection.
 """
 
@@ -37,7 +38,7 @@ from sglang.test.kernels.deepseek_v4.k_cache_reference import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=30, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 DEVICE = "xpu"
 INDEX_DTYPES = (torch.int32, torch.int64)
@@ -49,12 +50,12 @@ def _xpu_available() -> bool:
     return hasattr(torch, "xpu") and torch.xpu.is_available()
 
 
-def _deepklox_enabled() -> bool:
+def _v41_new_cache_supported() -> bool:
     try:
-        from sgl_kernel.deepklox_flag import use_deepklox_api
+        from sgl_kernel import flash_mla_features
     except ImportError:
         return False
-    return use_deepklox_api()
+    return flash_mla_features().v41_new_cache
 
 
 def random_rows(n: int, g: torch.Generator) -> torch.Tensor:
@@ -165,7 +166,8 @@ class TestDSV4KVStoreXPU(CustomTestCase):
 
     def test_store_v41_new(self):
         """The interleaved store puts each token's scales right after its data, the
-        arrangement deepklox reads; same bytes as the V41 oracle, re-arranged."""
+        arrangement the XPU sparse MLA reads; same bytes as the V41 oracle,
+        re-arranged."""
 
         def reference(x, locs, page_size, num_pages, page_bytes):
             full = torch.zeros(num_pages * page_size, 512, device=DEVICE, dtype=x.dtype)
@@ -374,11 +376,13 @@ class TestDSV41NormRopeXPU(CustomTestCase):
                     got.float(), ref.float(), rtol=0.13, atol=0.06
                 )
 
-    @unittest.skipUnless(_deepklox_enabled(), "V41_NEW needs USE_DEEPKLOX=1")
+    @unittest.skipUnless(
+        _v41_new_cache_supported(), "this sgl-kernel-xpu does not write V41_NEW"
+    )
     def test_k_norm_rope_store_v41_new_matches_v41(self):
-        """The V41_NEW path (RMSNorm, then deepklox's fused RoPE + MXFP8 + insert)
-        writes the bytes of sgl-kernel-xpu's fused V41 kernel, re-arranged per
-        token. deepklox clamps the scale as ``max(amax, 1e-4) / 448`` rather than
+        """The V41_NEW path (RMSNorm, then the fused RoPE + MXFP8 + insert) writes
+        the bytes of sgl-kernel-xpu's fused V41 kernel, re-arranged per token. The
+        V41_NEW insert clamps the scale as ``max(amax, 1e-4) / 448`` rather than
         ``max(amax / 448, 1e-4)``; the two differ only for 32-value blocks with
         amax < 0.0448 (none in these rows), and both decode consistently."""
         g = torch.Generator(device=DEVICE).manual_seed(6)
@@ -465,36 +469,39 @@ class TestDSV41NormRopeXPU(CustomTestCase):
 
 
 class TestDSV4KVLayoutSelectionXPU(CustomTestCase):
-    def _select(self, mode, option="auto", deepklox=True):
+    def _select(self, mode, option="auto", v41_new=True):
         exec_ = SimpleNamespace(kernel=SimpleNamespace(dsv4_attn_backend="flashmla"))
         with (
             mock.patch.object(pool, "_is_xpu", True),
             mock.patch.object(pool, "get_exec", return_value=exec_),
-            mock.patch.object(pool, "_xpu_uses_deepklox", return_value=deepklox),
+            mock.patch.object(pool, "_xpu_reads_v41_new_cache", return_value=v41_new),
             envs.SGLANG_DSV4_KV_LAYOUT.override(mode),
             envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override(option),
         ):
             return pool.select_dsv4_kv_layout()
 
     def test_select(self):
-        """deepklox's sparse MLA decode reads the interleaved V4.1 layout only, so the
-        block-split v41 would decode garbage silently and must be rejected."""
-        self.assertEqual(self._select("auto"), (KVLayout.V4, None))
+        """The XPU FlashMLA reads the interleaved V4.1 layout only, so the
+        block-split v41 would decode garbage silently and must be rejected; auto
+        takes V41_NEW only on a build that reads it."""
+        self.assertEqual(self._select("auto"), (KVLayout.V41_NEW, "fp8"))
+        self.assertEqual(self._select("auto", v41_new=False), (KVLayout.V4, None))
         self.assertEqual(self._select("v4"), (KVLayout.V4, None))
         self.assertEqual(self._select("v41_new"), (KVLayout.V41_NEW, "fp8"))
         self.assertEqual(self._select("v41_new", "fp8"), (KVLayout.V41_NEW, "fp8"))
-        self.assertEqual(self._select("v4", deepklox=False), (KVLayout.V4, None))
-        for mode, option, deepklox in (
+        self.assertEqual(self._select("v4", v41_new=False), (KVLayout.V4, None))
+        for mode, option, v41_new in (
             ("v41", "auto", True),
             ("v41_new", "fp4", True),
-            # sgl-kernel-xpu's own decode reads 584 B V4 only.
+            ("auto", "fp4", True),
+            # A build without V41_NEW reads the 584 B V4 layout only.
             ("v41_new", "auto", False),
         ):
             with (
-                self.subTest(mode=mode, option=option, deepklox=deepklox),
+                self.subTest(mode=mode, option=option, v41_new=v41_new),
                 self.assertRaises(AssertionError),
             ):
-                self._select(mode, option, deepklox=deepklox)
+                self._select(mode, option, v41_new=v41_new)
 
     def _make_pool(self, ratios, kv_source_layers, kv_layout):
         page_size = 256
@@ -530,7 +537,7 @@ class TestDSV4KVLayoutSelectionXPU(CustomTestCase):
     def test_c4_c128_pool_rejects_v41(self):
         """The XPU C4 / C128 compressor writes V4 only, so such a pool rejects V4.1
         up front; the ratio 1 / 2 caches of DSV4.1 follow the interleaved main
-        cache, as deepklox reads extra_k_cache in the same arrangement."""
+        cache, as the XPU sparse MLA reads extra_k_cache in the same arrangement."""
         with self.assertRaises(ValueError):
             self._make_pool([0, 4, 128], [], KVLayout.V41_NEW)
         dsv41 = self._make_pool([0, 0, 2, 1, 1], [2, 3], KVLayout.V41_NEW)

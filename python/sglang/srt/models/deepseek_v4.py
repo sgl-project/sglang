@@ -136,7 +136,9 @@ from sglang.srt.layers.quantization.mxfp8_input import (
 from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
     rmsnorm_mxfp8 as xpu_rmsnorm_mxfp8,
 )
-from sglang.srt.layers.quantization.xpu_mxfp8_fused import takes_xpu_mxfp8_input
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
+    takes_xpu_mxfp8_input,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -246,8 +248,8 @@ from sglang.srt.utils import (
     log_info_on_rank0,
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
-from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import get_device_module
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
@@ -342,16 +344,6 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
     ("gate_up_proj", "up_proj", 1),
 ]
-
-
-@functools.cache
-def _xpu_attention_takes_native_heads() -> bool:
-    """deepklox's sparse MLA prefill and decode take any TP-local query head count
-    (h_q > 1), so XPU skips the 64-head pad, as vLLM XPU does; sgl-kernel-xpu's own
-    kernels keep the padded shape."""
-    from sgl_kernel.deepklox_flag import use_deepklox_api
-
-    return use_deepklox_api()
 
 
 def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
@@ -1345,7 +1337,8 @@ class MqaAttentionBase(nn.Module):
         ):
             return self.n_local_heads
 
-        if _is_xpu and _xpu_attention_takes_native_heads():
+        # sgl-kernel-xpu's sparse MLA prefill and decode run 8 heads per work-group.
+        if _is_xpu and self.n_local_heads % 8 == 0:
             return self.n_local_heads
 
         if get_platform().is_sm120:
@@ -5702,9 +5695,11 @@ class DeepseekV4ForCausalLM(
             scale = attn.wo_a.weight_scale.data
             if scale.dtype != torch.float8_e8m0fnu:
                 scale = scale.view(torch.float8_e8m0fnu)
-            attn.wo_a_scale_t = scale.view(
-                num_groups, o_lora_rank, hidden_size // 32
-            ).transpose(1, 2).contiguous()
+            attn.wo_a_scale_t = (
+                scale.view(num_groups, o_lora_rank, hidden_size // 32)
+                .transpose(1, 2)
+                .contiguous()
+            )
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.wo_a_fp8:
@@ -5931,7 +5926,8 @@ class DeepseekV4ForCausalLM(
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
                     )
-                    if _is_npu or _is_xpu:
+                    # Not on XPU: its CT MXFP4 MoE scheme registers w13/w2_weight_packed.
+                    if _is_npu:
                         name = name.replace("weight_packed", "weight")
 
                     # V4.1 checkpoint tensors with no module in the text model yet.

@@ -652,7 +652,7 @@ def repeat_by_counts(
 ) -> torch.Tensor:
     """``torch.repeat_interleave(values, counts, output_size=...)`` along dim 0."""
     # XPU's tensor-repeats kernel writes each run serially (one request over a
-    # 32K prefill takes ~1.6 ms on CRI); a searchsorted over the run ends is
+    # 32K prefill takes ~1.6 ms); a searchsorted over the run ends is
     # parallel but has a fixed cost of a few more launches, so it only pays off
     # for long runs (decode-sized runs stay ~6 us faster on repeat_interleave).
     if values.device.type != "xpu" or counts.numel() == 0:

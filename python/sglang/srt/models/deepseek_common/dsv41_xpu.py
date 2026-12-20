@@ -1,7 +1,7 @@
 """Which XPU optimizations a process turns on: the DeepSeek-V4.1 ones only.
 
 The XPU optimizations written for DeepSeek-V4.1 partly live on shared paths
-(the sgl-kernel-xpu deepklox MXFP4 MoE, ``sgl_kernel.ccl.reduce_scatter``, the
+(the sgl-kernel-xpu MXFP4 MoE, ``sgl_kernel.ccl.reduce_scatter``, the
 MXFP8 linear helpers, the prefill-CP runner). They are on by default for
 DeepSeek-V4.1 on XPU and off for every other model, which keeps its current
 behavior: ``configure`` runs when a DeepseekV4ForCausalLM is built, before its
@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 _enabled = False
 _cp_enabled = False
+_moe_mxfp4_input = False
 
 
 def is_dsv41_xpu_model(hf_config) -> bool:
@@ -39,6 +40,13 @@ def cp_enabled() -> bool:
     return _cp_enabled
 
 
+def moe_mxfp4_input_enabled() -> bool:
+    """DeepSeek-V4.1 on XPU with an sgl-kernel-xpu whose ``fused_experts`` takes
+    MXFP4 activations quantized ahead of it: the fused MoE quant, the Triton
+    combine and the CP MXFP4 gather are on."""
+    return _moe_mxfp4_input
+
+
 def cp_fp8_comm_enabled() -> bool:
     """The lossy FP8 CP MoE combine + reduce-scatter (SGLANG_OPT_DSV41_XPU_CP_FP8_COMM)."""
     return _cp_enabled and envs.SGLANG_OPT_DSV41_XPU_CP_FP8_COMM.get()
@@ -51,8 +59,8 @@ def _default_on(flag) -> bool:
     return _enabled if value is None else bool(value)
 
 
-def mxfp8_deepklox_gemm_enabled() -> bool:
-    return _default_on(envs.SGLANG_OPT_XPU_MXFP8_DEEPKLOX_GEMM)
+def mxfp8_prepacked_linear_enabled() -> bool:
+    return _default_on(envs.SGLANG_OPT_XPU_MXFP8_PREPACKED_LINEAR)
 
 
 def indexer_tp_shard_enabled() -> bool:
@@ -81,29 +89,40 @@ def configure(hf_config, enable_prefill_cp: bool) -> None:
 
 def _apply_kernel_switches() -> None:
     """Mirror the state into sgl-kernel-xpu's switches, which are off by default."""
+    global _moe_mxfp4_input
+    _moe_mxfp4_input = False
     if not is_xpu():
         return
     try:
-        from sgl_kernel import ccl, deepklox_moe_act_quant, moe_combine_triton
+        from sgl_kernel import (
+            ccl,
+            fused_experts_features,
+            moe_combine_triton,
+            mxfp4_act_quant,
+        )
     except ImportError as exc:  # an sgl-kernel-xpu without these modules
         if _enabled:
             logger.warning("DeepSeek-V4.1 XPU MoE / comm paths unavailable: %s", exc)
         return
-    deepklox_moe_act_quant.set_moe_fused_quant(_enabled)
-    moe_combine_triton.set_triton_combine(_enabled)
-    deepklox_moe_act_quant.set_moe_no_host_sync(_cp_enabled)
-    reduce_scatter = _cp_enabled and ccl.deepsymm_reduce_scatter_supported()
-    ccl.set_deepsymm_reduce_scatter(
+    # Without MXFP4 activation input, fused_experts never combines through the
+    # Triton kernel, so its FP8 target would stay unwritten.
+    _moe_mxfp4_input = _enabled and fused_experts_features().mxfp4_act_input
+    mxfp4_act_quant.set_moe_fused_quant(_moe_mxfp4_input)
+    moe_combine_triton.set_triton_combine(_moe_mxfp4_input)
+    mxfp4_act_quant.set_moe_no_host_sync(_cp_enabled and _moe_mxfp4_input)
+    reduce_scatter = _cp_enabled and ccl.push_reduce_scatter_supported()
+    ccl.set_push_reduce_scatter(
         reduce_scatter, fp8=reduce_scatter and cp_fp8_comm_enabled()
     )
     if reduce_scatter:
         logger.info(
-            "DeepSeek-V4.1 prefill CP: DeepSymm reduce-scatter (fp8: %s)",
+            "DeepSeek-V4.1 prefill CP: push reduce-scatter (fp8: %s)",
             cp_fp8_comm_enabled(),
         )
     elif _cp_enabled:
         logger.warning(
-            "DeepSeek-V4.1 prefill CP: DeepSymm reduce-scatter unavailable (needs "
-            "deep_symm and a container with SYS_PTRACE); the MoE reduce-scatter "
+            "DeepSeek-V4.1 prefill CP: push reduce-scatter unavailable (see "
+            "sgl_kernel.ccl.push_reduce_scatter_supported; it needs a container "
+            "with SYS_PTRACE); the MoE reduce-scatter "
             "uses oneCCL, which is slower, and the FP8 combine is off."
         )

@@ -2460,18 +2460,20 @@ class Envs:
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
-    # XPU DeepSeek-V4.1 prefill CP: the MoE combine writes e4m3 blocks and DeepSymm's
-    # reduce-scatter pushes them, half the bytes of bf16 (lossy, ~2% relative error).
+    # XPU DeepSeek-V4.1 prefill CP: the MoE combine writes e4m3 blocks and the
+    # sgl-kernel-xpu reduce-scatter pushes them, half the bytes of bf16
+    # (lossy, ~2% relative error).
     SGLANG_OPT_DSV41_XPU_CP_FP8_COMM = EnvBool(True)
-    # XPU DeepSeek-V4.1 sparse prefill: deepklox reads the MXFP8 paged caches
-    # directly (dequant inside the kernel) instead of a bf16 workspace. Needs the
-    # deepklox MLA API; not used under prefill CP. Unset: on for DeepSeek-V4.1 on XPU.
+    # XPU DeepSeek-V4.1 sparse prefill: the sparse MLA kernel reads the MXFP8 paged
+    # caches directly (dequant inside the kernel) instead of a bf16 workspace. Needs
+    # flash_mla_features().fp8_paged_prefill; not used under prefill CP.
+    # Unset: on for DeepSeek-V4.1 on XPU.
     SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL = EnvBool(None)
-    # XPU: MXFP8 dense linears on deepklox moe_gemm (one expert) instead of oneDNN
-    # _scaled_mm for M >= 2048 (decode keeps oneDNN); keeps a deepklox-prepacked copy
-    # of each weight (~5 GB per rank on DeepSeek-V4.1). Unset: on for DeepSeek-V4.1
+    # XPU: MXFP8 dense linears on sgl_kernel.mxfp8_linear instead of oneDNN
+    # _scaled_mm for M >= 2048 (decode keeps oneDNN); keeps a prepacked copy of
+    # each weight (~5 GB per rank on DeepSeek-V4.1). Unset: on for DeepSeek-V4.1
     # on XPU, off elsewhere.
-    SGLANG_OPT_XPU_MXFP8_DEEPKLOX_GEMM = EnvBool(None)
+    SGLANG_OPT_XPU_MXFP8_PREPACKED_LINEAR = EnvBool(None)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16

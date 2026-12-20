@@ -426,6 +426,26 @@ class Mxfp4Config(QuantizationConfig):
         return []
 
 
+def _prepare_dsv41_xpu_moe_weights(layer: torch.nn.Module) -> None:
+    """Lay out DeepSeek-V4.1's MXFP4 expert weights for sgl-kernel-xpu's MoE
+    kernels; a build whose kernels read the checkpoint layout returns them as is."""
+    from sgl_kernel import get_moe_weight_plan, prepare_moe_weights
+
+    # The checkpoint has no expert biases: drop the zeros create_weights made on
+    # XPU, so the MoE kernels skip the bias add.
+    if torch.count_nonzero(layer.w13_weight_bias).item() == 0:
+        layer.w13_weight_bias = None
+    if torch.count_nonzero(layer.w2_weight_bias).item() == 0:
+        layer.w2_weight_bias = None
+    has_bias = layer.w13_weight_bias is not None or layer.w2_weight_bias is not None
+    weights = (layer.w13_weight.data, layer.w2_weight.data)
+    scales = (layer.w13_weight_scale.data, layer.w2_weight_scale.data)
+    plan = get_moe_weight_plan("mxfp4", weights, scales, has_bias=has_bias)
+    (w13, w2), (w13_scale, w2_scale) = prepare_moe_weights(plan, weights, scales)
+    layer.w13_weight.data, layer.w2_weight.data = w13, w2
+    layer.w13_weight_scale.data, layer.w2_weight_scale.data = w13_scale, w2_scale
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     # SAIL-only W4A16 modes. Class defaults keep instances built without
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
@@ -1411,6 +1431,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Cost is 2 extra bytes per bias element, all of it weights: at the
             # shapes above, [128, 1472] + [128, 2880] = 557k elements, so 1.06
             # MiB per layer and ~38 MiB per rank across 36 layers.
+            from sglang.srt.models.deepseek_common import dsv41_xpu
+
+            if dsv41_xpu.enabled():
+                _prepare_dsv41_xpu_moe_weights(layer)
             for bias_name in ("w13_weight_bias", "w2_weight_bias"):
                 bias = getattr(layer, bias_name, None)
                 if bias is not None and bias.dtype != torch.float32:

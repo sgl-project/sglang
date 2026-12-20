@@ -19,7 +19,9 @@ V4 = SimpleNamespace(model_type="deepseek_v4")
 
 class TestDsv41XpuGate(CustomTestCase):
     def setUp(self):
-        self._state = patch.multiple(dsv41_xpu, _enabled=False, _cp_enabled=False)
+        self._state = patch.multiple(
+            dsv41_xpu, _enabled=False, _cp_enabled=False, _moe_mxfp4_input=False
+        )
         self._state.start()
         self.addCleanup(self._state.stop)
 
@@ -36,7 +38,7 @@ class TestDsv41XpuGate(CustomTestCase):
             self._configure(hf_config, xpu=xpu, cp=True)
             self.assertFalse(dsv41_xpu.enabled())
             self.assertFalse(dsv41_xpu.cp_enabled())
-            self.assertFalse(dsv41_xpu.mxfp8_deepklox_gemm_enabled())
+            self.assertFalse(dsv41_xpu.mxfp8_prepacked_linear_enabled())
             self.assertFalse(dsv41_xpu.indexer_tp_shard_enabled())
             self.assertFalse(dsv41_xpu.fp8_direct_prefill_enabled())
 
@@ -44,7 +46,7 @@ class TestDsv41XpuGate(CustomTestCase):
         self._configure(V41)
         self.assertTrue(dsv41_xpu.enabled())
         self.assertFalse(dsv41_xpu.cp_enabled())
-        self.assertTrue(dsv41_xpu.mxfp8_deepklox_gemm_enabled())
+        self.assertTrue(dsv41_xpu.mxfp8_prepacked_linear_enabled())
         self.assertTrue(dsv41_xpu.indexer_tp_shard_enabled())
         self.assertTrue(dsv41_xpu.fp8_direct_prefill_enabled())
         self.assertFalse(dsv41_xpu.cp_fp8_comm_enabled())
@@ -60,19 +62,20 @@ class TestDsv41XpuGate(CustomTestCase):
 
     def test_explicit_setting_wins(self):
         self._configure(V41)
-        with envs.SGLANG_OPT_XPU_MXFP8_DEEPKLOX_GEMM.override(False):
-            self.assertFalse(dsv41_xpu.mxfp8_deepklox_gemm_enabled())
+        with envs.SGLANG_OPT_XPU_MXFP8_PREPACKED_LINEAR.override(False):
+            self.assertFalse(dsv41_xpu.mxfp8_prepacked_linear_enabled())
         self._state.stop()
         self._state.start()
         with envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.override(True):
             self.assertTrue(dsv41_xpu.indexer_tp_shard_enabled())
 
-    def test_next_engine_resets_kernel_switches(self):
-        """A process that builds DSv4.1 + CP, then another DSv4 model, must not
-        keep the DSv4.1 kernel paths; switches are re-applied each time."""
-        calls = []
+    @staticmethod
+    def _kernel(calls, *, mxfp4_act_input=True):
         kernel = types.ModuleType("sgl_kernel")
-        kernel.deepklox_moe_act_quant = SimpleNamespace(
+        kernel.fused_experts_features = lambda: SimpleNamespace(
+            mxfp4_act_input=mxfp4_act_input
+        )
+        kernel.mxfp4_act_quant = SimpleNamespace(
             set_moe_fused_quant=lambda on: calls.append(("fused", on)),
             set_moe_no_host_sync=lambda on: calls.append(("no_sync", on)),
         )
@@ -80,21 +83,53 @@ class TestDsv41XpuGate(CustomTestCase):
             set_triton_combine=lambda on: calls.append(("combine", on))
         )
         kernel.ccl = SimpleNamespace(
-            deepsymm_reduce_scatter_supported=lambda: True,
-            set_deepsymm_reduce_scatter=lambda on, fp8: calls.append(("rs", on, fp8)),
+            push_reduce_scatter_supported=lambda: True,
+            set_push_reduce_scatter=lambda on, fp8: calls.append(("rs", on, fp8)),
         )
+        return kernel
+
+    def test_moe_switches_need_mxfp4_act_input(self):
+        """With an sgl-kernel-xpu whose fused_experts takes no MXFP4 activations,
+        the combine never writes the CP FP8 target; the MoE switches and the CP
+        MXFP4 gather must stay off, or the reduce-scatter sums zero blocks."""
+        calls = []
+        with (
+            patch.object(dsv41_xpu, "is_xpu", return_value=True),
+            patch.dict(
+                "sys.modules",
+                {"sgl_kernel": self._kernel(calls, mxfp4_act_input=False)},
+            ),
+        ):
+            dsv41_xpu.configure(hf_config=V41, enable_prefill_cp=True)
+        self.assertTrue(dsv41_xpu.cp_enabled())
+        self.assertFalse(dsv41_xpu.moe_mxfp4_input_enabled())
+        self.assertIn(("combine", False), calls)
+        self.assertIn(("fused", False), calls)
+        self.assertIn(("no_sync", False), calls)
+
+    def test_next_engine_resets_kernel_switches(self):
+        """A process that builds DSv4.1 + CP, then another DSv4 model, must not
+        keep the DSv4.1 kernel paths; switches are re-applied each time."""
+        calls = []
+        kernel = self._kernel(calls)
         with (
             patch.object(dsv41_xpu, "is_xpu", return_value=True),
             patch.dict("sys.modules", {"sgl_kernel": kernel}),
         ):
             dsv41_xpu.configure(hf_config=V41, enable_prefill_cp=True)
             self.assertIn(("rs", True, True), calls)
+            self.assertIn(("combine", True), calls)
+            self.assertTrue(dsv41_xpu.moe_mxfp4_input_enabled())
             calls.clear()
             # The MTP draft shares the target's config: nothing to re-apply.
             dsv41_xpu.configure(hf_config=V41, enable_prefill_cp=True)
             self.assertEqual(calls, [])
             dsv41_xpu.configure(hf_config=V4, enable_prefill_cp=False)
-        self.assertFalse(dsv41_xpu.enabled() or dsv41_xpu.cp_enabled())
+        self.assertFalse(
+            dsv41_xpu.enabled()
+            or dsv41_xpu.cp_enabled()
+            or dsv41_xpu.moe_mxfp4_input_enabled()
+        )
         self.assertEqual(
             sorted(calls),
             [

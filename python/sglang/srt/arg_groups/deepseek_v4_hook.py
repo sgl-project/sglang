@@ -143,11 +143,10 @@ def _apply_dsv41_xpu_env_defaults(server_args: ServerArgs) -> None:
         and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
     ):
         return
-    from sglang.srt.utils import get_bool_env_var
-
-    # deepklox reads the interleaved fp8 V4.1 layout only.
-    if get_bool_env_var("USE_DEEPKLOX") and not envs.SGLANG_DSV4_KV_LAYOUT.is_set():
-        envs.SGLANG_DSV4_KV_LAYOUT.set("v41_new")
+    # The workers take V41_NEW when their sgl-kernel-xpu reads it, else V4
+    # (select_dsv4_kv_layout).
+    if not envs.SGLANG_DSV4_KV_LAYOUT.is_set():
+        envs.SGLANG_DSV4_KV_LAYOUT.set("auto")
     # The CP MoE prequant runs the replicated shared expert on the local shard;
     # without CP it costs decode ~1 ms per step and breaks DSpark.
     if cfg.enable_prefill_cp and not envs.SGLANG_SHARED_EXPERT_TP1.is_set():

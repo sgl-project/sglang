@@ -325,8 +325,8 @@ def fused_k_norm_rope_flashmla(
             KVLayout.V41_NEW,
         ), f"the {layout.value} KV layout is not supported on XPU"
         assert q is None, "the XPU K kernel does not rope q"
-        # V41_NEW dispatches to deepklox's fused KV insert inside sgl-kernel-xpu
-        # (needs USE_DEEPKLOX=1, which the V41_NEW layout requires anyway).
+        # V41_NEW is chosen only when flash_mla_features().v41_new_cache, i.e. on
+        # a build whose fused_k_norm_rope_flashmla writes that layout.
         fused_k_norm_rope_flashmla_xpu(
             kv,
             kv_weight,

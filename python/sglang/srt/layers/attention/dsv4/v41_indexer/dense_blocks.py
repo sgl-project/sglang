@@ -30,12 +30,12 @@ from sglang.srt.utils import is_xpu
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
-    index_q_and_weights,
     decode_scores,
     dense_prefill_topk,
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
     get_index_k_cache,
+    index_q_and_weights,
     prefill_requests,
     score_tiles,
     select_decode,
@@ -230,7 +230,7 @@ class DenseBlocksBackend:
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
         self.selector = selector
-        # deepklox's paged sparse MQA logits over the published candidate blocks;
+        # fp4_paged_sparse_mqa_logits over the published candidate blocks;
         # the index-K pool is paged at 128 slots for it (deepseek_v4_memory_pool).
         self.xpu_sparse_logits = is_xpu() and candidate_block_size in (8, 16)
 
@@ -468,7 +468,7 @@ class DenseBlocksBackend:
         published_blocks,
         topk,
     ) -> None:
-        """A consumer's top-k over deepklox sparse logits of the published blocks:
+        """A consumer's top-k over the sparse logits of the published blocks:
         each row scores at most topk_blocks * block_size tokens, not its context."""
         from sgl_kernel import fp4_paged_sparse_mqa_logits, topk_transform_ragged
 
@@ -478,7 +478,7 @@ class DenseBlocksBackend:
         assert cache.stride(0) % 512 == 0, (
             "sparse candidate logits need a 512 B index-K page stride (page size 128)"
         )
-        # deepklox takes a multiple of 4 blocks per row; -1 pads past the valid ones.
+        # The kernel takes a multiple of 4 blocks per row; -1 pads past the valid ones.
         num_blocks = triton.cdiv(width, 4) * 4
         blocks = torch.nn.functional.pad(
             published_blocks.to(torch.int32), (0, num_blocks - width), value=-1

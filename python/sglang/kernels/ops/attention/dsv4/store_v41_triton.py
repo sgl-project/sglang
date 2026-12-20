@@ -1,6 +1,6 @@
 """Triton store of K rows into a V4.1 fp8 paged FlashMLA cache.
 
-Serves the interleaved ``V41_NEW`` cache on XPU, the arrangement deepklox's sparse
+Serves the interleaved ``V41_NEW`` cache on XPU, the arrangement the XPU sparse
 MLA reads; sgl-kernel-xpu's ``fused_store_cache_flashmla`` writes the block-split
 ``V41`` only. Bytes match ``quantize_k_cache_v41``: per 32 values one ue8m0 scale
 ``2 ** ceil(log2(max(amax / 448, 1e-4)))`` and the e4m3 codes of ``x / scale``.

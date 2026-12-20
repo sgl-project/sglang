@@ -182,6 +182,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         self._drop_input_global_scales(layer)
 
         if _is_xpu:
+            self._prepare_xpu_moe_weights(layer)
             return
 
         from sglang.srt.layers.quantization.marlin_utils_fp4 import (
@@ -222,6 +223,18 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
 
         prepare_moe_mxfp4_layer_for_marlin(layer)
 
+    def _prepare_xpu_moe_weights(self, layer: torch.nn.Module) -> None:
+        # Lays the weights out for fused_experts; a build whose kernels read the
+        # checkpoint layout returns them as is.
+        from sgl_kernel import get_moe_weight_plan, prepare_moe_weights
+
+        weights = (layer.w13_weight_packed.data, layer.w2_weight_packed.data)
+        scales = (layer.w13_weight_scale.data, layer.w2_weight_scale.data)
+        plan = get_moe_weight_plan(quantization="mxfp4", weights=weights, scales=scales)
+        (w13, w2), (w13_scale, w2_scale) = prepare_moe_weights(plan, weights, scales)
+        layer.w13_weight_packed.data, layer.w2_weight_packed.data = w13, w2
+        layer.w13_weight_scale.data, layer.w2_weight_scale.data = w13_scale, w2_scale
+
     def _drop_input_global_scales(self, layer: torch.nn.Module) -> None:
         if self.has_input_global_scale:
             delattr(layer, "w13_input_global_scale")
@@ -257,7 +270,8 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                     w1_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
                     activation=self.moe_runner_config.activation,
-                    routed_scaling_factor=self.moe_runner_config.routed_scaling_factor,
+                    # fuse_routed_scaling_factor_in_topk: topk_weights already carry it.
+                    routed_scaling_factor=None,
                     swiglu_limit=self.moe_runner_config.swiglu_limit,
                 )
             )
@@ -300,6 +314,10 @@ class XPUCompressedTensorsW4A4Mxfp4MoE(CompressedTensorsW4A16Mxfp4MoE):
             )
         self.moe_runner_config = moe_runner_config
         logger.info_once("Using Intel XPU grouped GEMM for native MXFP4 W4A4 MoE")
+
+    def _prepare_xpu_moe_weights(self, layer: torch.nn.Module) -> None:
+        # cutlass_fused_experts_mxfp4 reads the checkpoint layout.
+        pass
 
     def apply_weights(
         self,

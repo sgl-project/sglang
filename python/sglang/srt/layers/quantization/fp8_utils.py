@@ -1254,7 +1254,7 @@ def _xpu_mxfp8_quantize_torch(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
     return q, scale
 
 
-# Where the Triton MXFP8 act quant beats SYCL v2 on CRI (M=8192 K=5120: 189 vs
+# Where the Triton MXFP8 act quant beats SYCL v2 on XPU (M=8192 K=5120: 189 vs
 # 331 us); at K=1280 or decode-sized M the SYCL kernel is faster.
 XPU_MXFP8_TRITON_MIN_M = 2048
 XPU_MXFP8_TRITON_MIN_K = 4096
@@ -1267,10 +1267,10 @@ def _dsv41_xpu_enabled() -> bool:
     return dsv41_xpu.enabled()
 
 
-# deepklox moe_gemm beats oneDNN _scaled_mm for the DSv4.1 dense linears at 8192
-# rows (1.4x-3x) and 2048 rows (1.3x summed), is even at 1024 and loses at decode
-# sizes (wo_b at 120 rows: 103 vs 79 us).
-XPU_MXFP8_DEEPKLOX_MIN_M = 2048
+# sgl_kernel.mxfp8_linear beats oneDNN _scaled_mm for the DSv4.1 dense linears at
+# 8192 rows (1.4x-3x) and 2048 rows (1.3x summed), is even at 1024 and loses at
+# decode sizes (wo_b at 120 rows: 103 vs 79 us).
+XPU_MXFP8_PREPACKED_LINEAR_MIN_M = 2048
 
 
 def xpu_mxfp8_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

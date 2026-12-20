@@ -120,10 +120,10 @@ def cp_reduce_to_local_shard(hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = hidden_states.contiguous()
         from sgl_kernel import ccl
 
-        # DeepSymm reduce-scatter (dsv41_xpu): oneCCL's large one waits on the host
-        # for the whole MoE, draining the queue once per layer; DeepSymm does not.
+        # Push reduce-scatter (dsv41_xpu): oneCCL's large one waits on the host for
+        # the whole MoE, draining the queue once per layer; this one does not.
         group = parallel.tp_group.device_group
-        if ccl.uses_deepsymm_reduce_scatter(local, hidden_states, group):
+        if ccl.uses_push_reduce_scatter(local, hidden_states, group):
             ccl.reduce_scatter(local, hidden_states, group)
         else:
             parallel.tp_group.reduce_scatter_tensor(local, hidden_states)

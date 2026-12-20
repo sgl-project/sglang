@@ -264,9 +264,7 @@ def select_candidate_block_ids(
             triton.next_power_of_2(block_size),
             128,
         )
-        return xpu_topk_among_blocks(block_scores, nblocks, None, count).to(
-            torch.int32
-        )
+        return xpu_topk_among_blocks(block_scores, nblocks, None, count).to(torch.int32)
     padding = -width % block_size
     scores = F.pad(logits, (0, padding), value=-torch.inf) if padding else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
@@ -503,8 +501,9 @@ def topk_among_blocks(
     topk_op: TopKOp = torch_topk,
 ) -> torch.Tensor:
     """Top-``k`` of each row of ``scores`` ``[rows, width]`` within its ``blocks``
-    ``[rows, n]`` (``-1`` padded) and its causal ``lens``: int64 ``[rows, k]``
-    positions, unordered, ``-1`` where fewer than ``k`` candidates are finite."""
+    ``[rows, n]`` (``-1`` padded) and its causal ``lens``: int64 (int32 on XPU)
+    ``[rows, k]`` positions, unordered, ``-1`` where fewer than ``k`` candidates
+    are finite."""
     if scores.device.type == "xpu":
         from sgl_kernel import topk_among_blocks as xpu_topk_among_blocks
 
