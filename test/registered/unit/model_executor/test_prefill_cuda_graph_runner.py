@@ -655,7 +655,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             input_ids=torch.zeros(4, dtype=torch.int64),
             input_embeds=None,
             replace_embeds=None,
-            forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+            forward_mode=ForwardMode.EXTEND,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             global_num_tokens_cpu=None,
             dp_prefill_cuda_graph_max_prefix_len=0,
