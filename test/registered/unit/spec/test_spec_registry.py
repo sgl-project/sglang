@@ -271,6 +271,26 @@ class TestAdaptiveOptIn(_RegistryIsolated):
             "enable_two_batch_overlap", adaptive_unsupported_reason(self.args)
         )
 
+    def test_plugin_topk_override_disables_adaptive(self):
+        class TreeAlgo(CustomSpecAlgo):
+            def supports_adaptive(self):
+                return True
+
+            def handle_server_args(self, server_args):
+                server_args.speculative_eagle_topk = 2
+                server_args.speculative_num_draft_tokens = 33
+
+        @SpeculativeAlgorithm.register(
+            "MY_TREE", supports_overlap=True, spec_class=TreeAlgo
+        )
+        def _factory(server_args):
+            return MagicMock
+
+        self.args.speculative_algorithm = "MY_TREE"
+        handle_speculative_decoding(self.args)
+        self.assertFalse(resolution_result(self.args, "speculative_adaptive"))
+        self.assertEqual(max_speculative_num_draft_tokens(self.args), 33)
+
     def test_invalid_startup_step_is_rejected(self):
         self.args.speculative_num_steps = 3
         with self.assertRaisesRegex(ValueError, "candidate_steps"):

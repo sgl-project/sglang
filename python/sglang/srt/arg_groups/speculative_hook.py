@@ -346,6 +346,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "handle_speculative_decoding.custom_algo",
                 algo.handle_server_args,
             )
+            # A plugin can change adaptive prerequisites such as top-k after
+            # the initial check. Validate the settings the worker will see.
+            if cfg.speculative_adaptive:
+                _maybe_disable_adaptive(server_args)
         else:
             # The in-tree dispatcher, which declares. It needs the record
             # itself: handed the stand-in, its `declare_resolution` calls would
