@@ -36,6 +36,9 @@ _MAX_STEPS_PER_CHUNK = 1024
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
+    # A missing or overridden native tag would break a requested constraint.
+    requires_native_tool_constraint = False
+
     def __init__(self):
         # Streaming state management
         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks
@@ -510,6 +513,16 @@ class BaseFormatDetector(ABC):
         to constrain only the payload after that token.
         """
         return None
+
+    def get_inline_reasoning_format(self):
+        """Close the reasoning span opened by the prompt before the answer or calls."""
+        from xgrammar.structural_tag import AnyTextFormat, TagFormat
+
+        return TagFormat(
+            begin="",
+            content=AnyTextFormat(excludes=["<think>", "</think>"]),
+            end="</think>",
+        )
 
     def supports_json_answer_or_tools(self) -> bool:
         """Whether this detector's tool calls can be combined with a JSON

@@ -270,7 +270,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                         attention_chunk_size=(
                             512 if owner_name == "model_config" else None
                         ),
-                        hf_config=SimpleNamespace(model_type=None),
+                        hf_config=SimpleNamespace(model_type=None, architectures=[]),
                     )
                     model = SimpleNamespace(quant_config=None)
                     lora_manager = None
@@ -278,6 +278,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                     spec_algorithm = SimpleNamespace(
                         is_eagle=lambda: False,
                         is_dflash_family=lambda: False,
+                        is_dfly=lambda: False,
                         uses_block_verify=lambda: False,
                     )
                     dtype = torch.float16
