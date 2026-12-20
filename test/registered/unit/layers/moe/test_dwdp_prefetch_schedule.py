@@ -526,8 +526,14 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 self.records += 1
 
         class _DummyStream:
+            def __init__(self):
+                self.sync_calls = 0
+
             def wait_event(self, ev):
                 pass
+
+            def synchronize(self):
+                self.sync_calls += 1
 
         class _DummyStreamCtx:
             def __init__(self, stream):
@@ -650,8 +656,14 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 self.records += 1
 
         class _DummyStream:
+            def __init__(self):
+                self.sync_calls = 0
+
             def wait_event(self, ev):
                 pass
+
+            def synchronize(self):
+                self.sync_calls += 1
 
         class _DummyStreamCtx:
             def __init__(self, stream):
@@ -712,9 +724,14 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
             class _FakeDwdpManager:
                 def __init__(self, weight_manager):
                     self._weight_manager = weight_manager
+                    self.dwdp_size = dwdp_size
+                    self._group = SimpleNamespace(cpu_group="fake_cpu_group")
+                    self.device_id = None
+                    self.sync_peer_calls = []
 
-                def invalidate_resident_slots(self):
-                    DwdpManager.invalidate_resident_slots(self)
+                def invalidate_resident_slots(self, *, sync_peers: bool = True):
+                    self.sync_peer_calls.append(sync_peers)
+                    DwdpManager.invalidate_resident_slots(self, sync_peers=sync_peers)
 
             fake_mgr = _FakeDwdpManager(wm)
 
@@ -724,6 +741,8 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                     "get_global_dwdp_manager",
                     return_value=fake_mgr,
                 ),
+                patch("torch.distributed.is_initialized", return_value=True),
+                patch("torch.distributed.barrier") as mock_barrier,
                 patch.object(
                     weight_updater_mod,
                     "_unsupported_derived_weight_cache_error",
@@ -789,6 +808,14 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 self.assertIsNone(updater.end_weight_update(run_post_load=False))
                 self.assertEqual(wm._slot_resident_layer, [None, None])
 
+                # Verify peer barrier fired on successful updates, skipped on failed update,
+                # and copy stream synchronized before teardown in release().
+                self.assertGreaterEqual(mock_barrier.call_count, 3)
+                self.assertIn(False, fake_mgr.sync_peer_calls)
+                sync_before_release = dummy_stream.sync_calls
+                wm.release()
+                self.assertGreater(dummy_stream.sync_calls, sync_before_release)
+
     def test_mismatched_per_weight_remote_ranges_rejected(self):
         """_build_copy_plans rejects weights whose remote expert ranges diverge."""
         import torch
@@ -824,8 +851,14 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 pass
 
         class _DummyStream:
+            def __init__(self):
+                self.sync_calls = 0
+
             def wait_event(self, ev):
                 pass
+
+            def synchronize(self):
+                self.sync_calls += 1
 
         with (
             patch("torch.cuda.Stream", return_value=_DummyStream()),

@@ -40,6 +40,7 @@ class DwdpManager:
         self.layout: Optional[DwdpExpertLayout] = None
 
         self._weight_manager: Optional[DWDPWeightManager] = None
+        self._group = None
         self._moe_layer_indices: List[int] = []
 
     def setup(self, model: nn.Module) -> None:
@@ -86,6 +87,7 @@ class DwdpManager:
         )
 
         group = get_parallel().tp_group
+        self._group = group
         transport = DWDPTransport.create(
             layer_weight_specs=layer_weight_specs,
             local_params=local_params,
@@ -161,14 +163,38 @@ class DwdpManager:
         if self._weight_manager is not None:
             self._weight_manager.record_compute_and_prefetch_next(layer_idx)
 
-    def invalidate_resident_slots(self) -> None:
-        if self._weight_manager is not None:
-            self._weight_manager.invalidate_resident_slots()
+    def invalidate_resident_slots(self, *, sync_peers: bool = True) -> None:
+        if self._weight_manager is None:
+            return
+        # Ensure all local weight writes and in-flight prefetches have landed in
+        # peer-visible HBM before clearing residency tags or starting new prefetches.
+        if (
+            getattr(self, "device_id", None) is not None
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        ):
+            torch.cuda.synchronize(self.device_id)
+        self._weight_manager.invalidate_resident_slots()
+        # Cross-rank barrier guarantees every peer has completed writing its local
+        # expert shards before any rank issues the next async peer prefetch.
+        group = getattr(self, "_group", None)
+        if (
+            sync_peers
+            and getattr(self, "dwdp_size", 1) > 1
+            and group is not None
+            and dist.is_initialized()
+        ):
+            barrier_group = getattr(group, "cpu_group", None) or getattr(
+                group, "device_group", None
+            )
+            if barrier_group is not None:
+                dist.barrier(group=barrier_group)
 
     def cleanup(self) -> None:
         if self._weight_manager is not None:
             self._weight_manager.release()
             self._weight_manager = None
+        self._group = None
 
     @staticmethod
     def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:

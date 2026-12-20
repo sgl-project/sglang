@@ -268,18 +268,42 @@ class DWDPWeightManager:
         for layer_idx in self._moe_layer_indices[: self._prefetch_depth]:
             self.prefetch_layer(layer_idx)
 
+    def _sync_streams(self) -> None:
+        """Wait for any in-flight async copy (and compute) before invalidation or teardown."""
+        copy_sync = getattr(self._copy_stream, "synchronize", None)
+        if copy_sync is not None:
+            copy_sync()
+        if self._weight_buffer is not None:
+            device = torch.device("cuda", self._weight_buffer.device_id)
+            current = torch.cuda.current_stream(device)
+            cur_sync = getattr(current, "synchronize", None)
+            if cur_sync is not None:
+                cur_sync()
+
     def invalidate_resident_slots(self) -> None:
         """Clear cached slot residency tags so subsequent prefetches reload from peers.
 
-        Call this if expert weights are updated or reloaded in place without tearing
-        down the underlying VMM buffers.
+        Drains any in-flight prefetch copies and re-records consume fences so an
+        interrupted forward pass or in-place online weight update never races with
+        rotating prefetch slots.
         """
+        copy_sync = getattr(self._copy_stream, "synchronize", None)
+        if copy_sync is not None:
+            copy_sync()
         self._slot_resident_layer = [None] * self._num_slots
+        if self._weight_buffer is not None:
+            device = torch.device("cuda", self._weight_buffer.device_id)
+            current = torch.cuda.current_stream(device)
+            for ev in self._consume_events:
+                ev.record(current)
 
     def release(self) -> None:
+        # Synchronize copy and compute streams before unmapping CUDA VMM allocations
+        # so no in-flight DMA or GEMM kernel accesses freed virtual addresses.
+        self._sync_streams()
         self._copy_plans.clear()
         self._copy_ops.clear()
-        self.invalidate_resident_slots()
+        self._slot_resident_layer = [None] * self._num_slots
         if self._weight_buffer is not None:
             self._weight_buffer.release()
             self._weight_buffer = None

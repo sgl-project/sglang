@@ -121,11 +121,11 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
-def _invalidate_dwdp_resident_slots() -> None:
-    """Clear DWDP rotating-slot residency tags after an online weight update."""
+def _invalidate_dwdp_resident_slots(*, sync_peers: bool = True) -> None:
+    """Clear DWDP rotating-slot residency tags around an online weight update."""
     dwdp_mgr = get_global_dwdp_manager()
     if dwdp_mgr is not None:
-        dwdp_mgr.invalidate_resident_slots()
+        dwdp_mgr.invalidate_resident_slots(sync_peers=sync_peers)
 
 
 def _in_weight_scope(method):
@@ -133,11 +133,18 @@ def _in_weight_scope(method):
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        succeeded = False
         with self.weight_scope():
+            # Drain any in-flight DWDP copies before modifying local peer-visible shards.
+            _invalidate_dwdp_resident_slots(sync_peers=False)
             try:
-                return method(self, *args, **kwargs)
+                result = method(self, *args, **kwargs)
+                succeeded = True
+                return result
             finally:
-                _invalidate_dwdp_resident_slots()
+                # On success, barrier across DWDP peers so all updated shards are visible
+                # before any rank starts prefetching the next forward pass.
+                _invalidate_dwdp_resident_slots(sync_peers=succeeded)
 
     return wrapper
 
