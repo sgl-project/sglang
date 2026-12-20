@@ -9,7 +9,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_victim
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -97,6 +97,7 @@ class SchedulerDllmMixin:
 
         can_run_list = adder.can_run_list
         if not can_run_list:
+            self._retract_stalled_dllm_request()
             return None
 
         # Record metrics and update state
@@ -108,6 +109,29 @@ class SchedulerDllmMixin:
             can_run_list, forward_mode, adder=adder, running_batch=running_batch
         )
         return new_batch
+
+    def _retract_stalled_dllm_request(self: Scheduler) -> None:
+        # dLLM rows live outside the running batch, so normal decode
+        # retraction cannot free a block when they fill the pool together.
+        holders = [req for req in self.dllm_manager.waiting_queue if req.kv.holds_kv]
+        if len(holders) < 2 or any(req.inflight_steps for req in holders):
+            return
+
+        # Retracting a session turn parks the row instead of freeing it.
+        for victim in reversed(holders):
+            if not self.tree_cache.is_session_owned(victim):
+                break
+        else:
+            self._abort_unavailable(
+                holders[-1], message="No dLLM session can allocate its next KV block."
+            )
+            return
+
+        # A resumable victim stays in the queue with its committed output.
+        if not retract_victim(
+            victim, request_retirer=self.request_retirer, evict_for_req_count=1
+        ):
+            self.request_retirer.abort_retracted(victim, reason=victim.to_finish)
 
     def process_batch_result_dllm(
         self: Scheduler,
@@ -410,7 +434,7 @@ class SchedulerDllmMixin:
                 return
 
         incoming_reqs = [req for req in batch if req.dllm_phase == incoming_phase]
-        if incoming_reqs:
+        if incoming_reqs and not self.dllm_manager.draining_after_retraction():
             self.process_dllm_incoming_reqs(
                 adder, incoming_reqs, running_batch=running_batch
             )
@@ -532,6 +556,13 @@ class DllmManager:
         self.dllm_config = dllm_config
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
         self._abort_one = abort
+
+    def draining_after_retraction(self) -> bool:
+        # Re-admitting a context before the other holders finish can
+        # immediately take back the space their next decode block needs.
+        return any(r.is_retracted for r in self.waiting_queue) and any(
+            r.dllm_initialized for r in self.waiting_queue
+        )
 
     def get_prefill_requests(self) -> List[Req]:
         """Get all prefill requests from waiting queue."""

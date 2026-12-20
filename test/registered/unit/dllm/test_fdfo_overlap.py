@@ -638,6 +638,66 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertIsNone(waiting.lock)
         self.assertEqual(waiting.dllm_phase, DllmReqPhase.INCOMING_PREFILL)
 
+    def test_full_pool_retracts_one_holder_only_after_inflight_steps_finish(self):
+        """Two decode rows can fill the pool before either gets its next block."""
+        first, second = self.req([1]), self.req([2])
+        for row, req in enumerate((first, second)):
+            req.kv.req_pool_idx = row
+        self.scheduler.enable_priority_preemption = False
+        self.scheduler._ack_waiting_health_checks = Mock()
+        self.scheduler.schedule_planner = Mock()
+        self.scheduler.waiting_queue = Mock()
+        self.scheduler._fetch_waiting_reqs = Mock()
+        self.scheduler._create_dllm_prefill_adder = Mock(
+            return_value=self._make_prefill_adder(
+                available_size=0, tree_cache=RadixCache.create_simulated()
+            )
+        )
+        running = ScheduleBatch(reqs=[])
+        first.inflight_steps = 1
+        self.assertIsNone(self.scheduler.get_new_batch_dllm(running, staged=[]))
+        self.scheduler.request_retirer.retract.assert_not_called()
+        first.inflight_steps = 0
+        self.assertIsNone(self.scheduler.get_new_batch_dllm(running, staged=[]))
+        self.scheduler.request_retirer.retract.assert_called_once()
+        self.assertIs(self.scheduler.request_retirer.retract.call_args.args[0], second)
+
+    def test_stalled_session_turns_cannot_be_parked_to_recover_space(self):
+        """Prefer a releasable row. Parking a session would keep its KV live."""
+        first, second = self.req([1]), self.req([2])
+        for row, req in enumerate((first, second)):
+            req.kv.req_pool_idx = row
+        self.scheduler.tree_cache = Mock()
+        self.scheduler._abort_unavailable = Mock()
+        owned = self.scheduler.tree_cache.is_session_owned
+        owned.side_effect = lambda req: req is second
+        self.scheduler._retract_stalled_dllm_request()
+        retract = self.scheduler.request_retirer.retract
+        self.assertIs(retract.call_args.args[0], first)
+        owned.side_effect = lambda req: True
+        self.scheduler._retract_stalled_dllm_request()
+        retract.assert_called_once()
+        self.scheduler._abort_unavailable.assert_called_once()
+
+    def test_retracted_context_waits_for_the_other_decode_to_finish(self):
+        """Replaying the context immediately would starve the next decode block."""
+        self.config.requires_separate_context_encoding = True
+        decoding = self.req([1] * 8)
+        decoding.kv.req_pool_idx = 1
+        decoding.prefix_len = 8
+        decoding.init_next_round_input()
+        retry = self.req([2] * 8, limit=1)
+        retry.reset_for_retract()
+        adder = self._make_prefill_adder(
+            available_size=12,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [decoding])
+        self.assertEqual(decoding.extend_end, 12)
+        self.assertIsNone(retry.lock)
+
     def test_revisit_can_run_when_a_new_block_would_be_truncated(self):
         fresh = self.req([1], limit=4096)
         retained = self.req([2], limit=4096)

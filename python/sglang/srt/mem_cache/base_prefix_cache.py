@@ -591,7 +591,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if kv is not scope.previous_kv:
             return
         # A retry can already hold the session's record at entry.
-        if self.session is not None and self.session.borrowed_slot(req) is not None:
+        if self.is_session_owned(req):
             return
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
@@ -820,6 +820,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def maybe_hand_to_session(self, req: Req) -> None:
         """A cache that keeps records across requests (a streaming session) takes
         the just-allocated row and the request's tree lock; the request borrows it."""
+
+    def is_session_owned(self, req: Req) -> bool:
+        """Whether the request borrows a session's KV record."""
+        return self.session is not None and self.session.borrowed_slot(req) is not None
 
     def claim_kv_row(self, req: Req) -> bool:
         """A streaming session keeps the request's kv row for the next turn.
