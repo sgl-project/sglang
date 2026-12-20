@@ -1681,6 +1681,41 @@ class TestAnthropicServing(unittest.TestCase):
             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
         )
 
+    def test_stop_sequences_ignore_reasoning_by_default_and_report_stop_sequence(self):
+        """Anthropic stop_sequences exempt thinking blocks by default (unless
+        thinking is disabled) and map matched stops to stop_reason='stop_sequence'."""
+        serving = self._serving()
+        req_enabled = self._anthropic_request(
+            thinking={"type": "enabled", "budget_tokens": 1024},
+            stop_sequences=["STOP"],
+            stream=False,
+        )
+        chat_enabled = serving._convert_to_chat_completion_request(req_enabled)
+        self.assertTrue(chat_enabled.ignore_stop_in_reasoning)
+        self.assertEqual(chat_enabled.stop, ["STOP"])
+
+        req_disabled = self._anthropic_request(
+            thinking={"type": "disabled"},
+            stop_sequences=["STOP"],
+            stream=False,
+        )
+        chat_disabled = serving._convert_to_chat_completion_request(req_disabled)
+        self.assertFalse(chat_disabled.ignore_stop_in_reasoning)
+
+        response = _chat_response(
+            {"role": "assistant", "reasoning_content": "quote STOP", "content": "ok"},
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            object="chat.completion",
+            created=0,
+            finish_reason="stop",
+        )
+        response.choices[0].matched_stop = "STOP"
+        anthropic_response = serving._convert_response(
+            response, stop_sequences=["STOP"]
+        )
+        self.assertEqual(anthropic_response.stop_reason, "stop_sequence")
+        self.assertEqual(anthropic_response.stop_sequence, "STOP")
+
     def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
         from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
 
