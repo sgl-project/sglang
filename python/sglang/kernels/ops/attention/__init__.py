@@ -45,6 +45,7 @@ _TRITON_KERNELS = [
     ("pad", "seqlens_expand_triton"),
     ("position", "compute_position_triton"),
     ("table_qk_norm_rope", "table_qk_norm_rope_"),
+    ("table_qk_norm_rope", "table_qk_norm_rope_fp8_kv"),
     ("dsv4.attn_metadata_kernels", "expand_prefill_causally"),
     ("dsv4.attn_metadata_kernels", "build_page_table_positions"),
     ("dsv4.attn_metadata_kernels", "build_causal_swa_page_indices"),
@@ -261,29 +262,18 @@ del _mod, _fn
 register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )
-register_op(
-    "attention.step5_dsa_indexer_norm_rope",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="step5_dsa_indexer",
-)
-register_op(
-    "attention.step5_dsa_append_ring",
-    KernelBackend.TRITON,
-    spec.CUDA_SM89_PLUS,
-    module="step5_dsa_indexer",
-)
 # Exactly the architectures DeepSelect and the Step5 block selector target.
 _SM90_100_103_107 = frozenset(
     CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
     for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
 )
-register_op(
-    "attention.step5_dsa_select_blocks",
-    KernelBackend.TRITON,
-    _SM90_100_103_107,
-    module="step5_dsa_indexer",
-)
+for _op, _caps in (
+    ("attention.step5_dsa_indexer_norm_rope", spec.CUDA_ONLY),
+    ("attention.step5_dsa_append_ring", spec.CUDA_SM89_PLUS),
+    ("attention.step5_dsa_select_blocks", _SM90_100_103_107),
+):
+    register_op(_op, KernelBackend.TRITON, _caps, module="step5_dsa_indexer")
+del _op, _caps
 # tcgen05; built and checked on SM100 and SM103.
 register_op(
     "attention.gdn_replayssm_verify_cuda",
@@ -301,6 +291,7 @@ register_op(
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",
+    "attention.fused_k_indexer_norm_store",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op
@@ -310,18 +301,12 @@ register_op(
     spec.CUDA_SM10X,
     module="dsv4.wo_a",
 )
-register_op(
-    "attention.fp4_index_logits_decode",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dsv4.fp4_indexer",
-)
-register_op(
-    "attention.pack_prefix_current",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dllm_kv_pack",
-)
+for _op, _mod in (
+    ("attention.fp4_index_logits_decode", "dsv4.fp4_indexer"),
+    ("attention.pack_prefix_current", "dllm_kv_pack"),
+):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _op, _mod
 register_op(
     "attention.flash_attn_gqa_512",
     KernelBackend.CUTE_DSL,
@@ -390,6 +375,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         module="minimax_sparse.decode.indexer_cp",
     )
 del _fn
+# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
+# the generic Triton kernels above serve every other configuration
+# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
+register_op(
+    "attention.flash_prefill_union_tile_fp8_sm90",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="minimax_sparse.prefill.union_tile_fp8_sm90",
+)
 register_op(
     "attention.gluon_sparse_prefill",
     KernelBackend.AITER,
@@ -420,6 +414,11 @@ register_op(
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
     module="unlimited_ocr_dash.attend",
+)
+register_op(
+    "attention.sam_rel_pos_attention",
+    KernelBackend.TRITON,
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 register_op(
     "attention.mtp_verify_attn_fwd_asm",
@@ -574,6 +573,7 @@ for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
     ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
+    ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
