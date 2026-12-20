@@ -501,7 +501,7 @@ class DSAMetadata:
     shard_q_bounds: Optional[List[int]] = None
     shard_q_bounds_gpu: Optional[torch.Tensor] = None
     # Image embeddings consume mm_inputs before attention can try the even split.
-    replicate_image_prefill: bool = False
+    skip_trtllm_shard_q: bool = False
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -5267,7 +5267,7 @@ class DeepseekSparseAttnBackend(
         if (
             self._trtllm_prefill_shard_q
             and is_prefill
-            and not metadata.replicate_image_prefill
+            and not metadata.skip_trtllm_shard_q
             and not replicated_dcp
             and not dcp_partial
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -5468,8 +5468,8 @@ class DeepseekSparseAttnBackend(
         self, forward_batch: ForwardBatch, extend_lens: List[int]
     ) -> dict:
         """DSAMetadata's ShardQ bounds for an eager prefill: KV-balanced rows
-        the indexer scores locally, so its top-k is never gathered. Empty when
-        the batch stays replicated or the group has no symmetric memory."""
+        the indexer scores locally, so its top-k is never gathered. Small and
+        image prefills also skip the per-layer TRT-LLM split checks."""
         shard_q_min_rows = (
             _TRTLLM_SHARD_Q_MIN_ROWS
             if self._trtllm_prefill_shard_q
@@ -5484,12 +5484,12 @@ class DeepseekSparseAttnBackend(
             return {}
         total_rows = sum(extend_lens)
         if total_rows < shard_q_min_rows:
-            return {}
+            return {"skip_trtllm_shard_q": True}
         if self._trtllm_prefill_shard_q and (
             forward_batch.mm_input_embeds is not None
             or forward_batch.contains_image_inputs()
         ):
-            return {"replicate_image_prefill": True}
+            return {"skip_trtllm_shard_q": True}
         if (
             is_cp_active(forward_batch)
             or forward_batch.seq_lens_cpu is None

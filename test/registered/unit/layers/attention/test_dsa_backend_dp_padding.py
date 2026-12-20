@@ -70,10 +70,10 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     return backend
 
 
-def _shard_q_backend():
+def _shard_q_backend(metadata=None, *, dsa_index_topk=2048):
     return _trtllm_backend(
-        None,
-        dsa_index_topk=2048,
+        metadata,
+        dsa_index_topk=dsa_index_topk,
         _trtllm_prefill_shard_q=True,
         _prims_ts_prefill_shard_q=False,
         use_mha=False,
@@ -81,18 +81,20 @@ def _shard_q_backend():
 
 
 class TestDSABackendDPPadding(CustomTestCase):
-    def test_small_prefill_skips_image_scan(self):
-        backend = _shard_q_backend()
+    @patch("torch.cuda.is_current_stream_capturing", return_value=False)
+    @patch("sglang.srt.layers.attention.dsa_backend.is_cp_active", return_value=False)
+    def test_small_prefill_skips_shard_q_checks(self, cp_active, capturing):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             global_num_token_non_padded_cpu=511,
+            seq_lens_cpu=torch.tensor([32768]),
             mm_input_embeds=None,
             contains_image_inputs=lambda: self.fail("unexpected image scan"),
         )
-        self.assertEqual(
-            DeepseekSparseAttnBackend._prefill_shard_q_bounds(backend, batch, [511]),
-            {},
-        )
+        buf = torch.zeros((511, 4), dtype=torch.bfloat16)
+        self._trtllm_attn_out(buf, extend_len=511, prefill_batch=batch)
+        cp_active.assert_not_called()
+        capturing.assert_not_called()
 
     def test_idle_graph_skips_shard_q_planning(self):
         """Graph padding can give an idle attention group a full extend batch."""
@@ -290,7 +292,7 @@ class TestDSABackendDPPadding(CustomTestCase):
         bs=1,
         extend_len=4,
         kernel_heads=None,
-        image_batch=None,
+        prefill_batch=None,
     ):
         """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
         writes into out= when given, as the kernel does. Returns the result and the out= it
@@ -303,19 +305,19 @@ class TestDSABackendDPPadding(CustomTestCase):
             cu_seqlens_q=torch.arange(0, real_rows + 1, extend_len, dtype=torch.int32),
             max_seq_len_k=12,
         )
-        backend = _trtllm_backend(metadata, dsa_index_topk=2)
-        if image_batch is not None:
-            backend._trtllm_prefill_shard_q = True
-            backend._prims_ts_prefill_shard_q = False
-            backend.use_mha = False
-            backend._shard_q_group = lambda: self.fail("image prefill probed ShardQ")
+        if prefill_batch is None:
+            backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        else:
+            backend = _shard_q_backend(metadata, dsa_index_topk=2)
+            backend._shard_q_group = lambda: self.fail("unexpected ShardQ group lookup")
             plan = DeepseekSparseAttnBackend._prefill_shard_q_bounds(
-                backend, image_batch, [extend_len] * bs
+                backend, prefill_batch, [extend_len] * bs
             )
             self.assertNotIn("shard_q_bounds", plan)
+            self.assertTrue(plan["skip_trtllm_shard_q"])
             metadata.__dict__.update(plan)
-            image_batch.mm_inputs = None
-            image_batch._attn_output = attn_output
+            prefill_batch.mm_inputs = None
+            prefill_batch._attn_output = attn_output
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
         )
@@ -373,7 +375,7 @@ class TestDSABackendDPPadding(CustomTestCase):
                 k=torch.empty((real_rows, 1, 2)),
                 v=torch.empty((real_rows, 1, 2)),
                 layer=layer,
-                forward_batch=image_batch
+                forward_batch=prefill_batch
                 or SimpleNamespace(forward_mode=mode, _attn_output=attn_output),
                 seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
                 save_kv_cache=False,
@@ -406,7 +408,7 @@ class TestDSABackendDPPadding(CustomTestCase):
                 )
                 buf = torch.zeros((rows, 4), dtype=torch.bfloat16)
                 run = self._trtllm_attn_out(
-                    buf, bs=len(inputs), extend_len=1024, image_batch=batch
+                    buf, bs=len(inputs), extend_len=1024, prefill_batch=batch
                 )
                 self.assertEqual(run.output.data_ptr(), buf.data_ptr())
                 self.assertTrue(torch.all(buf == 1))
