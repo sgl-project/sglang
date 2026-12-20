@@ -2131,7 +2131,16 @@ class ModelRunner:
             logger.info("Decode CUDA graphs already captured; skipping re-capture.")
             return
 
+        from sglang.srt.model_executor.cuda_graph_config import (
+            decode_graph_backend_for_role_switch,
+        )
+
         cfg = get_exec().graph.cuda_graph_config
+        backend = decode_graph_backend_for_role_switch(self.server_args, cfg)
+        if backend is None:
+            logger.info("Decode CUDA graphs explicitly disabled; staying eager.")
+            return
+
         was_disabled = cfg is not None and cfg.decode.backend == Backend.DISABLED
         if was_disabled:
             # Prefill was launched with the decode CUDA graph disabled; enable it
@@ -2139,7 +2148,7 @@ class ModelRunner:
             logger.info(
                 "Enabling decode CUDA graph on role switch (was disabled at startup)."
             )
-            cfg.decode.backend = Backend.FULL
+            cfg.decode.backend = backend
             get_context().override(
                 "model_runner.ensure_decode_cuda_graphs", disable_cuda_graph=False
             )

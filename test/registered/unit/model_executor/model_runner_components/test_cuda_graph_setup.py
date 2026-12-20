@@ -22,6 +22,36 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def test_role_switch_capture_plan_is_pool_bounded_without_mutating_config():
+    from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+        get_batch_sizes_to_capture,
+    )
+    from sglang.srt.runtime_context import get_context
+
+    configured = [1, 2, 4, 8]
+    requested = [1, 2, 256]
+    runner = SimpleNamespace(
+        req_to_token_pool=SimpleNamespace(size=8),
+        server_args=SimpleNamespace(dllm_algorithm=None),
+    )
+    with get_context().override_server_args(
+        tp_size=1,
+        attn_cp_size=1,
+        enable_cp_decode_attn_tp=False,
+        enable_torch_compile=False,
+        enable_two_batch_overlap=False,
+        cuda_graph_config=SimpleNamespace(
+            decode=SimpleNamespace(backend="full", bs=configured)
+        ),
+    ):
+        capture_bs, _ = get_batch_sizes_to_capture(
+            runner, gathered_buffer_required=False, capture_bs=requested
+        )
+    assert capture_bs == [1, 2, 8]
+    assert configured == [1, 2, 4, 8]
+    assert requested == [1, 2, 256]
+
+
 @pytest.mark.parametrize("width", [1, 6])
 @pytest.mark.parametrize("gathered_buffer_required", [False, True])
 @pytest.mark.parametrize(

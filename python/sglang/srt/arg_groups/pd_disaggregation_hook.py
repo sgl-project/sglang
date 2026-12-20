@@ -195,39 +195,53 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     "indices for its KV pool."
                 )
 
-        # Reject features whose role-specific state is not rebuilt on a flip.
-        if cfg.enable_pd_role_switch:
-            view = resolved_view(server_args)
-            unsupported = []
-            if view.ep_size > 1:
-                unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
-            if view.moe_a2a_backend != "none":
-                unsupported.append(
-                    f"MoE all-to-all (--moe-a2a-backend {view.moe_a2a_backend})"
-                )
-            if view.pp_size > 1:
-                unsupported.append(f"pipeline parallelism (--pp-size {view.pp_size})")
-            if (
-                attn_dp_enabled_of(view)
-                and view.enable_dp_attention_local_control_broadcast
-            ):
-                unsupported.append("DP attention local control broadcast")
-            if view.dcp_size > 1:
-                unsupported.append(
-                    f"decode context parallelism (--dcp-size {view.dcp_size})"
-                )
-            if view.speculative_algorithm is not None:
-                unsupported.append(
-                    "speculative decoding "
-                    f"(--speculative-algorithm {view.speculative_algorithm})"
-                )
-            if unsupported:
-                raise ValueError(
-                    "--enable-pd-role-switch does not rebuild role-specific "
-                    "state for the following features: "
-                    + ", ".join(unsupported)
-                    + ". Remove these options or drop --enable-pd-role-switch."
-                )
+
+def validate_pd_role_switch_config(server_args: ServerArgs) -> None:
+    """Check the resolved startup config for PD role switching."""
+    view = resolved_view(server_args)
+    if not view.enable_pd_role_switch or view.disaggregation_mode not in (
+        "prefill",
+        "decode",
+    ):
+        return
+
+    unsupported = []
+    uses_deepep = view.moe_a2a_backend == "deepep"
+    uses_megamoe = view.moe_a2a_backend == "megamoe"
+    if view.ep_size > 1 and not (uses_deepep or uses_megamoe):
+        unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
+    if view.moe_a2a_backend not in ("none", "deepep", "megamoe"):
+        unsupported.append(f"MoE all-to-all (--moe-a2a-backend {view.moe_a2a_backend})")
+    if uses_deepep or uses_megamoe:
+        backend_name = "DeepEP" if uses_deepep else "MegaMoE"
+        if view.device not in (None, "cuda"):
+            unsupported.append(f"{backend_name} role switching on non-CUDA devices")
+        if view.elastic_ep_backend is not None or view.ep_join_mode is not None:
+            unsupported.append("elastic expert parallelism")
+        if view.attn_cp_size > 1:
+            unsupported.append(f"attention context parallelism with {backend_name}")
+        if view.enable_two_batch_overlap or view.enable_single_batch_overlap:
+            unsupported.append(f"batch overlap with {backend_name}")
+    if uses_deepep and view.deepep_mode != "auto":
+        unsupported.append("DeepEP modes other than --deepep-mode auto")
+    if view.pp_size > 1:
+        unsupported.append(f"pipeline parallelism (--pp-size {view.pp_size})")
+    if attn_dp_enabled_of(view) and view.enable_dp_attention_local_control_broadcast:
+        unsupported.append("DP attention local control broadcast")
+    if view.dcp_size > 1:
+        unsupported.append(f"decode context parallelism (--dcp-size {view.dcp_size})")
+    if view.speculative_algorithm is not None:
+        unsupported.append(
+            "speculative decoding "
+            f"(--speculative-algorithm {view.speculative_algorithm})"
+        )
+    if unsupported:
+        raise ValueError(
+            "--enable-pd-role-switch does not rebuild role-specific "
+            "state for the following features: "
+            + ", ".join(unsupported)
+            + ". Remove these options or drop --enable-pd-role-switch."
+        )
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:

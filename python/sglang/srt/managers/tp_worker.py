@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -488,6 +488,35 @@ class TpModelWorker(BaseTpWorker):
         self.model_runner.ensure_decode_cuda_graphs(capture_bs)
         for mr in self.model_runner_list[1:]:
             mr.ensure_decode_cuda_graphs(capture_bs)
+
+    def needs_decode_cuda_graph_capture(self) -> bool:
+        from sglang.srt.model_executor.cuda_graph_config import (
+            decode_graph_backend_for_role_switch,
+        )
+
+        return (
+            not self.model_runner.decode_cuda_graph_captured
+            and decode_graph_backend_for_role_switch(
+                self.server_args, get_exec().graph.cuda_graph_config
+            )
+            is not None
+        )
+
+    def compute_decode_cuda_graph_capture_bs(
+        self, requested_bs: Sequence[int]
+    ) -> List[int]:
+        """Compute capture sizes using the decode runner's alignment and pool limits."""
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+            get_batch_sizes_to_capture,
+        )
+
+        runner = self.model_runner
+        return get_batch_sizes_to_capture(
+            runner,
+            runner.decode_num_tokens_per_req(),
+            gathered_buffer_required=any(runner.decode_graph_gather_requirements()),
+            capture_bs=requested_bs or None,
+        )[0]
 
     def get_decode_cuda_graph_bs(self) -> List[int]:
         """Decode bs captured as CUDA graphs (empty on a not-yet-flipped prefill,
