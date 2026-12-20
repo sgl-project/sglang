@@ -1564,6 +1564,39 @@ class TestDeepSeekV3Detector(unittest.TestCase):
             "<｜tool▁calls▁end｜>",
         )
 
+    def test_streaming_keeps_text_sharing_a_chunk_with_the_tool_calls(self):
+        """Text in the same multi-token chunk as the tool-calls start token
+        streams as content, as non-streaming returns it, instead of vanishing."""
+        tokens = [
+            "I'll check",
+            " the weather",
+            ".",
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n",
+            '```json\n{"city": "Paris"}\n```<｜tool▁call▁end｜>',
+            "<｜tool▁calls▁end｜>",
+        ]
+        for per_chunk in (1, 2, 3, 4):
+            with self.subTest(tokens_per_chunk=per_chunk):
+                parser = FunctionCallParser(self.tools, "deepseekv3")
+                content, calls = "", []
+                for i in range(0, len(tokens), per_chunk):
+                    text, items = parser.parse_stream_chunk(
+                        "".join(tokens[i : i + per_chunk])
+                    )
+                    content += text
+                    calls += items
+                text, items = parser.parse_stream_end()
+                content += text
+                calls += items
+
+                self.assertEqual(content, "I'll check the weather.")
+                self.assertEqual([c.name for c in calls if c.name], ["get_weather"])
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in calls)),
+                    {"city": "Paris"},
+                )
+
 
 def _check_structural_tags(case, named_tool, *, check_dsml=False):
     def check(thinking_mode, **kwargs):
