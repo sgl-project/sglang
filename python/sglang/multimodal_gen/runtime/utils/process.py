@@ -169,12 +169,16 @@ def kill_process_tree(
     include_parent: bool = True,
     skip_pid: int = None,
     wait_timeout: float | None = 10,
+    exit_code: int = 1,
 ):
     """Kill a process tree and wait for its resources to be released.
 
     SIGKILL is asynchronous. Waiting prevents a subsequent server test from
     racing the old process for ports or accelerator resources. Pass ``None``
-    only in a context where blocking is not acceptable.
+    only in a context where blocking is not acceptable. When
+    ``parent_pid == os.getpid()``, the current process is terminated via
+    SIGKILL, falling back to ``os._exit(exit_code)`` if SIGKILL is ignored
+    (e.g. as PID 1 in a container).
     """
     # Remove sigchld handler to avoid spammy logs.
     if threading.current_thread() is threading.main_thread():
@@ -204,7 +208,14 @@ def kill_process_tree(
         try:
             if parent_pid == os.getpid():
                 itself.kill()
-                sys.exit(0)
+                # PID 1 on Linux ignores SIGKILL sent to itself; fall back to
+                # os._exit(exit_code) so the process exits non-zero immediately
+                # even from signal handlers or background threads.
+                for stream in (sys.stdout, sys.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(Exception):
+                            stream.flush()
+                os._exit(exit_code)
 
             itself.kill()
 
