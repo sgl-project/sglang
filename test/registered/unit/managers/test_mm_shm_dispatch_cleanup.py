@@ -2223,14 +2223,26 @@ async def test_stream_closed_during_shm_write_skips_dispatch(reuse_rid):
 async def test_thread_start_failure_unlinks_orphaned_late_shm_write(num_segments):
     """When ThreadPoolExecutor.submit() queues a work item before raising on thread
     creation, the closed per-request gate skips/unlinks late writes cleanly."""
-    with _writer_ctx(fake_shm=True) as (manager, writer, created):
+    started, proceed = threading.Event(), threading.Event()
+
+    def on_create():
+        started.set()
+        assert proceed.wait(5)
+
+    with _writer_ctx(fake_shm=True, on_create=on_create) as (manager, writer, created):
         req = _request([torch.ones(16) for _ in range(num_segments)])
         orphaned = []
+
+        def record_and_unblock(fn, a, kw):
+            # Raising before the first worker claims its future would let
+            # cancel() take the write back, leaving nothing to orphan.
+            assert started.wait(5)
+            proceed.set()
+            orphaned.append((fn, a, kw))
+
         with (
             _fail_second_submit(
-                writer._executor,
-                "can't start new thread",
-                lambda fn, a, kw: orphaned.append((fn, a, kw)),
+                writer._executor, "can't start new thread", record_and_unblock
             ),
             pytest.raises(RuntimeError, match="can't start new thread"),
         ):
