@@ -141,5 +141,19 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_len, 2)
 
 
+    def test_stop_prefix_check_reuses_the_finish_checks_decode(self):
+        """The streamer's stop-prefix check after a step's finish check decodes no
+        tail a second time; a changed tail is decoded again."""
+        req = _make_req([60, 61], stop=["XY"])
+        calls = []
+        decode = req.tokenizer.decode
+        req.tokenizer.decode = lambda ids: calls.append(list(ids)) or decode(ids)
+        req.update_finish_state()
+        req.check_match_stop_str_prefix()
+        self.assertEqual(len(calls), 1)
+        req.output_ids.append(62)
+        req.check_match_stop_str_prefix()
+        self.assertEqual(len(calls), 2)
+
 if __name__ == "__main__":
     unittest.main()
