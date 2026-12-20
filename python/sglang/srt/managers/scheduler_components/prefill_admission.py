@@ -728,6 +728,17 @@ class PrefillAdder:
             )
             return
 
+        # Load-back has committed and updated last_node. Only the first
+        # admission of this request consumes a shared prefix for page metrics.
+        if (
+            isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.page_metrics_enabled
+            and not req.page_metrics_admitted
+        ):
+            req.page_metrics_admitted = True
+            if prefix_len > 0:
+                self.tree_cache.record_page_reuse(req.last_node, prefix_len)
+
         if prefix_len > 0:
             device_hit, host_hit, storage_hit = split_cached_prefix_by_tier(
                 prefix_len=prefix_len,
