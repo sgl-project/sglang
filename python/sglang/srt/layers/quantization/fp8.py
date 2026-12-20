@@ -254,18 +254,19 @@ def cast_e2m1fn_to_e4m3fn(
     x = x.view(bOut, fp8_block_size, bIn, fp8_block_size).transpose(1, 2)
     # bOut, bIn, 128*4
     scale = scale.float().view(bOut, fp8_block_size, bIn, -1).transpose(1, 2).flatten(2)
-    ## bOut, bIn, 1
-    scale_max_offset_bits = scale.amax(dim=-1, keepdim=True) / (2**MAX_OFFSET_BITS)
-    # bOut, bIn, 128*4
-    offset = scale / scale_max_offset_bits
+    # E8M0 starts at 2^-127. Clamp before dividing by 64 so the
+    # normalization divisor stays normal even for a zero tile.
+    block_max = scale.amax(dim=-1, keepdim=True).clamp_min(
+        2.0 ** (MAX_OFFSET_BITS - 127)
+    )
+    block_scale = block_max / (2**MAX_OFFSET_BITS)
+    offset = (scale / block_max) * (2**MAX_OFFSET_BITS)
     # bOut, bIn, 128, 128
     offset = offset.unflatten(-1, (fp8_block_size, -1)).repeat_interleave(
         fp4_block_size, dim=-1
     )
     x = (x * offset).transpose(1, 2).reshape(out_dim, in_dim)
-    return x.to(torch.float8_e4m3fn), scale_max_offset_bits.squeeze(-1).to(
-        torch.float8_e8m0fnu
-    )
+    return x.to(torch.float8_e4m3fn), block_scale.squeeze(-1).to(torch.float8_e8m0fnu)
 
 
 class Fp8Config(QuantizationConfig):
