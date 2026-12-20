@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 import unittest
+import warnings
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -255,6 +256,28 @@ class TestLaunchServerShutdown(unittest.TestCase):
         scheduler_client.assert_not_called()
         self.assertFalse(process.terminated)
         self.assertFalse(process.killed)
+
+    def test_legacy_launch_pool_disagg_server_import_is_deprecated_shim(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            from sglang.multimodal_gen.runtime.launch_server import (
+                launch_pool_disagg_server,
+            )
+
+        self.assertIs(launch_pool_disagg_server, ls.launch_pool_disagg_server)
+        self.assertTrue(
+            any(
+                issubclass(w.category, DeprecationWarning)
+                and "sglang.multimodal_gen.runtime.entrypoints.launch_server"
+                in str(w.message)
+                for w in caught
+            ),
+            f"Expected DeprecationWarning pointing to entrypoints.launch_server, got: {caught}",
+        )
+        with self.assertRaises(ImportError):
+            from sglang.multimodal_gen.runtime.launch_server import (  # noqa: F401
+                _nonexistent_symbol,
+            )
 
 
 if __name__ == "__main__":
