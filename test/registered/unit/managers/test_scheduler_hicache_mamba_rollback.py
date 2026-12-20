@@ -324,6 +324,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             sched.get_new_batch_prefill(sched.running_batch)
         sched.invariant_checker.check_admitted.assert_called_once_with([req])
         self.assertFalse(sched.prefill_admission_no_token)
+        self.adder.batch_is_full_after_rejection.assert_not_called()
         self.assertEqual(slots, [11, 12])
         self.assertEqual(req.kv.mamba_pool_idx.item(), 10)
         self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)

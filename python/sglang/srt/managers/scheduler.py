@@ -5743,8 +5743,8 @@ class Scheduler(
                         running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
-                        req
+                    running_batch.batch_is_full = (
+                        outcome.admitted or adder.batch_is_full_after_rejection(req)
                     )
                     if not outcome.admitted:
                         self.prefill_admission_no_token = True
