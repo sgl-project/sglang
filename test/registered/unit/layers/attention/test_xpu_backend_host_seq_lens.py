@@ -75,6 +75,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         backend = _Backend()
         backend.needs_cpu_seq_lens = False  # the XPU monokernel's setting
         backend.page_size = 64
+        backend.topk = 1
         backend.max_kv_len = width * 64 + 17  # the bound never exceeds the pool's rows
         backend.is_encoder_decoder = False
         backend.use_sliding_window_kv_pool = False
@@ -139,6 +140,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         backend = _Backend()
         self.assertTrue(backend.needs_cpu_seq_lens)  # the class default
         backend.page_size = 64
+        backend.topk = 1
         backend.is_encoder_decoder = False
         backend.use_sliding_window_kv_pool = False
         metadata = SimpleNamespace(
