@@ -49,7 +49,7 @@ _GRAPH_PIN_FIELDS = (
 # Version of foundry.integration.sglang.api this adapter calls: same major,
 # at least this minor.
 FOUNDRY_INTEGRATION_API_MAJOR = 2
-FOUNDRY_INTEGRATION_API_MIN_MINOR = 5
+FOUNDRY_INTEGRATION_API_MIN_MINOR = 6
 FOUNDRY_INSTALL_HINT = (
     'Install it with `pip install "sglang[foundry]"` (package foundry-core; see '
     "docs/advanced_features/cuda_graph_persistence)."
@@ -66,7 +66,9 @@ class FoundryAdapter:
     def pin_server_args(self, server_args: Any) -> None:
         pass
 
-    def validate_resolved_server_args(self, server_args: Any) -> None:
+    def validate_resolved_server_args(
+        self, server_args: Any, *, unpersisted: Optional[str] = None
+    ) -> None:
         pass
 
     # Process spawn.
@@ -100,6 +102,11 @@ class FoundryAdapter:
     def capture_one(self, *, shape_key: Any, forward_fn, pool: Any, stream: Any):
         """Returns ``(graph, output)`` for the backend to store;
         None: the backend captures the shape natively."""
+        return None
+
+    def capture_one_breakable(self, *, shape_key: Any, capture):
+        """Like capture_one; ``capture(segment_graph_factory=...)`` is the backend's
+        capture body, which LOAD does not call."""
         return None
 
     # End of the scheduler's init.
@@ -176,7 +183,13 @@ class _FoundryAdapterReal(FoundryAdapter):
                     flush=True,
                 )
 
-    def validate_resolved_server_args(self, server_args):
+    def validate_resolved_server_args(self, server_args, *, unpersisted=None):
+        if unpersisted is not None and self._unsupported is None:
+            # Foundry is active by now: decline as Foundry itself does at this step.
+            self._deactivate(
+                self._api.Unsupported("server args", f"{unpersisted} is not supported")
+            )
+            return
         self._guarded(self._api.validate_resolved_server_args, server_args=server_args)
 
     def configure_subprocess(self, server_args=None):
@@ -225,6 +238,11 @@ class _FoundryAdapterReal(FoundryAdapter):
             forward_fn=forward_fn,
             pool=pool,
             stream=stream,
+        )
+
+    def capture_one_breakable(self, *, shape_key, capture):
+        return self._guarded(
+            self._api.capture_one_breakable, shape_key=shape_key, capture=capture
         )
 
     def log_init_summary(self) -> None:

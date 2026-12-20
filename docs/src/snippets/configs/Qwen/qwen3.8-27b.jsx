@@ -402,7 +402,7 @@ export const config = {
 
   playgroundFeatures: {
     normalizeDeltas: (deltas, derived, base) =>
-      base.hw === "xeon" || base.hw === "arc_b" ? {} : deltas,
+      base.hw === "xeon" || base.hw === "arc_b" ? { parsers: deltas.parsers } : deltas,
 
     // No "Attention Parallelism" card: the page is single-GPU throughout,
     // and a TP knob would desync the ratio calculator (TP1-only geometry).
@@ -428,6 +428,7 @@ export const config = {
     // alias would survive toggles and double up). DSpark is the trained draft
     // model, a separate checkpoint.
     speculative: {
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off (greedy)" },
@@ -457,6 +458,7 @@ export const config = {
         // FlashInfer build whose prefill `plan` predates `uniform_q_len`
         // (<= 0.6.15.post1).
         id: "attnBackend", title: "Attention Backend",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--attention-backend"],
         options: [
           { id: "flashinfer", label: "FlashInfer (default)",
@@ -473,6 +475,7 @@ export const config = {
         // now pins fp8_e4m3, so this row is the opt-OUT: pick BFloat16 to undo
         // it on the BF16/FP8 checkpoints, which carry no fp8 KV calibration.
         id: "kvCacheDtype", title: "KV Cache Precision",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--kv-cache-dtype"],
         options: [
           { id: "auto", label: "Auto (checkpoint-declared)" },
@@ -485,6 +488,7 @@ export const config = {
         // biggest lever on the GDN state pool, which is what bounds concurrency
         // on small-VRAM cards.
         id: "mambaSsmDtype", title: "GDN State Precision",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--mamba-ssm-dtype"],
         options: [
           { id: "auto", label: "Auto (FP32)" },
@@ -496,6 +500,7 @@ export const config = {
         // S=1 slot, which is the cheapest way to buy concurrency on a 32GB card
         // when the traffic has no shared prefixes (offline batch, evals).
         id: "prefixCache", title: "Prefix Cache",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--disable-radix-cache"],
         options: [
           { id: "on",  label: "On" },
@@ -509,7 +514,7 @@ export const config = {
         // Changing S changes the balanced ratio — recompute it in the page's
         // calculator after picking a strategy here.
         id: "mambaRadix", title: "GDN Radix Cache Strategy",
-        showWhen: (b, v, d) => (((v && v.prefixCache) ?? (d && d.prefixCache)) !== "off"),
+        showWhen: (b, v, d) => b.hw !== "xeon" && b.hw !== "arc_b" && (((v && v.prefixCache) ?? (d && d.prefixCache)) !== "off"),
         stripPrefixes: ["--mamba-radix-cache-strategy"],
         options: [
           { id: "auto",  label: "Auto (extra_buffer, S=5)" },
@@ -916,7 +921,7 @@ export const config = {
       ],
     },
     // GB300 (SM103), single 288GB GPU. Base and plain-MTP arms measured
-    // 2026-08-14 on lmsysorg/sglang:dev @ c4271c3fe (attention resolves to
+    // 2026-08-14 on lmsysorg/sglang-nightly:dev @ c4271c3fe (attention resolves to
     // engine default — no pin, so cell and measurement see the same kernel).
     // Verified envelope: spec none|eagle at engine-default tier/state dtype.
     {
