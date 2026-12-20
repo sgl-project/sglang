@@ -3,80 +3,19 @@ Unit tests for sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.
 """
 
 import math
-import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
-# Loaded before the torch_npu mock below: importing transformers runs
-# accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
-import sglang.srt.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=4, suite="extra-a-test-npu")
 
-# The backend imports ragged_verify at module level, so load the REAL module
-# before the stub block below shadows its package parent.
-from sglang.srt.speculative.ragged_verify import RaggedVerifyMode  # noqa: F401
-
-for mod in (
-    "torch_npu",
-    "torch_npu.contrib",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.operators",
-    "sgl_kernel_npu.operators.attention",
-    "sgl_kernel_npu.operators.indexer",
-    "sgl_kernel_npu.operators.mem_cache",
-    "sgl_kernel_npu.attention",
-    "sgl_kernel_npu.attention.sinks_attention",
-    "sgl_kernel_npu.kvcacheio",
-    "sgl_kernel_npu.norm",
-    "sgl_kernel_npu.norm.add_rmsnorm_bias",
-    "sglang.srt.speculative",
-    "sglang.srt.speculative.decoupled_spec_io",
-    "sglang.srt.speculative.spec_info",
-    "sglang.srt.speculative.eagle_info",
-    "sglang.srt.speculative.base_spec_worker",
-):
-    # Keep a really-importable module (NPU hosts) untouched: replacing a real
-    # package with a MagicMock poisons sys.modules for the whole pytest
-    # process -- e.g. mha.py's later ``from sgl_kernel_npu.operators.data_move
-    # import ...`` would fail with "'...operators' is not a package". Stub only
-    # what is genuinely missing (pure-CPU hosts).
-    if mod in sys.modules:
-        continue
-    try:
-        __import__(mod)
-    except Exception:
-        sys.modules[mod] = MagicMock()
-
-# Stub deepseek_v2._is_hip to avoid importing the heavy model.
-_ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
-_ds2_stub._is_hip = False
-sys.modules.setdefault("sglang.srt.models.deepseek_v2", _ds2_stub)
-
-# Stub eagle_utils with a faithful per_step_draft_out_cache_loc.
-_eagle_stub = ModuleType("sglang.srt.speculative.eagle_utils")
-
-
-def _per_step_draft_out_cache_loc(out_cache_loc, batch_size, topk, num_steps):
-    expected = batch_size * topk * num_steps
-    assert out_cache_loc.shape[0] == expected, (
-        f"out_cache_loc.shape[0]={out_cache_loc.shape[0]} != "
-        f"batch_size * topk * num_steps = {batch_size}*{topk}*{num_steps}={expected}"
-    )
-    return (
-        out_cache_loc.view(batch_size, topk, num_steps)
-        .permute(2, 0, 1)
-        .reshape(num_steps, -1)
-    )
-
-
-_eagle_stub.per_step_draft_out_cache_loc = _per_step_draft_out_cache_loc
-sys.modules.setdefault("sglang.srt.speculative", ModuleType("sglang.srt.speculative"))
-sys.modules.setdefault("sglang.srt.speculative.eagle_utils", _eagle_stub)
+maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
@@ -89,6 +28,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     _sparse_attn_kv_quant_kwargs,
     _sparse_attn_ops,
     _walsh_hadamard_matrix,
+    prewarm_dsv4_aicpu,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     dsv4_state_payloads,
@@ -107,7 +47,7 @@ _BACKEND_INDEXER_OPS = (
 )
 
 
-class TestVerifyCompressPositions(unittest.TestCase):
+class TestVerifyCompressPositions(CustomTestCase):
     @staticmethod
     def _backend():
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
@@ -306,7 +246,7 @@ class TestVerifyCompressPositions(unittest.TestCase):
                 self.assertEqual(dst.tolist(), expected.tolist())
 
 
-class TestMultiStepDraftCompressedLocs(unittest.TestCase):
+class TestMultiStepDraftCompressedLocs(CustomTestCase):
     def test_draft_steps_skip_compressed_locs_but_preserve_full_and_swa(self):
         backend = DeepseekV4AscendMultiStepDraftBackend.__new__(
             DeepseekV4AscendMultiStepDraftBackend
@@ -337,7 +277,7 @@ class TestMultiStepDraftCompressedLocs(unittest.TestCase):
         self.assertEqual(step.out_c128_loc.dtype, bundle.out_c128_loc.dtype)
 
 
-class TestC4StateTransferLayout(unittest.TestCase):
+class TestC4StateTransferLayout(CustomTestCase):
     @staticmethod
     def _pool(stage_layers, c4_layers, c128_layers=(), ring_size=8):
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
@@ -543,7 +483,7 @@ class TestC4StateTransferLayout(unittest.TestCase):
                             )
 
 
-class TestC4IndexerInitialization(unittest.TestCase):
+class TestC4IndexerInitialization(CustomTestCase):
     @patch(
         "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35",
         return_value=True,
@@ -559,7 +499,7 @@ class TestC4IndexerInitialization(unittest.TestCase):
         self.assertEqual(indexer.compressor.li_kv_dtype, "float8")
 
 
-class TestWalshHadamardMatrix(unittest.TestCase):
+class TestWalshHadamardMatrix(CustomTestCase):
     def test_shape_n1(self):
         had = _walsh_hadamard_matrix(1, torch.float32, "cpu")
         self.assertEqual(had.shape, (1, 1))
@@ -625,7 +565,7 @@ class TestWalshHadamardMatrix(unittest.TestCase):
         )
 
 
-class TestApplyHadamard(unittest.TestCase):
+class TestApplyHadamard(CustomTestCase):
     def test_shape_preserved_2d(self):
         n = 4
         H = _walsh_hadamard_matrix(n, torch.float32, "cpu")
@@ -677,7 +617,7 @@ class TestApplyHadamard(unittest.TestCase):
         self.assertTrue(torch.equal(out, expected))
 
 
-class TestCompressorStateTableABI(unittest.TestCase):
+class TestCompressorStateTableABI(CustomTestCase):
     def test_graph_replay_refreshes_explicit_table_in_place(self):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend.req_to_token = torch.arange(32).view(2, 16)
@@ -709,7 +649,7 @@ class TestCompressorStateTableABI(unittest.TestCase):
         self.assertEqual(table.tolist(), [list(range(16, 25))])
 
 
-class TestArch35SparseAttentionDispatch(unittest.TestCase):
+class TestArch35SparseAttentionDispatch(CustomTestCase):
     _ARCH35_PATCH_TARGET = (
         "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35"
     )
@@ -733,10 +673,70 @@ class TestArch35SparseAttentionDispatch(unittest.TestCase):
         self.assertEqual(_sparse_attn_kv_quant_kwargs(), {})
 
 
-class TestSparseAttentionMetadata(unittest.TestCase):
+class TestSparseAttentionMetadata(CustomTestCase):
     _ARCH35_PATCH_TARGET = (
         "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35"
     )
+
+    def test_prewarm_initializes_all_metadata_and_preserves_live_state(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        previous_metadata = object()
+        backend.forward_metadata = previous_metadata
+        backend._dsv4_sliding_window_size = 128
+        backend._dsv4_q_head_num = 64
+        backend._dsv4_kv_head_num = 1
+        backend._dsv4_head_dim = 512
+        backend._dsv4_has_c4 = True
+        backend._dsv4_has_c128 = True
+        backend._dsv4_index_topk = 512
+        backend._build_li_quant_metadata = MagicMock()
+
+        def check_synchronized_metadata(device):
+            self.assertEqual(device, "cpu")
+            self.assertEqual(
+                set(backend.forward_metadata.kernel_metadata),
+                {"c1a_metadata", "c4a_metadata", "c128a_metadata", "li_quant_metadata"},
+            )
+
+        synchronize = MagicMock(side_effect=check_synchronized_metadata)
+        with (
+            patch(self._ARCH35_PATCH_TARGET, return_value=False),
+            patch(_BACKEND_NPU_OPS) as ops,
+            patch.object(
+                torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
+            ),
+        ):
+            prewarm_dsv4_aicpu(backend, "cpu")
+
+        calls = ops.sparse_flash_mla_metadata.call_args_list
+        self.assertEqual([call.kwargs["cmp_ratio"] for call in calls], [1, 4, 128])
+        for call in calls:
+            self.assertEqual(call.kwargs["batch_size"], 1)
+            self.assertEqual(call.kwargs["cu_seqlens_q_cpu"].tolist(), [0, 1])
+            self.assertEqual(call.kwargs["seqused_ori_kv_cpu"].tolist(), [1])
+        backend._build_li_quant_metadata.assert_called_once()
+        synchronize.assert_called_once_with("cpu")
+        self.assertIs(backend.forward_metadata, previous_metadata)
+
+    def test_prewarm_restores_live_state_on_failure(self):
+        for fail_during in ("build", "synchronize"):
+            with self.subTest(fail_during=fail_during):
+                previous_metadata = object()
+                build = MagicMock(return_value={})
+                synchronize = MagicMock()
+                failing_call = build if fail_during == "build" else synchronize
+                failing_call.side_effect = RuntimeError("prewarm failed")
+                backend = SimpleNamespace(
+                    forward_metadata=previous_metadata,
+                    _dsv4_sliding_window_size=128,
+                    _kernel_metadata_from_parts=build,
+                )
+                with patch.object(
+                    torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "prewarm failed"):
+                        prewarm_dsv4_aicpu(backend, "cpu")
+                self.assertIs(backend.forward_metadata, previous_metadata)
 
     def test_device_metadata_receives_sequence_lengths(self):
         cu_seqlens_q = torch.tensor([0, 2, 3], dtype=torch.int32)
@@ -837,7 +837,7 @@ class TestSparseAttentionMetadata(unittest.TestCase):
         self.assertNotIn("seqused_kv", kwargs)
 
 
-class TestGetKvIndices(unittest.TestCase):
+class TestGetKvIndices(CustomTestCase):
     _PATCH_TARGET = (
         "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.get_attn_backend"
     )
@@ -909,7 +909,7 @@ class TestGetKvIndices(unittest.TestCase):
         self.assertEqual(result.tolist(), expected.tolist())
 
 
-class TestStepOutCacheLoc(unittest.TestCase):
+class TestStepOutCacheLoc(CustomTestCase):
     def _make_backend(self, topk, speculative_num_steps):
         backend = object.__new__(DeepseekV4AscendMultiStepDraftBackend)
         backend.topk = topk
@@ -990,7 +990,7 @@ class TestStepOutCacheLoc(unittest.TestCase):
         self.assertIsInstance(result, torch.Tensor)
 
 
-class TestCompressorEpilogEmptyWrite(unittest.TestCase):
+class TestCompressorEpilogEmptyWrite(CustomTestCase):
     def setUp(self):
         probe = patch(
             "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35",
@@ -1066,7 +1066,7 @@ class TestCompressorEpilogEmptyWrite(unittest.TestCase):
         quant_cache.assert_not_called()
 
 
-class TestMirrorlessReplayWidthHint(unittest.TestCase):
+class TestMirrorlessReplayWidthHint(CustomTestCase):
     """max_seq_len_host bounds the mirrorless replay-prep copy widths."""
 
     _PAGE = 128

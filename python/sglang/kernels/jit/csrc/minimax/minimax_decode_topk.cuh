@@ -590,7 +590,19 @@ inline uint32_t topk_bucket_for(int max_seqblock) {
 // ascending), [k_eff:topk) = -1. Ascending order is a hard requirement of the
 // MSA fmha_sm100 consumer (kv_block_indexes must be strictly ascending; its
 // sorted-order early-exit otherwise mis-masks the partial last block).
-template <typename SeqLenT, bool kUsePDL, typename TopKTrait, uint32_t kMaxBlocks = TopKTrait::kMaxNumBlocks>
+//
+// kEarlyRelease (block-id output only): a trivial row reads no score, so it emits
+// its identity list and exits before waiting on the score producer; a selecting
+// CTA triggers its programmatic dependents right after that wait, so a PDL-launched
+// consumer starts its producer-independent prologue while the selection runs (its
+// griddepcontrol.wait still waits for this whole grid). Requires that seq_lens is
+// not written by the score producer.
+template <
+    typename SeqLenT,
+    bool kUsePDL,
+    typename TopKTrait,
+    uint32_t kMaxBlocks = TopKTrait::kMaxNumBlocks,
+    bool kEarlyRelease = false>
 __global__ void minimax_decode_topk_block_kernel(
     const float* __restrict__ score,
     const SeqLenT* __restrict__ seq_lens,
@@ -611,12 +623,16 @@ __global__ void minimax_decode_topk_block_kernel(
   // Never scan past the materialized score columns.
   const int num_blocks = num_blocks_raw < max_seqblock ? num_blocks_raw : max_seqblock;
   int32_t* __restrict__ out = topk_idx + (static_cast<int64_t>(h) * batch + b) * topk;
-  device::PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kEarlyRelease) device::PDLWaitPrimary<kUsePDL>();
 
   if (num_blocks <= topk) {  // trivial: identity, -1 padded
     for (int i = tx; i < topk; i += TopKTrait::kCTASize)
       out[i] = (i < num_blocks) ? i : -1;
     return;
+  }
+  if constexpr (kEarlyRelease) {
+    device::PDLWaitPrimary<kUsePDL>();
+    device::PDLTriggerSecondary<kUsePDL>();
   }
 
   const float* __restrict__ row = score + (static_cast<int64_t>(h) * batch + b) * max_seqblock;
@@ -774,7 +790,7 @@ __global__ void minimax_decode_topk_page_table_kernel(
 // -------------------------------------------------------------------------
 // Launchers
 // -------------------------------------------------------------------------
-template <typename SeqLenT, bool kUsePDL>
+template <typename SeqLenT, bool kUsePDL, bool kEarlyRelease = false>
 void minimax_decode_topk(
     tvm::ffi::TensorView score,     // [H, B, S] fp32
     tvm::ffi::TensorView seq_lens,  // [B] int32/int64
@@ -825,7 +841,12 @@ void minimax_decode_topk(
   if (max_seqblock > 1024) {
     LaunchKernel(grid, TopKTraitWide::kCTASize, device, 0)
         .enable_pdl(kUsePDL)(
-            minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTraitWide>,
+            minimax_decode_topk_block_kernel<
+                SeqLenT,
+                kUsePDL,
+                TopKTraitWide,
+                TopKTraitWide::kMaxNumBlocks,
+                kEarlyRelease>,
             static_cast<const float*>(score.data_ptr()),
             static_cast<const SeqLenT*>(seq_lens.data_ptr()),
             static_cast<int32_t*>(topk_idx.data_ptr()),
@@ -851,17 +872,24 @@ void minimax_decode_topk(
             topk_i);
   };
 #ifdef USE_ROCM
-  launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait>);
+  launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks, kEarlyRelease>);
 #else
   switch (topk_bucket_for(max_seqblock)) {
     case TopKTrait::kMinNumBlocksBucket:
-      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMinNumBlocksBucket>);
+      launch(
+          minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMinNumBlocksBucket, kEarlyRelease>);
       break;
     case 2 * TopKTrait::kMinNumBlocksBucket:
-      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, 2 * TopKTrait::kMinNumBlocksBucket>);
+      launch(
+          minimax_decode_topk_block_kernel<
+              SeqLenT,
+              kUsePDL,
+              TopKTrait,
+              2 * TopKTrait::kMinNumBlocksBucket,
+              kEarlyRelease>);
       break;
     default:
-      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks>);
+      launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks, kEarlyRelease>);
       break;
   }
 #endif

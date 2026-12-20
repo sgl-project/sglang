@@ -19,7 +19,13 @@ _ZW_TAG = "ZW"
 @lru_cache(maxsize=1)
 def is_sail_available() -> bool:
     """Return True when the local device is a T-HEAD SAIL (device name holds "ZW")."""
-    return bool(torch.cuda.is_available() and _ZW_TAG in torch.cuda.get_device_name())
+    # A HIP build can answer availability without a context. Asking for its
+    # device name here would initialize GPU 0 in every importing process.
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and _ZW_TAG in torch.cuda.get_device_name()
+    )
 
 
 class SailDeviceMixin(CudaDeviceMixin):
@@ -39,4 +45,5 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
         graph_capture=True,
         piecewise_graph=True,
         supports_pynccl=True,
+        supports_flashinfer=True,
     )

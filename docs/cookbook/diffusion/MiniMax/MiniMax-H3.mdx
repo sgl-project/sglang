@@ -3,13 +3,16 @@ title: MiniMax-H3
 description: Run native MiniMax-H3 video-and-audio generation with SGLang Diffusion.
 metatags:
     description: "Serve MiniMax-H3 with SGLang Diffusion for text-to-video-and-audio, first/last-frame conditioning, video-to-video, and multimodal reference conditioning."
+modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["T2VA / FL2VA / Ref2VA", "multimodal references", "4–15 seconds", "768p"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>T2VA / FL2VA / Ref2VA</span><span>multimodal references</span><span>4–15 seconds</span><span>768p</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/MiniMaxAI/minimax-h3.jsx";
-
-<DiffusionModelTags tags={["video + audio", "T2VA / FL2VA / Ref2VA", "multimodal references", "4–15 seconds", "768p"]} />
 
 ## 1. Quick start
 
@@ -268,6 +271,8 @@ SGLang's JIT-compiled ConvRot ops instead (built once per machine on first use).
 sglang generate \
   --model-path MiniMaxAI/MiniMax-H3 \
   --model-variant fl2va \
+  --task t2va \
+  --target '{"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 4}' \
   --quantization convrot_int8 \
   --attention-backend fa \
   --performance-mode memory \
@@ -279,8 +284,11 @@ sglang generate \
   --save-output
 ```
 
-The same flags work on `sglang serve`. Drop `--quantization` for the BF16
-baseline; everything else stays identical. GPU peak stays about 18 GB
+`--task`, `--target` and `--conditions` take the same values as the fields of
+the [video request](#4-generate-video-and-audio); this target is the 1344×768,
+107-frame workload in the benchmarks. The other flags work on `sglang serve`,
+where each request carries its own task and target. Drop `--quantization` for
+the BF16 baseline; everything else stays identical. GPU peak stays about 18 GB
 either way because streaming offload is set by the offload buffers and VAE
 decode, not the weight dtype.
 
@@ -1595,6 +1603,8 @@ externally pre-quantized INT8 checkpoint here.
 sglang generate \
   --model-path MiniMaxAI/MiniMax-H3 \
   --model-variant fl2va \
+  --task t2va \
+  --target '{"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 4}' \
   --quantization convrot_int8 \
   --attention-backend fa \
   --performance-mode memory \
@@ -2508,7 +2518,7 @@ For a measured lower-count AMD deployment, set both `--num-gpus` and
 BF16 SDPA at cosine similarity `0.9999991655` on MI355X and `0.9999991059` on
 MI300X.
 
-## 10. Run in ComfyUI
+## 12. Run in ComfyUI
 
 import { ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx';
 

@@ -47,6 +47,9 @@ from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tr
 
 HOST = "127.0.0.1"
 _LOG_DIR = Path(os.environ.get("SGLANG_TEST_LOG_DIR", "/tmp"))
+if artifact_dir := os.environ.get("SGLANG_DIFFUSION_ARTIFACT_DIR"):
+    _LOG_DIR = Path(artifact_dir) / "disagg"
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Env knob: bump if a cold HF download is needed on a fresh CI runner.
 _STARTUP_TIMEOUT_S = float(os.environ.get("SGLANG_DISAGG_STARTUP_TIMEOUT", "600"))
@@ -188,14 +191,20 @@ class DisaggCluster:
 
     # -- internals -----------------------------------------------------------
 
-    def _start_proc(self, cmd: list[str], log_path: Path) -> subprocess.Popen:
+    def _start_proc(
+        self,
+        cmd: list[str],
+        log_path: Path,
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.Popen:
         fh = open(log_path, "w")
         proc = subprocess.Popen(
             cmd,
             stdout=fh,
             stderr=subprocess.STDOUT,
             preexec_fn=os.setsid,
-            env=os.environ.copy(),
+            env={**os.environ, **(env_overrides or {})},
         )
         self._procs.append(proc)
         self._fhs.append(fh)
@@ -809,6 +818,12 @@ class TestStageEncoderPools(CustomTestCase):
                             str(find_free_port(HOST)),
                         ],
                         log,
+                        # Compare two uncached VAE encodes bit-for-bit on ROCm.
+                        env_overrides=(
+                            {"MIOPEN_DEBUG_CONVOLUTION_DETERMINISTIC": "1"}
+                            if torch.version.hip and role == "image"
+                            else None
+                        ),
                     )
                     self.assertTrue(
                         _wait_for_log(
