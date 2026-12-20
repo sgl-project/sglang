@@ -409,30 +409,13 @@ class TestSubclassSeams(CustomTestCase):
         r.__dict__.update(attrs)
         return r
 
-    def test_private_and_staged_slots_follow_the_early_verify_metadata(self):
-        from sglang.srt.model_executor.runner.early_verify_metadata import STAGED_SLOTS
-
-        fb = SimpleNamespace()
-        taken = []
-
-        def take(forward_batch, **kwargs):
-            taken.append((forward_batch, kwargs))
-            return wants
-
-        for wants in (False, True):
-            r = self._runner(
-                _wants_early_verify_metadata=lambda: wants,
-                _take_early_verify_metadata=take,
-            )
-            slots = STAGED_SLOTS if wants else frozenset()
-            self.assertEqual(r._private_input_slots(), slots)
-            staged = r._take_staged_inputs(
-                fb, raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
-            )
-            self.assertEqual(staged, slots)
-        self.assertEqual(
-            taken[0], (fb, dict(raw_bs=2, bs=4, is_ragged=False, key=("k",)))
+    def test_the_base_runner_keeps_no_private_or_staged_slots(self):
+        r = self._runner()
+        self.assertEqual(r._private_input_slots(), frozenset())
+        staged = r._take_staged_inputs(
+            SimpleNamespace(), raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
         )
+        self.assertEqual(staged, frozenset())
 
     def test_capture_metadata_and_tail_hooks(self):
         calls = []
@@ -473,6 +456,46 @@ class TestInstalledRunnerClass(CustomTestCase):
             )
         runner.decode_graph_runner_cls = Installed
         self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
+
+
+class TestMetadataGluePrecapture(CustomTestCase):
+    def test_warmup_runs_without_the_moved_early_variant_helper(self):
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        mode = mod.ForwardMode.TARGET_VERIFY
+        glue = mock.Mock(spec=mod.MetadataGlueGraph, disabled=False, NUM_WARMUP=2)
+        glue.is_captured.return_value = False
+        fields = dict(
+            _metadata_glue=glue,
+            enable_two_batch_overlap=False,
+            model_runner=SimpleNamespace(lora_manager=None),
+            ragged_verify_mode=False,
+            buffers=object(),
+            seq_len_fill_value=1,
+            capture_forward_mode=mode,
+            is_encoder_decoder=False,
+            _verify_checkpoint_ids=None,
+            _global_num_tokens_for_graph=mock.Mock(return_value=None),
+            _glue_draft_inputs=mock.Mock(),
+            device_module=mock.Mock(),
+        )
+        for name, value in fields.items():
+            setattr(runner, name, value)
+        backend = object()
+        fb_view = SimpleNamespace(mamba_track_indices=None)
+        with mock.patch.object(mod, "build_replay_fb_view", return_value=fb_view):
+            runner._precapture_metadata_glue(
+                attn_backend=backend,
+                forward_batch=SimpleNamespace(forward_mode=mode),
+                bs=2,
+                num_tokens=4,
+                attention_variant=None,
+            )
+        key = (2, str(mode), str(mode))
+        self.assertEqual(
+            glue.run.call_args_list, [mock.call(backend, fb_view, key)] * 3
+        )
+        runner._glue_draft_inputs.assert_called_once_with(fb_view, 4)
+        self.assertEqual(runner.device_module.synchronize.call_count, 2)
 
 
 if __name__ == "__main__":

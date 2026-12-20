@@ -2,8 +2,10 @@ import asyncio
 import logging
 import re
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, List, Optional, Union
 
 import numpy as np
@@ -51,6 +53,8 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     MAX_PIXELS,
     MIN_PIXELS,
     _get_processor_video_config,
+    is_qwen4_vl_processor,
+    normalize_qwen_chat_messages,
     preprocess_video_sync,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -208,10 +212,27 @@ async def preprocess_video(
     vr,
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
+    retry_on_cpu_after_gpu_oom: bool = False,
 ):
     return preprocess_video_sync(
-        vr, image_factor=image_factor, video_config=video_config
+        vr,
+        image_factor=image_factor,
+        video_config=video_config,
+        retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
     )
+
+
+def preprocess_videos_sync(
+    videos, video_config: dict, retry_on_cpu_after_gpu_oom: bool
+):
+    return [
+        preprocess_video_sync(
+            video,
+            video_config=video_config,
+            retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
+        )
+        for video in videos
+    ]
 
 
 # Compatible with Qwen-VL & Qwen-Omni Series
@@ -277,6 +298,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         ):
             self._processor = with_exact_gpu_image_preprocess(_processor)
 
+        # Qwen4VLProcessor expands the media placeholders of the ids it is given.
+        self._hf_processor_takes_input_ids = is_qwen4_vl_processor(_processor)
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
         self.IM_TOKEN_ID = hf_config.image_token_id
@@ -304,6 +327,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+        self._init_media_decode_slots()
+
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
 
     @property
     def spatial_merge_size(self):
@@ -1051,6 +1078,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions = mrope_positions.squeeze(1)
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
+    async def _preprocess_videos(self, videos):
+        """Sample and resize a request's videos in one job, so none waits holding frames."""
+        return await self.video_preprocess_executor.run_to_completion(
+            partial(
+                preprocess_videos_sync,
+                videos,
+                self.video_config,
+                self.retry_on_cpu_after_gpu_oom,
+            ),
+        )
+
     async def _process_mm_data_uncached(
         self,
         image_data: List[Union[str, bytes]],
@@ -1071,48 +1109,60 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
         video_metadata = None
-        if base_output.videos and not isinstance(base_output.videos[0], dict):
-            videos_processed = [
-                await preprocess_video(video, video_config=self.video_config)
-                for video in base_output.videos
-            ]
-            base_output.videos, video_metadata = map(list, zip(*videos_processed))
-
-        preprocess_time = time.perf_counter()
-
-        processor_kwargs = {}
-        add_special_tokens = (
-            request_obj.embedding_add_special_tokens
-            if isinstance(request_obj, EmbeddingReqInput)
-            else None
+        # a precomputed video is already a processor output; the rest still decode
+        decodes_videos = any(
+            not isinstance(video, dict) for video in base_output.videos or ()
         )
-        if add_special_tokens is not None:
-            processor_kwargs["add_special_tokens"] = add_special_tokens
-        processor_video_config = _get_processor_video_config(
-            self.video_config, video_metadata
-        )
-        if processor_video_config is not None:
-            processor_kwargs["processor_video_config"] = processor_video_config
-
-        # NOTE: for qwen3-vl, video_meta need to be passed in, since do_sample_frames is already done in preprocess_video
-        if self.hf_config.model_type in (
-            "qwen3_vl",
-            "qwen3_vl_moe",
-            "qwen3_5",
-            "qwen3_5_moe",
-            "qwen4_exp",
-            "intern_s2_preview",
-            "interns2_mobius",
-            "cosmos3_omni",
+        async with (
+            self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
         ):
-            processor_kwargs.update(
-                video_metadata=video_metadata,
-                do_sample_frames=False,
-            )
+            if decodes_videos:
+                videos_processed = await self._preprocess_videos(base_output.videos)
+                base_output.videos, video_metadata = map(list, zip(*videos_processed))
+                del videos_processed
 
-        mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
-            base_output, self.mm_tokens, **processor_kwargs
-        )
+            preprocess_time = time.perf_counter()
+
+            processor_kwargs = {}
+            add_special_tokens = (
+                request_obj.embedding_add_special_tokens
+                if isinstance(request_obj, EmbeddingReqInput)
+                else None
+            )
+            if add_special_tokens is not None:
+                processor_kwargs["add_special_tokens"] = add_special_tokens
+            processor_video_config = _get_processor_video_config(
+                self.video_config, video_metadata
+            )
+            if processor_video_config is not None:
+                processor_kwargs["processor_video_config"] = processor_video_config
+
+            # NOTE: for qwen3-vl, video_meta need to be passed in, since do_sample_frames is already done in preprocess_video
+            if self.hf_config.model_type in (
+                "qwen3_vl",
+                "qwen3_vl_moe",
+                "qwen3_5",
+                "qwen3_5_moe",
+                "qwen4_exp",
+                "intern_s2_preview",
+                "interns2_mobius",
+                "cosmos3_omni",
+            ):
+                processor_kwargs.update(
+                    video_metadata=video_metadata,
+                    do_sample_frames=False,
+                )
+
+            if self._hf_processor_takes_input_ids and isinstance(
+                base_output.input_ids, list
+            ):
+                # Re-encoding the decoded prompt would turn control-token text in the
+                # messages into control ids; the processor prefers ids over the text.
+                processor_kwargs["input_ids"] = base_output.input_ids
+
+            mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
+                base_output, self.mm_tokens, **processor_kwargs
+            )
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
 
