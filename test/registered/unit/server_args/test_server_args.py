@@ -2626,6 +2626,53 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
             self._validate_hisparse_with_spec("NGRAM")
 
 
+class TestFa3Fp8Fallback(CustomTestCase):
+    def _resolve(self, base, prefill, decode, dtype="fp8_e5m2"):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        args = ServerArgs(
+            model_path="dummy",
+            attention_backend=base,
+            prefill_attention_backend=prefill,
+            decode_attention_backend=decode,
+            kv_cache_dtype=dtype,
+        )
+        args._model_config = MagicMock()
+        handle_attention_backend_compatibility(args)
+        view = resolved_view(args)
+        return (
+            view.attention_backend,
+            view.prefill_attention_backend,
+            view.decode_attention_backend,
+        )
+
+    def test_split_fallback_preserves_other_backend(self):
+        self.assertEqual(
+            self._resolve("flashinfer", "fa3", "triton"),
+            ("flashinfer", "triton", "triton"),
+        )
+        self.assertEqual(
+            self._resolve("triton", "flashinfer", "fa3"),
+            ("triton", "flashinfer", "triton"),
+        )
+        self.assertEqual(
+            self._resolve("flashinfer", "fa3", None),
+            ("flashinfer", "triton", None),
+        )
+
+    def test_fallback_covers_base_and_explicit_phases(self):
+        self.assertEqual(self._resolve("fa3", None, None), ("triton", None, None))
+        self.assertEqual(
+            self._resolve("triton", "fa3", "fa3"), ("triton", "triton", "triton")
+        )
+
+    def test_fp8_e4m3_keeps_fa3(self):
+        self.assertEqual(
+            self._resolve("fa3", "fa3", "triton", dtype="fp8_e4m3"),
+            ("fa3", "fa3", "triton"),
+        )
+
+
 class TestFa4PageSizeAutoForce(CustomTestCase):
     """FA4 requires page_size 128 for non-MLA models on SM100. The auto-force
     must trigger for `--attention-backend fa4` (combined) too, not only for the

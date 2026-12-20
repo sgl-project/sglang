@@ -1642,13 +1642,23 @@ def _cutedsl_prefill_backend_fill(view: Any) -> dict:
 
 @register_post_process
 def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
-    if view.attention_backend == "fa3" and view.kv_cache_dtype == "fp8_e5m2":
+    if view.kv_cache_dtype != "fp8_e5m2":
+        return {}
+
+    # Split backends take precedence over the base. Leave unset phases inherited.
+    fields = (
+        "attention_backend",
+        "prefill_attention_backend",
+        "decode_attention_backend",
+    )
+    declared = {field: "triton" for field in fields if getattr(view, field) == "fa3"}
+    if declared:
         logger.warning(
-            "FlashAttention3 only supports fp8_e4m3 if using FP8; "
-            "Setting attention backend to triton."
+            "FlashAttention3 only supports fp8_e4m3 if using FP8. "
+            "Setting %s to triton.",
+            ", ".join(declared),
         )
-        return {"attention_backend": "triton"}
-    return {}
+    return declared
 
 
 @register_post_process
