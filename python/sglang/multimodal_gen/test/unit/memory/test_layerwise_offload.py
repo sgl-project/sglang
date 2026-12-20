@@ -1734,6 +1734,32 @@ def test_runtime_pinning_respects_disabled_pin_cpu_memory(monkeypatch):
     assert budget.committed_bytes == 0
 
 
+def _one_layer_component(monkeypatch, budget, *, pinned):
+    module = _ResidentComponent(1)
+    module.layerwise_offload_managers = [
+        _pin_tier_manager(monkeypatch, module, budget=budget, pin_during_init=pinned)
+    ]
+    return module
+
+
+@pytest.mark.parametrize("to_cpu", [False, True])
+def test_removing_layerwise_offload_gives_the_pin_allowance_back(monkeypatch, to_cpu):
+    """Teardown returns the HostPin allowance, not just the host stores.
+
+    A placement configured during apply owns pins that the cross-component
+    release pass never saw, so rolling it back is the only thing that can
+    return them. Dropping the host stores without crediting the ledger leaves
+    the bytes spent for the life of the worker.
+    """
+    budget = host_memory_budget.HostPinBudget(available_bytes=1 << 20, reserve_bytes=0)
+    module = _one_layer_component(monkeypatch, budget, pinned=True)
+    assert budget.committed_bytes > 0
+
+    module.remove_layerwise_offload(to_cpu=to_cpu)
+
+    assert budget.committed_bytes == 0
+
+
 def test_pin_during_initialization_false_leaves_every_layer_pageable(monkeypatch):
     budget = host_memory_budget.HostPinBudget(available_bytes=1 << 20, reserve_bytes=0)
     manager = _pin_tier_manager(
@@ -2525,6 +2551,16 @@ def test_enable_offload_rearms_after_disable(monkeypatch):
     assert torch.equal(model.blocks[2].weight.data, original)
 
 
+def test_enable_offload_on_an_armed_model_keeps_one_set_of_hooks(monkeypatch):
+    model = _configure_mixin_model(monkeypatch)
+    (manager,) = model.layerwise_offload_managers
+    hooks = list(manager._forward_hooks)
+
+    model.enable_offload()
+
+    assert manager._forward_hooks == hooks
+
+
 # ---------------------------------------------------------------------------
 # --dit-layerwise-residency-policy: which layers stay resident.
 #
@@ -2884,6 +2920,65 @@ def test_weights_are_copied_when_they_fit(tmp_path, monkeypatch):
     manager = _mapped_manager(tmp_path, monkeypatch, available_gib=64)
     assert not manager._mapped_cpu_weights[0], "a copy was affordable"
     assert manager._consolidated_cpu_weights[0]
+
+
+def test_an_update_writes_in_place_only_into_a_copied_weight(tmp_path, monkeypatch):
+    if not pathlib.Path("/proc/self/maps").exists():
+        pytest.skip("needs /proc to tell a mapping from anonymous memory")
+    copied = _mapped_manager(tmp_path, monkeypatch, available_gib=64)
+    assert copied.cpu_weight_is_writable("blocks.0.weight")
+    assert not copied.cpu_weight_is_writable("blocks.0.missing")
+    (tmp_path / "mapped").mkdir()
+    mapped = _mapped_manager(
+        tmp_path / "mapped", monkeypatch, available_gib=0.001, pin_budget_bytes=0
+    )
+    assert not mapped.cpu_weight_is_writable("blocks.0.weight")
+
+
+def test_an_update_never_writes_into_a_tensor_it_was_handed(tmp_path, monkeypatch):
+    # GB10 reads a checkpoint through a read-only mapping, which a write faults
+    if not pathlib.Path("/proc/self/maps").exists():
+        pytest.skip("needs /proc to tell a mapping from anonymous memory")
+    from safetensors.torch import save_file
+
+    from sglang.multimodal_gen.runtime.loader.readonly_safetensors import (
+        load_safetensors_readonly,
+    )
+
+    manager = _mapped_manager(
+        tmp_path, monkeypatch, available_gib=0.001, pin_budget_bytes=0
+    )
+    name = "blocks.0.weight"
+
+    def checkpoint(value: float) -> torch.Tensor:
+        path = tmp_path / f"{value}.safetensors"
+        save_file({name: torch.full((8, 8), value)}, str(path))
+        return load_safetensors_readonly(str(path))[name]
+
+    def update(tensor: torch.Tensor) -> torch.Tensor:
+        assert manager.update_cpu_weights({name: tensor}) == {name}
+        return manager.get_cpu_weight(name)
+
+    first = checkpoint(1.0)
+    assert update(first).data_ptr() == first.data_ptr()
+    assert not manager.cpu_weight_is_writable(name)
+    # a caller's tensor, then a device one, replace the mapping
+    anonymous = torch.full((8, 8), 2.0)
+    assert update(anonymous).data_ptr() == anonymous.data_ptr()
+    assert not manager.cpu_weight_is_writable(name)
+    if torch.cuda.is_available():
+        own = update(torch.full((8, 8), 3.0, device="cuda"))
+        assert manager.cpu_weight_is_writable(name)
+        assert update(torch.full((8, 8), 4.0, device="cuda")) is own
+        own.fill_(5.0)
+        assert update(own) is own and manager.cpu_weight_is_writable(name)
+    second = checkpoint(6.0)
+    assert update(second).data_ptr() == second.data_ptr()
+    assert not manager.cpu_weight_is_writable(name)
+    assert torch.equal(update(torch.full((8, 8), 7.0)), torch.full((8, 8), 7.0))
+    assert torch.equal(first, torch.full((8, 8), 1.0))
+    assert torch.equal(anonymous, torch.full((8, 8), 2.0))
+    assert torch.equal(second, torch.full((8, 8), 6.0))
 
 
 class _SplitQKVBlock(torch.nn.Module):
