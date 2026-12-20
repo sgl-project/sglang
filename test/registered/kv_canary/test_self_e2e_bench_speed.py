@@ -9,11 +9,10 @@ from pathlib import Path
 from typing import ClassVar, Optional
 
 from sglang.benchmark.server_batch import (
-    BenchOneCaseResult,
     ServerBatchArgs,
+    ServerBatchResult,
     run_benchmark_internal,
 )
-from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
@@ -96,7 +95,7 @@ def _run_one_canary_setting(
     profile_steps: int = _PROFILE_STEPS,
     num_runs: int = 1,
     skip_warmup: bool = False,
-) -> list[BenchOneCaseResult]:
+) -> list[ServerBatchResult]:
     server_args = _make_server_args(
         canary_on=canary_on, disable_cuda_graph=disable_cuda_graph
     )
@@ -119,7 +118,6 @@ def _run_one_canary_setting(
     results, _server_info = run_benchmark_internal(
         server_args=server_args,
         bench_args=bench_args,
-        launch_server_func=launch_server,
     )
     if not results:
         # run_benchmark_internal returns no rows when the bench was skipped

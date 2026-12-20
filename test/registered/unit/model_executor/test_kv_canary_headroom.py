@@ -55,11 +55,10 @@ class TestCanaryHeadroom(CustomTestCase):
             gpu_id=0,
             pre_model_load_memory=32,
             mem_fraction_static=0.875,
-            # An explicit fraction keeps the fraction-based headroom these
-            # canary tests are written against.
-            server_args=SimpleNamespace(_raw_input={"mem_fraction_static": 0.875}),
-            post_capture_transient_bytes=0,
+            # 2 GiB measured plus the 2 GiB fixed margin: the 4 GiB these tests assume.
+            post_capture_transient_bytes=2 * _GIB,
             post_capture_unreplayable_shapes=[],
+            model=SimpleNamespace(modules=lambda: ()),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),
@@ -100,7 +99,11 @@ class TestCanaryHeadroom(CustomTestCase):
             resize = kv_pool_runtime.compute_post_capture_kv_resize(
                 runner,
                 draft_runners=tuple(
-                    SimpleNamespace(canary_manager=m, token_to_kv_pool=p)
+                    SimpleNamespace(
+                        canary_manager=m,
+                        token_to_kv_pool=p,
+                        kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
+                    )
                     for m, p in zip(drafts, draft_pools)
                 ),
             )

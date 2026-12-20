@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
@@ -22,6 +22,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
+    _normalize_component_type,
     checkpoint_component_sizes,
     dit_parameter_count,
 )
@@ -123,6 +124,34 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
     return "residency planner not available"
 
 
+def fixed_loading_residency_components(
+    server_args: ServerArgs, component_names: Iterable[str]
+) -> set[str]:
+    """Components whose loading path pins their residency, so auto placement skips them.
+
+    Quantized or direct-GPU-loaded DiTs, and LTX-2 two-stage ``original`` mode
+    (which swaps the stage LoRA on an offloaded DiT), stay as loaded; unrelated
+    encoders and VAEs are still calibrated.
+    """
+    fixed = set(server_args.component_quantizations)
+    nunchaku = server_args.nunchaku_config
+    fixed_dit_loading = (
+        server_args.quantization is not None
+        or server_args.direct_gpu_weight_loading
+        or server_args.ltx2_two_stage_device_mode == "original"
+        or (
+            nunchaku is not None
+            and (
+                not isinstance(nunchaku, NunchakuSVDQuantArgs)
+                or nunchaku.enable_svdquant
+            )
+        )
+    )
+    if fixed_dit_loading:
+        fixed.update(name for name in component_names if is_dit_component_name(name))
+    return fixed
+
+
 PERFORMANCE_MODES = ("manual", "auto", "speed", "memory")
 
 DEFAULT_LAYERWISE_COMPONENT_ARG_NAMES = (
@@ -180,6 +209,43 @@ class ServerArgsAutoTuner:
 
     def _deployment_config(self) -> ModelDeploymentConfig:
         return self.server_args.pipeline_config.get_model_deployment_config()
+
+    def _checkpoint_subfolder(self) -> str | None:
+        """The partition the pipeline will load, by the pipeline's own rule."""
+        from sglang.multimodal_gen.registry import (
+            get_non_diffusers_pipeline_name,
+            get_pipeline_class,
+        )
+
+        args = self.server_args
+        # as build_pipeline picks it; a pipeline named by model_index.json, or the
+        # diffusers fallback, finds that index at model_subfolder
+        name = args.pipeline_class_name or get_non_diffusers_pipeline_name(
+            args.model_path
+        )
+        pipeline_cls = (
+            get_pipeline_class(name)
+            if name
+            and not isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
+            else None
+        )
+        if pipeline_cls is None:
+            return args.model_subfolder
+        try:
+            return pipeline_cls.resolve_model_subfolder(args, args.model_path)
+        except ValueError:
+            # an unsupported --model-variant fails when the pipeline loads
+            return args.model_subfolder
+
+    def _select_vae_weight_files(self, component: str, paths: list[str]) -> list[str]:
+        config = self.server_args.pipeline_config
+        return config.select_vae_weight_files(
+            safetensors_list=paths,
+            component_model_path=component,
+            component_name=_normalize_component_type(component),
+            # only read to pick between precision copies of one file
+            vae_precision=config.vae_precision,
+        )
 
     def _resolve_keep_resident_min_available_gb(
         self, deployment_config: ModelDeploymentConfig
@@ -291,6 +357,11 @@ class ServerArgsAutoTuner:
                 ALL_OFFLOAD_COMPONENTS
                 if all_resident
                 else deployment_config.keep_resident_components
+            )
+            components.update(
+                component
+                for component in args.pipeline_config.resident_component_gb(args)
+                if self._resident_component_fits(component)
             )
             if args.pipeline_config.task_type.is_image_gen():
                 components.add(LAYERWISE_OFFLOAD_DIT_GROUP)
@@ -830,9 +901,26 @@ class ServerArgsAutoTuner:
         if args.dit_cpu_offload is None:
             args.dit_cpu_offload = True
         if args.text_encoder_cpu_offload is None:
-            args.text_encoder_cpu_offload = False
+            args.text_encoder_cpu_offload = not self._resident_component_fits(
+                "text_encoder"
+            )
         if args.image_encoder_cpu_offload is None:
             args.image_encoder_cpu_offload = False
+
+    def _resident_component_fits(self, component: str) -> bool:
+        """Whether a component sized by resident_component_gb fits on the GPU
+        next to the rest; an unsized one is assumed to fit."""
+        args = self.server_args
+        device_gb = args.pipeline_config.resident_component_gb(args).get(component)
+        if not device_gb:
+            return True
+        min_available_gb = self._get_min_available_device_memory_gb()
+        if min_available_gb is None:
+            return True
+        threshold_gb = self._resolve_keep_resident_min_available_gb(
+            self._deployment_config()
+        )
+        return min_available_gb >= threshold_gb + device_gb
 
     def _can_apply_default_layerwise_offload_policy(self) -> bool:
         return current_platform.is_cuda()
@@ -929,8 +1017,8 @@ class ServerArgsAutoTuner:
         auto; in speed the smallest GPU can allocate, once, the weights main's
         speed keeps resident. None when the weights cannot be sized.
 
-        Sized from the local checkpoint, so overrides, quantization and weights not
-        yet downloaded keep the per-model policy; one request's activations are
+        Sized from checkpoint headers, so overrides, quantization and weights we
+        cannot size keep the per-model policy; one request's activations are
         assumed, so batching and shared host/device pools are excluded too.
         Components the pipeline config says it does not load are left out.
         """
@@ -962,8 +1050,9 @@ class ServerArgsAutoTuner:
             return None
         sizes = checkpoint_component_sizes(
             args.model_path,
-            subfolder=args.pipeline_config.checkpoint_subfolder(args),
+            subfolder=self._checkpoint_subfolder(),
             revision=args.revision,
+            select_vae_weight_files=self._select_vae_weight_files,
         )
         if sizes is None:
             return None
@@ -1077,7 +1166,7 @@ class ServerArgsAutoTuner:
         self._dit_fit_checked = True
         num_params = dit_parameter_count(
             args.model_path,
-            subfolder=args.pipeline_config.checkpoint_subfolder(args),
+            subfolder=self._checkpoint_subfolder(),
             revision=args.revision,
         )
         if num_params is None:
@@ -1129,22 +1218,24 @@ class ServerArgsAutoTuner:
 
     def _local_device_ids(self) -> range:
         args = self.server_args
-        # num_gpus is the total across nodes; probe only this node's GPUs.
-        return range(
-            args.base_gpu_id,
-            args.base_gpu_id + max(1, args.num_gpus // max(1, args.nnodes)),
+        # The GPUs launch_server gives this node's workers: a monolithic server
+        # starts at GPU 0, a stage or disaggregated role at base_gpu_id.
+        first = (
+            args.base_gpu_id
+            if args.stage_role or args.disagg_role != RoleType.MONOLITHIC
+            else 0
         )
+        # num_gpus is the total across nodes; probe only this node's GPUs.
+        return range(first, first + max(1, args.num_gpus // max(1, args.nnodes)))
 
     def _get_min_available_device_memory_gb(self) -> float | None:
         if current_platform.is_cpu():
             return None
 
-        # Multi-GPU defaults are limited by the least-free selected GPU.
+        # Multi-GPU defaults are limited by the least-free selected GPU. A CUDA
+        # context created here would stay on every GPU for the server's life.
         return min(
-            current_platform.get_available_gpu_memory(
-                device_id=device_id,
-                empty_cache=False,
-            )
+            current_platform.get_available_gpu_memory_without_context(device_id)
             for device_id in self._local_device_ids()
         )
 
