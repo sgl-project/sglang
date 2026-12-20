@@ -22,7 +22,7 @@ docker pull lmsysorg/sglang:latest
 
 For the listed NVIDIA hardware, the deployment panel can render a complete `docker run` command. See [Install SGLang with Docker](/docs/get-started/install#method-3-using-docker) for host setup.
 
-For MI355X, follow the [AMD GPU installation guide](/docs/hardware-platforms/amd_gpu) and run the generated **Python** command on four GPUs. Select FP8 or [MXFP4](https://huggingface.co/OneNexus/GLM-5.3-Flash-MXFP4); SGLang downloads the model and tokenizer automatically.
+For MI355X, follow the [AMD GPU installation guide](/docs/hardware-platforms/amd_gpu) and run the generated **Python** command on four GPUs. Select FP8 or [MXFP4](https://huggingface.co/OneNexus/GLM-5.3-Flash-MXFP4); SGLang downloads the model and tokenizer automatically. For the AgentX launch commands measured in InferenceX, see [MI355X deployment measured with SemiAnalysis InferenceX](#mi355x-deployment-measured-with-semianalysis-inferencex).
 
 For MI300X and MI325X, use the `lmsysorg/sglang:v0.5.22-rocm10-mi30x` image and the launch commands in [MI300X and MI325X deployment measured with SemiAnalysis InferenceX](#mi300x-and-mi325x-deployment-measured-with-semianalysis-inferencex). The deployment panel does not list these GPUs.
 
@@ -238,6 +238,150 @@ python -m sglang.launch_server \
   --tool-call-parser glm47 \
   --watchdog-timeout 1800 \
   --dist-timeout 600 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+</Tab>
+</Tabs>
+
+### MI355X deployment measured with SemiAnalysis InferenceX
+
+AMD Quark MXFP4 checkpoint [`amd/GLM-5.3-Flash-Quark-MXFP4`](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4) (revision `b5688f25`) with its native MTP head on four MI355X GPUs (TP4·EP1), benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) ([InferenceX #5767](https://github.com/SemiAnalysisAI/InferenceX/pull/5767), [run 50460205766](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/50460205766)) at concurrency 1, 2, 8, 16, 24, 32, 40, 48 and 64. With HiCache at concurrency 64, GSM8K strict-match accuracy is 0.9742 and GPQA Diamond strict-match accuracy is 0.9141.
+
+- **Container image.** `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261206` (`sha256:94e01e5f83ad119935d9d92b7d1e99a3532f4b2248151bf585bda047076eda73`, the image tested in InferenceX).
+- **All-reduce.** `ROCM_QUICK_REDUCE_QUANTIZATION=NONE` and `AITER_QUICK_REDUCE_QUANTIZATION=NONE` override the image's INT8 quick-reduce default.
+- **KDA state.** `--mamba-ssm-dtype bfloat16` keeps the KDA state in BF16, `--mamba-radix-cache-strategy extra_buffer` lets agent turns reuse it, and `--hybrid-cache-checkpoints-level 3` keeps three state checkpoints per request.
+- **Concurrency 1–8.** `--enable-amd-monokernel` with MTP 3/1/4 and a BF16 KV cache. The monokernel expects a BF16 KV pool and a power-of-two draft width.
+- **Concurrency 16–64.** `--enable-linear-replayssm-spec` with MTP 5/1/6 and an FP8 E4M3 KV cache. Leave the monokernel off.
+- **Batch limits.** Set `--max-running-requests` and `--cuda-graph-max-bs-decode` to twice the concurrency, with a minimum of 8; concurrency 64 uses 80.
+- **HiCache.** Concurrency 1–48 keep the KV cache in GPU memory. Concurrency 64 lowers `--mamba-full-memory-ratio` from 0.9 to 0.5 to leave GPU memory for KV, and adds a write-back host tier with `--hicache-size 216`. Across the KV, DSA indexer and KDA state host pools, the TP4 server allocates about 900 GB of host memory.
+
+<Tabs>
+<Tab title="Concurrency 1–8">
+
+```bash MI355X MXFP4 TP4·EP1, monokernel (concurrency 8)
+ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
+AITER_QUICK_REDUCE_QUANTIZATION=NONE \
+SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
+  --revision b5688f25491202978c19c4d036eef579f61bbe07 \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 1 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 16384 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --moe-runner-backend aiter \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --hybrid-cache-checkpoints-level 3 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2560 \
+  --speculative-algorithm EAGLE \
+  --speculative-eagle-topk 1 \
+  --enable-amd-monokernel \
+  --kv-cache-dtype bfloat16 \
+  --speculative-num-steps 3 \
+  --speculative-num-draft-tokens 4 \
+  --mamba-full-memory-ratio 0.9 \
+  --max-running-requests 16 \
+  --cuda-graph-max-bs-decode 16 \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+For concurrency 1 and 2, set `--max-running-requests` and `--cuda-graph-max-bs-decode` to 8.
+
+</Tab>
+<Tab title="Concurrency 16–48">
+
+```bash MI355X MXFP4 TP4·EP1, ReplaySSM (concurrency 32)
+ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
+AITER_QUICK_REDUCE_QUANTIZATION=NONE \
+SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
+  --revision b5688f25491202978c19c4d036eef579f61bbe07 \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 1 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 16384 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --moe-runner-backend aiter \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --hybrid-cache-checkpoints-level 3 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2560 \
+  --speculative-algorithm EAGLE \
+  --speculative-eagle-topk 1 \
+  --enable-linear-replayssm-spec \
+  --kv-cache-dtype fp8_e4m3 \
+  --speculative-num-steps 5 \
+  --speculative-num-draft-tokens 6 \
+  --mamba-full-memory-ratio 0.9 \
+  --max-running-requests 64 \
+  --cuda-graph-max-bs-decode 64 \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+For concurrency 16, 24, 40 and 48, set `--max-running-requests` and `--cuda-graph-max-bs-decode` to twice the concurrency.
+
+</Tab>
+<Tab title="Concurrency 64">
+
+```bash MI355X MXFP4 TP4·EP1, ReplaySSM + HiCache (concurrency 64)
+ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
+AITER_QUICK_REDUCE_QUANTIZATION=NONE \
+SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
+  --revision b5688f25491202978c19c4d036eef579f61bbe07 \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 1 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 16384 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --moe-runner-backend aiter \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --hybrid-cache-checkpoints-level 3 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2560 \
+  --speculative-algorithm EAGLE \
+  --speculative-eagle-topk 1 \
+  --enable-linear-replayssm-spec \
+  --kv-cache-dtype fp8_e4m3 \
+  --speculative-num-steps 5 \
+  --speculative-num-draft-tokens 6 \
+  --mamba-full-memory-ratio 0.5 \
+  --max-running-requests 80 \
+  --cuda-graph-max-bs-decode 80 \
+  --enable-hierarchical-cache \
+  --hicache-size 216 \
+  --hicache-write-policy write_back \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --watchdog-timeout 1800 \
   --host 0.0.0.0 \
   --port 30000
 ```
