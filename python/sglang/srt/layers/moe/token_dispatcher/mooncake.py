@@ -4,6 +4,7 @@ import logging
 import time
 from dataclasses import dataclass
 from enum import Enum, auto
+from types import SimpleNamespace
 from typing import NamedTuple, Optional
 
 import torch
@@ -28,6 +29,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 from sglang.srt.layers.moe.token_dispatcher.staged import StagedDispatcher
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import DeepEPMode
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -35,9 +37,18 @@ from sglang.srt.runtime_context import (
     should_use_elastic_mooncake_ep,
 )
 from sglang.srt.utils import get_int_env_var
-from sglang.srt.utils.device import is_device_stream_capturing
+from sglang.srt.utils.device import (
+    create_device_event,
+    current_device_stream,
+    get_device_module,
+    is_device_stream_capturing,
+    is_pin_memory_available,
+)
 
 logger = logging.getLogger(__name__)
+# Wall-clock polling interval for non-elastic timeout mask warnings; Mooncake's
+# default timeout is 10s, and captured graph replays execute no Python in layers.
+_MASK_POLL_INTERVAL_S = 1.0
 
 _FAULT_POLL_INTERVAL_S = 1.0  # Wall clock: captured graph replays run no python.
 _FAULT_POLL_SETTLE_S = 30.0  # A width must hold this long before its marks are read.
@@ -81,8 +92,6 @@ class EPBuffer:
 
     @classmethod
     def _state(cls):
-        from types import SimpleNamespace
-
         buffers = get_resources().buffers
         state = buffers.get("mooncake_ep_state")
         if state is None:
@@ -104,9 +113,178 @@ class EPBuffer:
                 last_fault_poll=0.0,
                 heartbeats={},
                 held_marks=set(),
+                active_ranks=None,
+                active_ranks_host=None,
+                mask_copy_event=None,
+                mask_copy_in_flight=False,
+                logged_masked_ranks=set(),
+                last_mask_poll=None,
+                mask_poll_disabled_logged=False,
             )
             buffers["mooncake_ep_state"] = state
         return state
+
+    @staticmethod
+    def _current_device() -> torch.device:
+        device_type = current_platform.device_type
+        if device_type == "cpu":
+            return torch.device("cpu")
+        device_module = get_device_module()
+        device_idx = (
+            device_module.current_device()
+            if hasattr(device_module, "current_device")
+            else 0
+        )
+        return torch.device(device_type, device_idx)
+
+    @staticmethod
+    def _check_active_ranks_preconditions(
+        state,
+        group: dist.ProcessGroup,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        """Return cached persistent ``active_ranks`` if it matches ``group`` and
+        ``device``, ``None`` if it can be allocated now, or raise ``RuntimeError``
+        on an in-place resize/device mismatch or a capture-time cache miss."""
+        active_ranks = state.active_ranks
+        if active_ranks is not None:
+            if active_ranks.numel() == group.size() and active_ranks.device == device:
+                return active_ranks
+            raise RuntimeError(
+                "Mooncake EP persistent active_ranks tensor cannot be resized or "
+                f"moved in place (existing ep_size={active_ranks.numel()}, "
+                f"device={active_ranks.device}; requested ep_size={group.size()}, "
+                f"device={device}) while graphs or deferred hooks may still "
+                "reference its raw pointer."
+            )
+        if is_device_stream_capturing(device):
+            raise RuntimeError(
+                "Mooncake EP persistent active_ranks tensor was not pre-allocated "
+                f"for device={device} and ep_size={group.size()} before graph capture. "
+                "Initialize EPBuffer outside graph capture first."
+            )
+        return None
+
+    @classmethod
+    def get_active_ranks(
+        cls,
+        group: dist.ProcessGroup,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return the persistent active-rank mask for Mooncake EP.
+
+        In non-elastic mode this tensor lives in ``EPBuffer._state()`` across
+        layers and steps so Mooncake's legacy kernels and deferred ``recv_hook``
+        never read a freed raw pointer. Because the tensor is reused, any peer
+        rank marked 0 on timeout stays masked for the rest of the process
+        instead of being retried on every subsequent layer.
+        """
+        elastic_state = ElasticEPStateManager.instance()
+        if elastic_state is not None and elastic_state.active_ranks is not None:
+            return elastic_state.active_ranks
+        state = cls._state()
+        active_ranks = cls._check_active_ranks_preconditions(state, group, device)
+        if active_ranks is not None:
+            return active_ranks
+        active_ranks = torch.ones(group.size(), dtype=torch.int32, device=device)
+        state.active_ranks = active_ranks
+        state.active_ranks_host = None
+        state.mask_copy_event = None
+        state.mask_copy_in_flight = False
+        state.logged_masked_ranks = set()
+        state.last_mask_poll = None
+        state.mask_poll_disabled_logged = False
+        return active_ranks
+
+    @staticmethod
+    def _log_newly_masked_ranks(state, mask_values: list[int]) -> None:
+        newly_masked = [
+            rank
+            for rank, active in enumerate(mask_values)
+            if active == 0 and rank not in state.logged_masked_ranks
+        ]
+        if newly_masked:
+            state.logged_masked_ranks.update(newly_masked)
+            logger.warning(
+                "[Mooncake EP] peer rank(s) %s timed out and are now masked in "
+                "persistent active_ranks; tokens routed to those ranks' experts "
+                "will be skipped for the remainder of this process (enable "
+                "elastic EP for automatic fault recovery).",
+                newly_masked,
+            )
+
+    @classmethod
+    def poll_masked_ranks(cls) -> None:
+        """Best-effort, non-blocking host check that logs a warning when a peer
+        rank becomes masked on timeout in non-elastic Mooncake EP.
+
+        Runs on the host after forward steps (covering both eager execution and
+        captured graph replays) using a rate-limited pinned async D2H copy and
+        ``Event.query()`` so it never introduces a host-device synchronization.
+        Because polling is asynchronous and rate-limited, a timeout on the
+        final forward before process exit may not finish landing before exit.
+        """
+        state = get_resources().buffers.get("mooncake_ep_state")
+        if state is None or state.active_ranks is None:
+            return
+        active_ranks = state.active_ranks
+        device = active_ranks.device
+        # Check capture state before event.query(): querying under capture is invalid.
+        if is_device_stream_capturing(device):
+            return
+
+        now = time.monotonic()
+        if device.type == "cpu":
+            if (
+                state.last_mask_poll is not None
+                and now - state.last_mask_poll < _MASK_POLL_INTERVAL_S
+            ):
+                return
+            state.last_mask_poll = now
+            cls._log_newly_masked_ranks(state, active_ranks.tolist())
+            return
+
+        if state.mask_copy_in_flight:
+            if not state.mask_copy_event.query():
+                return
+            state.mask_copy_in_flight = False
+            state.last_mask_poll = now
+            cls._log_newly_masked_ranks(state, state.active_ranks_host.tolist())
+            return
+
+        if (
+            state.last_mask_poll is not None
+            and now - state.last_mask_poll < _MASK_POLL_INTERVAL_S
+        ):
+            return
+
+        # Without pinned host memory (e.g. Confidential Computing), a D2H copy
+        # would synchronize the stream; warn once and skip polling rather than stall.
+        if not is_pin_memory_available(device):
+            if not state.mask_poll_disabled_logged:
+                state.mask_poll_disabled_logged = True
+                logger.warning(
+                    "[Mooncake EP] pinned host memory is unavailable on %s; "
+                    "skipping best-effort non-blocking active_ranks timeout polling.",
+                    device,
+                )
+            return
+
+        if (
+            state.active_ranks_host is None
+            or state.active_ranks_host.numel() != active_ranks.numel()
+        ):
+            state.active_ranks_host = torch.empty(
+                active_ranks.shape,
+                dtype=active_ranks.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            state.mask_copy_event = create_device_event(device)
+
+        state.active_ranks_host.copy_(active_ranks, non_blocking=True)
+        state.mask_copy_event.record(current_device_stream(device))
+        state.mask_copy_in_flight = True
 
     @classmethod
     def _clear_marks(cls, buffer, n: int, live) -> None:
@@ -416,6 +594,17 @@ class EPBuffer:
             nixl_wired_barrier_via_store(target_ep_size)
             return state.buffer
 
+        device = cls._current_device()
+        if is_device_stream_capturing(device):
+            raise RuntimeError(
+                "Mooncake EP buffer cannot be initialized during graph capture "
+                f"(device={device}, ep_size={group.size()}). "
+                "Initialize EPBuffer outside graph capture first."
+            )
+        elastic_state = ElasticEPStateManager.instance()
+        if elastic_state is None or elastic_state.active_ranks is None:
+            cls._check_active_ranks_preconditions(state, group, device)
+
         num_ep_buffer_bytes = 0
         if deepep_mode.enable_low_latency():
             num_ep_buffer_bytes = Buffer.get_ep_buffer_size_hint(
@@ -426,6 +615,7 @@ class EPBuffer:
             )
 
         state.buffer = Buffer(group, num_ep_buffer_bytes)
+        cls.get_active_ranks(group, device)
         return state.buffer
 
 
@@ -560,7 +750,7 @@ class _MooncakeEPDispatcherImpl:
                 return_recv_hook=self.return_recv_hook,
             )
         else:
-            active_ranks = self._get_active_ranks()
+            active_ranks = self._get_active_ranks(hidden_states.device)
             result = buffer.dispatch(
                 hidden_states,
                 topk_ids,
@@ -609,7 +799,7 @@ class _MooncakeEPDispatcherImpl:
                 return_recv_hook=self.return_recv_hook,
             )
         else:
-            active_ranks = self._get_active_ranks()
+            active_ranks = self._get_active_ranks(hidden_states.device)
             combined_hidden_states, event, hook = buffer.combine(
                 hidden_states,
                 topk_ids,
@@ -624,11 +814,8 @@ class _MooncakeEPDispatcherImpl:
         self.handle = None
         return combined_hidden_states, event, hook
 
-    def _get_active_ranks(self) -> torch.Tensor:
-        elastic_state = ElasticEPStateManager.instance()
-        if elastic_state is not None:
-            return elastic_state.active_ranks
-        return torch.ones(self.group.size(), dtype=torch.int32, device="cuda")
+    def _get_active_ranks(self, device: torch.device) -> torch.Tensor:
+        return EPBuffer.get_active_ranks(self.group, device)
 
     def _get_buffer(self):
         return EPBuffer.get_ep_buffer(
