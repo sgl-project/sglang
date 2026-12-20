@@ -847,9 +847,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         """
         if not isinstance(features, torch.Tensor):
             raise TypeError("Qwen-VL image processor must return pixel_values")
-        image_grid_thw = torch.as_tensor(
-            image_grid_thw, dtype=torch.long, device="cpu"
-        )
+        image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long, device="cpu")
         if image_grid_thw.ndim != 2 or image_grid_thw.shape != (num_images, 3):
             raise ValueError(
                 "Qwen-VL image processor returned an invalid image_grid_thw shape: "
