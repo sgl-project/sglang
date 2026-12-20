@@ -1616,6 +1616,16 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj
         ):
             return self.forward_cpu(hidden_states)
+        if (
+            _is_hip
+            and self.num_fused_shared_experts == 1
+            and not self._fuse_shared_experts_inside_sbo
+            and not (skip_shared_experts or use_vision_topk)
+            and not (return_moe_output or leave_output_sum)
+        ):
+            fused_output = _hip_moe.dsr1_route_sort_output(self, hidden_states)
+            if fused_output is not None:
+                return self._finalize_normal_output(fused_output, None)
         defer_shared = not self.experts.moe_runner_config.inplace
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
