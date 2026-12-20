@@ -445,16 +445,6 @@ __global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
   PDLTriggerSecondary<kUsePDL>();
 }
 
-// Warp-level inclusive sum for packed uint64_t values (5-step shfl_up).
-SGL_DEVICE uint64_t warp_inclusive_sum_u64(uint64_t val, uint32_t lane_id) {
-#pragma unroll
-  for (uint32_t off = 1u; off < 32u; off <<= 1) {
-    const uint64_t n = __shfl_up_sync(warp::kFullMask, val, off);
-    if (lane_id >= off) val += n;
-  }
-  return val;
-}
-
 // Block-wide exclusive prefix sum for two bit-packed uint64_t lanes across 1024 threads (single __syncthreads).
 SGL_DEVICE void block_excl_scan_1024_pair(
     uint64_t v0,
@@ -467,15 +457,15 @@ SGL_DEVICE void block_excl_scan_1024_pair(
     uint64_t& out1,
     uint64_t& tot0,
     uint64_t& tot1) {
-  const uint64_t incl0 = warp_inclusive_sum_u64(v0, lane_id);
-  const uint64_t incl1 = warp_inclusive_sum_u64(v1, lane_id);
+  const uint64_t incl0 = warp::inclusive_sum(v0, lane_id);
+  const uint64_t incl1 = warp::inclusive_sum(v1, lane_id);
   if (lane_id == 31u) {
     s_scan0[warp_id] = incl0;
     s_scan1[warp_id] = incl1;
   }
   __syncthreads();
-  const uint64_t w_incl0 = warp_inclusive_sum_u64(s_scan0[lane_id], lane_id);
-  const uint64_t w_incl1 = warp_inclusive_sum_u64(s_scan1[lane_id], lane_id);
+  const uint64_t w_incl0 = warp::inclusive_sum(s_scan0[lane_id], lane_id);
+  const uint64_t w_incl1 = warp::inclusive_sum(s_scan1[lane_id], lane_id);
   const int prev = warp_id > 0u ? static_cast<int>(warp_id - 1u) : 0;
   const uint64_t wp0 = warp_id > 0u ? __shfl_sync(warp::kFullMask, w_incl0, prev) : 0ull;
   const uint64_t wp1 = warp_id > 0u ? __shfl_sync(warp::kFullMask, w_incl1, prev) : 0ull;
@@ -852,7 +842,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
   }
 
   PDLWaitPrimary<kUsePDL>();
-  ptx::bar_cluster_sync_relaxed();
+  ptx::bar_cluster_sync_release();
   tcgen05::fence_after_thread_sync();
   constexpr uint32_t kChunksPerTask = kFc1MTiles / kMChunk;
   const uint32_t tmem_base = smem.tmem_base;
@@ -1242,10 +1232,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
                 const float v1 = situ_k31(s1[2u * k + 1u], s1[2u * k]);
                 y0[k] = v0;
                 y1[k] = v1;
-                float m = fmaxf(fabsf(v0), fabsf(v1));
-                m = fmaxf(m, __shfl_xor_sync(warp::kFullMask, m, 4));
-                m = fmaxf(m, __shfl_xor_sync(warp::kFullMask, m, 8));
-                m = fmaxf(m, __shfl_xor_sync(warp::kFullMask, m, 16));
+                const float m = warp::reduce_max<4, 32>(fmaxf(fabsf(v0), fabsf(v1)));
                 lmax[k] = m;
                 my_r[bi] = __float_as_uint(m);
               }
@@ -1489,7 +1476,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
   }
 
   PDLWaitPrimary<kUsePDL>();
-  ptx::bar_cluster_sync_relaxed();
+  ptx::bar_cluster_sync_release();
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
   const uint32_t num_tasks = p.meta->num_tasks;

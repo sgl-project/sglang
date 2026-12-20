@@ -479,7 +479,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             raise NotImplementedError(f"Unsupported mxfp4 moe precision: {precision}")
 
         from sglang.kernels.ops.moe import mxfp4_decode_moe
-        from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import run_cuda_mxfp4_moe
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
             is_deferred_finalize_enabled,
@@ -523,6 +522,10 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             torch.cuda.current_stream().wait_event(input_ready)
 
         if use_cuda_moe:
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
+                run_cuda_mxfp4_moe,
+            )
+
             output = run_cuda_mxfp4_moe(
                 x_quant,
                 x_scale,
