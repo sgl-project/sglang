@@ -308,14 +308,19 @@ class TestGemm(CustomTestCase):
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
     @parametrize(
-        M=[1, 32, 129], N=[4096], K=[4096], group_size=[128], has_bias=[False, True]
+        # 5/16 use the VNNI small-M path, 17+ the AMX paths (bf16 W4A16 for group_size <= 64)
+        M=[1, 5, 16, 17, 32, 129],
+        N=[4096],
+        K=[4096],
+        group_size=[32, 128],
+        has_bias=[False, True],
     )
     def test_int4_awq_gemm(self, M, N, K, group_size, has_bias):
         awq_weight = torch.randint(-128, 128, (K, N // 8)).to(torch.int)
         awq_zero = torch.randint(0, 10, (K // group_size, N // 8)).to(torch.int)
         awq_scales = torch.rand(int(K // group_size), N).to(torch.bfloat16)
         bf16_weight, _ = unpack_and_dequant_awq(
-            awq_weight, awq_zero, awq_scales, 4, 128
+            awq_weight, awq_zero, awq_scales, 4, group_size
         )
         if has_bias:
             bias = torch.rand(bf16_weight.shape[0]).to(torch.float)
