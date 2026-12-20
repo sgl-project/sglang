@@ -85,11 +85,6 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "Global-only NVFP4 KV on SM12x requires packed FlashInfer "
                 "prefill. Use --prefill-kv-cache-dequant-dtype=auto."
             )
-        if cfg.speculative_algorithm and cfg.speculative_attention_mode == "decode":
-            raise ValueError(
-                "Global-only NVFP4 KV on SM12x requires FlashInfer verification. "
-                "Use --speculative-attention-mode=prefill."
-            )
         requested_dtype = "nvfp4"
     elif requested_dtype == "auto":
         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
@@ -149,6 +144,8 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
         ):
             raise ValueError("Global-only NVFP4 KV requires BF16 draft KV.")
         updates["speculative_draft_kv_cache_dtype"] = "bf16"
+        if cfg.speculative_attention_mode == "prefill":
+            updates["speculative_attention_mode"] = "decode"
     if cfg.prefill_kv_cache_dequant_dtype == "auto":
         updates["prefill_kv_cache_dequant_dtype"] = requested_dtype
     declare_resolution(server_args, "_handle_nvfp4_prefill_kv_dequant_dtype", **updates)
@@ -341,9 +338,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             "NEXTN",
             "NGRAM",
         }
-        if uses_sm100_trtllm_nvfp4 and speculative_algorithm in (
-            "DSPARK",
-        ):
+        if uses_sm100_trtllm_nvfp4 and speculative_algorithm in ("DSPARK",):
             # These workers commit only a prefix of a dense candidate block
             # through set_kv_buffer_prefix_valid(). That specialized writer
             # does not produce GenMHA's physical K/V scale layout yet.
