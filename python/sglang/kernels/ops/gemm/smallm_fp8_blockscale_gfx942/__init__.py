@@ -28,23 +28,37 @@ SHAPES = {
 }
 Tile = collections.namedtuple(
     "Tile",
-    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m",
-    defaults=(None, 16),
+    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m packed",
+    defaults=(None, 16, False),
 )
 SHAPES_TILED = {
     (7168, 2048): (
         Tile(1, 16, "smallm_fp8_bs_gfx942_n7168_k2048_q.co", 32, 512, 2, True, True),
         Tile(
             17,
-            64,
-            "smallm_fp8_bs_gfx942_n7168_k2048_m64.co",
-            64,
+            32,
+            "smallm_fp8_bs_gfx942_n7168_k2048_dx32.co",
+            32,
             128,
             0,
             False,
             False,
-            "fmu_dsr1_o_x64",
+            "m3l_hb_d612hLbiKU_k2048",
             32,
+            True,
+        ),
+        Tile(
+            33,
+            64,
+            "smallm_fp8_bs_gfx942_n7168_k2048_dx64.co",
+            32,
+            256,
+            0,
+            False,
+            False,
+            "m3l_hb_d612LbisK_k2048",
+            64,
+            True,
         ),
         Tile(
             65,
@@ -176,6 +190,60 @@ class TiledArgs(ctypes.Structure):
     ]
 
 
+class PackedArgs(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_void_p),
+        ("xs", ctypes.c_void_p),
+        ("xs_row", ctypes.c_int64),
+        ("xs_col", ctypes.c_int64),
+        ("w", ctypes.c_void_p),
+        ("ws", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("M", ctypes.c_int32),
+        ("N", ctypes.c_int32),
+    ]
+
+
+class PackArgs(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_void_p),
+        ("q", ctypes.c_void_p),
+        ("xs", ctypes.c_void_p),
+        ("M", ctypes.c_int32),
+        ("Mp", ctypes.c_int32),
+    ]
+
+
+_PACK_CO = "smallm_fp8_bs_gfx942_n7168_k2048_qpk.co"
+
+
+def _launch_2d(fn, grid, args, stream, block):
+    size = ctypes.c_size_t(ctypes.sizeof(args))
+    extra = (ctypes.c_void_p * 5)(
+        1,
+        ctypes.cast(ctypes.byref(args), ctypes.c_void_p).value,
+        2,
+        ctypes.cast(ctypes.byref(size), ctypes.c_void_p).value,
+        3,
+    )
+    check_hip(
+        hip_lib().hipModuleLaunchKernel(
+            fn.fn,
+            grid[0],
+            grid[1],
+            1,
+            block,
+            1,
+            1,
+            0,
+            ctypes.c_void_p(stream),
+            None,
+            ctypes.cast(extra, ctypes.c_void_p),
+        ),
+        "hipModuleLaunchKernel",
+    )
+
+
 @functools.cache
 def _per1x128_quant():
     import aiter
@@ -255,6 +323,35 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
             None,
         )
         fn.launch(N // (16 * t), args, stream, block=block)
+        return out
+    if tile.packed:
+        pack = _kernel(_PACK_CO, _PACK_CO, "fmu_dsr1_o_qpk", x.device)
+        fn = _kernel((tile.co, 0), tile.co, tile.symbol, x.device)
+        if pack is None or fn is None:
+            return None
+        bm = tile.block_m
+        mp = (M + bm - 1) // bm * bm
+        q = torch.empty(mp, K, dtype=torch.uint8, device=x.device)
+        xs = torch.empty(K // 128, mp, dtype=torch.float32, device=x.device)
+        pack.launch(
+            (mp + 3) // 4,
+            PackArgs(x.data_ptr(), q.data_ptr(), xs.data_ptr(), M, mp),
+            stream,
+            block=512,
+        )
+        out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
+        args = PackedArgs(
+            q.data_ptr(),
+            xs.data_ptr(),
+            1,
+            mp,
+            WQ.data_ptr(),
+            w_scale.data_ptr(),
+            out.data_ptr(),
+            M,
+            N,
+        )
+        _launch_2d(fn, (N // tile.block_n, mp // bm), args, stream, tile.threads)
         return out
     rq = next(r for r in (1, 2, 4, 8, 16) if r >= M) if tile.per_m else 16
     p = tile.threads // 64

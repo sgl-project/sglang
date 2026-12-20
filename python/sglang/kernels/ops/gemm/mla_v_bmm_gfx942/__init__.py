@@ -43,7 +43,7 @@ def _kernels(device):
                 hip_lib().hipModuleLoad(ctypes.byref(mod), _CO.encode()),
                 "hipModuleLoad",
             )
-            names = ("fmu_dsr1_o_vq_y", "fmu_dsr1_o_vq_y64")
+            names = ("fmu_dsr1_o_vq_y", "fmu_dsr1_o_vq_y_r1", "fmu_dsr1_o_vq_y64_r1")
             return {n: HipKernel(mod, n) for n in names}
     except (OSError, RuntimeError) as e:
         logger.warning("mla_v_bmm_gfx942 disabled: %s", e)
@@ -78,7 +78,8 @@ def try_mla_v_bmm(x, w, w_scale, out):
     fns = _kernels(x.device)
     if fns is None:
         return False
-    fn = fns["fmu_dsr1_o_vq_y" if M <= 48 else "fmu_dsr1_o_vq_y64"]
+    name = "y" if M <= 16 else "y_r1" if M <= 48 else "y64_r1"
+    fn = fns["fmu_dsr1_o_vq_" + name]
     args = Args(
         x.data_ptr(),
         w.data_ptr(),
@@ -90,5 +91,36 @@ def try_mla_v_bmm(x, w, w_scale, out):
         None,
         M,
     )
-    fn.launch(128, args, torch.cuda.current_stream(x.device).cuda_stream, block=256)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    if M <= 16:
+        fn.launch(128, args, stream, block=256)
+    else:
+        _launch_2d(fn, (128, (M + 15) // 16), args, stream, 256)
     return True
+
+
+def _launch_2d(fn, grid, args, stream, block):
+    size = ctypes.c_size_t(ctypes.sizeof(args))
+    extra = (ctypes.c_void_p * 5)(
+        1,
+        ctypes.cast(ctypes.byref(args), ctypes.c_void_p).value,
+        2,
+        ctypes.cast(ctypes.byref(size), ctypes.c_void_p).value,
+        3,
+    )
+    check_hip(
+        hip_lib().hipModuleLaunchKernel(
+            fn.fn,
+            grid[0],
+            grid[1],
+            1,
+            block,
+            1,
+            1,
+            0,
+            ctypes.c_void_p(stream),
+            None,
+            ctypes.cast(extra, ctypes.c_void_p),
+        ),
+        "hipModuleLaunchKernel",
+    )
