@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse.base import MiniMaxSparseBaseBackend
 from sglang.srt.layers.attention.minimax_sparse.metadata import _quant_q_fp8
@@ -69,6 +70,29 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                 "back to the Triton sparse path.",
                 self.kv_pool.page_size,
                 self.block_size_k,
+            )
+        elif (
+            not self.use_msa
+            and not envs.SGLANG_DISABLE_MSA.get()
+            and msa_available()
+            and self.hisparse_coordinator is None
+            and self.block_size_k == 128
+            and self.kv_pool.page_size == self.block_size_k
+            and self.topk_blocks in (4, 8, 16, 32)
+            and self.kv_pool.main_pool.dtype == torch.float8_e4m3fn
+            and not _msa_fp8_ok
+            # The kill switch is a deliberate bf16-q fallback, not a silent loss.
+            and not envs.SGLANG_DISABLE_M3_FP8_ATTN_GEMM.get()
+        ):
+            # fp8 K/V is the reason MSA is off: without fp8 attn-GEMM mode the
+            # Triton sparse path dequants fp8 K/V to bf16 on every load.
+            logger.warning(
+                "MiniMax-M3 MSA disabled with an fp8_e4m3 main KV cache: fp8 "
+                "attn-GEMM mode is off (attention_backend=%s), so decode falls "
+                "back to the Triton sparse path, which widens fp8 K/V to bf16 "
+                "on every load -- a several-fold decode slowdown. Use "
+                "--attention-backend trtllm_mha (SM100) or keep KV in bf16.",
+                resolving_view(runner.server_args).attention_backend or "auto",
             )
 
         self._msa_dec_meta = None
