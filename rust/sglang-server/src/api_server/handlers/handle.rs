@@ -71,6 +71,7 @@ pub(crate) struct CoreConfig {
 /// depend on the full launch-configuration object.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CoreMetadata {
+    pub(super) mm_queue_full_shed: bool,
     pub(super) media_policy: sglang_mm::common::fetch::MediaPolicy,
     pub(super) model_path: String,
     pub(super) served_model_name: String,
@@ -119,6 +120,7 @@ impl CoreMetadata {
 impl From<&ServerArgs> for CoreMetadata {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            mm_queue_full_shed: args.mm_queue_full_shed,
             media_policy: args.media_policy.clone(),
             model_path: args.model_path.clone(),
             served_model_name: args.served_model_name.clone(),
@@ -531,6 +533,7 @@ impl CoreHandle {
         // cancelled after the event is queued but before the await observes
         // success, dropping `call` still cancels the request.
         let mut call = RuntimeCall {
+            mm_queue_full_shed: self.inner.metadata.mm_queue_full_shed,
             rid: rid.clone(),
             response_rx,
             abort_tx: self.inner.abort_tx.clone(),
@@ -590,7 +593,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
     match error {
         Error::Validation(message) => CoreError::InvalidArgument(message),
         Error::Encode(error) => error.into(),
-        Error::QueueFull(_) => CoreError::Overloaded("to_scheduler channel full".into()),
+        Error::QueueFull(_) | Error::MmOffloadFull => CoreError::Overloaded(error.to_string()),
         error @ Error::MmFamilyShed => CoreError::Shed(error.to_string()),
         Error::Disconnected => CoreError::Cancelled("client disconnected".into()),
         error => CoreError::Internal(error.to_string()),
@@ -603,6 +606,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
 /// capabilities. It is also used directly by typed unary operations such as
 /// detokenization and internal-state lookup.
 pub(super) struct RuntimeCall {
+    pub(super) mm_queue_full_shed: bool,
     pub(super) rid: Rid,
     pub(super) response_rx: mpsc::Receiver<ResponseItem>,
     pub(super) abort_tx: flume::Sender<AbortSource>,
@@ -642,6 +646,20 @@ enum Wake {
 }
 
 impl RuntimeCall {
+    /// Translate at the response boundary so queue and permit refusals keep
+    /// their shared `mm` metric, separate from family admission.
+    pub(super) fn translate_error(&self, error: Error) -> CoreError {
+        match error {
+            Error::QueueFull(crate::utils::error::QueueStage::Mm) if self.mm_queue_full_shed => {
+                CoreError::Shed("mm queue full".into())
+            }
+            Error::MmOffloadFull if self.mm_queue_full_shed => {
+                CoreError::Shed("mm offload permits exhausted".into())
+            }
+            other => translate_runtime_error(other),
+        }
+    }
+
     pub(super) async fn recv(&mut self) -> Option<ResponseItem> {
         let mut item = loop {
             let abort_deadline = self.abort_deadline;

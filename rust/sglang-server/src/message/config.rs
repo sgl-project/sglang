@@ -231,13 +231,15 @@ pub struct ServerArgs {
     /// takes only requests whose media it admitted in the last minute (a
     /// video's sibling prompts), so its top slots go to media already in
     /// progress; new media is turned away there with a 429, while a full queue
-    /// still answers 503. 0 keeps per-request admission; any other value
+    /// answers 503 by default. 0 keeps per-request admission; any other value
     /// outside (0, 1) fails startup.
     pub mm_family_admission_high_water: f64,
     /// Capacity of the MM pool's queue (`SGLANG_MM_QUEUE_CAPACITY`); 0 keeps
     /// the capacity every stage queue shares (`stage_channel_cap`). A negative
     /// value fails startup.
     pub mm_queue_capacity: i64,
+    /// Return 429 instead of 503 for a full MM queue or exhausted offload permits.
+    pub mm_queue_full_shed: bool,
     /// Streamed `/generate` frames carry per-step deltas instead of cumulative
     /// text. Matches the Python `TokenizerManager`.
     pub incremental_streaming_output: bool,
@@ -364,6 +366,7 @@ impl ServerArgs {
         enable_request_decompression,
         mm_family_admission_high_water,
         mm_queue_capacity,
+        mm_queue_full_shed,
         incremental_streaming_output,
         disaggregation_mode,
         model_config,
@@ -441,6 +444,7 @@ impl ServerArgs {
         enable_request_decompression: bool,
         mm_family_admission_high_water: f64,
         mm_queue_capacity: i64,
+        mm_queue_full_shed: bool,
         incremental_streaming_output: bool,
         disaggregation_mode: DisaggregationMode,
         model_config: ModelConfig,
@@ -521,6 +525,7 @@ impl ServerArgs {
             enable_request_decompression,
             mm_family_admission_high_water,
             mm_queue_capacity,
+            mm_queue_full_shed,
             incremental_streaming_output,
             disaggregation_mode,
             model_config,
@@ -612,6 +617,7 @@ impl Default for ServerArgs {
             enable_request_decompression: false,
             mm_family_admission_high_water: 0.0,
             mm_queue_capacity: 0,
+            mm_queue_full_shed: false,
             incremental_streaming_output: false,
             disaggregation_mode: DisaggregationMode::Null,
             model_config,

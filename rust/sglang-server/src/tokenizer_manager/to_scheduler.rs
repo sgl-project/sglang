@@ -346,8 +346,7 @@ impl Intake {
                 // is recorded in `request_states` and honored when it returns,
                 // and cancels the request's `MmCancellation` at once.
                 RequestState::Encoding => {
-                    // New media above the high-water mark: its own error, a
-                    // 429 where a full queue answers 503.
+                    // Family admission always answers 429 and has its own metric.
                     if self.sheds_from_mm_queue(&req) {
                         self.fail(&mut req, Error::MmFamilyShed, registered);
                         return;
