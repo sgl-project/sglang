@@ -24,6 +24,15 @@ for _fn in ("hc_combine_gate", "hc_combine_apply", "hc_combine_apply_norm"):
     )
 del _fn
 
+for _fn in ("hc_combine_logits", "hc_combine_logits_norm"):
+    register_op(
+        f"elementwise.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_ONLY,
+        module="hc_combine",
+    )
+del _fn
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 for _op in (
