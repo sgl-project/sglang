@@ -143,6 +143,8 @@ class StreamingSession:
                 # Release KV to avoid leak and fallback to full prefill.
                 # req remains unassigned, so alloc_for_extend treats it as new.
                 self.release_session(req.session.session_id)
+                if isinstance(req.session, Session):
+                    req.session.on_streaming_slot_released()
                 return None
 
         # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
@@ -155,6 +157,8 @@ class StreamingSession:
             # No checkpoint where the record ends: match the tree like a
             # first turn.
             self.release_session(req.session.session_id)
+            if isinstance(req.session, Session):
+                req.session.on_streaming_slot_released()
             return None
 
         # Lend the record; the slot keeps the tree lock. A rejected chunked
@@ -363,6 +367,12 @@ class StreamingSession:
         bonus token is not in it, and a draft accepted past the stop, or by
         the step in flight at the finish, is."""
         return kv.holds_mamba and get_spec().speculative_algorithm is not None
+
+    def reusable_prefix_len(self, session_id: str) -> int:
+        slot = self.slots.get(session_id)
+        if slot is None:
+            return 0
+        return self._safe_committed_mm_prefix_len(slot.kv)
 
     def _safe_committed_mm_prefix_len(self, kv: ReqKvInfo) -> int:
         """Lower bound on the prefix length the next turn is guaranteed to reuse

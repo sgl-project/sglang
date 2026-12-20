@@ -256,6 +256,10 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
         self._borrowed_base_address = None
         self._borrowed_device_id = None
 
+    @property
+    def nbytes(self) -> int:
+        return int(self.proxy_state["ipc_extra"]["nbytes"])
+
     def _reconstruct_from_ipc_extra(
         self, ipc_extra, *, use_cache: bool, rebuild_device_idx: int
     ):

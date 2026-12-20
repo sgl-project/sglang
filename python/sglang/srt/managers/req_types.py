@@ -50,6 +50,111 @@ _MM_WIDE_PAD_TAG = b"sglang-mm-wide-pad-v1"
 # Keep MM_PAD_SHIFT_VALUE + sentinel below 2**63 so it fits an int64 token ID.
 _MM_WIDE_PAD_MASK = (1 << 62) - 1
 
+# internal session eviction keys kept in model_specific_data so they travel
+# across PP relay and stay identical across TP ranks under DP vision encoding
+SESSION_MM_RELEASED_KEY = "_sglang_session_mm_released"
+SESSION_MM_ACCOUNTED_BYTES_KEY = "_sglang_session_mm_accounted_bytes"
+SESSION_MM_IMMEDIATE_EVICT_KEY = "_sglang_session_mm_immediate_evict"
+_SESSION_MM_INTERNAL_KEYS = frozenset(
+    (
+        SESSION_MM_RELEASED_KEY,
+        SESSION_MM_ACCOUNTED_BYTES_KEY,
+        SESSION_MM_IMMEDIATE_EVICT_KEY,
+    )
+)
+_EVICTABLE_MODEL_SPECIFIC_KEYS = frozenset(
+    (
+        "patch_pixel_values",
+        "images_crop",
+        "pre_chunked_input_ids",
+        "pixel_values",
+        "pixel_values_videos",
+        "audio_features",
+        "input_features",
+    )
+)
+_EVICTABLE_MODEL_SPECIFIC_MIN_BYTES = 64 * 1024
+
+
+def tensor_like_nbytes(value: Any, seen_storages: set) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, CudaIpcTensorTransportProxy):
+        key = ("ipc_proxy", id(value))
+        if key in seen_storages:
+            return 0
+        seen_storages.add(key)
+        return value.nbytes
+    if isinstance(value, torch.Tensor):
+        storage = value.untyped_storage()
+        key = (value.device, storage.data_ptr())
+        if key in seen_storages:
+            return 0
+        seen_storages.add(key)
+        return int(storage.nbytes())
+    if isinstance(value, np.ndarray):
+        key = ("numpy", value.ctypes.data)
+        if key in seen_storages:
+            return 0
+        seen_storages.add(key)
+        return int(value.nbytes)
+    if isinstance(value, array):
+        return len(value) * value.itemsize
+    if isinstance(value, (list, tuple)):
+        return sum(tensor_like_nbytes(elem, seen_storages) for elem in value)
+    return 0
+
+
+def is_evictable_model_specific_entry(key: str, value: Any) -> bool:
+    if key in _SESSION_MM_INTERNAL_KEYS:
+        return False
+    if key in _EVICTABLE_MODEL_SPECIFIC_KEYS:
+        return True
+    if isinstance(value, CudaIpcTensorTransportProxy):
+        return True
+    return tensor_like_nbytes(value, set()) >= _EVICTABLE_MODEL_SPECIFIC_MIN_BYTES
+
+
+def mm_item_payload_nbytes(
+    item: MultimodalDataItem, seen_storages: Optional[set] = None
+) -> int:
+    if seen_storages is None:
+        seen_storages = set()
+    total = tensor_like_nbytes(item.feature, seen_storages)
+    total += tensor_like_nbytes(item.precomputed_embeddings, seen_storages)
+    for key, value in item.model_specific_data.items():
+        if is_evictable_model_specific_entry(key, value):
+            total += tensor_like_nbytes(value, seen_storages)
+    return total
+
+
+def mm_item_needs_immediate_evict(item: MultimodalDataItem) -> bool:
+    return (
+        item.can_defer_cuda_ipc_feature_reconstruction()
+        or item.get_embedding_pool_lease() is not None
+    )
+
+
+def stamp_mm_item_accounting(items: Sequence[MultimodalDataItem]) -> None:
+    """Record arrival payload size and immediate-eviction flag before any
+    rank- or stage-specific reconstruction, pinning, or feature stripping.
+
+    Scanning in reverse order attributes shared tensor storages (e.g. narrow
+    views of a packed multi-camera buffer) to the last sibling in FIFO order,
+    so FIFO eviction frees all sibling views together before deducting the
+    backing storage.
+    """
+    seen_storages: set = set()
+    for item in reversed(items):
+        data = item.model_specific_data
+        if SESSION_MM_ACCOUNTED_BYTES_KEY not in data:
+            data[SESSION_MM_ACCOUNTED_BYTES_KEY] = mm_item_payload_nbytes(
+                item, seen_storages
+            )
+        if SESSION_MM_IMMEDIATE_EVICT_KEY not in data:
+            data[SESSION_MM_IMMEDIATE_EVICT_KEY] = mm_item_needs_immediate_evict(item)
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -248,13 +353,18 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             resolve_multimodal_item_identity,
         )
 
+        metadata = self.model_specific_data
+        if any(k in metadata for k in _SESSION_MM_INTERNAL_KEYS):
+            metadata = {
+                k: v for k, v in metadata.items() if k not in _SESSION_MM_INTERNAL_KEYS
+            }
         return resolve_multimodal_item_identity(
             existing_hash=hash_hint,
             feature=self.feature,
             precomputed_embeddings=self.precomputed_embeddings,
             modality=self.modality.name,
             input_format=self.format.name,
-            metadata=self.model_specific_data,
+            metadata=metadata,
             namespace=self.processor_fingerprint,
         )
 
@@ -734,6 +844,10 @@ class MultimodalInputs:
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
 
+    # exclusive token position before which streaming-session media payloads
+    # were evicted; stays 0 for non-session and non-evicted requests
+    released_mm_before_pos: int = 0
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -787,6 +901,10 @@ class MultimodalInputs:
         mm_items = obj.mm_items
         assert isinstance(mm_items, list)
         mm_items = [item for item in mm_items if item.is_valid()]
+
+        # snapshot rank/stage-consistent payload accounting before local
+        # reconstruction, dtype conversion, or DP vision pinning mutates items
+        stamp_mm_item_accounting(mm_items)
 
         # try reconstructing from cuda-ipc
         reconstruct_device = None
@@ -904,6 +1022,8 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
+        if other.released_mm_before_pos > self.released_mm_before_pos:
+            self.released_mm_before_pos = other.released_mm_before_pos
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

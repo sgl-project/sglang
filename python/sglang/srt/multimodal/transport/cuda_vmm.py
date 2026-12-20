@@ -912,6 +912,10 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
         self.reconstruct_tensor = None
         self._consumer_acknowledged = False
 
+    @property
+    def nbytes(self) -> int:
+        return int(self.data_nbytes)
+
     def _pool(self, device_index: int) -> _ImportedCudaVmmPool:
         return _get_imported_pool(
             fabric_handle=self.fabric_handle,

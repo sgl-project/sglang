@@ -21,9 +21,6 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
-import numpy as np
-import torch
-
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
@@ -33,9 +30,16 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import (
+    SESSION_MM_ACCOUNTED_BYTES_KEY,
+    SESSION_MM_IMMEDIATE_EVICT_KEY,
+    SESSION_MM_RELEASED_KEY,
+    is_evictable_model_specific_entry,
+    stamp_mm_item_accounting,
+    tensor_like_nbytes,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
-    CudaIpcTensorTransportProxy,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -53,49 +57,32 @@ MAX_FORKABLE_TURNS = 1024
 MAX_STREAMING_SESSION_MM_FEATURE_BYTES = 32 * 1024 * 1024
 
 
-def _tensor_like_nbytes(value, seen_storages: set) -> int:
-    if value is None:
-        return 0
-    if isinstance(value, torch.Tensor):
-        storage = value.untyped_storage()
-        key = (value.device, storage.data_ptr())
-        if key in seen_storages:
-            return 0
-        seen_storages.add(key)
-        return int(storage.nbytes())
-    if isinstance(value, np.ndarray):
-        key = ("numpy", value.ctypes.data)
-        if key in seen_storages:
-            return 0
-        seen_storages.add(key)
-        return int(value.nbytes)
-    if isinstance(value, array):
-        return len(value) * value.itemsize
-    if isinstance(value, (list, tuple)):
-        return sum(_tensor_like_nbytes(elem, seen_storages) for elem in value)
-    return 0
+def _item_needs_immediate_evict(item) -> bool:
+    stamped = item.model_specific_data.get(SESSION_MM_IMMEDIATE_EVICT_KEY)
+    if stamped is not None:
+        return bool(stamped)
+    return item.has_cuda_ipc_proxy() or item.get_embedding_pool_lease() is not None
 
 
-def _mm_item_has_payload(item) -> bool:
-    return (
-        item.feature is not None
-        or item.precomputed_embeddings is not None
-        or item.has_cuda_ipc_proxy()
-        or item.get_embedding_pool_lease() is not None
-        or "pre_chunked_input_ids" in item.model_specific_data
-    )
+def _ensure_mm_items_accounted(mm_items, start_idx: int) -> None:
+    unaccounted = [
+        mm_items[idx]
+        for idx in range(start_idx, len(mm_items))
+        if not mm_items[idx].model_specific_data.get(SESSION_MM_RELEASED_KEY, False)
+        and SESSION_MM_ACCOUNTED_BYTES_KEY not in mm_items[idx].model_specific_data
+    ]
+    if unaccounted:
+        stamp_mm_item_accounting(unaccounted)
 
 
 def _mm_items_retained_bytes(mm_items, start_idx: int) -> int:
-    seen_storages: set = set()
+    _ensure_mm_items_accounted(mm_items, start_idx)
     total = 0
     for idx in range(start_idx, len(mm_items)):
         item = mm_items[idx]
-        total += _tensor_like_nbytes(item.feature, seen_storages)
-        total += _tensor_like_nbytes(item.precomputed_embeddings, seen_storages)
-        total += _tensor_like_nbytes(
-            item.model_specific_data.get("pre_chunked_input_ids"), seen_storages
-        )
+        if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
+            continue
+        total += int(item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY])
     return total
 
 
@@ -111,13 +98,14 @@ def _release_mm_item_payload(item) -> None:
     item.release_transport_proxies()
     item.feature = None
     item.precomputed_embeddings = None
-    item.model_specific_data.pop("pre_chunked_input_ids", None)
     for key in [
         k
         for k, v in item.model_specific_data.items()
-        if isinstance(v, CudaIpcTensorTransportProxy)
+        if is_evictable_model_specific_entry(k, v)
     ]:
         item.model_specific_data.pop(key, None)
+    item.model_specific_data[SESSION_MM_RELEASED_KEY] = True
+    item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] = 0
 
 
 class Session:
@@ -129,6 +117,8 @@ class Session:
         timeout: Optional[float] = None,
         share_history_supported: bool = False,
         max_retained_mm_feature_bytes: int = MAX_STREAMING_SESSION_MM_FEATURE_BYTES,
+        tree_cache: Optional[BasePrefixCache] = None,
+        mm_eviction_supported: bool = True,
     ):
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
         self.share_history_supported = share_history_supported
@@ -136,6 +126,8 @@ class Session:
         self.streaming = streaming
         self.timeout = timeout
         self.max_retained_mm_feature_bytes = max_retained_mm_feature_bytes
+        self._tree_cache = tree_cache
+        self.mm_eviction_supported = mm_eviction_supported
         self.last_active_time: float = time.monotonic()
         # rid -> that turn's request; a new turn may continue from any of them.
         self.turns: Dict[str, Req] = {}
@@ -332,11 +324,15 @@ class Session:
             )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
-            if self._slot_dropped_after_mm_release:
+            if (
+                self._released_mm_before_pos > 0
+                and self._missing_reusable_prefix_for_released_mm()
+            ):
                 abort = True
                 abort_message = (
-                    "Streaming session cannot resume after abort because "
-                    "historical media features were released."
+                    "Streaming session cannot continue because its reusable KV "
+                    "prefix no longer covers historical media whose features "
+                    "were released."
                 )
             elif self._inflight:
                 abort = True
@@ -536,7 +532,7 @@ class Session:
         )
 
     @staticmethod
-    def _fork_media(inputs, *, end: int, fork_len: int, released_before_pos: int = 0):
+    def _fork_media(inputs, *, end: int, fork_len: int):
         """The media before token ``end``, for a fork whose ids are ``fork_len``
         long. The fork owns the container, items and per-token metadata and
         shares only feature tensors, so its release leaves the session's media."""
@@ -553,13 +549,7 @@ class Session:
                 raise ValueError(
                     "A fork cannot share media still held by a transport proxy."
                 )
-            if (
-                released_before_pos > 0
-                and item.offsets
-                and max(stop for _, stop in item.offsets) < released_before_pos
-                and item.feature is None
-                and item.precomputed_embeddings is None
-            ):
+            if item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False):
                 raise ValueError(
                     "A fork cannot replay media whose features were released "
                     "from the streaming session."
@@ -617,7 +607,6 @@ class Session:
                 last_req.multimodal_inputs,
                 end=end,
                 fork_len=len(input_ids),
-                released_before_pos=self._released_mm_before_pos,
             )
         except ValueError as error:
             abort_message = str(error)
@@ -691,7 +680,21 @@ class Session:
         )
         if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
             del self._turn_outputs[next(iter(self._turn_outputs))]
-        req._session_mm_items.clear()
+        # retraction calls finish_req with finished_reason=None; keep this
+        # turn's item list until the turn truly finishes or aborts so a
+        # cancelled queued retry still releases its CUDA IPC slices
+        if req.finished_reason is not None:
+            req._session_mm_items.clear()
+
+    def _missing_reusable_prefix_for_released_mm(self) -> bool:
+        if self._slot_dropped_after_mm_release:
+            return True
+        if self._tree_cache is None:
+            return False
+        reusable = self._tree_cache.streaming_session_reusable_prefix_len(
+            self.session_id
+        )
+        return reusable is not None and reusable < self._released_mm_before_pos
 
     def release_committed_mm_features(self, committed_prefix_len: int) -> int:
         """Evict committed historical media payloads above this session's byte cap.
@@ -700,13 +703,19 @@ class Session:
         in session-owned KV on the next turn) are eligible. Transport proxies
         and embedding-pool leases on committed items are released immediately.
         """
-        if not self.streaming or committed_prefix_len <= 0 or not self.turns:
+        if (
+            not self.streaming
+            or not self.mm_eviction_supported
+            or committed_prefix_len <= 0
+            or not self.turns
+        ):
             return 0
         [last_req] = self.turns.values()
         mm_inputs = last_req.multimodal_inputs
         if (
             mm_inputs is None
             or not mm_inputs.has_causal_image_positions
+            or mm_inputs.image_offsets is not None
             or not mm_inputs.mm_items
         ):
             return 0
@@ -714,10 +723,13 @@ class Session:
         mm_items = mm_inputs.mm_items
         released = 0
 
+        def _is_released(item) -> bool:
+            return bool(item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False))
+
         def _advance_cursor() -> None:
-            while self._next_unreleased_mm_idx < len(
-                mm_items
-            ) and not _mm_item_has_payload(mm_items[self._next_unreleased_mm_idx]):
+            while self._next_unreleased_mm_idx < len(mm_items) and _is_released(
+                mm_items[self._next_unreleased_mm_idx]
+            ):
                 self._next_unreleased_mm_idx += 1
 
         _advance_cursor()
@@ -726,12 +738,12 @@ class Session:
         # shared IPC/VMM/embedding pools never fill up across turns
         for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
             item = mm_items[idx]
-            if not item.offsets:
+            if _is_released(item) or not item.offsets:
                 continue
             item_end = max(stop for _, stop in item.offsets)
             if item_end >= committed_prefix_len:
                 continue
-            if item.has_cuda_ipc_proxy() or item.get_embedding_pool_lease() is not None:
+            if _item_needs_immediate_evict(item):
                 _release_mm_item_payload(item)
                 self._released_mm_before_pos = max(
                     self._released_mm_before_pos, item_end + 1
@@ -740,29 +752,30 @@ class Session:
 
         _advance_cursor()
         live_bytes = _mm_items_retained_bytes(mm_items, self._next_unreleased_mm_idx)
-        if live_bytes <= self.max_retained_mm_feature_bytes:
-            return released
+        if live_bytes > self.max_retained_mm_feature_bytes:
+            for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
+                if live_bytes <= self.max_retained_mm_feature_bytes:
+                    break
+                item = mm_items[idx]
+                if _is_released(item) or not item.offsets:
+                    continue
+                item_end = max(stop for _, stop in item.offsets)
+                if item_end >= committed_prefix_len:
+                    continue
+                item_bytes = int(
+                    item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
+                )
+                _release_mm_item_payload(item)
+                self._released_mm_before_pos = max(
+                    self._released_mm_before_pos, item_end + 1
+                )
+                live_bytes = max(0, live_bytes - item_bytes)
+                released += 1
 
-        for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
-            if live_bytes <= self.max_retained_mm_feature_bytes:
-                break
-            item = mm_items[idx]
-            if not item.offsets or not _mm_item_has_payload(item):
-                continue
-            item_end = max(stop for _, stop in item.offsets)
-            if item_end >= committed_prefix_len:
-                continue
-            _release_mm_item_payload(item)
-            self._released_mm_before_pos = max(
-                self._released_mm_before_pos, item_end + 1
-            )
-            released += 1
             _advance_cursor()
-            live_bytes = _mm_items_retained_bytes(
-                mm_items, self._next_unreleased_mm_idx
-            )
 
-        _advance_cursor()
+        if self._released_mm_before_pos > mm_inputs.released_mm_before_pos:
+            mm_inputs.released_mm_before_pos = self._released_mm_before_pos
         return released
 
     def on_streaming_slot_released(self) -> None:
@@ -777,12 +790,22 @@ class Session:
 
 class SessionController:
     def __init__(
-        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+        self,
+        tree_cache: BasePrefixCache,
+        share_history_supported: bool = False,
+        mm_eviction_supported: bool = True,
     ):
         self.sessions: Dict[str, Session] = {}
         self.share_history_supported = share_history_supported
+        self.mm_eviction_supported = mm_eviction_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
+
+    def on_cache_reset(self) -> None:
+        """Notify streaming sessions that /flush_cache cleared parked KV slots."""
+        for session in self.sessions.values():
+            if session.streaming:
+                session.on_streaming_slot_released()
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self.sessions
@@ -805,6 +828,8 @@ class SessionController:
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
                 share_history_supported=self.share_history_supported,
+                tree_cache=self.tree_cache,
+                mm_eviction_supported=self.mm_eviction_supported,
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -909,8 +934,20 @@ class SessionController:
                 mm_item.is_video()
                 and "pre_chunked_input_ids" in mm_item.model_specific_data
             ):
+                old_bytes = tensor_like_nbytes(
+                    mm_item.model_specific_data.get("pre_chunked_input_ids"), set()
+                )
                 # EVS indexes this snapshot with the absolute frame offsets below.
-                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
+                new_snapshot = padded_prompt[:]
+                mm_item.set("pre_chunked_input_ids", new_snapshot)
+                if SESSION_MM_ACCOUNTED_BYTES_KEY in mm_item.model_specific_data:
+                    new_bytes = tensor_like_nbytes(new_snapshot, set())
+                    mm_item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY] = max(
+                        0,
+                        int(mm_item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY])
+                        - old_bytes
+                        + new_bytes,
+                    )
             if mm_item.offsets:
                 mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)

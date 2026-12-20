@@ -26,13 +26,24 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.managers import mm_schedule
-from sglang.srt.managers.io_struct import CloseSessionReqInput
-from sglang.srt.managers.mm_schedule import _get_chunked_prefill_embedding
+from sglang.srt.managers.io_struct import (
+    CloseSessionReqInput,
+    OpenSessionReqInput,
+    TokenizedGenerateReqInput,
+)
+from sglang.srt.managers.mm_utils import (
+    _active_mm_items,
+    _embed_mm_inputs_with_split,
+    embed_mm_inputs,
+    strip_mm_features_for_pp_relay,
+)
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
+    SESSION_MM_RELEASED_KEY,
     MultimodalDataItem,
     MultimodalInputs,
+    MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
@@ -840,14 +851,394 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
                 _recv("r1", [1, 2]), tokenizer=None, vocab_size=VOCAB
             )
         self.assertIsInstance(nxt.to_finish, FINISH_ABORT)
-        self.assertIn("cannot resume after abort", nxt.to_finish.message)
+        self.assertIn("reusable KV prefix no longer covers", nxt.to_finish.message)
 
-    def test_chunked_prefill_embedding_skips_released_pre_prefix_video_items(self):
-        # multi-span video item from turn 0 has feature=None before extend_prefix_len=10
+    def test_flush_cache_and_shrunk_reusable_prefix_reject_append_after_release(self):
+        class _StubCache:
+            def __init__(self, reusable: int):
+                self.reusable = reusable
+
+            def streaming_session_reusable_prefix_len(self, session_id: str) -> int:
+                return self.reusable
+
+            def release_radix_session(self, session_id: str) -> None:
+                pass
+
+            def release_session(self, session_id: str) -> None:
+                pass
+
+        cache = _StubCache(reusable=12)
+        controller = SessionController(cache)
+        controller.open(
+            OpenSessionReqInput(session_id="s", capacity_of_str_len=0, streaming=True)
+        )
+        session = controller.get("s")
+        session.max_retained_mm_feature_bytes = 1024
+        req, _, _ = self._append_packed_turn(
+            session, "r0", num_tokens=10, buf_bytes=4096
+        )
+        session.release_committed_mm_features(len(req.origin_input_ids) + 2)
+        self.assertGreater(session._released_mm_before_pos, 0)
+
+        # while the parked slot still covers released media, append succeeds
+        with get_parallel().override(tp_rank=0):
+            ok = session.create_req(
+                _recv("r1", [1, 2]), tokenizer=None, vocab_size=VOCAB
+            )
+        self.assertIsNone(ok.to_finish)
+        session.abort_req()
+
+        # if the parked prefix disappears (e.g. /flush_cache resets slots), append rejects
+        cache.reusable = 0
+        with get_parallel().override(tp_rank=0):
+            rejected = session.create_req(
+                _recv("r2", [1, 2]), tokenizer=None, vocab_size=VOCAB
+            )
+        self.assertIsInstance(rejected.to_finish, FINISH_ABORT)
+        self.assertIn("reusable KV prefix no longer covers", rejected.to_finish.message)
+
+        # explicit on_cache_reset also rejects even without a slot-length query
+        controller2 = SessionController(None)
+        controller2.open(
+            OpenSessionReqInput(session_id="s2", capacity_of_str_len=0, streaming=True)
+        )
+        s2 = controller2.get("s2")
+        s2.max_retained_mm_feature_bytes = 1024
+        req2, _, _ = self._append_packed_turn(s2, "r0", num_tokens=10, buf_bytes=4096)
+        s2.release_committed_mm_features(len(req2.origin_input_ids) + 2)
+        controller2.on_cache_reset()
+        with get_parallel().override(tp_rank=0):
+            rejected2 = s2.create_req(
+                _recv("r1", [1, 2]), tokenizer=None, vocab_size=VOCAB
+            )
+        self.assertIsInstance(rejected2.to_finish, FINISH_ABORT)
+
+    def test_pp_stages_agree_on_eviction_and_fork_admission(self):
+        # PP stage 0 receives the full feature tensor and relays a feature-stripped
+        # copy to PP stage 1; both stages must compute identical eviction state
+        stage0_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 4)],
+            feature=torch.ones(8192, dtype=torch.uint8),
+            hash=98765,
+        )
+        stage0_item.set_pad_value()
+        stage0_out = MultimodalProcessorOutput(
+            input_ids=list(range(10)), mm_items=[stage0_item]
+        )
+        wire_req = TokenizedGenerateReqInput(
+            rid="r0",
+            input_text="",
+            input_ids=list(range(10)),
+            mm_inputs=stage0_out,
+            sampling_params=SamplingParams(max_new_tokens=2),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            input_embeds=None,
+            token_type_ids=None,
+        )
+        [stage1_wire_req] = strip_mm_features_for_pp_relay([wire_req])
+        self.assertIsNone(stage1_wire_req.mm_inputs.mm_items[0].feature)
+
+        stage0_mm = MultimodalInputs.from_processor_output(stage0_out)
+        stage1_mm = MultimodalInputs.from_processor_output(stage1_wire_req.mm_inputs)
+        self.assertIsNone(stage1_mm.mm_items[0].feature)
+
+        sessions = []
+        for sid, mm in (("s0", stage0_mm), ("s1", stage1_mm)):
+            s = Session(
+                capacity_of_str_len=0,
+                session_id=sid,
+                streaming=True,
+                max_retained_mm_feature_bytes=4096,
+            )
+            req = s.create_req(
+                _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+            )
+            req.extend_image_inputs(mm)
+            req.output_ids.extend([99, 100])
+            req.finished_reason = FINISH_LENGTH(length=2)
+            s.finish_req(req)
+            released = s.release_committed_mm_features(12)
+            self.assertEqual(released, 1)
+            sessions.append(s)
+
+        self.assertEqual(
+            sessions[0]._released_mm_before_pos, sessions[1]._released_mm_before_pos
+        )
+        self.assertEqual(sessions[0]._released_mm_before_pos, 5)
+        with get_parallel().override(tp_rank=0):
+            fork0 = sessions[0].create_req(
+                _recv("f0", [7], parent="r0", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            fork1 = sessions[1].create_req(
+                _recv("f1", [7], parent="r0", offset=-1),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+        self.assertIsInstance(fork0.to_finish, FINISH_ABORT)
+        self.assertIsInstance(fork1.to_finish, FINISH_ABORT)
+
+    def test_step3_vl_patch_pixel_values_counted_and_released_preserving_grid_metadata(
+        self,
+    ):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="step3",
+            streaming=True,
+            max_retained_mm_feature_bytes=8192,
+        )
+        req = session.create_req(
+            _recv("r0", list(range(12))), tokenizer=None, vocab_size=VOCAB
+        )
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.int64)
+        crops = torch.ones((16, 1024), dtype=torch.uint8)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(2, 5)],
+            feature=torch.ones(1024, dtype=torch.uint8),
+            model_specific_data={
+                "patch_pixel_values": crops,
+                "image_grid_thw": grid,
+            },
+        )
+        item.set_pad_value()
+        req.extend_image_inputs(MultimodalInputs(mm_items=[item]))
+        req.output_ids.extend([99])
+        req.finished_reason = FINISH_LENGTH(length=1)
+        session.finish_req(req)
+
+        # thumbnail is 1 KiB (< 8 KiB cap), but 16 KiB crops exceed cap -> evict both
+        released = session.release_committed_mm_features(13)
+        self.assertEqual(released, 1)
+        self.assertIsNone(item.feature)
+        self.assertNotIn("patch_pixel_values", item.model_specific_data)
+        self.assertIn("image_grid_thw", item.model_specific_data)
+        self.assertEqual(_mm_items_retained_bytes([item], 0), 0)
+
+    def test_llava_image_offsets_and_unsupported_model_skip_eviction(self):
+        # LLaVA / LLaVA-Vid populate image_offsets and read pixel_values[0].ndim
+        llava_session = Session(
+            capacity_of_str_len=0,
+            session_id="llava",
+            streaming=True,
+            max_retained_mm_feature_bytes=0,
+        )
+        req = llava_session.create_req(
+            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE, offsets=[(2, 5)], feature=torch.ones(1024)
+        )
+        item.set_pad_value()
+        req.extend_image_inputs(
+            MultimodalInputs(mm_items=[item], image_offsets=[2], image_pad_len=[4])
+        )
+        req.output_ids.extend([99])
+        req.finished_reason = FINISH_LENGTH(length=1)
+        llava_session.finish_req(req)
+        self.assertEqual(llava_session.release_committed_mm_features(11), 0)
+        self.assertIsNotNone(item.feature)
+
+        # explicit mm_eviction_supported=False (e.g. transformers backend) skips eviction
+        unsupported = Session(
+            capacity_of_str_len=0,
+            session_id="tf",
+            streaming=True,
+            max_retained_mm_feature_bytes=0,
+            mm_eviction_supported=False,
+        )
+        req2, items2, _ = self._append_packed_turn(
+            unsupported, "r0", num_tokens=10, buf_bytes=4096
+        )
+        self.assertEqual(unsupported.release_committed_mm_features(100), 0)
+        self.assertTrue(all(it.feature is not None for it in items2))
+
+    def test_retract_keeps_session_mm_items_for_queued_abort_cleanup(self):
+        session = Session(
+            capacity_of_str_len=0,
+            session_id="s",
+            streaming=True,
+            max_retained_mm_feature_bytes=1024 * 1024,
+        )
+        req = session.create_req(
+            _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+        )
+        proxy = MagicMock(spec=CudaIpcTensorTransportProxy)
+        proxy.consumer_count = 1
+        proxy.nbytes = 4096
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 2)],
+            feature=proxy,
+            hash=111,
+            pad_value=222,
+        )
+        item.set_identity(b"\x03" * 32)
+        req.extend_image_inputs(MultimodalInputs(mm_items=[item]))
+
+        # retract calls finish_req with finished_reason=None -> must keep _session_mm_items
+        session.finish_req(req)
+        self.assertEqual(req._session_mm_items, [item])
+        req.release_mm_inputs_on_abort()
+        proxy.release_without_reconstruction.assert_called_once_with(1)
+        self.assertEqual(req._session_mm_items, [])
+
+    def test_dp_vision_live_non_owner_feature_none_kept_while_released_item_dropped(
+        self,
+    ):
+        # under TP=2 + DP vision, a live non-owner video clip has feature=None
+        # without SESSION_MM_RELEASED_KEY; both ranks must keep live items and
+        # drop only items explicitly marked released
+        released_clip = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(1, 2), (4, 5)],
+            feature=None,
+            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+        )
+        released_clip.set_identity(b"\x10" * 32)
+        live_non_owner_clip = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(7, 8), (9, 10)],
+            feature=None,
+        )
+        live_non_owner_clip.set_identity(b"\x15" * 32)
+        new_clip = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[(12, 13), (15, 16)],
+            feature=torch.ones(4, 8),
+        )
+        new_clip.set_identity(b"\x20" * 32)
+
+        mm = MultimodalInputs(
+            mm_items=[released_clip, live_non_owner_clip, new_clip],
+            released_mm_before_pos=6,
+        )
+        active = _active_mm_items(mm, extend_prefix_len=11)
+        self.assertEqual(active, [live_non_owner_clip, new_clip])
+
+        # fast path when nothing was evicted skips filtering completely
+        non_evicted = MultimodalInputs(
+            mm_items=[live_non_owner_clip, new_clip], released_mm_before_pos=0
+        )
+        self.assertEqual(
+            _active_mm_items(non_evicted, extend_prefix_len=11),
+            [live_non_owner_clip, new_clip],
+        )
+
+        # TP rank 0 (owner) and TP rank 1 (non-owner with feature=None after DP
+        # pinning) both stamp pre-pinning accounting and agree on eviction
+        rank_sessions = []
+        for rank in (0, 1):
+            raw_item = MultimodalDataItem(
+                modality=Modality.VIDEO,
+                offsets=[(1, 4)],
+                feature=torch.ones(8192, dtype=torch.uint8),
+                hash=54321,
+            )
+            raw_item.set_pad_value()
+            mm_rank = MultimodalInputs.from_processor_output(
+                MultimodalProcessorOutput(
+                    input_ids=list(range(10)), mm_items=[raw_item]
+                )
+            )
+            if rank == 1:
+                # simulate non-owner DP vision rank releasing its local feature
+                mm_rank.mm_items[0].feature = None
+            s = Session(
+                capacity_of_str_len=0,
+                session_id=f"dp-{rank}",
+                streaming=True,
+                max_retained_mm_feature_bytes=4096,
+            )
+            req = s.create_req(
+                _recv("r0", list(range(10))), tokenizer=None, vocab_size=VOCAB
+            )
+            req.extend_image_inputs(mm_rank)
+            req.output_ids.extend([99])
+            req.finished_reason = FINISH_LENGTH(length=1)
+            s.finish_req(req)
+            self.assertEqual(s.release_committed_mm_features(11), 1)
+            rank_sessions.append(s)
+        self.assertEqual(
+            rank_sessions[0]._released_mm_before_pos,
+            rank_sessions[1]._released_mm_before_pos,
+        )
+
+    def test_embed_mm_inputs_drops_released_items_before_precomputed_embedding_path(
+        self,
+    ):
+        # turn 0's precomputed embedding was released; turn 1 brings a new
+        # encoder-provided precomputed embedding with no raw pixels
+        released_img = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 2)],
+            feature=None,
+            precomputed_embeddings=None,
+            model_specific_data={SESSION_MM_RELEASED_KEY: True},
+        )
+        released_img.set_identity(b"\x30" * 32)
+        expected = torch.arange(2 * 8, dtype=torch.float32).reshape(2, 8)
+        new_img = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(12, 13)],
+            feature=None,
+            precomputed_embeddings=expected,
+        )
+        new_img.set_identity(b"\x40" * 32)
+
+        mm = MultimodalInputs(
+            mm_items=[released_img, new_img],
+            im_token_id=9,
+            released_mm_before_pos=3,
+        )
+        # chunk covers positions [10, 16); positions 12, 13 hold new_img's pad values
+        input_ids = torch.tensor(
+            [1, 2, *new_img.padding_sequence(2), 3, 4], dtype=torch.long
+        )
+        emb_layer = torch.nn.Embedding(16, 8)
+
+        def fail_vit(_items):
+            raise AssertionError("raw ViT path must not run for precomputed items")
+
+        out, _ = embed_mm_inputs(
+            mm_inputs_list=[mm],
+            extend_prefix_lens=[10],
+            extend_seq_lens=[6],
+            input_ids=input_ids.clone(),
+            input_embedding=emb_layer,
+            data_embedding_func_mapping={Modality.IMAGE: fail_vit},
+        )
+        torch.testing.assert_close(out[2:4], expected)
+
+        # adaptive encoder split path must also classify this request as precomputed
+        fake_fb = SimpleNamespace(
+            extend_seq_lens_cpu=[6],
+            mm_inputs=[mm],
+        )
+        out_split, _ = _embed_mm_inputs_with_split(
+            mm_inputs_list=[mm],
+            extend_prefix_lens=[10],
+            extend_seq_lens=[6],
+            input_ids=input_ids.clone(),
+            forward_batch=fake_fb,
+            input_embedding=emb_layer,
+            data_embedding_func_mapping={Modality.IMAGE: fail_vit},
+        )
+        torch.testing.assert_close(out_split[2:4], expected)
+
+    def test_embed_mm_inputs_skips_released_pre_prefix_video_items(self):
+        # multi-span video item from turn 0 was released before extend_prefix_len=10
         released_video = MultimodalDataItem(
             modality=Modality.VIDEO,
             offsets=[(2, 3), (5, 6)],
             feature=None,
+            model_specific_data={SESSION_MM_RELEASED_KEY: True},
         )
         released_video.set_identity(b"\x10" * 32)
         live_video = MultimodalDataItem(
@@ -858,29 +1249,34 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         live_video.set_identity(b"\x20" * 32)
 
         encoded_items = []
+        expected = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
 
         def fake_embed(items):
             encoded_items.extend(items)
-            # 4 tokens for live_video's two 2-token spans
-            return torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
+            return expected
 
-        input_ids = torch.zeros(10, dtype=torch.long)
+        mm = MultimodalInputs(
+            mm_items=[released_video, live_video],
+            video_token_id=7,
+            released_mm_before_pos=7,
+        )
+        pad2 = live_video.padding_sequence(2)
+        input_ids = torch.tensor([1, 2, *pad2, 3, *pad2, 4, 5, 6], dtype=torch.long)
+        emb_layer = torch.nn.Embedding(16, 8)
         with patch.object(
             mm_schedule, "embedding_cache", MultiModalStaticCache(max_size=0)
         ):
-            emb, _ = _get_chunked_prefill_embedding(
-                data_embedding_func=fake_embed,
-                embedding_items=[released_video, live_video],
-                items_size=[0, 2],
-                prefix_length=[10],
-                extend_length=[10],
-                items_offset_list=[[(2, 3), (5, 6), (12, 13), (15, 16)]],
+            out, _ = embed_mm_inputs(
+                mm_inputs_list=[mm],
+                extend_prefix_lens=[10],
+                extend_seq_lens=[10],
                 input_ids=input_ids,
+                input_embedding=emb_layer,
+                data_embedding_func_mapping={Modality.VIDEO: fake_embed},
             )
         self.assertEqual(encoded_items, [live_video])
-        torch.testing.assert_close(
-            emb, torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
-        )
+        torch.testing.assert_close(out[2:4], expected[:2])
+        torch.testing.assert_close(out[5:7], expected[2:])
 
 
 if __name__ == "__main__":

@@ -1605,6 +1605,8 @@ class Scheduler(
             # exact depth off the page grid.
             share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
+            mm_eviction_supported=get_resolved_model_impl(self.model_config)
+            != ModelImpl.TRANSFORMERS,
         )
         self.forward_sleep_time = None
 
@@ -5583,6 +5585,7 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        uncovered_released_mm: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -5686,6 +5689,17 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            if (
+                req.multimodal_inputs is not None
+                and req.multimodal_inputs.released_mm_before_pos > 0
+                and req.prefix_len < req.multimodal_inputs.released_mm_before_pos
+            ):
+                if has_mamba_state:
+                    self._drop_unadmitted_match(
+                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                    )
+                uncovered_released_mm.append(req)
+                continue
             if adder.should_defer(req):
                 if has_mamba_state:
                     self._drop_unadmitted_match(
@@ -5761,6 +5775,18 @@ class Scheduler(
                     "The request cannot be scheduled: it fits the KV memory "
                     "pool only once memory held elsewhere is freed, and "
                     "nothing that holds memory will free it."
+                ),
+            )
+
+        for req in uncovered_released_mm:
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.release_prefill_sender(req, abort_sender=True)
+            self._abort_unavailable(
+                req,
+                message=(
+                    "Streaming session cannot continue because its reusable KV "
+                    "prefix no longer covers historical media whose features "
+                    "were released."
                 ),
             )
 
@@ -7308,6 +7334,7 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            self.session_controller.on_cache_reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()

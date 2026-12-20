@@ -466,13 +466,15 @@ def test_streaming_session_releases_committed_mm_respecting_retract_and_page_flo
     )
     tree_cache.maybe_hand_to_session(req)
 
-    # retraction (finished_reason=None): neither item may be released
+    # retraction (finished_reason=None): neither item may be released and
+    # _session_mm_items stays intact for subsequent abort cleanup
     monkeypatch.setattr(
         "sglang.srt.session.streaming_session.get_spec",
         lambda: SimpleNamespace(speculative_algorithm=None),
     )
     assert tree_cache.session.try_cache_finished_req(req)
     assert early.feature is not None and tail.feature is not None
+    assert req._session_mm_items == [early, tail]
 
     # actual finish with page_size=16: safe floor is 16 -> early (end=12) freed, tail (end=18) kept
     req.kv = tree_cache.session.slots["session-mm"].kv
@@ -480,6 +482,8 @@ def test_streaming_session_releases_committed_mm_respecting_retract_and_page_flo
     assert tree_cache.session.try_cache_finished_req(req)
     assert early.feature is None
     assert tail.feature is not None
+    assert req._session_mm_items == []
+    assert tree_cache.session.reusable_prefix_len("session-mm") == 16
 
     # speculative mamba with missing checkpoint returns 0, tracked checkpoint caps floor
     kv_mamba = ReqKvInfo(

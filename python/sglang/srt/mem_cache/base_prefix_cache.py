@@ -953,6 +953,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def release_session(self, session_id: str) -> None:
         pass
 
+    def streaming_session_reusable_prefix_len(self, session_id: str) -> Optional[int]:
+        """Reusable prefix length parked for a streaming session, or None if
+        this cache does not track streaming slots."""
+        return None
+
     def release_radix_session(self, session_id: str) -> None:
         pass
 

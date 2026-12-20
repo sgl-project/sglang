@@ -34,9 +34,14 @@ from sglang.srt.managers.mm_schedule import (
     get_embedding_and_mask,
 )
 from sglang.srt.managers.req_types import (
+    SESSION_MM_ACCOUNTED_BYTES_KEY,
+    SESSION_MM_IMMEDIATE_EVICT_KEY,
+    SESSION_MM_RELEASED_KEY,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
+    mm_item_needs_immediate_evict,
+    mm_item_payload_nbytes,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.multimodal.cache.digest import structured_digest
@@ -415,6 +420,25 @@ def _fill_mm_placeholder_token_ids_from_pad_values(
     )
 
 
+def _active_mm_items(
+    mm_inputs: MultimodalInputs, extend_prefix_len: int
+) -> List[MultimodalDataItem]:
+    """Items still eligible for embedding on this chunk, skipping committed
+    items whose payloads were evicted by a streaming session."""
+    if mm_inputs.released_mm_before_pos <= 0:
+        return [item for item in mm_inputs.mm_items if item is not None]
+    return [
+        item
+        for item in mm_inputs.mm_items
+        if item is not None
+        and not (
+            item.model_specific_data.get(SESSION_MM_RELEASED_KEY, False)
+            and item.offsets
+            and max(stop for _, stop in item.offsets) < extend_prefix_len
+        )
+    ]
+
+
 def embed_mm_inputs(
     mm_inputs_list: List[MultimodalInputs],
     extend_prefix_lens: List[int],
@@ -448,9 +472,11 @@ def embed_mm_inputs(
 
     # 1. Calculate the multimodal data which exists in input_ids, with the help of pad_values
     # we assume that multimodal data are represented with its pad_values in input_ids
-    item_flatten_list = []
-    for mm_inputs in mm_inputs_list:
-        item_flatten_list += [item for item in mm_inputs.mm_items if item is not None]
+    per_req_items = [
+        _active_mm_items(mm_inputs, prefix_len)
+        for mm_inputs, prefix_len in zip(mm_inputs_list, extend_prefix_lens)
+    ]
+    item_flatten_list = [item for req_items in per_req_items for item in req_items]
 
     # deepstack_embeddings: per-modality
     modalities, embeddings, masks, deepstack_embeddings = [], [], [], []
@@ -478,11 +504,9 @@ def embed_mm_inputs(
             # calculate per request items length offset
             items_size = [0]
             items_offsets = []
-            for mm_inputs in mm_inputs_list:
+            for req_items in per_req_items:
                 mm_items = [
-                    item
-                    for item in mm_inputs.mm_items
-                    if item.is_modality(modality=modality)
+                    item for item in req_items if item.is_modality(modality=modality)
                 ]
                 items_size.append(items_size[-1] + len(mm_items))
                 items_offsets.append(
@@ -580,7 +604,7 @@ def _embed_mm_inputs_with_split(
     precomputed_req_indices = []
     non_precomputed_req_indices = []
     for idx, mm_input in enumerate(mm_inputs_list):
-        items = [item for item in mm_input.mm_items if item is not None]
+        items = _active_mm_items(mm_input, extend_prefix_lens[idx])
         if items and all(
             getattr(item, "precomputed_embeddings", None) is not None for item in items
         ):
@@ -1889,13 +1913,43 @@ def _strip_mm_features(req):
     if not isinstance(req.mm_inputs, MultimodalProcessorOutput):
         return req
     items = req.mm_inputs.mm_items
-    if not any(item.hash is not None and item.feature is not None for item in items):
+    if not any(
+        (item.hash is not None and item.feature is not None)
+        or item.get_embedding_pool_lease() is not None
+        for item in items
+    ):
         return req
     # An unhashed item keeps its feature: the next stage hashes it to derive the pad value.
-    stripped_items = [
-        msgspec.structs.replace(item, feature=None) if item.hash is not None else item
-        for item in items
-    ]
+    # Stamp arrival payload accounting in reverse order (matching
+    # stamp_mm_item_accounting) before stripping so every PP stage agrees on
+    # streaming-session eviction boundaries and fork admission.
+    seen_storages: set = set()
+    item_bytes = [0] * len(items)
+    for idx in range(len(items) - 1, -1, -1):
+        item = items[idx]
+        if SESSION_MM_ACCOUNTED_BYTES_KEY in item.model_specific_data:
+            item_bytes[idx] = int(
+                item.model_specific_data[SESSION_MM_ACCOUNTED_BYTES_KEY]
+            )
+        else:
+            item_bytes[idx] = mm_item_payload_nbytes(item, seen_storages)
+    stripped_items = []
+    for idx, item in enumerate(items):
+        if item.hash is None and item.get_embedding_pool_lease() is None:
+            stripped_items.append(item)
+            continue
+        data = dict(item.model_specific_data)
+        if SESSION_MM_ACCOUNTED_BYTES_KEY not in data:
+            data[SESSION_MM_ACCOUNTED_BYTES_KEY] = item_bytes[idx]
+        if SESSION_MM_IMMEDIATE_EVICT_KEY not in data:
+            data[SESSION_MM_IMMEDIATE_EVICT_KEY] = mm_item_needs_immediate_evict(item)
+        stripped_items.append(
+            msgspec.structs.replace(
+                item,
+                feature=None if item.hash is not None else item.feature,
+                model_specific_data=data,
+            )
+        )
     stripped_mm_inputs = msgspec.structs.replace(req.mm_inputs, mm_items=stripped_items)
     return msgspec.structs.replace(req, mm_inputs=stripped_mm_inputs)
 

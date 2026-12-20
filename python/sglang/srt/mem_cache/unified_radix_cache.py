@@ -6035,6 +6035,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def release_session(self, session_id: str) -> None:
         self.session.release_session(session_id)
 
+    def streaming_session_reusable_prefix_len(self, session_id: str) -> Optional[int]:
+        return self.session.reusable_prefix_len(session_id)
+
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
 
