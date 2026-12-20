@@ -29,45 +29,31 @@ ENV = {
 def clean_environment(monkeypatch):
     for name in ENV:
         monkeypatch.delenv(name, raising=False)
+    yield
+    deepep_hccl.clear_buffer_size()
+
+
+calculate_size = deepep_hccl.get_deepep_hccl_buffer_size
 
 
 def size(
     mode="normal", chunk=8192, max_prefill=32768, hidden=4096, topk=8, redundant=0
 ):
-    with (
-        patch.object(deepep_hccl, "max_prefill_buffer_tokens", return_value=chunk),
-        patch.object(
-            deepep_hccl,
-            "get_exec",
-            return_value=SimpleNamespace(
-                moe=SimpleNamespace(
-                    moe_a2a_backend="deepep",
-                    deepep_mode=mode,
-                    ep_num_redundant_experts=redundant,
-                )
-            ),
-        ),
-        patch.object(
-            deepep_hccl,
-            "get_schedule",
-            return_value=SimpleNamespace(
-                max_prefill_tokens=max_prefill, chunked_prefill_size=chunk
-            ),
-        ),
-        patch.object(
-            deepep_hccl, "get_parallel", return_value=SimpleNamespace(moe_ep_size=8)
-        ),
-        patch.object(
-            deepep_hccl,
-            "model_config_of",
-            return_value=SimpleNamespace(
-                hf_text_config=SimpleNamespace(
-                    hidden_size=hidden, num_experts_per_tok=topk, n_routed_experts=128
-                )
-            ),
-        ),
+    moe = SimpleNamespace(
+        moe_a2a_backend="deepep", deepep_mode=mode, ep_num_redundant_experts=redundant
+    )
+    model = SimpleNamespace(
+        hidden_size=hidden, num_experts_per_tok=topk, n_routed_experts=128
+    )
+    with patch.multiple(
+        deepep_hccl,
+        max_prefill_buffer_tokens=lambda: chunk,
+        get_exec=lambda: SimpleNamespace(moe=moe),
+        get_schedule=lambda: SimpleNamespace(max_prefill_tokens=max_prefill),
+        get_parallel=lambda: SimpleNamespace(moe_ep_size=8),
+        model_config_of=lambda _: SimpleNamespace(hf_text_config=model),
     ):
-        return deepep_hccl.get_deepep_hccl_buffer_size(None)
+        return calculate_size(None)
 
 
 @pytest.mark.parametrize("mode", ["normal", "auto", "low_latency"])
@@ -188,14 +174,10 @@ def startup(autotune, backend="hccl"):
         dist_timeout=None,
         moe_ep_size=8,
     )
-    model = SimpleNamespace(
-        hf_text_config=SimpleNamespace(hidden_size=4096, num_experts_per_tok=8)
-    )
-    real_sizing = deepep_hccl.get_deepep_hccl_buffer_size
 
     def sizing(server_args):
         seen("calculate")
-        return real_sizing(server_args)
+        return size()
 
     def record_model_parallel(**kwargs):
         seen("model_parallel")
@@ -204,34 +186,17 @@ def startup(autotune, backend="hccl"):
     if autotune:
         os.environ["SGLANG_NPU_AUTOTUNE_DEEPEP_HCCL"] = "1"
     with (
-        patch.object(bootstrap, "get_parallel", return_value=parallel_context),
-        patch.object(bootstrap, "get_exec", return_value=context),
-        patch.object(
+        patch.multiple(
             bootstrap,
-            "init_distributed_environment",
-            side_effect=lambda **_: seen("world"),
+            get_parallel=lambda: parallel_context,
+            get_exec=lambda: context,
+            init_distributed_environment=lambda **_: seen("world"),
+            initialize_model_parallel=record_model_parallel,
+            _tag_groups_for_flashinfer_allreduce_only=lambda: seen("tag"),
+            initialize_dp_attention=lambda **_: seen("dp_attention"),
+            is_npu=lambda: backend == "hccl",
+            register_sgl_tp_rank=lambda _: seen("register"),
         ),
-        patch.object(
-            bootstrap, "initialize_model_parallel", side_effect=record_model_parallel
-        ),
-        patch.object(
-            bootstrap,
-            "_tag_groups_for_flashinfer_allreduce_only",
-            side_effect=lambda: seen("tag"),
-        ),
-        patch.object(
-            bootstrap,
-            "initialize_dp_attention",
-            side_effect=lambda **_: seen("dp_attention"),
-        ),
-        patch.object(bootstrap, "is_npu", return_value=backend == "hccl"),
-        patch.object(
-            bootstrap, "register_sgl_tp_rank", side_effect=lambda _: seen("register")
-        ),
-        patch.object(deepep_hccl, "get_exec", return_value=SimpleNamespace(moe=moe)),
-        patch.object(deepep_hccl, "get_parallel", return_value=parallel_context),
-        patch.object(deepep_hccl, "max_prefill_buffer_tokens", return_value=8192),
-        patch.object(deepep_hccl, "model_config_of", return_value=model),
         patch.object(deepep_hccl, "get_deepep_hccl_buffer_size", side_effect=sizing),
     ):
         bootstrap._init_parallel_groups(
