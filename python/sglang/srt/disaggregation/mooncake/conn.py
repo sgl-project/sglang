@@ -39,6 +39,7 @@ from sglang.srt.disaggregation.common.legacy import (
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     ChunkReady,
     Inbound,
     KvStatus,
@@ -100,7 +101,6 @@ from sglang.srt.disaggregation.mooncake.utils import (
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
-    AuxData,
     DecodeInbound,
     PrefillInbound,
 )
@@ -282,6 +282,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mooncake_v1.BODIES
+    _legacy_peer_info_types = (KVArgsRegisterInfo, TransferInfo)
+    _send_device_kv_indices = True
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -2614,7 +2616,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             src_addr = prefill_aux_ptrs[i] + length * prefill_aux_index
             data = AuxDataCodec.serialize_data_from_buffer(src_addr, length)
 
-            self.send_aux_data_to_endpoint(
+            self._send_aux_data_to_endpoint(
                 remote=req.endpoint,
                 dst_port=req.dst_port,
                 room=req.room,
@@ -2624,35 +2626,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         return 0
-
-    def send_aux_data_to_endpoint(
-        self,
-        remote: str,
-        dst_port: int,
-        room: int,
-        buffer_index: int,
-        aux_index: int,
-        data: bytes,
-    ):
-        na = NetworkAddress(remote, dst_port)
-        aux = AuxData(
-            room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
-        )
-        version = self.peer_wire_version(remote, dst_port)
-        if version.header_ver == 0:
-            frames = mooncake_legacy.encode_aux_data(aux)
-        else:
-            body, blobs = mooncake_v1.encode_aux_data(aux)
-            frames = self.wire_codec.encode(body, version=version, blobs=blobs)
-        self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
-
-    def _on_aux_data(self, aux: AuxData) -> None:
-        self._store_aux_row(
-            room=aux.room,
-            buffer_index=aux.buffer_index,
-            aux_index=aux.aux_index,
-            data=aux.data,
-        )
 
     def _get_dsa_cache_transfer_skip_flags(
         self, info: Optional[KVArgsRegisterInfo]
@@ -4075,16 +4048,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._note_sender_wire_version(inbound.body, inbound.version)
         return self._from_versioned_to_prefill(inbound)
 
-    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
-        if isinstance(body, (WireRegister, WireTransfer)):
-            self.note_peer_wire_version(body.host, body.port, version)
-        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
-            self.note_peer_wire_version(body.endpoint, body.dst_port, version)
-        elif isinstance(body, AbortNotification):
-            # An ABORT can precede the decode rank's REGISTER.
-            if body.decode_ip is not None and body.decode_port is not None:
-                self.note_peer_wire_version(body.decode_ip, body.decode_port, version)
-
     def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
         """An hv1 message to this prefill rank as its legacy parse would give
         it; a decode rank's address stands in for its legacy session key."""
@@ -4193,7 +4156,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _from_versioned_to_decode(self, inbound: Inbound) -> Optional[DecodeInbound]:
         """An hv1 message to this decode rank as its legacy parse would give it."""
         if isinstance(inbound.body, WireAuxData):
-            return mooncake_v1.parse_aux_data(inbound)
+            return common_v1.parse_aux_data(inbound)
         return common_v1.staging_to_decode(inbound.body)
 
     def _on_decode_inbound(self, body: DecodeInbound) -> None:
@@ -4505,18 +4468,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
         body, blobs = mooncake_v1.encode_register(self._registration())
-        return self.wire_codec.encode(body, version=version, blobs=blobs)
-
-    def build_transfer_frames(
-        self, *, version: WireVersion, bootstrap_room: int, **fields
-    ) -> List[bytes]:
-        if version.header_ver == 0:
-            return self.build_receiver_metadata_message(
-                bootstrap_room=bootstrap_room, **fields
-            )
-        body, blobs = common_v1.encode_transfer(
-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
-        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(

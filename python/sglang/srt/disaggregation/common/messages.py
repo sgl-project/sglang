@@ -4,10 +4,11 @@ Shared structs are what a backend's legacy (pre-negotiation) parser produces
 and what its handlers take; the legacy frames are built and parsed in
 ``common.legacy`` and each backend's ``wire.legacy``. Under Header Ver 1 the
 shared structs travel as they are, and a ``Wire*`` body stands in for each
-message whose handler takes something else: REGISTER, TRANSFER and AUX_DATA,
-whose handlers take a backend's own types, and the staging messages, whose
-legacy structs carry the prefill's transport key for the decode rank where the
-``Wire*`` bodies name the decode rank by address, like every other versioned
+message whose handler takes something else: REGISTER and TRANSFER, whose
+handlers take a backend's own types, AUX_DATA, whose row travels as a
+blob frame, and the staging messages, whose legacy structs carry the
+prefill's transport key for the decode rank where the ``Wire*`` bodies
+name the decode rank by address, like every other versioned
 message. Which body a ``(Msg Type, Transport Ver)`` carries is fixed by each
 backend's ``wire`` package. Bodies are ``array_like`` (fields go on the wire by
 position) and receivers reject unknown trailing fields, so changing a body's
@@ -166,6 +167,15 @@ class Watermark(_Message):
     round: int
     tail: int
     session_id: str
+
+
+class AuxData(msgspec.Struct, frozen=True):
+    """One metadata buffer row a prefill rank sends a decode rank over TCP."""
+
+    room: int
+    buffer_index: int
+    aux_index: int
+    data: bytes
 
 
 # ======== versioned wire bodies ========

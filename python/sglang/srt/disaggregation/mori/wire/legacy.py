@@ -1,10 +1,10 @@
-"""Mori's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
+"""Mori's legacy (pre-negotiation) REGISTER and TRANSFER frames.
 
 Frames 0..16 are frozen byte for byte to match releases before the versioned
 wire format; REGISTER appends optional trailing frame 17 (dst_aux_item_lens),
 which older peers ignore and parse_register treats as optional. Parsers return
-what the handlers use (KVArgsRegisterInfo, TransferInfo, AuxData); encoders
-take the sender's values.
+what the handlers use (KVArgsRegisterInfo, TransferInfo); encoders take the
+sender's values.
 """
 
 from __future__ import annotations
@@ -18,10 +18,15 @@ import numpy.typing as npt
 from mori.io import EngineDesc
 
 from sglang.srt.disaggregation.common import legacy
-from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    AUX_DATA_TAG,
+)
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     KvStatus,
     WireError,
 )
@@ -33,18 +38,8 @@ from sglang.srt.disaggregation.mori.peer_info import (
 
 # Frame 0 of every REGISTER, TRANSFER and KV_STATUS.
 GUARD = b"MoriMsgGuard"
-AUX_DATA_TAG = b"AUX_DATA"
 # Where a TRANSFER carries its room, after GUARD.
 _REGISTER_ROOM = b"None"
-
-
-class AuxData(msgspec.Struct, frozen=True):
-    """One metadata buffer row a prefill rank sends a decode rank over TCP."""
-
-    room: int
-    buffer_index: int
-    aux_index: int
-    data: bytes
 
 
 def _ascii(value) -> bytes:
@@ -250,31 +245,6 @@ def parse_transfer(msg: List[bytes]) -> TransferInfo:
     )
 
 
-# ======== AUX_DATA ========
-
-
-def encode_aux_data(aux: AuxData) -> List[bytes]:
-    return [
-        AUX_DATA_TAG,
-        _ascii(aux.room),
-        _ascii(aux.buffer_index),
-        _ascii(aux.aux_index),
-        struct.pack(">I", len(aux.data)),
-        aux.data,
-    ]
-
-
-def parse_aux_data(msg: List[bytes]) -> AuxData:
-    room = int(msg[1].decode("ascii"))
-    buffer_index = int(msg[2].decode("ascii"))
-    aux_index = int(msg[3].decode("ascii"))
-    data_length = struct.unpack(">I", msg[4])[0]
-    data = msg[5]
-    if len(data) != data_length:
-        raise WireError(f"AUX_DATA length mismatch for bootstrap_room {room}")
-    return AuxData(room=room, buffer_index=buffer_index, aux_index=aux_index, data=data)
-
-
 # ======== dispatch ========
 
 
@@ -327,7 +297,7 @@ def _parse_to_decode(
 ) -> Optional[DecodeInbound]:
     tag = msg[0]
     if tag == AUX_DATA_TAG:
-        return parse_aux_data(msg)
+        return legacy.parse_aux_data(msg)
     if tag == ABORT_ACK_TAG:
         if not accept_abort_ack:
             return None

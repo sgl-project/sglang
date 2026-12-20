@@ -1,7 +1,7 @@
 """Mori's Transport Ver 1 (tv1): the body each message type carries, the
 REGISTER export, which travels as its own blob frame, and the conversions
 between the ``Wire*`` bodies and what the handlers take (KVArgsRegisterInfo,
-TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
+TransferInfo), as ``wire.legacy`` does for legacy frames.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from sglang.srt.disaggregation.mori.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
 )
-from sglang.srt.disaggregation.mori.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
 
@@ -196,30 +195,4 @@ def parse_transfer(inbound: Inbound, *, engine_key: str) -> TransferInfo:
         required_dst_info_num=transfer.required_dst_info_num,
         is_dummy=transfer.is_dummy,
         decode_prefix_len=transfer.decode_prefix_len or None,
-    )
-
-
-# ======== AUX_DATA ========
-
-
-def encode_aux_data(aux: AuxData) -> Tuple[WireAuxData, List[bytes]]:
-    """Unlike legacy, no length frame: the blob frame carries the length."""
-    return (
-        WireAuxData(
-            room=aux.room,
-            buffer_index=aux.buffer_index,
-            aux_index=aux.aux_index,
-            data=0,
-        ),
-        [aux.data],
-    )
-
-
-def parse_aux_data(inbound: Inbound) -> AuxData:
-    body: WireAuxData = inbound.body
-    return AuxData(
-        room=body.room,
-        buffer_index=body.buffer_index,
-        aux_index=body.aux_index,
-        data=inbound.blob(body.data),
     )

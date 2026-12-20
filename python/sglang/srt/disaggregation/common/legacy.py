@@ -2,13 +2,15 @@
 
 Frozen: build and parse them byte for byte as releases before the versioned
 wire format did. Each message is a tag frame followed by one decimal ASCII
-frame per field. Backend-specific legacy frames live in each backend's own
+frame per field, except that AUX_DATA ends with a big-endian u32 length frame
+and the raw row. Backend-specific legacy frames live in each backend's own
 ``wire.legacy`` module.
 """
 
 from __future__ import annotations
 
 import logging
+import struct
 from typing import Callable, Dict, List, Optional, Type
 
 import msgspec
@@ -16,17 +18,20 @@ import msgspec
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     Bootstrap,
     ChunkReady,
     StagingReq,
     StagingRsp,
     Watermark,
+    WireError,
 )
 
 logger = logging.getLogger(__name__)
 
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
+AUX_DATA_TAG = b"AUX_DATA"
 BOOTSTRAP_TAG = b"BOOTSTRAP"
 CHUNK_READY_TAG = b"CHUNK_READY"
 STAGING_REQ_TAG = b"STAGING_REQ"
@@ -108,6 +113,31 @@ def _encode_abort_ack(body: AbortAck) -> List[bytes]:
     if body.generation is not None:
         frames.append(_ascii(body.generation))
     return frames
+
+
+# ======== AUX_DATA ========
+
+
+def parse_aux_data(msg: List[bytes]) -> AuxData:
+    room = int(msg[1].decode("ascii"))
+    buffer_index = int(msg[2].decode("ascii"))
+    aux_index = int(msg[3].decode("ascii"))
+    data_length = struct.unpack(">I", msg[4])[0]
+    data = msg[5]
+    if len(data) != data_length:
+        raise WireError(f"AUX_DATA length mismatch for bootstrap_room {room}")
+    return AuxData(room=room, buffer_index=buffer_index, aux_index=aux_index, data=data)
+
+
+def _encode_aux_data(body: AuxData) -> List[bytes]:
+    return [
+        AUX_DATA_TAG,
+        _ascii(body.room),
+        _ascii(body.buffer_index),
+        _ascii(body.aux_index),
+        struct.pack(">I", len(body.data)),
+        body.data,
+    ]
 
 
 # ======== BOOTSTRAP ========
@@ -235,6 +265,7 @@ def _encode_watermark(body: Watermark) -> List[bytes]:
 _ENCODERS: Dict[Type[msgspec.Struct], Callable[..., List[bytes]]] = {
     AbortNotification: _encode_abort,
     AbortAck: _encode_abort_ack,
+    AuxData: _encode_aux_data,
     Bootstrap: _encode_bootstrap,
     ChunkReady: _encode_chunk_ready,
     StagingReq: _encode_staging_req,

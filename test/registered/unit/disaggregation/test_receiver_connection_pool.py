@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
 )
+from sglang.srt.disaggregation.common.messages import AuxData
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
@@ -356,16 +357,12 @@ class TestReceiverControlMessages(CustomTestCase):
         prefill.transport.write_all.assert_not_called()
         self.assertEqual([ep for ep, _ in sent], ["tcp://127.0.0.1:5000"] * 3)
         self.assertEqual(
-            self.mori_legacy.parse_aux_data(sent[0][1]),
-            self.mori_legacy.AuxData(
-                room=17, buffer_index=0, aux_index=3, data=bytes(marker)
-            ),
+            legacy.parse_aux_data(sent[0][1]),
+            AuxData(room=17, buffer_index=0, aux_index=3, data=bytes(marker)),
         )
         self.assertEqual(
-            self.mori_legacy.parse_aux_data(sent[1][1]),
-            self.mori_legacy.AuxData(
-                room=17, buffer_index=1, aux_index=3, data=bytes(checksum)
-            ),
+            legacy.parse_aux_data(sent[1][1]),
+            AuxData(room=17, buffer_index=1, aux_index=3, data=bytes(checksum)),
         )
         status = prefill.parse_legacy_kv_status(sent[2][1])
         self.assertIsNotNone(status)

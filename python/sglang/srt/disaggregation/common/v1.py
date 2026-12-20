@@ -1,8 +1,9 @@
 """The part of a backend's first Transport Ver that every backend shares:
 which body each shared message type carries, the REGISTER buffer counts, the
-TRANSFER blobs, and the conversions from the versioned staging bodies to the
-structs the staging handlers take. A backend binds these bodies to its own
-Transport Ver and adds its REGISTER export and any message only it sends.
+TRANSFER blobs, the conversions from the versioned staging bodies to the
+structs the staging handlers take, and the AUX_DATA row for a backend that
+binds WireAuxData. A backend binds these bodies to its own Transport Ver and
+adds its REGISTER export and any message only it sends.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     Bootstrap,
     ChunkReady,
     Inbound,
@@ -24,6 +26,7 @@ from sglang.srt.disaggregation.common.messages import (
     StagingReq,
     StagingRsp,
     Watermark,
+    WireAuxData,
     WireChunkReady,
     WireError,
     WireRegister,
@@ -237,3 +240,29 @@ def staging_to_decode(body):
             pp_rank=body.pp_rank,
         )
     return body
+
+
+# ======== AUX_DATA ========
+
+
+def encode_aux_data(aux: AuxData) -> Tuple[WireAuxData, List[bytes]]:
+    """Unlike legacy, no length frame: the blob frame carries the length."""
+    return (
+        WireAuxData(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=0,
+        ),
+        [aux.data],
+    )
+
+
+def parse_aux_data(inbound: Inbound) -> AuxData:
+    body: WireAuxData = inbound.body
+    return AuxData(
+        room=body.room,
+        buffer_index=body.buffer_index,
+        aux_index=body.aux_index,
+        data=inbound.blob(body.data),
+    )

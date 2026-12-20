@@ -38,6 +38,7 @@ from sglang.srt.disaggregation.base.conn import (
     StateType,
 )
 from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
@@ -54,6 +55,7 @@ from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     AckTarget,
+    AuxData,
     Bootstrap,
     ChunkReady,
     Inbound,
@@ -63,6 +65,7 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireChunkReady,
     WireError,
+    WireRegister,
     WireStagingReq,
     WireStagingRsp,
     WireTransfer,
@@ -280,6 +283,12 @@ class CommonKVManager(BaseKVManager):
     # Prefill only: the version each decode rank (host, port) last spoke, which
     # replies to it use. Created on first use.
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
+    # The backend's parsed legacy REGISTER and TRANSFER types, which name their
+    # decode rank by (endpoint, dst_port).
+    _legacy_peer_info_types: Tuple[type, ...] = ()
+    # Whether prefill reads a TRANSFER's device KV indices; if not, neither
+    # format sends them.
+    _send_device_kv_indices: bool = False
     # Set by a backend's teardown to end its control-message loops; a backend
     # without teardown never flips it.
     _stopped: bool = False
@@ -1013,6 +1022,20 @@ class CommonKVManager(BaseKVManager):
             LEGACY_WIRE if versions is None else versions.get((host, port), LEGACY_WIRE)
         )
 
+    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
+        if isinstance(body, (WireRegister, WireTransfer)):
+            self.note_peer_wire_version(host=body.host, port=body.port, version=version)
+        elif isinstance(body, self._legacy_peer_info_types):
+            self.note_peer_wire_version(
+                host=body.endpoint, port=body.dst_port, version=version
+            )
+        elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(
+                    host=body.decode_ip, port=body.decode_port, version=version
+                )
+
     def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
         """A shared message whose legacy frames are the same on every backend."""
         if version.header_ver == 0:
@@ -1073,6 +1096,9 @@ class CommonKVManager(BaseKVManager):
             msg = recv()
             if msg is None:
                 continue
+            if not msg:
+                logger.error("Dropping a PD control message: no frames")
+                continue
             try:
                 parsed = parse(msg)
             except ValueError as e:
@@ -1127,9 +1153,31 @@ class CommonKVManager(BaseKVManager):
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
         return self.build_receiver_registration_message()
 
-    def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
-        """A TRANSFER in ``version``; legacy-only backends ignore it."""
-        return self.build_receiver_metadata_message(**fields)
+    def build_transfer_frames(
+        self,
+        *,
+        version: WireVersion,
+        bootstrap_room: int,
+        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        **fields,
+    ) -> List[bytes]:
+        """A TRANSFER in ``version``."""
+        if not self._send_device_kv_indices:
+            device_kv_indices = None
+        if version.header_ver == 0:
+            return self.build_receiver_metadata_message(
+                bootstrap_room=bootstrap_room,
+                device_kv_indices=device_kv_indices,
+                **fields,
+            )
+        body, blobs = common_v1.encode_transfer(
+            room=bootstrap_room,
+            host=self.local_ip,
+            port=self.rank_port,
+            device_kv_indices=device_kv_indices,
+            **fields,
+        )
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_registration_message(self) -> List[bytes]:
         raise NotImplementedError
@@ -1508,6 +1556,29 @@ class CommonKVManager(BaseKVManager):
                 self.encode_to_decode(chunk, host=endpoint, port=port),
                 is_ipv6=na.is_ipv6,
             )
+
+    def _send_aux_data_to_endpoint(
+        self,
+        *,
+        remote: str,
+        dst_port: int,
+        room: int,
+        buffer_index: int,
+        aux_index: int,
+        data: bytes,
+    ) -> None:
+        na = NetworkAddress(remote, dst_port)
+        aux = AuxData(
+            room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
+        )
+        version = self.peer_wire_version(remote, dst_port)
+        if version.header_ver == 0:
+            frames = legacy.encode(aux)
+        else:
+            body, blobs = common_v1.encode_aux_data(aux)
+            frames = self.wire_codec.encode(body, version=version, blobs=blobs)
+        # Share the status PUSH socket so AUX_DATA stays ordered before Success.
+        self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def on_chunk_ready(self, chunk: ChunkReady) -> None:
         if chunk.room not in self.request_status:
@@ -2846,9 +2917,8 @@ class CommonKVManager(BaseKVManager):
         t.start()
         return t
 
-    def _store_aux_row(
-        self, *, room: int, buffer_index: int, aux_index: int, data: bytes
-    ) -> None:
+    def _on_aux_data(self, aux: AuxData) -> None:
+        room = aux.room
         with self._status_lock:
             # clear() removes the room under this lock before its slot can be
             # reused. After a dropped row, ignore later rows for the room.
@@ -2857,7 +2927,7 @@ class CommonKVManager(BaseKVManager):
                 return
             try:
                 AuxDataCodec.deserialize_data_to_buffer(
-                    self.kv_args, buffer_index, aux_index, data
+                    self.kv_args, aux.buffer_index, aux.aux_index, aux.data
                 )
             except ValueError as exc:
                 logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")

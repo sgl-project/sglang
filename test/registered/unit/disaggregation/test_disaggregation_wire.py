@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.common.header import (
 )
 from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
+    AuxData,
     KvStatus,
     StagingReq,
     WireAuxData,
@@ -3721,16 +3722,16 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 )
 
     def test_malformed_message_is_dropped(self):
-        """An hv1 frame that fails to decode is dropped and the control thread
-        keeps serving. msgspec before 0.23 raises UnicodeDecodeError, not
-        DecodeError, for a str field that is not UTF-8."""
+        """A message with no frames, or an hv1 frame that fails to decode, is
+        dropped and the control thread keeps serving. msgspec before 0.23 raises
+        UnicodeDecodeError, not DecodeError, for a str field that is not UTF-8."""
         manager = self._manager()
         # An ABORT whose decode_ip is the lone byte 0xEB, which is not UTF-8.
         bad = [bytes.fromhex("ff 01 01 04 0001 0000 94 01 a1eb cd1b58 c0")]
         good = manager.wire_codec.encode(
             AbortNotification(room=2), version=self.HV1_TV1
         )
-        inbox = [bad, good]
+        inbox = [[], bad, good]
 
         def recv():
             if inbox:
@@ -4203,9 +4204,7 @@ class TestMoriLegacyControlMessages(_MoriTestCase):
         )
         misaligned_transfer = list(transfer)
         misaligned_transfer[7] = b"\x01"
-        aux = mori_legacy.encode_aux_data(
-            mori_legacy.AuxData(room=5, buffer_index=0, aux_index=1, data=b"row")
-        )
+        aux = legacy.encode(AuxData(room=5, buffer_index=0, aux_index=1, data=b"row"))
         register = [
             mori_legacy.GUARD,
             b"None",
@@ -4546,9 +4545,7 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         self.assertEqual(auxes[0], auxes[1])
         self.assertEqual(
             auxes[1],
-            self.mori_legacy.AuxData(
-                room=42, buffer_index=1, aux_index=9, data=b"\x00row"
-            ),
+            AuxData(room=42, buffer_index=1, aux_index=9, data=b"\x00row"),
         )
 
     def test_hv1_bytes_are_pinned(self):
@@ -5345,16 +5342,15 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             stub.start()
             self.addCleanup(stub.stop)
         from sglang.srt.disaggregation.mori.conn import MoriKVManager, MoriKVReceiver
-        from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
 
         def deliver(manager, frames):
-            manager._on_decode_inbound(mori_legacy.parse_aux_data(frames))
+            manager._on_decode_inbound(legacy.parse_aux_data(frames))
 
         self.check_room_lifecycle(MoriKVManager, MoriKVReceiver, deliver, "mori")
 
     def test_mooncake(self):
         def deliver(manager, frames):
-            manager._on_decode_inbound(mooncake_legacy.parse_aux_data(frames))
+            manager._on_decode_inbound(legacy.parse_aux_data(frames))
 
         self.check_room_lifecycle(
             MooncakeKVManager, MooncakeKVReceiver, deliver, "mooncake"
@@ -5390,7 +5386,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             deliver(
                 manager,
                 [
-                    mooncake_legacy.AUX_DATA_TAG,
+                    legacy.AUX_DATA_TAG,
                     str(room).encode("ascii"),
                     str(buffer_index).encode("ascii"),
                     str(aux_index).encode("ascii"),
