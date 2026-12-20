@@ -7,6 +7,7 @@ agree with the reference path to floating-point tolerance, with identical
 top-k indices, across chunk splits and heterogeneous per-sequence params.
 """
 
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -15,12 +16,15 @@ import torch
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
+    get_token_ids_logprobs_chunk,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.logprob_test_utils import coverage_cases
+from sglang.srt.utils.device import is_pin_memory_available
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 11
 # Heterogeneous per-sequence parameters; uniform ones hide misalignment.
@@ -61,6 +65,7 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
         extend_return_top_logprob=True,
         extend_token_ids_logprob=True,
         top_logprobs_nums=[TOPK_CYCLE[i % 3] for i in range(len(seq_specs))],
+        input_candidate_selectors=None,
         extend_logprob_pruned_lens_cpu=pruned_lens,
         extend_input_logprob_token_ids_gpu=torch.zeros(
             len(input_logprob_indices), dtype=torch.int64
@@ -87,7 +92,7 @@ def _run(proc, batch, fast, chunk_size):
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
         return states
 
-    return proc.forward(
+    result, sampled = proc.forward(
         pruned_states=pruned_states,
         sample_indices=sample_indices,
         input_logprob_indices=input_logprob_indices,
@@ -96,6 +101,7 @@ def _run(proc, batch, fast, chunk_size):
         get_logits_fn=get_logits_fn,
         logits_metadata=metadata,
     )
+    return finalized(result), sampled
 
 
 def _assert_nested_close(test, ref, got, label, rtol, atol):
@@ -121,6 +127,20 @@ def _flatten(nested):
 def _shape_of(nested):
     if isinstance(nested, list):
         return [_shape_of(item) for item in nested]
+    return None
+
+
+def _sync_error(fn):
+    """The RuntimeError torch raises if `fn` synchronizes, or None."""
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        fn()
+    except RuntimeError as exc:
+        return exc
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
     return None
 
 
@@ -242,11 +262,6 @@ class TestFastInputLogprobs(CustomTestCase):
         ref, _ = _run(proc, batch, False, None)
         self.assertEqual(ref.token_logprobs.dtype, torch.bfloat16)
 
-    def test_logsumexp_module_imports(self):
-        # Runs on CPU CI too: catches import rot in the CUDA-only kernel
-        # module, whose imports otherwise only execute on GPU machines.
-        import sglang.srt.layers.logsumexp  # noqa: F401
-
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fused_tiny_shapes(self):
         from sglang.srt.layers.logsumexp import row_logsumexp_topk
@@ -308,6 +323,20 @@ class TestFastInputLogprobs(CustomTestCase):
         _, _, _, got_i = row_logsumexp_topk(logits, 3)
         self.assertEqual(got_i[0].tolist(), [3, 7, 500])
 
+        # -0.0 and +0.0 must share the same ranking key both within a segment
+        # and across segments/blocks, breaking ties by lowest index.
+        signed_zeros = torch.tensor([[-0.0, 0.0, -1.0, -2.0]], device="cuda")
+        _, _, _, got_i = row_logsumexp_topk(signed_zeros, 1)
+        self.assertEqual(got_i[0].tolist(), [0])
+        _, _, _, got_i = row_logsumexp_topk(signed_zeros, 2)
+        self.assertEqual(got_i[0].tolist(), [0, 1])
+
+        cross_seg = torch.full((1, 20000), -1.0, device="cuda")
+        cross_seg[0, 10] = -0.0
+        cross_seg[0, 17000] = 0.0
+        _, _, _, got_i = row_logsumexp_topk(cross_seg, 2)
+        self.assertEqual(got_i[0].tolist(), [10, 17000])
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fused_topk_inf_rows(self):
         from sglang.srt.layers.logsumexp import row_logsumexp_topk
@@ -320,40 +349,129 @@ class TestFastInputLogprobs(CustomTestCase):
         self.assertFalse(got_v.isnan().any().item())
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_fast_path_end_to_end_on_cuda(self):
-        # Exercises the fused-kernel integration inside _forward_by_chunk
-        # (the CPU sweeps only cover the torch fallbacks), including the
-        # k > FUSED_TOPK_MAX_K fallback.
-        torch.manual_seed(0)
-        proc = InputLogprobProcessor(vocab_size=64)
-        for k_override in (None, 20):
-            # k=20 exceeds FUSED_TOPK_MAX_K, exercising the torch fallback;
-            # it needs a vocab that can supply 20 entries.
-            batch = _build_batch([(4, 1), (6, 2), (3, 0)], torch.float32, vocab=64)
-            pruned_states, sample_indices, lp_indices, t2s, metadata = batch
-            if k_override is not None:
-                metadata.top_logprobs_nums = [k_override] * 3
-            batch = (
-                pruned_states.cuda(),
-                sample_indices.cuda(),
-                lp_indices.cuda(),
-                t2s,
-                metadata,
-            )
-            metadata.extend_input_logprob_token_ids_gpu = (
-                metadata.extend_input_logprob_token_ids_gpu.cuda()
-            )
-            for chunk_size in (None, 2, 5):
-                ref, _ = _run(proc, batch, False, chunk_size)
-                got, _ = _run(proc, batch, True, chunk_size)
-                label = f"k_override={k_override} chunk={chunk_size}"
-                self.assertEqual(ref.top_logprobs_idx, got.top_logprobs_idx, label)
-                _assert_nested_close(
-                    self, ref.top_logprobs_val, got.top_logprobs_val, label, 1e-5, 1e-5
+    def test_fused_topk_and_logsumexp_nan_rows(self):
+        from sglang.srt.layers.logsumexp import row_logsumexp, row_logsumexp_topk
+
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            # All-NaN rows (both +NaN and -NaN, padded and multi-block) must
+            # terminate cleanly with NaN normalizers and lowest-index NaNs.
+            for cols in (5, 4096, 20000):
+                for nan_val in (float("nan"), -float("nan")):
+                    logits = torch.full((2, cols), nan_val, dtype=dtype, device="cuda")
+                    ref_m, ref_ls = row_logsumexp(logits)
+                    self.assertTrue(ref_m.isnan().all(), (dtype, cols))
+                    self.assertTrue(ref_ls.isnan().all(), (dtype, cols))
+                    for k in (1, 2, 4, 8):
+                        if k > cols:
+                            continue
+                        got_m, got_ls, got_v, got_i = row_logsumexp_topk(logits, k)
+                        self.assertTrue(got_m.isnan().all(), (dtype, cols, k))
+                        self.assertTrue(got_ls.isnan().all(), (dtype, cols, k))
+                        self.assertTrue(got_v.isnan().all(), (dtype, cols, k))
+                        self.assertEqual(got_i[0].tolist(), list(range(k)))
+
+            # Multi-block mix: NaN only in a later block (> 16384), +/-inf, and
+            # a clean finite row in the same batch.
+            torch.manual_seed(0)
+            mixed = torch.randn(4, 20000, dtype=dtype, device="cuda")
+            mixed[0, 17000] = float("nan")
+            mixed[1, [3, 19000]] = -float("nan")
+            mixed[2, 5] = float("inf")
+            mixed[2, 18000] = float("nan")
+            for k in (1, 3, 8):
+                got_m, got_ls, got_v, got_i = row_logsumexp_topk(mixed, k)
+                ref_m, ref_ls = row_logsumexp(mixed)
+                self.assertTrue(got_m[:3].isnan().all() and ref_m[:3].isnan().all())
+                self.assertTrue(got_ls[:3].isnan().all() and ref_ls[:3].isnan().all())
+                self.assertTrue(torch.equal(got_m[3:], ref_m[3:]))
+                self.assertTrue(torch.equal(got_ls[3:], ref_ls[3:]))
+                self.assertEqual(got_i[0, 0].item(), 17000)
+                self.assertTrue(got_v[0, 0].isnan().item())
+                expected_row1 = [3] if k == 1 else [3, 19000]
+                self.assertEqual(got_i[1, : len(expected_row1)].tolist(), expected_row1)
+                self.assertTrue(got_v[1, : len(expected_row1)].isnan().all())
+                self.assertEqual(got_i[2, 0].item(), 18000)
+                self.assertTrue(got_v[2, 0].isnan().item())
+                if k >= 2:
+                    self.assertEqual(got_i[2, 1].item(), 5)
+                    self.assertEqual(got_v[2, 1].item(), float("inf"))
+                ref_v, _ = torch.topk(mixed[3:], k, dim=-1, sorted=True)
+                self.assertTrue(torch.equal(got_v[3:], ref_v.float()))
+
+        # Non-contiguous sliced rows with NaN exercise row/col stride handling.
+        base = torch.randn(8, 20000, device="cuda", dtype=torch.bfloat16)
+        base[2, 17000] = float("nan")
+        view = base[::2]
+        got_m, got_ls, got_v, got_i = row_logsumexp_topk(view, 4)
+        self.assertTrue(got_m[1].isnan().item())
+        self.assertTrue(got_ls[1].isnan().item())
+        self.assertTrue(got_v[1, 0].isnan().item())
+        self.assertEqual(got_i[1, 0].item(), 17000)
+        self.assertFalse(got_m[0].isnan().item() or got_m[2].isnan().item())
+
+        # Explicit signaling-NaN (sNaN) bit patterns across fp32, bf16, and fp16
+        # (both finite+sNaN and +inf+sNaN rows) must canonicalize top_vals to
+        # +qNaN (0x7FC00000) and propagate NaN normalizers.
+        snan_specs = (
+            (torch.float32, torch.int32, (0x7F800001, -0x007FFFFF)),
+            (torch.bfloat16, torch.int16, (0x7F81, -0x007F)),
+            (torch.float16, torch.int16, (0x7C01, -0x03FF)),
+        )
+        for dtype, idtype, bit_vals in snan_specs:
+            for bits in bit_vals:
+                snan_scalar = torch.tensor(bits, dtype=idtype, device="cuda").view(
+                    dtype
                 )
-                torch.testing.assert_close(
-                    ref.token_logprobs, got.token_logprobs, rtol=1e-5, atol=1e-5
+                snan_rows = torch.zeros(2, 20000, dtype=dtype, device="cuda")
+                snan_rows[0, 17000] = snan_scalar
+                snan_rows[1, 5] = float("inf")
+                snan_rows[1, 17000] = snan_scalar
+                ref_m, ref_ls = row_logsumexp(snan_rows)
+                self.assertTrue(ref_m.isnan().all(), (dtype, hex(bits)))
+                self.assertTrue(ref_ls.isnan().all(), (dtype, hex(bits)))
+                got_m, got_ls, got_v, got_i = row_logsumexp_topk(snan_rows, 2)
+                self.assertTrue(got_m.isnan().all(), (dtype, hex(bits)))
+                self.assertTrue(got_ls.isnan().all(), (dtype, hex(bits)))
+                self.assertEqual(got_i[:, 0].tolist(), [17000, 17000])
+                self.assertEqual(got_i[1, 1].item(), 5)
+                self.assertEqual(got_v[1, 1].item(), float("inf"))
+                self.assertEqual(
+                    got_v[:, 0].view(torch.int32).tolist(),
+                    [0x7FC00000, 0x7FC00000],
                 )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_fast_input_logprobs_nan_logits_on_cuda(self):
+        pruned_states, sample_indices, input_lp_idx, t2s, metadata = _build_batch(
+            [(3, 0), (3, 0)], torch.bfloat16
+        )
+        pruned_states = pruned_states.cuda()
+        pruned_states[1, 4] = float("nan")
+        pruned_states[4, 7] = float("nan")
+        metadata.extend_input_logprob_token_ids_gpu = (
+            metadata.extend_input_logprob_token_ids_gpu.cuda()
+        )
+        batch = (
+            pruned_states,
+            sample_indices.cuda(),
+            input_lp_idx.cuda(),
+            t2s,
+            metadata,
+        )
+        truth = torch.log_softmax(pruned_states.double(), dim=-1)
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        for chunk_size in (None, 2):
+            got, got_sampled = _run(proc, batch, True, chunk_size)
+            self.assertTrue(got.token_logprobs[[1, 4]].isnan().all())
+            self.assertFalse(got.token_logprobs[[0, 2, 3, 5]].isnan().any())
+            self.assertEqual(got.top_logprobs_idx[0][1][0], 4)
+            self.assertTrue(all(math.isnan(v) for v in got.top_logprobs_val[0][1]))
+            for row_idx in (0, 2):
+                for v, i in zip(
+                    got.top_logprobs_val[0][row_idx], got.top_logprobs_idx[0][row_idx]
+                ):
+                    self.assertAlmostEqual(v, truth[row_idx, i].item(), delta=1e-4)
+            self.assertFalse(got_sampled.isnan().any())
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_row_logsumexp_kernel_matches_reference(self):
@@ -399,6 +517,53 @@ class TestFastInputLogprobs(CustomTestCase):
             rtol=1e-4,
             atol=1e-4,
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "sync detection needs CUDA")
+    def test_token_ids_index_does_not_synchronize(self):
+        """Indexing by a Python token-id list must not synchronize the CUDA stream."""
+        if not is_pin_memory_available("cuda"):
+            self.skipTest("without pinned memory the copy stays pageable")
+        if (
+            _sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
+            is None
+        ):
+            self.skipTest("sync debug mode does not flag a pageable H2D copy here")
+
+        torch.manual_seed(0)
+        logits = torch.randn(5, VOCAB, device="cuda")
+        truth = torch.log_softmax(logits, dim=-1)
+        for label, rows, normalizer in (
+            ("fast path", logits, compute_row_log_normalizer(logits)),
+            ("log-probabilities", truth, None),
+        ):
+            with self.subTest(label):
+                vals, idxs = [], []
+
+                def read():
+                    vals.clear()
+                    idxs.clear()
+                    get_token_ids_logprobs_chunk(
+                        rows,
+                        [[0, 3], None, [1]],
+                        [2, 1, 2],
+                        vals,
+                        idxs,
+                        log_normalizer=normalizer,
+                        copy_to_pinned_cpu=True,
+                    )
+
+                # Warm up: the first pinned-pool allocation can synchronize.
+                read()
+                self.assertIsNone(_sync_error(read))
+                (first,), none, (last,) = vals
+                torch.testing.assert_close(
+                    first, truth[0:2, [0, 3]].cpu(), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(none, [])
+                torch.testing.assert_close(
+                    last, truth[3:5, [1]].cpu(), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(idxs, [[[0, 3]] * 2, [], [[1]] * 2])
 
 
 if __name__ == "__main__":

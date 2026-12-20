@@ -7,50 +7,196 @@ covered by the operator-library tests.
 
 from __future__ import annotations
 
-import sys
-import types
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
-# Loaded before the torch_npu mock below: importing transformers runs
-# accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
-import sglang.srt.utils.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=9, suite="base-a-test-npu")
+register_npu_ci(est_time=9, suite="extra-a-test-npu")
 
 # Avoid importing the real extensions on CPU.  ``layers.dcp`` performs optional
 # kernel discovery during import, so temporarily force the platform probe to
 # report CPU while loading the modules under test.
-sys.modules.setdefault("sgl_kernel_npu", types.ModuleType("sgl_kernel_npu"))
-sys.modules.setdefault("torch_npu", MagicMock(name="torch_npu"))
-import sglang.srt.utils as _utils
-from sglang.srt.utils import common as _common_utils
+maybe_stub_modules("torch_npu", "sgl_kernel_npu")
+import sglang.srt.utils as _utils  # noqa: E402
+from sglang.srt.utils import device as _device_utils  # noqa: E402
 
-_real_is_npu = _common_utils.is_npu
+_real_is_npu = _device_utils.is_npu
 _real_utils_is_npu = _utils.is_npu
-_common_utils.is_npu = lambda: False
-_utils.is_npu = _common_utils.is_npu
+_device_utils.is_npu = lambda: False
+_utils.is_npu = _device_utils.is_npu
 try:
     from sglang.srt import runtime_context as rc
+    from sglang.srt.hardware_backend.npu.attention import dsa_dcp as _dsa_dcp
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
     )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.hardware_backend.npu.modules import (
+        deepseek_v2_attention_mla_npu as mla_npu,
+    )
     from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu
     from sglang.srt.layers.dcp.layout import (
         filter_dcp_local_chunk_kv_indices,
         get_dcp_chain_spec_lens,
         get_dcp_lens,
         localize_dcp_indices,
+        plan_dcp_packed_read,
         remap_dcp_sparse_indices,
     )
+    from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+    )
 finally:
-    _common_utils.is_npu = _real_is_npu
+    _device_utils.is_npu = _real_is_npu
     _utils.is_npu = _real_utils_is_npu
+
+
+class TestNpuDcpExtendMetadata(CustomTestCase):
+    def test_crop_free_uses_model_config(self):
+        backend = SimpleNamespace(page_size=128, is_draft_worker=False)
+        parallel = SimpleNamespace(attn_dcp_size=2, attn_tp_size=2)
+        with (
+            patch.object(
+                mla_npu.runtime_context, "get_parallel", return_value=parallel
+            ),
+            forward_context(ForwardContext(attn_backend=backend)),
+            patch.object(
+                mla_npu,
+                "prepare_decode_context_parallel_metadata",
+                return_value=DecodeContextParallelMetadata(),
+            ),
+        ):
+            for architecture in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"):
+                model = SimpleNamespace(
+                    use_dsa=True,
+                    config=SimpleNamespace(
+                        architectures=[architecture],
+                        index_topk=64,
+                        num_attention_heads=64,
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                    ),
+                )
+                for prefix_len, expected in ((62, False), (63, True)):
+                    with self.subTest(architecture=architecture, prefix_len=prefix_len):
+                        prefix_lens = [prefix_len, 128]
+                        metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                            model,
+                            kv_cache_dtype=torch.bfloat16,
+                            seq_lens_sum=sum(prefix_lens) + 8,
+                            extend_prefix_lens_cpu=prefix_lens,
+                        )
+                        self.assertEqual(metadata.extend_crop_free, expected)
+
+    def test_draft_worker_skips_dcp_metadata(self):
+        backend = SimpleNamespace(is_draft_worker=True)
+        # NextN models carry config and have no model-level use_dsa attribute.
+        model = SimpleNamespace(config=SimpleNamespace())
+        with forward_context(ForwardContext(attn_backend=backend)):
+            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                model,
+                kv_cache_dtype=torch.bfloat16,
+                seq_lens_sum=4,
+                extend_prefix_lens_cpu=[0],
+            )
+        self.assertIsNone(metadata)
+
+    def test_packed_fp8_store_skips_split_kv_gather(self):
+        backend = SimpleNamespace(
+            is_draft_worker=False,
+            token_to_kv_pool=SimpleNamespace(dsa_kv_cache_store_fp8=True),
+        )
+        with forward_context(ForwardContext(attn_backend=backend)):
+            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                SimpleNamespace(use_dsa=True),
+                kv_cache_dtype=torch.bfloat16,
+                seq_lens_sum=4,
+                extend_prefix_lens_cpu=[0],
+            )
+        self.assertIsNone(metadata)
+
+    def test_rope_free_cache_skips_split_kv_gather(self):
+        backend = SimpleNamespace(is_draft_worker=False)
+        model = SimpleNamespace(
+            use_dsa=True, config=SimpleNamespace(qk_rope_head_dim=0)
+        )
+        with forward_context(ForwardContext(attn_backend=backend)):
+            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                model,
+                kv_cache_dtype=torch.bfloat16,
+                seq_lens_sum=4,
+                extend_prefix_lens_cpu=[0],
+            )
+        self.assertIsNone(metadata)
+
+
+class TestNpuDcpPackedForward(CustomTestCase):
+    def test_partial_page_run_pads_the_actual_rank_lengths(self):
+        plan = plan_dcp_packed_read(257, 1, 2, interleave_size=128)
+        for rank, actual in enumerate((129, 128)):
+            with self.subTest(rank=rank):
+                local = torch.arange(1, actual + 1)
+                padded = mla_npu._pad_dcp_packed_send(local, plan, rank)
+                self.assertEqual(padded.shape, (129,))
+                self.assertTrue(torch.equal(padded[:actual], local))
+                self.assertEqual(padded[actual:].tolist(), [0] * (129 - actual))
+
+    def test_packed_attention_receives_rows_and_index_sharing_keeps_positions(self):
+        backend = SimpleNamespace(is_draft_worker=False)
+        model = SimpleNamespace(
+            layer_id=0,
+            next_skip_topk=True,
+            num_local_heads=1,
+            v_head_dim=2,
+            w_vc=torch.empty(1),
+            o_proj=lambda x: (x, None),
+        )
+        plan = plan_dcp_packed_read(32, 1, 2, interleave_size=2)._replace(chunks=1)
+        metadata = mla_npu.NPUDecodeContextParallelMetadata(extend_gather_plan=plan)
+        batch = SimpleNamespace(attn_dcp_metadata=metadata)
+        positions = torch.tensor([[2, 4, 32, -1]], dtype=torch.int32)
+        kv = torch.zeros(1, 1, 2)
+        with (
+            forward_context(ForwardContext(attn_backend=backend)),
+            patch.object(mla_npu, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mla_npu, "_dcp_gather_prefetcher_get"),
+            patch.object(mla_npu, "forward_mla_attention_npu", return_value=kv) as attn,
+            patch.object(mla_npu, "batch_matmul_transpose", return_value=kv),
+        ):
+            for _ in range(2):
+                _, shared = mla_npu.forward_dsa_core_npu(
+                    model, kv, kv, kv, kv, positions, batch, None, None, False
+                )
+                self.assertIs(shared, positions)
+        first, second = [call.kwargs["topk_indices"] for call in attn.call_args_list]
+        self.assertEqual(first.tolist(), [[16, 2, 32, -1]])
+        self.assertIs(first, second)
+
+    def test_blocking_hccl_wait_disables_prefetch(self):
+        npu = SimpleNamespace(Stream=MagicMock())
+        for environment, expected in (
+            ({}, True),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "1"}, False),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "YES"}, False),
+            ({"HCCL_BLOCKING_WAIT": "t"}, False),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "0", "HCCL_BLOCKING_WAIT": "1"}, True),
+        ):
+            with (
+                self.subTest(environment=environment),
+                patch.dict(os.environ, environment, clear=True),
+                patch.object(torch, "npu", npu, create=True),
+                patch.object(mla_npu, "is_tbo_enabled", return_value=False),
+            ):
+                self.assertEqual(mla_npu._DcpGatherPrefetcher().prefetch, expected)
 
 
 class _Mode:
@@ -79,7 +225,7 @@ class _FakeGroup:
             output.copy_(input_tensor)
 
 
-class TestNpuDcpLengths(unittest.TestCase):
+class TestNpuDcpLengths(CustomTestCase):
     PAGE_SIZE = 4
 
     def test_owner_counts_cover_every_position(self):
@@ -159,7 +305,7 @@ class TestNpuDcpLengths(unittest.TestCase):
         self.assertTrue(torch.equal(got, expected))
 
 
-class TestNpuDcpSparseIndexRemap(unittest.TestCase):
+class TestNpuDcpSparseIndexRemap(CustomTestCase):
     PAGE_SIZE = 4
 
     def test_rank_zero_compacts_valid_entries_stably(self):
@@ -226,7 +372,7 @@ class TestNpuDcpSparseIndexRemap(unittest.TestCase):
         )
 
 
-class TestNpuDcpSparseAttentionContract(unittest.TestCase):
+class TestNpuDcpSparseAttentionContract(CustomTestCase):
     def setUp(self):
         self.calls = []
 
@@ -262,12 +408,7 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         q, rope, k_nope, k_rope, topk = self._inputs()
         batch = SimpleNamespace(forward_mode=_Mode(False))
         metadata = self._metadata()
-        with patch.object(
-            torch.ops.npu,
-            "sgl_sparse_flash_attention",
-            self.fake_op,
-            create=True,
-        ):
+        with patch.object(_dsa_dcp, "sparse_flash_attention", self.fake_op):
             out, lse = forward_dcp_sparse_attention(
                 q_nope=q,
                 q_rope=rope,
@@ -297,12 +438,7 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         q, rope, k_nope, k_rope, topk = self._inputs(rows)
         batch = SimpleNamespace(forward_mode=_Mode(True))
         metadata = self._metadata(rows=rows)
-        with patch.object(
-            torch.ops.npu,
-            "sgl_sparse_flash_attention",
-            self.fake_op,
-            create=True,
-        ):
+        with patch.object(_dsa_dcp, "sparse_flash_attention", self.fake_op):
             forward_dcp_sparse_attention(
                 q_nope=q,
                 q_rope=rope,
@@ -341,6 +477,82 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
                 scaling=1.0,
             )
 
+    def test_packed_fp8_uses_native_kernel_for_prefill_decode_and_verify(self):
+        q = torch.ones(2, 2, 512, dtype=torch.bfloat16)
+        rope = torch.zeros(2, 2, 64, dtype=torch.bfloat16)
+        packed = torch.zeros(3, 128, 1, 656, dtype=torch.float8_e4m3fn)
+        topk = torch.tensor([[[2, -1]], [[-1, -1]]], dtype=torch.int32)
+        # The packed kernel leaves zero output and max/sum for the empty row.
+        attention_out = q.clone()
+        attention_out[1].zero_()
+        mock_op = MagicMock(
+            return_value=(
+                attention_out,
+                torch.tensor([[[1.0, 1.0], [0.0, 0.0]]]),
+                torch.tensor([[[2.0, 2.0], [0.0, 0.0]]]),
+            )
+        )
+        for mode in ("prefill", "decode", "verify"):
+            with self.subTest(mode=mode):
+                mock_op.reset_mock()
+                metadata = SimpleNamespace(
+                    dcp_block_tables=torch.tensor([[1], [2]], dtype=torch.int32),
+                    dcp_seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+                    dcp_spec_block_tables=torch.tensor([[1], [1]], dtype=torch.int32),
+                    dcp_spec_seq_lens=torch.tensor([7, 8], dtype=torch.int32),
+                )
+                verify = mode == "verify"
+                # Verify starts with one cumulative endpoint for two draft tokens.
+                query_lens = torch.tensor([1, 2] if mode == "decode" else [2])
+                expected_query_lens = torch.tensor(
+                    [2] if mode == "prefill" else [1, 2], dtype=torch.int32
+                )
+                if mode == "prefill":
+                    # Two query rows, one request, and one real KV length.
+                    metadata.dcp_block_tables = metadata.dcp_block_tables[:1]
+                    metadata.dcp_seq_lens = torch.tensor([128], dtype=torch.int32)
+                out, lse = forward_dcp_sparse_attention(
+                    q_nope=q,
+                    q_rope=rope,
+                    k_nope=packed,
+                    k_rope=packed[..., :0],
+                    topk_indices=topk,
+                    actual_seq_lengths_query=query_lens,
+                    forward_metadata=metadata,
+                    forward_batch=SimpleNamespace(forward_mode=_Mode(verify)),
+                    speculative_num_draft_tokens=2 if verify else None,
+                    scaling=0.25,
+                    fp8_attention=mock_op,
+                )
+                mock_op.assert_called_once()
+                call = mock_op.call_args.kwargs
+                self.assertIs(call["query"], q)
+                self.assertIs(call["query_rope"], rope)
+                self.assertEqual(call["packed_kv"].data_ptr(), packed.data_ptr())
+                self.assertEqual(call["packed_kv"].dtype, torch.uint8)
+                self.assertEqual(call["packed_kv"].shape, packed.shape)
+                self.assertIs(call["sparse_indices"], topk)
+                self.assertEqual(call["scale_value"], 0.25)
+                torch.testing.assert_close(
+                    call["actual_seq_lengths_query"], expected_query_lens
+                )
+                self.assertIs(
+                    call["block_table"],
+                    metadata.dcp_spec_block_tables
+                    if verify
+                    else metadata.dcp_block_tables,
+                )
+                self.assertIs(
+                    call["actual_seq_lengths_kv"],
+                    metadata.dcp_spec_seq_lens if verify else metadata.dcp_seq_lens,
+                )
+                self.assertTrue(torch.equal(out[0], q[0]))
+                self.assertTrue(torch.equal(out[1], torch.zeros_like(q[1])))
+                self.assertTrue(
+                    torch.allclose(lse[0], 1 + torch.log(torch.full((2,), 2.0)))
+                )
+                self.assertTrue(torch.isneginf(lse[1]).all())
+
     def test_verify_row_mismatch_fails_before_operator(self):
         q, rope, _, _, topk = self._inputs(2)
         metadata = self._metadata(rows=3)
@@ -360,10 +572,10 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
-class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
+class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
     def test_retraction_indices_map_target_kv_to_rank_local_slots(self):
         pool = SimpleNamespace(dcp_size=4, dcp_rank=2, page_size=2)
-        indices = torch.tensor([0, 1, 4, 5, 6, 7, 12, 13], dtype=torch.int64)
+        indices = torch.tensor([0, 1, 2, 4, 5, 6, 7, 10, 12, 13, 14], dtype=torch.int64)
         got = NPUMLATokenToKVPool._copy_indices_for_buffer(
             pool, indices, uses_global_slots=False
         )
@@ -385,38 +597,41 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
         )
         self.assertTrue(torch.equal(got, indices))
 
-    def test_pd_buffer_infos_expand_only_global_page_strides(self):
+    def test_pd_exports_attention_kv_and_replicated_indexer_state(self):
         pool = object.__new__(NPUMLATokenToKVPool)
-        pool.k_buffer = [torch.empty(4, 8, 1, 2)]
-        pool.v_buffer = [torch.empty(4, 8, 1, 1)]
+        pool.use_combined_kv_buffer = False
+        # Match the pool's stacked [layer, page, token, head, dim] tensors.
+        pool.k_buffer = torch.empty(2, 4, 8, 1, 2, dtype=torch.float32)
+        pool.v_buffer = torch.empty(2, 4, 8, 1, 1, dtype=torch.float32)
         pool.dcp_size = 4
-        pool.is_draft_worker = False
-        pool.dsa_kv_cache_store_fp8 = False
+        pool.dsa_kv_cache_store_c8 = False
         pool.index_head_dim = 2
         pool.page_size = 8
         pool.index_page_size = 8
-        pool.index_k_buffer = [torch.empty(4, 8, 1, 2)]
-        pool.index_k_scale_buffer = [torch.empty(4, 8, 1)]
+        pool.index_k_buffer = torch.empty(2, 4, 8, 1, 2, dtype=torch.float32)
+        pool.index_k_scale_buffer = torch.empty(2, 4, 8, 1, dtype=torch.float32)
+        pool.start_layer = 0
+        pool.layer_num = 2
+        pool.indexer_layer_ids = (0, 1)
 
-        ptrs, lens, item_lens = pool.get_contiguous_buf_infos()
-        buffers = (
-            pool.k_buffer
-            + pool.v_buffer
-            + pool.index_k_buffer
-            + pool.index_k_scale_buffer
-        )
-
-        self.assertEqual(ptrs, [buffer.data_ptr() for buffer in buffers])
-        self.assertEqual(lens, [buffer.nbytes for buffer in buffers])
-        self.assertEqual(
-            item_lens,
-            [
-                pool.k_buffer[0][0].nbytes,
-                pool.v_buffer[0][0].nbytes,
-                pool.index_k_buffer[0][0].nbytes * pool.dcp_size,
-                pool.index_k_scale_buffer[0][0].nbytes * pool.dcp_size,
-            ],
-        )
+        buffers = list(pool.k_buffer) + list(pool.v_buffer)
+        state_buffers = list(pool.index_k_buffer) + list(pool.index_k_scale_buffer)
+        for is_draft in (False, True):
+            with self.subTest(is_draft=is_draft):
+                pool.is_draft_worker = is_draft
+                ptrs, lens, item_lens = pool.get_contiguous_buf_infos()
+                self.assertEqual(ptrs, [buffer.data_ptr() for buffer in buffers])
+                self.assertEqual(lens, [buffer.nbytes for buffer in buffers])
+                # Eight float32 tokens per page: latent=64 B, RoPE=32 B.
+                self.assertEqual(
+                    item_lens, [256, 256, 128, 128] if is_draft else [64, 64, 32, 32]
+                )
+                state_ptrs, _, state_item_lens = pool.get_state_buf_infos()
+                self.assertEqual(
+                    state_ptrs, [buffer.data_ptr() for buffer in state_buffers]
+                )
+                self.assertEqual(state_item_lens, [64, 64, 32, 32])
+                self.assertTrue(set(ptrs).isdisjoint(state_ptrs))
 
     def test_lse_merge_world_size_one_is_identity(self):
         group = _FakeGroup(world_size=1)
@@ -436,8 +651,9 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
             updates.append((len(lses), len(outputs)))
             return outputs[0], lses[0]
 
-        fake_torch_npu = types.SimpleNamespace(npu_attention_update=fake_update)
-        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        with patch(
+            "sglang.srt.layers.dcp.comm.attention_update", fake_update, create=True
+        ):
             got = cp_lse_ag_out_rs_mla_npu(out, lse, group)
         self.assertEqual(updates, [(2, 2)])
         self.assertEqual(group.calls[0][0], group.calls[0][1])

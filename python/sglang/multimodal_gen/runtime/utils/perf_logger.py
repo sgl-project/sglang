@@ -17,6 +17,7 @@ from dateutil.tz import UTC
 
 import sglang
 import sglang.multimodal_gen.envs as envs
+from sglang.multimodal_gen.runtime.managers import request_watchdog
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
@@ -63,8 +64,15 @@ class RequestMetrics:
         self.stages: Dict[str, float] = {}
         self.denoising_stages: set[str] = set()
         self.steps: list[float] = []
+        # Warmup only: step durations keyed by the stage that is running,
+        # which sets active_stage_name.
+        self.steps_by_stage: Dict[str, list[float]] = {}
+        self.active_stage_name: str | None = None
         self.total_duration_ms: float = 0.0
         self.suppress_stage_breakdown: bool = False
+        # A warmup that collects auto-residency metrics times its stages even
+        # without perf_dump_path or stage logging.
+        self.auto_residency_calibration: bool = False
         # Set on the first request after a failed request-based warmup: its
         # timing includes first-use cost the warmup was meant to absorb.
         self.warmup_failed: bool = False
@@ -85,7 +93,12 @@ class RequestMetrics:
         """Records the duration of a denoising step in execution order."""
         if self.suppress_stage_breakdown:
             return
-        self.steps.append(duration_s * 1000)
+        duration_ms = duration_s * 1000
+        self.steps.append(duration_ms)
+        if self.active_stage_name is not None:
+            self.steps_by_stage.setdefault(self.active_stage_name, []).append(
+                duration_ms
+            )
 
     def record_memory_snapshot(self, checkpoint_name: str, snapshot: MemorySnapshot):
         if self.suppress_stage_breakdown:
@@ -136,10 +149,8 @@ def get_git_commit_hash() -> str:
                 .strip()
                 .decode("utf-8")
             )
-        _CACHED_COMMIT_HASH = commit_hash
         return commit_hash
     except (subprocess.CalledProcessError, FileNotFoundError):
-        _CACHED_COMMIT_HASH = "N/A"
         return "N/A"
 
 
@@ -288,7 +299,11 @@ class StageProfiler:
         self.metrics = metrics
         self.logger = logger
         self.start_time = 0.0
-        self.log_timing = perf_dump_path_provided or envs.SGLANG_DIFFUSION_STAGE_LOGGING
+        self.log_timing = (
+            perf_dump_path_provided
+            or envs.SGLANG_DIFFUSION_STAGE_LOGGING
+            or (metrics is not None and metrics.auto_residency_calibration)
+        )
         self.log_stage_start_end = log_stage_start_end
         self.capture_memory = capture_memory
         self.record_as_step = record_as_step
@@ -306,14 +321,18 @@ class StageProfiler:
         readings came out 2-3x too high. The entry sync attributes queued work
         to the stage that launched it; the exit sync includes this stage's own
         queued work. Opt-in diagnostics only: the flag defaults off.
+        Auto-residency calibration warmups always sync: planning needs the
+        device time of each stage, not its launch time.
         """
         if (
             os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
-            and torch.get_device_module().is_available()
-        ):
+            or (self.metrics is not None and self.metrics.auto_residency_calibration)
+        ) and torch.get_device_module().is_available():
             torch.get_device_module().synchronize()
 
     def __enter__(self):
+        if (reporter := request_watchdog.execution_reporter) is not None:
+            reporter.enter_region(self.stage_name, self._should_record_as_step())
         if self.log_stage_start_end:
             msg = f"[{self.stage_name}] started..."
             if self.logger.isEnabledFor(logging.DEBUG):
@@ -482,6 +501,9 @@ class PerformanceLogger:
         try:
             if get_is_main_process():
                 log_dir = get_diffusion_perf_log_dir()
+                if not log_dir:
+                    # An empty SGLANG_PERF_LOG_DIR disables the performance log.
+                    return
                 if not os.path.exists(log_dir):
                     os.makedirs(log_dir, exist_ok=True)
 

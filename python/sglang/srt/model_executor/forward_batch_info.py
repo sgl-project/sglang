@@ -31,7 +31,19 @@ import hashlib
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
+from math import lcm
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -56,30 +68,39 @@ from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_flags,
     get_lora,
+    get_memory,
     get_parallel,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cpu,
     is_hip,
+    is_mlu,
     is_npu,
     support_triton,
 )
-from sglang.srt.utils.common import ceil_align, is_pin_memory_available
+from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.device import (
+    async_h2d_stack,
+    is_cuda,
+    is_pin_memory_available,
+)
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
     from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-    from sglang.srt.managers.schedule_batch import MultimodalInputs, ScheduleBatch
+    from sglang.srt.managers.req_types import MultimodalInputs, TokenIdRows
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -92,6 +113,7 @@ _skip_attn_backend_init_warned = False
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 
 
@@ -111,31 +133,33 @@ def _build_forward_token_modalities(
             f"extend_lens={len(extend_seq_lens)}"
         )
 
-    modalities = []
-    has_multimodal_tokens = False
+    if sum(extend_seq_lens) != num_tokens:
+        raise ValueError(
+            "Multimodal token metadata does not match the forward batch: "
+            f"metadata_tokens={sum(extend_seq_lens)}, forward_tokens={num_tokens}"
+        )
+
+    # Each item's offsets give its tokens' modality; every other token is text (0).
+    modalities = None
+    batch_start = 0
     for mm_input, prefix_len, extend_len in zip(
         mm_inputs, extend_prefix_lens, extend_seq_lens
     ):
-        if mm_input is None or mm_input.token_modalities is None:
-            modalities.extend([0] * extend_len)
-            continue
         end = prefix_len + extend_len
-        request_modalities = mm_input.token_modalities[prefix_len:end]
-        if len(request_modalities) != extend_len:
-            raise ValueError(
-                "Multimodal token metadata is shorter than the active forward span: "
-                f"prefix_len={prefix_len}, extend_len={extend_len}, "
-                f"metadata_len={len(mm_input.token_modalities)}"
-            )
-        has_multimodal_tokens |= any(request_modalities)
-        modalities.extend(request_modalities)
+        for item in mm_input.mm_items if mm_input is not None else ():
+            for span_start, span_end in item.offsets or ():
+                lo, hi = max(span_start, prefix_len), min(span_end + 1, end)
+                if lo < hi:
+                    if modalities is None:
+                        modalities = [0] * num_tokens
+                    lo, hi = (
+                        batch_start + lo - prefix_len,
+                        batch_start + hi - prefix_len,
+                    )
+                    modalities[lo:hi] = [item.modality.value] * (hi - lo)
+        batch_start += extend_len
 
-    if len(modalities) != num_tokens:
-        raise ValueError(
-            "Multimodal token metadata does not match the forward batch: "
-            f"metadata_tokens={len(modalities)}, forward_tokens={num_tokens}"
-        )
-    if not has_multimodal_tokens:
+    if modalities is None:
         return None
     return torch.tensor(
         modalities,
@@ -173,6 +197,21 @@ def _host_ints_to_device(values: List[int], dtype: torch.dtype, device) -> torch
     return out[:n]
 
 
+def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
+    if (
+        is_cuda()
+        and torch.device(device).type == "cuda"
+        and get_disagg().disaggregation_mode == "decode"
+        and get_disagg().disaggregation_decode_host_receive_threshold < 1
+        and get_memory().hicache_io_backend == "direct"
+    ):
+        return _host_ints_to_device(values, torch.int64, device)
+    pin = is_pin_memory_available(device)
+    return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(
+        device, non_blocking=pin if non_blocking is None else non_blocking
+    )
+
+
 def _kernel_writes_metadata(device) -> bool:
     """Whether kernels write the forward's small metadata instead of pinned
     host-to-device copies: SGLANG_ENABLE_MLP_SYNC_METADATA_FILL, on CUDA."""
@@ -180,6 +219,28 @@ def _kernel_writes_metadata(device) -> bool:
         envs.SGLANG_ENABLE_MLP_SYNC_METADATA_FILL.get()
         and torch.device(device).type == "cuda"
     )
+
+
+def write_mlp_sync_counts(
+    dsts: Sequence[torch.Tensor],
+    values: Sequence[Sequence[int]],
+) -> None:
+    """Write per-rank host token counts into device tensors without stream sync."""
+    if not dsts:
+        return
+    device = dsts[0].device
+    if _kernel_writes_metadata(device):
+        # One kernel writes all count tensors: a pinned host-to-device copy
+        # would queue on the copy engine behind bulk transfers (such as host KV
+        # restores) and hold up this forward.
+        write_host_ints(tuple(dsts), tuple(values))
+    else:
+        pin_memory = is_pin_memory_available(device)
+        for dst, row in zip(dsts, values, strict=True):
+            dst.copy_(
+                torch.tensor(row, dtype=torch.int64, pin_memory=pin_memory),
+                non_blocking=pin_memory,
+            )
 
 
 def _maybe_build_forward_token_modalities(
@@ -235,6 +296,49 @@ def _elastic_should_preserve_local_token_counts(
     return uneven_token_count
 
 
+def _dspark_fixed_block_alignment(
+    batch: ForwardBatch,
+    model_runner: ModelRunner,
+    attn_tp_size: int,
+    sync_group_size: int,
+) -> Optional[int]:
+    """Align DSpark blocks using only rank-invariant state so DP counts agree."""
+    if batch.spec_algorithm is None or not batch.spec_algorithm.is_dspark():
+        return None
+    if batch.is_extend_in_batch and not batch.dp_spec_prefill_coordination_applied:
+        return None
+    is_draft_worker = bool(getattr(model_runner, "is_draft_worker", False))
+    if not is_draft_worker:
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is RaggedVerifyMode.COMPACT:
+            return None
+        if batch.dp_spec_prefill_coordination_applied:
+            prefill_mask = batch.dp_spec_prefill_coordination_prefills
+            if prefill_mask is None or len(prefill_mask) != sync_group_size:
+                return None
+    decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
+    width = decode_width_fn() if callable(decode_width_fn) else None
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 1:
+        return None
+    return lcm(attn_tp_size, width)
+
+
+def input_candidate_selectors(batch: ScheduleBatch) -> Optional[List[Optional[Any]]]:
+    """The requests' input candidate selectors, or None when an extend batch
+    has none: only prefill reads them."""
+    if (
+        not batch.return_logprob
+        or not batch.forward_mode.is_extend_without_speculative()
+    ):
+        return None
+    selectors = [req.logprob.input_candidate_selector for req in batch.reqs]
+    return selectors if any(s is not None for s in selectors) else None
+
+
 def get_server_return_hidden_states_mode() -> CaptureHiddenMode:
     features = get_exec().features
     mode = features.return_hidden_states_mode
@@ -260,13 +364,15 @@ def _attn_tp_local_shard_bounds(
 ) -> Tuple[int, int]:
     """(tokens_per_rank, rank_offset) of this attn-TP rank's slice of the sequence.
 
-    A replicated (non-sharded) forward keeps the full range on every rank.
+    A replicated (non-sharded) forward keeps the full range on every rank. An
+    uneven split matches torch.tensor_split: the first ranks get one extra row.
     """
     if not sharded:
         return num_tokens_per_dp, 0
     parallel = get_parallel()
-    tokens_per_rank = num_tokens_per_dp // parallel.attn_tp_size
-    return tokens_per_rank, tokens_per_rank * parallel.attn_tp_rank
+    rank = parallel.attn_tp_rank
+    width, extra = divmod(num_tokens_per_dp, parallel.attn_tp_size)
+    return width + int(rank < extra), rank * width + min(rank, extra)
 
 
 def compute_local_num_token_non_padded(
@@ -277,15 +383,11 @@ def compute_local_num_token_non_padded(
 ) -> torch.Tensor:
     """Compute local non-padded token count for this attention-TP rank.
 
-    Converts a global count (across all TP ranks) to a local count for this rank.
-    The "global" scope is within the current DP rank; DP is handled via num_tokens_per_dp.
-
-    ``num_tokens_per_dp`` is the padded bucket width for the DP group, so each rank
-    owns a contiguous ``chunk = num_tokens_per_dp // attn_tp_size`` slice: the local
-    count is ``clamp(global - chunk * attn_tp_rank, 0, chunk)``. The padded bucket
-    (not ``ceil(real / attn_tp_size)``) sets the chunk, so a trailing rank can own
-    zero real tokens. ``sharded`` False returns the global count unchanged
-    (replicated).
+    The global count covers all attention-TP ranks in the current DP group.
+    For a sharded batch, the padded DP bucket is split like ``torch.tensor_split``.
+    The first ``num_tokens_per_dp % attn_tp_size`` ranks get one extra row.
+    Each rank counts ``clamp(global - rank_offset, 0, rank_width)`` live rows.
+    A replicated batch uses the entire bucket on every rank.
     """
     tokens_per_rank, rank_offset = _attn_tp_local_shard_bounds(
         num_tokens_per_dp, sharded=sharded
@@ -326,6 +428,20 @@ def prefill_graph_tolerates_sum_len() -> bool:
     if get_flags().dp.prefill_graph_has_dp_gather:
         return False
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
+
+
+def extend_scoring_positions(
+    positions: List[int],
+    *,
+    prefix_len: int,
+    extend_logprob_start_len: int,
+    extend_len: int,
+) -> List[int]:
+    """The scoring positions (prompt positions) this extend reads, relative to it:
+    those from its logprob start to its end, so each is read by exactly one chunk."""
+    start = prefix_len + extend_logprob_start_len
+    end = prefix_len + extend_len
+    return [p - prefix_len for p in positions if start <= p < end]
 
 
 @dataclass
@@ -401,6 +517,30 @@ class NgramEmbeddingInfo:
                 else None
             ),
         )
+
+
+def spec_mrope_token_deltas(
+    *,
+    deltas: torch.Tensor,
+    num_tokens: int,
+    verify_lens: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Each spec-forward token's mRoPE delta: the tokens split evenly over the
+    requests, or verify_lens[i] tokens for request i under a ragged verify,
+    then graph-padding tokens with delta 0."""
+    if verify_lens is None:
+        return deltas.repeat_interleave(num_tokens // deltas.numel())
+    ends = torch.cumsum(verify_lens.to(device=deltas.device, dtype=torch.int64), 0)
+    req = torch.searchsorted(
+        ends, torch.arange(num_tokens, device=deltas.device), right=True
+    )
+    return torch.cat((deltas, deltas.new_zeros(1)))[req]
+
+
+def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
+    """Extend tokens covered by the tracked mamba state, floored to the
+    chunk_size boundary the scheduler snapshots at. Works on ints and tensors."""
+    return (track_seqlen - prefix_len) // chunk_size * chunk_size
 
 
 @dataclass
@@ -484,6 +624,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     return_logprob: bool = False
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
+    beam: Optional[BeamForwardInputs] = None
     spec_algorithm: SpeculativeAlgorithm = None
     # For matryoshka embeddings
     dimensions: Optional[list[int]] = None
@@ -493,6 +634,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For DP attention
     is_extend_in_batch: bool = False
     dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
     can_run_decode_cuda_graph: bool = False
     # Draft-only companion to the generic DP decode graph vote.
     can_run_dp_draft_cuda_graph: bool = False
@@ -517,7 +659,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For logprob
     top_logprobs_nums: Optional[List[int]] = None
-    token_ids_logprobs: Optional[List[List[int]]] = None
+    input_candidate_selectors: Optional[List[Optional[Any]]] = None
+    token_ids_logprobs: Optional[List[Optional[Union[List[int], TokenIdRows]]]] = None
 
     # For multimodal
     mm_inputs: Optional[List[MultimodalInputs]] = None
@@ -533,8 +676,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # Setwise pooling readout positions (CPU tensors, one per request)
     token_indices_to_pool: Optional[List[torch.Tensor]] = None
+    # Per-request (state end, question end) token indices, (-1, -1) for causal;
+    # the question block ends at the prompt, so re-prefilled outputs stay causal.
+    bidir_blocks: Optional[List[Tuple[int, int]]] = None
 
-    # Joint schema head decision layouts (one per request, None if absent)
+    # Model-owned decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 
     # === Borrowed from ScheduleBatch: compound (carry their own device tensors) ===
@@ -549,6 +695,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # True for synthetic capture batches; init_new snapshots real request ranges.
     # Running decode rows do not complete a prefill.
     contains_last_prefill_chunk: bool = True
+    # Per-request completion of an extend (including resumed/retracted prompts).
+    # None for decode and synthetic capture batches. Running decode requests in
+    # a mixed batch also end at a prediction boundary.
+    extend_is_final_cpu: Optional[List[bool]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -556,8 +706,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
-    watermark_prompt_tail_ids: Optional[List[Optional[List[int]]]] = None
-    watermark_context_hash_history: Optional[List[Optional[List[int]]]] = None
 
     # === Per-forward overrides passed explicitly to init_new ===
     capture_hidden_mode: CaptureHiddenMode = None
@@ -593,10 +741,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
 
+    # For MLU mixed batches: number of leading prefill requests, derived from
+    # scheduler identity rather than query lengths. None on other platforms
+    # and for non-mixed batches.
+    mixed_prefill_reqs: Optional[int] = None
+
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
     _original_batch_size: Optional[int] = None
     _original_forward_mode: Optional[ForwardMode] = None
+    # Not a field: dataclasses.replace() drops it, so also set it on the final batch.
+    eager_mixed_as_extend: ClassVar[bool] = False
     _original_num_tokens: Optional[int] = None
     global_num_tokens_cpu: Optional[List[int]] = None
     global_num_tokens_gpu: Optional[torch.Tensor] = None
@@ -628,6 +783,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     global_num_token_non_padded: Optional[torch.Tensor] = None  # scalar, GLOBAL
     global_num_token_non_padded_cpu: int = None  # host int, GLOBAL
     num_token_non_padded: Optional[torch.Tensor] = None  # scalar, LOCAL (derived)
+    # Real rows per DP rank (int64 [attn_dp_size]) when the MoE input is a
+    # MAX_LEN decode DP gather whose padding rows routing skips; None otherwise.
+    # See _dp_tp_moe_skips_pad_rows.
+    dp_real_rows_gpu: Optional[torch.Tensor] = None
 
     # Whether this forward's sequence is sharded across the attn-TP group (SP on)
     # vs. replicated; stamped per forward, defaults to replicated.
@@ -658,6 +817,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For multimodal
     mm_input_embeds: Optional[torch.Tensor] = None
 
+    # spec.BuiltMegakernel's draft_step_fold for this EAGLE draft round
+    draft_step_fold: Optional[Any] = None
+
     # Encoder-decoder cross-attention mask
     cross_attention_custom_mask: Optional[torch.Tensor] = None
 
@@ -679,16 +841,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Each DP rank's rows from a late-layer row switch on; None on steps that skip
     # the exchange.
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
+    global_late_layer_tail_graph_compatible: bool = False
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
 
     # For two-batch overlap
     tbo_parent_token_range: Optional[Tuple[int, int]] = None
+    # This DP rank's first row in the parent's gathered layout; non-EP DP TBO only.
+    tbo_parent_dp_offset: Optional[int] = None
     tbo_padded_len: Optional[int] = None
     tbo_children: Optional[List[ForwardBatch]] = None
 
     attn_cp_metadata: Optional[BaseContextParallelMetadata] = None
+    # Capture-stable local views, populated only by PrefillCPBCGInput.prepare.
+    cp_positions: Optional[torch.Tensor] = None
+    cp_input_ids: Optional[torch.Tensor] = None
 
     # For decode context parallel.
     # NOTE: DecodeContextParallelMetadata is imported under TYPE_CHECKING only (see the
@@ -742,6 +910,28 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # wrapper plans and view-context plans must keep this False — a
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
+    ssmax_log1p_positions: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def get_ssmax_log1p_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        cached = self.ssmax_log1p_positions
+        if cached is not None:
+            cached_pos, cached_log1p = cached
+            if cached_pos is positions:
+                return cached_log1p
+            if (
+                not torch.compiler.is_compiling()
+                and cached_pos.device == positions.device
+                and cached_pos.dtype == positions.dtype
+                and cached_pos.ndim == 1
+                and positions.ndim == 1
+                and cached_pos.data_ptr() == positions.data_ptr()
+                and cached_pos.stride(0) == positions.stride(0)
+                and positions.shape[0] <= cached_pos.shape[0]
+            ):
+                # A leading slice of the cached positions (graph-padded rows trimmed off);
+                # positions are never written in place during the forward.
+                return cached_log1p[: positions.shape[0]]
+        return torch.log1p(positions.to(torch.float32))
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.
@@ -811,13 +1001,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def init_mlp_sync_metadata(
         self,
         batch: ScheduleBatch,
-        device: Union[str, torch.device],
+        device: Optional[Union[str, torch.device]] = None,
         *,
         is_draft_worker: bool = False,
     ) -> None:
-        """Populate per-rank token counts for DP-attention MLP synchronization."""
+        """Populate host per-rank token counts for DP-attention MLP sync.
+
+        GPU count tensors are materialized lazily on the paths that read them
+        (``prepare_mlp_sync_batch`` for eager / prefill-graph forwards and
+        ``DecodeCudaGraphRunner._set_dp_real_rows`` when decode graph replay
+        skips DP padding rows). Decode CUDA-graph replay fills its own static
+        count buffers, so skipping eager HtoD uploads here avoids dead copies
+        on every replayed step.
+        """
+        del device
         self.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        self.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
@@ -856,30 +1058,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
-        if _kernel_writes_metadata(device):
-            # One kernel writes both: a pinned host-to-device copy would queue on
-            # the copy engine behind bulk transfers (such as host KV restores)
-            # and hold up this forward.
-            self.global_num_tokens_gpu = torch.empty(
-                len(global_num_tokens), dtype=torch.int64, device=device
-            )
-            self.global_num_tokens_for_logprob_gpu = torch.empty(
-                len(global_num_tokens_for_logprob), dtype=torch.int64, device=device
-            )
-            write_host_ints(
-                (self.global_num_tokens_gpu, self.global_num_tokens_for_logprob_gpu),
-                (global_num_tokens, global_num_tokens_for_logprob),
-            )
-        else:
-            pin_memory = is_pin_memory_available(device)
-            self.global_num_tokens_gpu = torch.tensor(
-                global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
-            ).to(device, non_blocking=True)
-            self.global_num_tokens_for_logprob_gpu = torch.tensor(
-                global_num_tokens_for_logprob,
-                dtype=torch.int64,
-                pin_memory=pin_memory,
-            ).to(device, non_blocking=True)
+        self.global_num_tokens_gpu = None
+        self.global_num_tokens_for_logprob_gpu = None
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
 
@@ -927,18 +1107,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             extend_prefix_lens = batch.prefix_lens
             extend_logprob_start_lens = batch.extend_logprob_start_lens
 
-        # Mirror the grammars-population behavior previously done in
-        # ScheduleBatch.get_model_worker_batch.
-        if batch.sampling_info is not None:
-            if batch.has_grammar:
-                batch.sampling_info.grammars = [req.grammar for req in batch.reqs]
-            else:
-                batch.sampling_info.grammars = None
-
         # ScheduleBatch.sampling_info is already swapped to the forward-only
         # copy by Scheduler.run_batch under overlap mode (see save/restore
         # block there). Use it directly.
         seq_lens_cpu = batch.seq_lens_cpu
+
+        beam = None
+        if batch.beam_tail is not None:
+            from sglang.srt.beam_search.forward_inputs import (
+                build_beam_forward_inputs,
+            )
+
+            beam = build_beam_forward_inputs(batch, model_runner)
 
         # TODO(seq-lens-removal): the whole ScheduleBatch seq_lens family
         # (incl. seq_lens_sum) is slated for removal in favor of kv-committed
@@ -948,22 +1128,33 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             batch.seq_lens_sum = int(seq_lens_cpu.sum())
 
         contains_last_prefill_chunk = False
+        extend_is_final_cpu = None
+        bidir_blocks = None
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
+            extend_is_final_cpu = [
+                id(req) in decoding_req_ids or req.extend_is_final for req in batch.reqs
+            ]
             contains_last_prefill_chunk = any(
-                req.extend_end == len(req.full_untruncated_fill_ids)
-                for req in batch.reqs
+                final
+                for req, final in zip(batch.reqs, extend_is_final_cpu)
                 if id(req) not in decoding_req_ids
             )
+            if batch.has_bidir_reqs and any(
+                req.bidir_prefix_len >= 0 and id(req) not in decoding_req_ids
+                for req in batch.reqs
+            ):
+                # Decoding rows are past the prompt and stay causal;
+                # must agree with dp_attn._has_bidir_prefill_reqs, the DP graph vote.
+                bidir_blocks = [
+                    (
+                        (req.bidir_prefix_len, len(req.origin_input_ids))
+                        if req.bidir_prefix_len >= 0 and id(req) not in decoding_req_ids
+                        else (-1, -1)
+                    )
+                    for req in batch.reqs
+                ]
 
-        from sglang.srt.model_executor.model_runner import ModelRunner
-
-        # Only a real ModelRunner owns watermark state; lightweight stand-ins skip it.
-        watermark_state = (
-            model_runner.watermark_state
-            if isinstance(model_runner, ModelRunner)
-            else None
-        )
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -973,6 +1164,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             seq_lens=batch.seq_lens,
             out_cache_loc=batch.out_cache_loc,
             seq_lens_sum=batch.seq_lens_sum,
+            # MLU mixed request boundary derived from scheduler identity
+            mixed_prefill_reqs=(
+                len(batch.reqs) - len(batch.decoding_reqs or ())
+                if is_mlu() and batch.forward_mode.is_mixed()
+                else None
+            ),
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
@@ -1004,6 +1201,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens=batch.encoder_lens,
             encoder_out_cache_loc=batch.encoder_out_cache_loc,
             input_embeds=batch.input_embeds,
+            cp_positions=None,
+            cp_input_ids=None,
             replace_embeds=batch.replace_embeds,
             replace_positions=batch.replace_positions,
             # Scalar config / flags
@@ -1015,7 +1214,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
+            beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
+            extend_is_final_cpu=extend_is_final_cpu,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
@@ -1023,26 +1224,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
+            input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
-            ),
-            watermark_prompt_tail_ids=(
-                watermark_state.prompt_tails(batch)
-                if watermark_state is not None
-                and batch.sampling_info.has_watermark_candidates
-                else None
-            ),
-            watermark_context_hash_history=(
-                watermark_state.retracted_context_hashes(batch)
-                if watermark_state is not None
-                and batch.sampling_info.has_watermark_candidates
-                else None
             ),
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
@@ -1204,6 +1395,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
+            if _is_npu and ret.forward_mode.is_target_verify():
+                # Stage verify tokens before NPU ngram lookup reads the token table.
+                model_runner.ngram_embedding_manager.prepare_for_verify(ret)
 
         if model_runner.model_config.model_is_mrope:
             if spec_mrope_positions is not None:
@@ -1289,10 +1483,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if batch.reqs and all(
                 r.token_indices_to_pool is not None for r in batch.reqs
             ):
-                self.token_indices_to_pool = [
-                    torch.tensor(r.token_indices_to_pool, dtype=torch.int64)
-                    for r in batch.reqs
-                ]
+                if batch.return_logprob:
+                    # Logprob anchors are prompt positions; slice to this extend.
+                    self.token_indices_to_pool = [
+                        torch.tensor(
+                            extend_scoring_positions(
+                                r.token_indices_to_pool,
+                                prefix_len=prefix_len,
+                                extend_logprob_start_len=start,
+                                extend_len=extend_len,
+                            ),
+                            dtype=torch.int64,
+                        )
+                        for r, prefix_len, start, extend_len in zip(
+                            batch.reqs,
+                            batch.prefix_lens,
+                            batch.extend_logprob_start_lens,
+                            batch.extend_lens,
+                            strict=True,
+                        )
+                    ]
+                else:
+                    # Embedding and classification requests have no logprob_start_len.
+                    self.token_indices_to_pool = [
+                        torch.tensor(r.token_indices_to_pool, dtype=torch.int64)
+                        for r in batch.reqs
+                    ]
 
             if any(r.decision_layout is not None for r in batch.reqs):
                 self.decision_layouts = [r.decision_layout for r in batch.reqs]
@@ -1338,7 +1554,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         A replicated (``sharded=False``) forward keeps the full DP-group count.
         """
-        from sglang.srt.utils.common import require_mlp_tp_gather
+        from sglang.srt.layers.dp_attention import require_mlp_tp_gather
 
         if self.global_num_tokens_cpu is not None:
             # DP / MLP-sync path: per-DP padded width.
@@ -1357,6 +1573,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens_per_dp=num_tokens_per_dp,
             sharded=sharded,
         )
+
+    def moe_dp_real_rows(self) -> Optional[torch.Tensor]:
+        """Real rows per DP rank of a MAX_LEN DP-gathered MoE input, so routing
+        sends the padding rows to no expert; None for any other input layout."""
+        return self.dp_real_rows_gpu
 
     def moe_num_token_non_padded(self) -> Optional[torch.Tensor]:
         """Bound for masking a sparse MoE's padded rows, or None when the MoE
@@ -1407,7 +1628,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         """Tokens of this extend chunk covered by the tracked mamba state,
         floored to the mamba_cache_chunk_size boundary the scheduler snapshots at;
         the +1 that _force_track_h adds cancels under the floor.
-        Sole home of this math: every side state snapshotting alongside mamba calls it.
+        Every side state snapshotting alongside mamba shares mamba_track_aligned_len.
         None means tracking is skipped for this forward:
         no mask, or a prefill CUDA-graph replay without mamba_track_seqlens.
         Masked-off rows hold garbage.
@@ -1419,9 +1640,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ):
             return None
 
-        chunk_size = mamba_cache_chunk_size()
-        lens_to_track = self.mamba_track_seqlens - self.extend_prefix_lens
-        return (lens_to_track // chunk_size) * chunk_size
+        return mamba_track_aligned_len(
+            self.mamba_track_seqlens, self.extend_prefix_lens, mamba_cache_chunk_size()
+        )
 
     def contains_image_inputs(self) -> bool:
         if self.mm_inputs is None:
@@ -1457,6 +1678,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def _init_ngram_embedding_info(self, batch: ScheduleBatch, device: torch.device):
         if self.forward_mode.is_decode():
             column_starts, req_lens = self.seq_lens - 1, 1
+        elif _is_npu and self.forward_mode.is_target_verify():
+            # Verify seq_lens excludes the window of draft_token_num input tokens.
+            column_starts = self.seq_lens
+            req_lens = self.spec_info.draft_token_num
         else:
             column_starts, req_lens = self.extend_prefix_lens, self.extend_seq_lens
         self.ngram_embedding_info = NgramEmbeddingInfo.create(
@@ -1471,40 +1696,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def compute_spec_mrope_positions(
         self, model_runner: ModelRunner, batch: ScheduleBatch, seq_positions=None
     ):
-        # TODO support batched deltas
-        batch_size = self.seq_lens.shape[0]
-        device = model_runner.device
-        mm_inputs = batch.multimodal_inputs
-
-        # target_verify / draft_decode read spec_info.positions; draft_extend
-        # passes its own positions (uniform num_draft_tokens per request).
+        ragged_layout = None
         if seq_positions is None:
             seq_positions = batch.spec_info.positions
-        seq_positions = seq_positions.view(batch_size, -1)
-        # Split text-only and mixed batches here because SpecV2 text-only batches can avoid an extra D2H.
-        if all(mm_input is None for mm_input in mm_inputs):
-            self.mrope_positions = (
-                seq_positions.to(torch.int64).flatten().unsqueeze(0).repeat(3, 1)
-            )
-            return
-        else:
-            mrope_deltas = [
-                (
-                    torch.zeros(1, dtype=torch.int64)
-                    if mm_inputs[i] is None
-                    else mm_inputs[i].mrope_position_delta.squeeze(0)
-                )
-                for i in range(batch_size)
-            ]
-            mrope_delta_tensor = torch.stack(mrope_deltas, dim=0).to(device=device)
-        next_input_positions = (
-            (seq_positions + mrope_delta_tensor).flatten().unsqueeze(0).repeat(3, 1)
+            ragged_layout = self.ragged_verify_layout
+        self.mrope_positions = compute_spec_mrope_positions(
+            seq_positions,
+            batch.multimodal_inputs,
+            self.seq_lens.shape[0],
+            model_runner.device,
+            verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )
 
-        self.mrope_positions = next_input_positions
-
+    @staticmethod
     def _expand_mrope_from_input(
-        self,
         mm_input: MultimodalInputs,
         seq_len: int,
     ) -> torch.Tensor:
@@ -1574,13 +1779,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return
 
         if not has_precomputed_mrope:
-            # Compute all requests together to avoid per-request Python loops.
-            deltas_list = [0] * batch_size
-            for i, mm in enumerate(mm_inputs):
-                deltas_list[i] = mm.mrope_position_delta.item() if mm is not None else 0
-            deltas = torch.tensor(
-                deltas_list, dtype=torch.int64, device=model_runner.device
-            )
+            # Device-resident deltas avoid a host sync that stalls overlap scheduling.
+            device = model_runner.device
+            deltas_list = [
+                (
+                    mm.get_mrope_position_delta_on_device(device)
+                    if mm is not None
+                    else torch.zeros(1, dtype=torch.int64, device=device)
+                )
+                for mm in mm_inputs
+            ]
+            deltas = deltas_list[0] if batch_size == 1 else torch.cat(deltas_list)
             positions_1d = (deltas - 1) + seq_lens_int64
             self.mrope_positions = positions_1d.unsqueeze(0).repeat(3, 1)
             return
@@ -1615,7 +1824,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def _compute_mrope_positions_extend(
         self, model_runner: ModelRunner, batch: ScheduleBatch
     ):
-        seq_lens_cpu = self.seq_lens_cpu
+        text_rows = self._text_only_mrope_positions(batch)
+        if text_rows is not None:
+            self.mrope_positions = text_rows
+            return
+        self.mrope_positions = ForwardBatch.extend_mrope_positions_cpu(
+            batch, self.seq_lens_cpu
+        ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
+
+    @staticmethod
+    def extend_mrope_positions_cpu(
+        batch: ScheduleBatch, seq_lens_cpu: torch.Tensor
+    ) -> torch.Tensor:
         batch_size = seq_lens_cpu.shape[0]
         mm_inputs = batch.multimodal_inputs
         rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
@@ -1652,22 +1872,45 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     # is not covered by the saved prompt positions.
                     tail_len = extend_seq_len - mrope_positions.shape[1]
                     tail_start = extend_prefix_len + mrope_positions.shape[1]
-                    text_positions = self._expand_mrope_from_input(
+                    text_positions = ForwardBatch._expand_mrope_from_input(
                         mm_input, tail_start + 1
                     ) + torch.arange(tail_len)
                     mrope_positions = torch.cat(
                         [mrope_positions, text_positions], dim=1
                     )
                 elif mrope_positions.numel() == 0:
-                    mrope_positions = self._expand_mrope_from_input(
+                    mrope_positions = ForwardBatch._expand_mrope_from_input(
                         mm_input, seq_lens_cpu[batch_idx]
                     )
             mrope_positions_list[batch_idx] = mrope_positions
 
-        self.mrope_positions = torch.cat(
-            mrope_positions_list,
-            dim=1,
-        ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
+        return torch.cat(mrope_positions_list, dim=1)
+
+    def _text_only_mrope_positions(
+        self, batch: ScheduleBatch
+    ) -> Optional[torch.Tensor]:
+        """The text-only rows extend_mrope_positions_cpu's loop builds: the same
+        values compute_position wrote into self.positions, repeated on the device.
+        None sends any other batch to the loop."""
+        extend_lens = batch.extend_lens
+        prefix_lens = batch.prefix_lens
+        positions = self.positions
+        text_only = get_exec().deterministic.rl_on_policy_target is not None or all(
+            mm_input is None for mm_input in batch.multimodal_inputs
+        )
+        if (
+            batch.dllm_config is not None
+            or not text_only
+            or not isinstance(extend_lens, list)
+            or not isinstance(prefix_lens, list)
+            or self.extend_seq_lens_cpu != extend_lens
+            or self.extend_prefix_lens_cpu != prefix_lens
+            or positions is None
+            or positions.dim() != 1
+            or positions.numel() != sum(extend_lens)
+        ):
+            return None
+        return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
         if value == 0:
@@ -1710,6 +1953,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         self._original_batch_size = self.batch_size
         global_num_tokens = list(self.global_num_tokens_cpu)
+        dp_real_rows = list(self.global_num_tokens_cpu)
         # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
         # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
         mega_moe_idle_materialize = _mega_moe_materializes_idle_rank(self)
@@ -1718,10 +1962,29 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
 
+        # Every DP rank must preserve the same complete draft/verify blocks.
+        dspark_block_alignment = _dspark_fixed_block_alignment(
+            self, model_runner, attn_tp_size, sync_group_size
+        )
+        prefill_mask = (
+            self.dp_spec_prefill_coordination_prefills
+            if self.dp_spec_prefill_coordination_applied
+            else None
+        )
         for i in range(sync_group_size):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
+            slot_alignment = (
+                attn_tp_size
+                if dspark_block_alignment is None
+                or (
+                    prefill_mask is not None
+                    and len(prefill_mask) == sync_group_size
+                    and prefill_mask[i]
+                )
+                else dspark_block_alignment
+            )
+            global_num_tokens[i] = ceil_align(global_num_tokens[i], slot_alignment)
 
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
@@ -1744,22 +2007,40 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # Larger prefills fall back to eager and keep the memory-efficient
         # SUM_LEN. global_num_tokens is identical across ranks (all-gathered),
         # so the decision is consistent cluster-wide.
+        #
+        # Opt-in: with the env set, an idle (zero-token) DP rank keeps SUM_LEN
+        # instead of being padded to the capture bucket, so the step runs
+        # eagerly with only the rows that exist.  Off keeps the MAX_LEN path
+        # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
+        # ascend_ops).
         prefill_cg = get_exec().graph.cuda_graph_config.prefill
+        max_len_with_idle_allowed = (
+            min(global_num_tokens) > 0
+            if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+            else True
+        )
         if (
             self.can_run_dp_prefill_cuda_graph
             and self.is_extend_in_batch
             and prefill_cg.bs
             and max(global_num_tokens) <= max(prefill_cg.bs)
+            and max_len_with_idle_allowed
             and not prefill_graph_tolerates_sum_len()
         ):
-            dp_padding_mode = DpPaddingMode.MAX_LEN
             # Keep every DP rank on the same captured token bucket. The raw
             # global maximum can sit between buckets, while the BCG replay
             # requires a common padded shape for MoE collectives and attention.
             bucket = min(
                 size for size in prefill_cg.bs if size >= max(global_num_tokens)
             )
-            global_num_tokens = [bucket] * sync_group_size
+            prefill_runner = model_runner.prefill_cuda_graph_runner
+            if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
+                dp_real_rows, bucket
+            ):
+                dp_padding_mode = DpPaddingMode.MAX_LEN
+                global_num_tokens = [bucket] * sync_group_size
+            else:
+                self.can_run_dp_prefill_cuda_graph = False
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
@@ -1833,9 +2114,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # layers read back through the relabel via logical_forward_mode.
                 if self.seq_lens.shape[0] == 0:
                     dev = self.seq_lens.device
-                    self.extend_num_tokens = num_tokens
-                    self.extend_seq_lens = torch.tensor(
-                        [num_tokens], dtype=torch.int32, device=dev
+                    num_tokens_int = int(num_tokens)
+                    self.extend_num_tokens = num_tokens_int
+                    # Device-side fills avoid pageable H2D copies
+                    # (torch.tensor(..., device=dev)), which call
+                    # cudaStreamSynchronize and stall overlap scheduling on idle
+                    # DP ranks.
+                    self.extend_seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=torch.int32, device=dev
                     )
                     self.extend_prefix_lens = torch.zeros(
                         1, dtype=self.seq_lens.dtype, device=dev
@@ -1843,22 +2129,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.zeros(
                         1, dtype=torch.int32, device=dev
                     )
-                    self.seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.seq_lens.dtype, device=dev
+                    self.seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=self.seq_lens.dtype, device=dev
                     )
                     # orig_seq_lens is not padded by _pad_inputs_to_size, so
                     # fabricate it to match the dummy request (the breakable
                     # prefill CUDA graph runner reads it).
-                    self.orig_seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.orig_seq_lens.dtype, device=dev
+                    self.orig_seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=self.orig_seq_lens.dtype, device=dev
                     )
-                    self.seq_lens_sum = int(num_tokens)
+                    self.seq_lens_sum = num_tokens_int
                     if self.seq_lens_cpu is not None:
                         self.seq_lens_cpu = torch.tensor(
-                            [num_tokens], dtype=self.seq_lens.dtype
+                            [num_tokens_int], dtype=self.seq_lens.dtype
                         )
                     self.extend_prefix_lens_cpu = [0]
-                    self.extend_seq_lens_cpu = [int(num_tokens)]
+                    self.extend_seq_lens_cpu = [num_tokens_int]
                     self.extend_logprob_start_lens_cpu = [0]
                     bs = self.batch_size = 1
                     # Keep idle fabricated rows masked. Bump the GLOBAL scalar;
@@ -1871,8 +2157,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                         self.global_num_token_non_padded_cpu = 0
                     else:
                         if self.global_num_token_non_padded is not None:
-                            self.global_num_token_non_padded.fill_(num_tokens)
-                        self.global_num_token_non_padded_cpu = num_tokens
+                            self.global_num_token_non_padded.fill_(num_tokens_int)
+                        self.global_num_token_non_padded_cpu = num_tokens_int
                 else:
                     self.extend_num_tokens = bs
                     self.extend_seq_lens = torch.full_like(self.seq_lens, 1)
@@ -1880,8 +2166,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.arange(
                         bs, dtype=torch.int32, device=self.seq_lens.device
                     )
-                    self.extend_prefix_lens_cpu = self.extend_prefix_lens.cpu().tolist()
-                    self.extend_seq_lens_cpu = self.extend_seq_lens.cpu().tolist()
+                    self.extend_prefix_lens_cpu = (
+                        (self.seq_lens_cpu - 1).tolist()
+                        if self.seq_lens_cpu is not None
+                        and self.seq_lens_cpu.shape[0] == self.seq_lens.shape[0]
+                        else self.extend_prefix_lens.cpu().tolist()
+                    )
+                    self.extend_seq_lens_cpu = [1] * self.seq_lens.shape[0]
                     self.extend_logprob_start_lens_cpu = self.extend_prefix_lens_cpu
             else:
                 if self.spec_info is not None:
@@ -1897,19 +2188,39 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # padding
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
-        self.use_pin_memory = not _is_cpu
-        if _kernel_writes_metadata(self.global_num_tokens_gpu.device):
-            # One kernel writes the padded counts in place: a pinned host-to-device
-            # copy would queue on the copy engine behind bulk transfers and hold up
-            # this forward.
-            write_host_ints((self.global_num_tokens_gpu,), (global_num_tokens,))
-        else:
-            global_num_tokens_pinned = torch.tensor(
-                global_num_tokens, pin_memory=self.use_pin_memory
+        device = (
+            self.global_num_tokens_gpu.device
+            if self.global_num_tokens_gpu is not None
+            else self.seq_lens.device
+        )
+        self.use_pin_memory = is_pin_memory_available(device)
+        if self.global_num_tokens_gpu is None:
+            self.global_num_tokens_gpu = torch.empty(
+                len(global_num_tokens), dtype=torch.int64, device=device
             )
-            self.global_num_tokens_gpu.copy_(
-                global_num_tokens_pinned, non_blocking=self.use_pin_memory
+        dsts = [self.global_num_tokens_gpu]
+        vals = [global_num_tokens]
+        if self.global_num_tokens_for_logprob_gpu is None:
+            self.global_num_tokens_for_logprob_gpu = torch.empty(
+                len(self.global_num_tokens_for_logprob_cpu),
+                dtype=torch.int64,
+                device=device,
             )
+            dsts.append(self.global_num_tokens_for_logprob_gpu)
+            vals.append(self.global_num_tokens_for_logprob_cpu)
+        if (
+            dp_padding_mode.is_max_len()
+            and not self.is_extend_in_batch
+            and self.spec_info is None
+            and _dp_tp_moe_skips_pad_rows()
+            and _model_skips_dp_pad_rows(model_runner)
+        ):
+            self.dp_real_rows_gpu = torch.empty(
+                len(dp_real_rows), dtype=torch.int64, device=device
+            )
+            dsts.append(self.dp_real_rows_gpu)
+            vals.append(dp_real_rows)
+        write_mlp_sync_counts(dsts, vals)
         # Exchanged here, not in the model forward: every rank reaches this point
         # after reshaping its batch and before it picks a prefill graph or eager.
         if (
@@ -1919,13 +2230,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ):
             local_late_rows = model_runner.attn_backend.late_layer_num_tokens(self)
             if local_late_rows is not None:
-                late_rows = torch.empty(sync_group_size, dtype=torch.int64)
+                tail_graph_compatible = (
+                    self.forward_mode.is_idle()
+                    or self.forward_mode.is_extend_without_speculative()
+                )
+                late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
                 all_gather_single(
-                    late_rows,
-                    torch.tensor([local_late_rows], dtype=torch.int64),
+                    late_layout,
+                    torch.tensor(
+                        [local_late_rows, tail_graph_compatible], dtype=torch.int64
+                    ),
                     group=get_parallel().tp_group.cpu_group,
                 )
-                self.global_late_layer_num_tokens_cpu = late_rows.tolist()
+                late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
+                self.global_late_layer_num_tokens_cpu = late_rows
+                self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
 
         TboForwardBatchPreparer.prepare(
             batch=self, is_draft_worker=model_runner.is_draft_worker
@@ -2115,6 +2434,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.forward_mode = self._original_forward_mode
         if self._original_batch_size is not None:
             self.batch_size = self._original_batch_size
+        # The TBO split is derived from the padded batch; drop it with the padding
+        # so a re-prepare (the rank-fault retry) rebuilds it instead of asserting.
+        self.tbo_children = None
         bs = self.batch_size
 
         # MLP-sync padding appended dummy rows after the real ones; slice the
@@ -2181,7 +2503,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
             elif self.forward_mode.is_extend() or self.forward_mode.is_idle():
                 if self.forward_mode.is_idle():
                     self.positions = self.positions[:bs]
@@ -2193,7 +2516,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup
@@ -2205,12 +2529,24 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:bs]
         elif self.forward_mode.is_extend():
-            num_tokens = self.seq_lens_sum
-            logits_output.next_token_logits = logits_output.next_token_logits[
-                :num_tokens
-            ]
+            # Drop the MLP-sync pad rows: a spec draft re-pads the hidden states to
+            # its own bucket. seq_lens_sum also counts the cached prefix.
+            num_tokens = (
+                self._original_num_tokens
+                if self._original_num_tokens is not None
+                else self.seq_lens_sum
+            )
+            # A positions read returns only the requested input logprobs.
+            if logits_output.next_token_logits is not None:
+                logits_output.next_token_logits = logits_output.next_token_logits[
+                    :num_tokens
+                ]
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
+            if logits_output.mm_input_embeds is not None:
+                logits_output.mm_input_embeds = logits_output.mm_input_embeds[
+                    :num_tokens
+                ]
 
         # Full aux capture keeps both outputs on the same token rows.
         if (
@@ -2244,14 +2580,46 @@ def enable_num_token_non_padded():
 
 
 @lru_cache(maxsize=1)
+def _dp_tp_moe_skips_pad_rows() -> bool:
+    """CUDA: route the padding rows of a MAX_LEN decode DP gather to no expert.
+
+    DP attention + TP MoE gathers every rank's whole padded slot, and the router
+    would send each padding row to experts like a real token. Covers the layout
+    where each DP rank owns one contiguous slot of the gathered buffer.
+    """
+    from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+
+    parallel = get_parallel()
+    return (
+        _is_cuda
+        and parallel.attn_dp_size > 1
+        and parallel.attn_tp_size == 1
+        and parallel.attn_cp_size == 1
+        and parallel.moe_ep_size == 1
+        and not is_moe_input_scattered_across_dp_ranks()
+        and not world_dp_gather_enabled()
+        and not get_exec().overlap.enable_two_batch_overlap
+    )
+
+
+def resolve_moe_skips_dp_pad_rows(model: torch.nn.Module) -> bool:
+    """False for a model whose router keeps the padding rows routed
+    (``moe_skips_dp_pad_rows = False``): decode builds no counts for it.
+    ModelRunner resolves this once per loaded model."""
+    return getattr(model, "moe_skips_dp_pad_rows", True)
+
+
+def _model_skips_dp_pad_rows(model_runner: ModelRunner) -> bool:
+    # Runners that never loaded a model (test stand-ins) keep the default.
+    return getattr(model_runner, "moe_skips_dp_pad_rows", True)
+
+
+@lru_cache(maxsize=1)
 def _dp_tp_moe_masks_pad_rows() -> bool:
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
     return (
-        _is_hip
-        and get_bool_env_var("SGLANG_DP_MASK_PAD_ROWS", default="true")
-        and get_parallel().attn_dp_size > 1
-        and get_moe_a2a_backend().is_none()
+        _is_hip and get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
     )
 
 
@@ -2332,6 +2700,35 @@ class PPProxyTensors:
 
     def __repr__(self) -> str:
         return f"PPProxyTensors(tensors={self.tensors})"
+
+
+def compute_spec_mrope_positions(
+    seq_positions: torch.Tensor,
+    multimodal_inputs,
+    batch_size: int,
+    device,
+    *,
+    verify_lens: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Build rotary axes without changing the linear positions used for KV ids."""
+    seq_positions = seq_positions.reshape(-1)
+    if multimodal_inputs is None or all(mm is None for mm in multimodal_inputs):
+        return seq_positions.to(torch.int64).flatten().unsqueeze(0).repeat(3, 1)
+    deltas = async_h2d_stack(
+        [
+            torch.zeros(1, dtype=torch.int64)
+            if multimodal_inputs[i] is None
+            else multimodal_inputs[i].mrope_position_delta.reshape(1)
+            for i in range(batch_size)
+        ],
+        device=device,
+    )
+    token_deltas = spec_mrope_token_deltas(
+        deltas=deltas.reshape(-1),
+        num_tokens=seq_positions.numel(),
+        verify_lens=verify_lens,
+    )
+    return (seq_positions + token_deltas).unsqueeze(0).repeat(3, 1)
 
 
 def compute_position(

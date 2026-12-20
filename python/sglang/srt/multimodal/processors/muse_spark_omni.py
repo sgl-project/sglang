@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 from transformers.utils.hub import cached_file
 
+from sglang.srt.hf_transformers.common import resolve_runai_obj_uri
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.muse_spark_omni import MuseSparkForConditionalGeneration
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
@@ -33,8 +34,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_mm, get_model
-from sglang.srt.utils.hf_transformers import resolve_image_processor_backend
-from sglang.srt.utils.hf_transformers.common import resolve_runai_obj_uri
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -91,7 +90,6 @@ def _least_distortion_fit(
     ideal_w: float,
     image_h: int,
     image_w: int,
-    patch_size: int,
     minimum: int,
     maximum: int,
 ) -> tuple[int, int]:
@@ -153,7 +151,6 @@ def find_resize_target(
             ideal_w,
             image_h,
             image_w,
-            patch_size,
             minimum_tokens,
             maximum_tokens,
         )
@@ -447,7 +444,7 @@ def _load_video_processor_config(
 
 def make_preprocess_config(vision) -> PreprocessConfig:
     return PreprocessConfig(
-        use_rust_resize=resolve_image_processor_backend(get_mm()) != "pil",
+        use_rust_resize=get_mm().image_processor_backend != "pil",
         patch_size=vision.patch_size,
         patch_temporal=vision.patch_temporal,
         downsample_factor=vision.merge_size,
@@ -687,6 +684,7 @@ class MuseSpark1xOmniMultimodalProcessor(
     MediaArtifactCacheMixin, BaseMultimodalProcessor
 ):
     models = [MuseSparkForConditionalGeneration]
+    pixel_values_in_model_dtype = True
     gpu_image_decode = False
     # Decode on CPU even when optional GPU resizing is enabled. Decoder worker
     # threads otherwise create a context on the default GPU before the explicit
@@ -771,6 +769,7 @@ class MuseSpark1xOmniMultimodalProcessor(
                 feature, token_count = preprocess_image(
                     entry.media, self.preprocess_config
                 )
+                feature = self._cast_pixel_values(feature)
                 cpu_feature = feature.cpu()
                 keep_device = self.keep_mm_features_on_device and feature.is_cuda
                 artifacts.append(
@@ -778,7 +777,7 @@ class MuseSpark1xOmniMultimodalProcessor(
                         content_digest=entry.content_digest,
                         artifact_key=entry.artifact_key,
                         feature_hash=resolve_multimodal_item_hash(
-                            existing_hash=0, namespace=entry.artifact_key
+                            feature=(feature, token_count), namespace=entry.artifact_key
                         ),
                         feature=feature if keep_device else cpu_feature,
                         token_count=token_count,
@@ -823,9 +822,11 @@ class MuseSpark1xOmniMultimodalProcessor(
                 },
             )
             input_ids = self._expand_mm_placeholders(input_ids, images, [], [])
-        output = self._build_output(input_ids, images, [], [])
+        output = self._build_output(input_ids, images, [], [], transport=False)
         for item, artifact in zip(output.mm_items, artifacts):
-            item.set_hash(artifact.feature_hash)
+            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+        if self.preprocess_config.use_gpu_preprocess:
+            output.mm_items = self._prepare_mm_items_for_transport(output.mm_items)
         return output
 
     async def process_mm_data_async(
@@ -1078,12 +1079,18 @@ class MuseSpark1xOmniMultimodalProcessor(
         )
         with context:
             images = [
-                preprocess_image(value, self.preprocess_config)
-                for value in (loaded.images or [])
+                (self._cast_pixel_values(feature), token_count)
+                for feature, token_count in (
+                    preprocess_image(value, self.preprocess_config)
+                    for value in (loaded.images or [])
+                )
             ]
             videos = [
-                preprocess_video(value, self.preprocess_config)
-                for value in (loaded.videos or [])
+                replace(video, tensor=self._cast_pixel_values(video.tensor))
+                for video in (
+                    preprocess_video(value, self.preprocess_config)
+                    for value in (loaded.videos or [])
+                )
             ]
             audios = [
                 preprocess_audio(value, self.audio_samples_per_token)

@@ -14,9 +14,43 @@
 //                            to block i of this cell's submitted router).
 //   point.patch[r]           later points: null | {replace: blocks} | per-block
 //                            {args: {flag: [values]|null}, env: {k: v|null}} | {block: full}.
-export const AgentX = ({ data }) => {
+//   point.files[r]           later points whose config files differ from the cell's first point
+//                            (e.g. an nginx.conf for another frontend count): their file ids.
+// `data` may also be an array of such files (a generated snapshot plus a hand-maintained
+// platform): they render as one explorer, and each file's source.text labels its own hardware.
+export const AgentX = ({ data: input }) => {
+  // Concatenating shifts the cell indexes of cross-cell `ref` blocks and the `envRef` indexes, in
+  // base blocks and point patches alike.
+  const data = !Array.isArray(input) ? input : input.reduce((acc, d) => {
+    const shift = (b) => ({
+      ...b,
+      ...(b.ref ? { ref: [b.ref[0] + acc.cells.length, ...b.ref.slice(1)] } : {}),
+      ...(b.envRef !== undefined ? { envRef: b.envRef + acc.envs.length } : {}),
+    });
+    const shiftPatch = (p) => (!p ? p : Array.isArray(p)
+      ? p.map((x) => (x && x.block ? { ...x, block: shift(x.block) } : x))
+      : { ...p, replace: p.replace.map(shift) });
+    const cells = d.cells.map((c) => ({
+      ...c,
+      routers: Object.fromEntries(Object.entries(c.routers).map(([r, v]) => [r, { ...v, blocks: v.blocks.map(shift) }])),
+      points: c.points.map((pt) => (!pt.patch ? pt : {
+        ...pt,
+        patch: Object.fromEntries(Object.entries(pt.patch).map(([r, p]) => [r, shiftPatch(p)])),
+      })),
+    }));
+    return {
+      ...acc,
+      hardware: [...acc.hardware, ...d.hardware],
+      checkpoints: [...acc.checkpoints, ...d.checkpoints.filter((k) => !acc.checkpoints.some((a) => a.id === k.id))],
+      cells: [...acc.cells, ...cells],
+      envs: [...acc.envs, ...(d.envs || [])],
+      files: { ...acc.files, ...(d.files || {}) },
+      kvMooncake: acc.kvMooncake || d.kvMooncake,
+      hardwareText: { ...acc.hardwareText, ...Object.fromEntries(d.hardware.map((h) => [h.id, d.source.text || {}])) },
+    };
+  }, { ...input[0], hardware: [], checkpoints: [], cells: [], envs: [], files: {}, kvMooncake: null, hardwareText: {} });
   if (!data || !data.cells) {
-    return <div style={{padding: 12, color: "#b91c1c"}}>AgentX: missing <code style={S.code}>data</code> prop</div>;
+    return <div style={{padding: 12, color: "#b91c1c"}}>AgentX: missing <code>data</code> prop</div>;
   }
 
   // ==== 1. Decoder ====
@@ -94,13 +128,15 @@ export const AgentX = ({ data }) => {
   const kvTransform = (blocks, source, target, cellKv, router) => {
     if (source === target) return blocks;
     const mc = data.kvMooncake;
+    const sourceUsesStore = source === "mooncake" || blocks.some((b) =>
+      b.kind === "worker" && (b.args || []).some((a) => a[0] === "--hicache-storage-backend" && a[1] === "mooncake"));
     const out = [];
     for (const b0 of blocks) {
-      if (source === "mooncake" && (b0.kind === "mooncake-master" || b0.kind === "mooncake-store")) continue;
+      if (sourceUsesStore && (b0.kind === "mooncake-master" || b0.kind === "mooncake-store")) continue;
       const b = { ...b0, args: (b0.args || []).map((a) => [...a]), env: { ...(b0.env || {}) } };
       if (b.kind === "worker") {
         b.args = b.args.filter((a) => !isKvFlag(a[0]));
-        if (source === "mooncake") b.env = Object.fromEntries(Object.entries(b.env).filter(([k]) => !STORE_ONLY_ENV.includes(k)));
+        if (sourceUsesStore) b.env = Object.fromEntries(Object.entries(b.env).filter(([k]) => !STORE_ONLY_ENV.includes(k)));
         let add = [];
         let env = {};
         if (CACHE_ROLES.includes(b.role)) {
@@ -121,11 +157,86 @@ export const AgentX = ({ data }) => {
     }
     return out;
   };
+  // Submissions record router flags that sgl-router does not all take; render the sgl-router command that
+  // python/sglang/test/agentx_common.py launches for them, and keep the two in step.
+  // sgl-router reads each worker's PD role from its /server_info, so one --worker-urls list
+  // replaces --prefill/--decode.
+  // Flags whose behavior is sgl-router's default, or that it has no counterpart for.
+  const ROUTER_FLAGS_DROPPED = new Set(["--pd-disaggregation", "--request-id-headers",
+    "--connect-timeout-secs", "--disable-health-check", "--balance-abs-threshold",
+    "--retry-backoff-multiplier"]);
+  // cache_aware learns prefixes only from the cache-owning workers' KV events. sgl-router finds
+  // them through each worker's /server_info: one port per DP rank from the advertised base, and
+  // with --load-publish-endpoint auto as many again for load reports. Workers sharing a node
+  // offset that base by LOCAL_WORKER_RANK.
+  const KV_EVENTS_PORT = 5557;
+  const kvEventsConfig = (port) => `{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:${port}"}`;
+  // The router renders chats itself, so it needs the workers' render defaults.
+  const RENDER_ENV = ["SGLANG_DEFAULT_THINKING", "SGLANG_DSV4_REASONING_EFFORT", "SGLANG_DSV41_REASONING_EFFORT"];
+  const flag = (blk, name) => (((blk && blk.args) || []).find((a) => a[0] === name) || [])[1];
+  const withKvEvents = (w) => {
+    if (w.kind !== "worker" || !CACHE_ROLES.includes(w.role) || flag(w, "--kv-events-config")) return w;
+    const ranks = Number(flag(w, "--data-parallel-size") || flag(w, "--dp-size") || flag(w, "--dp") || 1)
+      * Number(flag(w, "--attn-dp-size") || 1);
+    const shared = w.local_ranks
+      ? `KV_EVENTS_CONFIG=${JSON.stringify(kvEventsConfig(`$((${KV_EVENTS_PORT} + ${2 * ranks} * LOCAL_WORKER_RANK))`))}`
+      : null;
+    const args = [...w.args, ["--kv-events-config", shared ? "$KV_EVENTS_CONFIG" : kvEventsConfig(KV_EVENTS_PORT)],
+      ["--load-publish-endpoint", "auto"]].sort(cmpArgs);
+    return { ...w, ...(shared ? { preamble: [...(w.preamble || []), shared] } : {}), args };
+  };
+  const toSglRouter = (blocks) => {
+    const b = blocks.find((x) => x.kind === "sgl-router");
+    const worker = blocks.find((w) => w.kind === "worker");
+    const model = flag(worker, "--model-path");
+    const served = flag(worker, "--served-model-name") || model;
+    const urls = [];
+    const rest = [];
+    // --disable-retries wins over --retry-max-retries, as it does in the gateway.
+    const retriesOff = (b.args || []).some((a) => a[0] === "--disable-retries");
+    for (const a of b.args || []) {
+      if (a[0] === "--prefill" || a[0] === "--decode") urls.push(a[1]);
+      else if (a[0] === "--worker-urls") urls.push(...a.slice(1));
+      // consistent_hashing pinned a routing key to a worker; cache_aware, which keeps a
+      // conversation on the worker holding its prefix, stands in for it (sgl-router's sticky
+      // is the exact counterpart, but needs clients to send the key).
+      else if (a[0] === "--policy") rest.push(["--policy", a[1] === "consistent_hashing" ? "cache_aware" : a[1]]);
+      // The recipe bounds the whole request; sgl-router bounds the time to response headers,
+      // the silence between chunks and the request lifetime separately.
+      else if (a[0] === "--request-timeout-secs") rest.push(a, ["--stream-idle-timeout-secs", a[1]], ["--stale-request-timeout-secs", a[1]]);
+      else if (a[0] === "--retry-max-retries") { if (!retriesOff) rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]); }
+      else if (a[0] === "--disable-retries") rest.push(["--retry-max-attempts", "1"]);
+      else if (!ROUTER_FLAGS_DROPPED.has(a[0])) rest.push(a);
+    }
+    const cacheAware = rest.some((a) => a[0] === "--policy" && a[1] === "cache_aware");
+    if (!cacheAware) {
+      const router = { ...b, cmd: "sgl-router", args: [["--model-id", served], ["--no-tokenizer"], ["--worker-urls", ...urls], ...rest] };
+      return blocks.map((x) => (x === b ? router : x));
+    }
+    const cacheWorker = blocks.find((w) => w.kind === "worker" && CACHE_ROLES.includes(w.role));
+    const env = Object.fromEntries(Object.entries((cacheWorker && cacheWorker.env) || {}).filter(([k]) => RENDER_ENV.includes(k)));
+    const router = { ...b, cmd: "sgl-router", env: sortedObj({ ...(b.env || {}), ...env }),
+      args: [["--model-id", served], ["--tokenizer-path", model], ["--worker-urls", ...urls], ...rest] };
+    return blocks.map((x) => (x === b ? router : withKvEvents(x)));
+  };
+  // SGLang 1.0 takes the linker's storage options only from --unified-cache-external-linker-config
+  // and refuses --hicache-storage-backend-extra-config, which older submissions and kv.py record.
+  // Builds from before --unified-cache-external-linker-config existed (2026-09-07 to 2026-10-25) take
+  // only the old spelling: their cells carry kv.legacyLinkerConfig and keep it.
+  const withLinkerConfig = (b, cell) => {
+    const args = b.args || [];
+    if ((cell.kv || {}).legacyLinkerConfig) return b;
+    if (!args.some((a) => a[0] === "--enable-unified-cache-external-linker")
+      || args.some((a) => a[0] === "--unified-cache-external-linker-config")) return b;
+    return { ...b, args: args.map((a) => (a[0] === "--hicache-storage-backend-extra-config"
+      ? ["--unified-cache-external-linker-config", ...a.slice(1)] : a)).sort(cmpArgs) };
+  };
   const blocksFor = (ci, pi, router, kv) => {
     const cell = data.cells[ci];
     const base = materialize(ci, router);
     const measured = pi === 0 ? base : applyPatch(base, ((cell.points[pi] || {}).patch || {})[router]);
-    return kvTransform(measured, cell.points[pi].kv, kv || cell.points[pi].kv, cell.kv, router);
+    const blocks = kvTransform(measured, cell.points[pi].kv, kv || cell.points[pi].kv, cell.kv, router).map((b) => withLinkerConfig(b, cell));
+    return blocks.some((b) => b.kind === "sgl-router") ? toSglRouter(blocks) : blocks;
   };
 
   // ==== 2. Shell formatting ====
@@ -156,25 +267,36 @@ export const AgentX = ({ data }) => {
   const ROLE_TITLE = { agg: "Worker", prefill: "Prefill worker", decode: "Decode worker" };
   const ROLE_HEAD = { agg: "$AGG_HEAD_IP", prefill: "$PREFILL_HEAD_IP", decode: "$DECODE_HEAD_IP" };
   const KIND_TITLE = {
-    etcd: "etcd — Dynamo control plane",
-    nats: "NATS — Dynamo KV-event plane",
+    etcd: "etcd (Dynamo control plane)",
+    nats: "NATS (Dynamo KV-event plane)",
     "mooncake-master": "Mooncake master",
     "mooncake-store": "Mooncake store",
     "dynamo-frontend": "Dynamo frontend (OpenAI API)",
-    "sglang-router": "SGLang router (OpenAI API)",
-    nginx: "nginx — optional frontend load balancer",
+    "sgl-router": "SGLang router (OpenAI API)",
+    nginx: "nginx (optional frontend load balancer)",
   };
-  const where = (b, router, workerCount) => {
+  const where = (b, router, workerCount, sidecars) => {
     if (b.kind === "worker") {
       const n = b.nodes_per_worker || 1;
       const parts = [];
       if (b.workers > 1) parts.push(`Start ${b.workers} ${b.role} workers${n > 1 ? `, each spanning ${n} nodes` : b.gpu_pinning ? " across the shared nodes" : ", one per node"}.`);
-      if (n > 1) parts.push(`Run on every node of a worker with NODE_RANK=0..${n - 1}; ${ROLE_HEAD[b.role]} is that worker's first node.`);
-      if (b.local_ranks) parts.push(`Workers share nodes: set LOCAL_WORKER_RANK per worker (${b.local_ranks.map((r, i) => `worker ${i}: ${r}`).join(" · ")}); the first lines pick its GPUs and ports.`);
-      else if (b.gpu_pinning) parts.push(`Workers share nodes: pin GPUs per worker with CUDA_VISIBLE_DEVICES = ${b.gpu_pinning.map((w, i) => `worker ${i}: ${w.filter(Boolean).join(" / ") || "all"}`).join(" · ")}.`);
+      if (n > 1) parts.push(`Run on every node of a worker with NODE_RANK=0..${n - 1}. ${ROLE_HEAD[b.role]} is that worker's first node.`);
+      if (b.local_ranks) parts.push(`Workers share nodes: set LOCAL_WORKER_RANK per worker (${b.local_ranks.map((r, i) => `worker ${i}: ${r}`).join(", ")}), and the first lines pick its GPUs and ports.`);
+      else if (b.gpu_pinning) parts.push(`Workers share nodes: pin GPUs per worker with CUDA_VISIBLE_DEVICES = ${b.gpu_pinning.map((w, i) => `worker ${i}: ${w.filter(Boolean).join(" / ") || "all"}`).join(", ")}.`);
       if (router === "sglang" && workerCount === 1 && b.role === "agg" && n === 1) parts.push("Serves the OpenAI API on port 30000.");
-      if (router === "dynamo") parts.push("Workers register with Dynamo through etcd; start them after etcd/NATS.");
+      if (router === "dynamo") parts.push(sidecars
+        ? "Each worker is plain SGLang with its native gRPC server, and its Dynamo sidecar (next tab) registers it with Dynamo. Start the workers after etcd/NATS."
+        : "Workers register with Dynamo through etcd. Start them after etcd/NATS.");
       return parts.join(" ") || `Run on the ${b.role} node.`;
+    }
+    if (b.kind === "dynamo-sidecar") {
+      const n = b.workers || 1;
+      const nodes = b.nodes_per_worker || 1;
+      const parts = [nodes > 1
+        ? `Run one on every node of each ${b.role} worker${n > 1 ? ` (${n} workers × ${nodes} nodes)` : ` (${nodes} nodes)`}, next to that node's process: each waits for its node's gRPC port, then registers that node's ranks with Dynamo through etcd and serves their requests.`
+        : `Run one per ${b.role} worker${n > 1 ? ` (${n})` : ""}, on the worker's first node, next to it: it waits for the worker's gRPC port, then registers the worker with Dynamo through etcd and serves its requests.`];
+      if (b.local_ranks) parts.push(`Set LOCAL_WORKER_RANK to its worker's (${b.local_ranks.map((r, i) => `worker ${i}: ${r}`).join(", ")}).`);
+      return parts.join(" ");
     }
     if (b.kind === "etcd") return "Start once, before everything else, on $ETCD_IP.";
     if (b.kind === "nats") return (b.cmd || "").includes("nats.conf")
@@ -183,34 +305,40 @@ export const AgentX = ({ data }) => {
     if (b.kind === "mooncake-master") return "Start once on $MOONCAKE_MASTER_IP before the workers.";
     if (b.kind === "mooncake-store") {
       const ports = b.ports || [];
-      return `Start on each of the ${b.count_nodes || 1} decode node(s)${ports.length > 1 ? `, one instance per port (${ports.join(", ")}; change --port)` : ""}.`;
+      const per = ports.length > 1 ? `, one instance per port (${ports.join(", ")}, change --port)` : "";
+      // srt-slurm's store-infra instances (InfX #4695) run on a node with no worker, adding its DRAM to the store.
+      return b.placement === "infra"
+        ? `Start on ${b.count_nodes || 1} separate node(s) that run no worker${per}. They add that node's host memory to the store.`
+        : `Start on each of the ${b.count_nodes || 1} ${b.placement === "prefill" ? "prefill" : "decode"} node(s)${per}.`;
     }
-    if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab; port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once; clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
+    if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab, port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once. Clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
     if (b.kind === "nginx") return "Optional scale-out in front of the frontends (next tab): hashes each session onto one frontend and listens on port 8000, with nginx.conf (below) in the working directory.";
-    if (b.kind === "sglang-router") return "Start once after the workers; clients connect to port 8000.";
+    if (b.kind === "sgl-router") return "Start once after the workers. Clients connect to port 8000.";
     return "";
   };
   const noteText = (S) => ({
-    "rename-dp-attention": <>Flags are mirrored from the submission image: <code style={S.code}>--enable-dp-attention</code> with <code style={S.code}>--dp-size</code> / <code style={S.code}>--data-parallel-size</code>. Newer SGLang deprecates them in favor of <code style={S.code}>--attn-dp-size</code> (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/41818">#41818</a>).</>,
     "rename-mamba-strategy": <>Flags are mirrored from the submission image: <code style={S.code}>--mamba-scheduler-strategy</code> is the older spelling of <code style={S.code}>--mamba-radix-cache-strategy</code> (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/28151">#28151</a>). Current SGLang accepts only the new name.</>,
     "hicache-size": <><code style={S.code}>--hicache-size</code> is host DRAM per rank in GB, sized to SemiAnalysis's nodes. Scale it to your host memory.</>,
     efa: <><code style={S.code}>MOONCAKE_PROTOCOL=efa</code> reflects SemiAnalysis's AWS-EFA B300 cluster. Use <code style={S.code}>rdma</code> on InfiniBand.</>,
     "nixl-libfabric": <><code style={S.code}>SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC</code> reflects SemiAnalysis's AWS-EFA B300 cluster. On InfiniBand, leave it unset to use NIXL's default UCX backend.</>,
     "ib-devices": <>Set <code style={S.code}>IB_DEVICES</code> to your node's RDMA NICs (comma-separated, e.g. <code style={S.code}>mlx5_0,mlx5_1</code>).</>,
     "mooncake-segment": <><code style={S.code}>MOONCAKE_GLOBAL_SEGMENT_SIZE</code> is the host DRAM each worker process contributes to the Mooncake store. Size it to your host memory.</>,
+    "engram-group-store": <><code style={S.code}>group_store</code> in <code style={S.code}>--engram-config</code> must be an empty directory that every worker of the Engram group can see (a shared filesystem across nodes), new for each deployment. SemiAnalysis used a fresh directory under its job log mount. Replace <code style={S.code}>/path/to/shared/engram-group-store</code>.</>,
+    "sgl-router": <>The router command here is the recorded router flags translated to <code style={S.code}>sgl-router</code>, as the AgentX test harness launches it. Its <code style={S.code}>cache_aware</code> policy learns prefixes only from the workers' KV events, so the workers that hold the cache add <code style={S.code}>--kv-events-config</code> and <code style={S.code}>--load-publish-endpoint auto</code>.</>,
   });
   const notesFor = (blocks) => {
     const names = new Set(blocks.flatMap((b) => (b.args || []).map((a) => a[0])));
     const env = Object.assign({}, ...blocks.map((b) => b.env || {}));
     const text = JSON.stringify(blocks);
     return [
-      names.has("--enable-dp-attention") && "rename-dp-attention",
       names.has("--mamba-scheduler-strategy") && "rename-mamba-strategy",
       names.has("--hicache-size") && "hicache-size",
       env.MOONCAKE_PROTOCOL === "efa" && "efa",
       env.SGLANG_DISAGGREGATION_NIXL_BACKEND === "LIBFABRIC" && "nixl-libfabric",
       env.MOONCAKE_GLOBAL_SEGMENT_SIZE !== undefined && "mooncake-segment",
       text.includes("$IB_DEVICES") && "ib-devices",
+      blocks.some((b) => b.kind === "sgl-router") && "sgl-router",
+      text.includes("/path/to/shared/engram-group-store") && "engram-group-store",
     ].filter(Boolean);
   };
   const PLACEHOLDERS = {
@@ -225,6 +353,8 @@ export const AgentX = ({ data }) => {
     DECODE_HEAD_IP: "first node of this decode worker",
     IB_DEVICES: "the node's RDMA NICs",
     EFA_DEVICES: "EFA device filter (AWS EFA fabrics only)",
+    DRAFT_MODEL_DIR: "local snapshot directory of the draft checkpoint (see the setup note)",
+    SRT_SLURM_RUNTIME: "src/srtctl/runtime_scripts/ of a srt-slurm checkout (see the setup note)",
   };
   const placeholderText = (name) =>
     PLACEHOLDERS[name] ||
@@ -266,7 +396,9 @@ export const AgentX = ({ data }) => {
   const tabSlug = (t) => (t.id === "exports" ? "env"
     : t.file ? t.file.name
     : t.block.kind === "worker" ? (t.block.role === "agg" ? "worker" : t.block.role)
-    : { "dynamo-frontend": "frontend", "sglang-router": "router" }[t.block.kind] || t.block.kind);
+    : t.block.kind === "dynamo-sidecar" ? (t.block.role === "agg" ? "sidecar" : `${t.block.role}-sidecar`)
+    : t.block.kind === "mooncake-store" && t.block.placement && t.block.placement !== "decode" ? `mooncake-store-${t.block.placement}`
+    : { "dynamo-frontend": "frontend", "sgl-router": "router" }[t.block.kind] || t.block.kind);
 
   // Provenance: values shared by every point of a deployment live once in cell.prov, and GitHub
   // URLs are stored as ids (mirrors expand_point() in emit.py, which checks the round trip).
@@ -309,16 +441,35 @@ export const AgentX = ({ data }) => {
   const kvSelectable = (c, p, t) => c.kv.available.includes(t) || t === p.kv;
   const [tab, setTab] = useState(null);
   const [copied, setCopied] = useState(null);
+  const copyTimerRef = useRef(null);
+  const tabsRef = useRef(null);
+  const [tabFade, setTabFade] = useState({ left: false, right: false });
   const [urlRead, setUrlRead] = useState(false);
   const [linked, setLinked] = useState(false); // write ax_* to the URL only once the reader uses the explorer
+  const scrollBehavior = () =>
+    typeof window !== "undefined" &&
+    window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? "instant"
+      : "smooth";
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
 
   const resetCell = (ci) => { setCellIdx(ci); setPointIdx(0); setRouter(data.cells[ci].submitted); setKvChoice(null); };
   const pickHw = (h) => {
+    if (h === hw) return;
     const k = ckptsFor(h)[0];
     setHw(h); setCkpt(k); resetCell(cellsFor(h, k)[0][1]); setLinked(true);
   };
-  const pickCkpt = (k) => { setCkpt(k); resetCell(cellsFor(hw, k)[0][1]); setLinked(true); };
-  const pickCell = (ci) => { resetCell(ci); setLinked(true); };
+  const pickCkpt = (k) => {
+    if (k === ckpt) return;
+    setCkpt(k); resetCell(cellsFor(hw, k)[0][1]); setLinked(true);
+  };
+  const pickCell = (ci) => {
+    if (ci === cellIdx) return;
+    resetCell(ci); setLinked(true);
+  };
   const pick = (set) => (v) => { set(v); setLinked(true); };
 
   // Open a shared link: restore the selection from ax_* and bring the explorer into view.
@@ -345,7 +496,7 @@ export const AgentX = ({ data }) => {
       // After the Deployment panel's own hash scroll, if any.
       setTimeout(() => {
         const el = document.querySelector(".sg-agentx");
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       }, 700);
     }
     setUrlRead(true);
@@ -356,13 +507,18 @@ export const AgentX = ({ data }) => {
   const point = pointInfo(cell, cell.points[pi]);
   const kv = kvChoice && kvSelectable(cell, point, kvChoice) ? kvChoice : point.kv;
   const routerData = cell.routers[router];
+  const fileIds = ((cell.points[pi] || {}).files || {})[router] || routerData.files;
   const blocks = blocksFor(cellIdx, pi, router, kv);
   const status = router === cell.submitted && kv === point.kv ? point.status : "derived";
   const workerCount = blocks.filter((b) => b.kind === "worker").reduce((n, b) => n + (b.workers || 1), 0);
   const blockText = blocks.map(formatBlock);
-  const blockTitle = (b) => (b.kind === "worker" ? ROLE_TITLE[b.role] : KIND_TITLE[b.kind] || b.kind);
+  const sidecars = blocks.some((b) => b.kind === "dynamo-sidecar");
+  const blockTitle = (b) => (b.kind === "worker" ? ROLE_TITLE[b.role]
+    : b.kind === "dynamo-sidecar" ? `${ROLE_TITLE[b.role]} (Dynamo sidecar)`
+    : b.kind === "mooncake-store" && b.placement === "infra" ? "Mooncake store (own node)"
+    : KIND_TITLE[b.kind] || b.kind);
   const allText = blocks.map((b, i) => `# ${blockTitle(b)}\n${blockText[i]}`).join("\n\n");
-  const usedPlaceholders = [...new Set((allText + JSON.stringify(routerData.files.map((f) => data.files[f]))).match(/\$[A-Z][A-Z0-9_]*/g) || [])]
+  const usedPlaceholders = [...new Set((allText + JSON.stringify(fileIds.map((f) => data.files[f]))).match(/\$[A-Z][A-Z0-9_]*/g) || [])]
     .map((p) => p.slice(1))
     .filter((p) => placeholderText(p));
   const exportText = usedPlaceholders.map((p) => `export ${p}=<${placeholderText(p)}>`).join("\n");
@@ -370,22 +526,61 @@ export const AgentX = ({ data }) => {
 
   const shortTitle = (b) => {
     const base = b.kind === "worker" ? { agg: "Worker", prefill: "Prefill", decode: "Decode" }[b.role]
-      : { etcd: "etcd", nats: "NATS", "mooncake-master": "Mooncake master", "mooncake-store": "Mooncake store", "dynamo-frontend": "Frontend", "sglang-router": "Router", nginx: "nginx (optional)" }[b.kind] || b.kind;
-    const n = b.kind === "worker" ? b.workers : b.count;
+      : b.kind === "dynamo-sidecar" ? { agg: "Sidecar", prefill: "Prefill sidecar", decode: "Decode sidecar" }[b.role]
+      : b.kind === "mooncake-store" && b.placement === "infra" ? "Store node"
+      : { etcd: "etcd", nats: "NATS", "mooncake-master": "Mooncake master", "mooncake-store": "Mooncake store", "dynamo-frontend": "Frontend", "sgl-router": "Router", nginx: "nginx (optional)" }[b.kind] || b.kind;
+    const n = b.kind === "worker" || b.kind === "dynamo-sidecar" ? b.workers : b.count;
     return n > 1 ? `${base} ×${n}` : base;
   };
   // Config files sit in the tab of the process that reads them (nats.conf under NATS, ...).
-  const fileList = routerData.files.map((fid) => data.files[fid]);
+  const fileList = fileIds.map((fid) => data.files[fid]);
   const looseFiles = fileList.filter((f) => !blockText.some((t) => t.includes(f.name)));
   const tabs = [
     ...(usedPlaceholders.length ? [{ id: "exports", label: "Env Vars" }] : []),
-    ...blocks.map((b, i) => ({ id: `block:${b.kind}:${b.role || ""}`, label: shortTitle(b), block: b, text: blockText[i], files: fileList.filter((f) => blockText[i].includes(f.name)) })),
+    ...blocks.map((b, i) => ({ id: `block:${b.kind}:${b.role || b.placement || ""}`, label: shortTitle(b), block: b, text: blockText[i], files: fileList.filter((f) => blockText[i].includes(f.name)) })),
     ...looseFiles.map((f) => ({ id: `file:${f.name}`, label: f.name, file: f })),
   ];
   tabs.forEach((t) => { t.slug = tabSlug(t); });
+  // Separate store commands can share a placement but use different NUMA bindings.
+  const tabTotals = {};
+  const tabSeen = {};
+  tabs.forEach((t) => { tabTotals[t.slug] = (tabTotals[t.slug] || 0) + 1; });
+  tabs.forEach((t) => {
+    if (tabTotals[t.slug] > 1) {
+      const n = tabSeen[t.slug] = (tabSeen[t.slug] || 0) + 1;
+      t.id += `:${n}`;
+      t.slug += `-${n}`;
+      t.label += ` ${n}`;
+    }
+  });
   const single = blocks.length === 1 && !looseFiles.length; // one process: no tab bar
   const active = (!single && tabs.find((t) => t.slug === tab)) || tabs[0];
   const activeTab = active.id;
+
+  useEffect(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(null);
+  }, [hw, ckpt, cellIdx, pi, router, kv, activeTab]);
+
+  useEffect(() => {
+    const el = tabsRef.current;
+    if (!el || single) {
+      setTabFade({ left: false, right: false });
+      return undefined;
+    }
+    const update = () => {
+      const left = el.scrollLeft > 4;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+      setTabFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    return () => {
+      el.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [single, tabs.length, cellIdx, router, kv]);
 
   const query = new URLSearchParams([
     ["ax_hw", hw], ["ax_ckpt", ckptSlug(ckpt)], ["ax_cfg", cellSlugs[cellIdx]], ["ax_c", point.concs.join("-")],
@@ -406,7 +601,11 @@ export const AgentX = ({ data }) => {
   // Clipboard API first; it only exists on HTTPS / localhost, so fall back to a hidden textarea +
   // execCommand("copy") (plain-HTTP previews, older browsers). Report what actually happened.
   const copy = (text, id) => {
-    const show = (state) => { setCopied(state); setTimeout(() => setCopied(null), 1500); };
+    const show = (state) => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setCopied(state);
+      copyTimerRef.current = setTimeout(() => setCopied(null), 1500);
+    };
     const fallback = () => {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -424,155 +623,364 @@ export const AgentX = ({ data }) => {
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => show(id), fallback);
     else fallback();
   };
-  const copyLabel = (id, label) => (copied === id ? "Copied" : copied === `failed:${id}` ? "Copy failed" : label);
 
   // ==== 5. Styles ====
-  const accent = isDark ? "#E85D4D" : "#D45D44";
-  const border = isDark ? "#374151" : "#e5e7eb";
-  const muted = isDark ? "#9ca3af" : "#6b7280";
+  const accent = "#D45D44";
+  const border = isDark ? "#323232" : "#e5e5e5";
+  const ctrlBorder = isDark ? "#3f3f3f" : "#d4d4d4";
+  const muted = isDark ? "#a1a1a1" : "#6b6b6b";
+  const ink = isDark ? "#ededed" : "#171717";
   const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
+  const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
+  const renderAgentxIcon = (kind) => {
+    const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
+    if (kind === "check") return <svg {...props}><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>;
+    if (kind === "warning") return <svg {...props}><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>;
+    if (kind === "copy") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>;
+    if (kind === "copyAll") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /><path d="M5.08 8.33h3.1" /><path d="M5.08 10.43h3.1" /></svg>;
+    return <svg {...props}><path d="M4.92 6.62 3.42 8.13A3.15 3.15 0 1 0 7.87 12.58L9.38 11.08" /><path d="M11.08 9.38 12.58 7.87A3.15 3.15 0 1 0 8.13 3.42L6.62 4.92" /><path d="M6.13 9.87 9.87 6.13" /></svg>;
+  };
   const S = {
-    wrap: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "4px" },
-    card: { padding: "6px 10px", border: `1px solid ${border}`, borderLeft: `3px solid ${accent}`, borderRadius: "4px", display: "flex", alignItems: "flex-start", gap: "10px", background: isDark ? "#1f2937" : "#fff" },
-    title: { fontSize: "12px", fontWeight: 600, minWidth: "108px", flexShrink: 0, paddingTop: "4px", color: isDark ? "#e5e7eb" : "inherit" },
-    chips: { display: "flex", flexWrap: "wrap", gap: "4px", flex: 1 },
-    chip: (on) => ({
-      padding: "3px 9px", border: `1px solid ${on ? "#D45D44" : isDark ? "#9ca3af" : "#d1d5db"}`, borderRadius: "3px", cursor: "pointer",
-      fontSize: "12px", fontWeight: 500, background: on ? "#D45D44" : isDark ? "#374151" : "#fff", color: on ? "#fff" : isDark ? "#e5e7eb" : "inherit",
-      textAlign: "left", lineHeight: 1.3,
-    }),
-    sub: { display: "block", fontSize: "10px", opacity: 0.75, fontWeight: 400 },
-    badge: (kind) => {
-      const c = { verified: ["#065f46", "#d1fae5"], "verified-pr": ["#065f46", "#d1fae5"], "in-progress": ["#92400e", "#fef3c7"], derived: ["#374151", "#e5e7eb"] }[kind];
-      return { display: "inline-block", padding: "2px 8px", borderRadius: "10px", fontSize: "12px", fontWeight: 600, color: c[0], background: c[1] };
+    wrap: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "6px" },
+    card: {
+      padding: "8px 12px", border: `1px solid ${border}`,
+      borderRadius: "8px", display: "flex", alignItems: "flex-start", gap: "12px",
+      background: isDark ? "#242424" : "#ffffff",
     },
-    meta: { fontSize: "12px", color: isDark ? "#9ca3af" : "#4b5563", lineHeight: 1.6 },
-    // Command window (modeled on the vLLM recipes' launch-step panel).
-    window: { border: `1px solid ${border}`, borderRadius: "12px", overflow: "hidden", background: isDark ? "#111827" : "#f6f7f9", marginTop: "4px" },
-    winHead: { flex: 1, paddingTop: "4px", fontFamily: mono, fontSize: "11px", lineHeight: 1.5, color: muted },
-    winBar: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "10px", padding: "10px 14px 0" },
-    seg: { display: "flex", flexWrap: "wrap", gap: "2px", margin: "8px 14px 0", padding: "2px", borderRadius: "7px", background: isDark ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.05)" },
-    segTab: (on) => ({
-      padding: "4px 10px", fontSize: "12px", fontWeight: on ? 600 : 500, border: "none", borderRadius: "5px", cursor: "pointer", whiteSpace: "nowrap",
-      background: on ? (isDark ? "#374151" : "#fff") : "transparent", boxShadow: on ? "0 1px 2px rgba(15,23,42,0.12)" : "none",
-      color: on ? (isDark ? "#f9fafb" : "#111827") : muted,
+    title: { display: "flex", alignItems: "center", minHeight: "28px", fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, color: ink },
+    chips: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
+    chip: (on, singleOpt) => (singleOpt ? {
+      display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
+      border: `1px solid ${ctrlBorder}`, borderRadius: "6px", cursor: "default",
+      fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
+      textAlign: "left", lineHeight: 1,
+    } : {
+      display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: "2px",
+      minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
+      cursor: "pointer", fontSize: "12px", fontWeight: 500,
+      ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
+      textAlign: "left", lineHeight: 1.25,
     }),
-    segNum: { fontFamily: mono, opacity: 0.45, marginRight: "4px" },
-    winActions: { display: "flex", gap: "6px", flexShrink: 0 },
-    winButton: { fontSize: "12px", fontWeight: 500, padding: "4px 10px", border: "none", borderRadius: "6px", cursor: "pointer", background: isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.07)", color: isDark ? "#e5e7eb" : "#374151" },
-    comment: { padding: "10px 14px 0", fontFamily: mono, fontSize: "11px", lineHeight: 1.5, color: muted },
-    secHead: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", margin: "4px 14px 0", padding: "8px 0 0", borderTop: `1px dashed ${border}`, fontFamily: mono, fontSize: "11px", color: muted },
-    secHeadFirst: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", margin: "0 14px", padding: "10px 0 0", fontFamily: mono, fontSize: "11px", color: muted },
-    miniButton: { fontSize: "11px", padding: "1px 8px", border: "none", borderRadius: "5px", cursor: "pointer", background: isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.07)", color: isDark ? "#e5e7eb" : "#374151" },
-    pre: { padding: "8px 14px 12px", margin: 0, background: "transparent", fontFamily: mono, fontSize: "12px", lineHeight: 1.5, whiteSpace: "pre", overflowX: "auto", color: isDark ? "#e5e7eb" : "#1f2937" },
-    list: { margin: "4px 0", paddingLeft: "18px", listStyleType: "disc", fontSize: "12px", lineHeight: 1.55, color: isDark ? "#d1d5db" : "#374151" },
-    code: { fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: "11px", padding: "0 4px", borderRadius: "3px", background: isDark ? "#374151" : "#f3f4f6", color: isDark ? "#e5e7eb" : "#1f2937" },
-    a: { color: accent, textDecoration: "underline" },
+    deployChip: (on) => ({
+      display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
+      width: "100%", padding: "5px 11px", borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: 500,
+      ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
+      textAlign: "left", lineHeight: 1.35,
+    }),
+    chipLabel: { display: "inline-flex", alignItems: "center", gap: "5px", lineHeight: 1.25 },
+    staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0 },
+    sub: (on, disabled) => ({
+      display: "block", fontSize: "11px", fontWeight: 400, lineHeight: 1.35,
+      color: on ? "#ffffff" : disabled ? (isDark ? "#9e9e9e" : "#666666") : muted,
+    }),
+    badge: (kind) => {
+      const palette = {
+        verified: isDark ? { fg: "#6ee7b7", bg: "rgba(16, 185, 129, 0.14)", bd: "rgba(16, 185, 129, 0.28)", dot: "#10b981" }
+          : { fg: "#065f46", bg: "#ecfdf5", bd: "#a7f3d0", dot: "#10b981" },
+        "verified-pr": isDark ? { fg: "#6ee7b7", bg: "rgba(16, 185, 129, 0.14)", bd: "rgba(16, 185, 129, 0.28)", dot: "#10b981" }
+          : { fg: "#065f46", bg: "#ecfdf5", bd: "#a7f3d0", dot: "#10b981" },
+        "in-progress": isDark ? { fg: "#fcd34d", bg: "rgba(245, 158, 11, 0.14)", bd: "rgba(245, 158, 11, 0.28)", dot: "#f59e0b" }
+          : { fg: "#92400e", bg: "#fffbeb", bd: "#fde68a", dot: "#f59e0b" },
+        derived: isDark ? { fg: "#d4d4d8", bg: "rgba(255, 255, 255, 0.06)", bd: ctrlBorder, dot: "#a1a1a1" }
+          : { fg: "#52525b", bg: "#f4f4f5", bd: "#d4d4d8", dot: "#71717a" },
+      }[kind];
+      return {
+        display: "inline-flex", alignItems: "flex-start", gap: "7px", padding: "4px 9px",
+        borderRadius: "6px", fontSize: "12px", fontWeight: 600, lineHeight: 1.35,
+        color: palette.fg, background: palette.bg, border: `1px solid ${palette.bd}`,
+        dot: palette.dot,
+      };
+    },
+    meta: { fontSize: "12px", color: muted, lineHeight: 1.75, overflowWrap: "anywhere" },
+    window: {
+      border: `1px solid ${border}`,
+      borderRadius: "8px", overflow: "hidden", background: isDark ? "#181818" : "#fafafa",
+    },
+    winBar: {
+      display: "flex", alignItems: "flex-start", justifyContent: "space-between",
+      flexWrap: "wrap", gap: "8px 12px", padding: "9px 12px",
+      background: isDark ? "#242424" : "#ffffff", borderBottom: `1px solid ${border}`,
+    },
+    winTokens: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px", flex: "1 1 0%", minWidth: 0 },
+    winToken: {
+      display: "inline-flex", alignItems: "center", minHeight: "26px", padding: "3px 7px", borderRadius: "5px",
+      fontSize: "11px", fontWeight: 500, fontFamily: mono, lineHeight: 1, boxSizing: "border-box",
+      background: isDark ? "#181818" : "#f4f4f5", border: `1px solid ${border}`, color: ink,
+    },
+    seg: {
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px", padding: "8px 12px",
+      background: isDark ? "#1f1f21" : "#f4f4f5", borderBottom: `1px solid ${border}`,
+    },
+    segTab: (on) => ({
+      display: "inline-flex", alignItems: "center", gap: "6px",
+      minHeight: "28px", padding: "5px 10px", fontSize: "12px", fontWeight: on ? 600 : 500, lineHeight: 1,
+      borderWidth: "1px", borderStyle: "solid", borderColor: on ? "#C54E36" : "transparent",
+      borderRadius: "6px", cursor: "pointer",
+      whiteSpace: "nowrap", flexShrink: 0, boxSizing: "border-box",
+      ...(on ? { background: "#C54E36", color: "#ffffff" } : {}),
+    }),
+    segNum: (on) => ({
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      width: "18px", height: "18px", padding: 0, boxSizing: "border-box",
+      borderRadius: "4px", flexShrink: 0,
+      fontSize: "11px", fontWeight: 700, lineHeight: "18px",
+      background: on ? "rgba(0, 0, 0, 0.22)" : isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)",
+      color: on ? "#ffffff" : isDark ? muted : "#525252",
+    }),
+    winActions: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", flexShrink: 0 },
+    winButton: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
+      minHeight: "26px", fontSize: "12px", fontWeight: 500, lineHeight: 1, padding: "4px 9px",
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", boxSizing: "border-box",
+      whiteSpace: "nowrap",
+    },
+    copyStack: { display: "inline-grid", alignItems: "center", justifyItems: "center" },
+    copyLayer: { gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px" },
+    comment: { padding: "10px 14px 2px", fontFamily: mono, fontSize: "11px", lineHeight: 1.55, color: muted },
+    secHead: {
+      display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
+      margin: "4px 14px 0", padding: "8px 0 0", borderTop: `1px dashed ${border}`,
+      fontFamily: mono, fontSize: "11px", color: muted,
+    },
+    secHeadFirst: {
+      display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
+      margin: "0 14px", padding: "10px 0 0", fontFamily: mono, fontSize: "11px", color: muted,
+    },
+    miniButton: {
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
+      minHeight: "22px", fontSize: "11px", fontWeight: 500, lineHeight: 1, padding: "2px 8px",
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "5px", cursor: "pointer",
+    },
+    pre: {
+      padding: "8px 14px 12px", margin: 0, background: "transparent",
+      fontFamily: mono, fontSize: "12px", lineHeight: 1.55, whiteSpace: "pre",
+      overflowX: "auto", color: ink,
+    },
+    list: { margin: "4px 0 0", paddingLeft: "18px", listStyleType: "disc", fontSize: "12px", lineHeight: 1.7, color: isDark ? "#d4d4d8" : "#3f3f46" },
+    code: {
+      fontFamily: mono, fontSize: "11px", padding: "1px 5px", borderRadius: "4px",
+      background: isDark ? "rgba(255, 255, 255, 0.11)" : "rgba(0, 0, 0, 0.06)",
+      color: isDark ? "#f4f4f5" : "#171717",
+      boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
+      overflowWrap: "anywhere",
+    },
+    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" },
   };
 
+  const T = (data.hardwareText || {})[hw] || data.source.text || {};
   const statusText = {
-    verified: "✓ Verified in SemiAnalysis InferenceX AgentX",
-    "verified-pr": `✓ Verified in SemiAnalysis InferenceX AgentX (PR #${point.pr}, pending merge)`,
-    "in-progress": `◐ In progress in SemiAnalysis InferenceX AgentX (PR #${point.pr})`,
-    derived: "Derived — not run in SemiAnalysis InferenceX AgentX",
+    verified: T.verified || "Verified in SemiAnalysis InferenceX AgentX",
+    "verified-pr": `Verified in SemiAnalysis InferenceX AgentX (PR #${point.pr}, pending merge)`,
+    "in-progress": `In progress in SemiAnalysis InferenceX AgentX (PR #${point.pr})`,
+    derived: T.derived || "Derived, not run in SemiAnalysis InferenceX AgentX",
   }[status];
+  const badgeStyle = S.badge(status);
+  const { dot: badgeDot, ...badgeCss } = badgeStyle;
   const routerLabel = { sglang: "SGLang", dynamo: "Dynamo + SGLang" };
   const concLabel = (p) => `c${p.concs.join(" / c")}`;
   const link = (href, text) => (href ? <a style={S.a} href={href} target="_blank" rel="noopener noreferrer">{text}</a> : null);
+  const ckptOptions = ckptsFor(hw);
+  const singleHw = data.hardware.length === 1;
+  const singleCkpt = ckptOptions.length === 1;
+  const singleConc = cell.points.length === 1;
+  const renderCopyStack = (id, iconKind, idleLabel, gap = "5px") => {
+    const isCopied = copied === id;
+    const isFailed = copied === `failed:${id}`;
+    return (
+      <span style={S.copyStack}>
+        <span style={{ ...S.copyLayer, gap, visibility: !isCopied && !isFailed ? "visible" : "hidden" }} aria-hidden={isCopied || isFailed || undefined}>
+          {renderAgentxIcon(iconKind)}
+          <span>{idleLabel}</span>
+        </span>
+        <span style={{ ...S.copyLayer, gap, visibility: isCopied ? "visible" : "hidden" }} aria-hidden={!isCopied || undefined}>
+          {renderAgentxIcon("check")}
+          <span>Copied</span>
+        </span>
+        <span style={{ ...S.copyLayer, gap, visibility: isFailed ? "visible" : "hidden" }} aria-hidden={!isFailed || undefined}>
+          {renderAgentxIcon("warning")}
+          <span>Failed</span>
+        </span>
+      </span>
+    );
+  };
 
   // ==== 6. Render ====
   return (
-    <div style={S.wrap} className="not-prose sg-agentx">
-      <div style={S.card}>
+    <div style={S.wrap} className="not-prose sg-command-visualizer sg-agentx">
+      <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-hw">Hardware</span>
         <div style={S.chips}>
-          {data.hardware.map((h) => (
-            <button key={h.id} style={S.chip(hw === h.id)} onClick={() => pickHw(h.id)}>{h.label}</button>
-          ))}
+          {data.hardware.map((h) => (singleHw ? (
+            <span key={h.id} style={S.chip(true, true)}>
+              <span style={S.staticDot} aria-hidden="true" />
+              <span>{h.label}</span>
+            </span>
+          ) : (
+            <button
+              key={h.id}
+              type="button"
+              className="sg-command-visualizer-choice"
+              aria-pressed={hw === h.id}
+              style={S.chip(hw === h.id, false)}
+              onClick={() => pickHw(h.id)}
+            >
+              <span>{h.label}</span>
+            </button>
+          )))}
         </div>
       </div>
-      <div style={S.card}>
+      <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-ckpt">Checkpoint</span>
         <div style={S.chips}>
-          {ckptsFor(hw).map((k) => (
-            <button key={k} style={S.chip(ckpt === k)} onClick={() => pickCkpt(k)}>{k}</button>
-          ))}
+          {ckptOptions.map((k) => (singleCkpt ? (
+            <span key={k} style={S.chip(true, true)}>
+              <span style={S.staticDot} aria-hidden="true" />
+              <span>{k}</span>
+            </span>
+          ) : (
+            <button
+              key={k}
+              type="button"
+              className="sg-command-visualizer-choice"
+              aria-pressed={ckpt === k}
+              style={S.chip(ckpt === k, false)}
+              onClick={() => pickCkpt(k)}
+            >
+              <span>{k}</span>
+            </button>
+          )))}
         </div>
       </div>
-      <div style={S.card}>
+      <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-cell">Deployment</span>
         <div style={{ ...S.chips, flexDirection: "column", flexWrap: "nowrap" }}>
-          {cellsFor(hw, ckpt).map(([c, i]) => (
-            <button key={c.id} value={c.id} style={S.chip(cellIdx === i)} onClick={() => pickCell(i)}>
-              {c.label}
-              <span style={S.sub}>{c.detail} · {c.gpus} GPU{c.gpus === 1 ? "" : "s"} · c{c.points.flatMap((p) => p.concs).join(", ")}</span>
-            </button>
-          ))}
-          <span style={{ ...S.sub, paddingTop: "2px" }}>Ordered from low latency (top) to high throughput (bottom).</span>
+          {cellsFor(hw, ckpt).map(([c, i]) => {
+            const on = cellIdx === i;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                className="sg-command-visualizer-choice"
+                aria-pressed={on}
+                value={c.id}
+                style={S.deployChip(on)}
+                onClick={() => pickCell(i)}
+              >
+                <span>{cleanAgentxText(c.label)}</span>
+                <span style={S.sub(on)}>{cleanAgentxText(c.detail)}, {c.gpus} GPU{c.gpus === 1 ? "" : "s"}, c{c.points.flatMap((p) => p.concs).join(", ")}</span>
+              </button>
+            );
+          })}
+          <span style={{ ...S.sub(false), paddingTop: "2px" }}>Ordered from low latency (top) to high throughput (bottom).</span>
         </div>
       </div>
-      <div style={S.card}>
+      <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-conc">Concurrency</span>
         <div style={S.chips}>
-          {cell.points.map((p, i) => (
-            <button key={i} value={p.concs.join(",")} style={S.chip(pointIdx === i)} onClick={() => pick(setPointIdx)(i)}>{concLabel(p)}</button>
-          ))}
+          {cell.points.map((p, i) => (singleConc ? (
+            <span key={i} style={S.chip(true, true)}>
+              <span style={S.staticDot} aria-hidden="true" />
+              <span>{concLabel(p)}</span>
+            </span>
+          ) : (
+            <button
+              key={i}
+              type="button"
+              className="sg-command-visualizer-choice"
+              aria-pressed={pointIdx === i}
+              value={p.concs.join(",")}
+              style={S.chip(pointIdx === i, false)}
+              onClick={() => pick(setPointIdx)(i)}
+            >
+              <span>{concLabel(p)}</span>
+            </button>
+          )))}
         </div>
       </div>
-      <div style={S.card}>
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
+      <div style={S.card} className="sg-agentx-card">
+        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
         <div style={S.chips}>
           {["none", "hicache", "mooncake"].map((t) => {
             const ok = kvSelectable(cell, point, t);
+            const on = kv === t;
             return (
-              <button key={t} value={t} disabled={!ok} title={ok ? "" : cell.kv.unavailable[t]}
-                style={{ ...S.chip(kv === t), ...(ok ? {} : { opacity: 0.4, cursor: "not-allowed" }) }}
-                onClick={() => ok && pick(setKvChoice)(t)}>
-                {KV_LABEL[t]}{t === point.kv ? " ✓" : ""}
-                <span style={S.sub}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
+              <button
+                key={t}
+                type="button"
+                className="sg-command-visualizer-choice"
+                aria-pressed={on}
+                value={t}
+                disabled={!ok}
+                title={ok ? "" : cell.kv.unavailable[t]}
+                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.68 : 0.72, cursor: "not-allowed" }) }}
+                onClick={() => ok && pick(setKvChoice)(t)}
+              >
+                <span style={S.chipLabel}>
+                  <span>{KV_LABEL[t]}</span>
+                </span>
+                <span style={S.sub(on, !ok)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
               </button>
             );
           })}
         </div>
       </div>
-      <div style={S.card}>
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-router">Router</span>
+      <div style={S.card} className="sg-agentx-card">
+        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-router">Router</span>
         <div style={S.chips}>
-          {Object.keys(cell.routers).sort().map((r) => (
-            <button key={r} value={r} style={S.chip(router === r)} onClick={() => pick(setRouter)(r)}>
-              {routerLabel[r]}{r === cell.submitted ? " ✓" : ""}
-              <span style={S.sub}>{r === cell.submitted ? "as submitted to SA" : "derived"}</span>
-            </button>
-          ))}
+          {Object.keys(cell.routers).sort().map((r) => {
+            const on = router === r;
+            return (
+              <button
+                key={r}
+                type="button"
+                className="sg-command-visualizer-choice"
+                aria-pressed={on}
+                value={r}
+                style={S.chip(on, false)}
+                onClick={() => pick(setRouter)(r)}
+              >
+                <span style={S.chipLabel}>
+                  <span>{routerLabel[r]}</span>
+                </span>
+                <span style={S.sub(on)}>{r === cell.submitted ? T.submitted || "as submitted to SA" : "derived"}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      <div style={{ ...S.card, flexDirection: "column", gap: "4px" }}>
-        <div><span style={S.badge(status)}>{statusText}</span></div>
+      <div style={{ ...S.card, flexDirection: "column", gap: "6px" }} className="sg-agentx-card">
+        <div>
+          <span style={badgeCss}>
+            <span style={{ width: "6px", height: "6px", marginTop: "0.42em", borderRadius: "999px", background: badgeDot, flexShrink: 0 }} aria-hidden="true" />
+            <span>{statusText}</span>
+          </span>
+        </div>
         <div style={S.meta}>
           {status !== "derived" && <>
-            {link(point.runUrl, "SA sweep run")}{point.runUrl && " · "}
-            {point.prUrl && <>{link(point.prUrl, `InferenceX PR #${point.pr}`)} · </>}
-            {point.jobUrl && <>{link(point.jobUrl, "job log")} · </>}
-            {point.date && <>dashboard date {point.date} · </>}
+            {link(point.runUrl, "SA sweep run")}{point.runUrl && " / "}
+            {point.prUrl && <>{link(point.prUrl, `InferenceX PR #${point.pr}`)} / </>}
+            {point.jobUrl && <>{link(point.jobUrl, "job log")} / </>}
+            {point.date && <>{T.dateLabel || "dashboard date"} {point.date} / </>}
           </>}
           config <code style={S.code}>{cell.configKey}</code>
-          {point.recipeUrl && <> · {link(point.recipeUrl, "recipe")}{point.override ? <> (<code style={S.code}>{point.override}</code>)</> : null}</>}
-          {" "}· image <code style={S.code}>{cell.image}</code>
+          {point.recipeUrl && <> / {link(point.recipeUrl, "recipe")}{point.override ? <> (<code style={S.code}>{point.override}</code>)</> : null}</>}
+          {" "}/ image <code style={S.code}>{cell.image}</code>
         </div>
         {cell.imageStatus === "pruned" && (
-          <div style={S.meta}>⚠️ This nightly tag has since been removed from Docker Hub. It was built from SGLang commit {cell.imageCommit ? link(`https://github.com/sgl-project/sglang/commit/${cell.imageCommit}`, cell.imageCommit) : "(unknown)"}; use an image or source build at or after that commit.</div>
+          <div style={S.meta}>Notice: this nightly tag has since been removed from Docker Hub. It was built from SGLang commit {cell.imageCommit ? link(`https://github.com/sgl-project/sglang/commit/${cell.imageCommit}`, cell.imageCommit) : "(unknown)"}. Use an image or source build at or after that commit.</div>
         )}
         {cell.imageStatus === "digest-only" && (
-          <div style={S.meta}>The tag has been removed from Docker Hub; pull the image by its digest (the <code style={S.code}>@sha256:...</code> part).</div>
+          <div style={S.meta}>The tag has been removed from Docker Hub. Pull the image by its digest (the <code style={S.code}>@sha256:...</code> part).</div>
         )}
         {status === "derived" && (
           <ul style={S.list}>
-            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv].toLowerCase()}); SemiAnalysis did not run this combination.</li>
+            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv]}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
             {router !== cell.submitted && (
-              <li>Router: re-rendered with srt-slurm's {router === "dynamo" ? "Dynamo" : "SGLang router"} frontend. Engine flags are unchanged; only the launcher, routing and router-specific flags differ.</li>
+              <li>Router: re-rendered with {router === "dynamo" ? "srt-slurm's Dynamo frontend" : "sgl-router"}. Engine flags are unchanged, and only the launcher, routing, and router-specific flags differ.</li>
             )}
-            {kv !== point.kv && kv === "none" && <li>KV offload: removed; only the GPU KV cache is used.</li>}
+            {kv !== point.kv && kv === "none" && <li>KV offload: removed, so only the GPU KV cache is used.</li>}
             {kv !== point.kv && kv === "hicache" && (
               <li>KV offload: HiCache settings from the verified <code style={S.code}>{cell.kv.hicache.donor}</code> launch{cell.kv.hicache.donorRef === "main" ? " on InferenceX main" : ""} ({cell.kv.hicache.donorHardware.toUpperCase()}), applied to the workers that hold the prefix cache ({blocks.some((b) => b.role === "prefill") ? "prefill" : "aggregated"}).</li>
             )}
@@ -583,6 +991,7 @@ export const AgentX = ({ data }) => {
         )}
         <ul style={S.list}>
           {cell.disclosures.includes("synthetic-acceptance") && point.goldenAL && (
+            T.acceptance ? <li>{T.acceptance.replace("{al}", point.goldenAL)}</li> :
             <li>{point.status === "in-progress" ? "The pending submission specifies" : "SemiAnalysis measured this point with"} a synthetic speculative-decoding acceptance length of {point.goldenAL} (InferenceX golden AL via <code style={S.code}>SGLANG_SIMULATE_ACC_LEN</code>), which is not part of these commands. Real speed depends on your workload's acceptance.</li>
           )}
           {cell.disclosures.includes("chat-template") && (
@@ -594,32 +1003,122 @@ export const AgentX = ({ data }) => {
           ))}
           {router === "dynamo" && !routerData.install.length && <li>Dynamo: the <code style={S.code}>ai-dynamo</code> release bundled in the image.</li>}
           {cell.setup.map((s, i) => (
-            <li key={i}>{s.command ? <>Before launch, on every worker node: <code style={S.code}>{s.command}</code> — {s.reason}</> : <><code style={S.code}>{s.script}</code>: {s.reason}</>}</li>
+            <li key={i}>{s.command ? <>Before launch, on every worker node: <code style={S.code}>{s.command}</code> ({s.reason})</> : <>{s.url ? <a href={s.url}><code style={S.code}>{s.script}</code></a> : <code style={S.code}>{s.script}</code>}: {s.reason}</>}</li>
           ))}
         </ul>
       </div>
 
       <div style={S.window} className="sg-agentx-window">
-        <div style={S.winBar}>
-          <span style={S.winHead}>
-            {data.hardware.find((h) => h.id === hw).label} · {cell.label} · {concLabel(point)} · {KV_LABEL[kv]} · {routerLabel[router]}
-          </span>
-          <div style={S.winActions}>
-            <button style={S.winButton} onClick={() => copy(single ? blockText[0] : tabText(tabs.find((t) => t.id === activeTab)), "tab")}>{copyLabel("tab", "⧉ Copy")}</button>
-            <button style={S.winButton} onClick={() => copy(copyAllText, "all")}>{copyLabel("all", "⧉ Copy all")}</button>
-            <button style={S.winButton} className="sg-agentx-link" title="Copy a link that opens this page with this selection"
-              onClick={() => { setLinked(true); copy(`${window.location.origin}${window.location.pathname}?${query}`, "link"); }}>
-              {copyLabel("link", "🔗 Copy link")}
+        <div style={S.winBar} className="sg-agentx-win-bar">
+          <div style={S.winTokens} className="sg-agentx-win-tokens">
+            {[
+              data.hardware.find((h) => h.id === hw).label,
+              cleanAgentxText(cell.label),
+              concLabel(point),
+              KV_LABEL[kv],
+              routerLabel[router],
+            ].map((tok, i) => (
+              <span key={i} style={S.winToken}>{tok}</span>
+            ))}
+          </div>
+          <div style={S.winActions} className="sg-agentx-win-actions">
+            <button
+              type="button"
+              className="sg-command-action-btn"
+              data-copied={copied === "tab" ? "true" : undefined}
+              data-copy-failed={copied === "failed:tab" ? "true" : undefined}
+              style={S.winButton}
+              onClick={() => copy(single ? blockText[0] : tabText(tabs.find((t) => t.id === activeTab)), "tab")}
+            >
+              {renderCopyStack("tab", "copy", "Copy")}
+            </button>
+            <button
+              type="button"
+              className="sg-command-action-btn"
+              data-copied={copied === "all" ? "true" : undefined}
+              data-copy-failed={copied === "failed:all" ? "true" : undefined}
+              style={S.winButton}
+              onClick={() => copy(copyAllText, "all")}
+            >
+              {renderCopyStack("all", "copyAll", "Copy all")}
+            </button>
+            <button
+              type="button"
+              className="sg-command-action-btn sg-agentx-link"
+              data-copied={copied === "link" ? "true" : undefined}
+              data-copy-failed={copied === "failed:link" ? "true" : undefined}
+              style={S.winButton}
+              title="Copy a link that opens this page with this selection"
+              onClick={() => { setLinked(true); copy(`${window.location.origin}${window.location.pathname}?${query}`, "link"); }}
+            >
+              {renderCopyStack("link", "link", "Copy link")}
             </button>
           </div>
         </div>
         {!single && (
-          <div role="tablist" aria-label="Processes" style={S.seg} className="sg-agentx-tabs">
-            {tabs.map((t, i) => (
-              <button key={t.id} value={t.id} role="tab" aria-selected={activeTab === t.id} style={S.segTab(activeTab === t.id)} onClick={() => pick(setTab)(t.slug)}>
-                <span style={S.segNum}>{i + 1}·</span>{t.label}
-              </button>
-            ))}
+          <div
+            ref={tabsRef}
+            role="tablist"
+            aria-label="Processes"
+            style={S.seg}
+            className="sg-agentx-tabs"
+            data-fade-left={tabFade.left ? "true" : undefined}
+            data-fade-right={tabFade.right ? "true" : undefined}
+          >
+            {tabs.map((t, i) => {
+              const tabDomId = `sg-agentx-tab-${t.slug}`;
+              const panelDomId = `sg-agentx-panel-${t.slug}`;
+              const isSelected = activeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  id={tabDomId}
+                  type="button"
+                  className="sg-command-visualizer-tab"
+                  value={t.id}
+                  role="tab"
+                  tabIndex={isSelected ? 0 : -1}
+                  aria-selected={isSelected}
+                  aria-controls={panelDomId}
+                  style={S.segTab(isSelected)}
+                  onClick={(e) => {
+                    pick(setTab)(t.slug);
+                    if (typeof e.currentTarget.scrollIntoView === "function") {
+                      e.currentTarget.scrollIntoView({ behavior: scrollBehavior(), inline: "nearest", block: "nearest" });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (tabs.length < 2) return;
+                    let nextIdx = -1;
+                    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                      nextIdx = (i + 1) % tabs.length;
+                    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                      nextIdx = (i - 1 + tabs.length) % tabs.length;
+                    } else if (e.key === "Home") {
+                      nextIdx = 0;
+                    } else if (e.key === "End") {
+                      nextIdx = tabs.length - 1;
+                    }
+                    if (nextIdx === -1) return;
+                    e.preventDefault();
+                    const nextTab = tabs[nextIdx];
+                    pick(setTab)(nextTab.slug);
+                    const nextEl = tabsRef.current && tabsRef.current.querySelectorAll('[role="tab"]')[nextIdx];
+                    if (nextEl) {
+                      nextEl.focus();
+                      if (typeof nextEl.scrollIntoView === "function") {
+                        nextEl.scrollIntoView({ behavior: scrollBehavior(), inline: "nearest", block: "nearest" });
+                      }
+                    }
+                  }}
+                >
+                  <span style={S.segNum(isSelected)}>
+                    <span style={{ display: "block", lineHeight: "16px", fontWeight: 700 }}>{i + 1}</span>
+                  </span>
+                  <span>{t.label}</span>
+                </button>
+              );
+            })}
           </div>
         )}
         {(single ? tabs.filter((t) => t.block) : tabs).map((t) => {
@@ -628,7 +1127,16 @@ export const AgentX = ({ data }) => {
             <>
               <div style={first ? S.secHeadFirst : S.secHead}>
                 <span>{label}</span>
-                <button style={S.miniButton} onClick={() => copy(text, id)}>{copyLabel(id, "⧉ Copy")}</button>
+                <button
+                  type="button"
+                  className="sg-command-action-btn"
+                  data-copied={copied === id ? "true" : undefined}
+                  data-copy-failed={copied === `failed:${id}` ? "true" : undefined}
+                  style={S.miniButton}
+                  onClick={() => copy(text, id)}
+                >
+                  {renderCopyStack(id, "copy", "Copy", "4px")}
+                </button>
               </div>
               <pre style={S.pre} className={className}>{text}</pre>
             </>
@@ -639,8 +1147,8 @@ export const AgentX = ({ data }) => {
             const split = envFirst || t.files.length > 0;
             body = (
               <>
-                <div style={S.comment}># {blockTitle(t.block)}{t.block.count > 1 ? ` ×${t.block.count}` : ""}<br /># {where(t.block, router, workerCount)}</div>
-                {envFirst && section("Env Vars — set first", exportText, "sg-agentx-exports", "exports", true)}
+                <div style={S.comment}># {blockTitle(t.block)}{t.block.count > 1 ? ` ×${t.block.count}` : ""}<br /># {where(t.block, router, workerCount, sidecars)}</div>
+                {envFirst && section("Env Vars: set first", exportText, "sg-agentx-exports", "exports", true)}
                 {split ? section("Command", t.text, "sg-agentx-block", `${t.id}:cmd`, !envFirst) : <pre style={S.pre} className="sg-agentx-block">{t.text}</pre>}
                 {t.files.map((f) => <div key={f.name}>{section(f.name, f.content, "sg-agentx-file", `${t.id}:${f.name}`, false)}</div>)}
               </>
@@ -655,13 +1163,20 @@ export const AgentX = ({ data }) => {
           } else {
             body = (
               <>
-                <div style={S.comment}># Env Vars — set these on every node before running the commands in the other tabs.</div>
+                <div style={S.comment}># Env Vars: set these on every node before running the commands in the other tabs.</div>
                 <pre style={S.pre} className="sg-agentx-exports">{exportText}</pre>
               </>
             );
           }
           return (
-            <div key={`${cellIdx}-${pi}-${router}-${kv}-${t.id}`} style={{ display: visible ? "block" : "none" }} className="sg-agentx-panel">
+            <div
+              key={`${cellIdx}-${pi}-${router}-${kv}-${t.id}`}
+              id={!single ? `sg-agentx-panel-${t.slug}` : undefined}
+              role={!single ? "tabpanel" : undefined}
+              aria-labelledby={!single ? `sg-agentx-tab-${t.slug}` : undefined}
+              style={{ display: visible ? "block" : "none" }}
+              className="sg-agentx-panel"
+            >
               {body}
             </div>
           );

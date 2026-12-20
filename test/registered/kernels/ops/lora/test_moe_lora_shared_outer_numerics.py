@@ -22,6 +22,7 @@ from sglang.srt.lora.moe.runner import MoeLoraBatch, MoeLoraRunner
 from sglang.srt.lora.utils import Phase, architecture_for_capability
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.moe_lora import standalone_output_allocation
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
@@ -142,10 +143,6 @@ def _fp32_reference(
     return output * _ROUTED_SCALING
 
 
-def _standalone_output_allocation(runner, *, num_tokens, dtype, device):
-    return torch.empty((num_tokens, runner.hidden_size), dtype=dtype, device=device)
-
-
 def _build_runner(
     gpu: dict[str, torch.Tensor],
     vendor: str = "cutedsl",
@@ -164,6 +161,7 @@ def _build_runner(
         activation=activation,
         hidden_size=_HIDDEN,
         num_local_experts=_EXPERTS,
+        vendor=vendor,
     )[phase]
     launch_config = choice.tiles.config_for(_NUM_TOKENS)
     provider_cls = select_provider_cls(choice.base_gemm_rows, "bf16", vendor)
@@ -224,21 +222,26 @@ def _skip_unless_supported(device):
 
 @pytest.mark.parametrize("vendor", ("cutedsl", "triton"))
 @pytest.mark.parametrize("phase", (Phase.DECODE, Phase.PREFILL))
+@pytest.mark.parametrize("beside_base", (False, True))
 def test_shared_outer_eager_and_graph_replay_match_fp32_reference(
-    monkeypatch: pytest.MonkeyPatch, vendor: str, phase: Phase
+    monkeypatch: pytest.MonkeyPatch, vendor: str, phase: Phase, beside_base: bool
 ) -> None:
     device = torch.device("cuda")
     _skip_unless_supported(device)
-    monkeypatch.setattr(
-        MoeLoraRunner, "_allocate_output", _standalone_output_allocation
-    )
+    monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
     cpu = _make_cpu_tensors()
     if phase is Phase.PREFILL:
         cpu["token_lora_mapping"].fill_(0)
     gpu = {name: tensor.to(device) for name, tensor in cpu.items()}
     runner = _build_runner(gpu, vendor, phase=phase)
+    # BF16 providers do not opt in: force it, so decode builds its routes beside base.
+    runner.providers["test"].routes_beside_base = beside_base
     reference = _fp32_reference(cpu)
     eager = _run_once(runner, gpu, is_prefill=phase is Phase.PREFILL)
+    nested = any(
+        name == "route:beside_a:done" for _, _, name in runner.workspace._events
+    )
+    assert nested == (beside_base and phase is Phase.DECODE)
     torch.testing.assert_close(
         eager.hidden_states.detach().float().cpu(), reference, atol=0.018, rtol=0.06
     )
@@ -294,9 +297,7 @@ def test_shared_outer_relu2_non_gated_matches_fp32_reference(
     """Inkling's layout: one up projection (S = 1) and relu2, real adapters."""
     device = torch.device("cuda")
     _skip_unless_supported(device)
-    monkeypatch.setattr(
-        MoeLoraRunner, "_allocate_output", _standalone_output_allocation
-    )
+    monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
     cpu = _make_cpu_tensors(gated=False)
     gpu = {name: tensor.to(device) for name, tensor in cpu.items()}
     reference = _fp32_reference(cpu, gated=False)

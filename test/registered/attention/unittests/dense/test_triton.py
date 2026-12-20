@@ -2,11 +2,10 @@ import unittest
 
 import torch
 
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
-    DenseAttentionCase,
     make_dense_cases,
     run_dense_attention_case,
 )
@@ -30,276 +29,32 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=19, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=25, suite="stage-b-test-1-gpu-large-amd")
+register_cuda_ci(est_time=37, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, suite="base-b-test-1-gpu-large-amd")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
     CASES = make_dense_cases("triton")
-    CUDA_GRAPH_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_gqa_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_mqa_decode_bsz1",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=1,
-            page_size=16,
-            prefix_lens=(7,),
-        ),
-    )
-    SPLIT_OP_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_split_op_mha_extend_ragged_page_boundary",
-                backend="triton",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(0, 8, 16),
-                extend_lens=(15, 8, 1),
-            ),
-            32,
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_split_op_gqa_extend_cross_page_boundary",
-                backend="triton",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=2,
-                page_size=16,
-                prefix_lens=(15,),
-                extend_lens=(2,),
-            ),
-            4,
-        ),
-    )
-    SPEC_VERIFY_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_eagle_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_eagle_verify_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_frozen_kv_mtp_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_dflash_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_ngram_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
-    SPEC_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_eagle_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_eagle_verify_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_frozen_kv_mtp_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_dflash_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_ngram_verify_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
+    CUDA_GRAPH_CASES = dense_cases.decode_cases("triton")
+    SPLIT_OP_CASES = dense_cases.split_op_cases("triton")
+    SPEC_VERIFY_CASES = dense_cases.verify_cases("triton")
+    SPEC_VERIFY_CUDA_GRAPH_CASES = dense_cases.verify_cases("triton", cuda_graph=True)
     DRAFT_EXTEND_V2_CUDA_GRAPH_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_eagle_draft_extend_v2_fixed_tokens",
-            backend="triton",
-            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(4, 7),
-            extend_lens=(3, 3),
+        dense_cases.draft_extend(
+            "triton", "runner_cuda_graph_eagle_draft_extend_v2_fixed_tokens"
         ),
     )
     EAGLE_DRAFT_EXTEND_V2_RUNNER_CASES = (
-        DenseAttentionCase(
-            name="runner_eagle_draft_extend_v2_cuda_graph_runner_fixed_tokens",
-            backend="triton",
-            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(4, 7),
-            extend_lens=(3, 3),
+        dense_cases.draft_extend(
+            "triton", "runner_eagle_draft_extend_v2_cuda_graph_runner_fixed_tokens"
         ),
     )
-    EAGLE_DRAFT_RUNNER_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_eagle_draft_decode_cuda_graph_chain",
-                backend="triton",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-            ),
-            1,
-            3,
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_eagle_draft_decode_cuda_graph_tree",
-                backend="triton",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=1,
-                prefix_lens=(4, 7),
-            ),
-            2,
-            4,
-        ),
-    )
+    EAGLE_DRAFT_RUNNER_CASES = dense_cases.eagle_draft_cases("triton")
     FROZEN_KV_MTP_RUNNER_CASES = (
-        DenseAttentionCase(
-            name="runner_frozen_kv_mtp_decode_cuda_graph",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(4, 7),
+        dense_cases.decode(
+            "triton", "runner_frozen_kv_mtp_decode_cuda_graph", prefix_lens=(4, 7)
         ),
     )
 
@@ -320,27 +75,7 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
     # default layout doesn't exercise. The reference doesn't change —
     # it computes attention from projected Q/K/V directly without
     # reading the cache.
-    LAYOUT_ROBUSTNESS_CASES = (
-        DenseAttentionCase(
-            name="layout_extend_two_request_ragged",
-            backend="triton",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(8, 16),
-            extend_lens=(8, 16),
-        ),
-        DenseAttentionCase(
-            name="layout_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(15, 16, 17),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("triton")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

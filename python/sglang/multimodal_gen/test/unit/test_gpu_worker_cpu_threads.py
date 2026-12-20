@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers import gpu_worker
 from sglang.multimodal_gen.runtime.managers.gpu_worker import (
     _bind_worker_to_gpu_numa_node,
@@ -247,6 +248,7 @@ class TestWorkerStartup(CustomTestCase):
             patch.object(gpu_worker, "get_sp_group", return_value=group),
             patch.object(gpu_worker, "get_tp_group", return_value=group),
             patch.object(gpu_worker, "get_cfg_group", return_value=group),
+            patch.object(gpu_worker, "get_pp_group", return_value=group),
             patch.object(gpu_worker.GPUWorker, "init_device_and_model", load_model),
             patch.object(gpu_worker.GPUWorker, "_update_lora_metrics"),
         ):
@@ -255,10 +257,15 @@ class TestWorkerStartup(CustomTestCase):
                 rank=0,
                 master_port=30005,
                 server_args=SimpleNamespace(
-                    num_gpus=1, dp_size=1, async_output_save=False
+                    num_gpus=1,
+                    dp_size=1,
+                    async_output_save=False,
+                    action_session_gpu_budget_mib=None,
+                    pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2V),
                 ),
             )
 
+        self.assertEqual(worker._realtime_sessions.max_sessions, 1)
         self.assertIsNone(garbage_refs[0]())
         self.assertIsInstance(worker.pipeline, LoadingObject)
         self.assertEqual(gc.get_threshold(), thresholds)

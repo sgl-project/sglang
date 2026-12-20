@@ -88,6 +88,29 @@ def set_global_trace_level(level: int):
     get_resources().trace_level = level
 
 
+def get_request_trace_level(external_trace_header: Optional[Dict[str, str]]) -> int:
+    """One request's level: the caller's `tracestate: sglang-trace-level=<level>`,
+    else the global.
+
+    Callers can pick only on servers started with
+    SGLANG_ENABLE_REQUEST_TRACE_LEVEL=1, and never while the global level is 0,
+    which keeps tracing off for everyone.
+    The value travels in the request's W3C trace context, so every server that
+    handles the request (prefill and decode in PD mode) uses the same level.
+    """
+    level = None
+    if (
+        external_trace_header
+        and envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.get()
+        and get_global_trace_level() > 0
+    ):
+        caller = trace.get_current_span(
+            _trace_context_propagator.extract(external_trace_header)
+        ).get_span_context()
+        level = caller.trace_state.get("sglang-trace-level")
+    return int(level) if level and level.isdecimal() else get_global_trace_level()
+
+
 @dataclass
 class TraceThreadInfo:
     host_id: str
@@ -127,8 +150,8 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
     """Custom ID generator with support for pre-setting the next span ID.
 
     Why custom IDs are needed:
-      The default IdGenerator may produce duplicate trace IDs across
-      multiple TP scheduler processes.
+      IDs are drawn from the OS entropy pool. A PRNG may produce duplicate
+      IDs across scheduler processes forked or seeded at the same moment.
 
     Preset mechanism (used by async tracing):
       When SGLANG_TRACE_ASYNC=1, span creation is deferred to an exporter
@@ -147,14 +170,10 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
 
     # Thread-local storage for the next span ID to use preset.
     _preset_local = threading.local()
-
-    def __init__(self):
-        super().__init__()
-        self.local_random = random.Random()
-        self.local_random.seed(time.time())
+    _random = random.SystemRandom()
 
     def generate_trace_id(self) -> int:
-        return self.local_random.getrandbits(64)
+        return self._nonzero_bits(128)
 
     def generate_span_id(self) -> int:
         # If a preset span ID was injected, consume it (one-shot).
@@ -162,7 +181,13 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
         if preset is not None:
             self._preset_local.span_id = None
             return preset
-        return self.local_random.getrandbits(64)
+        return self._nonzero_bits(64)
+
+    def _nonzero_bits(self, bits: int) -> int:
+        # An all-zero ID is invalid in W3C trace context.
+        while True:
+            if value := self._random.getrandbits(bits):
+                return value
 
     @classmethod
     def preset_next_span_id(cls, span_id: int):
@@ -181,9 +206,7 @@ threads_info: Dict[int, TraceThreadInfo] = {}
 # Used by trace_async to forward thread info to the exporter process.
 _on_thread_info_set = None
 
-get_cur_time_ns = lambda: int(time.time() * 1e9)
-if hasattr(time, "time_ns"):
-    get_cur_time_ns = lambda: int(time.time_ns())
+get_cur_time_ns = lambda: int(time.time_ns())
 
 
 def _get_host_id() -> str:
@@ -212,7 +235,6 @@ def process_tracing_init(
 ):
     """Initialize OpenTelemetry for this process. Idempotent."""
     global opentelemetry_initialized
-    global get_cur_time_ns
     global tracer
     global global_trace_modules
 
@@ -361,7 +383,9 @@ class TraceReqContext:
     ):
         self.rid: str = str(rid)
         self.trace_level = (
-            trace_level if trace_level is not None else get_global_trace_level()
+            trace_level
+            if trace_level is not None
+            else get_request_trace_level(external_trace_header)
         )
         self.tracing_enable: bool = opentelemetry_initialized and self.trace_level > 0
 
@@ -395,9 +419,6 @@ class TraceReqContext:
         self.events_cache: List[TraceEvent] = []
 
         self.pid: int = threading.get_native_id()
-
-    def is_tracing_enabled(self) -> bool:
-        return self.tracing_enable
 
     def __create_thread_context(self, ts: int):
         if self.pid not in threads_info:
@@ -811,20 +832,6 @@ class TraceReqContext:
             attrs = {}
         self.events_cache.append(TraceEvent(name, ts, attrs))
 
-    def trace_set_root_attrs(self, attrs: Dict[str, Any]):
-        if not self.tracing_enable:
-            return
-
-        if self.root_span:
-            self.root_span.set_attributes(attrs)
-
-    def trace_set_thread_attrs(self, attrs: Dict[str, Any]):
-        if self.__check_fast_return():
-            return
-
-        if self.thread_context.thread_span:
-            self.thread_context.thread_span.set_attributes(attrs)
-
     def abort(self, ts=None, abort_info: Optional[Dict] = None):
         if self.__check_fast_return():
             return
@@ -839,7 +846,7 @@ class TraceReqContext:
         # set abort info into thread span
         if self.thread_context.thread_span:
             if abort_info:
-                from sglang.srt.managers.schedule_batch import BaseFinishReason
+                from sglang.srt.managers.req_types import BaseFinishReason
 
                 if isinstance(abort_info, BaseFinishReason):
                     abort_info = abort_info.to_json()

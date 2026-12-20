@@ -4,9 +4,11 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import ClassVar, Optional, Tuple
 
+import msgspec
 import torch
 
-from sglang.srt.mem_cache.layout.fused_draft import DraftRegion
+from sglang.srt.mem_cache.kv.decl import DraftPartDecl
+from sglang.srt.mem_cache.layout.fused_draft import check_draft_part
 from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
 
 
@@ -38,16 +40,6 @@ def dense_rows(arena, name: str) -> int:
     return arena.extent_entries(name) // unit * unit
 
 
-def _store_dtype_for(kv_cache_dtype: torch.dtype) -> torch.dtype:
-    if kv_cache_dtype in (
-        torch.float8_e5m2,
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-    ):
-        return torch.uint8
-    return kv_cache_dtype
-
-
 @dataclass(frozen=True, kw_only=True)
 class SubPoolSpec(ABC):
     """Abstract per-slot layout of one sub-pool's band in a `KVArena`.
@@ -66,21 +58,28 @@ class SubPoolSpec(ABC):
     # whole pages give rows past the sequence a zero weight, so a NaN left there
     # by another band's bytes would still reach the output.
     zero_units_on_handout: ClassVar[bool] = False
+    # Whether a unit's bytes are laid out per unit rather than as one entry per
+    # token, so that copying a request's tokens must take their whole units.
+    copies_whole_units: ClassVar[bool] = False
 
     name: str
     layer_num: int
     grow_direction: str  # "up" | "down" | "float"
-    # Fused draft region riding in this sub-pool's entries; None = unfused.
-    # Each kind accepts the region kind its entry can lay out, after the host
-    # block at `draft_offset_in_entry()`.
-    draft_region: Optional[DraftRegion] = None
+    # Fused draft part riding in this sub-pool's entries; None = unfused.
+    # Each kind accepts the draft geometry its entry can lay out, after the
+    # host block at `draft_offset_in_entry()`.
+    draft_part: Optional[DraftPartDecl] = None
 
     def __post_init__(self):
         assert self.grow_direction in self._allowed_grow_directions, (
             f"{type(self).__name__}.grow_direction must be one of "
             f"{self._allowed_grow_directions}; got {self.grow_direction!r}"
         )
-        assert self.layer_num > 0, f"layer_num must be positive; got {self.layer_num}"
+        assert self.layer_num > 0 or (
+            self.layer_num == 0 and self.draft_part is not None
+        ), "an empty target band must carry declared draft parts"
+        if self.draft_part is not None:
+            check_draft_part(self.draft_part)
 
     @abstractmethod
     def entry_bytes(self) -> int:
@@ -91,3 +90,18 @@ class SubPoolSpec(ABC):
     def get_dtype(self) -> torch.dtype:
         """Storage dtype (informational). Multi-dtype subclasses return the dominant buffer's."""
         raise NotImplementedError
+
+
+class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):
+    """Host allocation policy, separate from a layout's device buffer facts."""
+
+    ratio: float
+    size: float
+    page_size: int
+    layout: str
+    allocator_type: str
+    pool_label: str
+    dcp_size: int = 1
+    dcp_rank: int = 0
+    pin_memory: bool = True
+    io_backend: str = "kernel"

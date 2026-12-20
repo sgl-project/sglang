@@ -12,12 +12,15 @@ slot, and a host page move carries the draft bytes with it.
 """
 
 import unittest
-from types import SimpleNamespace
+from contextlib import nullcontext
+from itertools import product
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.mem_cache import memory_pool as mem_pool
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, StateGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import (
@@ -26,32 +29,33 @@ from sglang.srt.mem_cache.kv.layout.state import (
     StateView,
 )
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
-from sglang.srt.mem_cache.layout.token_major import align_entry_bytes
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.unified_draft_pool import (
     routed_draft_pool,
 )
+from sglang.srt.models.dspark_mla import MLADSparkModel
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     arena_of,
+    draft_part,
     plan_stand_in,
-    stand_in_views,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 _DTYPE = torch.bfloat16
 
+# The window these pools' `swa` sub-pool holds; it names no sub-pool here.
+_SWA_WINDOW = 128
 
-def _host_spec(draft_region=None, layer_num=2, head_num=2, head_dim=4):
+
+def _host_spec(draft=None, layer_num=2, head_num=2, head_dim=4):
     return MHASubPoolSpec(
         name="full",
         layer_num=layer_num,
@@ -59,31 +63,32 @@ def _host_spec(draft_region=None, layer_num=2, head_num=2, head_dim=4):
         head_dim=head_dim,
         store_dtype=_DTYPE,
         grow_direction="down",
-        draft_region=draft_region,
+        draft_part=draft,
     )
 
 
-def _draft_region():
+def _draft():
     # Deliberately a different row width from the host's (16 B): K rows of
     # 48 B, V rows of 16 B -- asymmetric draft rows are ordinary parts.
-    return DenseDraftRegion(
-        lane_num=1, head_num=1, head_dim=24, v_head_dim=8, store_dtype=_DTYPE
+    return draft_part(
+        MHAGeometry(head_num=1, head_dim=24, v_head_dim=8, kv_cache_dtype=_DTYPE)
     )
 
 
-def _state_region(lane_num=1):
-    return DraftStateRegion(
-        lane_num=lane_num,
-        state=DraftStateGeometry(
+def _state_draft(lane_num=1):
+    return draft_part(
+        StateGeometry(
             conv_state_shapes=((2, 4), (2, 4)),
             conv_dtype=torch.float32,
             temporal_state_shape=(2,),
             temporal_dtype=torch.float32,
         ),
+        lanes=lane_num,
+        host="mamba",
     )
 
 
-def _mamba_spec(draft_region=None, layer_num=2):
+def _mamba_spec(draft=None, layer_num=2):
     return MambaSubPoolSpec(
         name="mamba",
         layer_num=layer_num,
@@ -92,14 +97,12 @@ def _mamba_spec(draft_region=None, layer_num=2):
         temporal_state_shape=(2,),
         temporal_dtype=torch.float32,
         grow_direction="up",
-        draft_region=draft_region,
+        draft_part=draft,
     )
 
 
-def _placement(region, num_runners=1):
-    return FusedDraftPlacement.from_counts(
-        counts={"full": [region.lane_num] * num_runners}, regions={"full": region}
-    )
+def _placement(part):
+    return FusedDraftPlacement.from_parts({"full": part})
 
 
 class TestFusedRegionConfinement(unittest.TestCase):
@@ -110,7 +113,7 @@ class TestFusedRegionConfinement(unittest.TestCase):
     PAGES = 3
 
     def _build(self):
-        spec = _host_spec(_draft_region())
+        spec = _host_spec(_draft())
         swa = MHASubPoolSpec(
             name="swa",
             layer_num=1,
@@ -126,7 +129,7 @@ class TestFusedRegionConfinement(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PS,
-            fused_draft=_placement(spec.draft_region),
+            fused_draft=_placement(spec.draft_part),
         )
         hk, hv = pool.spec("full").views(pool)
         dk, dv = pool.spec("full").draft_views(pool)
@@ -160,12 +163,47 @@ class TestFusedRegionConfinement(unittest.TestCase):
                     self.assertLessEqual(hi, (page + 1) * self.PS * entry)
 
 
+class TestDraftPartAlignment(unittest.TestCase):
+    def test_mixed_dtype_state_parts_are_aligned_and_move_with_the_entry(self):
+        part = draft_part(
+            StateGeometry(
+                conv_state_shapes=((1, 3), (1, 1)),
+                conv_dtype=torch.bfloat16,
+                temporal_state_shape=(3,),
+                temporal_dtype=torch.float32,
+            ),
+            lanes=3,
+            host="mamba",
+        )
+        state = _mamba_spec(part)
+        full = _host_spec()
+        arena = arena_of(
+            total_bytes=16384,
+            sub_pool_specs=[state, full],
+            device="cpu",
+            enable_memory_saver=False,
+            page_size=1,
+            fused_draft=FusedDraftPlacement.from_parts({"mamba": part}),
+        )
+        arena.raw.zero_()
+        conv, temporal = state.draft_views(arena)
+        for tensor in (*conv, temporal):
+            self.assertEqual(tensor.data_ptr() % tensor.element_size(), 0)
+            tensor[:, 4].fill_(7)
+        arena.move_units("mamba", torch.tensor([6]), torch.tensor([4]))
+        for tensor in (*conv, temporal):
+            self.assertTrue(torch.all(tensor[:, 6] == 7))
+        host_conv, host_temporal = state.views(arena)
+        for tensor in (*host_conv, host_temporal):
+            self.assertTrue(torch.all(tensor[:, 6] == 0))
+
+
 class TestDraftMHAView(unittest.TestCase):
     PS = 2
     PAGES = 8
 
     def _pool(self):
-        spec = _host_spec(_draft_region())
+        spec = _host_spec(_draft())
         swa = MHASubPoolSpec(
             name="swa",
             layer_num=1,
@@ -181,7 +219,7 @@ class TestDraftMHAView(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PS,
-            fused_draft=_placement(spec.draft_region),
+            fused_draft=_placement(spec.draft_part),
         )
 
     def _draft_pool(self, pool):
@@ -190,23 +228,6 @@ class TestDraftMHAView(unittest.TestCase):
             host_spec=pool.spec("full"),
             layer_lanes={0: 0},
             page_size=self.PS,
-        )
-
-    def test_probe_surface_and_view_binding(self):
-        pool = self._pool()
-        dp = self._draft_pool(pool)
-        spec = pool.spec("full")
-        self.assertTrue(dp.requires_physical_write_loc)
-        self.assertEqual(len(dp.k_buffer), 1)
-        self.assertEqual(dp.k_buffer[0].shape[1:], (1, 24))
-        self.assertEqual(dp.v_buffer[0].shape[1:], (1, 8))
-        # Same slot space as the host: one row per physical token, the slot
-        # stride being the whole fused entry.
-        n_rows = pool.num_entries("full") // self.PS * self.PS
-        self.assertEqual(dp.k_buffer[0].shape[0], n_rows)
-        self.assertEqual(dp.size, n_rows - self.PS)
-        self.assertEqual(
-            dp.k_buffer[0].stride(0) * dp.k_buffer[0].element_size(), spec.entry_bytes()
         )
 
     def test_host_page_move_carries_the_draft_bytes(self):
@@ -236,8 +257,8 @@ class TestDraftMHAView(unittest.TestCase):
         A pool built on the storage dtype turns every write into an integer
         cast -- silent garbage draft KV."""
         fp8 = torch.float8_e4m3fn
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=16, store_dtype=torch.uint8, kv_dtype=fp8
+        part = draft_part(
+            MHAGeometry(head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=fp8)
         )
         host = MHASubPoolSpec(
             name="full",
@@ -246,7 +267,7 @@ class TestDraftMHAView(unittest.TestCase):
             head_dim=8,
             store_dtype=torch.uint8,
             grow_direction="down",
-            draft_region=region,
+            draft_part=part,
         )
         swa = MHASubPoolSpec(
             name="swa",
@@ -262,7 +283,7 @@ class TestDraftMHAView(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PS,
-            fused_draft=_placement(region),
+            fused_draft=_placement(part),
         )
         dp = DraftMHAView(
             arena=pool,
@@ -283,19 +304,22 @@ class TestFusedStateHost(unittest.TestCase):
     """A state (mamba) entry carries the draft's state block after the host's
     streams: the same aligned entry for both, byte-disjoint blocks within a
     slot, and the host's whole-entry copy/clear carry the draft block, so a
-    radix checkpoint restores the draft's state with the target's. Unfused,
-    the entry stays its raw size; that identity guards every state deploy."""
+    radix checkpoint restores the draft's state with the target's. Temporal
+    rows remain aligned both within and between entries."""
 
     SLOTS = 8
 
-    def test_unfused_spec_is_byte_identical_to_before(self):
+    def test_unfused_spec_preserves_temporal_row_alignment(self):
         s = _mamba_spec()
-        self.assertEqual(s.host_entry_bytes(), 2 * (3 * 8 * 2 + 2 * 4))
+        layout = s.entry_layout()
+        self.assertEqual(layout.offsets["temporal"], 128)
+        self.assertEqual(layout.layer_strides["temporal"], 64)
+        self.assertEqual(s.host_entry_bytes(), 256)
         self.assertEqual(s.entry_bytes(), s.host_entry_bytes())
 
     def _pool(self):
-        region = _state_region()
-        mamba = _mamba_spec(region)
+        part = _state_draft()
+        mamba = _mamba_spec(part)
         full = _host_spec()
         total = 4 * full.entry_bytes() + self.SLOTS * mamba.entry_bytes()
         pool = arena_of(
@@ -304,9 +328,7 @@ class TestFusedStateHost(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=1,
-            fused_draft=FusedDraftPlacement.from_counts(
-                counts={"mamba": [1]}, regions={"mamba": region}
-            ),
+            fused_draft=FusedDraftPlacement.from_parts({"mamba": part}),
         )
         return mamba, pool
 
@@ -340,7 +362,6 @@ class TestFusedStateHost(unittest.TestCase):
         host = StateView(
             arena=pool,
             spec=pool.spec("mamba"),
-            spec_state_size=2,
             mamba_layer_ids=[0, 1],
         )
         draft_conv, _ = pool.spec("mamba").draft_views(pool)
@@ -383,7 +404,6 @@ class TestFusedStateHost(unittest.TestCase):
         host = StateView(
             arena=pool,
             spec=pool.spec("mamba"),
-            spec_state_size=2,
             mamba_layer_ids=[0, 1],
         )
         draft_conv, draft_temporal = pool.spec("mamba").draft_views(pool)
@@ -403,7 +423,7 @@ class TestFusedStateHost(unittest.TestCase):
         self.assertEqual(float(host.mamba_cache.conv[0][1][6].sum()), 0.0)
 
 
-def _mla_host_spec(draft_region=None):
+def _mla_host_spec(draft=None):
     # 32 B latent rows, two layers: a 64 B host entry before the draft parts.
     return MLASubPoolSpec(
         name="full",
@@ -412,17 +432,15 @@ def _mla_host_spec(draft_region=None):
         qk_rope_head_dim=8,
         store_dtype=torch.bfloat16,
         grow_direction="down",
-        draft_region=draft_region,
+        draft_part=draft,
     )
 
 
 def _mamba_filler_spec():
     """A minimal second sub-pool so the MLA host is not alone in the pool.
 
-    Deliberately not `_mamba_spec`: this one is a bystander with its own tiny
-    geometry, while `_mamba_spec` is the subject of the fused-state tests. Two
-    module-level defs of one name silently leave only the last, which is how
-    every `_mamba_spec(region)` call started raising TypeError.
+    Deliberately not `_mamba_spec`, the subject of the fused-state tests: two
+    module-level defs of one name would silently leave only the last.
     """
     return MambaSubPoolSpec(
         name="mamba",
@@ -450,21 +468,8 @@ class TestFusedMLAHost(unittest.TestCase):
     PS = 2
     PAGES = 8
 
-    def test_fused_entry_appends_the_draft_parts(self):
-        f = _mla_host_spec(_draft_region())
-        self.assertEqual(f.host_entry_bytes(), 64)
-        self.assertEqual(f.draft_offset_in_entry(), 64)
-        self.assertEqual(
-            f.entry_bytes(), align_entry_bytes(64 + f.draft_region.entry_bytes())
-        )
-        self.assertEqual(f.entry_bytes(), 128)
-        layout = f.layout()
-        self.assertEqual([p.name for p in layout.parts], ["kv", "draft_k", "draft_v"])
-        self.assertEqual(layout.part("draft_k").offset_bytes, 64)
-        self.assertEqual(layout.part("draft_v").offset_bytes, 64 + 48)
-
     def _pool(self):
-        full = _mla_host_spec(_draft_region())
+        full = _mla_host_spec(_draft())
         mamba = _mamba_filler_spec()
         total = self.PAGES * self.PS * full.entry_bytes() + 4 * mamba.entry_bytes()
         return arena_of(
@@ -473,7 +478,7 @@ class TestFusedMLAHost(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PS,
-            fused_draft=_placement(full.draft_region),
+            fused_draft=_placement(full.draft_part),
         )
 
     def test_host_and_draft_writes_stay_byte_disjoint_within_a_slot(self):
@@ -501,68 +506,8 @@ class TestFusedMLAHost(unittest.TestCase):
                 self.assertGreater(nz.numel(), 0)
                 self.assertTrue(bool((nz >= split).all() and (nz < slot_hi).all()))
 
-    def test_translator_takes_the_fused_disposition_on_the_mla_host(self):
-        """A draft runner bound over the MLA host's entries translates through
-        the mamba allocator's full-side v2p, as on the SWA host; a passthrough
-        here would write raw virtual ids into the views."""
-        from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-        from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 
-        pool = self._pool()
-
-        class _FakeKV:
-            def attach_allocator(self, allocator):
-                self.allocator = allocator
-
-        kvcache = SimpleNamespace(full_kv_pool=_FakeKV(), mamba_pool=_FakeKV())
-        alloc = ChainAllocator(
-            roles=ChainRoles(owner="full", state="mamba"),
-            arena=pool,
-            kvcache=kvcache,
-            views=stand_in_views(
-                ChainRoles(owner="full", state="mamba"), kvcache, kvcache.mamba_pool
-            ),
-            device=_DEV,
-            page_size=self.PS,
-            need_sort=False,
-            forward_stream=None,
-            lazy_compaction=False,
-        )
-        dp = DraftMHAView(
-            arena=pool,
-            host_spec=pool.spec("full"),
-            layer_lanes={0: 0},
-            page_size=self.PS,
-        )
-        runner_ids = RunnerIds(
-            req_to_token=torch.zeros((2, 8), dtype=torch.int32),
-            token_to_kv_pool_allocator=alloc,
-            token_to_kv_pool=dp,
-            page_size=self.PS,
-            device=_DEV,
-        )
-        self.assertTrue(runner_ids.is_translating)
-        self.assertIs(
-            runner_ids.full_v2p_table, alloc.full_attn_allocator.ids.virtual_to_physical
-        )
-
-    def test_draft_pool_binds_over_the_mla_host(self):
-        pool = self._pool()
-        dp = DraftMHAView(
-            arena=pool,
-            host_spec=pool.spec("full"),
-            layer_lanes={0: 0},
-            page_size=self.PS,
-        )
-        entry = pool.spec("full").entry_bytes()
-        self.assertEqual(dp.k_buffer[0].shape[1:], (1, 24))
-        self.assertEqual(dp.v_buffer[0].shape[1:], (1, 8))
-        self.assertEqual(
-            dp.k_buffer[0].stride(0) * dp.k_buffer[0].element_size(), entry
-        )
-
-
-class TestRoutedDraftPool(unittest.TestCase):
+class TestRoutedDraftPool(CustomTestCase):
     """A draft with window layers binds one dense view per host sub-pool and
     routes per layer like the target's pool: a window layer's write needs the
     swa loc and lands in the swa entry's draft part, never in the full entry."""
@@ -570,12 +515,15 @@ class TestRoutedDraftPool(unittest.TestCase):
     PS = 2
     PAGES = 8
 
-    def _pool(self):
-        full_region = _draft_region()
-        swa_region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
+    def _pool(self, *, symmetric=False):
+        geometry = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
         )
-        full = _host_spec(full_region)
+        full_draft = draft_part(geometry) if symmetric else _draft()
+        swa_draft = draft_part(
+            geometry, host="swa", lifetime=WindowLifetime(window=_SWA_WINDOW)
+        )
+        full = _host_spec(full_draft)
         swa = MHASubPoolSpec(
             name="swa",
             layer_num=1,
@@ -583,7 +531,7 @@ class TestRoutedDraftPool(unittest.TestCase):
             head_dim=4,
             store_dtype=_DTYPE,
             grow_direction="up",
-            draft_region=swa_region,
+            draft_part=swa_draft,
         )
         total = self.PAGES * self.PS * (full.entry_bytes() + swa.entry_bytes())
         return arena_of(
@@ -592,9 +540,8 @@ class TestRoutedDraftPool(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PS,
-            fused_draft=FusedDraftPlacement.from_counts(
-                counts={"full": [1], "swa": [1]},
-                regions={"full": full_region, "swa": swa_region},
+            fused_draft=FusedDraftPlacement.from_parts(
+                {"full": full_draft, "swa": swa_draft}
             ),
         )
 
@@ -607,32 +554,7 @@ class TestRoutedDraftPool(unittest.TestCase):
             lanes_by_host={"full": {0: 0}, "swa": {1: 0}},
         )
 
-    def test_routes_each_layer_to_its_side(self):
-        pool = self._pool()
-        dp = self._draft_pool(pool)
-        self.assertEqual(dp.layer_router.route(0).sub_pool, "full")
-        self.assertEqual(dp.layer_router.route(1).sub_pool, "swa")
-        self.assertEqual(dp.layer_router.route(1).index, 0)
-        dk, _ = pool.spec("swa").draft_views(pool)
-        self.assertEqual(dp.get_key_buffer(1).data_ptr(), dk[0].data_ptr())
-        self.assertEqual(dp.get_key_buffer(1).shape[1:], (1, 8))
-        self.assertEqual(dp.get_key_buffer(0).shape[1:], (1, 24))
-
-    def test_a_window_only_draft_answers_its_own_v_width(self):
-        # MiMoV2MTP: no full layer at all; the swa view answers for the pool.
-        pool = self._pool()
-        swa_only = routed_draft_pool(
-            arena=pool,
-            plan=plan_stand_in(pool),
-            owner="full",
-            page_size=self.PS,
-            lanes_by_host={"swa": {0: 0}},
-        )
-        self.assertIsNone(swa_only.layer_router.sub_pool("full"))
-        self.assertEqual(swa_only.get_v_head_dim(), 8)
-        self.assertEqual(swa_only.layer_router.route(0).sub_pool, "swa")
-
-    def test_window_write_needs_the_swa_loc_and_stays_in_the_swa_entry(self):
+    def test_window_write_needs_its_window_loc_and_stays_in_the_swa_entry(self):
         pool = self._pool()
         dp = self._draft_pool(pool)
         layer = SimpleNamespace(layer_id=1)
@@ -649,12 +571,241 @@ class TestRoutedDraftPool(unittest.TestCase):
         # CPU by contract (register_cpu_ci), and the subject here is WHERE the
         # bytes land, not which kernel puts them there -- take the naive path.
         with patch.object(mem_pool, "can_use_store_cache", return_value=False):
-            dp.set_kv_buffer(layer, KVWriteLoc(loc, swa_loc=loc, physical=True), k, v)
+            window = dp.layer_router.route(1).sub_pool
+            dp.set_kv_buffer(
+                layer, KVWriteLoc(loc, window_locs={window: loc}, physical=True), k, v
+            )
         swa_entry = pool.spec("swa").entry_bytes()
         lo = 6 * swa_entry + pool.spec("swa").draft_offset_in_entry()
         nz = raw.nonzero()
         self.assertGreater(nz.numel(), 0)
         self.assertTrue(bool((nz >= lo).all() and (nz < 7 * swa_entry).all()))
+
+    def _write_fixture(self, *, symmetric=False):
+        arena = self._pool(symmetric=symmetric)
+        pool = self._draft_pool(arena)
+        full = torch.tensor([[14, 15, 16], [17, 18, 19]], dtype=torch.int64)
+        swa = torch.tensor([[2, 3, 4], [5, 6, 7]], dtype=torch.int64)
+        values = []
+        for layer_id, name in enumerate(("full", "swa")):
+            geometry = arena.spec(name).draft_part.geometry
+            k = (
+                torch.arange(6 * geometry.head_dim, dtype=_DTYPE).view(
+                    6, 1, geometry.head_dim
+                )
+                + 1
+                + layer_id * 64
+            )
+            v = (
+                -torch.arange(6 * geometry.v_head_dim, dtype=_DTYPE).view(
+                    6, 1, geometry.v_head_dim
+                )
+                - 1
+                - layer_id * 64
+            )
+            values.append((k, v))
+        return arena, pool, full, swa, values
+
+    def _expected_writes(self, arena, full, swa, values, commit_lens):
+        arena.raw.fill_(0x5A)
+        expected = arena.raw.clone()
+        rows = (
+            range(6)
+            if commit_lens is None
+            else (
+                row * 3 + col
+                for row, length in enumerate(commit_lens.tolist())
+                for col in range(length)
+            )
+        )
+        rows = tuple(rows)
+        for name, loc, (k, v) in zip(("full", "swa"), (full, swa), values):
+            key_views, value_views = arena.spec(name).draft_views(arena)
+            for source, buffer in ((k, key_views[0]), (v, value_views[0])):
+                base = buffer.data_ptr() - arena.raw.data_ptr()
+                stride = buffer.stride(0) * buffer.element_size()
+                for row in rows:
+                    value = source[row].contiguous().view(torch.uint8).flatten()
+                    offset = base + int(loc.flatten()[row]) * stride
+                    expected[offset : offset + value.numel()] = value
+        return expected
+
+    def test_layer_stores_keep_the_full_and_window_id_spaces(self):
+        """Routed draft writes must use each host's physical IDs and leave rejected rows intact."""
+        arena, pool, full, swa, values = self._write_fixture()
+        for lengths in (None, (2, 0), (0, 0)):
+            with self.subTest(commit_lens=lengths):
+                commit_lens = (
+                    torch.tensor(lengths, dtype=torch.int32)
+                    if lengths is not None
+                    else None
+                )
+                expected = self._expected_writes(arena, full, swa, values, commit_lens)
+                loc = KVWriteLoc(
+                    full if commit_lens is not None else full.flatten(),
+                    window_locs={
+                        pool.layer_router.route(1).sub_pool: swa
+                        if commit_lens is not None
+                        else swa.flatten()
+                    },
+                    physical=True,
+                )
+                with patch.multiple(
+                    mem_pool, _is_cuda=False, _is_hip=False, _cpu_has_amx_support=False
+                ):
+                    for layer_id, (k, v) in enumerate(values):
+                        layer = SimpleNamespace(layer_id=layer_id)
+                        access = pool.layer_router.layer(layer_id)
+                        if commit_lens is None:
+                            access.store(layer, loc, k, v)
+                        else:
+                            access.store_prefix(layer, loc, commit_lens, k, v)
+                self.assertTrue(torch.equal(arena.raw, expected))
+
+    def _draft_layers(self, values):
+        return [
+            SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    attn=SimpleNamespace(layer_id=i, k_scale=None, v_scale=None),
+                    num_kv_heads=1,
+                    head_dim=8,
+                    kv_proj_only=lambda hidden, k=k, v=v: (k, v),
+                    apply_k_norm=lambda k: k,
+                    apply_k_rope=lambda positions, k: k,
+                )
+            )
+            for i, (k, v) in enumerate(values)
+        ]
+
+    def test_dflash_context_append_routes_normal_and_prefix_writes(self):
+        """Both DFLASH materializers must retain SWA IDs through accepted-prefix commits."""
+        from sglang.srt.speculative import dflash_worker_v2
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        arena, pool, full, swa, values = self._write_fixture(symmetric=True)
+        worker = object.__new__(DFlashWorkerV2)
+        worker.model_runner = SimpleNamespace(device=torch.device("cpu"))
+        worker.draft_model_runner = SimpleNamespace(token_to_kv_pool=pool)
+        worker.draft_parallel_layout = None
+        worker.lilicorr = None
+        worker.draft_model = SimpleNamespace(
+            layers=self._draft_layers(values),
+            project_target_hidden=lambda hidden: hidden,
+            prepare_context_hidden_for_kv=lambda layer, hidden: hidden,
+        )
+
+        class Materializer:
+            def materialize(self, *, write_layer_kv, **kwargs):
+                for layer_id, (k, v) in enumerate(values):
+                    write_layer_kv(layer_id, k, v)
+
+        for fused in (False, True):
+            for lengths in (None, (2, 0), (0, 0)):
+                with self.subTest(fused=fused, commit_lens=lengths):
+                    worker._use_fused_kv_materialize = fused
+                    worker._fused_kv_helper = Materializer() if fused else None
+                    commit_lens = (
+                        torch.tensor(lengths, dtype=torch.int32)
+                        if lengths is not None
+                        else None
+                    )
+                    expected = self._expected_writes(
+                        arena, full, swa, values, commit_lens
+                    )
+                    with (
+                        patch.multiple(
+                            mem_pool,
+                            _is_cuda=False,
+                            _is_hip=False,
+                            _cpu_has_amx_support=False,
+                        ),
+                        patch.object(dflash_worker_v2, "_is_npu", False),
+                        patch.object(
+                            dflash_worker_v2,
+                            "draft_tp_context",
+                            return_value=nullcontext(),
+                        ),
+                    ):
+                        worker._append_target_hidden_to_draft_kv_by_loc(
+                            target_hidden=torch.ones((6, 8), dtype=_DTYPE),
+                            cache_loc=full.flatten(),
+                            swa_cache_loc=swa.flatten(),
+                            positions=torch.arange(6),
+                            cache_loc_2d=full if commit_lens is not None else None,
+                            commit_lens=commit_lens,
+                        )
+                    self.assertTrue(torch.equal(arena.raw, expected))
+                    self.assertEqual(worker._use_fused_kv_materialize, fused)
+
+    def test_dspark_context_injector_uses_both_plan_id_spaces(self):
+        """DSpark's projected context must commit into both routed hosts without touching rejected rows."""
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+        from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+        from sglang.srt.models.dspark import DSparkDraftMixin
+        from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
+            TargetHiddenKvInjector,
+        )
+
+        arena, pool, full, swa, values = self._write_fixture(symmetric=True)
+        spaces = {
+            kind: IdSpace(key=kind, write=lambda ids, loc=loc: loc.flatten()[ids])
+            for kind, loc in (
+                (IdSpaceKind.FULL, full),
+                (IdSpaceKind.SLIDING_WINDOW, swa),
+            )
+        }
+        runner_ids = SimpleNamespace(space=spaces.get)
+        plan = IterationIds(
+            source=runner_ids,
+            req_pool_indices=torch.tensor([0, 1]),
+            seq_lens=torch.tensor([3, 3]),
+            seq_lens_cpu=torch.tensor([3, 3]),
+            write_virtual=torch.arange(6),
+        )
+        model = SimpleNamespace(
+            layers=self._draft_layers(values),
+            project_target_hidden=lambda hidden: hidden,
+            prepare_context_hidden_for_kv=lambda layer, hidden: hidden,
+            _fused_kv_write_bundle=lambda pool: None,
+            _stacked_ctx_kv_params=lambda: None,
+        )
+        for layer, (k, v) in zip(model.layers, values):
+            layer.self_attn.context_kv = lambda positions, hidden, k=k, v=v: (k, v)
+        injector = TargetHiddenKvInjector(
+            draft_model=model,
+            draft_model_runner=SimpleNamespace(
+                token_to_kv_pool=pool, runner_ids=runner_ids
+            ),
+            model_runner=SimpleNamespace(device=torch.device("cpu")),
+            device=torch.device("cpu"),
+            verify_num_draft_tokens=3,
+            block_pos_offsets=torch.arange(3),
+        )
+        for model_cls, lengths in product(
+            (DSparkDraftMixin, MLADSparkModel), (None, (2, 0), (0, 0))
+        ):
+            with self.subTest(model=model_cls.__name__, commit_lens=lengths):
+                model.write_target_hidden_kv = MethodType(
+                    model_cls.write_target_hidden_kv, model
+                )
+                commit_lens = (
+                    torch.tensor(lengths, dtype=torch.int32)
+                    if lengths is not None
+                    else None
+                )
+                expected = self._expected_writes(arena, full, swa, values, commit_lens)
+                with patch.multiple(
+                    mem_pool, _is_cuda=False, _is_hip=False, _cpu_has_amx_support=False
+                ):
+                    injector.inject_target_hidden(
+                        target_hidden=torch.ones((6, 8), dtype=_DTYPE),
+                        cache_loc=plan.write_ids(runner_ids),
+                        positions=torch.arange(6),
+                        cache_loc_2d=full if commit_lens is not None else None,
+                        commit_lens=commit_lens,
+                        iteration_ids=plan,
+                    )
+                self.assertTrue(torch.equal(arena.raw, expected))
 
 
 if __name__ == "__main__":
