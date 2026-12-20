@@ -36,15 +36,24 @@ class TestLMHeadPruning(CustomTestCase):
         cases = (
             {
                 "name": "without_logprobs",
+                "is_prefill_only": False,
                 "extend_seq_lens": [4, 5, 6],
                 "return_logprob": False,
                 "logprob_start_lens": None,
             },
             {
                 "name": "with_logprobs",
+                "is_prefill_only": False,
                 "extend_seq_lens": [4, 5, 6],
                 "return_logprob": True,
                 "logprob_start_lens": [0, 5, 3],
+            },
+            {
+                "name": "prefill_only_without_selected_positions",
+                "is_prefill_only": True,
+                "extend_seq_lens": [4, 5, 6],
+                "return_logprob": True,
+                "logprob_start_lens": [3, 4, 5],
             },
         )
 
@@ -73,7 +82,9 @@ class TestLMHeadPruning(CustomTestCase):
                 forward_batch = SimpleNamespace(
                     forward_mode=ForwardMode.EXTEND,
                     batch_size=len(extend_seq_lens),
-                    is_prefill_only=False,
+                    is_prefill_only=case["is_prefill_only"],
+                    token_indices_to_pool=None,
+                    multi_item_delimiter_indices=None,
                     return_logprob=case["return_logprob"],
                     extend_seq_lens_cpu=extend_seq_lens,
                     extend_logprob_start_lens_cpu=case["logprob_start_lens"],

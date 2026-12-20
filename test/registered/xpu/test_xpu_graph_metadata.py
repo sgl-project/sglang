@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from sgl_kernel import merge_state_v2
 
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
     FullXPUGraphBackend,
@@ -24,7 +25,25 @@ from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
 )
 from sglang.srt.layers.attention.xpu_backend import (
     XPUAttentionBackend,
+    _check_tree_spec_compat,
     _decode_layer_shapes,
+    _tree_expand_entry_shapes,
+    _tree_expand_scratch_layout,
+)
+from sglang.srt.layers.attention.xpu_tree_verify import (
+    TREE_MLA_SCRATCH_PAGE,
+    TreeCascade,
+    apply_attention_sinks,
+    tree_chunked_local_cascade,
+    tree_expand_attention,
+    tree_expand_mla_attention,
+    tree_expand_scratch_buffers,
+    tree_expand_scratch_page,
+    tree_mla_prefix_attention,
+    tree_mla_workspace,
+    tree_prefix_attention,
+    tree_sliding_window_cascade,
+    tree_verify_expand_metadata,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
@@ -36,7 +55,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 
 class TestXPUGraphMetadata(CustomTestCase):
@@ -402,6 +421,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.max_num_pages = -(-max_context_len // page_size)
         backend.is_encoder_decoder = False
         backend.device = "cpu"
+        backend.topk = 1
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
@@ -458,6 +478,118 @@ class TestXPUGraphMetadata(CustomTestCase):
                 make_batch([128, 64]), in_capture=False
             )
             self.assertEqual(backend.forward_metadata.max_seq_len_k, 128)
+
+    def test_tree_expand_scratch_follows_layer_kv_shapes(self):
+        """topk > 1 scratch is sized from the layers' KV entry shapes, never the
+        pool's (hybrid linear-attention and routed pools have no v_head_dim):
+        one entry per distinct shape, as sliding-window and full layers can
+        differ, and each scratch page holds that shape's KV."""
+
+        # (num_kv_heads, head_dim, v_head_dim, sliding_window_size) per layer.
+        layer_shapes = ((2, 128, 96, 127), (1, 256, 256, -1), (2, 128, 96, 127))
+
+        class DummySwaModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    RadixAttention(
+                        num_heads=8,
+                        head_dim=head_dim,
+                        v_head_dim=v_head_dim,
+                        scaling=1.0,
+                        num_kv_heads=num_kv_heads,
+                        layer_id=layer_id,
+                        sliding_window_size=window,
+                    )
+                    for layer_id, (num_kv_heads, head_dim, v_head_dim, window) in (
+                        enumerate(layer_shapes)
+                    )
+                )
+
+        # A runner with only the model: the shapes must not come from a pool.
+        model_runner = SimpleNamespace(model=DummySwaModel())
+        shapes = (((2, 128), (2, 96)), ((1, 256), (1, 256)))
+        self.assertEqual(_tree_expand_entry_shapes(model_runner, use_mla=False), shapes)
+        self.assertEqual(
+            _tree_expand_entry_shapes(model_runner, use_mla=True),
+            (((128,), None), ((256,), None)),
+        )
+
+        page_size = 64
+        for k_shape, v_shape in shapes:
+            with self.subTest(k_shape=k_shape):
+                scratch_k, scratch_v, page_table = tree_expand_scratch_buffers(
+                    rows=12,
+                    width=11,
+                    k_shape=k_shape,
+                    v_shape=v_shape,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    page=page_size,
+                )
+                self.assertEqual(tuple(scratch_k.shape), (12, page_size, *k_shape))
+                self.assertEqual(tuple(scratch_v.shape), (12, page_size, *v_shape))
+                self.assertEqual(tuple(page_table.shape), (12, 1))
+
+    def test_tree_scratch_layout_without_a_tree(self):
+        """A backend without a topk > 1 tree, whose width is None when
+        speculative decoding is off, gets no expand-pass scratch."""
+        for topk, width in ((0, None), (1, 4)):
+            for use_mla in (False, True):
+                with self.subTest(topk=topk, use_mla=use_mla):
+                    self.assertEqual(
+                        _tree_expand_scratch_layout(
+                            topk=topk,
+                            width=width,
+                            use_mla=use_mla,
+                            has_sliding_window=True,
+                        ),
+                        (0, 0),
+                    )
+        layout = dict(topk=2, use_mla=False, has_sliding_window=False)
+        self.assertEqual(_tree_expand_scratch_layout(width=6, **layout), (6, 64))
+        self.assertEqual(_tree_expand_scratch_layout(width=100, **layout), (100, 128))
+        layout["has_sliding_window"] = True
+        self.assertEqual(_tree_expand_scratch_layout(width=40, **layout), (79, 128))
+        layout["use_mla"] = True
+        self.assertEqual(
+            _tree_expand_scratch_layout(width=6, **layout),
+            (11, TREE_MLA_SCRATCH_PAGE),
+        )
+
+    def test_tree_spec_compat_rejects_unsupported_models(self):
+        """topk > 1 refuses at startup what its cascade cannot serve, instead of
+        failing at the first verify; each supported feature, and topk 1 with
+        any of them, stays allowed."""
+        supported = dict(
+            topk=2,
+            tree_width=6,
+            use_mla=False,
+            sliding_windows=(),
+            has_attention_sinks=False,
+            attention_chunk_size=None,
+            page_size=64,
+        )
+        for override in (
+            {"use_mla": True},
+            {"has_attention_sinks": True, "sliding_windows": (127,)},
+            {"attention_chunk_size": 8192},
+            {"sliding_windows": (6,)},
+            {"topk": 1, "use_mla": True, "sliding_windows": (3, 5)},
+        ):
+            with self.subTest(supported=override):
+                _check_tree_spec_compat(**{**supported, **override})
+        for override, name in (
+            ({"use_mla": True, "has_attention_sinks": True}, "MLA with"),
+            ({"use_mla": True, "sliding_windows": (127,)}, "MLA with"),
+            ({"use_mla": True, "attention_chunk_size": 8192}, "MLA with"),
+            ({"sliding_windows": (127, 511)}, "different sliding windows"),
+            ({"sliding_windows": (5,)}, "no wider than the draft tree depth"),
+            ({"attention_chunk_size": 100}, "not a multiple of the page size"),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, name):
+                    _check_tree_spec_compat(**{**supported, **override})
 
     def test_xpu_context_graph_variants_splits(self):
         """Verify XPUAttentionBackend.get_decode_graph_variants tiers and exclusions."""
@@ -1098,6 +1230,464 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._graphs), 0)
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
+
+
+_TREE_HQ, _TREE_HK, _TREE_D = 32, 8, 128
+_TREE_PAGE_SIZE = 64
+
+
+def _tree_inputs(device, prefix_lens, branches):
+    """Two requests sharing one tree shape; ``branches[i]`` lists the draft
+    columns query row i attends. Slots are a fixed permutation so a wrong
+    gather cannot accidentally read the right KV."""
+    num_draft = len(branches)
+    num_slots = 4 * _TREE_PAGE_SIZE
+    perm = torch.randperm(num_slots, generator=torch.Generator().manual_seed(0))
+    width = max(prefix_lens) + num_draft
+    req_to_token = torch.stack(
+        [perm[r * width : (r + 1) * width] for r in range(len(prefix_lens))]
+    ).to(device=device, dtype=torch.int32)
+    rows = []
+    for prefix_len in prefix_lens:
+        for branch in branches:
+            row = [True] * prefix_len + [j in branch for j in range(num_draft)]
+            rows.append(torch.tensor(row))
+    custom_mask = torch.cat(rows).to(device)
+    seq_lens = torch.tensor(prefix_lens, device=device, dtype=torch.int64)
+    req_pool_indices = torch.arange(len(prefix_lens), device=device)
+    return req_to_token, custom_mask, seq_lens, req_pool_indices
+
+
+def _reference(q, k_flat, v_flat, page_table, cache_seqlens, scale):
+    rows, width = page_table.shape
+    keys = k_flat[page_table.long()].float()
+    values = v_flat[page_table.long()].float()
+    scores = torch.einsum(
+        "rhgd,rkhd->rhgk",
+        q.float().view(rows, _TREE_HK, _TREE_HQ // _TREE_HK, _TREE_D),
+        keys,
+    )
+    scores = scores * scale
+    valid = torch.arange(width, device=q.device) < cache_seqlens[:, None]
+    scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+    out = torch.einsum("rhgk,rkhd->rhgd", torch.softmax(scores, dim=-1), values)
+    return out.reshape(rows, _TREE_HQ, _TREE_D), torch.logsumexp(scores, -1).reshape(
+        rows, _TREE_HQ
+    )
+
+
+class TestXPUTreeVerifyExpand(CustomTestCase):
+    """topk > 1 target-verify expand: each draft query row attends exactly
+    its tree branch, and the scratch-page pass replays under XPU graphs."""
+
+    def test_metadata_selects_each_rows_tree_branch(self):
+        """Rows list exactly their branch slots first, also for the second
+        request's offset mask rows and for a padded row past the real mask."""
+        device = "xpu"
+        branches = [[0], [0, 1], [0, 2], [0, 1, 3]]
+        prefix_lens = [5, 9]
+        req_to_token, custom_mask, seq_lens, req_pool_indices = _tree_inputs(
+            device, prefix_lens, branches
+        )
+        page_table, cache_seqlens = tree_verify_expand_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            custom_mask=custom_mask,
+            num_draft_tokens=len(branches),
+        )
+        for req, prefix_len in enumerate(prefix_lens):
+            for i, branch in enumerate(branches):
+                row = req * len(branches) + i
+                want = [int(req_to_token[req, prefix_len + j]) for j in branch]
+                self.assertEqual(int(cache_seqlens[row]), len(branch))
+                self.assertEqual(page_table[row, : len(branch)].tolist(), want)
+
+        # Graph replay pads the batch but keeps the real (smaller) custom_mask.
+        padded_seq_lens = torch.cat([seq_lens, seq_lens.new_ones(1)])
+        padded_indices = torch.cat([req_pool_indices, req_pool_indices.new_zeros(1)])
+        page_table, cache_seqlens = tree_verify_expand_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=padded_indices,
+            seq_lens=padded_seq_lens,
+            custom_mask=custom_mask,
+            num_draft_tokens=len(branches),
+        )
+        real_rows = len(prefix_lens) * len(branches)
+        self.assertEqual(
+            cache_seqlens[:real_rows].tolist(),
+            [len(b) for b in branches] * len(prefix_lens),
+        )
+        self.assertTrue(bool((cache_seqlens[real_rows:] >= 1).all()))
+
+    def test_expand_attention_matches_reference_in_graph(self):
+        """Eager and XPU-graph replay both match an fp32 reference (output
+        and natural-log LSE, which merge_state_v2 consumes)."""
+        device = torch.device("xpu")
+        gen = torch.Generator(device=device).manual_seed(0)
+        num_draft = 8
+        rows = 3 * num_draft
+        num_pages = 32
+        k_cache = torch.randn(
+            num_pages,
+            _TREE_PAGE_SIZE,
+            _TREE_HK,
+            _TREE_D,
+            device=device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        v_cache = torch.randn_like(k_cache)
+        k_flat = k_cache.view(-1, _TREE_HK, _TREE_D)
+        v_flat = v_cache.view(-1, _TREE_HK, _TREE_D)
+
+        def random_tree():
+            slots = torch.stack(
+                [
+                    torch.randperm(
+                        num_pages * _TREE_PAGE_SIZE, device=device, generator=gen
+                    )[:num_draft]
+                    for _ in range(rows)
+                ]
+            ).to(torch.int32)
+            lens = torch.randint(
+                1,
+                num_draft + 1,
+                (rows,),
+                device=device,
+                dtype=torch.int32,
+                generator=gen,
+            )
+            return slots, lens
+
+        q = torch.randn(
+            rows, _TREE_HQ, _TREE_D, device=device, dtype=torch.bfloat16, generator=gen
+        )
+        page_table, cache_seqlens = random_tree()
+        cu_seqlens_q = torch.arange(rows + 1, device=device, dtype=torch.int32)
+        page = tree_expand_scratch_page(num_draft)
+        scratch_k = torch.zeros(
+            rows, page, _TREE_HK, _TREE_D, device=device, dtype=torch.bfloat16
+        )
+        scratch_v = torch.zeros_like(scratch_k)
+        scratch_page_table = torch.arange(rows, device=device, dtype=torch.int32)[
+            :, None
+        ]
+        scale = _TREE_D**-0.5
+
+        def run():
+            return tree_expand_attention(
+                q=q,
+                key_cache=k_cache,
+                value_cache=v_cache,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                scratch_k=scratch_k,
+                scratch_v=scratch_v,
+                scratch_page_table=scratch_page_table,
+                scale=scale,
+                softcap=0.0,
+            )
+
+        def check(out, lse):
+            ref_out, ref_lse = _reference(
+                q, k_flat, v_flat, page_table, cache_seqlens, scale
+            )
+            torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(lse.T.float(), ref_lse, atol=1e-3, rtol=1e-3)
+
+        out, lse, *_ = run()
+        check(out, lse)
+
+        stream = torch.xpu.Stream()
+        with torch.xpu.stream(stream):
+            run()
+        torch.xpu.synchronize()
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph, stream=stream):
+            graph_out, graph_lse, *_ = run()
+
+        new_page_table, new_cache_seqlens = random_tree()
+        page_table.copy_(new_page_table)
+        cache_seqlens.copy_(new_cache_seqlens)
+        q.copy_(torch.randn(q.shape, device=device, dtype=q.dtype, generator=gen))
+        graph.replay()
+        torch.xpu.synchronize()
+        check(graph_out, graph_lse)
+
+
+# Draft columns of each query row's branch, root first; a parent precedes its
+# children, as in an EAGLE or NGRAM tree.
+_CASCADE_BRANCHES = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 1, 3, 4], [0, 2, 5]]
+_CASCADE_PAGE = 64
+
+
+def _paged_tree_batch(device, prefix_lens, gen):
+    """Requests whose prefix and draft tokens sit on page-contiguous slots, as
+    the paged allocator lays them out: page table, req_to_token, custom_mask
+    and the full cascade over them."""
+    num_draft = len(_CASCADE_BRANCHES)
+    pages_per_req = max(-(-(n + num_draft) // _CASCADE_PAGE) for n in prefix_lens)
+    num_pages = len(prefix_lens) * pages_per_req + 1
+    page_ids = torch.randperm(num_pages - 1, generator=gen)[
+        : len(prefix_lens) * pages_per_req
+    ].view(len(prefix_lens), pages_per_req)
+    width = pages_per_req * _CASCADE_PAGE
+    offsets = torch.arange(width)
+    req_to_token = (
+        page_ids[:, offsets // _CASCADE_PAGE] * _CASCADE_PAGE + offsets % _CASCADE_PAGE
+    ).to(device=device, dtype=torch.int32)
+    rows = [
+        torch.tensor([True] * n + [j in b for j in range(num_draft)])
+        for n in prefix_lens
+        for b in _CASCADE_BRANCHES
+    ]
+    seq_lens = torch.tensor(prefix_lens, device=device)
+    req_pool_indices = torch.arange(len(prefix_lens), device=device)
+    expand_page_table, expand_lens = tree_verify_expand_metadata(
+        req_to_token=req_to_token,
+        req_pool_indices=req_pool_indices,
+        seq_lens=seq_lens,
+        custom_mask=torch.cat(rows).to(device),
+        num_draft_tokens=num_draft,
+    )
+    total_rows = len(prefix_lens) * num_draft
+    full = TreeCascade(
+        prefix_page_table=req_to_token[:, ::_CASCADE_PAGE] // _CASCADE_PAGE,
+        prefix_cache_seqlens=seq_lens.to(torch.int32),
+        prefix_cu_seqlens_q=torch.arange(
+            0, total_rows + 1, num_draft, device=device, dtype=torch.int32
+        ),
+        prefix_max_seqlen_q=num_draft,
+        prefix_max_seqlen_k=max(prefix_lens),
+        expand_page_table=expand_page_table,
+        expand_cache_seqlens=expand_lens,
+        expand_cu_seqlens_q=torch.arange(
+            total_rows + 1, device=device, dtype=torch.int32
+        ),
+    )
+    return num_pages, req_to_token, req_pool_indices, full
+
+
+def _cascade_reference_keys(req_to_token, prefix_lens, *, window=None, chunk=None):
+    """Per query row, the KV slots it attends: prefix positions and its
+    ancestors (draft depth i at position seq_len + i), cut to the window or
+    to its own chunk."""
+    keys = []
+    for req, prefix_len in enumerate(prefix_lens):
+        for branch in _CASCADE_BRANCHES:
+            pos = prefix_len + len(branch) - 1
+            lo = 0
+            if window is not None:
+                lo = max(lo, pos - window)
+            if chunk is not None:
+                lo = max(lo, pos // chunk * chunk)
+            cols = [j for j in range(prefix_len) if j >= lo] + [
+                prefix_len + c
+                for depth, c in enumerate(branch)
+                if prefix_len + depth >= lo
+            ]
+            keys.append(req_to_token[req, cols].long())
+    return keys
+
+
+def _attention_reference(q, k_flat, v_flat, keys, scale, sinks=None):
+    """fp32 GQA attention of each row of ``q`` over its own key slots."""
+    hq, hk = q.shape[1], k_flat.shape[1]
+    outs = []
+    for row, slots in enumerate(keys):
+        k = k_flat[slots].float().repeat_interleave(hq // hk, dim=1)
+        v = v_flat[slots].float().repeat_interleave(hq // hk, dim=1)
+        scores = torch.einsum("hd,khd->hk", q[row].float(), k) * scale
+        if sinks is not None:
+            scores = torch.cat([scores, sinks.float()[:, None]], dim=1)
+            v = torch.cat([v, v.new_zeros(1, *v.shape[1:])])
+        outs.append(torch.einsum("hk,khd->hd", torch.softmax(scores, -1), v))
+    return torch.stack(outs)
+
+
+class TestXPUTreeCascade(CustomTestCase):
+    """topk > 1 cascade (prefix pass + expand pass + LSE merge) for each layer
+    kind matches an fp32 reference built from token positions."""
+
+    def _run_mha(self, *, prefix_lens, derive, window=None, chunk=None, sinks=None):
+        device = torch.device("xpu")
+        gen = torch.Generator().manual_seed(0)
+        num_pages, req_to_token, req_pool_indices, full = _paged_tree_batch(
+            device, prefix_lens, gen
+        )
+        cascade = derive(full, req_to_token, req_pool_indices)
+        rows = cascade.expand_page_table.shape[0]
+        hq, hk, d = 8, 2, 128
+
+        def randn(*shape):
+            return torch.randn(*shape, generator=gen).to(device, torch.bfloat16)
+
+        k_cache = randn(num_pages, _CASCADE_PAGE, hk, d)
+        v_cache = randn(num_pages, _CASCADE_PAGE, hk, d)
+        q = randn(rows, hq, d)
+        scale = d**-0.5
+        out, lse = tree_prefix_attention(
+            q=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            cascade=cascade,
+            scale=scale,
+            softcap=0.0,
+            num_splits=0,
+        )
+        scratch_k, scratch_v, scratch_page_table = tree_expand_scratch_buffers(
+            rows=rows,
+            width=cascade.expand_page_table.shape[1],
+            k_shape=(hk, d),
+            v_shape=(hk, d),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        out_expand, lse_expand, *_ = tree_expand_attention(
+            q=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            page_table=cascade.expand_page_table,
+            cache_seqlens=cascade.expand_cache_seqlens,
+            cu_seqlens_q=cascade.expand_cu_seqlens_q,
+            scratch_k=scratch_k,
+            scratch_v=scratch_v,
+            scratch_page_table=scratch_page_table,
+            scale=scale,
+            softcap=0.0,
+        )
+        out, lse = merge_state_v2(out, lse, out_expand, lse_expand.T.contiguous())
+        if sinks is not None:
+            out = apply_attention_sinks(out=out, lse=lse, sinks=sinks)
+        keys = _cascade_reference_keys(
+            req_to_token.cpu(), prefix_lens, window=window, chunk=chunk
+        )
+        ref = _attention_reference(
+            q.cpu(),
+            k_cache.cpu().view(-1, hk, d),
+            v_cache.cpu().view(-1, hk, d),
+            keys,
+            scale,
+            None if sinks is None else sinks.cpu(),
+        )
+        torch.testing.assert_close(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+    def test_sliding_window_reads_each_rows_window(self):
+        """Window starts differ by depth: the prefix pass keeps the window all
+        rows share, and each row's remainder joins its expand pass. One request
+        is shorter than the window, one cuts its prefix mid page."""
+        window = 20
+
+        def derive(full, req_to_token, req_pool_indices):
+            return tree_sliding_window_cascade(
+                full=full,
+                prefix_page_table=full.prefix_page_table,
+                req_to_token=req_to_token,
+                req_pool_indices=req_pool_indices,
+                window=window,
+                max_depth=len(_CASCADE_BRANCHES) - 1,
+                to_window_slots=None,
+            )
+
+        self._run_mha(prefix_lens=[7, 100, 150], derive=derive, window=window)
+
+    def test_chunked_local_starts_each_row_at_its_chunk(self):
+        """A branch crossing into the next chunk skips the prefix and its own
+        tokens before that chunk; a prefix ending on the boundary is skipped by
+        every row; a long prefix starts its pass at a later page."""
+        chunk = 2 * _CASCADE_PAGE
+
+        def derive(full, req_to_token, req_pool_indices):
+            return tree_chunked_local_cascade(
+                full=full,
+                prefix_page_table=full.prefix_page_table,
+                chunk_size=chunk,
+                page_size=_CASCADE_PAGE,
+                to_window_slots=None,
+            )
+
+        self._run_mha(prefix_lens=[126, 128, 200], derive=derive, chunk=chunk)
+
+    def test_sinks_fold_into_the_merged_softmax(self):
+        """The kernel returns no LSE with sinks, so both passes run without
+        them and the merged output is rescaled by sigmoid(lse - sink)."""
+        sinks = (torch.randn(8, generator=torch.Generator().manual_seed(1)) * 2).to(
+            "xpu", torch.bfloat16
+        )
+        self._run_mha(
+            prefix_lens=[3, 90],
+            derive=lambda full, *_: full,
+            sinks=sinks,
+        )
+
+    def test_mla_rows_fold_into_heads(self):
+        """flash_mla_decode masks a request's query rows causally, so the MLA
+        prefix pass carries them in the head dim, in several calls once they
+        exceed 128 heads."""
+        device = torch.device("xpu")
+        gen = torch.Generator().manual_seed(0)
+        prefix_lens = [5, 140]
+        num_pages, req_to_token, _, full = _paged_tree_batch(device, prefix_lens, gen)
+        rows = full.expand_page_table.shape[0]
+        d_latent, d_rope, heads = 512, 64, 32
+        kv_cache = (
+            torch.randn(num_pages, _CASCADE_PAGE, d_latent + d_rope, generator=gen)
+            * 0.3
+        ).to(device, torch.bfloat16)
+        q_nope = (torch.randn(rows, heads, d_latent, generator=gen) * 0.3).to(
+            device, torch.bfloat16
+        )
+        q_rope = (torch.randn(rows, heads, d_rope, generator=gen) * 0.3).to(
+            device, torch.bfloat16
+        )
+        scale = (d_latent + d_rope) ** -0.5
+        workspace = tree_mla_workspace(
+            max_seq_len=req_to_token.shape[1],
+            max_rows=rows,
+            page_size=_CASCADE_PAGE,
+            device=device,
+        )
+        out, lse = tree_mla_prefix_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            cascade=full,
+            workspace=workspace,
+            scale=scale,
+        )
+        scratch, _, scratch_page_table = tree_expand_scratch_buffers(
+            rows=rows,
+            width=full.expand_page_table.shape[1],
+            k_shape=(d_latent + d_rope,),
+            v_shape=None,
+            dtype=torch.bfloat16,
+            device=device,
+            page=TREE_MLA_SCRATCH_PAGE,
+        )
+        out_expand, lse_expand = tree_expand_mla_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            page_table=full.expand_page_table,
+            cache_seqlens=full.expand_cache_seqlens,
+            scratch=scratch,
+            scratch_page_table=scratch_page_table,
+            workspace=workspace,
+            scale=scale,
+        )
+        out, _ = merge_state_v2(out, lse, out_expand, lse_expand)
+
+        kv_flat = kv_cache.cpu().view(-1, 1, d_latent + d_rope)
+        ref = _attention_reference(
+            torch.cat([q_nope, q_rope], dim=-1).cpu(),
+            kv_flat,
+            kv_flat[..., :d_latent],
+            _cascade_reference_keys(req_to_token.cpu(), prefix_lens),
+            scale,
+        )
+        torch.testing.assert_close(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":
