@@ -15,7 +15,7 @@ capabilities: [vlm, mllm, vla, video-understanding, reasoning]
 
 <Accordion title="Install SGLang">
 
-Amazon Ora support uses SGLang's native per-row FP8 / ModelOpt NVFP4 loaders, DFlash2 speculative decoding, and selective attention KV eviction for `StreamingSession`. Use a nightly build or source checkout that includes Ora model support. See the [SGLang installation guide](/docs/get-started/install) for host and CUDA prerequisites.
+Amazon Ora support uses SGLang's native per-row FP8 / ModelOpt NVFP4 loaders, DFlash2 speculative decoding, and selective attention KV eviction for `StreamingSession` (added in [sglang#59852](https://github.com/sgl-project/sglang/pull/59852)). Use a nightly build or source checkout that includes [sglang#59852](https://github.com/sgl-project/sglang/pull/59852). See the [SGLang installation guide](/docs/get-started/install) for host and CUDA prerequisites.
 
 <Tabs>
 
@@ -319,10 +319,15 @@ Total prefill per 6 Hz step is ~1,069 tokens in `real` (~900–950 in `abc-sim`)
 
 ### 3.1 StreamingSession, selective attention KV eviction, and gapped M-RoPE
 
+<Note>
+The selective attention KV eviction session parameters (`attention_eviction`, `evict_attention_to`, `evict_attention_keep_first_token_ids`, `mrope_positions`) and the `stop_token_ids_only` sampling parameter below are introduced in companion model-support PR [sglang#59852](https://github.com/sgl-project/sglang/pull/59852). On older builds without that PR, `/generate` rejects these fields with HTTP 400.
+</Note>
+
 Closed-loop robot episodes run for minutes and exceed 1M cumulative tokens, well past Qwen3.5's 262,144-token positional window if every frame stayed in full attention. Launch the server with `--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer` (included in **High Throughput (Multi-Robot)** and in the **Streaming Session → Streaming + KV Eviction** overlay on **Low Latency**), then open an eviction-enabled streaming session:
 
 - **`attention_eviction=True` (requires `streaming=True`):** Separates full-attention KV retention from Gated DeltaNet recurrent history. Truncating full-attention KV back to `evict_attention_to` frees KV slots for the 8 full-attention layers while keeping all 24 GDN states intact (`retained_recurrent_state=True`).
-- **Deferred generation-time eviction (`evict_attention_keep_first_token_ids=[248068]`):** Pass `evict_attention_to=preserved_len` and `evict_attention_keep_first_token_ids=[248068]` (`<think>`) directly on the generation request. If the first sampled token is `<think>`, SGLang retains the observation and reasoning turn in full-attention KV and advances `preserved_len`. Otherwise (an action turn), SGLang evicts the turn's full-attention KV back to `preserved_len` in place on commit, avoiding a separate prefill-only flush request.
+- **Persistent episode prefix first:** Prefill the initial system prompt and task instruction turn without `evict_attention_to` (`max_new_tokens=0`) and record `preserved_len = prefix_out["meta_info"]["prompt_tokens"]`. Subsequent transient camera turns pass `evict_attention_to=preserved_len` so only the camera step is evicted while the system and task prefix remain resident.
+- **Deferred generation-time eviction (`evict_attention_keep_first_token_ids=[248068]`):** Pass `evict_attention_to=preserved_len` and `evict_attention_keep_first_token_ids=[248068]` (`<think>`) directly on the camera turn's generation request. If the first sampled token is an action token, SGLang evicts the turn's full-attention KV back to `preserved_len` in place on commit. If the first sampled token is `<think>`, SGLang retains the turn in full-attention KV; continue generation on the same session (`input_ids=[]`, `evict_attention_to=None`, `max_new_tokens=2048`) until `<|im_end|>` (`248046`) before advancing `preserved_len` and sending the next camera observation.
 - **Contiguous gapped M-RoPE (`mrope_positions`):** Supply exact 3-axis `[T, H, W]` M-RoPE positions for every appended token starting at `preserved_mrope_end`. Evicted transient turns reuse `[preserved_mrope_end, preserved_mrope_end + span)` on the next step with no RoPE gaps.
 - **Explicit turn-stop control (`stop_token_ids_only=True`):** Set `stop_token_ids=[248046]` (`<|im_end|>`) with `stop_token_ids_only=True` and `ignore_eos=False` so generation stops strictly on `<|im_end|>` rather than `config.json`'s `eos_token_id` (`248044`).
 
@@ -333,6 +338,7 @@ For local single-host robotics controllers that want to avoid HTTP and base64 en
 ```python Example
 import base64
 from pathlib import Path
+from typing import Optional
 import requests
 
 BASE_URL = "http://localhost:30000"
@@ -357,34 +363,48 @@ def open_eviction_session() -> str:
         timeout=30,
     )
     resp.raise_for_status()
-    return resp.json()["session_id"]
+    # /open_session returns the session ID directly as a JSON string.
+    return resp.json()
 
 
 def run_step(
     session_id: str,
     input_ids: list[int],
     mrope_positions: list[list[int]],
-    image_data: list[str],
-    preserved_len: int,
-    max_new_tokens: int,
+    *,
+    image_data: Optional[list[str]] = None,
+    evict_attention_to: Optional[int] = None,
+    keep_first_token_ids: Optional[list[int]] = None,
+    max_new_tokens: int = 5,
 ) -> dict:
-    payload = {
-        "input_ids": input_ids,
-        "image_data": image_data,
-        "return_hidden_states": False,
-        "session_params": {
-            "id": session_id,
-            "evict_attention_to": preserved_len,
-            "evict_attention_keep_first_token_ids": [THINK_TOKEN_ID],
-            "mrope_positions": mrope_positions,
-        },
-        "sampling_params": {
+    session_params: dict = {
+        "id": session_id,
+        "mrope_positions": mrope_positions,
+    }
+    if evict_attention_to is not None:
+        session_params["evict_attention_to"] = evict_attention_to
+    if keep_first_token_ids is not None:
+        session_params["evict_attention_keep_first_token_ids"] = keep_first_token_ids
+
+    if max_new_tokens == 0:
+        sampling_params: dict = {"max_new_tokens": 0}
+    else:
+        sampling_params = {
             "max_new_tokens": max_new_tokens,
             "stop_token_ids": [IM_END_TOKEN_ID],
             "stop_token_ids_only": True,
             "ignore_eos": False,
-        },
+        }
+
+    payload: dict = {
+        "input_ids": input_ids,
+        "return_hidden_states": False,
+        "session_params": session_params,
+        "sampling_params": sampling_params,
     }
+    if image_data:
+        payload["image_data"] = image_data
+
     resp = requests.post(f"{BASE_URL}/generate", json=payload, timeout=30)
     resp.raise_for_status()
     return resp.json()
@@ -399,38 +419,66 @@ def close_session(session_id: str) -> None:
     resp.raise_for_status()
 
 
-# Example control loop sketch (populate step_input_ids and step_mrope_positions
-# from Ora's prompt + gapped M-RoPE builder in amazon-far/Ora):
+# Example control loop sketch (populate prefix_input_ids, step_input_ids, and
+# 3xL gapped M-RoPE positions from Ora's prompt builder in amazon-far/Ora):
 sid = open_eviction_session()
-preserved_len = 0
 try:
-    # Step 0: persistent system + task instruction turn (evict_attention_to=None)
-    # Subsequent 6 Hz steps pass evict_attention_to=preserved_len and
-    # evict_attention_keep_first_token_ids=[THINK_TOKEN_ID].
+    # Step 0: prefill persistent system prompt + task instruction WITHOUT
+    # eviction, then initialize preserved_len from its resident token count.
+    prefix_input_ids = [151644, 8948, 198, 151645]
+    prefix_mrope_positions = [[0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]
+    prefix_out = run_step(
+        session_id=sid,
+        input_ids=prefix_input_ids,
+        mrope_positions=prefix_mrope_positions,
+        max_new_tokens=0,
+    )
+    preserved_len = prefix_out["meta_info"]["prompt_tokens"]
+
+    # Step 1+: 6 Hz 3-camera observation turn with deferred eviction back to
+    # preserved_len (keeps full turn automatically if token 0 is <think>).
     step_images = [
         encode_image_b64("base_0_rgb.jpg"),
         encode_image_b64("left_wrist_0_rgb.jpg"),
         encode_image_b64("right_wrist_0_rgb.jpg"),
     ]
-    # Replace with tokenized turn IDs and 3xL gapped M-RoPE positions
     step_input_ids = [151644, 872, 198]
-    step_mrope_positions = [[0, 1, 2], [0, 1, 2], [0, 1, 2]]
+    step_mrope_positions = [[4, 5, 6], [4, 5, 6], [4, 5, 6]]
 
     out = run_step(
         session_id=sid,
         input_ids=step_input_ids,
         mrope_positions=step_mrope_positions,
         image_data=step_images,
-        preserved_len=preserved_len,
+        evict_attention_to=preserved_len,
+        keep_first_token_ids=[THINK_TOKEN_ID],
         max_new_tokens=5,
     )
     meta = out["meta_info"]
-    output_ids = meta["output_ids"]
+    output_ids = out["output_ids"]
     first_tok = output_ids[0]
+
     if first_tok == THINK_TOKEN_ID:
-        # Turn was kept in full-attention KV; advance preserved_len to resident length.
+        # Turn was kept in full-attention KV. If max_new_tokens=5 stopped before
+        # <|im_end|>, finish the reasoning turn on the same session without
+        # eviction before advancing preserved_len and appending the next frame.
+        if IM_END_TOKEN_ID not in output_ids:
+            cont = run_step(
+                session_id=sid,
+                input_ids=[],
+                mrope_positions=[[], [], []],
+                evict_attention_to=None,
+                keep_first_token_ids=None,
+                max_new_tokens=2048,
+            )
+            output_ids = output_ids + cont["output_ids"]
+            meta = cont["meta_info"]
         preserved_len = meta["prompt_tokens"] + meta["completion_tokens"]
-        print("Route: <think> (kept in full-attention KV), resident_kv:", preserved_len)
+        print(
+            "Route: <think> (completed through <|im_end|>, kept in full-attention KV),"
+            " resident_kv:",
+            preserved_len,
+        )
     elif first_tok == TASK_DONE_TOKEN_ID:
         print("Route: <|robot_task_done|> (episode complete)")
     else:
@@ -453,12 +501,12 @@ finally:
 
 ```text Output
 # Verified B200 StreamingSession(streaming=True, attention_eviction=True) trace:
-# Action turn (evict_attention_to=0, first token in [248077..252172]):
-Route: action (evicted full-attention KV to 0), fsq_codes: [1537, 2428, 2821, 1878, 3975] cached_tokens: 0
+# Action turn (evict_attention_to=preserved_len, first token in [248077..252172]):
+Route: action (evicted full-attention KV to 4), fsq_codes: [1537, 2428, 2821, 1878, 3975] cached_tokens: 4
 
-# Deferred keep turn (evict_attention_to=0, evict_attention_keep_first_token_ids=[248068],
-# first token == 248068 <think>; next turn sees full resident prefix cached_tokens=49 / prompt=74):
-Route: <think> (kept in full-attention KV), resident_kv: 49
+# Deferred keep turn (first token == 248068 <think>; completed through <|im_end|>;
+# next turn sees full resident prefix cached_tokens=49 / prompt=74):
+Route: <think> (completed through <|im_end|>, kept in full-attention KV), resident_kv: 49
 
 # 50-step 3-camera soak (Ora-NVFP4, evict_attention_to=0):
 # Step 0: 63.47 ms | Step 49: 67.03 ms | Drift (last5 - first5): +0.97 ms

@@ -178,7 +178,7 @@ export const config = {
         title: "Full-Attention Backend",
         stripPrefixes: ["--attention-backend"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           {
             id: "trtllm_mha",
             label: "TRT-LLM MHA (SM90 / SM100 / SM120)",
@@ -202,7 +202,7 @@ export const config = {
         title: "GDN Prefill Backend",
         stripPrefixes: ["--linear-attn-prefill-backend"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           {
             id: "cutedsl",
             label: "CuteDSL (SM100 Blackwell)",
@@ -225,7 +225,7 @@ export const config = {
         title: "GDN Decode Backend",
         stripPrefixes: ["--linear-attn-decode-backend"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           {
             id: "cutedsl",
             label: "CuteDSL (FP32 state, SM100)",
@@ -241,7 +241,7 @@ export const config = {
         title: "Vision Attention Backend",
         stripPrefixes: ["--mm-attention-backend"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           { id: "auto", label: "Auto (startup benchmark)", flags: ["--mm-attention-backend auto"] },
           {
             id: "fa4",
@@ -265,7 +265,7 @@ export const config = {
         title: "Multimodal Feature Transport",
         stripPrefixes: ["--mm-feature-transport"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           { id: "cuda_ipc", label: "CUDA IPC", flags: ["--mm-feature-transport cuda_ipc"] },
           { id: "cuda_vmm", label: "CUDA VMM", flags: ["--mm-feature-transport cuda_vmm"] },
           { id: "cpu", label: "CPU", flags: ["--mm-feature-transport cpu"] },
@@ -277,7 +277,7 @@ export const config = {
         showWhen: (base) => base.quant === "nvfp4",
         stripPrefixes: ["--fp4-gemm-backend"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           {
             id: "flashinfer_cutedsl",
             label: "FlashInfer CuTe-DSL (fastest SM100 / SM120)",
@@ -297,7 +297,7 @@ export const config = {
         showWhen: (base) => base.spec === "dflash2",
         stripPrefixes: ["--speculative-draft-model-path"],
         options: [
-          { id: "inherited", label: "Matched to target precision" },
+          { id: "inherited", label: "Matched to target precision", flags: () => null },
           {
             id: "nvfp4",
             label: "Ora-DFlash2-NVFP4 (1.31 GB)",
@@ -322,7 +322,7 @@ export const config = {
         title: "Max Running Requests (--max-running-requests)",
         stripPrefixes: ["--max-running-requests"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           { id: "1", label: "1", flags: ["--max-running-requests 1"] },
           { id: "4", label: "4", flags: ["--max-running-requests 4"] },
           { id: "6", label: "6", flags: ["--max-running-requests 6"] },
@@ -336,7 +336,7 @@ export const config = {
         title: "Static Memory Fraction (--mem-fraction-static)",
         stripPrefixes: ["--mem-fraction-static"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           { id: "0.75", label: "0.75", flags: ["--mem-fraction-static 0.75"] },
           { id: "0.80", label: "0.80", flags: ["--mem-fraction-static 0.80"] },
           { id: "0.85", label: "0.85", flags: ["--mem-fraction-static 0.85"] },
@@ -348,7 +348,7 @@ export const config = {
         title: "Context Length (--context-length)",
         stripPrefixes: ["--context-length"],
         options: [
-          { id: "inherited", label: "Inherited" },
+          { id: "inherited", label: "Inherited", flags: () => null },
           { id: "32768", label: "32,768", flags: ["--context-length 32768"] },
           { id: "65536", label: "65,536", flags: ["--context-length 65536"] },
           { id: "131072", label: "131,072", flags: ["--context-length 131072"] },
