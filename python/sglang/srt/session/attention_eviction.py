@@ -77,6 +77,25 @@ class EvictionRequest:
             if not (retained or evicted):
                 raise ValueError("Attention eviction cannot split a multimodal item.")
 
+    def validate_positions(
+        self,
+        *,
+        max_position_embeddings: int,
+        max_new_tokens: int,
+        spec_verify_margin: int = 0,
+    ) -> None:
+        """Bound prompt, decode, and verify positions to the model's RoPE table."""
+        if max_position_embeddings <= 0:
+            return
+        extra = max_new_tokens + spec_verify_margin if max_new_tokens > 0 else 0
+        max_position = self._next_position - 1 + extra
+        if max_position >= max_position_embeddings:
+            raise ValueError(
+                f"Explicit MRoPE positions with max_new_tokens={max_new_tokens} "
+                f"(verify margin {spec_verify_margin}) reach position {max_position}, "
+                f"exceeding RoPE limit {max_position_embeddings - 1}."
+            )
+
 
 @dataclass
 class AttentionEvictionState:

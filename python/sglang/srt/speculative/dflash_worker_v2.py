@@ -2,7 +2,6 @@ import functools
 import logging
 import math
 import os
-import re
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
@@ -70,6 +69,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_track_grid,
 )
@@ -647,6 +647,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
+        self._streaming_session_enabled = bool(get_serving().enable_streaming_session)
         self._draft_probs_buf = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
@@ -3011,6 +3012,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             or not batch.reqs
         ):
             return False
+        # Sampled selector / LiLiCorr drafts supply proposal q rows to verify;
+        # skipping them on backends without target-only sampling would fall back
+        # to greedy argmax.
+        if not batch.sampling_info.facts.all_greedy and (
+            (self.selector is not None and self._selector_sampling_enabled)
+            or self._lilicorr_sampling_enabled
+        ):
+            return False
         return all(
             req.sampling_params.max_new_tokens is not None
             and req.sampling_params.max_new_tokens - len(req.output_ids) <= 1
@@ -3449,27 +3458,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if tok < 0 or (req.vocab_size is not None and tok >= req.vocab_size):
                 limit = idx + 1
                 break
-        if (
-            limit > 1
-            and req.tokenizer is not None
-            and (req.sampling_params.stop_strs or req.sampling_params.stop_regex_strs)
-        ):
-            tail_prefix = max(0, req._stop_match_tail_len(limit) - limit)
-            prefix_ids = req.output_ids[-tail_prefix:] if tail_prefix > 0 else []
-            for count in range(1, limit):
-                text = req.tokenizer.decode(prefix_ids + accepted_tokens[:count])
-                matched = any(s in text for s in req.sampling_params.stop_strs)
-                if not matched and req.sampling_params.stop_regex_strs:
-                    try:
-                        matched = any(
-                            re.search(p, text) is not None
-                            for p in req.sampling_params.stop_regex_strs
-                        )
-                    except (re.error, RecursionError):
-                        matched = True
-                if matched:
-                    limit = count
-                    break
+        if limit > 1:
+            str_stop_len = req.find_str_stop_accepted_len(accepted_tokens[:limit])
+            if str_stop_len is not None and str_stop_len < limit:
+                limit = str_stop_len
         if not req.sampling_params.ignore_eos:
             stop_ids = req.get_stop_token_ids()
             if stop_ids:
@@ -3486,6 +3478,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         accept: BlockAccept,
         prefix_lens: torch.Tensor,
     ) -> BlockAccept:
+        if not self._streaming_session_enabled:
+            return accept
         eviction_rows = [
             i for i, req in enumerate(batch.reqs) if req.eviction_request is not None
         ]

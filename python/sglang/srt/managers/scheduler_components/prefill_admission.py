@@ -1736,7 +1736,10 @@ class PrefillAdder:
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list and not r.finished() and r.beam_group is None
+            if r not in self.preempt_list
+            and not r.finished()
+            and r.beam_group is None
+            and r.eviction_request is None
         )
 
         sorted_valid_running_reqs = sorted(

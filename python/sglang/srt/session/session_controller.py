@@ -368,6 +368,10 @@ class Session:
             dllm_config=dllm_config,
         )
         new_req.eviction_request = eviction_request
+        if eviction_request is not None:
+            # Eviction turns run with explicit gapped positions and retained GDN state;
+            # never checkpoint their KV/state under plain token keys (even on abort).
+            new_req.skip_radix_cache_insert = True
         if not abort and dllm_config is not None and not self.streaming:
             if dllm_error := dllm_config.validate_request(new_req):
                 abort = True
@@ -658,10 +662,14 @@ class Session:
 
 class SessionController:
     def __init__(
-        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+        self,
+        tree_cache: BasePrefixCache,
+        share_history_supported: bool = False,
+        attention_eviction_supported: bool = False,
     ):
         self.sessions: Dict[str, Session] = {}
         self.share_history_supported = share_history_supported
+        self.attention_eviction_supported = attention_eviction_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -684,6 +692,7 @@ class SessionController:
             )
             supported = (
                 bool(recv_req.streaming)
+                and self.attention_eviction_supported
                 and isinstance(self.tree_cache, UnifiedRadixCache)
                 and self.tree_cache.req_to_token_pool.holds_state_slots
                 and spec_ok
@@ -692,9 +701,9 @@ class SessionController:
             )
             if not supported:
                 logger.error(
-                    "Attention eviction requires a unified recurrent streaming "
-                    "cache, no disaggregation, --disable-overlap-schedule, and "
-                    "either no speculation or DFLASH."
+                    "Attention eviction requires a GDN recurrent MRoPE model with a "
+                    "unified streaming cache, no disaggregation, "
+                    "--disable-overlap-schedule, and either no speculation or DFLASH."
                 )
                 return OpenSessionReqOutput(session_id=session_id, success=False)
         if session_id in self.sessions:

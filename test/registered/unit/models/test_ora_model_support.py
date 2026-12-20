@@ -124,6 +124,12 @@ def test_model_config_auto_detects_ora_precision():
         ("bf16", "modelopt_fp4", False, None),
         ("nvfp4", "modelopt_fp4", False, None),
         ("fp8", "modelopt_fp4", False, "fp8"),
+        (
+            "fp8",
+            None,
+            True,
+            None,
+        ),  # explicit --speculative-draft-model-quantization unquant
         ("bf16", "fp8", True, "fp8"),
     ]:
         assert (
@@ -303,11 +309,16 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
         draft_model=SimpleNamespace(mask_embedding=torch.zeros(16)),
         server_args=None,
         corrector=None,
+        selector=sel_fp8,
+        _selector_sampling_enabled=True,
+        _lilicorr_sampling_enabled=False,
         _acceptance_estimator=None,
     )
     DFlashWorkerV2._maybe_merge_trained_mask_embedding(worker)
 
-    # _should_skip_draft_forward skips iff every req has <= 1 remaining token
+    # _should_skip_draft_forward skips greedy 1-token tails but keeps sampled selector batches
+    greedy_info = SimpleNamespace(facts=SimpleNamespace(all_greedy=True))
+    sampled_info = SimpleNamespace(facts=SimpleNamespace(all_greedy=False))
     r_done = SimpleNamespace(
         sampling_params=SimpleNamespace(max_new_tokens=5), output_ids=[1, 2, 3, 4]
     )
@@ -316,18 +327,26 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
     )
     assert (
         DFlashWorkerV2._should_skip_draft_forward(
-            worker, SimpleNamespace(reqs=[r_done])
+            worker, SimpleNamespace(reqs=[r_done], sampling_info=greedy_info)
         )
         is True
     )
     assert (
         DFlashWorkerV2._should_skip_draft_forward(
-            worker, SimpleNamespace(reqs=[r_done, r_more])
+            worker, SimpleNamespace(reqs=[r_done], sampling_info=sampled_info)
         )
         is False
     )
     assert (
-        DFlashWorkerV2._should_skip_draft_forward(worker, SimpleNamespace(reqs=[]))
+        DFlashWorkerV2._should_skip_draft_forward(
+            worker, SimpleNamespace(reqs=[r_done, r_more], sampling_info=greedy_info)
+        )
+        is False
+    )
+    assert (
+        DFlashWorkerV2._should_skip_draft_forward(
+            worker, SimpleNamespace(reqs=[], sampling_info=greedy_info)
+        )
         is False
     )
 
@@ -403,3 +422,84 @@ def test_dflash2_load_weights_ora_nvfp4_and_mask_embedding():
     )
     assert isinstance(model.layers[0].mlp.gate_up_proj, PrepackedNvFp4Linear)
     assert isinstance(model.layers[0].mlp.down_proj, PrepackedNvFp4Linear)
+
+
+def test_row_fp8_streaming_releases_each_projection_before_next_shard():
+    scale = torch.tensor([0.5, 0.25], dtype=torch.float32)
+    packed = torch.ones((2, 4), dtype=torch.float8_e4m3fn)
+    read_log: list[str] = []
+
+    def _source():
+        for name, tensor in [
+            ("p0.row_scale", scale),
+            ("p0.weight", packed),
+            ("p1.row_scale", scale),
+            ("p1.w8a8_indices", torch.tensor([0])),
+            ("p1.w8a8_values", torch.tensor([0x38], dtype=torch.uint8)),
+            ("p1.weight", packed),
+            ("p2.row_scale", scale),
+            ("p2.weight", packed),
+        ]:
+            read_log.append(name)
+            yield name, tensor
+
+    it = expand_row_scale_weights(_source(), apply_w8a8_corrections=True)
+    name0, _ = next(it)
+    assert name0 == "p0.weight"
+    # p0 must be expanded and released on prefix transition before p2 is ever read
+    assert "p2.row_scale" not in read_log
+    name1, _ = next(it)
+    assert name1 == "p1.weight"
+    assert "p2.row_scale" not in read_log
+    name2, _ = next(it)
+    assert name2 == "p2.weight"
+
+
+def test_dflash2_bf16_draft_keeps_tp_fc_split_when_fc_is_unquantized():
+    from sglang.srt.environ import envs
+
+    draft_cfg = SimpleNamespace(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
+        max_position_embeddings=128,
+        rope_theta=10000.0,
+        layer_types=["full_attention"],
+        dflash_config={
+            "block_size": 4,
+            "mask_token_id": 60,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": [0, 1],
+        },
+        get_text_config=lambda: draft_cfg,
+    )
+    inherited_fp4 = ModelOptFp4Config.from_config(
+        {
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "exclude_modules": ["*fc*", "*self_attn*", "*mlp*", "*candidate_selector*"],
+            "hf_config": SimpleNamespace(),
+        }
+    )
+    inherited_fp4.packed_modules_mapping = {}
+    with (
+        published_topology(tp_size=2, ranks={"world_rank": 1}),
+        envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
+        patch("sglang.srt.models.dflash._is_cuda", False),
+    ):
+        model = DFlash2DraftModel(draft_cfg, quant_config=inherited_fp4)
+        assert model._fc_is_quantized is False
+        assert model.fc_tp_columns == (16, 32)
+        assert isinstance(model.fc, torch.nn.Linear)
+        assert model.fc.out_features == 16
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

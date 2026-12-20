@@ -511,6 +511,9 @@ class Req(ReqDllmMixin):
 
         # Check finish
         self.tokenizer = None
+        self._cached_stop_token_ids: Optional[frozenset[int]] = None
+        self._stop_ids_tokenizer = None
+        self._stop_ids_sampling_params = None
         self.finished_reason: Optional[BaseFinishReason] = None
         # finished position (in output_ids), used when checking stop conditions with speculative decoding
         self.finished_len = None
@@ -1281,16 +1284,46 @@ class Req(ReqDllmMixin):
         self.detokenize_header_sent = True
         return due
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        max_len_tail_str = max(
+    def _stop_window_max_len(self) -> int:
+        return max(
             self.sampling_params.stop_str_max_len + 1,
             self.sampling_params.stop_regex_max_len + 1,
         )
+
+    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
         return min(
-            max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
+            self._stop_window_max_len() + max(new_accepted_len - 1, 0),
+            len(self.output_ids),
         )
+
+    def find_str_stop_accepted_len(self, accepted_tokens: List[int]) -> Optional[int]:
+        """Return the earliest 1-based prefix length of ``accepted_tokens`` that
+        matches a stop string or regex (including matches spanning ``output_ids``),
+        or None if no match occurs."""
+        stop_strs = self.sampling_params.stop_strs
+        stop_regex_strs = self.sampling_params.stop_regex_strs
+        if (
+            not accepted_tokens
+            or self.tokenizer is None
+            or (not stop_strs and not stop_regex_strs)
+        ):
+            return None
+        prefix_len = min(len(self.output_ids), self._stop_window_max_len())
+        prefix_ids = list(self.output_ids[-prefix_len:]) if prefix_len > 0 else []
+        accepted_list = list(accepted_tokens)
+        for count in range(1, len(accepted_list) + 1):
+            text = self.tokenizer.decode(prefix_ids + accepted_list[:count])
+            if stop_strs and any(s in text for s in stop_strs):
+                return count
+            if stop_regex_strs:
+                try:
+                    if any(re.search(p, text) is not None for p in stop_regex_strs):
+                        return count
+                except (re.error, RecursionError):
+                    return count
+        return None
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1329,8 +1362,14 @@ class Req(ReqDllmMixin):
 
         return False
 
-    def get_stop_token_ids(self) -> Set[int]:
-        """Resolve token-stop membership for finishing and minimum-length masking."""
+    def get_stop_token_ids(self) -> frozenset[int]:
+        """Resolve and cache token-stop membership for finishing and min-length masking."""
+        if (
+            self._cached_stop_token_ids is not None
+            and self._stop_ids_tokenizer is self.tokenizer
+            and self._stop_ids_sampling_params is self.sampling_params
+        ):
+            return self._cached_stop_token_ids
         stop_token_ids = set(self.sampling_params.stop_token_ids or ())
         if not self.sampling_params.stop_token_ids_only:
             stop_token_ids.update(self.eos_token_ids or ())
@@ -1338,7 +1377,11 @@ class Req(ReqDllmMixin):
                 if self.tokenizer.eos_token_id is not None:
                     stop_token_ids.add(self.tokenizer.eos_token_id)
                 stop_token_ids.update(self.tokenizer.additional_stop_token_ids or ())
-        return stop_token_ids
+        resolved = frozenset(stop_token_ids)
+        self._cached_stop_token_ids = resolved
+        self._stop_ids_tokenizer = self.tokenizer
+        self._stop_ids_sampling_params = self.sampling_params
+        return resolved
 
     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:

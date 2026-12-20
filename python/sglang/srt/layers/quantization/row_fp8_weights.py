@@ -64,9 +64,9 @@ def resolve_row_fp8_quantization(
     if ora_precision is None:
         return quantization
     if ora_precision == "fp8":
-        if quantization is None or (
-            is_draft_model and not is_draft_quantization_explicit
-        ):
+        if is_draft_model:
+            return quantization if is_draft_quantization_explicit else "fp8"
+        if quantization is None:
             return "fp8"
     elif ora_precision in ("bf16", "nvfp4"):
         if is_draft_model and not is_draft_quantization_explicit:
@@ -144,6 +144,40 @@ def expand_row_scale_weight(
     return dense
 
 
+def _emit_row_fp8_projection(
+    prefix: str,
+    entry: dict[str, torch.Tensor],
+    *,
+    apply_w8a8_corrections: bool,
+) -> Optional[Tuple[str, torch.Tensor]]:
+    weight_name = f"{prefix}.weight"
+    scale = entry.get("row_scale")
+    packed = entry.get("weight")
+    w8a8_indices = entry.get("w8a8_indices")
+    w8a8_values = entry.get("w8a8_values")
+    if scale is None:
+        if w8a8_indices is not None or w8a8_values is not None:
+            raise ValueError(
+                f"Found w8a8 correction tensors without .row_scale for {prefix!r}"
+            )
+        if packed is not None:
+            return weight_name, packed
+        return None
+    if packed is None:
+        raise ValueError(
+            f"Found .row_scale without float8_e4m3fn .weight for {prefix!r}"
+        )
+    dense = expand_row_scale_weight(
+        packed,
+        scale,
+        w8a8_indices=w8a8_indices,
+        w8a8_values=w8a8_values,
+        apply_w8a8_corrections=apply_w8a8_corrections,
+        name=weight_name,
+    )
+    return weight_name, dense
+
+
 def expand_row_scale_weights(
     weights: Iterable[Tuple[str, torch.Tensor]],
     *,
@@ -151,55 +185,91 @@ def expand_row_scale_weights(
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Stream checkpoint weights while expanding per-row FP8 projections.
 
-    non-FP8 tensors stream immediately without buffering. per-row FP8 entries
-    are expanded one matrix at a time and freed immediately after yielding so
-    peak extra host memory stays bounded to a single linear projection.
+    Non-FP8 tensors stream immediately without buffering. Per-row FP8 entries
+    are grouped by projection prefix and expanded/released as soon as each
+    projection group completes (both eagerly when all parts arrive and on
+    prefix transitions in sorted shard streams), keeping peak host memory
+    bounded even with ``--weight-loader-disable-mmap``.
     """
     pending: dict[str, dict[str, torch.Tensor]] = {}
+    expanded_prefixes: set[str] = set()
+    active_prefix: Optional[str] = None
+
+    def _is_ready(entry: dict[str, torch.Tensor]) -> bool:
+        if "weight" not in entry or "row_scale" not in entry:
+            return False
+        if not apply_w8a8_corrections:
+            return True
+        return ("w8a8_indices" in entry) == ("w8a8_values" in entry)
+
     for name, tensor in weights:
         if name.endswith(ROW_SCALE_SUFFIX):
-            prefix = name[: -len(ROW_SCALE_SUFFIX)]
-            pending.setdefault(prefix, {})["row_scale"] = tensor
+            prefix, field = name[: -len(ROW_SCALE_SUFFIX)], "row_scale"
         elif name.endswith(W8A8_INDICES_SUFFIX):
-            prefix = name[: -len(W8A8_INDICES_SUFFIX)]
-            pending.setdefault(prefix, {})["w8a8_indices"] = tensor
+            prefix, field = name[: -len(W8A8_INDICES_SUFFIX)], "w8a8_indices"
         elif name.endswith(W8A8_VALUES_SUFFIX):
-            prefix = name[: -len(W8A8_VALUES_SUFFIX)]
-            pending.setdefault(prefix, {})["w8a8_values"] = tensor
+            prefix, field = name[: -len(W8A8_VALUES_SUFFIX)], "w8a8_values"
         elif name.endswith(".weight") and tensor.dtype == torch.float8_e4m3fn:
-            prefix = name[: -len(".weight")]
-            pending.setdefault(prefix, {})["weight"] = tensor
+            prefix, field = name[: -len(".weight")], "weight"
         else:
+            prefix, field = None, None
+
+        if (
+            active_prefix is not None
+            and prefix != active_prefix
+            and active_prefix in pending
+            and _is_ready(pending[active_prefix])
+        ):
+            entry = pending.pop(active_prefix)
+            expanded_prefixes.add(active_prefix)
+            emitted = _emit_row_fp8_projection(
+                active_prefix, entry, apply_w8a8_corrections=apply_w8a8_corrections
+            )
+            if emitted is not None:
+                yield emitted
+
+        if field is None:
+            active_prefix = None
             yield name, tensor
+            continue
+
+        assert prefix is not None
+        if prefix in expanded_prefixes:
+            if not apply_w8a8_corrections and field in ("w8a8_indices", "w8a8_values"):
+                continue
+            raise ValueError(
+                f"Received {name!r} after projection {prefix!r} was already expanded."
+            )
+
+        entry = pending.setdefault(prefix, {})
+        entry[field] = tensor
+        active_prefix = prefix
+
+        eager_complete = (
+            "weight" in entry
+            and "row_scale" in entry
+            and (
+                not apply_w8a8_corrections
+                or ("w8a8_indices" in entry and "w8a8_values" in entry)
+            )
+        )
+        if eager_complete:
+            pending.pop(prefix)
+            expanded_prefixes.add(prefix)
+            active_prefix = None
+            emitted = _emit_row_fp8_projection(
+                prefix, entry, apply_w8a8_corrections=apply_w8a8_corrections
+            )
+            if emitted is not None:
+                yield emitted
 
     for prefix in list(pending):
         entry = pending.pop(prefix)
-        weight_name = f"{prefix}.weight"
-        scale = entry.get("row_scale")
-        packed = entry.get("weight")
-        w8a8_indices = entry.get("w8a8_indices")
-        w8a8_values = entry.get("w8a8_values")
-        if scale is None:
-            if w8a8_indices is not None or w8a8_values is not None:
-                raise ValueError(
-                    f"Found w8a8 correction tensors without .row_scale for {prefix!r}"
-                )
-            if packed is not None:
-                yield weight_name, packed
-            continue
-        if packed is None:
-            raise ValueError(
-                f"Found .row_scale without float8_e4m3fn .weight for {prefix!r}"
-            )
-        dense = expand_row_scale_weight(
-            packed,
-            scale,
-            w8a8_indices=w8a8_indices,
-            w8a8_values=w8a8_values,
-            apply_w8a8_corrections=apply_w8a8_corrections,
-            name=weight_name,
+        emitted = _emit_row_fp8_projection(
+            prefix, entry, apply_w8a8_corrections=apply_w8a8_corrections
         )
-        yield weight_name, dense
+        if emitted is not None:
+            yield emitted
 
 
 class PrepackedNvFp4Linear(nn.Module):

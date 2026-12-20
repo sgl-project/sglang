@@ -82,6 +82,7 @@ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    supports_retained_recurrent_state: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -1770,6 +1771,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self.supports_retained_recurrent_state = (
+            linear_attn_backend.supports_retained_recurrent_state
+        )
         # uncast conv-window scatter indices are verified on ROCm only
         self.conv_scatter_raw_indices = (
             is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()

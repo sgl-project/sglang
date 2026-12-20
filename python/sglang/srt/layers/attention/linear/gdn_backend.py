@@ -657,6 +657,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
     supports_request_scratch: bool = True
+    supports_retained_recurrent_state: bool = True
     # TritonGDNKernel binds the XPU kernels on XPU.
     request_scratch_refused_on_xpu: bool = True
 

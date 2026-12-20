@@ -1567,7 +1567,11 @@ class Scheduler(
         self._pd_role_switch_unhealthy = False
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
-        self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
+        self.waiting_queue = IndexedReqList(
+            ListKind.WAITING,
+            abort=self._abort_waiting,
+            track_predicate=self._may_hold_or_borrow_req_row,
+        )
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
@@ -1599,12 +1603,17 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
+        attn_backend = self.tp_worker.model_runner.attn_backend
         self.session_controller = SessionController(
             self.tree_cache,
             # Publishing a streaming turn needs the recurrent state saved at an
             # exact depth off the page grid.
             share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
+            attention_eviction_supported=(
+                self.model_config.model_is_mrope
+                and attn_backend.supports_retained_recurrent_state
+            ),
         )
         self.forward_sleep_time = None
 
@@ -4261,18 +4270,42 @@ class Scheduler(
         # initialize before returning
         self.init_req_max_new_tokens(req)
 
-        # Validate prompt length
+        # Validate prompt length (never auto-truncate eviction appends whose
+        # explicit MRoPE positions and session reservation are fixed to input_ids).
         error_msg = validate_input_length(
             req,
             self.max_req_input_len,
-            get_serving().allow_auto_truncate,
+            get_serving().allow_auto_truncate and req.eviction_request is None,
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )
         if error_msg:
+            if req.eviction_request is not None:
+                self._reject_bad_request(req, error_msg)
+                return
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
+        if req.eviction_request is not None:
+            max_pos_emb = int(
+                vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
+                or self.model_config.context_len
+            )
+            spec_draft_tokens = get_spec().speculative_num_draft_tokens or 0
+            spec_margin = (
+                max(0, int(spec_draft_tokens) - 1)
+                if self.spec_algorithm.is_dflash()
+                else 0
+            )
+            try:
+                req.eviction_request.validate_positions(
+                    max_position_embeddings=max_pos_emb,
+                    max_new_tokens=int(req.sampling_params.max_new_tokens),
+                    spec_verify_margin=spec_margin,
+                )
+            except ValueError as error:
+                self._reject_bad_request(req, str(error))
+                return
         if error_msg := self._validate_bidir_prompt_cut(req):
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
@@ -5229,6 +5262,11 @@ class Scheduler(
             get_parallel().pp_max_micro_batch_size, self.get_max_running_requests()
         )
 
+    @staticmethod
+    def _may_hold_or_borrow_req_row(req: Req) -> bool:
+        """Fast predicate for waiting requests that may already own or borrow a row."""
+        return req.kv.holds_kv or (req.session is not None and req.session.streaming)
+
     def _holds_or_borrows_req_row(self, req: Req) -> bool:
         """Count rows already owned by a request or its streaming session."""
         return req.kv.holds_kv or (
@@ -5237,6 +5275,15 @@ class Scheduler(
             and isinstance(self.tree_cache, UnifiedRadixCache)
             and self.tree_cache.session.will_lend_record(req)
         )
+
+    def _count_waiting_held_rows(self) -> int:
+        """Count waiting requests holding or borrowing a req row in O(tracked)."""
+        tracked = self.waiting_queue.tracked_items()
+        if tracked is not None:
+            if not tracked:
+                return 0
+            return sum(self._holds_or_borrows_req_row(req) for req in tracked)
+        return sum(self._holds_or_borrows_req_row(req) for req in self.waiting_queue)
 
     def get_num_allocatable_reqs(
         self,
@@ -5413,9 +5460,7 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        waiting_held_rows = sum(
-            self._holds_or_borrows_req_row(req) for req in self.waiting_queue
-        )
+        waiting_held_rows = self._count_waiting_held_rows()
         if self.enable_priority_preemption or self.is_hybrid_swa or waiting_held_rows:
             # Reset batch_is_full to try preemption or admit session-owned rows.
             running_batch.batch_is_full = False

@@ -140,16 +140,19 @@ class RequestRetirer:
         if req.eviction_request is not None and not isinstance(
             req.finished_reason, FINISH_ABORT
         ):
-            # attention-eviction sessions cannot replay evicted history after retract;
-            # mark FINISH_ABORT before release_kv_cache so the slot aborts instead of committing
-            req.request_finish(
-                FINISH_ABORT(
+            # Attention-eviction sessions cannot replay evicted history after retract;
+            # mark finished_reason as FINISH_ABORT without clearing a pending
+            # req.to_finish abort reason set by _retract_to_abort during OOM handling.
+            abort_reason = (
+                req.to_finish
+                if isinstance(req.to_finish, FINISH_ABORT)
+                else FINISH_ABORT(
                     "Attention-eviction sessions cannot replay shortened history after "
                     "retraction. Close this episode and reduce admitted concurrency.",
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             )
-            req.update_finish_state()
+            req.finish_outside_step(abort_reason)
         if get_disagg().disaggregation_mode != "decode":
             resumable = req.resumable_by_reprefill
         elif offload_kv:

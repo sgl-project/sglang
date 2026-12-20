@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import TYPE_CHECKING, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -30,6 +30,7 @@ from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_contex
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -1243,6 +1244,26 @@ class DMTPT1Residual(nn.Module):
         return self.proj(self.down_proj(self.norm(hidden_states)))
 
 
+class _LinearQuantProbe(LinearBase):
+    """Allocation-free LinearBase sentinel for querying quant_config methods."""
+
+    def __init__(self) -> None:
+        nn.Module.__init__(self)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+
+_LINEAR_QUANT_PROBE = _LinearQuantProbe()
+
+
+def _is_linear_quantized(quant_config: Optional[Any], prefix: str) -> bool:
+    if quant_config is None:
+        return False
+    method = quant_config.get_quant_method(_LINEAR_QUANT_PROBE, prefix)
+    return method is not None and not isinstance(method, UnquantizedLinearMethod)
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -1443,11 +1464,14 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        fc_prefix = f"{prefix}.fc" if prefix else "fc"
+        self._fc_is_quantized = self.quantizable and _is_linear_quantized(
+            quant_config, fc_prefix
+        )
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
-        if self.quantizable:
-            fc_prefix = f"{prefix}.fc" if prefix else "fc"
+        if self._fc_is_quantized:
             self.fc = ReplicatedLinear(
                 self.num_context_features * self.target_hidden_size,
                 hidden_size,
@@ -1591,7 +1615,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        if self.quantizable:
+        if self._fc_is_quantized:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))
@@ -1613,7 +1637,7 @@ class DFlashDraftModel(nn.Module):
         if (
             not envs.SGLANG_OPT_DFLASH_TP_AUX_FC.get()
             or not self.supports_fc_tp_split
-            or self.quantizable
+            or self._fc_is_quantized
             or parallel.tp_size == 1
             or hidden_size % parallel.tp_size != 0
             # An attention-owning draft runs under a narrowed TP group (draft_tp_context).
@@ -1815,7 +1839,7 @@ class DFlashDraftModel(nn.Module):
                     continue
                 param = params_dict[resolved_name]
                 if resolved_name.endswith("fc.weight"):
-                    if self.quantizable:
+                    if self._fc_is_quantized:
                         expected_shape = (
                             int(self.config.hidden_size),
                             int(self.num_context_features * self.target_hidden_size),

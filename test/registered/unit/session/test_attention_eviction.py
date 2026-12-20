@@ -356,8 +356,14 @@ def test_stop_token_ids_only_finish_and_penalties():
         eos_token_ids={2, 4},
     )
     req.tokenizer = SimpleNamespace(eos_token_id=2, additional_stop_token_ids={3})
-    assert req.get_stop_token_ids() == {99} and _stop_token_ids(
-        req, vocab_size=128
+    cached_ids = req.get_stop_token_ids()
+    assert cached_ids == frozenset({99})
+    assert req.get_stop_token_ids() is cached_ids
+    assert _stop_token_ids(req, vocab_size=128) == [99]
+    from sglang.srt.beam_search.coordinator import BeamCoordinator
+
+    assert BeamCoordinator._collect_stop_token_ids(
+        req, req.sampling_params, vocab_size=128
     ) == [99]
     req.output_ids.extend([2, 3, 4])
     assert (
@@ -371,18 +377,35 @@ def test_stop_token_ids_only_finish_and_penalties():
         and req.finished_reason.matched == 99
         and req.finished_len == 4
     )
+    # cache invalidates when sampling_params changes
+    req.sampling_params = SamplingParams(max_new_tokens=16, stop_token_ids=[88])
+    assert req.get_stop_token_ids() == frozenset({2, 3, 4, 88})
 
 
 def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
     from sglang.srt.sampling.verify_accept import BlockAccept
     from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
-    def _mk(rid, sp, is_evict=True):
+    vocab_map = {10: "ab", 11: "cd", 12: "ef", 13: "gh", 21: "xy", 99: "<STOP>"}
+    fake_tok = SimpleNamespace(
+        eos_token_id=2,
+        additional_stop_token_ids=set(),
+        encode=lambda s, add_special_tokens=False: list(s.encode("utf-8")),
+        decode=lambda ids: "".join(vocab_map.get(int(t), "?") for t in ids),
+    )
+
+    def _mk(rid, sp, is_evict=True, prev_tok=10):
         r = Req(rid, None, [1, 2, 3], sp, vocab_size=128)
-        r.output_ids = [10]
+        r.tokenizer = fake_tok
+        r.output_ids.append(prev_tok)  # keep real array('q') type
         if is_evict:
             r.eviction_request = object()
         return r
+
+    sp_boundary = SamplingParams(max_new_tokens=32, stop=["bc"])
+    sp_boundary.normalize(fake_tok)
+    sp_regex = SamplingParams(max_new_tokens=32, stop_regex=["b[c]d"])
+    sp_regex.normalize(fake_tok)
 
     reqs = [
         _mk("evict-len", SamplingParams(max_new_tokens=5)),
@@ -392,34 +415,203 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
                 max_new_tokens=32, stop_token_ids=[99], stop_token_ids_only=True
             ),
         ),
+        _mk("evict-str-boundary", sp_boundary),
+        _mk("evict-regex-boundary", sp_regex),
         _mk("plain", SamplingParams(max_new_tokens=5), is_evict=False),
     ]
-    prefix_lens = torch.tensor([100, 200, 300], dtype=torch.int64)
+    prefix_lens = torch.tensor([100, 200, 300, 400, 500], dtype=torch.int64)
     tokens = torch.tensor(
         [
             [11, 12, 13, 14, 15, 16, 17, 18],
             [21, 99, 23, 24, 25, 26, 27, 28],
+            [11, 12, 13, 14, 15, 16, 17, 18],
+            [11, 12, 13, 14, 15, 16, 17, 18],
             [31, 32, 33, 34, 35, 36, 37, 38],
         ],
         dtype=torch.int64,
     )
-    lens = torch.tensor([8, 6, 7], dtype=torch.int32)
+    lens = torch.tensor([8, 6, 2, 2, 7], dtype=torch.int32)
     accept = BlockAccept(
         num_correct_drafts=lens - 1,
-        bonus_tokens=torch.tensor([18, 26, 37], dtype=torch.int64),
+        bonus_tokens=torch.tensor([18, 26, 12, 12, 37], dtype=torch.int64),
         accept_lens=lens,
         tokens=tokens,
         new_seq_lens=prefix_lens + lens.to(torch.int64),
     )
+    worker = SimpleNamespace(
+        _streaming_session_enabled=True,
+        _eviction_clamped_accept_len=DFlashWorkerV2._eviction_clamped_accept_len,
+    )
     clamped = DFlashWorkerV2._clamp_eviction_verify_accept(
-        SimpleNamespace(
-            _eviction_clamped_accept_len=DFlashWorkerV2._eviction_clamped_accept_len
-        ),
+        worker,
         batch=SimpleNamespace(reqs=reqs),
         accept=accept,
         prefix_lens=prefix_lens,
     )
-    assert clamped.accept_lens.tolist() == [4, 2, 7]
-    assert clamped.bonus_tokens.tolist() == [14, 99, 37]
-    assert clamped.new_seq_lens.tolist() == [104, 202, 307]
-    assert clamped.num_correct_drafts.tolist() == [7, 5, 6]
+    assert clamped.accept_lens.tolist() == [4, 2, 1, 1, 7]
+    assert clamped.bonus_tokens.tolist() == [14, 99, 11, 11, 37]
+    assert clamped.new_seq_lens.tolist() == [104, 202, 301, 401, 507]
+    assert clamped.num_correct_drafts.tolist() == [7, 5, 1, 1, 6]
+
+
+def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking():
+    from http import HTTPStatus
+
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        MambaAttnBackendBase,
+    )
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+    from sglang.srt.managers.io_struct import (
+        OpenSessionReqInput,
+        SessionParams,
+        TokenizedGenerateReqInput,
+    )
+    from sglang.srt.managers.req_types import FINISH_ABORT
+    from sglang.srt.managers.scheduler_components.request_list import (
+        IndexedReqList,
+        ListKind,
+        move,
+    )
+    from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+    from sglang.srt.session.session_controller import SessionController
+
+    # 1. RoPE position upper bound checks prompt + max_new_tokens + verify margin
+    ev = EvictionRequest(
+        input_ids=(1, 2),
+        positions=((100, 101), (100, 101), (100, 101)),
+        previous_committed_len=0,
+        physical_start=0,
+        evict_to=0,
+    )
+    ev.validate_positions(
+        max_position_embeddings=128, max_new_tokens=10, spec_verify_margin=15
+    )
+    with pytest.raises(ValueError, match="exceeding RoPE limit"):
+        ev.validate_positions(
+            max_position_embeddings=128, max_new_tokens=12, spec_verify_margin=15
+        )
+    ev.validate_positions(
+        max_position_embeddings=102, max_new_tokens=0, spec_verify_margin=15
+    )
+
+    # 2. Backend support flag: GDN only, not generic Mamba/KDA
+    assert GDNAttnBackend.supports_retained_recurrent_state is True
+    assert MambaAttnBackendBase.supports_retained_recurrent_state is False
+
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+    from sglang.srt.managers.utils import validate_input_length
+    from sglang.test.test_utils import published_topology
+
+    # 3. SessionController.open refuses unsupported backend/non-MRoPE models
+    ctrl_bad = SessionController(_FakeCache(), attention_eviction_supported=False)
+    with published_topology():
+        res_bad = ctrl_bad.open(
+            OpenSessionReqInput(
+                session_id="bad",
+                capacity_of_str_len=128,
+                streaming=True,
+                attention_eviction=True,
+            )
+        )
+    assert res_bad.success is False
+
+    # 4. Eviction request sets skip_radix_cache_insert=True from creation and rejects auto-truncate
+    session = Session(256, "ev-skip", streaming=True, attention_eviction=True)
+    tok_req = TokenizedGenerateReqInput(
+        rid="r-ev",
+        input_text="",
+        input_ids=array("q", [1, 2]),
+        mm_inputs=None,
+        input_embeds=None,
+        token_type_ids=None,
+        sampling_params=SamplingParams(max_new_tokens=4),
+        return_logprob=False,
+        logprob_start_len=-1,
+        top_logprobs_num=0,
+        token_ids_logprob=None,
+        stream=False,
+        session_params=SessionParams(
+            id="ev-skip", evict_attention_to=0, mrope_positions=_make_positions(0, 2)
+        ),
+    )
+    built = session.create_req(
+        tok_req, tokenizer=None, vocab_size=128, eos_token_ids=set()
+    )
+    assert built.eviction_request is not None
+    assert built.skip_radix_cache_insert is True
+    err = validate_input_length(built, 1, False, is_multimodal=False)
+    assert err is not None and len(built.origin_input_ids) == 2
+
+    # 4b. Priority preemption skips non-resumable eviction victims
+    with published_topology():
+        fake_adder = SimpleNamespace(
+            chunked_req_waits=False,
+            running_batch=SimpleNamespace(reqs=[built]),
+            preempt_list=[],
+            rem_total_tokens=0,
+            priority_scheduling_preemption_threshold=0,
+            _request_slot_reserve_for_req=lambda r: 0,
+            _get_running_request_total_token_offset=lambda r: 100,
+        )
+        built.priority = 100
+        high_prio = Req(
+            "hi", None, [1, 2], SamplingParams(max_new_tokens=4), vocab_size=128
+        )
+        high_prio.priority = 1
+        assert PrefillAdder.preempt_to_schedule(fake_adder, high_prio, None) is False
+
+    # 5. RequestRetirer.retract preserves pending req.to_finish abort reason on OOM
+    pending = FINISH_ABORT("OOM abort", status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+    built.request_finish(pending)
+    retirer = RequestRetirer(
+        tree_cache=SimpleNamespace(
+            req_to_token_pool=None, token_to_kv_pool_allocator=None
+        ),
+        sampling_params_pool=SimpleNamespace(release=lambda r: None),
+        beam_coordinator=SimpleNamespace(retire_group=lambda r: None),
+        hisparse_coordinator=None,
+        uocr_runtime=None,
+        stream_output=lambda *a, **k: None,
+        send_abort_output=lambda *a, **k: None,
+    )
+    with (
+        published_topology(),
+        patch(
+            "sglang.srt.managers.scheduler_components.request_retirer.evict_from_tree_cache"
+        ),
+    ):
+        resumable = retirer.retract(built, evict_for_req_count=1, offload_kv=False)
+    assert resumable is False
+    assert built.to_finish is pending
+    assert built.to_finish.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert built.finished_reason is pending
+
+    # 6. IndexedReqList O(1) held-row tracking keeps ordinary waiting requests untracked
+    q = IndexedReqList(
+        ListKind.WAITING,
+        track_predicate=lambda r: (
+            r.kv.holds_kv or (r.session is not None and r.session.streaming)
+        ),
+    )
+    ordinary = Req(
+        "ord", None, [1, 2], SamplingParams(max_new_tokens=4), vocab_size=128
+    )
+    streaming_req = Req(
+        "str",
+        None,
+        [1, 2],
+        SamplingParams(max_new_tokens=4),
+        vocab_size=128,
+        session=session,
+    )
+    move([ordinary], q)
+    assert q.tracked_items() == set()
+    move([streaming_req], q)
+    assert q.tracked_items() == {streaming_req}
+    decoding = IndexedReqList(ListKind.DECODING)
+    move([streaming_req], decoding)
+    assert q.tracked_items() == set()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

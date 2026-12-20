@@ -33,6 +33,7 @@ NUM_ROWS = 4
 class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
+    session = None
 
     def __init__(
         self,
