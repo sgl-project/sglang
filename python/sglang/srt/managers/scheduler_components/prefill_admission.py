@@ -1327,6 +1327,22 @@ class PrefillAdder:
         """whether running work must finish before another admission attempt"""
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
+    def _full_load_back_tokens(self, req: Req) -> int:
+        full_load_tokens = req.host_hit_length
+        if (
+            self.memory_budget.load_back_needs_full_tokens
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.buffer_pipeline is None
+            and not (
+                self.tree_cache.linker is not None
+                and self.tree_cache.linker.has_hit(req.rid)
+            )
+        ):
+            full_load_tokens = self.tree_cache.full_load_back_tokens(
+                req.best_match_node
+            )
+        return full_load_tokens
+
     @capacity_decision
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
@@ -1406,19 +1422,7 @@ class PrefillAdder:
                     if isinstance(self.tree_cache, UnifiedRadixCache)
                     else nullcontext()
                 ):
-                    full_load_tokens = req.host_hit_length
-                    if (
-                        self.memory_budget.load_back_needs_full_tokens
-                        and isinstance(self.tree_cache, UnifiedRadixCache)
-                        and self.tree_cache.buffer_pipeline is None
-                        and not (
-                            self.tree_cache.linker is not None
-                            and self.tree_cache.linker.has_hit(req.rid)
-                        )
-                    ):
-                        full_load_tokens = self.tree_cache.full_load_back_tokens(
-                            req.best_match_node
-                        )
+                    full_load_tokens = self._full_load_back_tokens(req)
                     load_budget = dict(
                         state_slots=state_slots,
                         request_rows=self._request_rows_for_req(req),
