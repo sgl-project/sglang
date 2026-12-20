@@ -5632,7 +5632,12 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
-        uncovered_released_mm: List[Req] = []
+        streaming_sessions_enabled = bool(
+            getattr(
+                getattr(self, "server_args", None), "enable_streaming_session", False
+            )
+        )
+        uncovered_released_mm: Optional[List[Req]] = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -5736,18 +5741,21 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
-            mm_inputs = getattr(req, "multimodal_inputs", None)
-            if (
-                mm_inputs is not None
-                and mm_inputs.released_mm_before_pos > 0
-                and req.prefix_len < mm_inputs.released_mm_before_pos
-            ):
-                if has_mamba_state:
-                    self._drop_unadmitted_match(
-                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                    )
-                uncovered_released_mm.append(req)
-                continue
+            if streaming_sessions_enabled:
+                mm_inputs = getattr(req, "multimodal_inputs", None)
+                if (
+                    mm_inputs is not None
+                    and mm_inputs.released_mm_before_pos > 0
+                    and req.prefix_len < mm_inputs.released_mm_before_pos
+                ):
+                    if has_mamba_state:
+                        self._drop_unadmitted_match(
+                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                        )
+                    if uncovered_released_mm is None:
+                        uncovered_released_mm = []
+                    uncovered_released_mm.append(req)
+                    continue
             if adder.should_defer(req):
                 if has_mamba_state:
                     self._drop_unadmitted_match(
@@ -5826,17 +5834,18 @@ class Scheduler(
                 ),
             )
 
-        for req in uncovered_released_mm:
-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.release_prefill_sender(req, abort_sender=True)
-            self._abort_unavailable(
-                req,
-                message=(
-                    "Streaming session cannot continue because its reusable KV "
-                    "prefix no longer covers historical media whose features "
-                    "were released."
-                ),
-            )
+        if uncovered_released_mm is not None:
+            for req in uncovered_released_mm:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self._abort_unavailable(
+                    req,
+                    message=(
+                        "Streaming session cannot continue because its reusable KV "
+                        "prefix no longer covers historical media whose features "
+                        "were released."
+                    ),
+                )
 
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_end()

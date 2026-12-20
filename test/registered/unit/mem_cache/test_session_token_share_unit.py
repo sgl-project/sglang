@@ -910,7 +910,12 @@ class TestStreamingSessionMmFeatureRelease(CustomTestCase):
         mm_dp = MultimodalInputs(
             mm_items=[released_v, dp_non_owner], released_mm_before_pos=6
         )
-        self.assertEqual(_active_mm_items(mm_dp, extend_prefix_len=10), [dp_non_owner])
+        # prefix >= released_mm_before_pos skips offset scans on released items
+        self.assertEqual(_active_mm_items(mm_dp, extend_prefix_len=6), [dp_non_owner])
+        # prefix < released_mm_before_pos falls back to per-item offset check
+        self.assertEqual(
+            _active_mm_items(mm_dp, extend_prefix_len=3), [released_v, dp_non_owner]
+        )
 
         mm_pre = MultimodalInputs(
             mm_items=[released_v, precomp], im_token_id=9, released_mm_before_pos=6

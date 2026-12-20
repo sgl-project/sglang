@@ -422,6 +422,12 @@ def _active_mm_items(
     items whose payloads were evicted by a streaming session."""
     if mm_inputs.released_mm_before_pos <= 0:
         return [item for item in mm_inputs.mm_items if item is not None]
+    if extend_prefix_len >= mm_inputs.released_mm_before_pos:
+        return [
+            item
+            for item in mm_inputs.mm_items
+            if item is not None and not item.session_mm_released
+        ]
     return [
         item
         for item in mm_inputs.mm_items
