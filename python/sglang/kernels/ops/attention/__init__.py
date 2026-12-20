@@ -29,6 +29,8 @@ _TRITON_KERNELS = [
     ("suffix_attention_merge", "merge_suffix_attention_in_place"),
     ("metadata", "get_num_kv_splits_triton"),
     ("metadata", "prepare_swa_spec_page_table_triton"),
+    ("metadata", "prepare_static_suffix_spec_metadata"),
+    ("metadata", "prepare_tidar_swa_spec_page_table_triton"),
     ("metadata", "normal_decode_set_metadata"),
     ("dsa.metadata", "fused_dsa_decode_metadata"),
     ("dsa.metadata", "fused_dsa_target_verify_metadata"),
@@ -75,6 +77,15 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+
+for _fn in ("build_sm100_tma_gqa_q1_worklist", "sm100_tma_gqa_q1_forward"):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM100_OR_SM103,
+        module="sm100_tma_gqa_q1",
+    )
+del _fn
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",

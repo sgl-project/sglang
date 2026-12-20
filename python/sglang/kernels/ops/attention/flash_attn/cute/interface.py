@@ -273,6 +273,10 @@ torch2cute_dtype_map = {
 # Avoid allocating a torch.cuda.Stream wrapper on every relative-bias call.
 _get_current_stream_raw = torch._C._cuda_getCurrentRawStream
 _shear_bias_workspace: dict[tuple[int, int], torch.Tensor] = {}
+_EMPTY_AUX_DATA = AuxData(None, None)
+_SM100_VARLEN_CACHE: dict[tuple, Callable] = {}
+_SM100_VARLEN_CACHE_MAX = 512
+_DEVICE_SM_COUNT_CACHE: dict[int, int] = {}
 
 
 def clear_shear_bias_workspace() -> None:
@@ -348,6 +352,13 @@ def _resolve_causal_local_window(
     Returns (causal, local, window_size_left, window_size_right).
     """
     if mask_mod is not None:
+        if (
+            not causal
+            and window_size_left is not None
+            and window_size_left >= 0
+            and window_size_right is None
+        ):
+            return False, True, window_size_left, None
         return False, False, window_size_left, window_size_right
     if causal:
         window_size_right = 0
@@ -367,6 +378,40 @@ def _resolve_causal_local_window(
     else:
         local = False
     return causal, local, window_size_left, window_size_right
+
+
+def sm100_fixed_chunk_blocks_per_split(total_mblocks: int, num_sms: int) -> int:
+    """Return SM100 fixed-chunk KV blocks per split from GPU wave saturation."""
+    if total_mblocks * 8 <= num_sms:
+        return 4
+    if total_mblocks * 4 <= num_sms:
+        return 8
+    if total_mblocks * 2 <= num_sms:
+        return 16
+    return 24
+
+
+def sm100_fixed_chunk_max_splits(
+    split_tokens: int,
+    num_head: int,
+    head_dim_v: int,
+    seqlen_k_loaded: int,
+    seqlen_k_per_split: int,
+    out_elem_bytes: int = 2,
+) -> int:
+    """Return SM100 fixed-chunk split upper bound within the workspace budget."""
+    bytes_per_split = max(
+        1,
+        split_tokens * num_head * (head_dim_v * out_elem_bytes + 4) + 256,
+    )
+    max_splits = min(32, max(1, (192 * 1024 * 1024) // bytes_per_split))
+    return min(
+        max_splits,
+        max(
+            1,
+            (seqlen_k_loaded + seqlen_k_per_split - 1) // seqlen_k_per_split,
+        ),
+    )
 
 
 def _group_tile_bias(qhead_per_kvhead_packgqa=1):
@@ -397,6 +442,8 @@ def _flash_attn_fwd(
     intra_wg_overlap: Optional[bool] = None,
     num_threads: int = 384,
     num_splits: int = 1,
+    seqlen_k_per_split: Optional[int] = None,
+    num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     pack_gqa: Optional[bool] = None,
     _arch: Optional[int] = None,
     score_mod: Optional[Callable] = None,
@@ -419,6 +466,9 @@ def _flash_attn_fwd(
     v_sf_vec_size: Optional[int] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     rel_bias_presheared: bool = False,
+    split_workspace: Optional[torch.Tensor] = None,
+    split_worklist: Optional[torch.Tensor] = None,
+    split_partials_out: Optional[list] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -437,6 +487,15 @@ def _flash_attn_fwd(
     fake_mode = is_fake_mode()
     arch = _get_device_arch() if _arch is None else _arch
     arch_forward_host = get_forward_host(arch)
+    if arch_forward_host is not None and (
+        seqlen_k_per_split is not None
+        or num_splits_dynamic_ptr is not None
+        or split_worklist is not None
+    ):
+        raise ValueError(
+            "seqlen_k_per_split, num_splits_dynamic_ptr, and split_worklist "
+            "are not supported on this architecture forward host"
+        )
     requested_num_splits = num_splits
     if (
         not fake_mode
@@ -461,6 +520,11 @@ def _flash_attn_fwd(
                 sfq,
                 sfk,
                 sfv,
+                seqlen_k_per_split,
+                num_splits_dynamic_ptr,
+                split_workspace,
+                split_worklist,
+                split_partials_out,
             )
         )
     ):
@@ -799,7 +863,7 @@ def _flash_attn_fwd(
     requested_use_clc_scheduler = utils._get_use_clc_scheduler_default()
     requested_disable_2cta = utils._get_disable_2cta_default(is_fwd=True)
 
-    current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    current_stream = None
 
     if arch // 10 == 8:
         num_threads = 128
@@ -890,10 +954,16 @@ def _flash_attn_fwd(
         q_stage = 1
 
     m_block_size_effective = q_stage * tile_m
-    seqlen_k_loaded = (
-        max_seqlen_k
-        if not local
-        else max(
+    if not local:
+        seqlen_k_loaded = max_seqlen_k
+    elif (
+        mask_mod is not None
+        and window_size_left is not None
+        and window_size_right is None
+    ):
+        seqlen_k_loaded = max(0, min(max_seqlen_k, window_size_left + 1 + tile_m))
+    else:
+        seqlen_k_loaded = max(
             0,
             min(
                 max_seqlen_k,
@@ -903,12 +973,28 @@ def _flash_attn_fwd(
                 + tile_m,
             ),
         )
-    )
     num_m_blocks = (
         seqlen_q_packgqa + m_block_size_effective - 1
     ) // m_block_size_effective
     total_mblocks = batch_size * num_head_kv * num_m_blocks
     num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
+    if seqlen_k_per_split is not None and seqlen_k_per_split <= 0:
+        raise ValueError(
+            f"seqlen_k_per_split must be positive, got {seqlen_k_per_split}"
+        )
+    if num_splits_dynamic_ptr is not None:
+        if (
+            num_splits_dynamic_ptr.ndim != 1
+            or num_splits_dynamic_ptr.dtype != torch.int32
+            or not num_splits_dynamic_ptr.is_contiguous()
+            or num_splits_dynamic_ptr.device != q.device
+            or num_splits_dynamic_ptr.numel() != batch_size
+        ):
+            raise ValueError(
+                f"num_splits_dynamic_ptr must be a contiguous 1D int32 tensor of length {batch_size} on {q.device}, "
+                f"got shape={tuple(num_splits_dynamic_ptr.shape)} dtype={num_splits_dynamic_ptr.dtype} "
+                f"stride={num_splits_dynamic_ptr.stride()} device={num_splits_dynamic_ptr.device}"
+            )
     arch_forward_plan = None
     if arch_forward_host is not None:
         arch_forward_plan = arch_forward_host.resolve_plan(
@@ -955,15 +1041,92 @@ def _flash_attn_fwd(
         )
         num_splits = arch_forward_plan.num_splits
     elif num_splits < 1:
-        split_selector = num_splits_heuristic
-        if arch // 10 == 9 and max_seqlen_q == 1:
-            split_selector = num_splits_heuristic_sm90_decode
-        num_splits = split_selector(
-            total_mblocks,
-            num_SMs,
-            num_n_blocks,
-            128,
-        )
+        if (
+            seqlen_k_per_split is None
+            and arch // 10 in [10, 11]
+            and page_table is not None
+            and seqused_k is not None
+            and not local
+            and q_stage == 1
+            and qv is None
+            and head_dim == head_dim_v
+            and head_dim != 256
+            and block_sparse_tensors is None
+            and not qk_blockscaled
+            and not v_blockscaled
+            and rel_bias is None
+            and mask_mod is None
+            and seqlen_k_loaded > 4 * tile_n
+            and split_worklist is not None
+        ):
+            # Hardware-derived fixed-chunk dynamic splits engage only for
+            # explicit compact-worklist callers, sizing the chunk width from
+            # GPU wave fill while dual_kv merges both halves in-CTA so
+            # partial_splits equals num_splits.
+            blocks_per_split = sm100_fixed_chunk_blocks_per_split(
+                total_mblocks, num_SMs
+            )
+            seqlen_k_per_split = blocks_per_split * tile_n
+            split_tokens = (
+                total_q if cu_seqlens_q is not None else batch_size * seqlen_q
+            )
+            out_elem_bytes = (
+                out.element_size()
+                if (
+                    arch // 10 in [10, 11]
+                    and not requires_grad
+                    and out.dtype in (torch.bfloat16, torch.float16)
+                )
+                else 4
+            )
+            num_splits = sm100_fixed_chunk_max_splits(
+                split_tokens=split_tokens,
+                num_head=num_head,
+                head_dim_v=head_dim_v,
+                seqlen_k_loaded=seqlen_k_loaded,
+                seqlen_k_per_split=seqlen_k_per_split,
+                out_elem_bytes=out_elem_bytes,
+            )
+        elif seqlen_k_per_split is not None:
+            if arch // 10 in [10, 11] and split_worklist is not None:
+                split_tokens = (
+                    total_q if cu_seqlens_q is not None else batch_size * seqlen_q
+                )
+                out_elem_bytes = (
+                    out.element_size()
+                    if (
+                        not requires_grad
+                        and out.dtype in (torch.bfloat16, torch.float16)
+                    )
+                    else 4
+                )
+                num_splits = sm100_fixed_chunk_max_splits(
+                    split_tokens=split_tokens,
+                    num_head=num_head,
+                    head_dim_v=head_dim_v,
+                    seqlen_k_loaded=seqlen_k_loaded,
+                    seqlen_k_per_split=seqlen_k_per_split,
+                    out_elem_bytes=out_elem_bytes,
+                )
+            else:
+                num_splits = min(
+                    128,
+                    max(
+                        1,
+                        (seqlen_k_loaded + seqlen_k_per_split - 1)
+                        // seqlen_k_per_split,
+                    ),
+                )
+        else:
+            split_selector = num_splits_heuristic
+            if arch // 10 == 9 and max_seqlen_q == 1:
+                split_selector = num_splits_heuristic_sm90_decode
+            num_splits = split_selector(
+                total_mblocks,
+                num_SMs,
+                num_n_blocks,
+                128,
+            )
 
     # SplitKV uses float32 partial output, which doubles the O buffer size
     # in shared memory, causing OOM for diff-headdim (192, 128)
@@ -984,6 +1147,42 @@ def _flash_attn_fwd(
         # The qv kernel has no split-KV variant.
         num_splits = 1
 
+    dual_kv = (
+        arch // 10 in [10, 11]
+        and arch_forward_host is None
+        and q_stage == 1
+        and num_splits > 1
+        and pack_gqa
+        and seqlen_k_per_split is not None
+        and (seqlen_k_per_split // tile_n) % 2 == 0
+        and page_size == tile_n
+        and block_sparse_tensors is None
+        and qv is None
+        and head_dim == head_dim_v
+        and head_dim != 256
+        and not qk_blockscaled
+        and not v_blockscaled
+        and rel_bias is None
+        and mask_mod is None
+        and learnable_sink is None
+        and not local
+    )
+    if dual_kv:
+        q_stage = 2
+
+    skip_empty_split = bool(
+        dual_kv
+        and seqlen_k_per_split is not None
+        and num_splits_dynamic_ptr is not None
+        and not causal
+        and not local
+        and cu_seqlens_q is None
+        and seqused_q is None
+        and cu_seqlens_k is None
+        and seqused_k is not None
+        and block_sparse_tensors is None
+    )
+
     # SM90 and forward-host kernels write FP32 only as split partials;
     # a single split's partial is the output itself.
     fp32_out_one_split = (
@@ -992,6 +1191,12 @@ def _flash_attn_fwd(
         and num_splits == 1
     )
     is_split_kv = num_splits > 1 or fp32_out_one_split
+    partial_splits = num_splits
+    dual_kv_direct_out = bool(
+        skip_empty_split
+        and not fp32_out_one_split
+        and num_splits_dynamic_ptr is not None
+    )
     if fp32_out_one_split:
         out_partial = out.unsqueeze(0)
         lse_partial = (
@@ -1000,17 +1205,58 @@ def _flash_attn_fwd(
             else torch.empty(1, *lse_shape, dtype=torch.float32, device=device)
         )
     elif is_split_kv:
-        out_partial = torch.empty(
-            num_splits,
-            *q_batch_seqlen_shape,
-            num_head,
-            head_dim_v,
-            dtype=torch.float32,
-            device=device,
+        out_partial_dtype = (
+            out.dtype
+            if (
+                arch // 10 in [10, 11]
+                and not requires_grad
+                and (split_worklist is not None or split_partials_out is not None)
+                and out.dtype in (torch.bfloat16, torch.float16)
+            )
+            else torch.float32
         )
-        lse_partial = torch.empty(
-            num_splits, *lse_shape, dtype=torch.float32, device=device
+        out_bytes = (
+            partial_splits
+            * math.prod(q_batch_seqlen_shape)
+            * num_head
+            * head_dim_v
+            * out_partial_dtype.itemsize
         )
+        lse_bytes = partial_splits * math.prod(lse_shape) * 4
+        lse_offset = ((out_bytes + 255) // 256) * 256
+        if (
+            split_workspace is not None
+            and not fake_mode
+            and arch_forward_host is None
+            and split_workspace.dtype == torch.uint8
+            and split_workspace.is_contiguous()
+            and split_workspace.device == device
+            and split_workspace.storage_offset() % 16 == 0
+            and split_workspace.data_ptr() % 16 == 0
+            and lse_offset + lse_bytes <= split_workspace.numel()
+        ):
+            out_partial = (
+                split_workspace[:out_bytes]
+                .view(out_partial_dtype)
+                .view(partial_splits, *q_batch_seqlen_shape, num_head, head_dim_v)
+            )
+            lse_partial = (
+                split_workspace[lse_offset : lse_offset + lse_bytes]
+                .view(torch.float32)
+                .view(partial_splits, *lse_shape)
+            )
+        else:
+            out_partial = torch.empty(
+                partial_splits,
+                *q_batch_seqlen_shape,
+                num_head,
+                head_dim_v,
+                dtype=out_partial_dtype,
+                device=device,
+            )
+            lse_partial = torch.empty(
+                partial_splits, *lse_shape, dtype=torch.float32, device=device
+            )
 
     use_2cta_instrs = (
         arch // 10 in [10, 11]
@@ -1062,6 +1308,30 @@ def _flash_attn_fwd(
     is_dense_noncausal = not is_varlen and not causal and not local
     use_clc_scheduler = (
         requested_use_clc_scheduler and not is_varlen_mha and not is_dense_noncausal
+    )
+    use_compact_worklist = bool(
+        split_worklist is not None
+        and not fake_mode
+        and skip_empty_split
+        and not use_clc_scheduler
+        and not use_2cta_instrs
+        and not use_dedicated_hd256_kernel
+        and batch_size <= 32767
+        and num_head_kv <= 255
+        and num_splits <= 255
+        and split_worklist.dtype == torch.int32
+        and split_worklist.ndim == 1
+        and split_worklist.is_contiguous()
+        and split_worklist.device == device
+        and split_worklist.numel() >= 1 + batch_size * num_head_kv * num_splits
+    )
+    if use_compact_worklist:
+        skip_empty_split = False
+    split_outer = bool(
+        skip_empty_split
+        and not use_clc_scheduler
+        and not use_2cta_instrs
+        and batch_size * num_head_kv <= 65535
     )
 
     if use_block_sparsity:
@@ -1264,6 +1534,10 @@ def _flash_attn_fwd(
                             blocks_to_batch_idx,
                         )
                     ]
+                    if current_stream is None:
+                        current_stream = cute.runtime.make_fake_stream(
+                            use_tvm_ffi_env_stream=True
+                        )
                     _flash_attn_fwd.compile_cache_prepare_shear_bias[
                         compile_key_prepare
                     ] = cute.compile(
@@ -1334,6 +1608,10 @@ def _flash_attn_fwd(
                     blocks_to_batch_idx,
                 )
             ]
+            if current_stream is None:
+                current_stream = cute.runtime.make_fake_stream(
+                    use_tvm_ffi_env_stream=True
+                )
             _flash_attn_fwd.compile_cache_shear_bias[shear_compile_key] = cute.compile(
                 ShearingBias(
                     rel_extent,
@@ -1388,6 +1666,7 @@ def _flash_attn_fwd(
     compile_key = (
         dtype,
         out_torch_dtype,
+        out_partial.dtype if is_split_kv else None,
         head_dim,
         head_dim_v,
         qhead_per_kvhead,
@@ -1448,6 +1727,12 @@ def _flash_attn_fwd(
         sfk.ndim if sfk is not None else None,
         sfv.ndim if sfv is not None else None,
         batch_invariant,
+        seqlen_k_per_split,
+        dual_kv,
+        dual_kv_direct_out,
+        skip_empty_split,
+        split_outer,
+        use_compact_worklist,
         fa_logging.get_fa_log_level(),
         # dtype is the MMA dtype; FP8-KV also varies the Q/O and K/V tensor dtypes.
         q_dtype,
@@ -1581,6 +1866,7 @@ def _flash_attn_fwd(
                 bias_block_size=tile_bias,
                 rel_extent_padded=rel_extent_padded,
                 fp8_kv_dequant=fp8_kv_dequant,
+                seqlen_k_per_split=seqlen_k_per_split,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -1676,6 +1962,11 @@ def _flash_attn_fwd(
                             q_sf_interleaved=q_sf_interleaved,
                             kv_sf_interleaved=kv_sf_interleaved,
                             batch_invariant=batch_invariant,
+                            seqlen_k_per_split=seqlen_k_per_split,
+                            dual_kv=dual_kv,
+                            skip_empty_split=skip_empty_split,
+                            split_outer=split_outer,
+                            use_compact_worklist=use_compact_worklist,
                         )
                     ),
                 )
@@ -1712,6 +2003,8 @@ def _flash_attn_fwd(
                 "forward-host bridge"
             )
         # TODO: check @can_implement
+        if current_stream is None:
+            current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         if qv is not None:
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
                 fa_fwd,
@@ -1766,6 +2059,19 @@ def _flash_attn_fwd(
                 compile_args.append(bias_tensor)  # mBias
             if arch // 10 in [10, 11]:
                 if not use_dedicated_hd256_kernel:
+                    o_final_tensor = (
+                        to_cute_tensor(out) if dual_kv_direct_out else None
+                    )
+                    lse_final_tensor = (
+                        to_cute_tensor(lse, assumed_align=4)
+                        if (dual_kv_direct_out and lse is not None)
+                        else None
+                    )
+                    worklist_tensor = (
+                        to_cute_tensor(split_worklist, assumed_align=4, leading_dim=0)
+                        if use_compact_worklist
+                        else None
+                    )
                     compile_args.extend(
                         [
                             sfq_tensor,  # mSFQ
@@ -1773,6 +2079,9 @@ def _flash_attn_fwd(
                             sfv_tensor,  # mSFV
                             qk_sf_vec_size,
                             v_sf_vec_size,
+                            o_final_tensor,  # mO_final
+                            lse_final_tensor,  # mLSE_final
+                            worklist_tensor,  # mWorklist
                         ]
                     )
             if arch_forward_host is not None:
@@ -1786,9 +2095,13 @@ def _flash_attn_fwd(
             )
 
     if not fake_mode:
-        q_call, k_call, v_call, qv_call = [
-            t.detach() if t is not None else None for t in (q, k, v, qv)
-        ]
+        need_detach = requires_grad or torch.is_grad_enabled()
+        if need_detach:
+            q_call, k_call, v_call, qv_call = [
+                t.detach() if t is not None else None for t in (q, k, v, qv)
+            ]
+        else:
+            q_call, k_call, v_call, qv_call = q, k, v, qv
         if is_fp8 or qk_blockscaled or fp8_kv_dequant:
             # need uint8 workaround until we pin torch >= 2.11.0 where fp8 export
             # is supported. Under qk_blockscaled/v_blockscaled some tensors stay
@@ -1812,13 +2125,14 @@ def _flash_attn_fwd(
             if q_descale is not None or k_descale is not None or v_descale is not None
             else None
         )
+        out_call = out.detach() if need_detach else out
         if qv is not None:
             _flash_attn_fwd.compile_cache[compile_key](
                 q_call,
                 qv_call,
                 k_call,
                 v_call,
-                out.detach(),
+                out_call,
                 lse,
                 softmax_scale,
                 p,
@@ -1834,11 +2148,16 @@ def _flash_attn_fwd(
                 None,  # mValue
             )
         else:
+            aux_data_call = (
+                _EMPTY_AUX_DATA
+                if aux_tensors is None and aux_scalars is None
+                else AuxData(aux_tensors, aux_scalars)
+            )
             call_args = [
                 q_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                out_call if not is_split_kv else out_partial,
                 lse_partial if is_split_kv else lse,
                 softmax_scale,
                 cu_seqlens_q,
@@ -1868,26 +2187,89 @@ def _flash_attn_fwd(
                         if normalized_block_sparse_tensors is not None
                         else None
                     ),
-                    AuxData(aux_tensors, aux_scalars),
+                    aux_data_call,
                 ]
             )
             if arch // 10 in [9, 10, 11] or arch_forward_host is not None:
                 call_args.append(bias)  # mBias
             if arch // 10 in [10, 11]:
                 if not use_dedicated_hd256_kernel:
-                    # qk_sf_vec_size / v_sf_vec_size are Constexpr (baked at
-                    # compile time), so only the SF tensors go on the call.
+                    # qk_sf_vec_size / v_sf_vec_size are Constexpr (baked at compile time).
                     call_args.extend(
                         [
                             sfq_call,  # mSFQ (None unless qk_blockscaled)
                             sfk_call,  # mSFK (None unless qk_blockscaled)
                             sfv_call,  # mSFV (None unless v_blockscaled)
+                            out_call if dual_kv_direct_out else None,  # mO_final
+                            lse if dual_kv_direct_out else None,  # mLSE_final
+                            split_worklist if use_compact_worklist else None,  # mWorklist
                         ]
                     )
             if arch_forward_host is not None:
                 assert arch_forward_plan is not None
                 call_args.extend(arch_forward_host.runtime_arguments(arch_forward_plan))
             compiled_fwd = _flash_attn_fwd.compile_cache[compile_key]
+            if (
+                arch // 10 in (10, 11)
+                and arch_forward_host is None
+                and cu_seqlens_q is not None
+                and seqused_q is None
+                and not is_split_kv
+                and not use_2cta_instrs
+                and not use_dedicated_hd256_kernel
+                and not need_detach
+                and (learnable_sink is None or not learnable_sink.requires_grad)
+                and q is not None
+                and k is not None
+                and q.dtype in (torch.bfloat16, torch.float16)
+                and k.dtype == q.dtype
+                and v.dtype == q.dtype
+                and head_dim <= 128
+                and head_dim_v <= 128
+                and softcap is None
+                and score_mod is None
+                and mask_mod is None
+                and block_sparse_tensors is None
+                and aux_tensors is None
+                and aux_scalars is None
+                and q_descale is None
+                and k_descale is None
+                and v_descale is None
+                and rel_bias is None
+                and sfq is None
+                and sfk is None
+                and sfv is None
+                and gather_kv_indices is None
+                and seqlen_k_per_split is None
+                and num_splits_dynamic_ptr is None
+                and tile_mn is None
+                and len(_SM100_VARLEN_CACHE) < _SM100_VARLEN_CACHE_MAX
+            ):
+                fast_key = (
+                    id(_flash_attn_fwd.compile_cache),
+                    arch,
+                    q.dtype,
+                    out_torch_dtype,
+                    head_dim,
+                    head_dim_v,
+                    qhead_per_kvhead,
+                    causal,
+                    local,
+                    window_size_left is not None,
+                    window_size_right is not None,
+                    lse is not None,
+                    cu_seqlens_k is not None,
+                    seqused_k is not None,
+                    page_table is not None,
+                    paged_kv_non_tma,
+                    q_stage,
+                    pack_gqa,
+                    learnable_sink is not None,
+                    use_clc_scheduler,
+                    batch_invariant,
+                    fa_logging.get_fa_log_level(),
+                )
+                _SM100_VARLEN_CACHE[fast_key] = compiled_fwd
             if (
                 arch_forward_host is not None
                 and cu_seqlens_q is not None
@@ -1931,14 +2313,36 @@ def _flash_attn_fwd(
                 )
             compiled_fwd(*call_args)
     if is_split_kv and not fp32_out_one_split:
-        _flash_attn_fwd_combine(
-            out_partial,
-            lse_partial.transpose(-1, -2),
-            out,
-            lse.transpose(-1, -2) if lse is not None else None,
-            cu_seqlens_q,
-            seqused_q,
+        combine_num_splits_dynamic = (
+            num_splits_dynamic_ptr
+            if (seqlen_k_per_split is not None and num_splits_dynamic_ptr is not None)
+            else None
         )
+        if (
+            split_partials_out is not None
+            and cu_seqlens_q is None
+            and seqused_q is None
+        ):
+            split_partials_out.append(
+                (
+                    out_partial,
+                    lse_partial,
+                    combine_num_splits_dynamic,
+                    dual_kv_direct_out,
+                )
+            )
+        else:
+            _flash_attn_fwd_combine(
+                out_partial,
+                lse_partial.transpose(-1, -2),
+                out,
+                lse.transpose(-1, -2) if lse is not None else None,
+                cu_seqlens_q,
+                seqused_q,
+                num_splits_dynamic_ptr=combine_num_splits_dynamic,
+                max_seqlen_q=max_seqlen_q if cu_seqlens_q is not None else None,
+                skip_single_split=dual_kv_direct_out,
+            )
     if (
         not fake_mode
         and not torch.cuda.is_current_stream_capturing()
@@ -2142,6 +2546,11 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return_lse: bool = False,
         out: Optional[torch.Tensor] = None,
         rel_bias_presheared: bool = False,
+        seqlen_k_per_split: Optional[int] = None,
+        num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
+        split_workspace: Optional[torch.Tensor] = None,
+        split_worklist: Optional[torch.Tensor] = None,
+        split_partials_out: Optional[list] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -2171,6 +2580,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             learnable_sink=learnable_sink,
             softcap=softcap,
             num_splits=num_splits,
+            seqlen_k_per_split=seqlen_k_per_split,
+            num_splits_dynamic_ptr=num_splits_dynamic_ptr,
             pack_gqa=pack_gqa,
             score_mod=score_mod,
             mask_mod=mask_mod,
@@ -2191,6 +2602,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             v_sf_vec_size=v_sf_vec_size,
             rel_bias_prep_cache=rel_bias_prep_cache,
             out=out,
+            split_workspace=split_workspace,
+            split_worklist=split_worklist,
+            split_partials_out=split_partials_out,
         )
         if ctx is not None:
             ctx.save_for_backward(
@@ -2310,6 +2724,11 @@ def flash_attn_varlen_func(
     return_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    seqlen_k_per_split: Optional[int] = None,
+    num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
+    split_workspace: Optional[torch.Tensor] = None,
+    split_worklist: Optional[torch.Tensor] = None,
+    split_partials_out: Optional[list] = None,
 ):
     """
     Tensor arguments:
@@ -2341,6 +2760,12 @@ def flash_attn_varlen_func(
 
     min_seqlen_k: for varlen, specifies the minimum kv sequence length for any batch.
         Used with gather_kv_indices to determine if we need oob masking.
+
+    split_partials_out: optional list for dense queries (`cu_seqlens_q is None` and
+        `seqused_q is None`) under split-KV. When provided, split-KV combine is
+        deferred so `out` is not yet reduced and one tuple
+        `(out_partial, lse_partial, combine_num_splits_dynamic, dual_kv_direct_out)`
+        is appended for the caller to reduce.
     """
     # Default the SF vector size to 32 (the block-scaled granularity) only for
     # MXFP8 (e8m0-scaled) inputs -- other block-scaled dtypes use a different
@@ -2353,8 +2778,260 @@ def flash_attn_varlen_func(
         raise ValueError("out must not require gradients")
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
+    if seqlen_k_per_split is not None and seqlen_k_per_split <= 0:
+        raise ValueError(
+            f"seqlen_k_per_split must be positive, got {seqlen_k_per_split}"
+        )
+    if num_splits_dynamic_ptr is not None and cu_seqlens_q is not None:
+        exp_bs = cu_seqlens_q.shape[0] - 1
+        if (
+            num_splits_dynamic_ptr.ndim != 1
+            or num_splits_dynamic_ptr.dtype != torch.int32
+            or not num_splits_dynamic_ptr.is_contiguous()
+            or num_splits_dynamic_ptr.device != q.device
+            or num_splits_dynamic_ptr.numel() != exp_bs
+        ):
+            raise ValueError(
+                f"num_splits_dynamic_ptr must be a contiguous 1D int32 tensor of length {exp_bs} on {q.device}, "
+                f"got shape={tuple(num_splits_dynamic_ptr.shape)} dtype={num_splits_dynamic_ptr.dtype} "
+                f"stride={num_splits_dynamic_ptr.stride()} device={num_splits_dynamic_ptr.device}"
+            )
     runtime_arch = _get_device_arch()
-    forward_host = None if is_fake_mode() else get_forward_host(runtime_arch)
+    fake_mode = is_fake_mode()
+    forward_host = None if fake_mode else get_forward_host(runtime_arch)
+    if (
+        not fake_mode
+        and not torch.is_grad_enabled()
+        and runtime_arch // 10 in (10, 11)
+        and forward_host is None
+        and q is not None
+        and k is not None
+        and cu_seqlens_q is not None
+        and num_splits <= 1
+        and softcap in (None, 0.0)
+        and qv is None
+        and seqused_q is None
+        and gather_kv_indices is None
+        and score_mod is None
+        and mask_mod is None
+        and block_sparse_tensors is None
+        and aux_tensors is None
+        and aux_scalars is None
+        and q_descale is None
+        and k_descale is None
+        and v_descale is None
+        and rel_bias is None
+        and sfq is None
+        and sfk is None
+        and sfv is None
+        and seqlen_k_per_split is None
+        and num_splits_dynamic_ptr is None
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and v.stride(-1) == 1
+        and q.is_cuda
+        and k.is_cuda
+        and v.is_cuda
+        and not q.requires_grad
+        and not k.requires_grad
+        and not v.requires_grad
+        and cu_seqlens_q.is_cuda
+        and cu_seqlens_q.dtype == torch.int32
+        and cu_seqlens_q.stride(0) == 1
+    ):
+        total_q = q.shape[0]
+        num_head = q.shape[-2]
+        head_dim = q.shape[-1]
+        num_head_kv = v.shape[-2]
+        head_dim_v = v.shape[-1]
+        shapes_ok = (
+            q.ndim == 3
+            and k.ndim == v.ndim
+            and k.device == q.device
+            and v.device == q.device
+            and cu_seqlens_q.ndim == 1
+            and cu_seqlens_q.shape[0] >= 2
+            and cu_seqlens_q.device == q.device
+            and num_head_kv > 0
+            and num_head % num_head_kv == 0
+            and k.shape[-2] == num_head_kv
+            and k.shape[-1] == head_dim
+            and k.shape[:-2] == v.shape[:-2]
+        )
+        if page_table is not None:
+            page_ok = (
+                shapes_ok
+                and v.ndim == 4
+                and page_table.ndim == 2
+                and cu_seqlens_k is None
+                and page_table.is_cuda
+                and page_table.device == q.device
+                and page_table.dtype == torch.int32
+                and page_table.stride(-1) == 1
+                and page_table.shape[0] == cu_seqlens_q.shape[0] - 1
+            )
+            page_size = v.shape[1] if v.ndim == 4 else None
+            seqlen_k = v.shape[0] * page_size if page_size is not None else 0
+        else:
+            page_ok = shapes_ok and v.ndim == 3 and cu_seqlens_k is not None
+            page_size = None
+            seqlen_k = v.shape[-3] if v.ndim >= 3 else 0
+        if (
+            page_ok
+            and split_worklist is None
+            and split_partials_out is None
+            and total_q > 0
+            and seqlen_k > 0
+            and head_dim <= 128
+            and head_dim_v <= 128
+            and (
+                cu_seqlens_k is None
+                or (
+                    cu_seqlens_k.is_cuda
+                    and cu_seqlens_k.device == q.device
+                    and cu_seqlens_k.ndim == 1
+                    and cu_seqlens_k.shape == cu_seqlens_q.shape
+                    and cu_seqlens_k.dtype == torch.int32
+                    and cu_seqlens_k.stride(0) == 1
+                )
+            )
+            and (
+                seqused_k is None
+                or (
+                    seqused_k.is_cuda
+                    and seqused_k.device == q.device
+                    and seqused_k.ndim == 1
+                    and seqused_k.shape[0] == cu_seqlens_q.shape[0] - 1
+                    and seqused_k.dtype == torch.int32
+                    and seqused_k.stride(0) == 1
+                )
+            )
+            and (
+                learnable_sink is None
+                or (
+                    learnable_sink.is_cuda
+                    and not learnable_sink.requires_grad
+                    and learnable_sink.dtype == torch.bfloat16
+                    and learnable_sink.shape == (num_head,)
+                )
+            )
+            and (
+                out is None
+                or (
+                    out.is_cuda
+                    and out.device == v.device
+                    and out.shape == (total_q, num_head, head_dim_v)
+                    and out.dtype in (q.dtype, torch.float32)
+                )
+            )
+        ):
+            out_dtype = q.dtype if out is None else out.dtype
+            qhead_per_kvhead = num_head // num_head_kv
+            eff_pack_gqa = (qhead_per_kvhead > 1) if pack_gqa is None else pack_gqa
+            eff_max_seqlen_q = total_q if max_seqlen_q is None else max_seqlen_q
+            q_stage = 2 if eff_max_seqlen_q * qhead_per_kvhead > 128 else 1
+            res_causal, res_local, win_l, win_r = _resolve_causal_local_window(
+                causal, window_size[0], window_size[1], None
+            )
+            single_split_ok = num_splits == 1
+            if not single_split_ok and q_stage == 2 and not res_local and head_dim == head_dim_v:
+                batch_size_v = cu_seqlens_q.shape[0] - 1
+                num_m_blocks_v = (eff_max_seqlen_q * qhead_per_kvhead + 255) // 256
+                total_mblocks_v = batch_size_v * num_head_kv * num_m_blocks_v
+                eff_max_seqlen_k = seqlen_k if max_seqlen_k is None else max_seqlen_k
+                num_n_blocks_v = (eff_max_seqlen_k + 127) // 128
+                dev_idx = v.device.index
+                sm_count = _DEVICE_SM_COUNT_CACHE.get(dev_idx)
+                if sm_count is None:
+                    sm_count = torch.cuda.get_device_properties(
+                        v.device
+                    ).multi_processor_count
+                    _DEVICE_SM_COUNT_CACHE[dev_idx] = sm_count
+                single_split_ok = (
+                    num_splits_heuristic(total_mblocks_v, sm_count, num_n_blocks_v, 128)
+                    == 1
+                )
+            use_clc = utils._get_use_clc_scheduler_default() and (
+                qhead_per_kvhead != 1
+            )
+            fast_key = (
+                id(_flash_attn_fwd.compile_cache),
+                runtime_arch,
+                q.dtype,
+                out_dtype,
+                head_dim,
+                head_dim_v,
+                qhead_per_kvhead,
+                res_causal,
+                res_local,
+                win_l is not None,
+                win_r is not None,
+                return_lse,
+                cu_seqlens_k is not None,
+                seqused_k is not None,
+                page_table is not None,
+                page_size not in (None, 128),
+                q_stage,
+                eff_pack_gqa,
+                learnable_sink is not None,
+                use_clc,
+                is_batch_invariant(),
+                fa_logging.get_fa_log_level(),
+            )
+            compiled_fwd = (
+                _SM100_VARLEN_CACHE.get(fast_key) if single_split_ok else None
+            )
+            if compiled_fwd is not None:
+                if out is None:
+                    out = torch.empty(
+                        total_q,
+                        num_head,
+                        head_dim_v,
+                        dtype=out_dtype,
+                        device=v.device,
+                    )
+                lse = (
+                    torch.empty(
+                        (num_head, total_q), dtype=torch.float32, device=v.device
+                    )
+                    if return_lse
+                    else None
+                )
+                scale = (
+                    1.0 / math.sqrt(head_dim)
+                    if softmax_scale is None
+                    else softmax_scale
+                )
+                compiled_fwd(
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
+                    scale,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    None,
+                    seqused_k,
+                    page_table,
+                    win_l,
+                    win_r,
+                    learnable_sink,
+                    None,
+                    None,
+                    _EMPTY_AUX_DATA,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                return out, lse
     if (
         forward_host is not None
         and q is not None
@@ -2384,6 +3061,11 @@ def flash_attn_varlen_func(
                 sfq,
                 sfk,
                 sfv,
+                seqlen_k_per_split,
+                num_splits_dynamic_ptr,
+                split_workspace,
+                split_worklist,
+                split_partials_out,
             )
         )
     ):
@@ -2405,6 +3087,37 @@ def flash_attn_varlen_func(
         )
         if fast_result is not None:
             return fast_result
+    needs_autograd = False
+    if torch.is_grad_enabled() and (
+        forward_host is not None
+        or out is not None
+        or split_workspace is not None
+        or split_worklist is not None
+        or split_partials_out is not None
+    ):
+        differentiable_tensors = (
+            q,
+            k,
+            v,
+            qv,
+            learnable_sink,
+            q_descale,
+            k_descale,
+            v_descale,
+            rel_bias,
+            sfq,
+            sfk,
+            sfv,
+            *(aux_tensors or ()),
+        )
+        needs_autograd = any(
+            tensor is not None and tensor.requires_grad
+            for tensor in differentiable_tensors
+        )
+    if needs_autograd and out is not None:
+        raise ValueError("out is only supported for forward-only inference")
+    if needs_autograd and split_workspace is not None:
+        split_workspace = None
     autograd_args = (
         q,
         k,
@@ -2446,30 +3159,14 @@ def flash_attn_varlen_func(
         return_lse,
         out,
         rel_bias_presheared,
+        seqlen_k_per_split,
+        num_splits_dynamic_ptr,
+        split_workspace,
+        split_worklist,
+        split_partials_out,
     )
-    needs_autograd = False
-    if forward_host is not None or out is not None:
-        differentiable_tensors = (
-            q,
-            k,
-            v,
-            qv,
-            learnable_sink,
-            q_descale,
-            k_descale,
-            v_descale,
-            rel_bias,
-            sfq,
-            sfk,
-            sfv,
-            *(aux_tensors or ()),
-        )
-        needs_autograd = torch.is_grad_enabled() and any(
-            tensor is not None and tensor.requires_grad
-            for tensor in differentiable_tensors
-        )
-    if needs_autograd and out is not None:
-        raise ValueError("out is only supported for forward-only inference")
+    if not torch.is_grad_enabled():
+        return FlashAttnVarlenFunc.forward(None, *autograd_args)
     if not needs_autograd and forward_host is not None:
         return FlashAttnVarlenFunc.forward(None, *autograd_args)
     return FlashAttnVarlenFunc.apply(*autograd_args)
@@ -2486,6 +3183,8 @@ def _compile_fwd_combine(
     has_seqused,
     has_lse,
     has_varlen_batch_idx,
+    has_num_splits_dynamic,
+    skip_single_split,
     *,
     use_pdl,
 ):
@@ -2501,6 +3200,7 @@ def _compile_fwd_combine(
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
         use_pdl=use_pdl,
+        skip_single_split=skip_single_split,
     )
     if not fa_combine.can_implement(
         dtype,
@@ -2557,7 +3257,11 @@ def _compile_fwd_combine(
     mSeqused = (
         fake_tensor(Int32, (batch_for_1d,), divisibility=1) if has_seqused else None
     )
-    mNumSplitsDynamic = None  # Not parametrized in compile_key
+    mNumSplitsDynamic = (
+        fake_tensor(Int32, (batch_for_1d,), divisibility=1)
+        if has_num_splits_dynamic
+        else None
+    )
     mVarlenBatchIdx = (
         fake_tensor(Int32, (batch_for_1d,), divisibility=1)
         if has_varlen_batch_idx
@@ -2576,6 +3280,7 @@ def _compile_fwd_combine(
         mNumSplitsDynamic,
         mVarlenBatchIdx,
         mSemaphore,
+        Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -2588,11 +3293,36 @@ def _fwd_combine_compile_key(
     cu_seqlens: Optional[torch.Tensor],
     seqused: Optional[torch.Tensor],
     varlen_batch_idx: Optional[torch.Tensor],
+    num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
+    skip_single_split: bool = False,
 ) -> tuple:
     head_dim = out_partial.shape[-1]
     num_splits = out_partial.shape[0]
     k_block_size = 64 if head_dim <= 64 else 128
-    tile_m = 8 if k_block_size % 128 == 0 else (16 if k_block_size % 64 == 0 else 32)
+    # Each 128-bit gmem copy loads (16 // elem_bytes) elements, so tile_m must
+    # cover all (256 // (k_block_size // copy_elems)) thread rows of sO.
+    copy_elems = 16 // out_partial.element_size()
+    min_tile_m = max(8, 256 // max(1, k_block_size // copy_elems))
+    tile_m = max(
+        min_tile_m,
+        8 if k_block_size % 128 == 0 else (16 if k_block_size % 64 == 0 else 32),
+    )
+    if (
+        k_block_size == 128
+        and cu_seqlens is None
+        and seqused is None
+        and out_partial.dim() == 5
+    ):
+        batch_size = out_partial.shape[1]
+        seqlen_q = out_partial.shape[2]
+        num_head = out_partial.shape[3]
+        q_rows_per_seq = seqlen_q * num_head
+        if q_rows_per_seq >= 16:
+            num_sms = (
+                132 if is_fake_mode() else _get_device_num_sms(out_partial.device)
+            )
+            if batch_size * ((q_rows_per_seq + 15) // 16) >= 2 * num_sms:
+                tile_m = 16
     log_max_splits = max(math.ceil(math.log2(num_splits)), 4)
     if tile_m == 8:
         log_max_splits = max(log_max_splits, 5)
@@ -2607,6 +3337,8 @@ def _fwd_combine_compile_key(
         seqused is not None,
         lse is not None,
         varlen_batch_idx is not None,
+        num_splits_dynamic_ptr is not None,
+        bool(skip_single_split and num_splits_dynamic_ptr is not None),
     )
 
 
@@ -2620,6 +3352,8 @@ def _flash_attn_fwd_combine(
     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     varlen_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    skip_single_split: bool = False,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -2675,6 +3409,8 @@ def _flash_attn_fwd_combine(
         cu_seqlens,
         seqused,
         varlen_batch_idx,
+        num_splits_dynamic_ptr,
+        skip_single_split,
     )
     if compile_key not in _flash_attn_fwd_combine.compile_cache:
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
@@ -2691,6 +3427,7 @@ def _flash_attn_fwd_combine(
             num_splits_dynamic_ptr,
             varlen_batch_idx,
             semaphore_to_reset,
+            int(max_seqlen_q) if max_seqlen_q is not None else 0,
         )
 
 
