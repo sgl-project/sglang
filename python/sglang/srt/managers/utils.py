@@ -309,6 +309,12 @@ class GenerationBatchResult:
                 self.logits_output.next_token_token_ids_logprobs_val = _async_d2h_rows(
                     self.logits_output.next_token_token_ids_logprobs_val
                 )
+            if self.logits_output.input_token_ids_logprobs_val:
+                # One tensor per request (a read at token_indices_to_pool). Left on the
+                # device, the scheduler's .tolist() waits for the next forward.
+                self.logits_output.input_token_ids_logprobs_val = _async_d2h_rows(
+                    self.logits_output.input_token_ids_logprobs_val
+                )
         if return_hidden_states and self.logits_output.hidden_states is not None:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states

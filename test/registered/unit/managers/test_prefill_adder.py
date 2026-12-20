@@ -2,17 +2,19 @@ import itertools
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import torch
 
 import sglang.srt.managers.scheduler_components.prefill_admission as prefill_admission
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
-from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -44,6 +46,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
@@ -733,19 +736,20 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertGreaterEqual(adder.rem_total_tokens, new_tokens)
 
     def test_preemption_refused_evicts_no_one(self):
-        """No running request is evicted for a request of no higher priority,
-        for one the lower-priority requests cannot make room for, or while the
-        unfinished chunked request waits and the pass admits no one."""
+        """Refused preemption must preserve the running batch and its budget."""
         params = [("run1", 0, 50), ("run2", 1, 75), ("run3", 2, 100)]
         for case, low_values_first, new_priority, new_tokens in (
             ("no lower priority", True, 2, 49),
             ("not enough room", True, 1, 110),
             ("chunk waits", False, 1, 49),
+            ("unreplayable victim", False, 1, 49),
         ):
             with self.subTest(case):
-                adder, _ = self._preemption_adder(
+                adder, running = self._preemption_adder(
                     params, low_values_first=low_values_first
                 )
+                if case == "unreplayable victim":
+                    running[0].reprefill_action.return_value = RetractionAction.ABORT
                 if case == "chunk waits":
                     continuation = self.create_mock_req(
                         "chunk", priority=0, max_new_tokens=1
@@ -765,6 +769,43 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
                 self.assertEqual(adder.preempt_list, [])
                 self.assertEqual(adder.memory_budget.total_offset, before)
+
+    def test_preemption_aborts_once_without_requeue_when_grammar_rollback_fails(self):
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        victim = Req(
+            "victim",
+            "",
+            array("q", [1]),
+            SamplingParams(max_new_tokens=9),
+            priority=0,
+            input_embeds=[[0.0]],
+        )
+        victim.grammar = BaseGrammarObject()
+        victim.init_next_round_input()
+        victim.output_ids.append(42)
+        self.assertIs(victim.reprefill_action(), RetractionAction.RESTART_GENERATION)
+
+        batch = ScheduleBatch(reqs=[victim])
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        adder = self.create_adder(
+            running_batch=batch,
+            token_to_kv_pool_allocator=self.create_token_allocator(
+                full_available_size=8, available_size=8
+            ),
+        )
+        retirer = release_only_retirer(tree_cache=self.mock_tree_cache)
+        retirer.send_abort_output = MagicMock()
+        incoming = self.create_mock_req("new", priority=1, max_new_tokens=4)
+        with patch.object(
+            victim.grammar, "rollback", wraps=victim.grammar.rollback
+        ) as rollback:
+            self.assertTrue(adder.preempt_to_schedule(incoming, retirer))
+
+        rollback.assert_called_once_with(1)
+        self.assertIsInstance(victim.to_finish, FINISH_ABORT)
+        retirer.send_abort_output.assert_called_once_with(ANY, victim)
+        self.assertEqual(batch.reqs, [])
+        self.assertEqual(adder.preempt_list, [])
 
     def test_a_request_is_preempted_at_most_once(self):
         """A request preempted earlier in the pass is not preempted again."""

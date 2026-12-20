@@ -55,9 +55,10 @@ from typing import (
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
+    retract_victim,
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocation import retire_window
@@ -1790,10 +1791,7 @@ class PrefillAdder:
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
     def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
-        """
-        Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
-        Returns True if preemption was committed, and the new request can be scheduled.
-        """
+        """Commit preemption only if eligible requests can free enough space."""
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
@@ -1801,16 +1799,14 @@ class PrefillAdder:
         # Iterate running requests to find preemptible requests
         priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
 
-        # NOTE: A request finishes in two phases:
-        #   1) update_finish_state + release_kv_cache  (in process_batch_result)
-        #   2) filter out of batch                (in get_next_batch_to_run / update_running_batch)
-        # Preemption runs between these two phases (inside get_new_batch_prefill),
-        # so running_batch may still contain requests whose KV cache is already freed.
-        # We must skip them here to avoid a double-free on retract.
+        # Finished requests can still be in the batch after their KV was freed.
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list and not r.finished() and r.beam_group is None
+            if r not in self.preempt_list
+            and not r.finished()
+            and r.beam_group is None
+            and r.reprefill_action() is not RetractionAction.ABORT
         )
 
         sorted_valid_running_reqs = sorted(
@@ -1850,6 +1846,7 @@ class PrefillAdder:
         # Preempt running requests. Release allocated resources for immediate usage.
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []
+        refused = []
         release_counter = 0
         for i, running_req in enumerate(self.running_batch.reqs):
             if running_req in preemptible_reqs:
@@ -1857,14 +1854,18 @@ class PrefillAdder:
                     self._get_running_request_total_token_offset(running_req)
                 )
                 release_counter += 1
-                request_retirer.retract(
+                if retract_victim(
                     running_req,
+                    request_retirer=request_retirer,
                     evict_for_req_count=len(self.running_batch.reqs) - release_counter,
-                    offload_kv=True,
-                )
+                ):
+                    self.preempt_list.append(running_req)
+                else:
+                    refused.append(running_req)
             else:
                 keep_indices.append(i)
         self.running_batch.filter_batch(keep_indices=keep_indices)
         self._running_decode_tokens = None
-        self.preempt_list.extend(preemptible_reqs)
+        for victim in refused:
+            request_retirer.abort_retracted(victim, reason=victim.to_finish)
         return True

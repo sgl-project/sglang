@@ -22,6 +22,10 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.plan import (
+    build_dcp_token_transfer_plan,
+    dcp_pack_windows,
+)
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG
 from sglang.srt.disaggregation.common.messages import (
@@ -49,9 +53,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
-    build_dcp_token_transfer_plan,
     contiguous_units,
-    dcp_pack_windows,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -2478,7 +2480,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             packed_source_by_dcp_rank[rank] = None
             return None
 
-        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+        from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         token_item_lens = dst_info.dcp_token_item_lens
         assert token_item_lens is not None
@@ -2608,7 +2610,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         Every posted handle belongs to the caller's failure barrier. Scratch
         remains quarantined after an uncertain post or completion failure.
         """
-        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+        from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         info = self.decode_kv_args_table[peer_name]
         groups = self._slice_src.num_groups
@@ -3827,14 +3829,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def _on_transfer(self, info: TransferInfo) -> None:
         room, agent_name = info.room, info.agent_name
-        if room not in self.transfer_infos:
-            self.transfer_infos[room] = {}
-        self.transfer_infos[room][agent_name] = info
         required_dst_info_num = info.required_dst_info_num
         logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
-        if len(self.transfer_infos[room]) == required_dst_info_num:
+        if (
+            self._record_transfer_info(room, agent_name, info, required_dst_info_num)
+            is not None
+        ):
             logger.debug(f"{room=} is bootstrapped")
-            self._on_transfer_info_ready(room)
 
     def _parse_decode_inbound(
         self, msg: List[bytes]
