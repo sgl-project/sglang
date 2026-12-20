@@ -428,7 +428,7 @@ class Prefill:
         self.quad = ()
         if paired:
             _same_eng = os.getenv("M31_V5_SP_SAME_ENGINES", "0") != "0"
-            _engs = ((2, 4, 6),) * 4 if _same_eng else ((2, 4, 6), (3, 5, 7), (1, 2, 4), (3, 5, 7))
+            _engs = ((2, 4, 6),) * 4 if _same_eng else ((2, 4, 6), (3, 5, 7), (8, 10, 12), (9, 11, 13))
             _mode = sp_lane_mode()
             if _mode >= 4:
                 self.quad = tuple(
