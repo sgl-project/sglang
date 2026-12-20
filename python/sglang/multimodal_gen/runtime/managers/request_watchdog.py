@@ -160,7 +160,7 @@ class ExecutionReporter:
             self._send("step" if is_step else "stage", name)
 
     def watch_dispatch(self, dispatch):
-        from sglang.multimodal_gen.runtime.server_warmup import get_first_generation_req
+        from sglang.multimodal_gen.runtime.warmup.server import get_first_generation_req
 
         @wraps(dispatch)
         def watched(items, *args):
