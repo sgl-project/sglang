@@ -538,7 +538,7 @@ _MULTIMODAL_DYNAMIC_ARG_DIMS: dict[str, int] = {
 def _get_sliding_window_size(
     config: PretrainedConfig, text_config: PretrainedConfig
 ) -> Optional[int]:
-    """Left context RadixAttention needs for an HF sliding window, or None.
+    """The runner's KV window for the Transformers backend, or None.
 
     Hugging Face includes the query token in ``sliding_window`` and applies it
     to every layer when ``layer_types`` is absent; RadixAttention takes the
@@ -548,6 +548,9 @@ def _get_sliding_window_size(
         config, "layer_types", None
     )
     if layer_types is not None and "sliding_attention" not in layer_types:
+        # Llama 4 keeps a chunk of KV without applying a sliding mask.
+        if "chunked_attention" in layer_types:
+            return getattr(text_config, "attention_chunk_size", None)
         return None
     if not getattr(
         text_config,
@@ -560,11 +563,17 @@ def _get_sliding_window_size(
         window = getattr(config, "sliding_window", None)
     if window is None:
         return None
-    max_positions = getattr(text_config, "max_position_embeddings", None)
-    if max_positions is None:
-        max_positions = getattr(config, "max_position_embeddings", None)
-    if max_positions is not None and window >= max_positions:
-        return None
+    # Explicit sliding layers can have their own KV pool, which needs a
+    # positive window even when it spans the whole serving context.
+    if layer_types is None:
+        # ModelConfig accounts for RoPE scaling and --context-length.
+        context_len = getattr(config, "context_len", None)
+        if context_len is None:
+            context_len = getattr(text_config, "max_position_embeddings", None)
+        if context_len is None:
+            context_len = getattr(config, "max_position_embeddings", None)
+        if context_len is not None and window >= context_len:
+            return None
     if window < 2:
         raise ValueError(
             "Transformers sliding_window must be at least 2: RadixAttention "

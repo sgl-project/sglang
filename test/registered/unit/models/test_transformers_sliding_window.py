@@ -10,7 +10,13 @@ import unittest
 from types import SimpleNamespace
 
 import torch.nn as nn
-from transformers import Gemma2Config, MistralConfig, Phi3Config
+from transformers import (
+    Gemma2Config,
+    Llama4TextConfig,
+    MistralConfig,
+    Phi3Config,
+    Qwen2Config,
+)
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.model_window_utils import built_model
@@ -60,18 +66,14 @@ class TestTransformersSlidingWindow(CustomTestCase):
             attention_chunk_size=None,
         )
 
-    def _assert_windows(self, config, expected):
+    def _assert_windows(self, config, expected, *, chunk_size=None):
         model, instances = self._build(config)
         model_config = self._model_config(config)
         self.assertEqual(
             {idx: attn.sliding_window_size for idx, attn in instances.items()},
             expected,
         )
-        window = (
-            None
-            if all(v == -1 for v in expected.values())
-            else next(iter(expected.values()))
-        )
+        window = next((v for v in expected.values() if v > 0), chunk_size)
         self.assertEqual(model.get_attention_sliding_window_size(), window)
         self.assertEqual(resolve_sliding_window_size(model, model_config), window)
         self.assertEqual(
@@ -100,8 +102,37 @@ class TestTransformersSlidingWindow(CustomTestCase):
         config.max_position_embeddings = 131072
         self._assert_windows(config, {0: -1, 1: -1})
 
+    def test_sliding_window_with_extended_context(self):
+        config = MistralConfig(
+            sliding_window=4096, max_position_embeddings=4096, **TINY
+        )
+        # ModelConfig publishes the context length after RoPE scaling here.
+        config.context_len = 8192
+        self._assert_windows(config, {0: 4095, 1: 4095})
+
+    def test_window_covering_a_shorter_serving_context_is_unrestricted(self):
+        config = MistralConfig(sliding_window=4096, **TINY)
+        config.context_len = 2048
+        self._assert_windows(config, {0: -1, 1: -1})
+
+    def test_mixed_layers_keep_the_window_for_the_hybrid_kv_pool(self):
+        config = Qwen2Config(
+            use_sliding_window=True,
+            max_window_layers=1,
+            sliding_window=4096,
+            max_position_embeddings=4096,
+            **TINY,
+        )
+        self._assert_windows(config, {0: -1, 1: 4095})
+
     def test_config_without_a_window_keeps_full_attention(self):
         self._assert_windows(Phi3Config(sliding_window=None, **TINY), {0: -1, 1: -1})
+
+    def test_chunked_attention_keeps_kv_window_without_a_sliding_mask(self):
+        config = Llama4TextConfig(
+            attention_chunk_size=64, no_rope_layer_interval=2, **TINY
+        )
+        self._assert_windows(config, {0: -1, 1: -1}, chunk_size=64)
 
     def test_full_attention_layer_types_ignore_a_stale_window_field(self):
         config = Phi3Config(sliding_window=2047, **TINY)
