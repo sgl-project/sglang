@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import sys
 import tempfile
@@ -1544,6 +1545,13 @@ class NativeOutputValidityTest(unittest.TestCase):
                             **bad_flag,
                         )
 
+            # the patch.dict(sys.modules) blocks above drop a launch_server they
+            # first imported from sys.modules but not from its package, where
+            # patch("...launch_server.dispatch_launch") would look it up; patch
+            # the module the backend's import will get instead
+            launch_module = importlib.import_module(
+                "sglang.multimodal_gen.runtime.launch_server"
+            )
             serve_json = root / "mxfp8_serve.json"
             for configured, flags, expected in (
                 (False, [], False),
@@ -1565,9 +1573,7 @@ class NativeOutputValidityTest(unittest.TestCase):
                     with (
                         patch.object(sys, "argv", ["sglang", *argv]),
                         patch.object(ServerArgs, "__post_init__"),
-                        patch(
-                            "sglang.multimodal_gen.runtime.launch_server.dispatch_launch"
-                        ) as launch_mock,
+                        patch.object(launch_module, "dispatch_launch") as launch_mock,
                     ):
                         motubrain2_backend_run(SimpleNamespace(argv=argv))
                         parsed_sa = launch_mock.call_args.args[0]
