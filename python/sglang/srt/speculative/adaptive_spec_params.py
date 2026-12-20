@@ -175,60 +175,52 @@ class AdaptiveStepSlot:
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
-        self.step_costs = cfg.get("step_costs")
-        if self.step_costs is not None:
-            self._pending_step = None
-            self._pending_count = 0
+        self._profiles = cfg.get("step_profiles")
+        if self._profiles is not None:
             if (
-                not isinstance(self.step_costs, dict)
-                or set(self.step_costs) != {str(s) for s in candidates}
-                or 0 in candidates
-                or any(
-                    type(v) not in (float, int) or not math.isfinite(v) or v <= 0
-                    for v in self.step_costs.values()
-                )
+                0 in candidates
+                or not isinstance(self._profiles, dict)
+                or set(self._profiles) != {str(n) for n in candidates}
             ):
-                raise ValueError(
-                    "step_costs requires one finite positive cost per positive candidate step"
-                )
+                raise ValueError("step_profiles needs one row per positive candidate")
+            for n in candidates:
+                row = self._profiles[str(n)]
+                if (
+                    not isinstance(row, list)
+                    or len(row) != 4
+                    or any(
+                        type(x) not in (int, float) or not math.isfinite(x) for x in row
+                    )
+                    or row[0] <= 0
+                    or not 0 < row[1] < row[2] <= n
+                    or not 0 <= row[3] <= 1
+                ):
+                    raise ValueError("invalid step_profiles row")
+            self._accepted = self._observed = 0
+            self._has_observation = False
 
-    def _select_by_cost(self) -> bool:
-        """Estimate tokens per unit time from the censored acceptance length."""
+    def _select_profile(self) -> bool:
+        """Project observed draft yield between two calibrated workloads."""
         old = self.current_steps
+        _, low, high, footprint = self._profiles[str(old)]
+        observed = self.ema_accept_len
+        mix = min(1.0, max(0.0, (observed - low) / (high - low)))
+        scale = min(1.0, observed / low)
 
-        def accepted(p, steps):
-            return sum(p**i for i in range(1, steps + 1))
+        def expected(n):
+            _, a, b, _ = self._profiles[str(n)]
+            return scale * (a + mix * (b - a))
 
-        # A chain accepts its first i drafts with probability p**i. Invert
-        # E[min(accepted, old)] without treating a full chain as a rejection.
-        lo, hi = 0.0, 1.0
-        for _ in range(12):
-            mid = (lo + hi) / 2
-            if accepted(mid, old) < self.ema_accept_len:
-                lo = mid
-            else:
-                hi = mid
-        p = (lo + hi) / 2
-
-        def rate(steps):
-            # Every verify emits one target token in addition to its drafts.
-            return (1 + accepted(p, steps)) / self.step_costs[str(steps)]
+        def rate(n):
+            return (1 + expected(n)) / self._profiles[str(n)][0]
 
         best = max(self.candidate_steps, key=rate)
-        if rate(best) <= 1.05 * rate(old):
-            self._pending_count = 0
+        # Width costs already include expert traffic. Demand an additional
+        # margin when expanding the active expert set under noisy load.
+        growth = max(0.0, self._profiles[str(best)][3] - footprint)
+        if rate(best) <= rate(old) * (1.015 + 0.08 * growth):
             return False
-        # Isolated bursts of accepted drafts otherwise cause repeated graph
-        # swaps, especially for small batches where the estimate is noisy.
-        if self._pending_step != best:
-            self._pending_step = best
-            self._pending_count = 0
-        self._pending_count += 1
-        if self._pending_count < 3:
-            return False
-        self._pending_count = 0
-        # Preserve the inferred acceptance probability across a width change.
-        self.ema_accept_len = accepted(p, best)
+        self.ema_accept_len = expected(best)
         return self._apply_target_steps(old, best)
 
     def update(self, num_correct_drafts_per_req: list[int]) -> bool:
@@ -240,7 +232,10 @@ class AdaptiveStepSlot:
         if not num_correct_drafts_per_req:
             return False
 
-        if self.current_steps > 0:
+        if self._profiles is not None:
+            self._accepted += sum(num_correct_drafts_per_req)
+            self._observed += len(num_correct_drafts_per_req)
+        elif self.current_steps > 0:
             batch_avg = sum(num_correct_drafts_per_req) / len(
                 num_correct_drafts_per_req
             )
@@ -255,12 +250,18 @@ class AdaptiveStepSlot:
         if (self._batch_count - self.warmup_batches) % self.update_interval != 0:
             return False
 
+        if self._profiles is not None:
+            # Smooth per interval, weighting requests equally within it.
+            value = self._accepted / self._observed
+            self._accepted = self._observed = 0
+            alpha = self.ema_alpha if self._has_observation else 1.0
+            self.ema_accept_len += alpha * (value - self.ema_accept_len)
+            self._has_observation = True
+            return self._select_profile()
         return self._recompute_params()
 
     def _recompute_params(self) -> bool:
         """Recompute steps from EMA. Returns True if params changed."""
-        if self.step_costs is not None:
-            return self._select_by_cost()
         old_steps = self.current_steps
         current_idx = self.candidate_steps.index(old_steps)
         old_idx = current_idx

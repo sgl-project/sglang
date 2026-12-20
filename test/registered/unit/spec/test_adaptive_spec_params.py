@@ -382,43 +382,83 @@ class TestResolveCandidateSteps(CustomTestCase):
         self.assertEqual(steps, [1, 3, 5, 7])
 
 
-class TestCostAwareStepSlot(CustomTestCase):
-    def _make_slot(self, initial_steps, **kwargs):
-        cfg = dict(ema_alpha=1.0, warmup_batches=0, update_interval=1, **kwargs)
-        return AdaptiveStepSlot(initial_steps=initial_steps, cfg=cfg)
-
-    def test_cost_aware_step_selection(self):
-        # Identical acceptance, but the wider MoE verify is more expensive
-        # for the second batch size.
-        fast = self._make_slot(1, candidate_steps=[1, 3], step_costs={"1": 1, "3": 1.4})
-        slow = self._make_slot(1, candidate_steps=[1, 3], step_costs={"1": 1, "3": 2.5})
-        self.assertFalse(fast.update([1, 1]))
-        self.assertFalse(fast.update([0, 0]))
-        for _ in range(2):
-            self.assertFalse(fast.update([1, 1]))
-        self.assertTrue(fast.update([1, 1]))
-        self.assertEqual(fast.current_steps, 3)
-        self.assertAlmostEqual(fast.ema_accept_len, 3, places=2)
-        for _ in range(4):
-            self.assertFalse(slow.update([1, 1]))
-        for _ in range(2):
-            self.assertFalse(fast.update([0, 0]))
-        self.assertTrue(fast.update([0, 0]))
-        self.assertEqual(fast.current_steps, 1)
-
-    def test_cost_margin_avoids_small_switches(self):
-        slot = self._make_slot(
-            1, candidate_steps=[1, 3], step_costs={"1": 1, "3": 1.95}
+class TestStepProfiles(CustomTestCase):
+    def slot(self, profiles):
+        return AdaptiveStepSlot(
+            3,
+            dict(
+                candidate_steps=[1, 3, 7],
+                warmup_batches=0,
+                update_interval=1,
+                ema_alpha=1,
+                step_profiles=profiles,
+            ),
         )
-        for _ in range(4):
-            self.assertFalse(slot.update([1]))
 
-    def test_invalid_step_costs(self):
-        for costs in ([], {}, {"1": 1}, {"1": 1, "3": -1}, {"1": 1, "3": float("nan")}):
-            with self.assertRaisesRegex(ValueError, "step_costs"):
-                self._make_slot(1, candidate_steps=[1, 3], step_costs=costs)
-        with self.assertRaisesRegex(ValueError, "step_costs"):
-            self._make_slot(1, candidate_steps=[0, 1], step_costs={"0": 1, "1": 2})
+    def test_moves_both_directions(self):
+        slot = self.slot(
+            {
+                "1": [9, 0.78, 0.95, 0.1],
+                "3": [11, 1.68, 2.52, 0.2],
+                "7": [15, 2.18, 4.34, 0.35],
+            }
+        )
+        self.assertFalse(slot.update([1, 2, 2]))
+        self.assertTrue(slot.update([3, 3, 3]))
+        self.assertEqual(slot.current_steps, 7)
+        self.assertAlmostEqual(slot.ema_accept_len, 4.34)
+        self.assertTrue(slot.update([2, 2, 2]))
+        self.assertEqual(slot.current_steps, 3)
+        self.assertTrue(slot.update([0, 0]))
+        self.assertEqual(slot.current_steps, 1)
+
+    def test_expansion_margin(self):
+        for footprint, switch in [(0.25, True), (0.9, False)]:
+            slot = self.slot(
+                {
+                    "1": [9, 0.78, 0.95, 0.1],
+                    "3": [11, 1.68, 2.52, 0.2],
+                    "7": [16, 2.18, 4.34, footprint],
+                }
+            )
+            self.assertEqual(slot.update([3, 3]), switch)
+
+    def test_mixed_slots_and_request_weighting(self):
+        cfg = {
+            "1": {"candidate_steps": [3]},
+            "8": {
+                "candidate_steps": [1, 3],
+                "step_profiles": {
+                    "1": [9, 0.78, 0.95, 0.1],
+                    "3": [11, 1.68, 2.52, 0.2],
+                },
+                "warmup_batches": 0,
+                "update_interval": 2,
+            },
+        }
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            json.dump(cfg, f)
+            f.flush()
+            controller = AdaptiveSpeculativeParams(3, f.name)
+        slot = controller._slots[8]
+        self.assertFalse(slot.update([0]))
+        self.assertFalse(slot.update([3, 3, 3]))
+        self.assertEqual(slot.ema_accept_len, 2.25)
+        self.assertIsNone(controller._slots[1]._profiles)
+        self.assertFalse(slot.update([]))
+
+    def test_invalid_profile(self):
+        for row in (
+            [0, 0.7, 0.9, 0.1],
+            [1, 0.8, 0.5, 0.1],
+            [1, 0.8, 1.1, 0.1],
+            [1, 0.8, 0.9, 2],
+            [1, 0.8, float("nan"), 0.1],
+        ):
+            with self.assertRaises(ValueError):
+                self.slot(
+                    {"1": row, "3": [11, 1.68, 2.52, 0.2], "7": [15, 2.18, 4.34, 0.35]}
+                )
 
 
 if __name__ == "__main__":
