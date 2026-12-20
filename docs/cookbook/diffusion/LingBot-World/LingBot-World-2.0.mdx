@@ -6,11 +6,11 @@ metatags:
 tag: REALTIME
 modalities: [video]
 use_cases: [robotics]
+capabilities: [world-model, i2v]
+highlights: ["realtime", "14B causal DiT", "camera control", "interactive KV window"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["realtime", "world model", "14B causal DiT", "camera control", "interactive KV window"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=world-model">World Model</a><span>realtime</span><span>14B causal DiT</span><span>camera control</span><span>interactive KV window</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/LingBot/lingbot-world2.jsx';

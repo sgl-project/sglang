@@ -2,6 +2,7 @@ import base64
 import functools
 import json
 import os
+import sys
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
@@ -101,14 +102,14 @@ class EnvField:
             return value
 
     def _read(self) -> Any:
-        value = os.getenv(self.name)
+        value = os.environ.get(self.name)
 
         # Explicitly set to None
         if self._set_to_none:
             assert value == str(None)
             return None
 
-        if not self.is_set():
+        if value is None or (value == "" and self._empty_is_unset):
             return self._resolve_default()
 
         try:
@@ -127,14 +128,13 @@ class EnvField:
 
     @contextmanager
     def override(self, value: Any):
-        backup_present = self.name in os.environ
         backup_value = os.environ.get(self.name)
         backup_set_to_none = self._set_to_none
         self.set(value)
         try:
             yield
         finally:
-            if backup_present:
+            if backup_value is not None:
                 os.environ[self.name] = backup_value
             else:
                 os.environ.pop(self.name, None)
@@ -302,6 +302,17 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     )
 
 
+def _with_amd_k31(nv_preset: EnvBool) -> Callable[[], bool]:
+    """Also enable this default under the Kimi K3.1 runtime preset on HIP."""
+    return lambda: (
+        nv_preset.get()
+        or (
+            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+            and _default_hip()
+        )
+    )
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -336,6 +347,8 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
+    # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
+    SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
@@ -356,6 +369,12 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Qwen4 on SM120: fold each gated hyper-connection combine into the next
+    # stage's mix for 1..16 rows (decode and speculative verify).
+    SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
+    # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
+    SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+    SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
@@ -408,7 +427,9 @@ class Envs:
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
     DISABLE_OPENAPI_DOC = EnvBool(False)
-    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
+    # Above the idle expiry of common client pools (httpx 5 s, aiohttp 15 s) and load balancers
+    # (AWS ALB 60 s), so the client closes an idle connection first; 75 s is nginx's default.
+    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(75)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
     # too short when many workers cold-start and load tokenizers in parallel.
     SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT = EnvInt(10)
@@ -457,8 +478,11 @@ class Envs:
     # CI and test execution
     # ===================================================================
     SGLANG_IS_IN_CI = EnvBool(False)
+    # Opt-in read-only Hub consumers must fail instead of repairing/downloading.
+    SGLANG_HF_CACHE_READ_ONLY = EnvBool(False)
     SGLANG_IS_IN_CI_AMD = EnvBool(False)
     SGLANG_TEST_MAX_RETRY = EnvInt(None)
+    SGLANG_TEST_OFFLINE_CACHED_MODELS = EnvBool(False)
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)
     # Expand jit_kernel test grids to their full parameter ranges (nightly).
     SGLANG_JIT_KERNEL_RUN_FULL_TESTS = EnvBool(False)
@@ -496,6 +520,8 @@ class Envs:
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
     SGLANG_TEST_RETRACT_NO_PREFILL_BS = EnvInt(2**31)
+    # Probability that the unfinished chunked request is skipped for a pass
+    SGLANG_TEST_FORCE_SKIP_CHUNK_PROB = EnvFloat(0.0)
     # Scheduler: report the mamba state pool full to lazy tracking-slot alloc, so each boundary evicts first
     SGLANG_TEST_MAMBA_LAZY_POOL_FULL = EnvBool(False)
     # KL tests: skip the cache-hit count assertion (e.g. when eviction reduces hits)
@@ -552,6 +578,7 @@ class Envs:
     SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE = EnvInt(64)
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
+    SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
@@ -653,25 +680,14 @@ class Envs:
     # the NCCL ring. Only taken when the group's communicator has a multicast
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
+    # Split unseeded dense top-p requests across the DP-TP group and gather
+    # the results. Deterministic inference keeps the full batch on each rank.
+    SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING = EnvBool(True)
+    # Fewest target logits (bs * verify tokens * vocab) for that split;
+    # on GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.
+    SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
-    # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
-    # greedy accept and its bookkeeping as one kernel.
-    SGLANG_DSPARK_FUSED_ACCEPT_TAIL = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS = EnvInt(1)
-    SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS = EnvInt(0)
-    # Static verify graphs stage the draft KV store; the next draft graph
-    # writes it on a side stream forked at its head, joined at its first KV store.
-    SGLANG_DSPARK_DEFER_CONTEXT_KV = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # DSpark draft graph: its in-graph attention-metadata prep runs on a side stream
-    # and joins at the first draft KV store, overlapping the embedding.
-    SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
     # the FutureMap's slots; the host skips those scatters for folded accepts.
     SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(
@@ -682,17 +698,9 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
-    # DSpark: draw the simulated acceptance length (and the sim bonus seed) before the
-    # draft launch instead of between the draft and the target verify.
-    SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD = EnvBool(False)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # The deferred draft KV store's staging (write locations, positions, state slots,
-    # commit lengths) in one Triton launch instead of four copies and a fill.
-    SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
 
@@ -845,6 +853,12 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # PD prefill under PP: copy each result's sampled ids and EAGLE draft rows to the
+    # host on the copy stream, before the result event. False copies them synchronously
+    # in result processing, which waits for the forward just launched. Only the last
+    # stage gains, with an even pp_size and SGLANG_PP_COMM_OVERLAP off: with an odd
+    # pp_size it sends before it receives, so the copies wait for that forward anyway.
+    SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
@@ -910,6 +924,10 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    # PP PD prefill (Mooncake): use local results when every request's decode is
+    # known before admission to pull the last prefill stage and needs no ring data.
+    # Other micro-batches keep the output ring. Set to 0 as a kill switch.
+    SGLANG_ENABLE_PP_PD_LOCAL_RESULT = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -923,9 +941,15 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # Longest the prefill release waits of one scheduler pass last together. Under
+    # 20 s of SGLANG_HEALTH_CHECK_TIMEOUT: a waiting scheduler answers no probe.
+    SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT = EnvFloat(5.0)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Enable deferred decode pre-allocation and non-blocking admission under
+    # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
+    SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -968,14 +992,21 @@ class Envs:
     # Tool calling and native web search
     # ===================================================================
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
-    # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
-    # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the
-    # request defaults for the built-in GPT-OSS web_search tool.
+    # Native web search, off until an operator selects a provider ("epochal" or
+    # "exa") or sets a vendor key. Vendor credentials keep their upstream name
+    # (not renamed to SGLANG_*) and are secret so they are never exported.
+    SGLANG_WEB_SEARCH_PROVIDER = EnvStr(None)
+    SGLANG_WEB_SEARCH_NUM_RESULTS = EnvInt(10)
+    SGLANG_WEB_SEARCH_MAX_CALLS = EnvInt(8)
+    EPOCHAL_API_KEY = EnvStr(None, secret=True)
     EXA_API_KEY = EnvStr(None, secret=True)
-    SGLANG_EXA_NUM_RESULTS = EnvInt(10)
+    # The Exa knobs tune that provider only; the result count falls back to the
+    # provider-independent SGLANG_WEB_SEARCH_NUM_RESULTS.
+    SGLANG_EXA_NUM_RESULTS = EnvInt(lambda: envs.SGLANG_WEB_SEARCH_NUM_RESULTS.get())
     SGLANG_EXA_SEARCH_TYPE = EnvStr("auto")
     SGLANG_EXA_INCLUDE_HIGHLIGHTS = EnvBool(True)
     SGLANG_TOOL_STRICT_LEVEL = EnvInt(ToolStrictLevel.OFF)
+    SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT = EnvBool(True)
     SGLANG_ENABLE_RESPONSE_TEMPLATE_TURN_GRAMMAR = EnvBool(True)
 
     # ===================================================================
@@ -983,6 +1014,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
+    # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
+    SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -1035,7 +1069,8 @@ class Envs:
     SGLANG_NIXL_KV_PACK_BUFFER_SIZE_MB = EnvInt(64)
     # Queue incoming KV scatters between forwards; disabled by default.
     SGLANG_PLB_SCATTER_DEFER = EnvBool(False)
-    # Decode stream priority relative to background KV scatters.
+    # Decode stream priority relative to background KV scatters; the CUDA graph
+    # capture streams take it too.
     SGLANG_PLB_STREAM_PRIORITY = EnvInt(0)
     # 0: original kernel; >0: persistent CTAs; -1: one CTA per page.
     SGLANG_PLB_SCATTER_CTAS = EnvInt(0)
@@ -1050,6 +1085,12 @@ class Envs:
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
+    # Spread one decode's rooms over all Mooncake transfer queues (#42163).
+    # Off by default: a dead decode then stalls only one transfer worker for
+    # one MC_TRANSFER_TIMEOUT. On: higher transfer throughput, but a single
+    # dead decode stalls every transfer worker on the prefill rank for about
+    # one timeout.
+    SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING = EnvBool(False)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
@@ -1331,8 +1372,9 @@ class Envs:
     # output columns ride along nearly free.
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ = EnvBool(True)
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
-    # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
-    # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
+    # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 GDN in_proj_qkvz and
+    # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
+    # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
@@ -1413,6 +1455,7 @@ class Envs:
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
@@ -1556,6 +1599,8 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Set to 0 to disable the Qwen MoE finalize + shared-expert gate fusion.
+    SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION = EnvBool(True)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
@@ -1597,6 +1642,7 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS = EnvInt(None)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
@@ -1721,6 +1767,11 @@ class Envs:
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
+    # Kernel choices of `--mm-attention-backend auto`, one file per GPU and
+    # software stack; set to an empty string to measure on every start.
+    SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR = EnvStr(
+        lambda: _default_cache_subdir("vision_attention_auto")
+    )
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
@@ -1883,6 +1934,11 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Opt-in: the launcher reads a local checkpoint into the Linux page cache in the
+    # background while the server imports and resolves arguments. Checkpoints over
+    # half the free host memory are skipped, so it helps small models; measured on
+    # Qwen4-35B only.
+    SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1993,7 +2049,7 @@ class Envs:
     # inputs are unchanged, and skip the replay-time input_ids / positions copies that the
     # same-stream pre-planned load_batch already made.
     SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION)
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
@@ -2011,6 +2067,9 @@ class Envs:
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # The compact verify support's full-distribution top-p bound in two split-row
+    # launches (the bound differs from the compiled one by fp32 summation order).
+    SGLANG_OPT_SPEC_FUSED_TOP_P_MASS = EnvBool(False)
     # A sampled verify result (predict, accept_index, num_correct_drafts) is one int32
     # buffer, broadcast to the TP group once.
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
@@ -2058,7 +2117,7 @@ class Envs:
     )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)
     )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
@@ -2077,7 +2136,7 @@ class Envs:
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)
     )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
@@ -2103,6 +2162,16 @@ class Envs:
     # Multimodal processing
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+    # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
+    SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
+    # A request whose videos exceed this many tokens, and whose combined video embedding the
+    # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
+    # declare it. Unset is the chunk size; <= 0 turns it off.
+    SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
+    # Vision patches one encoder call takes when a video is encoded by frame group, in
+    # whole groups. Unset is one call per request and chunk, or four groups per call
+    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
+    SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
@@ -2370,6 +2439,12 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    # SM103a (Blackwell) TMA HC-Mix and Sinkhorn decode kernel.
+    SGLANG_ENABLE_SM103_MHC_MIX = EnvBool(True)
+    # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
+    SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
+    )
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank
@@ -2492,16 +2567,6 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_MID_FOLD = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
-    # DSpark static verify: run the target verify runner's metadata prep through the
-    # metadata glue graph where its backend declares the prep host-free.
-    SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # DSpark static verify: build the target verify metadata on a side stream beside the
-    # draft graph (needs the glue switch above).
-    SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(
@@ -2514,11 +2579,6 @@ class Envs:
     # DSpark static verify: record the post-verify engram history commit in the
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # DSpark static verify: an all-sampled step (no top-k / top-p) replays its
-    # sampling accept and commits as a CUDA graph right after the verify graph.
-    SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
@@ -2714,6 +2774,10 @@ class Envs:
     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
     # one kernel merges them into the global top-k with the unary-logit transform.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
+    # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
+    # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
+    # the projection of the gathered captures; draft context only).
+    SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
@@ -2725,6 +2789,15 @@ class Envs:
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
     # =0 keeps BF16 hipBLASLt.
     SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 = EnvBool(True)
+    # Those FP8 GEMMs at the fixed prefill widths in fp8_prefill_gemm.HIPBLASLT_ROWS on hipBLASLt's row-wise FP8
+    # GEMM (warmed at load); =0, a GPU other than gfx950, or torch < 2.7 keeps aiter's CK a8w8 GEMM. A copy in the
+    # FlyDSL preshuffle layout (SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE) stays on FlyDSL.
+    SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT = EnvBool(True)
+    # The full-width QKV / O projections of a prefill (the gathered Ulysses ones, and a pipeline stage's) and a
+    # pipeline stage's pooler / unpooler on aiter's FlyDSL preshuffle a8w8 GEMM with a launch tuned per weight
+    # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
+    # layout. Same FP8 operands, not the CK kernel's bits.
+    SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
@@ -2757,6 +2830,11 @@ class Envs:
     # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
     # FlyDSL finalize + aiter two-stage all-reduce).
     SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)
+    # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
+    # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
+    SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
+    # Target-verify rows counted before the re-placement on the verify load.
+    SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
@@ -2904,6 +2982,7 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    SGLANG_REQUIRED_PLUGINS = EnvTuple(())
     # Keep the legacy exact "1" check in sync with the simulator bootstrap.
     SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
@@ -2948,6 +3027,20 @@ class Envs:
     # the request until the sink takes it, as in the Python server; "drop"
     # drops the line (counted in sglang:request_log_dropped_lines_total).
     SGLANG_RUST_REQUEST_LOG_FULL_BUFFER = EnvStr("wait")
+    # Opt-in family-consistent admission at the Rust frontend's MM queue: a
+    # high-water mark in (0, 1), as a fraction of the queue's capacity. From
+    # that depth up, the queue takes only requests whose media it admitted in
+    # the last minute (a video's sibling prompts), so its top slots go to media
+    # already in progress. New media turned away there gets a 429, counted as
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue
+    # answers 503 by default. 0 keeps per-request admission.
+    SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
+    # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
+    # stage queue shares (8192 by default).
+    SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
+    # Rust frontend: report a full MM queue (including exhausted MM offload
+    # permits) as load shedding, without changing admission or other stages.
+    SGLANG_MM_QUEUE_FULL_SHED = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon
@@ -2973,11 +3066,12 @@ def _registered_fields() -> Iterator[EnvField]:
 
 
 def exportable_env_vars() -> dict[str, str]:
-    return {
-        field.name: _exportable_value(os.environ[field.name])
-        for field in sorted(_registered_fields(), key=lambda field: field.name)
+    names = (
+        field.name
+        for field in _registered_fields()
         if not field.secret and field.name in os.environ
-    }
+    )
+    return {name: _exportable_value(os.environ[name]) for name in sorted(names)}
 
 
 def validate_env_values() -> None:
@@ -3035,6 +3129,23 @@ class _DeprecatedEnv:
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    name: _DeprecatedEnv(
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
+    )
+    for name in (
+        "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
+        "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS",
+        "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS",
+        "SGLANG_DSPARK_DEFER_CONTEXT_KV",
+        "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
+        "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
+        "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
+        "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
+        "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
+        "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
+    )
+} | {
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."
@@ -3154,3 +3265,31 @@ _handle_deprecated_envs()
 # module free of non-stdlib side effects.
 if envs.SGLANG_CUDA_COREDUMP.get():
     import sglang.srt.debug_utils.cuda_coredump  # noqa: F401, E402  # isort: skip
+
+
+def disable_thp_if_requested() -> None:
+    """prctl(PR_SET_THP_DISABLE) when SGLANG_DISABLE_THP is set; no torch import.
+
+    Runs at import time, below. sglang/__init__.py imports this module first,
+    so the call happens in the launcher before it starts any process, and
+    PR_SET_THP_DISABLE is inherited across fork and exec: the DP controller,
+    schedulers and detokenizer all get THP off too. Setting it only in the
+    scheduler left the launcher and the DP controller with khugepaged-collapsed
+    huge pages, and on GB300 a node whose processes hold them reads pinned host
+    memory several times slower from every GPU, which stalls host-memory-heavy
+    paths such as HiSparse decode.
+    """
+    if sys.platform != "linux" or not envs.SGLANG_DISABLE_THP.get():
+        return
+    import ctypes
+
+    PR_SET_THP_DISABLE = 41
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        args = [ctypes.c_ulong(value) for value in (PR_SET_THP_DISABLE, 1, 0, 0, 0)]
+        libc.prctl(*args)
+    except (OSError, AttributeError):
+        pass
+
+
+disable_thp_if_requested()

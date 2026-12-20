@@ -50,7 +50,12 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     return SchedulerBatchResultProcessor(
         is_generation=True,
         model_config=SimpleNamespace(
-            think_end_ids=None, self_opened_think_start_ids=None
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            self_opened_think_start_ids=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         token_to_kv_pool_allocator=Mock(),
         tree_cache=tree_cache,
@@ -420,6 +425,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
     def test_decode_abort_releases_cache_without_committing_token(self):
         processor = _make_processor(self)
         req = _DecodeReq()
+        req.rid = "decode-abort"
         req.output_ids = [7]
         req.return_sampling_mask = True
         req.multimodal_inputs = None

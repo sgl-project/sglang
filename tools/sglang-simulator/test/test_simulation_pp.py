@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from sglang_simulator.compat import serving_benchmark_module_name
 from sglang_simulator.simulation.sglang.forward_timing import (
     SIM_PP_TIMING_KEY,
     ForwardTiming,
@@ -38,7 +39,7 @@ from sglang_simulator.time_predictor.replay import ReplayTimePredictor
 
 ASSETS = Path(__file__).parent / "assets"
 SGLANG_ROOT = Path(__file__).parents[3]
-BENCH_SERVING = SGLANG_ROOT / "benchmark" / "simulator" / "bench_serving.py"
+SERVER_TRAFFIC_ADAPTER = SGLANG_ROOT / "benchmark" / "simulator" / "server_traffic.py"
 EXAMPLES = Path(__file__).parent.parent / "examples"
 ADMIN_API_KEY = "sk-admin-for-pp-test"
 
@@ -654,6 +655,8 @@ class _PPServingRunner:
         self.port = get_free_port()
         self.output_dir = tmp_path / "output"
         env = os.environ.copy()
+        cpus = sorted(os.sched_getaffinity(0))
+        env.setdefault("SGLANG_CPU_OMP_THREADS_BIND", f"{cpus[0]}|{cpus[-1]}")
         env.update(
             CUDA_VISIBLE_DEVICES="",
             SGLANG_USE_CPU_ENGINE="1",
@@ -700,9 +703,9 @@ class _PPServingRunner:
 
     def benchmark(self, output_file: Path) -> dict:
         client = (
-            ["-m", "sglang.benchmark.serving"]
+            ["-m", serving_benchmark_module_name()]
             if self.mode == "blocking"
-            else [str(BENCH_SERVING), "--simulator-mode=offline"]
+            else [str(SERVER_TRAFFIC_ADAPTER), "--simulator-mode=offline"]
         )
         cmd = [
             sys.executable,

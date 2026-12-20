@@ -84,11 +84,7 @@ def _build_backend(mamba_cache):
         patch(f"{_KDA}.get_spec", return_value=spec),
         patch(f"{_KDA}.is_cuda", return_value=True),
         patch(f"{_KDA}.build_verify_intermediate_state_indices"),
-        patch(
-            "sglang.srt.layers.attention.linear.kernels.kda_flashinfer."
-            "FlashInferKDAKernel",
-            _FlashInferKDAKernel,
-        ),
+        patch(f"{_KDA}.FlashInferKDAKernel", _FlashInferKDAKernel),
     ):
         return KDAAttnBackend(SimpleNamespace(device="cpu"))
 
