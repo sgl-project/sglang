@@ -1,6 +1,7 @@
 import dataclasses
 import pickle
 import unittest
+import weakref
 from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -923,6 +924,21 @@ class TestOutputStreamerSamplingMasks(unittest.TestCase):
                 self.assertEqual(
                     masks[0].to_lists(support_logprobs=False), ([[4]], [-2.0])
                 )
+
+    def test_retained_ids_do_not_pin_released_logprobs(self):
+        """A consumer may keep just the token IDs across the next emission."""
+        rows = SamplingMaskRows()
+        rows.append(np.array([5, 3], np.int32), np.array([-0.5], np.float32))
+        chunk = rows.take()
+        ids = chunk.token_ids
+        logprob_buffer = weakref.ref(chunk.logprobs.base)
+        del chunk
+
+        rows.append(np.array([4], np.int32), np.array([-2.0], np.float32))
+        following = rows.take()
+
+        self.assertEqual(ids.tolist(), [5, 3])
+        self.assertIs(following.logprobs.base, logprob_buffer())
 
     def test_clients_receive_the_sampler_rows_unchanged(self):
         """Across decode steps, stream emissions and either IPC codec, each request gets
