@@ -26,10 +26,12 @@ from sglang.srt.function_call.muse_glimmer_format import (
     COMMENTARY_RECIPIENT,
     EOM,
     EOT,
+    FUNCTION_CALLS_OPEN,
     MAX_CHANNEL_MARKER,
     MESSAGE,
     REASONING_RECIPIENT,
     RECIPIENT_RE,
+    ROLE_RECIPIENTS,
     START,
     could_start_header,
     has_atem_markers,
@@ -2602,12 +2604,8 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
             previous_content=previous_content,
             force_nonempty_content=force_nonempty_content,
         )
-        self._recipient: Optional[str] = None
-        self._in_body = False
-        self._at_stream_start = True
         self._pending_reasoning = ""
         self._tool_call_parser_active = tool_call_parser_active
-        self._saw_reasoning_block = False
         # With constrained output the visible content is the constrained answer
         # alone, so `to=commentary` updates are returned as reasoning instead.
         self._reasoning_recipients = (
@@ -2616,8 +2614,31 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
             else (REASONING_RECIPIENT,)
         )
 
+        self._reset_channels()
+
+    def _reset_channels(self) -> None:
+        self._recipient: Optional[str] = None
+        self._in_body = False
+        self._at_stream_start = True
+        self._saw_reasoning_block = False
+        if MESSAGE in self.previous_content:
+            # Resume the channel opened in the prompt without emitting its text.
+            self._buffer = self.previous_content
+            self._consume(flush=True)
+            self._buffer = ""
+            self._saw_reasoning_block = False
+            self._in_reasoning = self._recipient in self._reasoning_recipients
+
     def _sink(self, recipient: Optional[str]) -> str:
         return "reasoning" if recipient in self._reasoning_recipients else "normal"
+
+    def _append_content(self, parts: List[str], text: str) -> None:
+        # Commentary can precede another thought. Retire the fallback on real
+        # content, since the tool parser strips even an empty channel's framing.
+        if self._force_nonempty_content and text:
+            self._force_nonempty_content = False
+            self._accumulated_reasoning = ""
+        parts.append(text)
 
     def _consume(self, flush: bool, preserve_channels: bool = False) -> Tuple[str, str]:
         """Drain self._buffer into (reasoning, normal).
@@ -2631,6 +2652,10 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         extracted and never framed.
         """
         reasoning_parts: List[str] = []
+        if self._pending_reasoning:
+            reasoning_parts.append(self._pending_reasoning)
+            self._pending_reasoning = ""
+        closed_parts = 0
         normal_parts: List[str] = []
 
         while self._buffer:
@@ -2646,7 +2671,7 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                         self._at_stream_start = False
                         continue
                     if ws:
-                        normal_parts.append(self._buffer[:ws])
+                        self._append_content(normal_parts, self._buffer[:ws])
                         self._buffer = self._buffer[ws:]
                     if len(head) < len(START):
                         break
@@ -2654,7 +2679,7 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                 idx = self._buffer.find(MESSAGE)
                 if idx == -1:
                     if flush:
-                        normal_parts.append(self._buffer)
+                        self._append_content(normal_parts, self._buffer)
                         self._buffer = ""
                     break
                 self._at_stream_start = False
@@ -2667,6 +2692,16 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                     if self._saw_reasoning_block:
                         reasoning_parts.append("\n")
                     self._saw_reasoning_block = True
+                elif (
+                    flush
+                    and self._tool_call_parser_active
+                    and self._recipient not in ROLE_RECIPIENTS
+                    and FUNCTION_CALLS_OPEN.startswith(self._buffer)
+                ):
+                    # A length cap before the ATEM opener completes bypasses
+                    # the tool parser. Do not expose the unfinished call as text.
+                    self._buffer = ""
+                    break
                 elif self._recipient not in ("user", "commentary") or preserve_channels:
                     # Keep the header so the function-call detector sees it.
                     normal_parts.append(header + MESSAGE)
@@ -2684,14 +2719,18 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                 self._in_body = False
                 if self._sink(self._recipient) == "reasoning":
                     reasoning_parts.append(body)
+                    # A resumed block had no header in this generation.
+                    if body:
+                        self._saw_reasoning_block = True
                 else:
-                    normal_parts.append(body)
+                    self._append_content(normal_parts, body)
                     if (
                         self._recipient not in ("user", "commentary")
                         or preserve_channels
                     ):
                         normal_parts.append(end_tok)
                 self._recipient = None
+                closed_parts = len(reasoning_parts)
                 continue
 
             # Hold back only a genuine marker prefix.
@@ -2709,9 +2748,15 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                 break
             if self._sink(self._recipient) == "reasoning":
                 reasoning_parts.append(body)
+                self._saw_reasoning_block = True
             else:
-                normal_parts.append(body)
+                self._append_content(normal_parts, body)
 
+        if not flush and not self.stream_reasoning:
+            # A delta can close a thought and already start another message.
+            # Hold back only the reasoning after the last terminator.
+            self._pending_reasoning = "".join(reasoning_parts[closed_parts:])
+            del reasoning_parts[closed_parts:]
         return "".join(reasoning_parts), "".join(normal_parts)
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
@@ -2719,11 +2764,8 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         raw = self._buffer
         reasoning, normal = self._consume(flush=True)
         if self._tool_call_parser_active and has_atem_markers(normal):
+            self._reset_channels()
             self._buffer = raw
-            self._recipient = None
-            self._in_body = False
-            self._at_stream_start = True
-            self._saw_reasoning_block = False
             reasoning, normal = self._consume(flush=True, preserve_channels=True)
         return self._maybe_apply_force_nonempty_content(
             StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
@@ -2734,27 +2776,14 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         reasoning, normal = self._consume(
             flush=False, preserve_channels=self._tool_call_parser_active
         )
-        if not self.stream_reasoning:
-            self._pending_reasoning += reasoning
-            reasoning = ""
-            if not self._in_body and self._pending_reasoning:
-                reasoning, self._pending_reasoning = self._pending_reasoning, ""
         if self._force_nonempty_content:
-            # Kept so finish() can promote it to content if the turn produces
-            # none. Dropped on real content, NOT when the channel closes --
-            # <|eom|> lands in the same chunk as the last reasoning text.
             self._accumulated_reasoning += reasoning
-            if normal:
-                self._accumulated_reasoning = ""
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
 
     def finish(self) -> StreamingParseResult:
         reasoning, normal = self._consume(
             flush=True, preserve_channels=self._tool_call_parser_active
         )
-        if self._pending_reasoning:
-            reasoning = self._pending_reasoning + reasoning
-            self._pending_reasoning = ""
         if self._force_nonempty_content:
             promoted = self._accumulated_reasoning + reasoning
             self._accumulated_reasoning = ""

@@ -803,6 +803,26 @@ class TestQwen4ReasoningParser(CustomTestCase):
 
 
 class TestReasoningParser(CustomTestCase):
+    def test_muse_buffered_thought_precedes_answer(self):
+        parser = ReasoningParser("muse", stream_reasoning=False)
+        self.assertEqual(parser.parse_stream_chunk(" to=self<|message|>Pl"), ("", ""))
+        self.assertEqual(
+            parser.parse_stream_chunk(
+                "an<|eom|><|start|>assistant to=user<|message|>Sun"
+            ),
+            ("Plan", "Sun"),
+        )
+        self.assertEqual(parser.parse_stream_chunk("ny"), ("", "ny"))
+        self.assertEqual(parser.parse_stream_end(), ("", ""))
+
+    def test_muse_only_buffers_the_unfinished_thought(self):
+        parser = ReasoningParser("muse", stream_reasoning=False)
+        first = " to=self<|message|>First<|eom|>"
+        next_thought = "<|start|>assistant to=self<|message|>Sec"
+        self.assertEqual(parser.parse_stream_chunk(first + next_thought), ("First", ""))
+        self.assertEqual(parser.parse_stream_chunk("ond"), ("", ""))
+        self.assertEqual(parser.parse_stream_end(), ("\nSecond", ""))
+
     def test_parse_non_stream(self):
         """Test non-streaming parsing."""
         parser = ReasoningParser("qwen3")
@@ -1314,6 +1334,33 @@ class TestReasoningParserAdvanced(CustomTestCase):
         )
         parser = ReasoningParser("qwen3", request=request)
         self.assertTrue(parser.detector.continue_final_message)
+
+    def test_muse_force_nonempty_after_commentary(self):
+        request = SimpleNamespace(chat_template_kwargs={"force_nonempty_content": True})
+        for stream_reasoning in (True, False):
+            with self.subTest(stream_reasoning=stream_reasoning):
+                parser = ReasoningParser(
+                    "muse", stream_reasoning=stream_reasoning, request=request
+                )
+                parts = [
+                    parser.parse_stream_chunk(
+                        " to=commentary<|message|>Working.<|eom|>"
+                    ),
+                    parser.parse_stream_chunk(
+                        "<|start|>assistant to=self<|message|>plan"
+                    ),
+                    parser.parse_stream_end(),
+                ]
+                self.assertEqual("".join(c or "" for _, c in parts), "Working.")
+                self.assertEqual("".join(r or "" for r, _ in parts), "plan")
+
+    def test_muse_empty_commentary_preserves_fallback_with_tools(self):
+        request = SimpleNamespace(chat_template_kwargs={"force_nonempty_content": True})
+        parser = ReasoningParser("muse", request=request, tool_call_parser_active=True)
+        parser.parse_stream_chunk(" to=commentary<|message|><|eom|>")
+        parser.parse_stream_chunk("<|start|>assistant to=self<|message|>plan")
+        _, content = parser.parse_stream_end()
+        self.assertEqual(content, "plan")
 
     def test_force_nonempty_content_via_chat_template_kwargs(self):
         """Test that force_nonempty_content is passed via chat_template_kwargs."""

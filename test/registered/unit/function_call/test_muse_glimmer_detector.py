@@ -9,7 +9,7 @@ must never become a real tool call.
 
 import json
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest, Function, Tool
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -346,6 +346,26 @@ class TestMuseGlimmerDetector(CustomTestCase):
             self.assertEqual(s_calls, want_calls, f"chunk_size={chunk_size}")
             self.assertIn("Let me check.", s_content)
 
+    def test_pipeline_cut_before_tool_opener(self):
+        # Until the ATEM opener arrives, serving skips the tool parser.
+        head = (
+            " to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+        )
+        for prefix in ("", "<", "<atem:function_calls"):
+            with self.subTest(prefix=prefix):
+                _, text = ReasoningParser(
+                    "muse", tool_call_parser_active=True
+                ).parse_non_stream(head + prefix)
+                self.assertEqual(text, "Checking.")
+                self.assertEqual(self.pipeline_stream(head + prefix, 3), ("", text, []))
+
+        quoted = " to=user<|message|><atem:function"
+        _, text = ReasoningParser(
+            "muse", tool_call_parser_active=True
+        ).parse_non_stream(quoted)
+        self.assertEqual(text, "<atem:function")
+
     def test_pipeline_plain_answer_stays_clean_without_tool_parse(self):
         """Serving skips the tool detector when ``has_tool_call()`` is false, so
         a turn with no ATEM block must come out of the reasoning parser already
@@ -371,6 +391,49 @@ class TestMuseGlimmerDetector(CustomTestCase):
         _, streamed = rp.parse_stream_chunk("Just plain text.")
         _, flushed = rp.parse_stream_end()
         self.assertEqual((streamed or "") + (flushed or ""), "Just plain text.")
+
+    def test_continued_reasoning_stays_out_of_the_answer(self):
+        request = ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "assistant", "content": " to=self<|message|>Plan:"}],
+            continue_final_message=True,
+        )
+        suffix = " add them.<|eom|><|start|>assistant"
+        tail = suffix + " to=user<|message|>4"
+        parser = ReasoningParser("muse", request=request)
+        self.assertEqual(parser.parse_non_stream(tail), (" add them.", "4"))
+
+        parser = ReasoningParser("muse", request=request)
+        parts = [parser.parse_stream_chunk(c) for c in tail]
+        parts.append(parser.parse_stream_end())
+        self.assertEqual("".join(r for r, _ in parts), " add them.")
+        self.assertEqual("".join(c for _, c in parts), "4")
+
+        # A buffered tool call triggers a second pass with channels preserved.
+        raw = suffix + " to=get_weather<|message|>" + atem("get_weather", city="Paris")
+        reasoning, remainder = ReasoningParser(
+            "muse", request=request, tool_call_parser_active=True
+        ).parse_non_stream(raw)
+        self.assertEqual(reasoning, " add them.")
+        self.assertEqual(
+            self.parse(remainder), ("", [("get_weather", {"city": "Paris"})])
+        )
+
+    def test_continued_reasoning_separator(self):
+        request = ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "assistant", "content": " to=self<|message|>Plan:"}],
+            continue_final_message=True,
+        )
+        for first, expected in (("first", "first\nsecond"), ("", "second")):
+            tail = first + "<|eom|><|start|>assistant to=self<|message|>second"
+            parser = ReasoningParser("muse", request=request)
+            self.assertEqual(parser.parse_non_stream(tail), (expected, ""))
+
+            parser = ReasoningParser("muse", request=request)
+            parts = [parser.parse_stream_chunk(c) for c in tail]
+            parts.append(parser.parse_stream_end())
+            self.assertEqual("".join(r for r, _ in parts), expected)
 
     def test_interleaved_reasoning_blocks_join_with_newline(self):
         """A turn may reason, call a tool, then reason again; the reference
