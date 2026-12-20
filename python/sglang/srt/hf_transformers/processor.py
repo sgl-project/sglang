@@ -25,6 +25,7 @@ from transformers import (
 )
 from transformers.utils import cached_file
 
+from sglang.srt.configs.jina_ocr import JinaOCRConfig, is_jina_ocr_config
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
 
@@ -40,6 +41,7 @@ from .common import (
     resolve_runai_obj_uri,
 )
 from .mistral_utils import (
+    is_bare_tekken_checkpoint,
     is_mistral_common_tokenizer,
     is_mistral_model,
     load_mistral_config,
@@ -282,6 +284,44 @@ def _get_minimax_m31_processor(model_path, config, revision):
     )
 
 
+def _get_glm5_next_processor(
+    *,
+    model_name: str,
+    tokenizer: PreTrainedTokenizerBase,
+    args: tuple,
+    kwargs: dict,
+    trust_remote_code: bool,
+    revision: Optional[str],
+    image_processor_backend: str,
+):
+    """Build a GLM-5.3-Flash processor around a tokenizer loaded from another path.
+
+    A tokenizer-only override has no processor config, so the media components
+    come from ``model_name`` and the media token IDs come from ``tokenizer``.
+    """
+    from transformers import AutoVideoProcessor, Glm5NextProcessor
+
+    media_kwargs = dict(kwargs, trust_remote_code=trust_remote_code, revision=revision)
+    if tokenizer.chat_template is None:
+        processor_config, _ = Glm5NextProcessor.get_processor_dict(
+            model_name, **media_kwargs
+        )
+        tokenizer.chat_template = processor_config.get("chat_template")
+    image_kwargs = dict(media_kwargs)
+    if image_processor_backend != "auto":
+        image_kwargs["backend"] = image_processor_backend
+    return Glm5NextProcessor(
+        tokenizer=tokenizer,
+        image_processor=AutoImageProcessor.from_pretrained(
+            model_name, *args, **image_kwargs
+        ),
+        video_processor=AutoVideoProcessor.from_pretrained(
+            model_name, *args, **media_kwargs
+        ),
+        chat_template=tokenizer.chat_template,
+    )
+
+
 def get_processor(
     tokenizer_name: str,
     *args,
@@ -381,7 +421,9 @@ def _get_processor(
         )
     is_ocr2 = _is_deepseek_ocr2_model(config)
     if _is_deepseek_ocr_model(config) or is_ocr2:
-        config.model_type = "deepseek-ocr"
+        config.model_type = (
+            JinaOCRConfig.model_type if is_jina_ocr_config(config) else "deepseek-ocr"
+        )
         config.update({"architectures": ["DeepseekOCRForCausalLM"]})
         if is_ocr2:
             _override_v_head_dim_if_zero(config)
@@ -472,6 +514,24 @@ def _get_processor(
             )
         else:
             raise
+    except OSError:
+        # Bare-tekken Mistral3 repos (e.g. Mistral-Small-3.2) ship no HF processor files.
+        if config.model_type != "mistral3" or not is_bare_tekken_checkpoint(
+            tokenizer_name, revision
+        ):
+            raise
+        logger.info(
+            "No HF processor files for bare-tekken %s; building PixtralProcessor "
+            "from config.json",
+            tokenizer_name,
+        )
+        processor = wrap_as_pixtral(
+            get_tokenizer(
+                tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
+            ),
+            config,
+            spatial_merge_size=config.spatial_merge_size,
+        )
 
     processor = _apply_image_processor_backend(
         processor,
@@ -530,6 +590,23 @@ def _get_processor(
     patch_mistral_common_tokenizer(tokenizer)
     _fix_special_tokens_pattern(tokenizer)
     _fix_added_tokens_encoding(tokenizer)
+
+    if (
+        config.model_type == "glm5_next"
+        and model_name is not None
+        and model_name != tokenizer_name
+        and isinstance(processor, PreTrainedTokenizerBase)
+    ):
+        processor = _get_glm5_next_processor(
+            model_name=model_name,
+            tokenizer=tokenizer,
+            args=args,
+            kwargs=kwargs,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+            image_processor_backend=image_processor_backend,
+        )
+
     attach_additional_stop_token_ids(tokenizer)
     return processor
 
