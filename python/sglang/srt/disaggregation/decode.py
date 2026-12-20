@@ -246,6 +246,19 @@ def _bootstrap_addr(req: Req) -> str:
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
 
 
+def _next_rebootstrap_room(req: Req) -> int:
+    # Every decode rank must derive the same room without a collective. Chain
+    # from the previous room since one request can be retracted repeatedly.
+    digest = hashlib.blake2b(
+        f"{req.bootstrap_room}:{req.rid}".encode(),
+        digest_size=8,
+        person=b"pd-rebootstrap",
+    ).digest()
+    # Pick a positive signed int64, skipping the room we just retired.
+    room = 1 + int.from_bytes(digest, "little") % ((1 << 63) - 2)
+    return room + 1 if room >= req.bootstrap_room else room
+
+
 def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     """Start a decode-radix request that owns its whole KV row at the root."""
     req.prefix_len = 0
@@ -1333,6 +1346,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.retraction_mb_id = None
             move([req], self.retracted_queue)
         else:
+            if (
+                is_rebootstrap
+                and req.bootstrap_room is not None
+                and not _is_fake_transfer(req)
+            ):
+                # Early allocation sends metadata before the recompute POST.
+                # Prefill drops metadata for the previous, already closed room.
+                req.bootstrap_room = _next_rebootstrap_room(req)
             decode_req = self._create_receiver_and_enqueue(
                 req, is_rebootstrap=is_rebootstrap
             )

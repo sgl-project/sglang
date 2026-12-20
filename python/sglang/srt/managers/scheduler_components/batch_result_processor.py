@@ -31,7 +31,11 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_MATCHED_TOKEN,
+    InitialReasoningState,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
@@ -191,6 +195,86 @@ def _rows_to_lists(rows: List[Union[torch.Tensor, list]]) -> List[list]:
         lists.append(flat[start : start + row.numel()])
         start += row.numel()
     return lists
+
+
+def update_req_reasoning_tokens(
+    req: Req,
+    next_token_id: Union[int, List[int]],
+    model_config: Any,
+) -> None:
+    """Advance ``req``'s reasoning boundary and token count from committed tokens."""
+    # shortcut: single-block reasoning prefix tracking (matches reasoning_tokens and ReasonerGrammarBackend); upgrade to multi-span tracking if interleaved mid-answer thinking needs stop exemption.
+    if req._is_reasoning_over:
+        return
+
+    state = req.initial_reasoning_state
+    if state == InitialReasoningState.CLOSED:
+        req.mark_reasoning_over(0)
+        return
+
+    think_end_ids = model_config.think_end_ids
+    if req._think_end_matcher is None:
+        request_think_end_ids = get_request_reasoning_end_token_ids(
+            req.sampling_params.custom_params,
+            allowed_sequences=getattr(
+                model_config, "request_selectable_think_end_id_sequences", None
+            ),
+        )
+        if request_think_end_ids is not None:
+            think_end_ids = request_think_end_ids
+        if not think_end_ids:
+            # Fail open when no reasoning terminator can be matched so user
+            # stop strings are never permanently disabled until max_tokens.
+            req.mark_reasoning_over(0)
+            return
+
+    lookahead_id = model_config.think_end_lookahead_id
+    implicit_end_ids = None
+    if (
+        req._think_implicit_end_matchers is None
+        and model_config.think_implicit_end_ids
+        and req.sampling_params.ignore_stop_in_reasoning
+        and (req.sampling_params.stop_strs or req.sampling_params.stop_regex_strs)
+    ):
+        implicit_end_ids = model_config.think_implicit_end_ids
+
+    if state == InitialReasoningState.SELF_OPENED:
+        think_start_ids = (
+            model_config.think_start_ids or model_config.self_opened_think_start_ids
+        )
+        if not think_start_ids:
+            req.mark_reasoning_over(0)
+            return
+        req.update_self_opened_reasoning_tokens(
+            next_token_id,
+            think_start_ids,
+            think_end_ids,
+            think_end_lookahead_id=lookahead_id,
+            think_implicit_end_ids=implicit_end_ids,
+        )
+        return
+
+    if state == InitialReasoningState.OPEN or req.require_reasoning:
+        req.update_reasoning_tokens(
+            next_token_id,
+            think_end_ids,
+            think_end_lookahead_id=lookahead_id,
+            think_implicit_end_ids=implicit_end_ids,
+        )
+        return
+
+    think_start_ids = model_config.self_opened_think_start_ids
+    if think_start_ids:
+        req.update_self_opened_reasoning_tokens(
+            next_token_id,
+            think_start_ids,
+            think_end_ids,
+            think_end_lookahead_id=lookahead_id,
+            think_implicit_end_ids=implicit_end_ids,
+        )
+        return
+
+    req.mark_reasoning_over(0)
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -1948,6 +2032,18 @@ class SchedulerBatchResultProcessor:
         """Commit the PD prefill worker's sampled token to a decode request."""
         req.output_ids.append(token_id)
         self._maybe_update_reasoning_tokens(req, token_id)
+        # PREBUILT can replay this handoff after retraction without sampling again.
+        if req.grammar is not None:
+            try:
+                req.grammar.accept_token(token_id)
+            except ValueError as e:
+                # The PREBUILT result handles completion and KV release together.
+                req.request_finish(
+                    FINISH_ABORT(
+                        f"Grammar accept_token failed for req {req.rid} with token {token_id}: {e}",
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                )
         if req.return_logprob:
             # Prefill omits token-ids scores; reserve a row for the streaming offset.
             self.logprob_result_processor.append_output_token_logprobs(
@@ -1967,30 +2063,7 @@ class SchedulerBatchResultProcessor:
         req: Req,
         next_token_id: Union[int, List[int]],
     ):
-        if not req.require_reasoning:
-            think_start_ids = self.model_config.self_opened_think_start_ids
-            if think_start_ids:
-                req.update_self_opened_reasoning_tokens(
-                    next_token_id, think_start_ids, self.model_config.think_end_ids
-                )
-            return
-        think_end_ids = self.model_config.think_end_ids
-        if req._think_end_matcher is None:
-            request_think_end_ids = get_request_reasoning_end_token_ids(
-                req.sampling_params.custom_params,
-                allowed_sequences=getattr(
-                    self.model_config,
-                    "request_selectable_think_end_id_sequences",
-                    None,
-                ),
-            )
-            if request_think_end_ids is not None:
-                think_end_ids = request_think_end_ids
-            if not think_end_ids:
-                return
-        req.update_reasoning_tokens(
-            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
-        )
+        update_req_reasoning_tokens(req, next_token_id, self.model_config)
 
     def _mamba_prefix_cache_update(
         self,

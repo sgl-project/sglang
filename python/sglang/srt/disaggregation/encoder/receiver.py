@@ -2732,6 +2732,7 @@ class MMReceiverBase(ABC):
             input_embeds=recv_req.input_embeds,
             custom_logit_processor=recv_req.custom_logit_processor,
             require_reasoning=recv_req.require_reasoning,
+            initial_reasoning_state=recv_req.initial_reasoning_state,
             return_hidden_states=recv_req.return_hidden_states,
             return_routed_experts=recv_req.return_routed_experts,
             routed_experts_start_len=recv_req.routed_experts_start_len,
