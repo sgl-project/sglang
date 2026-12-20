@@ -1850,6 +1850,29 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         finally:
             release.set()
 
+    def test_ordered_decode_waits_for_enqueue_before_returning(self):
+        c = self._staging()
+        c.runtime.order_submissions = True
+        release = Event()
+
+        def stage(layer, submitted):
+            submitted.set_result(None)
+            release.wait(timeout=5)
+            return writeback
+
+        writeback = Mock()
+        c.runtime.stage.side_effect = stage
+        try:
+            c._start_stage(7)
+            self.assertFalse(c.submission_pending)
+            self.assertFalse(c._future.done())
+            c.runtime.install.assert_not_called()
+        finally:
+            release.set()
+        c._future.result(timeout=2)
+        self.assertTrue(c.poll())
+        c.runtime.install.assert_called_once_with(7, writeback)
+
     def test_submission_failure_prevents_dispatch(self):
         c = self._staging()
         c.runtime.order_submissions = True

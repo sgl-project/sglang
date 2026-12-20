@@ -328,7 +328,7 @@ class AsyncEplbCoordinator:
         return self._pending_submission is not None
 
     def wait_for_submission(self) -> None:
-        """Order a conflicting dispatch after local P2P enqueue, not completion."""
+        """Wait for local HCCL enqueue before a conflicting dispatch."""
         submitted, staged = self._pending_submission, self._future
         assert submitted is not None and staged is not None
         self._pending_submission = None
@@ -344,7 +344,7 @@ class AsyncEplbCoordinator:
             if submitted not in done:
                 raise TimeoutError("EPLB did not submit the layer transfers")
         except Exception as error:
-            self._fatal("EPLB could not order P2P before dispatch", error)
+            self._fatal("EPLB could not enqueue transfers before dispatch", error)
         finally:
             self.submission_wait_seconds += time.perf_counter() - start
 

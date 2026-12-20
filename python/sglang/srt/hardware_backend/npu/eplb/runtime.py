@@ -208,11 +208,10 @@ class NpuEplbRuntime:
             if pack_small_fields
             else None
         )
-        # Ordered decode waits for submission. Keep it on the P2P path, as
-        # well as packed fields whose staging views are not dense rows.
+        # Ordered decode fences enqueue for either transport. Packed staging
+        # views and per-expert transfer metrics still require the P2P updater.
         self.use_all_to_all = (
-            not order_submissions
-            and not self.log_metrics
+            not self.log_metrics
             and self._packed_fields is None
             and _use_layer_batches(world_size, ranks_per_node)
         )
