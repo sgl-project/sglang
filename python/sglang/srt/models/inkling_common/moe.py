@@ -922,10 +922,34 @@ class InklingMoE(nn.Module):
         # trtllm_routed runner (unquantized ckpts only — a quantized ckpt's excluded
         # bf16 layers resolve to the triton runner, which needs standard topk).
         # moe_tp_forward and MoE-LoRA also need standard topk (LoRA packs internally).
-        self.gate.emit_packed_topk = not lora_compatible_layout_enabled() and (
-            not isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
-            or bf16_routed_uses_stock_fused_moe(self.quant_config)
+        from sglang.srt.eplb.expert_location_dispatch import (
+            ExpertLocationDispatchInfo,
         )
+
+        self.expert_location_dispatch_info = ExpertLocationDispatchInfo.init_new(
+            layer_id=layer_id
+        )
+        eplb_active = (
+            self.expert_location_dispatch_info is not None
+            or get_exec().moe.enable_eplb
+            or get_exec().moe.init_expert_location != "trivial"
+        )
+        self.gate.emit_packed_topk = (
+            not eplb_active
+            and not lora_compatible_layout_enabled()
+            and (
+                not isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
+                or bf16_routed_uses_stock_fused_moe(self.quant_config)
+            )
+        )
+
+    def get_moe_weights(self) -> list[torch.Tensor]:
+        local = self.n_routed_experts // self.moe_ep_size
+        return [
+            t
+            for _, t in self.experts.named_parameters()
+            if t.ndim >= 1 and t.shape[0] == local
+        ]
 
     def _forward_routed(
         self,
@@ -974,6 +998,36 @@ class InklingMoE(nn.Module):
                 packed_topk_ids=packed_topk_ids, router_logits=router_logits
             )
         else:
+            from sglang.srt.eplb.expert_distribution import (
+                get_global_expert_distribution_recorder,
+            )
+            from sglang.srt.eplb.expert_location_dispatch import (
+                topk_ids_logical_to_physical,
+                topk_ids_logical_to_physical_and_record,
+            )
+
+            recorder = get_global_expert_distribution_recorder()
+            with recorder.with_current_layer(self.layer_id):
+                load_buf = (
+                    recorder.get_current_layer_load_buffer()
+                    if hasattr(recorder, "get_current_layer_load_buffer")
+                    else None
+                )
+                mapped = None
+                if load_buf is not None:
+                    mapped = topk_ids_logical_to_physical_and_record(
+                        topk_ids,
+                        self.expert_location_dispatch_info,
+                        load_buf,
+                        None,
+                    )
+                if mapped is not None:
+                    topk_ids = mapped
+                else:
+                    topk_ids = topk_ids_logical_to_physical(
+                        topk_ids, self.expert_location_dispatch_info
+                    )
+                    recorder.on_select_experts(topk_ids)
             topk_output = StandardTopKOutput(
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,

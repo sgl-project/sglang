@@ -458,7 +458,8 @@ class ExpertLocationMetadata:
         inverse = self.logical_to_all_physical_map
         inverse[layers_d, logical_d, 0] = slots_d.to(inverse.dtype)
         dispatch = self.logical_to_rank_dispatch_physical_map
-        dispatch[layers_d, logical_d] = slots_d.to(dispatch.dtype)
+        if dispatch is not None:
+            dispatch[layers_d, logical_d] = slots_d.to(dispatch.dtype)
         self._refresh_mega_gate_maps()
 
     def _refresh_mega_gate_maps(self) -> None:

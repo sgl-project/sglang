@@ -5,8 +5,6 @@ token counts in CTA shared memory and flushes each non-zero bin once per CTA
 to global memory, reducing global atomic contention on standalone routing paths.
 """
 
-from __future__ import annotations
-
 from functools import cache
 from typing import Optional
 

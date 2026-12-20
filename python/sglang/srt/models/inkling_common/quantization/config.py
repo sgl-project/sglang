@@ -98,6 +98,8 @@ class InklingQuantizationConfigBase:
 
     @staticmethod
     def is_nvfp4(config: dict[str, Any]) -> bool:
+        if "modelopt_quant_config" not in config:
+            return False
         weight_quant_cfg = config["modelopt_quant_config"]["quant_cfg"][
             "*weight_quantizer"
         ]

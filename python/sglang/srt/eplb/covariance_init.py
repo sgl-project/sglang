@@ -49,6 +49,7 @@ _NUM_RESTARTS = 4
 
 _GATE_PREFIXES = (
     "model.layers.",
+    "model.llm.layers.",
     "layers.",
     "language_model.model.layers.",
     "language_model.layers.",

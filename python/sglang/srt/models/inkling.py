@@ -1011,6 +1011,30 @@ class InklingForConditionalGeneration(nn.Module):
             if build_multimodal and self.config.vision_config.decoder_dmodel is not None
             else None
         )
+        from sglang.srt.utils import LazyValue
+
+        self._routed_experts_weights_of_layer = LazyValue(
+            lambda: {
+                layer_id: layer.mlp.get_moe_weights()
+                for layer_id, layer in enumerate(self.llm.layers)
+                if isinstance(layer.mlp, InklingMoE)
+            }
+        )
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self._routed_experts_weights_of_layer.value
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        tc = getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=tc.num_hidden_layers,
+            num_logical_experts=tc.n_routed_experts,
+            num_groups=None,
+        )
 
     @property
     def model(self) -> nn.Module:
@@ -1276,6 +1300,16 @@ class InklingForConditionalGeneration(nn.Module):
             return loaded_weight
         local = self.text_config.n_routed_experts // module.moe_ep_size
         start = module.moe_ep_rank * local
+        from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+        meta = get_global_expert_location_metadata()
+        if meta is not None:
+            layer_id = getattr(module, "layer_id", None)
+            if layer_id is not None and layer_id < meta.num_layers:
+                indices = meta.physical_to_logical_map_cpu[
+                    layer_id, start : start + local
+                ].to(device=loaded_weight.device, dtype=torch.long)
+                return loaded_weight.index_select(0, indices).contiguous()
         return loaded_weight.narrow(0, start, local).contiguous()
 
     def _load_fused_moe_param(

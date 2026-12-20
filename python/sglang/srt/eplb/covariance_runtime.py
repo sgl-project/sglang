@@ -202,22 +202,18 @@ def _signature(metadata, weights, world, transfer="auto", routed_layers=None):
     """Reject inconsistent layouts or incompatible split sizes before P2P."""
     capacity = metadata.num_local_physical_experts
     rows = metadata.physical_to_logical_map_cpu
-    if (
-        world != metadata.ep_size
-        or metadata.logical_to_rank_dispatch_physical_map is None
-        or any(
-            not torch.equal(row.unique(), torch.arange(metadata.num_logical_experts))
-            for row in rows
-        )
+    if world != metadata.ep_size or any(
+        not torch.equal(row.unique(), torch.arange(metadata.num_logical_experts))
+        for row in rows
     ):
-        raise ValueError("Expected all logical experts with static dispatch")
+        raise ValueError("Expected all logical experts in physical_to_logical_map")
     digest = hashlib.blake2b(rows.numpy().tobytes(), digest_size=8)
     if transfer != "default":
         # Peers must agree on the protocol and the raw order of dense scales.
         digest.update(transfer.encode())
     # Global layer IDs can include dense layers between routed layers.
     if routed_layers is None:
-        routed_layers = range(len(rows))
+        routed_layers = sorted(weights)
     if set(weights) != set(routed_layers):
         raise ValueError("Routed layer IDs do not match the model configuration")
     for layer in routed_layers:
@@ -423,17 +419,23 @@ class CovarianceRuntime:
             if not routed_layers:
                 raise ValueError("Cov-EPLB requires at least one routed layer")
         elif not (
-            model_config.hf_config.model_type == "deepseek_v41"
-            and moe.moe_a2a_backend in ("megamoe", "deepep")
+            model_config.hf_config.model_type in ("deepseek_v41", "inkling_mm_model")
+            and moe.moe_a2a_backend in ("megamoe", "deepep", "none")
             and parallel.attn_dp_size in (1, parallel.tp_size)
         ):
             raise ValueError(
-                "Cov-EPLB requires DeepEP v2 prefill or DeepSeek V4.1 "
-                "with MegaMoE or DeepEP and DP=1 or TP=DP"
+                "Cov-EPLB requires DeepEP v2 prefill, DeepSeek V4.1, or Inkling "
+                "with MegaMoE/DeepEP/none and DP=1 or TP=DP"
             )
         if not (
             moe.eplb_rebalance_num_iterations > 0
-            and moe.ep_dispatch_algorithm == "static"
+            and (
+                moe.ep_dispatch_algorithm == "static"
+                or (
+                    moe.moe_a2a_backend == "none"
+                    and moe.ep_dispatch_algorithm == "dynamic"
+                )
+            )
             and moe.expert_distribution_recorder_mode == "stat"
             and moe.expert_distribution_recorder_buffer_size > 0
             and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
