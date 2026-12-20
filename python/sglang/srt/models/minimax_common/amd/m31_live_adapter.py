@@ -130,7 +130,7 @@ def try_prepare(attn, x, pos, batch):
     if (
         os.getenv("M31_V23_FUSED_QKV_INSERT", "1") != "0"
         and isinstance(x, AkrQkvInput)
-        and 1 <= n <= 288
+        and 1 <= n <= 1152
         and x.codes.shape[0] >= 16
         and x.codes.is_contiguous() and x.scales.is_contiguous()
         and proj.weight.shape == (2560, 6144)
