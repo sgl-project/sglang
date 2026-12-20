@@ -16,7 +16,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import argparse
+import builtins
 import ctypes
+import multiprocessing
 import os
 import random
 import socket
@@ -54,6 +56,50 @@ PAGE = 4  # tokens per page
 PAGE_BYTES = 4096
 STATE_BYTES = 8192
 RESERVED = 4096
+_KILLED_AT_WRITE = 77
+
+
+class _DyingFile:
+    """A writable file whose process dies at the write that ends the countdown."""
+
+    def __init__(self, f, countdown: list[int]):
+        self._f, self._countdown = f, countdown
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._f.close()
+
+    def write(self, data):
+        self._countdown[0] -= 1
+        if self._countdown[0] == 0:
+            os._exit(_KILLED_AT_WRITE)
+        return self._f.write(data)
+
+    def flush(self):
+        self._f.flush()
+
+    def fileno(self):
+        return self._f.fileno()
+
+
+def _claim_dying_at_write(registry: str, nth: int) -> None:
+    """Claim a slot in a process that dies at its nth file write."""
+    countdown = [nth]
+    real_fdopen, real_open = os.fdopen, builtins.open
+
+    def dying_open(file, mode="r", *args, **kwargs):
+        f = real_open(file, mode, *args, **kwargs)
+        return _DyingFile(f=f, countdown=countdown) if "w" in mode else f
+
+    os.fdopen = lambda *args, **kwargs: _DyingFile(
+        f=real_fdopen(*args, **kwargs), countdown=countdown
+    )
+    builtins.open = dying_open
+    ident = f"{socket.gethostname()} pid={os.getpid()} tp=0/1"
+    claim_slot(registry=registry, sharers=1, ident=ident)
+    os._exit(0)
 
 
 class LocalTransport(VictimTransport):
@@ -406,7 +452,8 @@ class TestVictimL3Storage(unittest.TestCase):
 
     def test_an_exited_holder_slot_is_taken_over_once(self):
         """A killed server leaves its claims behind. On restart,
-        exactly one rank takes over a claim whose holder on this host has exited;
+        exactly one rank takes over a claim whose holder on this host has exited,
+        or an empty claim, which names no holder;
         a live holder or a holder on another host keeps its slot."""
         child = subprocess.Popen([sys.executable, "-c", "pass"])
         child.wait()
@@ -415,6 +462,8 @@ class TestVictimL3Storage(unittest.TestCase):
         me = f"{host} pid={os.getpid()} tp=0/1"
         cases = (
             ("exited", dead, False, True),
+            ("empty", "", False, True),
+            ("empty, being taken over", "", True, False),
             ("being taken over", dead, True, False),
             ("live", me, False, False),
             ("other host", f"x{host} pid={child.pid} tp=0/1", False, False),
@@ -425,13 +474,49 @@ class TestVictimL3Storage(unittest.TestCase):
                 with open(path, "w") as f:
                     f.write(holder)
                 if marker:
-                    open(f"{path}.takeover-{child.pid}", "w").close()
+                    key = child.pid if holder else f"empty-{os.stat(path).st_ino}"
+                    open(f"{path}.takeover-{key}", "w").close()
                 if taken:
                     self.assertEqual(claim_slot(registry=d, sharers=1, ident=me), 0)
                     with open(path) as f:
                         self.assertEqual(f.read(), me)
                 with self.assertRaises(RuntimeError):
                     claim_slot(registry=d, sharers=1, ident=me)
+
+    def test_a_rank_killed_at_any_write_leaves_no_ownerless_claim(self):
+        """A rank killed at any write while claiming a free slot,
+        or while taking over an exited holder's slot,
+        leaves the claim absent or naming a holder, never empty;
+        after a kill during a free-slot claim, a restarted rank gets the slot."""
+        exited = subprocess.Popen([sys.executable, "-c", "pass"])
+        exited.wait()
+        host = socket.gethostname()
+        me = f"{host} pid={os.getpid()} tp=0/1"
+        for holder in ("", f"{host} pid={exited.pid} tp=0/1"):
+            for nth in range(1, 9):
+                with (
+                    self.subTest(holder=holder, nth=nth),
+                    tempfile.TemporaryDirectory() as d,
+                ):
+                    path = os.path.join(d, "claim-0000")
+                    if holder:
+                        with open(path, "w") as f:
+                            f.write(holder)
+                    child = multiprocessing.get_context("fork").Process(
+                        target=_claim_dying_at_write, kwargs={"registry": d, "nth": nth}
+                    )
+                    child.start()
+                    child.join(timeout=30)
+                    self.assertIn(child.exitcode, (0, _KILLED_AT_WRITE))
+                    if os.path.exists(path):
+                        with open(path) as f:
+                            self.assertNotEqual(f.read(), "")
+                    if not holder:
+                        self.assertEqual(claim_slot(registry=d, sharers=1, ident=me), 0)
+                # Every write has been a kill point once the claim completes.
+                if child.exitcode == 0:
+                    break
+            self.assertGreater(nth, 1)
 
     def test_arena_never_hands_out_a_block_twice(self):
         """Random alloc / release with one segment down: live blocks never overlap,

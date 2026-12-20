@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import os
 import socket
+import tempfile
 
 import msgspec
 
@@ -54,13 +55,27 @@ def _claim_path(registry: str, slot: int) -> str:
     return os.path.join(registry, f"claim-{slot:04d}")
 
 
-def _create_claim(path: str, ident: str) -> bool:
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        return False
+def _write_owner_file(path: str, ident: str) -> str:
+    fd, tmp = tempfile.mkstemp(
+        dir=os.path.dirname(path), prefix=f"{os.path.basename(path)}.tmp."
+    )
     with os.fdopen(fd, "w") as f:
         f.write(ident)
+        f.flush()
+        os.fsync(f.fileno())
+    return tmp
+
+
+def _create_claim(path: str, ident: str) -> bool:
+    # A claim is published with its owner already written,
+    # so a rank that dies while claiming never leaves an ownerless claim.
+    tmp = _write_owner_file(path=path, ident=ident)
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        return False
+    finally:
+        os.unlink(tmp)
     return True
 
 
@@ -89,19 +104,35 @@ def _dead_local_holder_pid(ident: str) -> int:
     return 0
 
 
+def _stale_holder(path: str) -> str:
+    # The takeover marker's key for a claim no live process holds, else "".
+    try:
+        with open(path) as f:
+            holder = f.read()
+            inode = os.fstat(f.fileno()).st_ino
+    except OSError:
+        return ""
+    if not holder:
+        # An empty claim (a rank of an earlier version died mid-claim) names no holder;
+        # its inode keys the marker, so each empty file is taken over once.
+        return f"empty-{inode}"
+    dead = _dead_local_holder_pid(holder)
+    return str(dead) if dead else ""
+
+
 def _take_over_claim(path: str, ident: str) -> bool:
-    dead = _dead_local_holder_pid(_read_claim(path))
+    stale = _stale_holder(path)
     # The exclusive marker lets only one restarted rank take over each exited holder.
-    if not dead or not _create_claim(path=f"{path}.takeover-{dead}", ident=ident):
+    if not stale or not _create_claim(path=f"{path}.takeover-{stale}", ident=ident):
         return False
-    with open(path, "w") as f:
-        f.write(ident)
+    os.replace(_write_owner_file(path=path, ident=ident), path)
     return True
 
 
 def claim_slot(registry: str, sharers: int, ident: str) -> int:
-    """Claim the lowest free slot with an exclusive file create;
-    with none free, take over one held by an exited process on this host.
+    """Claim the lowest free slot by linking in a claim file that names its owner;
+    with none free, take over an empty claim
+    or one held by an exited process on this host.
     Every rank that shares the lenders holds one slot,
     counting prefill workers x PP stages x TP ranks,
     and slot i owns the i-th 1/sharers of each lender."""
