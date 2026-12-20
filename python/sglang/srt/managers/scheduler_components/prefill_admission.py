@@ -12,7 +12,6 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
-    get_exec,
     get_schedule,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
@@ -68,7 +67,7 @@ from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingReques
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
 
 if TYPE_CHECKING:
@@ -550,15 +549,6 @@ class PrefillAdder:
         if retracted_stain:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += raw_extend_input_len
-
-    @staticmethod
-    def _replay_len(req: Req, prefix_len: int) -> int:
-        if (
-            get_exec().features.enable_encoder_swa_bounded_replay
-            and encoder_swa_replay.resets_swa_window(req)
-        ):
-            return encoder_swa_replay.replay_len(prefix_len)
-        return 0
 
     def _account_prefill_cache_admission(self, req: Req, prefix_len: int) -> None:
         if req.retracted_stain:
@@ -1258,7 +1248,7 @@ class PrefillAdder:
                         extend_len,
                         max_new_tokens,
                         is_chunked,
-                        self._replay_len(req, prefix_len),
+                        prefill_replay_len(req, prefix_len),
                         admission.chunk_limit,
                         admission.branch_cut,
                     )
@@ -1334,7 +1324,7 @@ class PrefillAdder:
         # exact-chunk-fill, so a request whose ceiled length would spill is
         # not needlessly split into a second chunk.
         chunk_fit_tokens = extend_len if self.cuts.exact_fill else input_tokens
-        replay_len = self._replay_len(req, prefix_len)
+        replay_len = prefill_replay_len(req, prefix_len)
         chunk_limit = self.rem_chunk_tokens
         if chunk_limit is not None and replay_len:
             # The replay rows share the chunk with the extend.

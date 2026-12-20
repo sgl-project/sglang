@@ -4,6 +4,8 @@ from typing import Any, Optional
 import msgspec
 import torch
 
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_exec, get_platform
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
 
@@ -41,6 +43,33 @@ def replay_len(prefix_len: int) -> int:
     The prefill budget, the MLP-sync row count, the backend's DP prefill-graph
     vote and the fold all read this."""
     return min(prefix_len, 128)
+
+
+def prefill_replay_len(req, prefix_len: int) -> int:
+    """Charge the same replay rows when reserving and admitting a prefix hit."""
+    if get_exec().features.enable_encoder_swa_bounded_replay and resets_swa_window(req):
+        return replay_len(prefix_len)
+    return 0
+
+
+def prefill_replay_resets(reqs) -> list[bool] | None:
+    """Validate replay inputs and capture reset decisions before slot allocation."""
+    if not get_exec().features.enable_encoder_swa_bounded_replay:
+        return None
+    for req in reqs:
+        mm = req.multimodal_inputs
+        if mm is not None and (
+            not get_platform().is_cuda
+            or any(item.modality != Modality.IMAGE for item in mm.mm_items)
+        ):
+            raise ValueError(
+                "encoder SWA replay supports multimodal inputs only for image requests on CUDA"
+            )
+        if req.input_embeds is not None or req.positional_embed_overrides is not None:
+            raise ValueError(
+                "encoder SWA replay does not support input_embeds or positional_embed_overrides"
+            )
+    return [resets_swa_window(req) for req in reqs]
 
 
 def folded_replay_lens(batch) -> list[int]:
