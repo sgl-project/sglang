@@ -1820,7 +1820,7 @@ class TestAllocationIntegration(CustomTestCase):
                     scheduler.send_kv_on_transfer_info(req)
                 elif poll_before_flush:
                     scheduler.send_kv_on_transfer_info(req)
-                    with patch.object(self.prefill, "_queue_held_sends"):
+                    with patch.object(self.prefill, "_queue_held_sends_locked"):
                         self.receive_on_bootstrap_thread(self.prefill, ti)
                 else:
                     scheduler.send_kv_on_transfer_info(req)

@@ -911,10 +911,12 @@ class TestLocalResultBootstrap(CustomTestCase):
                     return 0
 
                 with mock.patch.object(
-                    CommonKVManager, "_on_transfer_info_ready", side_effect=ready
+                    CommonKVManager,
+                    "_on_transfer_info_ready_locked",
+                    side_effect=ready,
                 ):
                     self.assertEqual(
-                        MooncakeKVManager._on_transfer_info_ready(manager, 7), 0
+                        MooncakeKVManager._on_transfer_info_ready_locked(manager, 7), 0
                     )
                 self.assertEqual(manager.decode_pulls_last_pp_stage.called, rank == 0)
 
@@ -926,9 +928,9 @@ class TestLocalResultBootstrap(CustomTestCase):
         )
         manager.request_status = {}
         with mock.patch.object(
-            CommonKVManager, "_on_transfer_info_ready", return_value=0
+            CommonKVManager, "_on_transfer_info_ready_locked", return_value=0
         ):
-            MooncakeKVManager._on_transfer_info_ready(manager, 7)
+            MooncakeKVManager._on_transfer_info_ready_locked(manager, 7)
         self.assertEqual(manager.request_status, {})
 
 
