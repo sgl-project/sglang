@@ -130,7 +130,10 @@ class TestVisionRoPE(CustomTestCase):
                 if dtype == torch.float32:
                     atol, rtol = 1e-5, 1e-5
                 else:
-                    atol, rtol = torch.finfo(dtype).eps, 0
+                    # fma contraction vs separate mul+add can round a tie by 1 ULP,
+                    # which scales with |x| * eps once |x| >= 2
+                    eps = torch.finfo(dtype).eps
+                    atol, rtol = eps, eps
                 torch.testing.assert_close(actual_q, expected_q, rtol=rtol, atol=atol)
                 torch.testing.assert_close(actual_k, expected_k, rtol=rtol, atol=atol)
 
@@ -166,9 +169,9 @@ class TestVisionRoPE(CustomTestCase):
             graph.replay()
             torch.cuda.synchronize()
             expected_q, expected_k = _neox_reference(q, k, cos, sin)
-            atol = torch.finfo(torch.bfloat16).eps
-            torch.testing.assert_close(out_q, expected_q, rtol=0, atol=atol)
-            torch.testing.assert_close(out_k, expected_k, rtol=0, atol=atol)
+            eps = torch.finfo(torch.bfloat16).eps
+            torch.testing.assert_close(out_q, expected_q, rtol=eps, atol=eps)
+            torch.testing.assert_close(out_k, expected_k, rtol=eps, atol=eps)
 
     def test_vision_neox_rope_guard_rejects_unsupported_inputs(self):
         q = torch.randn(16, 4, 72, device="cuda", dtype=torch.bfloat16)
