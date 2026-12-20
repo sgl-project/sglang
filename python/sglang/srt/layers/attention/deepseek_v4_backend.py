@@ -4150,35 +4150,89 @@ class DeepseekV4AttnBackend(
                 rows_per_request,
                 allow_row_shard=rows_per_request is None,
             )
-            if is_source:
-                published = self.prefill_candidates.publish_prefill(inputs)
-                self._publish_candidate_metadata(published)
-            elif is_consumer:
-                self.prefill_candidates.consume_prefill(inputs, published)
-            else:
-                self.full_topk_indexer.topk_prefill(inputs)
-            self._force_low_ratio_prefill_topk(layer.layer_id, inputs)
+            if not self._force_low_ratio_prefill_topk(layer, inputs):
+                self._select_low_ratio_prefill_topk(layer, inputs)
             self._capture_low_ratio_prefill_topk(
                 layer.layer_id, inputs.out_raw_indices[: inputs.x.shape[0]]
             )
 
-    def _force_low_ratio_prefill_topk(
-        self, layer_id: int, inputs: PrefillInputs
-    ) -> None:
+    def _select_low_ratio_prefill_topk(self, layer, inputs: PrefillInputs) -> None:
+        if layer.indexer.is_candidate_source:
+            published = self.prefill_candidates.publish_prefill(inputs)
+            self._publish_candidate_metadata(published)
+        elif layer.indexer.uses_candidates:
+            self.prefill_candidates.consume_prefill(
+                inputs, self.forward_metadata.candidate_metadata
+            )
+        else:
+            self.full_topk_indexer.topk_prefill(inputs)
+
+    def _force_low_ratio_prefill_topk(self, layer, inputs: PrefillInputs) -> bool:
         """Routed-experts forcing: the forced rows attend the top-k first computed
-        for them. Before capture, which records it; forced extends run eagerly, so
-        only this path selects for them."""
+        for them, and the layer selects only for the other rows. Before capture,
+        which records it; forced extends run eagerly, so only this path selects
+        for them. False if the forward forces no row of the layer."""
         if (forced := get_forward().routed_experts_forced) is None:
-            return
-        slot = self._indexer_capturer_slots.get(layer_id)
+            return False
+        slot = self._indexer_capturer_slots.get(layer.layer_id)
         if slot is None or (held := forced.indexer_topk(slot)) is None:
-            return
+            return False
         if inputs.req_rows is None or self.forward_metadata.late_layer_tail is not None:
             raise RuntimeError(
                 "indexer top-k forcing needs every row of the extend in order; "
                 "prefill CP and decoder SWA bounded replay run other rows"
             )
+        inputs.reset_outputs()
+        rows, rows_per_request = forced.unforced_rows(inputs.rows_per_request)
+        if rows.numel():
+            # A candidate consumer reads the table its source published for the
+            # same rows: every index layer of a forward leaves these ones.
+            unforced = self._prefill_indexer_inputs_of_rows(
+                layer, inputs, rows, rows_per_request
+            )
+            self._select_low_ratio_prefill_topk(layer, unforced)
+            inputs.out_raw_indices.index_copy_(0, rows, unforced.out_raw_indices)
+            if inputs.out_page_indices is not None:
+                inputs.out_page_indices.index_copy_(0, rows, unforced.out_page_indices)
         force_prefill_selection(inputs, *held)
+        return True
+
+    def _prefill_indexer_inputs_of_rows(
+        self,
+        layer,
+        inputs: PrefillInputs,
+        rows: torch.Tensor,
+        rows_per_request: List[int],
+    ) -> PrefillInputs:
+        """``inputs`` over its query rows ``rows``, ``rows_per_request`` of each
+        request in order, selecting into buffers of their own."""
+        num_rows = rows.shape[0]
+        raw, pages = inputs.out_raw_indices, inputs.out_page_indices
+        return msgspec.structs.replace(
+            inputs,
+            x=inputs.x[rows],
+            q_lora=inputs.q_lora[rows],
+            positions=inputs.positions[rows],
+            req_rows=inputs.req_rows[rows],
+            kv_page_table=inputs.kv_page_table[rows],
+            rows_per_request=rows_per_request,
+            rows_per_request_device=async_h2d(
+                rows_per_request, dtype=torch.int32, device=rows.device
+            ),
+            # The forward's plans are of every row.
+            index_plans=None,
+            out_raw_indices=raw.new_full((num_rows, raw.shape[1]), -1),
+            out_page_indices=(
+                None
+                if pages is None
+                else pages.new_full((num_rows, pages.shape[1]), -1)
+            ),
+            row_shard=(
+                None
+                if inputs.row_shard is None
+                else self._indexer_row_shard(layer, num_rows=num_rows)
+            ),
+        )
 
     def _low_ratio_index_topk_captured(self, layer, projected_q, projected_w) -> None:
         ratio = layer.compress_ratio

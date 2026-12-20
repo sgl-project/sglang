@@ -627,6 +627,26 @@ class TestIndexerForcing(CustomTestCase):
         engine.finish(turn1)
         self.assertEqual(self.held_files(), [])
 
+    def test_unforced_rows_of_each_request(self):
+        """An index layer selects only for a forward's unforced rows: those of a
+        request that holds none, and a recomputed turn's new token."""
+        engine = self.engine()
+        held, _ = engine.request("s", list(range(10, 16)), force_len=0)
+        engine.extend(held, 0, 6)
+        held.output_ids.append(99)
+        engine.decode(held, 3)
+        engine.retract(held)
+        new, _ = engine.request("t", list(range(20, 24)), force_len=0)
+        batch = engine.forcing.build_batch(
+            reqs=[new, held], prefix_lens=[0, 0], extend_lens=[4, 10]
+        )
+        forced = routed_experts_forcing._ForcedForward(
+            batch=batch.to_device("cpu"), layer_ordinals={}, host_mask=batch.mask
+        )
+        rows, rows_per_request = forced.unforced_rows([4, 10])
+        self.assertEqual(rows.tolist(), [0, 1, 2, 3, 13])
+        self.assertEqual(rows_per_request, [4, 1])
+
     def test_no_rows_hold_no_file(self):
         engine = self.engine()
         none = torch.empty(0, dtype=torch.int64)

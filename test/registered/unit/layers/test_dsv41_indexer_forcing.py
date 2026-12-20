@@ -43,13 +43,13 @@ def _inputs(*, ratio=1, pages=True, req_rows=True, second=(5, 3)):
         compress_ratio=ratio,
         freqs_cis=None,
         x=torch.zeros((len(positions), 1)),
-        q_lora=None,
+        q_lora=torch.zeros((len(positions), 1)),
         positions=torch.tensor(positions),
         req_rows=(torch.tensor([0] * 4 + [1] * second[1]) if req_rows else None),
         req_pool_indices=torch.tensor([0, 1]),
         k_slots=100 + 3 * torch.arange(columns),
         index_plans={},
-        kv_page_table=None,
+        kv_page_table=torch.arange(len(positions))[:, None],
         seq_lens_cpu=seq_lens,
         rows_per_request=rows_per_request,
         rows_per_request_device=torch.tensor(rows_per_request, dtype=torch.int32),
@@ -101,34 +101,88 @@ class TestForcePrefillSelection(CustomTestCase):
         self.assertEqual(inputs.out_page_indices[4].tolist(), [-1] * 4)
         self.assertEqual(inputs.out_raw_indices[4].tolist(), [-1] * 4)
 
-    def test_backend_forces_the_layer_at_its_capture_slot(self):
+    def _backend(self, unforced_rows):
+        """A backend whose layer 3 is at capture slot 1 and whose top-k picks a
+        row's own position, and a forward that forces row 2."""
         backend = object.__new__(DeepseekV4AttnBackend)
         backend._indexer_capturer_slots = {3: 1}
         backend.forward_metadata = SimpleNamespace(late_layer_tail=None)
-        asked = []
-        selection = torch.tensor([[1, 0, -1, -1]], dtype=torch.int32)
+        selected, asked = [], []
+
+        def topk_prefill(inputs):
+            selected.append(inputs)
+            inputs.out_raw_indices[:, 0] = inputs.positions
+            inputs.out_page_indices[:, 0] = 100 + inputs.positions
 
         def indexer_topk(slot):
             asked.append(slot)
-            return torch.tensor([2]), selection
+            return torch.tensor([2]), torch.tensor([[1, 0, -1, -1]], dtype=torch.int32)
 
-        forced = SimpleNamespace(indexer_topk=indexer_topk)
+        backend.full_topk_indexer = SimpleNamespace(topk_prefill=topk_prefill)
+        forced = SimpleNamespace(
+            indexer_topk=indexer_topk, unforced_rows=lambda rows: unforced_rows
+        )
+        return backend, forced, selected, asked
+
+    @staticmethod
+    def _layer(layer_id):
+        indexer = SimpleNamespace(is_candidate_source=False, uses_candidates=False)
+        return SimpleNamespace(layer_id=layer_id, indexer=indexer)
+
+    def test_backend_forces_the_layer_at_its_capture_slot(self):
+        backend, forced, selected, asked = self._backend(
+            (torch.tensor([0, 1, 3, 4, 5, 6]), [3, 3])
+        )
+        force = backend._force_low_ratio_prefill_topk
         inputs = _inputs()
-        backend._force_low_ratio_prefill_topk(3, inputs)  # no forced forward
-        backend._force_low_ratio_prefill_topk(7, inputs)  # not an index source
+        self.assertFalse(force(self._layer(3), inputs))  # no forced forward
         self.assertTrue((inputs.out_raw_indices == UNFORCED).all())
         with get_forward().scoped(routed_experts_forced=forced):
-            backend._force_low_ratio_prefill_topk(7, inputs)
+            self.assertFalse(force(self._layer(7), inputs))  # not an index source
             self.assertEqual(asked, [])
-            backend._force_low_ratio_prefill_topk(3, inputs)
+            self.assertTrue(force(self._layer(3), inputs))
             self.assertEqual(asked, [1])
             self.assertEqual(inputs.out_raw_indices[2].tolist(), [1, 0, -1, -1])
             # Rows that are not the extend's, in order, cannot take forced rows.
             with self.assertRaisesRegex(RuntimeError, "every row of the extend"):
-                backend._force_low_ratio_prefill_topk(3, _inputs(req_rows=False))
+                force(self._layer(3), _inputs(req_rows=False))
             backend.forward_metadata.late_layer_tail = object()
             with self.assertRaisesRegex(RuntimeError, "every row of the extend"):
-                backend._force_low_ratio_prefill_topk(3, inputs)
+                force(self._layer(3), inputs)
+
+    def test_layer_selects_only_for_the_unforced_rows(self):
+        backend, forced, selected, _ = self._backend(
+            (torch.tensor([0, 1, 3, 4, 5, 6]), [3, 3])
+        )
+        inputs = _inputs()
+        with get_forward().scoped(routed_experts_forced=forced):
+            backend._force_low_ratio_prefill_topk(self._layer(3), inputs)
+        (unforced,) = selected
+        self.assertEqual(unforced.positions.tolist(), [2, 3, 5, 2, 3, 4])
+        self.assertEqual(unforced.req_rows.tolist(), [0, 0, 0, 1, 1, 1])
+        self.assertEqual(unforced.kv_page_table.flatten().tolist(), [0, 1, 3, 4, 5, 6])
+        self.assertEqual(unforced.x.shape[0], 6)
+        self.assertEqual(unforced.q_lora.shape[0], 6)
+        self.assertEqual(unforced.rows_per_request, [3, 3])
+        self.assertEqual(unforced.rows_per_request_device.tolist(), [3, 3])
+        self.assertIsNone(unforced.index_plans)
+        raw, slots = inputs.out_raw_indices, inputs.out_page_indices
+        self.assertEqual(raw[:, 0].tolist(), [2, 3, 1, 5, 2, 3, 4])
+        self.assertEqual(slots[:, 0].tolist(), [102, 103, 103, 105, 102, 103, 104])
+        self.assertEqual(raw[2].tolist(), [1, 0, -1, -1])
+        self.assertTrue((raw[[0, 1, 3, 4, 5, 6], 1:] == -1).all())
+
+    def test_layer_selects_for_no_row_when_all_are_forced(self):
+        backend, forced, selected, _ = self._backend(
+            (torch.empty(0, dtype=torch.int64), [0, 0])
+        )
+        inputs = _inputs()
+        with get_forward().scoped(routed_experts_forced=forced):
+            backend._force_low_ratio_prefill_topk(self._layer(3), inputs)
+        self.assertEqual(selected, [])
+        self.assertEqual(inputs.out_raw_indices[2].tolist(), [1, 0, -1, -1])
+        self.assertTrue((inputs.out_raw_indices[[0, 1, 3, 4, 5, 6]] == -1).all())
+        self.assertTrue((inputs.out_page_indices[[0, 1, 3, 4, 5, 6]] == -1).all())
 
 
 class TestBoundedReplayGate(CustomTestCase):

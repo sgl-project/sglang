@@ -399,6 +399,7 @@ def forcing_forward(batch: ForcingBatch, *, device) -> Iterator[None]:
         batch=batch.to_device(device),
         layer_ordinals=forcing.layer_ordinals,
         indexer=_forced_indexer_topk(batch, forcing.indexer, device=device),
+        host_mask=batch.mask,
     )
     with get_forward().scoped(routed_experts_forced=forced):
         yield
@@ -439,12 +440,15 @@ class _ForcedForward:
         batch: ForcingBatch,
         layer_ordinals: dict[int, int],
         indexer: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        host_mask: Optional[torch.Tensor] = None,
     ):
         self._batch = batch
         self._layer_ordinals = layer_ordinals
         self._forced_layers: set[int] = set()
         self._indexer = indexer
         self._forced_indexer_slots: set[int] = set()
+        self._host_mask = host_mask
+        self._unforced_rows: Optional[tuple[torch.Tensor, list[int]]] = None
 
     def force_routing(
         self,
@@ -485,6 +489,20 @@ class _ForcedForward:
         self._forced_indexer_slots.add(slot)
         rows, topk = self._indexer
         return rows, topk[:, slot]
+
+    def unforced_rows(
+        self, rows_per_request: Sequence[int]
+    ) -> tuple[torch.Tensor, list[int]]:
+        """The token rows that are not forced, on the device, and how many of
+        them each request of ``rows_per_request`` token rows has: an index layer
+        selects only for these."""
+        if self._unforced_rows is None:
+            unforced = ~self._host_mask
+            self._unforced_rows = (
+                torch.nonzero(unforced).flatten().to(self._batch.mask.device),
+                [int(r.sum()) for r in unforced.split(list(rows_per_request))],
+            )
+        return self._unforced_rows
 
     def check_every_layer_forced(self) -> None:
         # A gate that routes outside select_experts would recompute held rows freely.
