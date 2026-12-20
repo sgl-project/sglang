@@ -42,9 +42,10 @@ import dataclasses
 import inspect
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -169,7 +170,14 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
-from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    PrefillAttentionBreaks,
+    captured_mha_companion_layers,
+    prefill_attention_replay_scope,
+    prefill_graph_scope,
+    record_prefill_attention_breaks,
+    restoring_prefill_attention_breaks,
+)
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -187,7 +195,6 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
-    is_mlu,
     is_npu,
 )
 from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
@@ -394,6 +401,24 @@ _PREFILL_STATIC_FIELDS = (
 )
 
 
+def _stage_engram_history(
+    static: torch.Tensor,
+    sequence_start: torch.Tensor,
+    history: Optional[torch.Tensor],
+    bs: int,
+    req_slots: int,
+) -> None:
+    """Copy a replay's engram history rows (the ids before each request's
+    chunk) into the rows a full graph captured; the padded request slots read a
+    sequence start."""
+    if history is None:
+        raise RuntimeError(
+            "A full prefill graph replay needs the extend batch's engram_history"
+        )
+    static[:bs].copy_(history)
+    static[bs:req_slots].copy_(sequence_start.expand(req_slots - bs, -1))
+
+
 class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     """Prefill-phase CUDA graph runner.
 
@@ -413,19 +438,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
+    # The BCG graphs whose replay restores attention state at its breaks, with
+    # the state each break saw at capture. A graph absent here replays directly.
+    _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
+    _captured_mha_companion = False
+    # Full graphs of a model with an engram hasher: its staged history rows.
+    _engram_history: Optional[torch.Tensor] = None
     dllm_attention = None
 
     @property
-    def _attn_backend_is_dsa(self) -> bool:
-        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
-
-        # DSA sets use_mha=False inside piecewise/breakable graphs, so the MHA
-        # companion never runs there and any prefix goes through sparse MLA.
-        # DSA decides this itself, so it holds just as well when a hybrid
-        # backend (KDA + DSA: Kimi-K3.1, GLM-5.3-Flash) wraps DSA as its
-        # full-attention backend, and does not depend on _kimi_k31_rocm_bcg.
-        backend = self.model_runner.attn_backend.resolve(ForwardMode.EXTEND)
-        return isinstance(backend, DeepseekSparseAttnBackend)
+    def captured_mha_companion(self) -> bool:
+        """Whether BCG capture took the MHA companion, whose prefix pass is
+        per-batch Python that a replay skips: prefix batches then run eagerly."""
+        return self._captured_mha_companion
 
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
@@ -620,9 +645,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         self.attention_layers = self.model_runner.attention_layers
         self.mha_companion_layers = self.model_runner.mha_companion_layers
-        self.has_mha_companion_layers = any(
-            layer is not None for layer in self.mha_companion_layers
-        )
         self.moe_layers = self.model_runner.moe_layers
         self.moe_fusions = self.model_runner.moe_fusions
         self.dsa_indexers = getattr(self.model_runner, "dsa_indexers", None)
@@ -749,6 +771,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     name: torch.zeros((self.max_bs,), dtype=torch.int64)
                     for name in _PREFILL_STATIC_FIELDS
                 }
+        engram_hasher = model_runner.ngram_embedding_manager.engram_hasher
+        if self._is_full_backend and engram_hasher is not None:
+            # A full graph reads each request's engram history from these rows,
+            # not from the per-batch tensor the scheduler stages.
+            self._engram_sequence_start = torch.tensor(
+                engram_hasher.history_row([]), dtype=torch.int32, device=self.device
+            )
+            self._engram_history = self._engram_sequence_start.repeat(self.max_bs, 1)
 
         server_args = model_runner.server_args
         self.enable_cp_bcg_capture = (
@@ -1569,13 +1599,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch, build_snapshot=build_snapshot
         )
 
-    @staticmethod
-    def _restore_mha_capture_state(forward_batch: ForwardBatch) -> None:
-        """Restore Python state omitted from breakable graph segments."""
-        forward_batch.mha_one_shot = True
-        forward_batch.mha_return_lse = False
-        forward_batch.set_attn_attend_prefix_cache(False)
-
     def can_replay_locally(
         self,
         *,
@@ -1635,15 +1658,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if has_bidir_blocks:
             return False
-        # Off CUDA and MLU, BCG takes the MHA companion, whose prefix path is
-        # uncapturable. DSA is exempt: it stays on sparse MLA under BCG.
+        # Per runner, not per graph: this reads the rank's own prefix, and
+        # under a captured DP gather every rank replays the peers' max bucket,
+        # which this rank's vote cannot see.
         if (
-            self.prefill_backend_name == Backend.BREAKABLE
-            and self.has_mha_companion_layers
-            and not (is_cuda() or is_mlu())
+            self._captured_mha_companion
             and prefix_lens is not None
             and any(prefix_lens)
-            and not self._attn_backend_is_dsa
         ):
             return False
         # FullCG's chunked-prefix topology covers a bounded prefix. Its capture
@@ -1965,6 +1986,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     column_starts=0,
                     req_lens=shape_inputs["extend_seq_lens"],
                 )
+            if self._engram_history is not None:
+                forward_batch.engram_history = self._engram_history[:bs]
             forward_batch = self.model_runner.prepare_dummy_forward_batch(forward_batch)
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
         return forward_batch, self.model_runner.attn_backend
@@ -1992,6 +2015,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
+        self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
         try:
@@ -2004,10 +2028,37 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         self._capture_one_stream()
         finally:
             dp_flags.capturing_prefill_graph = False
+        if self._is_breakable_backend:
+            self._publish_attention_breaks()
         if dp_flags.prefill_graph_has_dp_gather:
             logger.info(
                 "Prefill CUDA graph captured a DP gather/scatter; "
                 "DP ranks will replay a shared MAX_LEN bucket."
+            )
+
+    def _publish_attention_breaks(self) -> None:
+        captured = self._attention_breaks
+        restoring = restoring_prefill_attention_breaks(captured)
+        self._attention_breaks = MappingProxyType(restoring)
+        companion_layers = captured_mha_companion_layers(
+            captured, self.mha_companion_layers
+        )
+        self._captured_mha_companion = bool(companion_layers)
+        if restoring:
+            logger.info(
+                "Breakable prefill: %d of %d captured graphs restore attention "
+                "state (mha_one_shot, mha_return_lse, attn_attend_prefix_cache) "
+                "at their attention breaks on replay.",
+                len(restoring),
+                len(captured),
+            )
+        if companion_layers:
+            logger.info(
+                "Breakable prefill capture took the MHA companion at %d attention "
+                "layers (%s); batches with a cached prefix run eagerly, because "
+                "the companion's prefix pass is not captured.",
+                len(companion_layers),
+                type(self.model_runner.attn_backend).__name__,
             )
 
     def _capture_one_stream(self) -> None:
@@ -2210,18 +2261,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 post_warmup_hook()
         else:
             post_warmup_hook = getattr(attn_backend, "on_after_cuda_graph_warmup", None)
-        self.backend.capture_one(
-            shape_key,
-            run_once,
-            # DP padding can install capture-only tensors on this dummy batch;
-            # BCG retains it so their recorded addresses remain valid.
-            capture_inputs=(
-                forward_batch
-                if forward_batch.global_num_tokens_gpu is not None
-                else None
-            ),
-            post_warmup_hook=post_warmup_hook,
-        )
+        with (
+            record_prefill_attention_breaks()
+            if self._is_breakable_backend
+            else nullcontext()
+        ) as attn_breaks:
+            self.backend.capture_one(
+                shape_key,
+                run_once,
+                # DP padding can install capture-only tensors on this dummy batch;
+                # BCG retains it so their recorded addresses remain valid.
+                capture_inputs=(
+                    forward_batch
+                    if forward_batch.global_num_tokens_gpu is not None
+                    else None
+                ),
+                post_warmup_hook=post_warmup_hook,
+            )
+        if attn_breaks is not None:
+            self._attention_breaks = {**self._attention_breaks, shape_key: attn_breaks}
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
@@ -2450,13 +2508,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch.next_token_logits_buffer
             )
 
-        if (
-            self._is_breakable_backend
-            and self.has_mha_companion_layers
-            and not (is_cuda() or is_mlu())
-        ):
-            self._restore_mha_capture_state(static_forward_batch)
-
         # Under Breakable / Full, copy serving-time values into the static
         # buffers so the addresses captured segments hold stay live with
         # current data.
@@ -2491,6 +2542,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 for name in ("mamba_track_mask", "mamba_track_indices"):
                     if registry.has_slot(name):
                         registry.get_slot(name).buffer[bs:r].zero_()
+            if self._engram_history is not None:
+                _stage_engram_history(
+                    self._engram_history,
+                    self._engram_sequence_start,
+                    forward_batch.engram_history,
+                    bs,
+                    self._capture_req_slots,
+                )
 
         # Refresh the static buffer the captured graph reads from.
         if (
@@ -2618,7 +2677,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            with prefill_attention_replay_scope(self._attention_breaks, shape_key):
+                hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 

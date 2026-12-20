@@ -1780,6 +1780,10 @@ class Req(ReqDllmMixin):
         self.bidir_prefix_len = -1
         self.return_logprob = False
         self.logprob_start_len = -1
+        # Positions in, and the layout of, the prompt that the one token replaced.
+        self.token_indices_to_pool = None
+        self.multi_item_delimiter_indices = None
+        self.decision_layout = None
         self.routed_experts_start_len = 0
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
