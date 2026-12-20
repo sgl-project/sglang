@@ -1176,9 +1176,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             )
         self.assertEqual(entry.depth, 64)
         self.assertEqual(
-            encode_track_seqlen(
-                entry, prefix_len=0, extend_len=140, state_chunk_size=64
-            ),
+            encode_track_seqlen(entry, extend_end=req_pref.extend_end),
             65,
         )
 

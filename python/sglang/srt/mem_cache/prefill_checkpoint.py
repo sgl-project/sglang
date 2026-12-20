@@ -54,12 +54,7 @@ class PrefillCheckpoint(msgspec.Struct, frozen=True):
 
     position: int
     depth: int | None = None
-    kind: Literal["tail", "branch", "streaming"] = "tail"
-
-
-class PrefillCheckpoints(msgspec.Struct, frozen=True):
-    rows: list[PrefillCheckpoint]
-    state_chunk_size: int
+    kind: Literal["tail", "interior", "streaming"] = "tail"
 
 
 def _select_checkpoint(
@@ -91,15 +86,19 @@ def _select_checkpoint(
         if depth is None:
             return PrefillCheckpoint(position)
 
+    # A tail snapshot covers the last complete model chunk. The cache grid
+    # can still name a branch in the partial chunk that follows. A page or
+    # bidirectional cap before that snapshot also bounds the branch.
+    at_tail = depth == prefix + req.extend_len // state_chunk_size * state_chunk_size
     # Preserve the tail if no later extend can supply another checkpoint.
     if (
         req.mamba_branching_seqlen is not None
         and len(req.full_untruncated_fill_ids) - end >= grid
     ):
         branch = branch_checkpoint(prefix, req.mamba_branching_seqlen, end, chunk)
-        if branch is not None and branch <= depth:
-            return PrefillCheckpoint(position, branch, "branch")
-    return PrefillCheckpoint(position, depth)
+        if branch is not None and (at_tail or branch <= depth):
+            return PrefillCheckpoint(position, branch, "interior")
+    return PrefillCheckpoint(position, depth, "tail" if at_tail else "interior")
 
 
 def prepare_checkpoint(
@@ -126,12 +125,12 @@ def prepare_checkpoint(
 
 def prepare_prefill_checkpoints(
     reqs: list[Req], *, tree_cache, model_config, pool, allocator
-) -> PrefillCheckpoints | None:
+) -> list[PrefillCheckpoint] | None:
     """Bind only the extends that actually made it into the batch."""
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return None
     state_chunk_size = getattr(model_config.hf_text_config, "mamba_chunk_size", 64)
-    rows = [
+    return [
         prepare_checkpoint(
             req,
             tree_page=tree_cache.page_size,
@@ -141,4 +140,3 @@ def prepare_prefill_checkpoints(
         )
         for req in reqs
     ]
-    return PrefillCheckpoints(rows, state_chunk_size)

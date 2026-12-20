@@ -1116,14 +1116,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def _prepare_prefill_tracking(self, *, pin_memory: bool) -> None:
-        checkpoints = prepare_prefill_checkpoints(
+        rows = prepare_prefill_checkpoints(
             self.reqs,
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             pool=self.req_to_token_pool,
             allocator=self.token_to_kv_pool_allocator,
         )
-        if checkpoints is None:
+        if rows is None:
             return
 
         def upload(values, dtype):
@@ -1131,15 +1131,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.device, non_blocking=True
             )
 
-        rows = checkpoints.rows
         self.mamba_prefill_track_mask_cpu = [row.depth is not None for row in rows]
         self.mamba_track_seqlens_cpu = [
-            encode_track_seqlen(
-                row,
-                prefix_len=req.prefix_len,
-                extend_len=req.extend_len,
-                state_chunk_size=checkpoints.state_chunk_size,
-            )
+            encode_track_seqlen(row, extend_end=req.extend_end)
             for row, req in zip(rows, self.reqs)
         ]
         # Ping-pong slot ids live on the device; gather them there.

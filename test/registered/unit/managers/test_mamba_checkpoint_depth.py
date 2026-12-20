@@ -58,6 +58,7 @@ def _prepare_extend(
     share_history: bool = False,
     branch: int | None = None,
     remaining: int = 0,
+    state_chunk_size: int = CHUNK,
 ) -> tuple[PrefillCheckpoint, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -90,7 +91,7 @@ def _prepare_extend(
         entry = prepare_checkpoint(
             req,
             tree_page=tree_page,
-            state_chunk_size=CHUNK,
+            state_chunk_size=state_chunk_size,
             pool=pool,
             allocator=SimpleNamespace(storage=None),
         )
@@ -124,15 +125,29 @@ class TestMambaCheckpointDepth(unittest.TestCase):
                     remaining=rest,
                 )
                 self.assertEqual(req.kv.mamba_last_track_seqlen, depth)
-                length = encode_track_seqlen(
-                    row, prefix_len=0, extend_len=extend, state_chunk_size=CHUNK
-                )
+                length = encode_track_seqlen(row, extend_end=req.extend_end)
                 self.assertEqual(length, wire)
                 plan = build_prefill_track_plan(
                     [True], [length], [extend], [0], CHUNK, mamba2=False
                 )
                 self.assertEqual(plan.final_rows, [0] if source is None else [])
                 self.assertEqual(plan.h_src, [] if source is None else [source])
+
+    def test_branch_in_partial_state_chunk(self):
+        """When the tail is the last complete model chunk, a finer cache
+        grid can still name a fork between that depth and the extend end."""
+        for remaining, expected in ((511, 512), (512, 576)):
+            with self.subTest(remaining=remaining):
+                row, req = _prepare_extend(
+                    tree_page=512,
+                    prefix_len=0,
+                    extend_len=640,
+                    branch=576,
+                    remaining=remaining,
+                    state_chunk_size=256,
+                )
+                self.assertEqual(row.depth, expected)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, expected)
 
     def test_widened_tree_page_moves_the_donated_depth_onto_it(self):
         # 4066 tokens past a 16384 prefix: the chunk grid would stop at 20416,
@@ -377,12 +392,7 @@ class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
             tree_page=256, prefix_len=300, extend_len=579, share_history=True
         )
         self.assertIsNotNone(entry.depth)
-        wire = encode_track_seqlen(
-            entry,
-            prefix_len=req.prefix_len,
-            extend_len=req.extend_len,
-            state_chunk_size=CHUNK,
-        )
+        wire = encode_track_seqlen(entry, extend_end=req.extend_end)
         self.assertEqual(wire, exact_track_seqlen(768))
         self.assertEqual(entry.depth, 768)
         self.assertEqual(req.kv.mamba_last_track_seqlen, 768)
