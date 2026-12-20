@@ -2055,6 +2055,18 @@ def _fp8_test_tensors(seed: int, *, device="cpu"):
     return rank1_q_w, rank1_q_s, rank1_o_w, rank1_o_s
 
 
+def _assert_same_bytes(got, want, name):
+    """NaN-safe identity check for a parameter that must not have moved.
+
+    Uninitialized FP8 parameters hold NaN bit patterns, and `torch.equal`
+    reports NaN != NaN even when not a single byte changed.
+    """
+    assert got.dtype == want.dtype and got.shape == want.shape, name
+    assert torch.equal(
+        got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)
+    ), name
+
+
 def test_ideogram_fp8_tp2_rank_local_and_full_width_updates():
     encoder, cpu_weights = _tp2_rank1_ideogram_fp8_encoder(offloaded=True)
     params = dict(encoder.named_parameters())
@@ -2645,7 +2657,7 @@ def test_ideogram_dit_tp2_fp8_rank_local_and_full_width_updates(promoted):
     for name, param in dit.named_parameters():
         assert param is saved_ptrs[name][0]
         assert param.data_ptr() == saved_ptrs[name][1]
-        assert torch.equal(param.data, before[name])
+        _assert_same_bytes(param.data, before[name], name)
 
 
 def test_ideogram_fp8_dit_disk_and_tensor_in_place_updates(tmp_path):
@@ -2744,7 +2756,7 @@ def test_fp8_scale_only_rejection_is_consistent_across_unpromoted_and_promoted_r
             with pytest.raises(ValueError, match="without .*weight"):
                 _load_weights_into_module(rank_mod, iter(scale_only_enc))
             for n, p in rank_mod.named_parameters():
-                assert torch.equal(p.data, before[n])
+                _assert_same_bytes(p.data, before[n], n)
 
     # generic DiT path (weight_updates_use_load_weights=False)
     dit_rank0 = _tp2_fp8_dit_stub(tp_rank=0, num_layers=1)
@@ -2772,7 +2784,7 @@ def test_fp8_scale_only_rejection_is_consistent_across_unpromoted_and_promoted_r
             with pytest.raises(ValueError, match="without .*weight"):
                 _load_weights_into_module(rank_mod, iter(scale_only_dit))
             for n, p in rank_mod.named_parameters():
-                assert torch.equal(p.data, before[n])
+                _assert_same_bytes(p.data, before[n], n)
 
     # with the dequant cache explicitly disabled, unpromoted ranks accept scale-only uniformly
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE": "0"}):
@@ -3037,7 +3049,7 @@ def test_encoder_full_width_non_float_weight_rejected_identically_across_ranks()
                 ),
             )
         for n, p in rank_mod.named_parameters():
-            assert torch.equal(p.data, before[n])
+            _assert_same_bytes(p.data, before[n], n)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
