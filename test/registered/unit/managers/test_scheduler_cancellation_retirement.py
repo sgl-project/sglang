@@ -24,6 +24,8 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     AbortReq,
     CancellationRetirementOutput,
     CancellationRetirementReq,
+    ContinueGenerationReqInput,
+    PauseGenerationReqInput,
     msgpack_decode,
 )
 from sglang.srt.managers.req import Req  # noqa: E402
@@ -539,6 +541,28 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual(scheduler.req_to_token_pool.available_size(), 8)
         self.assertEqual(scheduler.token_to_kv_pool_allocator.available_size(), 32)
         self.assertEqual(self.outputs[-1][0].status, "retired")
+
+    def test_retract_pause_retires_cancelled_chunk_before_resume(self):
+        scheduler = self._scheduler()
+        req = self._req(scheduler)
+        move([req], scheduler.chunked_reqs)
+        self._cancel(scheduler, req)
+        self.assertEqual(self.outputs, [])
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertEqual([out.status for out, _ in self.outputs], ["retired"])
+        self.assertIsNone(scheduler._pending_chunked_abort_req)
+        self.assertEqual(scheduler.req_to_token_pool.available_size(), 8)
+        self.assertEqual(scheduler.token_to_kv_pool_allocator.available_size(), 32)
+
+        scheduler.continue_generation(
+            ContinueGenerationReqInput(torch_empty_cache=False)
+        )
+        scheduler.process_pending_chunked_abort()
+        scheduler.cancellation_retirement.poll()
+        self.assertEqual(len(self.abort_outputs), 1)
+        self.assertEqual(len(self.outputs), 1)
 
     def test_unknown_instance_and_cached_operation_do_not_abort_reused_rid(self):
         scheduler = self._scheduler()
