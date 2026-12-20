@@ -807,6 +807,37 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 self.assertEqual(send.data_ptr(), weight.data_ptr())
                 self.assertEqual(rows, [(0, 0)])
 
+    def test_exchange_waits_before_reusing_each_field(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+
+        # Two ranks swap all eight rows. The second gather overwrites part
+        # of the first send, so simulate HCCL reading only at wait time.
+        old = list(range(16))
+        new = old[8:] + old[:8]
+        peers = transport._make_comm_rank_lookup(old, new, 8)
+        weights = [torch.arange(8).view(8, 1) + offset for offset in (0, 16)]
+        buffers = [torch.full_like(w, -1) for w in weights]
+
+        def transfer(recv, send, rx, tx, *, group, async_op):
+            self.assertTrue(async_op)
+            return SimpleNamespace(wait=lambda: recv.copy_(send + 8))
+
+        # CPU-only builds have no pinned allocator.
+        tensor = torch.tensor
+        with (
+            patch.object(
+                exchange.torch,
+                "tensor",
+                lambda data, *, pin_memory, **kw: tensor(data, **kw),
+            ),
+            patch.object(exchange.dist, "all_to_all_single", transfer),
+        ):
+            exchange.stage_all_to_all(
+                weights, buffers, old[:8], new[:8], peers, 0, 2, None
+            )
+        for weight, buffer in zip(weights, buffers, strict=True):
+            self.assertTrue(torch.equal(buffer, weight + 8))
+
     def test_exchange_rejects_insufficient_staging_capacity(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
 

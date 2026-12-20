@@ -152,6 +152,9 @@ def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, g
         picks = torch.tensor(
             indices, dtype=torch.int32, device="cpu", pin_memory=True
         ).to(weights[0].device, non_blocking=True)
+    # Each field has its own staging tail. Overlap the next field's gather
+    # with HCCL, waiting only when we reuse the same field in a later round.
+    pending: list[dist.Work | None] = [None] * len(weights)
     for send_splits, recv_splits, send_rows, recv_rows in rounds:
         count = send_rows.stop - send_rows.start
         # Every field shares the same row selection. A single row can be
@@ -162,19 +165,25 @@ def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, g
         else:
             source = slice(recv_rows.stop, recv_rows.stop + count)
         selection = picks[send_rows] if count > 1 else None
-        for weight, buffer in zip(weights, buffers, strict=True):
+        for i, (weight, buffer) in enumerate(zip(weights, buffers, strict=True)):
+            if pending[i] is not None:
+                pending[i].wait()
             send = weight[source] if count == 1 else buffer[source]
             if selection is not None:
                 torch.index_select(weight, 0, selection, out=send)
-            # Idle ranks participate with zero splits. The default synchronous
-            # call orders tail reuse on this stream after HCCL reads it.
-            dist.all_to_all_single(
+            # Idle ranks participate with zero splits.
+            pending[i] = dist.all_to_all_single(
                 buffer[recv_rows],
                 send,
                 recv_splits,
                 send_splits,
                 group=group,
+                async_op=True,
             )
+    # Resident copies and writeback may now consume the full staging area.
+    for work in pending:
+        if work is not None:
+            work.wait()
     if has_local_copies:
         offset = rounds[-1].recv_rows.stop if rounds else 0
         local = picks[local_start:]
