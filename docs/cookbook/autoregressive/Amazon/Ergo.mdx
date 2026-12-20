@@ -542,7 +542,7 @@ if choice.message.tool_calls:
 
 - **Token IDs in, token IDs out:** Text that spells a CONTROL token does not encode to its ID, and decoded text omits CONTROL tokens. Send the prompt as `input_ids` and read tool calls from `output_ids`.
 - **The tag starts after the reasoning block:** The tag describes the output after the reasoning block, and the server reads from the prompt whether that block is still open. When the prompt ends inside it (`Assistant<ctrl0><ctrl1>`), the tag starts after `<ctrl2>`; when the prompt ends after `<ctrl2>`, the tag starts at the first output token.
-- **Leave `require_reasoning` unset:** An explicit value overrides what the prompt says. `false` on a prompt that ends inside the block masks `<ctrl2>`, so the block cannot close; `true` on a prompt that ends after it masks `<ctrl3>`.
+- **Leave `require_reasoning` unset:** An explicit value overrides what the prompt says. `false` on a prompt that ends inside the block masks `<ctrl2>`, so the block cannot close; `true` on a prompt that ends after it masks `<ctrl3>`. Send `false` only with a tag that itself describes the rest of the reasoning block.
 
 <Accordion title="Native API tool-call grammar example (Python)">
 
