@@ -102,13 +102,29 @@ ERROR_TYPE_MAP = {
     401: "authentication_error",
     403: "permission_error",
     404: "not_found_error",
-    408: "request_timeout_error",
+    408: "timeout_error",
     429: "rate_limit_error",
     500: "api_error",
     502: "api_error",
     503: "overloaded_error",
     504: "api_error",
 }
+
+# The error.type values documented by Anthropic; the SDK's ErrorResponse is a
+# discriminated union over them, so strict clients reject anything else.
+_ANTHROPIC_ERROR_TYPES = frozenset(
+    {
+        "api_error",
+        "authentication_error",
+        "billing_error",
+        "invalid_request_error",
+        "not_found_error",
+        "overloaded_error",
+        "permission_error",
+        "rate_limit_error",
+        "timeout_error",
+    }
+)
 
 
 # A replay of these is the server's own work echoed back, not prompt input.
@@ -430,9 +446,12 @@ def _wrap_sse_event(data: str, event_type: str) -> str:
 def _anthropic_error_parts(response) -> tuple[int, AnthropicError]:
     """The Anthropic status and error for an error the chat handler returned.
 
-    A 4xx keeps the upstream message (lightly sanitized) and type so callers
-    see the real validation failure; a 5xx is always generic, since the OpenAI
-    handler builds those from raw exceptions (paths, tracebacks, prompts).
+    A 4xx keeps the upstream message (lightly sanitized) and, when the upstream
+    type is already a documented Anthropic error type, that type so callers see
+    the real validation failure. Other upstream types (the OpenAI handler's
+    ``BadRequestError``, ...) are normalized by status. A 5xx is always generic,
+    since the OpenAI handler builds those from raw exceptions (paths,
+    tracebacks, prompts).
     """
     status_code = getattr(response, "status_code", 500)
     body = getattr(response, "body", b"") or b""
@@ -456,11 +475,15 @@ def _anthropic_error_parts(response) -> tuple[int, AnthropicError]:
                 upstream_message = error_payload.get("message") or payload.get(
                     "message"
                 )
-                # Honor the upstream error.type only for 4xx; 5xx is
-                # normalized below.
+                # Honor an Anthropic error.type from a 4xx response; OpenAI
+                # handler types (BadRequestError, ...) are not in the SDK's
+                # ErrorResponse union and are normalized by status below.
                 if status_code < 500:
                     upstream_type = error_payload.get("type")
-                    if isinstance(upstream_type, str) and upstream_type:
+                    if (
+                        isinstance(upstream_type, str)
+                        and upstream_type in _ANTHROPIC_ERROR_TYPES
+                    ):
                         error_type = upstream_type
             elif isinstance(error_payload, str):
                 upstream_message = error_payload
