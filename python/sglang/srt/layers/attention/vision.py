@@ -1538,6 +1538,7 @@ def _default_backend(
 def can_measure_vision_backends(
     *,
     dp_warms_all_ranks: bool = False,
+    always_dp_sharded: bool = False,
     use_sink: bool = False,
     window_size: Tuple[int, int] = (-1, -1),
     same_q_kv_heads: bool = True,
@@ -1551,6 +1552,10 @@ def can_measure_vision_backends(
     rl_on_policy = (
         exec_published and get_exec().deterministic.rl_on_policy_target is not None
     )
+    dp_sharded = always_dp_sharded or (
+        get_context().is_config_namespace_published("mm")
+        and get_mm().mm_enable_dp_encoder
+    )
     return (
         is_cuda()
         # ViT CUDA graph runners prepare metadata for one named backend
@@ -1558,10 +1563,7 @@ def can_measure_vision_backends(
         # A warmup image may reach only one DP rank. Never start a timing
         # sweep on another rank during the first live request.
         and not (
-            not dp_warms_all_ranks
-            and get_context().is_config_namespace_published("mm")
-            and get_mm().mm_enable_dp_encoder
-            and get_parallel().attn_tp_size > 1
+            not dp_warms_all_ranks and dp_sharded and get_parallel().attn_tp_size > 1
         )
         and not deterministic
         and not rl_on_policy

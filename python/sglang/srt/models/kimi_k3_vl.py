@@ -12,6 +12,7 @@ mm_projector.proj.0/proj.2, mm_projector.post_norm), so loading needs no
 renames.
 """
 
+import importlib.util
 from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -40,7 +41,12 @@ from sglang.srt.layers.attention.vision_auto import VisionAutoAttention
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
 from sglang.srt.runtime_context import get_context, get_mm, get_platform
-from sglang.srt.utils import is_hip, print_info_once
+from sglang.srt.utils import (
+    get_device_capability,
+    is_cuda,
+    is_hip,
+    print_info_once,
+)
 from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
@@ -52,6 +58,12 @@ if _use_aiter:
 GridTHW = Tuple[int, int, int]
 SegmentBounds = Tuple[Tuple[int, int], ...]
 
+# On B300/GB300 (SM103) eager ViT, FA4's per-layer Python dispatch overhead
+# outweighs its GPU kernel win on small images, so keep Triton on small eager
+# workloads while CUDA graph replay uses FA4 unconditionally.
+_SM103_TRITON_MAX_SEQLEN = 1536
+_SM103_FA4_MIN_ATTENTION_WORK = 3_000_000
+
 
 def _resolve_grid_thw_list(
     grid_thws: torch.Tensor, grid_thw_list: Optional[Sequence[Sequence[int]]] = None
@@ -60,11 +72,38 @@ def _resolve_grid_thw_list(
     return tuple((int(t), int(h), int(w)) for t, h, w in values)
 
 
-def _resolve_attention_backend(head_dim: int) -> Tuple[str, Optional[str]]:
+def _is_fa3_available() -> bool:
+    if importlib.util.find_spec("sgl_fa3") is not None:
+        return True
+    if not envs.SGLANG_USE_SGL_FA3_KERNEL.get():
+        return importlib.util.find_spec("kernels") is not None
+    return False
+
+
+def _is_fa4_available() -> bool:
+    try:
+        from sglang.kernels.ops.attention.flash_attention_v4 import (
+            is_flash_attention_v4_available,
+        )
+    except ImportError:
+        return False
+    return is_flash_attention_v4_available()
+
+
+def _fallback_cuda_backend(head_dim: int) -> str:
+    return "fa2" if head_dim % 8 == 0 and head_dim <= 256 else "triton_attn"
+
+
+def _resolve_attention_backend(
+    head_dim: int,
+) -> Tuple[str, Optional[str], bool]:
     """Resolve Kimi-K3's vision attention backend using SRT's shared policy.
 
-    Returns ``(backend, auto_incumbent)``: ``backend == "auto"`` enables
-    :class:`VisionAutoAttention` with ``auto_incumbent`` as its baseline.
+    Returns ``(backend, auto_incumbent, use_sm103_eager_triton)``:
+    - ``backend == "auto"`` enables :class:`VisionAutoAttention` with
+      ``auto_incumbent`` as its baseline.
+    - ``use_sm103_eager_triton`` keeps Triton on small eager SM103 batches
+      while FA4 handles large batches and CUDA-graph replay.
     """
     override_backend = (
         get_mm().mm_attention_backend
@@ -72,23 +111,35 @@ def _resolve_attention_backend(head_dim: int) -> Tuple[str, Optional[str]]:
         else None
     )
     incumbent = _default_backend(None, head_size=head_dim)
+    if incumbent == "fa3" and is_cuda() and not _is_fa3_available():
+        incumbent = _fallback_cuda_backend(head_dim)
+    elif incumbent == "fa4" and is_cuda() and not _is_fa4_available():
+        incumbent = _fallback_cuda_backend(head_dim)
+
     if override_backend is None:
-        return incumbent, None
+        use_sm103_eager_triton = (
+            incumbent == "fa4"
+            and is_cuda()
+            and get_device_capability() == (10, 3)
+            and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        )
+        return incumbent, None, use_sm103_eager_triton
     if override_backend == "auto":
-        if can_measure_vision_backends(dp_warms_all_ranks=False):
-            return "auto", incumbent
-        return incumbent, None
+        # K3 always shards images across TP ranks via run_dp_sharded_vision_model_on_items
+        # regardless of --mm-enable-dp-encoder, so gate auto on actual sharding.
+        if can_measure_vision_backends(
+            dp_warms_all_ranks=False,
+            always_dp_sharded=True,
+        ):
+            return "auto", incumbent, False
+        return incumbent, None, False
     if override_backend not in QKV_BACKEND_IMPL:
         raise ValueError(
             f"Unsupported Kimi-K3 vision attention backend: {override_backend}"
         )
-    if (
-        override_backend == "fa3"
-        and get_context().is_config_namespace_published("platform")
-        and get_platform().is_blackwell
-    ):
+    if override_backend == "fa3" and get_platform().is_blackwell:
         raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
-    return override_backend, None
+    return override_backend, None, False
 
 
 def apply_rope(
@@ -388,6 +439,7 @@ class MoonViTEncoderLayer(nn.Module):
         linear_bias: bool = True,
         attention_backend: str = "sdpa",
         auto_incumbent: Optional[str] = None,
+        use_sm103_eager_triton: bool = False,
         attention_workspace: Optional[torch.Tensor] = None,
     ):
         super().__init__()
@@ -405,7 +457,11 @@ class MoonViTEncoderLayer(nn.Module):
         self.wo = nn.Linear(self.qkv_hidden_size, hidden_dim, bias=attn_bias)
         self.attention_backend = attention_backend
         self._measures_backends = attention_backend == "auto"
-        self._accepts_strided_qkv = attention_backend in STRIDED_QKV_BACKENDS
+        # VisionSdpaAttention's flatten_batch=True maskless path also reads strided
+        # 3D QKV views directly, matching VisionAutoAttention without copying V.
+        self._accepts_strided_qkv = (
+            attention_backend in STRIDED_QKV_BACKENDS or attention_backend == "sdpa"
+        )
         backend_kwargs = dict(
             head_dim=self.hidden_size_per_attention_head,
             num_heads=self.num_heads,
@@ -422,6 +478,11 @@ class MoonViTEncoderLayer(nn.Module):
             )
         else:
             self.qkv_backend = QKV_BACKEND_IMPL[attention_backend](**backend_kwargs)
+        self._small_qkv_backend: Optional[nn.Module] = (
+            QKV_BACKEND_IMPL["triton_attn"](**backend_kwargs)
+            if use_sm103_eager_triton
+            else None
+        )
 
     def _attention(
         self,
@@ -448,7 +509,13 @@ class MoonViTEncoderLayer(nn.Module):
         if not self._accepts_strided_qkv:
             xv = xv.contiguous()
         backend = self.qkv_backend
-        if self._measures_backends:
+        if (
+            self._small_qkv_backend is not None
+            and forward_metadata.max_seqlen <= _SM103_TRITON_MAX_SEQLEN
+            and x.shape[0] * forward_metadata.max_seqlen < _SM103_FA4_MIN_ATTENTION_WORK
+        ):
+            backend = self._small_qkv_backend
+        elif self._measures_backends:
             # reuse the bucket decision resolved by earlier layers in this forward
             backend = backend.decided_for(forward_metadata, cu_seqlens, None) or backend
         attn_out = backend(
@@ -501,7 +568,9 @@ class MoonViT3dEncoder(nn.Module):
         super().__init__()
         qkv_hidden_size = block_cfg.get("qkv_hidden_size") or block_cfg["hidden_dim"]
         head_dim = qkv_hidden_size // block_cfg["num_heads"]
-        attention_backend, auto_incumbent = _resolve_attention_backend(head_dim)
+        attention_backend, auto_incumbent, use_sm103_eager_triton = (
+            _resolve_attention_backend(head_dim)
+        )
         attention_workspace = None
         if attention_backend == "flashinfer_cudnn" and torch.cuda.is_available():
             attention_workspace = torch.empty(
@@ -510,7 +579,16 @@ class MoonViT3dEncoder(nn.Module):
                 device=torch.device("cuda", torch.cuda.current_device()),
             )
         self.attention_backend = attention_backend
-        print_info_once(f"Using {attention_backend} as multimodal attention backend.")
+        self._use_sm103_eager_triton = use_sm103_eager_triton
+        if use_sm103_eager_triton:
+            print_info_once(
+                "Using fa4 with SM103 eager Triton fast path for small workloads "
+                "as multimodal attention backend."
+            )
+        else:
+            print_info_once(
+                f"Using {attention_backend} as multimodal attention backend."
+            )
         self.attention_width = qkv_hidden_size
         self.rope_2d = Rope2DPosEmbRepeated(head_dim, 512, 512)
         self.blocks = nn.ModuleList(
@@ -519,6 +597,7 @@ class MoonViT3dEncoder(nn.Module):
                     **block_cfg,
                     attention_backend=attention_backend,
                     auto_incumbent=auto_incumbent,
+                    use_sm103_eager_triton=use_sm103_eager_triton,
                     attention_workspace=attention_workspace,
                 )
                 for _ in range(num_layers)
