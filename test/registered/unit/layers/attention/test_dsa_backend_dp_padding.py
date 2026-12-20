@@ -17,6 +17,7 @@ from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -272,6 +273,7 @@ class TestDSABackendDPPadding(CustomTestCase):
         bs=1,
         extend_len=4,
         kernel_heads=None,
+        image_batch=None,
     ):
         """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
         writes into out= when given, as the kernel does. Returns the result and the out= it
@@ -285,6 +287,18 @@ class TestDSABackendDPPadding(CustomTestCase):
             max_seq_len_k=12,
         )
         backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        if image_batch is not None:
+            backend._trtllm_prefill_shard_q = True
+            backend._prims_ts_prefill_shard_q = False
+            backend.use_mha = False
+            backend._shard_q_group = lambda: self.fail("image prefill probed ShardQ")
+            plan = DeepseekSparseAttnBackend._prefill_shard_q_bounds(
+                backend, image_batch, [extend_len] * bs
+            )
+            self.assertNotIn("shard_q_bounds", plan)
+            metadata.__dict__.update(plan)
+            image_batch.mm_inputs = None
+            image_batch._attn_output = attn_output
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
         )
@@ -342,15 +356,43 @@ class TestDSABackendDPPadding(CustomTestCase):
                 k=torch.empty((real_rows, 1, 2)),
                 v=torch.empty((real_rows, 1, 2)),
                 layer=layer,
-                forward_batch=SimpleNamespace(
-                    forward_mode=mode, _attn_output=attn_output
-                ),
+                forward_batch=image_batch
+                or SimpleNamespace(forward_mode=mode, _attn_output=attn_output),
                 seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
                 save_kv_cache=False,
                 topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
                 is_prefill=is_prefill,
             )
         return SimpleNamespace(output=output, out=captured["out"])
+
+    @patch("torch.cuda.is_current_stream_capturing", return_value=False)
+    @patch("sglang.srt.layers.attention.dsa_backend.is_cp_active", return_value=False)
+    def test_image_prefill_stays_replicated_after_embedding(self, *_):
+        """Image inputs are consumed before attention can decide to exchange rows."""
+        image = SimpleNamespace(contains_image_inputs=lambda: True)
+        for inputs in ([image], [None, image], [None]):
+            with self.subTest(inputs=inputs):
+                rows = len(inputs) * 1024
+                lens = torch.full((len(inputs),), 1024)
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(inputs),
+                    input_ids=torch.zeros(rows, dtype=torch.long),
+                    req_pool_indices=torch.arange(len(inputs)),
+                    seq_lens=lens,
+                    seq_lens_cpu=lens,
+                    out_cache_loc=torch.arange(rows),
+                    seq_lens_sum=rows,
+                    global_num_token_non_padded_cpu=rows,
+                    mm_inputs=inputs if any(inputs) else None,
+                    mm_input_embeds=None if any(inputs) else torch.zeros(rows, 4),
+                )
+                buf = torch.zeros((rows, 4), dtype=torch.bfloat16)
+                run = self._trtllm_attn_out(
+                    buf, bs=len(inputs), extend_len=1024, image_batch=batch
+                )
+                self.assertEqual(run.output.data_ptr(), buf.data_ptr())
+                self.assertTrue(torch.all(buf == 1))
 
     def test_trtllm_prefill_writes_into_the_attention_output(self):
         """An exactly matching bf16 output buffer is trtllm-gen's out=, so the eager

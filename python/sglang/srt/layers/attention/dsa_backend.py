@@ -500,6 +500,8 @@ class DSAMetadata:
     # int32), or None when the batch stays replicated across the group.
     shard_q_bounds: Optional[List[int]] = None
     shard_q_bounds_gpu: Optional[torch.Tensor] = None
+    # Image embeddings consume mm_inputs before attention can try the even split.
+    replicate_image_prefill: bool = False
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -5265,6 +5267,7 @@ class DeepseekSparseAttnBackend(
         if (
             self._trtllm_prefill_shard_q
             and is_prefill
+            and not metadata.replicate_image_prefill
             and not replicated_dcp
             and not dcp_partial
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -5477,7 +5480,15 @@ class DeepseekSparseAttnBackend(
             or forward_batch.global_num_token_non_padded_cpu == 0
             or self.use_mha
             or not forward_batch.forward_mode.is_extend_without_speculative()
-            or is_cp_active(forward_batch)
+        ):
+            return {}
+        if self._trtllm_prefill_shard_q and (
+            forward_batch.mm_input_embeds is not None
+            or forward_batch.contains_image_inputs()
+        ):
+            return {"replicate_image_prefill": True}
+        if (
+            is_cp_active(forward_batch)
             or forward_batch.seq_lens_cpu is None
             or envs.SGLANG_DSA_TOPK_BROADCAST.get()
             or torch.cuda.is_current_stream_capturing()
