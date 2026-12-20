@@ -11,6 +11,9 @@ _CLAMP16 = os.getenv("M31_V5B_SPARSE_MULTI_CLAMP16", "1") != "0"
 _S2_384 = os.getenv("M31_V17_SPARSE_S2_384", "0") != "0"
 _ENABLE_Q2 = os.getenv("M31_V168_SPARSE_Q2", "0") != "0"
 _Q2_MIN = int(os.getenv("M31_V168_SPARSE_Q2_MIN", "256"))
+_ENABLE_FP8 = os.getenv("M31_V26_SPARSE_FP8", "1") != "0"
+_FP8_MIN = int(os.getenv("M31_V26_SPARSE_FP8_MIN", "257"))
+_FP8_MOD = None
 _ENABLE_PROLOGUE = os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0"
 _CACHE = None    # (orig_lens, orig_ids, lens_i32, ids_i32) during a single graph capture
 _SCRATCH_CACHE: dict = {}  # ((n, splits, device), (part, cnt)) reused across all 60 layers of one capture
@@ -84,6 +87,13 @@ def try_launch(q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size
     ):
         return None
     li, ii = _int32_meta(seq_lens, slot_ids)
+    if num_topk_chunks == 1 and _ENABLE_FP8 and n >= _FP8_MIN:
+        global _FP8_MOD
+        if _FP8_MOD is None:
+            _FP8_MOD = _require_amd_op("attention.minimax_m31.nvfp4.sparse_decode_fp8")
+        return _FP8_MOD.flash_decode_nvfp4_fp8(
+            q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx, sm_scale, v_scale, out_quant
+        )
     if num_topk_chunks == 1 and _ENABLE_Q2 and n >= _Q2_MIN and topk_idx.shape[2] <= 32 and fast.is_contiguous_slab(k_cache, v_cache):
         return fast.flash_decode_nvfp4_neon_q2(
             q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx, sm_scale, v_scale, out_quant
