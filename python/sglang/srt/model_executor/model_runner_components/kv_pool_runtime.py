@@ -14,7 +14,6 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -176,18 +175,24 @@ def compute_post_capture_kv_resize(
             )
             / 1024,
         )
-    if not graph_pool_borrow_enabled():
-        # Borrowing serves the sampling temporaries out of idle graph storage;
-        # without it they need real headroom the KV pool must not claim.
-        headroom_gb = max(
-            headroom_gb,
-            model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
-        )
+    # Graph-pool borrowing serves the sampling temporaries out of idle graph
+    # storage when it is on, but the sampler runs outside the captured
+    # graphs, and a borrowed run can still need this measured amount, so it
+    # is reserved regardless of the borrowing setting. It is added on top of
+    # whatever headroom_gb already holds (the measured transient plus the
+    # fixed margin, or an activation reserve): a max() against it would make
+    # this term a no-op whenever that already exceeds the sampling
+    # measurement by itself, leaving the sampler no more room than before.
+    sampling_gb = model_runner.sampling_prewarm_result.sampling_headroom_bytes / (
+        1 << 30
+    )
+    headroom_gb += sampling_gb
     logger.info(
         "Post-capture KV sizing: headroom %.2f GB (%.2f GB from measured "
-        "transient + fixed margin)",
+        "transient + fixed margin, %.2f GB sampling)",
         headroom_gb,
         base_headroom_gb,
+        sampling_gb,
     )
     if not allocator_expandable_segments():
         logger.info(

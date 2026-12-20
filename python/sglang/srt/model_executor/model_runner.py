@@ -256,6 +256,10 @@ from sglang.srt.model_executor.runner import (
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.model_executor.runner_utils.pool import (
+    disable_graph_pool_borrow,
+    graph_pool_borrow_enabled,
+)
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.observability.profile_utils import build_step_span_name
@@ -277,6 +281,7 @@ from sglang.srt.runtime_context import (
     remote_instance_transfer_engine_enabled,
     set_global_dwdp_manager,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_observer import SamplingObserver
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
@@ -1529,8 +1534,89 @@ class ModelRunner:
         )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
-        """Warm the sampling path after graph initialization."""
+        """Warm the sampling path after graph initialization. When post-capture
+        KV sizing is active, also measure the peak allocator growth of an
+        unseeded, untruncated draw (the default Gumbel-max path, see
+        sampling_from_probs_torch) at the worst served shape, so the resize
+        that follows can reserve it instead of assuming it costs nothing (see
+        kv_pool_runtime.compute_post_capture_kv_resize). top-k/top-p/min-p,
+        seeded, and return_logprob requests take a different path through
+        the sampler that is not rehearsed or measured here."""
         self.sampling_prewarm_result = SamplingPrewarmResult()
+        if not self.token_to_kv_pool.post_capture_active:
+            return self.sampling_prewarm_result
+
+        if self.max_running_requests:
+            bs = int(self.max_running_requests)
+        else:
+            decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
+            bs = int(decode_cuda_graph_config.max_bs or 0) or 1
+        vocab_size = self.model_config.vocab_size
+        device = self.device
+
+        logits_output = LogitsProcessorOutput(
+            next_token_logits=torch.zeros(
+                (bs, vocab_size), dtype=torch.float32, device=device
+            ),
+        )
+        # Defaults describe an unseeded, untruncated draw: no top-k/top-p/min-p,
+        # not greedy. This selects the Gumbel-max path (sampling_from_probs_torch),
+        # the only one measured here (see the docstring above).
+        sampling_info = SamplingBatchInfo(
+            vocab_size=vocab_size,
+            device=device,
+            temperatures=torch.ones((bs, 1), dtype=torch.float32, device=device),
+            facts=SamplingFacts(),
+        )
+        positions = torch.zeros((bs,), dtype=torch.int64, device=device)
+        sampling_input_bytes = (
+            logits_output.next_token_logits.numel()
+            * logits_output.next_token_logits.element_size()
+        )
+
+        def _measure_peak_growth() -> int:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            base_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+            self.sampler(
+                logits_output,
+                sampling_info,
+                False,
+                [0] * bs,
+                [None] * bs,
+                positions,
+            )
+            torch.cuda.synchronize()
+            return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
+
+        try:
+            peak_bytes = _measure_peak_growth()
+        except torch.OutOfMemoryError:
+            if not graph_pool_borrow_enabled():
+                raise
+            disable_graph_pool_borrow(
+                "sampling rehearsal exhausted graph-pool memory for the "
+                f"{bs}x{vocab_size} unseeded, untruncated draw"
+            )
+            peak_bytes = _measure_peak_growth()
+
+        # The input logits are not part of the measured growth (they were
+        # allocated before the peak reset); add them back as a conservative
+        # margin. An eager decode step allocates its logits fresh and needs
+        # this; a graph-replayed one reuses a static output buffer that this
+        # then double-counts, costing a bit of KV capacity rather than
+        # under-reserving.
+        self.sampling_prewarm_result = SamplingPrewarmResult(
+            sampling_input_bytes=sampling_input_bytes,
+            sampling_headroom_bytes=peak_bytes + sampling_input_bytes,
+        )
+        logger.info(
+            "Sampling pre-warm: bs=%d vocab_size=%d peak=%.2f GB headroom=%.2f GB",
+            bs,
+            vocab_size,
+            peak_bytes / (1 << 30),
+            self.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
+        )
         return self.sampling_prewarm_result
 
     @_in_model_scope
