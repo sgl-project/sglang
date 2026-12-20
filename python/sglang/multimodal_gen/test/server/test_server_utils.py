@@ -1340,7 +1340,7 @@ def get_generate_fn(
         img_data = base64.b64decode(result.data[0].b64_json)
         # Infer expected format from request parameters
         expected_ext = get_expected_image_format(req_output_format, req_background)
-        expected_filename = f"{result.created}.{expected_ext}"
+        expected_filename = f"{rid}.{expected_ext}"
         tmp_path = expected_filename
         with open(tmp_path, "wb") as f:
             f.write(img_data)
