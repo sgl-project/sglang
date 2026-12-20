@@ -19,7 +19,7 @@ SORT_COUNT_ALL_MAX_TOKENS = 8192
 
 @functools.cache
 def _gemm1(num_experts):
-    from .gemm1_prefill_h6144_i768 import compile_moe_gemm1_mxfp4_h6144_i768
+    from .gemm1_a4w4_bm256_half_rows import compile_moe_gemm1_mxfp4_h6144_i768
     return compile_moe_gemm1_mxfp4_h6144_i768(E=num_experts, BLOCK_M=BM)
 
 

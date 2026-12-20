@@ -52,7 +52,7 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
     mode = "own" if owned_res else "fullres"
     wtag = "wv17" if wave_mode else "v161"
     v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "")
-    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v187"
+    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v189"
 
     @fx.struct
     class Shared:
@@ -94,7 +94,7 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
             off = tx * 4
 
             def count(j):
-                return fx.Int32(buffer_ops.buffer_load(cr, rw0 + j * S, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+                return fx.Int32(buffer_ops.buffer_load(cr, rw0 + j * S, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
 
             def sub_ok(j):
                 return (j0 + j * S < q) & (rw0 + j * S < i32_rows)
@@ -175,7 +175,7 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                                 ypk = Vec.from_elements([pk_bf16(y_pul[2 * n], y_pul[2 * n + 1]) for n in range_constexpr(4)], fx.Int32)
                                 outr = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB)
                                 buffer_ops.buffer_store(ypk, outr, off, mask=ok)
-                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
+                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10)
                 else:
                     wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=ROWB)
                     wv = bf16x8(Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
@@ -204,7 +204,7 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                             ok = (j0 + ri < q) & (rw < i32_rows)
                             outr = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB)
                             buffer_ops.buffer_store(ypks[r], outr, off, mask=ok)
-                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
+                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10)
 
             if reducer:
                 wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=ROWB)
@@ -332,7 +332,7 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                             buffer_ops.buffer_store(res_pks[r], resr, off, mask=ok)
                             outr = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB)
                             buffer_ops.buffer_store(ypks[r], outr, off, mask=ok)
-                    buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
+                    buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10)
 
     @flyc.jit
     def launch_ar_stream_int8(

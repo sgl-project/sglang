@@ -34,7 +34,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, use_e8m0: bool = False, owned_res: b
     R = rpw
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_reg_int8_{codec}_{mode}_r{R}_v161_h6144_ranks4"
+    name = f"ar_mxfp8_reg_int8_{codec}_{mode}_r{R}_v161_h6144_ranks4_v189_v189"
 
     @fx.struct
     class Shared:
@@ -68,7 +68,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, use_e8m0: bool = False, owned_res: b
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
             cr = buffer_ops.create_buffer_resource_from_addr(arg_cnt, num_records_bytes=REG_MAX_ROWS * 4)
-            e = fx.Int32(buffer_ops.buffer_load(cr, rw0, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+            e = fx.Int32(buffer_ops.buffer_load(cr, rw0, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
             has1 = tx < 256
             always = fx.Boolean(True)
             rws = [rw0 + r for r in range_constexpr(R)]
@@ -155,7 +155,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, use_e8m0: bool = False, owned_res: b
                     for r in range_constexpr(R):
                         buffer_ops.buffer_store(pieces[r], qr, _code_off(rws[r], p) // 4, mask=m_q & oks[r], cache_modifier=CODE_NT)
                         buffer_ops.buffer_store(scs[r], sr, _scale_off(rws[r], g_col), mask=m_s & oks[r], cache_modifier=CODE_NT)
-                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0)
+                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
 
             if reducer:
                 rv = [row(arg_r + fx.Int64(rws[r]) * fx.Int64(i32_sr * 2), 0, oks[r]) for r in range_constexpr(R)]
@@ -211,7 +211,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, use_e8m0: bool = False, owned_res: b
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
                         buffer_ops.buffer_store(pieces[r], qr, _code_off(rws[r], p) // 4, mask=m_q & oks[r], cache_modifier=CODE_NT)
                         buffer_ops.buffer_store(scs[r], sr, _scale_off(rws[r], g_col), mask=m_s & oks[r], cache_modifier=CODE_NT)
-                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0)
+                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_ar_mxfp8_reg_int8(
@@ -240,7 +240,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res
     assert R % S == 0, (R, S)
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_stream_int8_{codec}_{mode}_r{R}_v161_h6144_ranks4"
+    name = f"ar_mxfp8_stream_int8_{codec}_{mode}_r{R}_v161_h6144_ranks4_v189_v189"
 
     @fx.struct
     class Shared:
@@ -305,7 +305,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res
                     buffer_ops.buffer_store(vs[h], rs, offs[h], mask=m if h == 0 else m & has1, cache_modifier=cm)
 
             def count(j):
-                return fx.Int32(buffer_ops.buffer_load(cr, rw0 + j * S, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+                return fx.Int32(buffer_ops.buffer_load(cr, rw0 + j * S, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
 
             def sub_ok(j):
                 return (j0 + j * S < q) & (rw0 + j * S < i32_rows)
@@ -365,7 +365,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res
                             sc = buffer_ops.buffer_load(src_rs, fx.Int32(6144) + g_col, vec_width=1, dtype=fx.Uint8, mask=m_s & ok, cache_modifier=SYS)
                             buffer_ops.buffer_store(piece, qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
                             buffer_ops.buffer_store(sc, sr, _scale_off(rw, g_col), mask=m_s & ok, cache_modifier=CODE_NT)
-                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sub_ok(j))
+                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sub_ok(j), cache_modifier=0x10)
                 else:
                     wv = row(arg_w, 0, always)
                     wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
@@ -382,7 +382,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res
                             piece, sc = _norm_quant_one(part, [bf16x8(res_pk[h]) for h in range_constexpr(2)], wvf)
                             buffer_ops.buffer_store(piece, qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
                             buffer_ops.buffer_store(sc, sr, _scale_off(rw, g_col), mask=m_s & ok, cache_modifier=CODE_NT)
-                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sub_ok(j))
+                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sub_ok(j), cache_modifier=0x10)
 
             if reducer:
                 wv = row(arg_w, 0, always)
@@ -469,7 +469,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res
                             piece, sc = _norm_quant_one(part, [bf16x8(res_pks[r][h]) for h in range_constexpr(2)], wvf)
                             buffer_ops.buffer_store(piece, qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
                             buffer_ops.buffer_store(sc, sr, _scale_off(rw, g_col), mask=m_s & ok, cache_modifier=CODE_NT)
-                    buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sub_ok(j))
+                    buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sub_ok(j), cache_modifier=0x10)
 
     @flyc.jit
     def launch_ar_mxfp8_stream_int8(

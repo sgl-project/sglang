@@ -151,7 +151,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
     NR_LOG = NR.bit_length() - 1
     NG = (HEADS * QL + 15) // 16
     tk_tag = "_tkpp" if topk else ""
-    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v187{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
+    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v189{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
     if small:
         name += "_n32"
 
@@ -649,6 +649,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
                                 ds[h], num_records_bytes=i64_d_bytes
                             )
                             buffer_ops.buffer_store(got.load(), dr_h, off, mask=ok_h, cache_modifier=SYS)
+                    fx.rocdl.s_waitcnt(vmcnt=0)
 
         def run_window(w0, n, rj, bj, seqj, pgj, qdv, qsh, MODE, r_first, r_last):
             UNIT = MODE == 2
@@ -831,7 +832,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
 
         if const_expr(topk):
             rows = i32_num_reqs * QL
-            ktk = _min(i32_nwg, _min(rows, fx.Int32(256)))
+            ktk = _min(i32_nwg, _min(rows, fx.Int32(512)))
             first = i32_nwg - ktk
             if pid >= first:
                 wait_all()

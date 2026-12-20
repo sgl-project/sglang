@@ -57,7 +57,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
     mode = "own" if owned_res else "fullres"
     wtag = "wv17" if wave_mode else "v161"
     v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "") + ("_pe" if pack_e8m0 else "")
-    name = f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v187"
+    name = f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v189"
 
     @fx.struct
     class Shared:
@@ -122,7 +122,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                     buffer_ops.buffer_store(vs[h], rs, offs[h], mask=m if h == 0 else m & has1, cache_modifier=cm)
 
             def count(j):
-                return fx.Int32(buffer_ops.buffer_load(cr, rw0 + j * S, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+                return fx.Int32(buffer_ops.buffer_load(cr, rw0 + j * S, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
 
             def sub_ok(j):
                 return (j0 + j * S < q) & (rw0 + j * S < i32_rows)
@@ -230,7 +230,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                                 sc = buffer_ops.buffer_load(src_rs, fx.Int32(6144) + g_col, vec_width=1, dtype=fx.Uint8, mask=m_s & ok, cache_modifier=SYS)
                                 buffer_ops.buffer_store(piece, qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
                                 buffer_ops.buffer_store(sc, sr, _scale_off(rw, g_col), mask=m_s & ok, cache_modifier=CODE_NT)
-                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
+                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10)
                 else:
                     wv = row(arg_w, 0, always)
                     wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
@@ -257,7 +257,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                             ok = (j0 + ri < q) & (rw < i32_rows)
                             buffer_ops.buffer_store(pieces[r], qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
                             buffer_ops.buffer_store(scs[r], sr, _scale_off(rw, g_col), mask=m_s & ok, cache_modifier=CODE_NT)
-                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
+                        buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10)
 
             if reducer:
                 wv = row(arg_w, 0, always)
@@ -416,7 +416,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                             store_row(res_pks[r], arg_res + fx.Int64(rw) * ROWB, ok, 0)
                             buffer_ops.buffer_store(pieces[r], qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
                             buffer_ops.buffer_store(scs[r], sr, _scale_off(rw, g_col), mask=m_s & ok, cache_modifier=CODE_NT)
-                    buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
+                    buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10)
 
     @flyc.jit
     def launch_slots4_ar_stream_int8(

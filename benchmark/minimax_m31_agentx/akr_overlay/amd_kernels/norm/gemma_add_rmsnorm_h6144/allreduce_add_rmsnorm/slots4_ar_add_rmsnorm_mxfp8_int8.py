@@ -36,7 +36,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(rpw=1, wave_handoffs=True, use_e8m0
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "") + ("_pe" if pack_e8m0 else "")
-    name = f"slots4_int8_{codec}_{mode}_r{R}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v187"
+    name = f"slots4_int8_{codec}_{mode}_r{R}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v189"
 
     @fx.struct
     class Shared:
@@ -70,7 +70,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(rpw=1, wave_handoffs=True, use_e8m0
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
             cr = buffer_ops.create_buffer_resource_from_addr(arg_cnt, num_records_bytes=MAX_ROWS * 4)
-            e = fx.Int32(buffer_ops.buffer_load(cr, rw0, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+            e = fx.Int32(buffer_ops.buffer_load(cr, rw0, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
             has1 = tx < 256
             always = fx.Boolean(True)
             rws = [rw0 + r for r in range_constexpr(R)]
@@ -198,7 +198,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(rpw=1, wave_handoffs=True, use_e8m0
                     for r in range_constexpr(R):
                         buffer_ops.buffer_store(pieces[r], qr, _code_off(rws[r], p) // 4, mask=m_q & oks[r], cache_modifier=CODE_NT)
                         buffer_ops.buffer_store(scs[r], sr, _scale_off(rws[r], g_col), mask=m_s & oks[r], cache_modifier=CODE_NT)
-                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0)
+                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
 
             if reducer:
                 rv = [row(arg_r + fx.Int64(rws[r]) * fx.Int64(i32_sr * 2), 0, oks[r]) for r in range_constexpr(R)]
@@ -284,7 +284,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(rpw=1, wave_handoffs=True, use_e8m0
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
                         buffer_ops.buffer_store(pieces[r], qr, _code_off(rws[r], p) // 4, mask=m_q & oks[r], cache_modifier=CODE_NT)
                         buffer_ops.buffer_store(scs[r], sr, _scale_off(rws[r], g_col), mask=m_s & oks[r], cache_modifier=CODE_NT)
-                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0)
+                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_slots4_int8(

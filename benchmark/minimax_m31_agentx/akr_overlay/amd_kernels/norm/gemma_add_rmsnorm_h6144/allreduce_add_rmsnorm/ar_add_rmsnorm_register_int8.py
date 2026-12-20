@@ -33,7 +33,7 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     v18tag = "_dp" if direct_push else ""
-    name = f"ar_reg_int8_{codec}_{mode}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v187"
+    name = f"ar_reg_int8_{codec}_{mode}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v189"
 
     @fx.struct
     class Shared:
@@ -65,7 +65,7 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
             cr = buffer_ops.create_buffer_resource_from_addr(arg_cnt, num_records_bytes=MAX_ROWS * 4)
-            e = fx.Int32(buffer_ops.buffer_load(cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+            e = fx.Int32(buffer_ops.buffer_load(cr, rw, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
             off = tx * 4
             rowoff = fx.Int64(rw) * ROWB
             always = fx.Boolean(True)
@@ -121,7 +121,7 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
                     ypk = _norm_only(part, bf16x8(res_pk), wv)
                     outr = buffer_ops.create_buffer_resource_from_addr(arg_out + rowoff, num_records_bytes=ROWB)
                     buffer_ops.buffer_store(ypk, outr, off)
-                buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
+                buffer_ops.buffer_store(e, cr, rw, mask=tx == 0, cache_modifier=0x10)
 
             if reducer:
                 rr = buffer_ops.create_buffer_resource_from_addr(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB)
@@ -178,7 +178,7 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
                     ypk = _norm_only(part, bf16x8(res_pk), wv)
                     outr = buffer_ops.create_buffer_resource_from_addr(arg_out + rowoff, num_records_bytes=ROWB)
                     buffer_ops.buffer_store(ypk, outr, off)
-                buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
+                buffer_ops.buffer_store(e, cr, rw, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_ar_reg_int8(
