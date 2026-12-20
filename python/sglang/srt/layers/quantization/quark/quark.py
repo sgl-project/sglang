@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.base_config import (  # noqa: E501
@@ -45,6 +44,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -90,8 +90,6 @@ def _detect_nvfp4_source(config: Dict[str, Any]) -> Optional["Nvfp4SourceConfig"
 
     compressed-tensors NVFP4 is not supported at this time.
     """
-    from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
-
     quant_method = config.get("quant_method", "")
     quant_algo = (config.get("quant_algo") or "").upper()
 
@@ -313,8 +311,8 @@ _NAMED_MOE_LAYER = re.compile(
 #
 # The restriction is deliberate, and it carries more weight now that the opt-in
 # is --enforce-shared-experts-fusion: the DeepSeek-V4 recipes pass that flag as a
-# matter of course. can_fuse_shared_expert() is also reached from
-# quant_blocks_shared_experts_fusion() in models/deepseek_common/utils.py, so
+# matter of course. can_fuse_shared_expert() is also reached from the
+# DeepSeek-family shared-expert fusion gates, so
 # without this list a DeepSeek-family Quark MXFP4 checkpoint that excludes its
 # shared-expert body would silently start quantizing it. That combination is
 # unmeasured, and DeepSeek's layer 0 is a dense MLP, so the layer-0 probe below
@@ -393,9 +391,6 @@ class QuarkConfig(QuantizationConfig):
             set(name.split(".")[-1] for name in self._online_quantized_layers)
         )
         return layer_types, len(self._online_quantized_layers)
-
-    def get_linear_method(self) -> "QuarkLinearMethod":
-        return QuarkLinearMethod(self)
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
@@ -798,24 +793,24 @@ class QuarkConfig(QuantizationConfig):
         }
 
     def _check_scheme_supported(self, min_capability: int, error: bool = True) -> bool:
-        capability_tuple = get_device_capability()
-
-        if capability_tuple is not None:
-            assert 0 <= capability_tuple[1] < 10
-            capability = capability_tuple[0] * 10 + capability_tuple[1]
-
-            supported = capability >= min_capability
-            if error and not supported:
-                # Pass a single joined message; RuntimeError stringifies
-                # multiple positional args as a tuple repr.
-                raise RuntimeError(
-                    "Quantization scheme is not supported for "
-                    f"the current GPU. Min capability: {min_capability}. "
-                    f"Current capability: {capability}."
-                )
-            return supported
-        else:
+        major, minor = get_device_capability()
+        # (None, None): the device reports no compute capability.
+        if major is None:
             return False
+
+        assert 0 <= minor < 10
+        capability = major * 10 + minor
+
+        supported = capability >= min_capability
+        if error and not supported:
+            # Pass a single joined message; RuntimeError stringifies
+            # multiple positional args as a tuple repr.
+            raise RuntimeError(
+                "Quantization scheme is not supported for "
+                f"the current GPU. Min capability: {min_capability}. "
+                f"Current capability: {capability}."
+            )
+        return supported
 
     def _is_fp8_w8a8(
         self,
@@ -952,9 +947,10 @@ class QuarkConfig(QuantizationConfig):
     ) -> dict[str, Any]:
 
         proj_name = layer_name.split(".")[-1]
-        if proj_name in self.packed_modules_mapping:
-            shard_proj_names = self.packed_modules_mapping[proj_name]
-
+        shard_proj_names = self.packed_modules_mapping.get(proj_name)
+        # A projection mapped only to itself (Phi-3's qkv_proj) is one
+        # checkpoint tensor, so it is matched as a leaf instead of recursing.
+        if shard_proj_names and shard_proj_names != [proj_name]:
             # Convert fused_name --> [shard_names]
             shard_names = [
                 layer_name.replace(proj_name, shard_proj_name)
@@ -1194,7 +1190,7 @@ class QuarkConfig(QuantizationConfig):
         # naming it would point the user at the wrong fix.
         if not is_hip():
             return self._warn_online_mxfp4_unavailable("this is not a ROCm build")
-        if not envs.SGLANG_USE_AITER.get():
+        if not use_aiter():
             return self._warn_online_mxfp4_unavailable("SGLANG_USE_AITER is not set")
         if not is_gfx95_supported():
             return self._warn_online_mxfp4_unavailable(

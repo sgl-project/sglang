@@ -15,6 +15,10 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import (
     GDNAttentionCase,
     make_gdn_cases,
+    make_gdn_cuda_graph_cases,
+    make_gdn_layout_cases,
+    make_gdn_split_op_cases,
+    make_gdn_verify_cases,
     run_gdn_attention_case,
 )
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
@@ -29,188 +33,22 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=14, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=29, stage="base-b", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-large-amd")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestTritonGDNBackendCorrectness(CustomTestCase):
     CASES = make_gdn_cases("triton")
-    CUDA_GRAPH_CASES = (
-        GDNAttentionCase(
-            name="runner_cuda_graph_gdn_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_k_heads=2,
-            num_v_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
-    SPLIT_OP_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_split_op_gdn_extend_ragged_page_boundary",
-                backend="triton",
-                forward_mode=ForwardMode.EXTEND,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(0, 8, 16),
-                extend_lens=(15, 8, 1),
-            ),
-            32,
-        ),
-    )
+    CUDA_GRAPH_CASES = make_gdn_cuda_graph_cases("triton")
+    SPLIT_OP_CASES = make_gdn_split_op_cases("triton")
     # GDN verify covers EAGLE chain/tree plus the non-EAGLE chain spec
     # kinds (frozen_kv_mtp, dflash, ngram). All three pass against the
     # pure-PyTorch gated-delta recurrence reference; the GDN backend
     # treats them uniformly via the spec_info custom/tree mask.
-    EAGLE_VERIFY_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_eagle_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_eagle_verify_gdn_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_frozen_kv_mtp_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_dflash_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_ngram_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
-    EAGLE_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_eagle_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_eagle_verify_gdn_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_frozen_kv_mtp_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_dflash_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_ngram_verify_gdn_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
+    EAGLE_VERIFY_CASES = make_gdn_verify_cases("triton")
+    EAGLE_VERIFY_CUDA_GRAPH_CASES = make_gdn_verify_cases("triton", cuda_graph=True)
 
     def test_projected_gdn_attention_cases(self):
         for case in self.CASES:
@@ -241,37 +79,32 @@ class TestTritonGDNBackendCorrectness(CustomTestCase):
             num_v_heads=2,
             page_size=1,
             prefix_lens=(0,),
-            extend_lens=(198,),
-            mis_delimiter_indices=((5, 68, 132, 197),),
+            extend_lens=(201,),
+            mis_delimiter_indices=((5, 69, 134, 200),),
             conv_history_weight=0.25,
         )
         run_gdn_attention_case(self, case, max_context_len=256)
+
+    def test_multi_item_scoring_empty_query(self):
+        case = GDNAttentionCase(
+            name="gdn_mis_empty_query",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=2,
+            num_v_heads=2,
+            page_size=1,
+            prefix_lens=(0, 0),
+            extend_lens=(6, 8),
+            mis_delimiter_indices=((0, 2, 5), (3, 5, 7)),
+            conv_history_weight=0.25,
+        )
+        run_gdn_attention_case(self, case)
 
     # Layout-robustness. See dense/test_triton.py for the rationale.
     # shuffled_pages is the default for all tests; this method opts
     # into the more aggressive interleaved_pages + non_monotonic_extend.
     # GDN Triton handles all non-tidy layouts cleanly.
-    LAYOUT_ROBUSTNESS_CASES = (
-        GDNAttentionCase(
-            name="layout_gdn_extend_two_request",
-            backend="triton",
-            forward_mode=ForwardMode.EXTEND,
-            num_k_heads=4,
-            num_v_heads=4,
-            page_size=16,
-            prefix_lens=(0, 0),
-            extend_lens=(16, 16),
-        ),
-        GDNAttentionCase(
-            name="layout_gdn_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_k_heads=4,
-            num_v_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = make_gdn_layout_cases("triton")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

@@ -53,8 +53,11 @@ class Ideogram4DiTConfig(DiTConfig):
     # dedicated weight-only FP8 linears. Distilled fal checkpoints instead
     # store floating-point weights and must use ordinary TP-aware linears.
     use_weight_only_fp8_linears: bool = True
+    # The official dual-DiT loader casts the rotary buffer with the model.
+    use_model_dtype_for_rope: bool = True
 
 
 @dataclass
 class Ideogram4DistilledDiTConfig(Ideogram4DiTConfig):
     use_weight_only_fp8_linears: bool = False
+    use_model_dtype_for_rope: bool = False

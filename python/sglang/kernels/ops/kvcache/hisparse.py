@@ -74,6 +74,11 @@ def _jit_spec_module(
     )
 
 
+# Mirrors the static_asserts in kvcacheio/hisparse_spec.cuh.
+SPEC_SWAP_MAX_STEPS = 8
+SPEC_SWAP_MAX_OCCURRENCES = 16384
+
+
 def load_cache_to_device_buffer_spec_mla(
     *,
     top_k_tokens: torch.Tensor,
@@ -104,9 +109,12 @@ def load_cache_to_device_buffer_spec_mla(
     [host base address, row stride in bytes] for the shared HiCache host pool.
     """
     _, num_steps, num_top_k = top_k_tokens.shape
-    if not 2 <= num_steps <= 4 and not (num_steps == 1 and device_locs is not None):
+    if not 2 <= num_steps <= SPEC_SWAP_MAX_STEPS and not (
+        num_steps == 1 and device_locs is not None
+    ):
         raise ValueError(
-            f"HiSparse speculative swap requires 2-4 steps, or one resident-device step; got {num_steps}."
+            f"HiSparse speculative swap requires 2-{SPEC_SWAP_MAX_STEPS} steps, "
+            f"or one resident-device step; got {num_steps}."
         )
     hot_buffer_size = state.cache_policy.size(1)
     page_size = device_buffer_tokens.size(1) - hot_buffer_size
@@ -186,7 +194,7 @@ def load_cache_to_device_buffer_spec_mla(
         device_locs is not None,
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
-        min(8192, state.scratch_state.size(1) // 5),
+        min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5),
     )
     empty_device = torch.empty(0, device=device_buffer.device)
 
@@ -229,8 +237,6 @@ def _jit_sparse_module(
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
 ) -> Module:
-    # The four bool flags are compile-time kernel flags; the all-False
-    # private-host instantiation stays byte-identical.
     template_args = make_cpp_args(
         block_size,
         num_top_k,
@@ -358,6 +364,18 @@ def _load_cache_to_device_buffer_mla(
         f"hot_buffer_size ({hot_buffer_size}) must be >= num_top_k ({num_top_k})"
     )
 
+    if (
+        top_k_tokens.ndim != 2
+        or top_k_tokens.shape[1] != num_top_k
+        or top_k_device_locs.shape != top_k_tokens.shape
+        or top_k_tokens.dtype != torch.int32
+        or top_k_device_locs.dtype != torch.int32
+        or top_k_tokens.stride(1) != 1
+        or top_k_device_locs.stride(1) != 1
+    ):
+        raise ValueError(
+            "HiSparse top-k must be int32 [batch, num_top_k] with contiguous columns."
+        )
     record_miss_plan = miss_src is not None
     # Both extra sources are opt-in per caller: passing the tensor compiles that
     # branch in, omitting it keeps the two-source private-host kernel.

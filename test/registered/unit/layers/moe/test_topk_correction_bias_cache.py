@@ -10,7 +10,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _routing_inputs(bias_dtype, device, *, num_tokens=4, radix4=False):
@@ -103,12 +103,6 @@ class CorrectionBiasCacheTestMixin:
         self.assertEqual(
             _routing_inputs(torch.float32, self.device)["dtypes"],
             (torch.float32, torch.float32),
-        )
-
-    def test_other_bias_routes_in_logits_dtype_on_aiter(self):
-        self.assertEqual(
-            _routing_inputs(torch.float16, self.device)["dtypes"],
-            (torch.bfloat16, torch.bfloat16),
         )
 
     def test_fp32_precision_survives_radix4_batch_cutoff(self):

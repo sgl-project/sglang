@@ -16,7 +16,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestDeepseekV41BCGMultimodal(CustomTestCase):
@@ -85,9 +85,14 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     residual, kv, weight, weight, 1e-6, 1e-6, input_ids, image_id
                 )
 
-        layer = SimpleNamespace(
+        class Layer(SimpleNamespace):
+            def __call__(self, *, hidden_states, **kwargs):
+                return hidden_states
+
+        layer = Layer(
             engram=Engram(),
             hc_cfg=None,
+            boundary_mhc_fusions=False,
             forward_hc_pre_from_prev=lambda **kw: kw["state"],
         )
         model = SimpleNamespace(
@@ -95,6 +100,8 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
             engram_hasher=lambda *a: torch.zeros((3, 1), dtype=torch.long),
             late_layer_start=None,
             decoder_replay_tail=None,
+            engram_kv_stream=None,
+            _hoist_engram_kv=lambda *a, **k: None,
             start_layer=0,
             end_layer=1,
             layers=[layer],

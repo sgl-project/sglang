@@ -6,14 +6,21 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4 import (
-    CompressorDecodePlan,
     compress_norm_rope_store,
     fused_q_indexer_rope_hadamard_fp4_quant,
 )
+from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    select_candidate_block_ids,
+    select_candidate_block_ids_triton,
+)
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    _fp4_index_k_tile,
     finish_paged_indexer_topk,
+    finish_prefill_indexer_topk,
     fp4_index_logits_decode,
     fp4_index_logits_paged,
 )
@@ -25,11 +32,50 @@ from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import store_fp4_index_k_
 from sglang.srt.utils import get_device, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.deepseek_v4.common import (
+    make_legacy_context,
     quantize_fp4_indexer_ref,
     store_fp4_index_cache_ref,
 )
 
 register_cuda_ci(est_time=50, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper prefill selection",
+)
+@pytest.mark.parametrize("width,topk", [(21, 32), (1021, 16), (32781, 2048)])
+def test_fused_prefill_candidate_selection(width, topk):
+    # Distinct maxima make the selected set unambiguous.
+    logits = torch.randperm(width, device="cuda").float().repeat(3, 1)
+    lens = torch.tensor([0, width // 2, width], device="cuda")[:, None]
+    logits.masked_fill_(torch.arange(width, device="cuda")[None, :] >= lens, -torch.inf)
+    expected = select_candidate_block_ids(logits, lens, topk, 8)
+    actual = select_candidate_block_ids_triton(logits, lens, topk, 8)
+    torch.testing.assert_close(actual.sort().values, expected.sort().values)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper prefill selection",
+)
+def test_fused_prefill_writeback():
+    idx = torch.tensor([[6, -1, 2], [4, 1, 0]], device="cuda")
+    slots = torch.arange(50, 57, device="cuda")
+    tokens = torch.tensor([3, 1], device="cuda")
+    lens = torch.tensor([5, 3], device="cuda")
+    raw = torch.full((4, 3), -1, device="cuda", dtype=torch.int32)
+    pages = raw.clone()
+    finish_prefill_indexer_topk(idx, slots, tokens, lens, raw, pages, 7)
+    torch.testing.assert_close(
+        raw, raw.new_tensor([[-1, -1, -1], [0, 1, -1], [-1, -1, -1], [2, -1, -1]])
+    )
+    torch.testing.assert_close(
+        pages,
+        pages.new_tensor([[-1, -1, -1], [50, 51, -1], [-1, -1, -1], [52, -1, -1]]),
+    )
+
+
 register_cuda_ci(est_time=50, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 _is_xpu = is_xpu()
@@ -55,10 +101,7 @@ def test_fp4_fused_norm_rope_store_layout(num_tokens: int) -> None:
         torch.arange(1, num_tokens + 1, device=get_device(), dtype=torch.int64)
         * compress_ratio
     )
-    req_pool_indices = torch.arange(num_tokens, device=get_device(), dtype=torch.int64)
-    plan = CompressorDecodePlan.generate_legacy(
-        compress_ratio, req_pool_indices, seq_lens
-    )
+    plan = make_legacy_context(num_tokens, compress_ratio).make_decode_plan(seq_lens)
     loc = torch.arange(num_tokens, device=get_device(), dtype=torch.int64)
     freqs_cis = precompute_freqs_cis(
         64, int(seq_lens.max().item()) + 1, 0, 10000, 1, 32, 1
@@ -484,6 +527,37 @@ def test_fp4_paged_logits_replay(batch, ratio, width, masked):
                 )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires Hopper CUDA",
+)
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("masked", [False, True])
+def test_verify_reuses_key_tiles_under_replay(ratio, masked):
+    batch, group, width = 12, 6, 261
+    q, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    req = torch.arange(batch, device=q.device, dtype=torch.int32) // group
+    req_table = torch.zeros((2, width * ratio), device=q.device, dtype=torch.int32)
+    req_table[:, ::ratio] = (slots[::group] * ratio).to(torch.int32)
+    # Candidate blocks of 8 positions, drawn per row as the consumer layers see them.
+    mask = None
+    if masked:
+        keep = torch.rand((batch, (width + 7) // 8), device=q.device) < 0.25
+        mask = keep.repeat_interleave(8, dim=1)[:, :width].contiguous()
+    args = (q, weights, req, req_table, lens, table, PAGE_SIZE, width, ratio, mask)
+    fp4_index_logits_paged(*args, rows_per_request=group)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = fp4_index_logits_paged(*args, rows_per_request=group)
+    for offset in (0, 65, width):
+        lens.copy_((offset - torch.arange(batch, device=q.device) % group).clamp_min(0))
+        graph.replay()
+        expected = fp4_index_logits_paged(*args)
+        visible = torch.arange(width, device=q.device)[None, :] < lens[:, None]
+        torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA persistent kernels")
 @pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.parametrize("ratio,masked", [(1, False), (2, True)])
@@ -539,13 +613,99 @@ def test_fp4_paged_logits_balanced_matches_per_row_replay(heads, ratio, masked):
         )
 
 
+@triton.jit
+def _decode_index_k_kernel(table, slots, valid, k_low, k_high, page_size, row_stride):
+    rows = tl.program_id(0) * 64 + tl.arange(0, 64)
+    cols = tl.arange(0, 64)
+    low, high = _fp4_index_k_tile(
+        table,
+        tl.load(slots + rows).to(tl.int64),
+        tl.load(valid + rows) != 0,
+        page_size,
+        row_stride,
+        64,
+        64,
+    )
+    tl.store(k_low + rows[:, None] * 64 + cols[None, :], low)
+    tl.store(k_high + rows[:, None] * 64 + cols[None, :], high)
+
+
+@pytest.mark.skipif(_is_xpu, reason="Paged decode decodes keys with CUDA inline PTX")
+def test_fp4_index_k_tile_decodes_every_code_and_exponent():
+    """Every payload byte against every block exponent the quantizer writes (1..254),
+    in every block position and byte lane, decodes to the bits of the fp32 reference;
+    masked rows decode to +0."""
+    device = get_device()
+    exponents = torch.arange(1, 255, device=device)
+    # Slot 16e + 4r + j holds bytes 64j..64j+63 as four 16-byte groups, rotated by
+    # r through the block positions and by r within each group (so through the
+    # byte lanes of a word). Block b of the slot has exponent exponents[(e + b) %
+    # 254]. Over (e, r, j), every block position sees every exponent with all 256
+    # bytes.
+    groups = torch.arange(256, device=device, dtype=torch.uint8).view(4, 4, 16)
+    groups = groups[:, :, torch.randperm(16, device=device)]
+    rows = torch.stack(
+        [groups.roll(-r, dims=1).roll(-r, dims=2).reshape(4, 64) for r in range(4)]
+    ).view(16, 64)
+    pages = triton.cdiv(exponents.numel() * 16, PAGE_SIZE)
+    payload = rows.repeat(pages * PAGE_SIZE // 16, 1)
+    block = torch.arange(pages * PAGE_SIZE, device=device)[:, None] // 16
+    exps = exponents[(block + torch.arange(4, device=device)) % exponents.numel()]
+    table = torch.empty(pages, PAGE_SIZE * 68, device=device, dtype=torch.uint8)
+    table[:, : PAGE_SIZE * 64] = payload.view(pages, -1)
+    table[:, PAGE_SIZE * 64 :] = exps.to(torch.uint8).view(pages, -1)
+    # Visit every slot once, plus two extra tiles' worth of masked rows, all in
+    # shuffled order.
+    extra = 128
+    slots = torch.cat(
+        [
+            torch.arange(pages * PAGE_SIZE, device=device),
+            torch.randint(pages * PAGE_SIZE, (extra,), device=device),
+        ]
+    )
+    valid = torch.ones_like(slots, dtype=torch.int32)
+    valid[-extra:] = 0
+    order = torch.randperm(slots.numel(), device=device)
+    slots, valid = slots[order].to(torch.int32), valid[order].contiguous()
+    k_low = torch.empty(slots.numel(), 64, device=device, dtype=torch.bfloat16)
+    k_high = torch.empty_like(k_low)
+    _decode_index_k_kernel[(slots.numel() // 64,)](
+        table, slots, valid, k_low, k_high, PAGE_SIZE, table.stride(0)
+    )
+
+    # The visible rows hold the full sweep: per block position, all 254 x 256
+    # (exponent, byte) pairs; per byte lane, all 256 bytes.
+    shown = slots.long()[valid.bool()]
+    pairs = exps[shown].repeat_interleave(16, dim=-1) * 256 + payload[shown]
+    for b in range(4):
+        assert pairs[:, 16 * b : 16 * b + 16].unique().numel() == 254 * 256
+    for lane in range(4):
+        assert payload[shown][:, lane::4].unique().numel() == 256
+
+    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+    codes = payload[slots.long()].long()
+    scales = torch.ldexp(
+        torch.ones(codes.shape, device=device),
+        exps[slots.long()].repeat_interleave(16, dim=-1) - 127,
+    )
+
+    def reference(code):
+        value = torch.where((code & 8) != 0, -levels[code & 7], levels[code & 7])
+        value = (value * scales).to(torch.bfloat16)
+        return torch.where(valid.bool()[:, None], value, 0.0).view(torch.int16)
+
+    assert torch.equal(k_low.view(torch.int16), reference(codes & 15))
+    assert torch.equal(k_high.view(torch.int16), reference(codes >> 4))
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="Hopper paged indexer dispatch",
 )
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_hopper_indexer_backends_replay(ratio):
-    from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.layers.attention.dsv4.v41_indexer import TopKSelector, scoring
     from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
         DenseBlocksBackend,
     )
@@ -587,11 +747,19 @@ def test_hopper_indexer_backends_replay(ratio):
         is_verify=True,
     )
     kwargs = dict(
-        token_to_kv_pool=pool, req_to_token=req_table, use_deep_gemm_prefill=False
+        token_to_kv_pool=pool,
+        req_to_token=req_table,
+        selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
     )
-    full = FullTopKIndexer(**kwargs, use_deep_gemm_decode=False)
+    full = FullTopKIndexer(
+        **kwargs, use_deep_gemm_prefill=False, use_deep_gemm_decode=False
+    )
     candidates = DenseBlocksBackend(
-        **kwargs, candidate_topk_blocks=4, candidate_block_size=8
+        **kwargs,
+        candidate_topk_blocks=4,
+        candidate_block_size=8,
+        use_deep_gemm_publish=False,
+        use_deep_gemm_consume=False,
     )
     # DeepSelect fills a full top-k buffer of exactly live rows by topk, as at
     # runtime; the candidate paths also clear padded rows and columns.

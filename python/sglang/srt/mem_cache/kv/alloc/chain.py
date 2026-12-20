@@ -36,12 +36,15 @@ from sglang.kernels.ops.memory.allocator import (
 )
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.capacity import observe_only_read
 from sglang.srt.mem_cache.kv.alloc.band import (
     Band,
     FloatBand,
+    PinnedPages,
     allocator_operation,
     chain_byte_accounting_violations,
     flush_deferred_free_group,
+    network_pinned_pages,
     settle_pending_for_recovery,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import (
@@ -63,6 +66,7 @@ from sglang.srt.mem_cache.kv.alloc.pricing import (
     TakePlan,
     feasible,
     first_plan,
+    flush_ends_plan,
     move_order,
 )
 from sglang.srt.mem_cache.kv.alloc.pricing import plan as plan_layout
@@ -71,6 +75,13 @@ from sglang.srt.mem_cache.kv.alloc.pricing import (
     snapshot_chain,
 )
 from sglang.srt.mem_cache.kv.alloc.signals import NetworkWaiter
+from sglang.srt.mem_cache.kv.alloc.stage_capacity import (
+    StageCapacity,
+    StageGeometry,
+    check_stage_pools,
+    simulated_snapshot,
+    stage_geometry,
+)
 from sglang.srt.mem_cache.kv.memory.arena import KVArena
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.runtime_context import get_parallel
@@ -83,8 +94,36 @@ _NETWORK_ROWS = "network-rows"
 # units of 1/_GROWTH_SCALE page.
 _GROWTH_DECAY = 16
 _GROWTH_SCALE = 64
+# Distinct (prompt, decode) questions `max_new_tokens_for_memory` keeps
+# answers for; past it the answers are dropped and asked afresh.
+_MAX_NEW_TOKENS_MEMO_SIZE = 4096
 
 logger = logging.getLogger(__name__)
+
+
+def _units_key(demands: Mapping[str, int]) -> Tuple[Tuple[str, int], ...]:
+    """A demand of units per band as a question pipeline stages compare."""
+    return tuple(sorted(demands.items()))
+
+
+def _own_take_extent(
+    band: Band, take, extent: Optional[Tuple[int, int]]
+) -> Optional[Tuple[int, int]]:
+    """Widen a flushed end's pinned ``extent`` to cover its own post-take
+    frontier (``take``), decided purely from logical state so every rank picks
+    the exact same packed span on both device pack and host flush."""
+    if band.grow_direction == "float" or take is None or take.count() == 0:
+        return extent
+    first, end = band._span_range()
+    if band.grow_direction == "up":
+        keep_end = min(end, take.high_byte // band.entry_bytes_per_page)
+        if extent is not None:
+            keep_end = max(keep_end, extent[1])
+        return (first, keep_end) if keep_end > first else extent
+    keep_first = max(first, take.low_byte // band.entry_bytes_per_page)
+    if extent is not None:
+        keep_first = min(keep_first, extent[0])
+    return (keep_first, end) if keep_first < end else extent
 
 
 def _one_operation(method):
@@ -115,7 +154,9 @@ class _ScopedPhysicalTakes:
         self.demands = {name: n for name, n in demands.items() if n > 0}
         # Make the rearrangement this reservation needs before any take is
         # issued, so the takes then fit in place, in whatever order they come.
-        if not allocator.lay_out_for(self.demands):
+        # Under pipeline stages, which decide on snapshots that fix no page, none is
+        # fixed here: a host load's reservation ends inside the scope that took it.
+        if not allocator.lay_out_for(self.demands, keep_host_holes=True):
             raise RuntimeError(
                 "physical reservation needs reclamation before its scope"
             )
@@ -155,18 +196,14 @@ class _ScopedPhysicalTakes:
 
 class ChainRoles(msgspec.Struct, frozen=True, kw_only=True):
     """Sub-pool names by role: the virtual-id owner, the sliding window that
-    binds the owner's virtual pages, and the per-request state slots."""
+    binds the owner's virtual pages, the per-request state slots, and the
+    request sub-pools, whose units bind request rows."""
 
     owner: str
     window: Optional[str] = None
     state: Optional[str] = None
     windows: Tuple[str, ...] = ()
-
-
-def _chain_order(bands: Sequence[Band]) -> Tuple[Band]:
-    """Low byte to high byte: the grow-up end, the floats, the grow-down end."""
-    rank = {"up": 0, "float": 1, "down": 2}
-    return tuple(sorted(bands, key=lambda band: rank[band.grow_direction]))
+    requests: Tuple[str, ...] = ()
 
 
 def _wire_chain(chain: Sequence[Band]) -> None:
@@ -214,12 +251,20 @@ def take_new_pages(
             if owner.place_pages(new_virtual_pages, num_new_pages, consumer) is None:
                 return None
         else:
-            owner.ids.bind(new_virtual_pages, physical_pages)
-            owner._maybe_zero_pages(physical_pages)
+            owner._bind_pages(new_virtual_pages, physical_pages)
     # A rebind moves the capacity epoch; a step within its pages takes none.
     if num_new_pages > 0:
         owner.free_virtual_ids = owner.free_virtual_ids[num_new_pages:]
     return out_indices
+
+
+def _shared_copy(ids, bands: int):
+    """Ids that ``bands`` ledgers record, as ``(ids, copy)`` for each band's
+    `Band.set_inflight_forward`: one copy they share when several record a
+    tensor (a ledger never writes its ids), else the ids for a band to copy."""
+    if bands > 1 and isinstance(ids, torch.Tensor) and ids.numel() > 0:
+        return ids.clone(), False
+    return ids, True
 
 
 class ChainAllocator(BaseTokenToKVPoolAllocator):
@@ -232,17 +277,23 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     # State slots acquire allocates for a fresh request (its working slot and
     # initial tracking slots); the storage binds it from the state policy.
     fresh_request_state_slots = 1
-    # Bound at construction: the sizing plan, the request rows' memory, and
-    # (once the storage binds them) each window's retained tail by sub-pool.
+    # Bound at construction: the sizing plan, and (once the storage binds
+    # them) each window's retained tail by sub-pool.
     plan = None
-    request_memory = None
     retained_windows: Optional[Dict[str, int]] = None
+    # Under pipeline parallelism, every stage's geometry, which every capacity
+    # question is asked of (`install_stage_capacity`); None on a single stage.
+    stage_capacity: Optional[StageCapacity] = None
+    # Every stage's simulated snapshot, kept until the capacity epoch moves.
+    _stage_memo: Tuple[Optional[int], Tuple[ChainSnapshot, ...]] = (None, ())
+    # The state sub-pool's band; None without recurrent state.
+    mamba_allocator: Optional[Band] = None
 
     # Base init writes `self.size`; the chain computes its capacity.
     @property
     def size(self) -> int:
-        """Token capacity: without a window, held plus `available_size`, so the
-        leak census's available term cancels; with one, the smaller side share."""
+        """Token capacity for observers: held plus `available_size` with no window
+        (the leak census's available term cancels), else the smaller side share."""
         if not self._windows:
             return self.available_size() + self.full_attn_allocator.allocated_count()
         return min(self._size_full, self._size_swa)
@@ -250,6 +301,13 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     @size.setter
     def size(self, value) -> None:
         pass
+
+    def register_cpu_retraction_draft_pools(self, pools) -> None:
+        # Draft pools are indexed by physical rows, but this chain hands out virtual ids.
+        raise NotImplementedError(
+            "CPU retraction of separate draft KV pools is not supported with the "
+            "unified memory pool"
+        )
 
     def __init__(
         self,
@@ -266,6 +324,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         full_cap_tokens: Optional[int] = None,
         full_max_total_num_tokens: Optional[int] = None,
         swa_max_total_num_tokens: Optional[int] = None,
+        request_rows: Optional[int] = None,
     ):
         # Token bands share widened virtual pages. A replicated draft carries
         # every token inside its entries; target views select the rank's rows.
@@ -333,13 +392,28 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 lazy_compaction=lazy_compaction,
                 **band,
             )
-        # Role order: owner, window, state. Every fan-out walks this tuple.
+        # A request sub-pool's virtual ids are the request table's rows.
+        assert not roles.requests or request_rows, "request units bind table rows"
+        self.request_allocators: Dict[str, Band] = {
+            name: FloatBand(
+                sub_pool_name=name,
+                is_id_owner=False,
+                virtual_num_pages=request_rows,
+                page_size=1,
+                lazy_compaction=False,
+                pads_inside_sink=True,
+                **band,
+            )
+            for name in roles.requests
+        }
+        # Role order: owner, window, state, requests. Every fan-out walks this tuple.
         self.members: Tuple[Band, ...] = tuple(
             b
             for b in (
                 self.full_attn_allocator,
                 *self.window_allocators.values(),
                 self.mamba_allocator,
+                *self.request_allocators.values(),
             )
             if b is not None
         )
@@ -359,8 +433,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         self._growth: Dict[str, int] = {b.sub_pool_name: 0 for b in self.bands}
         self._snapshot_key: Optional[int] = None
         self._snapshot_memo: Optional[ChainSnapshot] = None
-        # Largest-fit reads, each kept until the capacity epoch moves.
-        self._fit_memo: Dict[Hashable, Tuple[tuple, int]] = {}
+        # `max_new_tokens_for_memory`'s answers by question: an empty pool's,
+        # so they change only with the pool's geometry (`_reset_geometry_memo`).
+        self._max_new_tokens_memo: Dict[tuple, Optional[int]] = {}
         self._window_capacity_from_sizing = full_max_total_num_tokens is not None
         self._set_token_shares(full_max_total_num_tokens, swa_max_total_num_tokens)
 
@@ -450,12 +525,20 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
 
     def _snapshot_key_now(self) -> int:
         """The chain's capacity epoch and, per band, its compaction mode, which
-        is not a capacity field."""
+        is not a capacity field. Every capacity read goes through here, so the
+        state slots an open free group holds back are freed first: the bands
+        share the arena, and a free outside a group would have given them back."""
+        self._settle_state_free_group()
         epoch = bits = 0
         for band in self.bands:
             epoch += band._capacity_epoch
             bits = (bits << 1) | bool(band.lazy_compaction)
         return (epoch << len(self.bands)) | bits
+
+    def pricing_key(self) -> int:
+        """What every capacity answer depends on besides its question: the key
+        `pricing_snapshot` (and each stage's snapshot) is kept under."""
+        return self._snapshot_key_now()
 
     def pricing_snapshot(self) -> ChainSnapshot:
         """The bands' snapshot every capacity decision prices on, kept until
@@ -521,143 +604,289 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             return []
         return [f"[chain] stale pricing snapshot: {self._snapshot_memo} != {fresh}"]
 
-    def _cap_full_available(self, tokens):
-        return self.full_attn_allocator.cap_available(tokens)
-
-    # -- capacity reads --
+    # -- pipeline stages --
     #
-    # Each read is the largest demand of one sub-pool ALONE that the take's own
-    # layout search serves now (tokens, or slots for the state sub-pool).
-    # Sub-pools share bytes, so availabilities do not add up; ask
-    # `ensure_capacity` whether a joint demand fits.
+    # Every stage holds the same units in its own arena and asks each capacity
+    # question of every stage's simulated snapshot, so every stage decides alike.
+
+    def stage_geometry(self) -> StageGeometry:
+        """This stage's arena bytes and bands, as every stage prices them."""
+        id_owners = tuple(
+            band.sub_pool_name
+            for band in (self.full_attn_allocator, self.mamba_allocator)
+            if band is not None
+        )
+        return stage_geometry(
+            self.pricing_snapshot(),
+            id_owners=id_owners,
+            window_tokens=self._size_swa,
+        )
+
+    def _stage_pools(self) -> Tuple[Tuple[str, ...], int]:
+        return tuple(sorted(band.sub_pool_name for band in self.bands)), self.page_size
+
+    def agree_on_stage_shares(self, group) -> None:
+        """Every stage in ``group`` joins, whatever its bands: all must plan the same
+        sub-pools, then with a window each keeps the smallest FULL and window shares,
+        so request limits and the HiCache host pools sized from them agree."""
+        every = [None] * torch.distributed.get_world_size(group)
+        torch.distributed.all_gather_object(
+            every,
+            (self._stage_pools(), self._size_full, self._size_swa),
+            group=group,
+        )
+        check_stage_pools([pools for pools, _, _ in every])
+        if self._windows:
+            self._size_full = min(full for _, full, _ in every)
+            self._size_swa = min(window for _, _, window in every)
+            self._size_window_host_pools()
+
+    def install_stage_capacity(
+        self,
+        stage: int,
+        geometries: Sequence[StageGeometry],
+        *,
+        checks: bool = False,
+    ) -> None:
+        """Answer capacity questions as stage ``stage`` of ``geometries`` (stage order),
+        asking every stage; each keeps the smallest nominal window share."""
+        if geometries[stage] != self.stage_geometry():
+            raise ValueError(f"stage {stage}'s geometry is not this chain's")
+        check_stage_pools([(g.sub_pools(), g.page_size) for g in geometries])
+        if self._windows:
+            self._size_swa = min(geometry.window_tokens for geometry in geometries)
+        self.stage_capacity = StageCapacity(stage, geometries, checks=checks)
+        self._stage_memo = (None, ())
+        self._reset_geometry_memo()
+
+    def _logical_counts(self) -> Tuple[Dict[str, int], Dict[str, int]]:
+        """Live pages per band, and virtual pages in use per id owner: what
+        every stage holds alike."""
+        live = {
+            band.sub_pool_name: band.allocated_count() // band.page_size
+            for band in self.bands
+        }
+        used = {
+            band.sub_pool_name: band.ids.num_virtual_ids
+            - band.min_page_index
+            - len(band.free_virtual_ids)
+            for band in (self.full_attn_allocator, self.mamba_allocator)
+            if band is not None
+        }
+        return live, used
+
+    def _stage_snapshots(self) -> Tuple[ChainSnapshot, ...]:
+        """The snapshots each capacity question is asked of: the pricing snapshot on a
+        single stage, else every stage's simulated snapshot, in stage order."""
+        capacity = self.stage_capacity
+        if capacity is None:
+            return (self.pricing_snapshot(),)
+        key = self._snapshot_key_now()
+        if self._stage_memo[0] != key:
+            live, used = self._logical_counts()
+            self._stage_memo = (
+                key,
+                tuple(
+                    simulated_snapshot(geometry, live, used)
+                    for geometry in capacity.geometries
+                ),
+            )
+        return self._stage_memo[1]
+
+    def _ask(
+        self,
+        op: str,
+        key: Callable[[], Any],
+        on_stage: Callable[[ChainSnapshot], Any],
+        combine: Callable = all,
+    ):
+        """Question ``(op, key())`` answered by ``on_stage`` on the pricing snapshot,
+        or under pipeline stages ``combine`` of its answers on every stage's
+        snapshot; ``key`` is built only for the stages' digest."""
+        capacity = self.stage_capacity
+        if capacity is None:
+            return on_stage(self.pricing_snapshot())
+        answer = combine(on_stage(s) for s in self._stage_snapshots())
+        if capacity.checks:
+            capacity.note(op, key(), answer)
+        return answer
+
+    def _decided_take(self, demands: Dict[str, int]) -> Optional[bool]:
+        """Whether a take of ``demands`` (units per band) succeeds on every pipeline
+        stage; None on a single stage, where the take itself decides."""
+        if self.stage_capacity is None:
+            return None
+        demands = {n: d for n, d in demands.items() if d > 0}
+        return self._ask(
+            "take",
+            lambda: _units_key(demands),
+            lambda s: self._units_fit_on(s, demands),
+        )
+
+    def _refused_decided_take(self, decided: Optional[bool], demands) -> None:
+        # The only fixed pages under pipeline stages are a host load's reservation,
+        # held only inside its own scope, which laid out every take of that load.
+        if decided:
+            raise RuntimeError(
+                f"this pipeline stage cannot take {demands}, which every "
+                "stage decided it takes"
+            )
+
+    def stage_counts(self) -> Tuple[Dict[str, int], Dict[str, int]]:
+        """The units every stage holds alike (`_logical_counts`)."""
+        return self._logical_counts()
+
+    # -- capacity questions --
+    #
+    # Sub-pools share bytes and demands mix per-token and per-request units, so
+    # decisions ask the demand itself; the scalar reads below are observer estimates.
 
     def units_fit(self, demands: Dict[str, int]) -> bool:
-        """Whether a take of these units (pages of a token sub-pool, slots of
-        the state sub-pool) succeeds now, by the take's own checks."""
-        owner = self.full_attn_allocator
-        owner_pages = demands.get(owner.sub_pool_name, 0)
-        if owner_pages > len(owner.free_virtual_ids):
+        """Whether a take of these units (pages of a token sub-pool, slots of the
+        state sub-pool) succeeds now by the take's own checks, on every PP stage."""
+        state = self.mamba_allocator
+        if state is not None and state.sub_pool_name in demands:
+            self._settle_state_free_group()
+        return self._ask(
+            "units_fit",
+            lambda: _units_key(demands),
+            lambda snapshot: self._units_fit_on(snapshot, demands),
+        )
+
+    def _units_fit_on(self, snapshot: ChainSnapshot, demands: Dict[str, int]) -> bool:
+        owner = snapshot.band(self.full_attn_allocator.sub_pool_name)
+        owner_pages = demands.get(owner.name, 0)
+        if owner_pages > owner.free_virtual_pages:
             return False
         if self._full_cap_reclaim(owner_pages * self.page_size):
             return False
         # A window binds the owner's virtual pages: it can never hold more.
-        bound = owner.ids.num_virtual_ids - owner.min_page_index
+        bound = owner.num_virtual_pages - owner.min_page
         if any(demands.get(w.sub_pool_name, 0) > bound for w in self._windows):
             return False
         state = self.mamba_allocator
-        if state is not None and demands.get(state.sub_pool_name, 0) > len(
-            state.free_virtual_ids
+        if (
+            state is not None
+            and demands.get(state.sub_pool_name, 0)
+            > snapshot.band(state.sub_pool_name).free_virtual_pages
         ):
             return False
-        return feasible(
-            self.pricing_snapshot(), {n: d for n, d in demands.items() if d > 0}
+        return feasible(snapshot, {n: d for n, d in demands.items() if d > 0})
+
+    def _estimated_pages(self, names: Tuple[str, ...]) -> int:
+        """Pages each of ``names`` could take together by free bytes, index space, id
+        room and FULL cap; it ignores alignment, fixed and pending pages, so may err."""
+        # The least over every stage's simulated snapshot, so every stage agrees.
+        return min(
+            self._estimated_pages_on(snapshot, names)
+            for snapshot in self._stage_snapshots()
         )
 
-    def _largest_fit(self, query: Hashable, names: Tuple[str, ...], hi: int) -> int:
-        """The most units that fit when each of ``names`` takes that many; a fit
-        is downward closed, so a binary search finds the boundary."""
-        key = (self._snapshot_key_now(), self.full_attn_allocator.max_live_tokens, hi)
-        memo = self._fit_memo.get(query)
-        if memo is not None and memo[0] == key:
-            return memo[1]
-        hi = max(0, hi)
-        low = self._ends_only_fit(names, hi)
-        if low is None:
-            low, high = 0, hi
-            while low < high:
-                mid = (low + high + 1) // 2
-                if self.units_fit(dict.fromkeys(names, mid)):
-                    low = mid
-                else:
-                    high = mid - 1
-        self._fit_memo[query] = (key, low)
-        return low
-
-    def _ends_only_fit(self, names: Tuple[str, ...], hi: int) -> Optional[int]:
-        """`_largest_fit` by arithmetic on a chain with no float, checked against
-        `units_fit` at the answer and one past it so it equals the search's; None
-        (search instead) with a float, or when the arithmetic misses."""
-        if any(b.grow_direction == "float" for b in self.bands):
-            return None
-        named = [self.bands[self._band_positions[name]] for name in names]
-        if len(named) == 1:
-            band = named[0]
-            units = band._available_tokens() // band.page_size
-            for other in self.bands:
-                if other is not band and not other.moves_blocked():
-                    units += (
-                        other._reusable_pages() * other.entry_bytes_per_page
-                    ) // band.entry_bytes_per_page
-        else:
-            room = named[0]._current_gap_bytes()
-            for band in self.bands:
-                if band in named or not band.moves_blocked():
-                    room += band._reusable_pages() * band.entry_bytes_per_page
-            units = room // sum(band.entry_bytes_per_page for band in named)
-            for band in named:
-                units = min(
-                    units,
-                    band._reusable_pages()
-                    + band.num_pages
-                    - band.min_page_index
-                    - band._allocated_pages(),
-                )
+    def _estimated_pages_on(
+        self, snapshot: ChainSnapshot, names: Tuple[str, ...]
+    ) -> int:
+        owner_name = self.full_attn_allocator.sub_pool_name
+        owner_snap = snapshot.band(owner_name)
+        # Every band's first page lies past the padding sink.
+        sink = min(b.min_page * b.page_bytes for b in snapshot.bands)
+        free_bytes = (
+            snapshot.total_bytes
+            - sink
+            - sum(b.live * b.page_bytes for b in snapshot.bands)
+        )
+        named = [snapshot.bands[snapshot.index(name)] for name in names]
+        pages = max(0, free_bytes) // sum(b.page_bytes for b in named)
+        for b in named:
+            # Its id owner's room: an owner's own free ids; a window binds
+            # the token owner's.
+            if b.name in self.window_pool_names():
+                id_room = owner_snap.num_virtual_pages - owner_snap.min_page
+            elif b.name in self.request_allocators:
+                # A request band mints no ids: each live unit binds one
+                # request table row, its id. Row 0 is the table's padding
+                # row; the band's own padding (`min_page`) is physical and
+                # bounds the units below.
+                id_room = b.num_virtual_pages - 1 - b.live
+            else:
+                id_room = b.free_virtual_pages
+            pages = min(pages, b.num_pages - b.min_page - b.live, id_room)
         owner = self.full_attn_allocator
-        if owner in named and owner.max_live_tokens is not None:
+        if owner.sub_pool_name in names and owner.max_live_tokens is not None:
             room = max(0, owner.max_live_tokens - owner.allocated_count())
-            units = min(units, room // self.page_size)
-        units = max(0, min(units, hi))
-        if units and not self.units_fit(dict.fromkeys(names, units)):
-            return None
-        if units < hi and self.units_fit(dict.fromkeys(names, units + 1)):
-            return None
-        return units
+            pages = min(pages, room // self.page_size)
+        return max(0, pages)
 
-    def _id_bound(self, band: Band) -> int:
-        """Units a sub-pool's demand can never exceed: its id owner's room."""
-        if band is self.mamba_allocator:
-            return len(band.free_virtual_ids)
-        owner = self.full_attn_allocator
-        if band is owner:
-            return len(owner.free_virtual_ids)
-        return owner.ids.num_virtual_ids - owner.min_page_index
-
-    def units_available(self, sub_pool: str) -> int:
-        """The sub-pool's availability (see the contract above): a take of at
-        most this many units of it alone succeeds now, and one more does not."""
+    def estimated_units_available(self, sub_pool: str) -> int:
+        """An estimate of what ``sub_pool`` alone could still take, in tokens (slots for
+        state, rows for a request sub-pool), for observers; reading it inside a
+        capacity decision is a violation."""
+        observe_only_read("ChainAllocator.estimated_units_available")
         band = self.bands[self._band_positions[sub_pool]]
-        pages = self._largest_fit((sub_pool,), (sub_pool,), self._id_bound(band))
-        return pages if band is self.mamba_allocator else pages * self.page_size
+        pages = self._estimated_pages((sub_pool,))
+        units = band is self.mamba_allocator or sub_pool in self.request_allocators
+        return pages if units else pages * self.page_size
+
+    def state_slots_fit(self, count: int) -> bool:
+        """Whether ``count`` state slots can be taken now."""
+        return count <= 0 or self.units_fit({self.mamba_allocator.sub_pool_name: count})
+
+    def state_slots_fit_in_place(self, count: int) -> bool:
+        """Whether ``count`` state slots can be taken now without moving a page:
+        where the bands stand, around send-held bytes, so the take needs no
+        relief (compaction or relayout) and waits for no send. Under pipeline
+        stages, on every stage's snapshot, so all of them answer alike."""
+        if count <= 0:
+            return True
+        name = self.mamba_allocator.sub_pool_name
+        demands = {name: count}
+
+        def in_place(snapshot: ChainSnapshot) -> bool:
+            return (
+                count <= snapshot.band(name).free_virtual_pages
+                and plan_layout(snapshot, demands, NO_MOVE) is not None
+            )
+
+        if self.stage_capacity is None:
+            return in_place(self.held_snapshot())
+        return self._ask("state_in_place", lambda: _units_key(demands), in_place)
+
+    def estimated_state_slots_available(self) -> int:
+        """`estimated_units_available` of the state sub-pool: observers only."""
+        return self.estimated_units_available(self.mamba_allocator.sub_pool_name)
+
+    def held_units(self, sub_pool: str) -> int:
+        """Units sub-pool ``sub_pool`` holds now: tokens (slots for state)."""
+        return self.bands[self._band_positions[sub_pool]].allocated_count()
+
+    # The scalar reads the shared allocator interface requires: estimates
+    # (`estimated_units_available`), never for decisions.
 
     def available_size(self) -> int:
-        """Tokens one more token allocation can take now, the owner and every
-        window taking each token together; without a window, `full_available_size`."""
+        """An estimate of the tokens one more token allocation could take, the owner
+        and every window taking each token together. Observers only."""
+        observe_only_read("ChainAllocator.available_size")
         names = tuple(
             b.sub_pool_name for b in (self.full_attn_allocator, *self._windows)
         )
-        hi = self._id_bound(self.full_attn_allocator)
-        return self._largest_fit(names, names, hi) * self.page_size
+        return self._estimated_pages(names) * self.page_size
 
     def owner_available_size(self):
-        """What the token pool can serve now: its full-attention side."""
+        """An estimate of the token sub-pool's availability. Observers only."""
         return self.full_available_size()
 
     def full_available_size(self) -> int:
-        return self.units_available(self.full_attn_allocator.sub_pool_name)
+        return self.estimated_units_available(self.full_attn_allocator.sub_pool_name)
 
     def swa_available_size(self) -> int:
         if self.swa_attn_allocator is None:
             raise AttributeError("a chain without a window has no window tokens")
-        return self.units_available(self.swa_attn_allocator.sub_pool_name)
+        return self.estimated_units_available(self.swa_attn_allocator.sub_pool_name)
 
     def window_available_size(self, sub_pool: str) -> int:
-        """What a take from window sub-pool ``sub_pool`` can serve now."""
+        """An estimate of window sub-pool ``sub_pool``'s availability."""
         if sub_pool not in self.window_pool_names():
             raise KeyError(f"no window sub-pool {sub_pool!r}")
-        return self.units_available(sub_pool)
-
-    def state_slots_available(self) -> int:
-        return self.units_available(self.mamba_allocator.sub_pool_name)
+        return self.estimated_units_available(sub_pool)
 
     def conserve_full_available_size(self) -> int:
         """The sizing's nominal owner share minus the owner tokens held: the
@@ -667,21 +896,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def conserve_swa_available_size(self) -> int:
         """The sizing's nominal window share minus the window tokens held."""
         return self._size_swa - self.swa_attn_allocator.allocated_count()
-
-    def schedulable_full_available_size(self) -> int:
-        return self.full_available_size()
-
-    def schedulable_swa_available_size(self) -> int:
-        return self.swa_available_size()
-
-    @property
-    def current_full_capacity(self) -> int:
-        """Owner tokens held now plus what the owner alone could still take."""
-        return self.full_available_size() + self.full_attn_allocator.allocated_count()
-
-    @property
-    def current_swa_capacity(self) -> int:
-        return self.swa_available_size() + self.swa_attn_allocator.allocated_count()
 
     @property
     def size_full(self) -> int:
@@ -713,13 +927,19 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
 
     def owner_tokens_only_owner_frees_serve(self, owner_pages: int) -> int:
         """Of a take of ``owner_pages`` owner pages, the tokens only freeing owner
-        tokens makes room for (past the FULL live-token cap or the owner's free
-        ids), so an eviction can count them before it walks."""
-        owner = self.full_attn_allocator
-        short_ids = max(0, owner_pages - len(owner.free_virtual_ids))
-        return max(
-            self._full_cap_reclaim(owner_pages * self.page_size),
-            short_ids * self.page_size,
+        tokens makes room for (past the FULL live-token cap or the owner's free ids,
+        the most over PP stages), so an eviction can count them before it walks."""
+        owner = self.full_attn_allocator.sub_pool_name
+
+        def on_stage(snapshot: ChainSnapshot) -> int:
+            short_ids = max(0, owner_pages - snapshot.band(owner).free_virtual_pages)
+            return max(
+                self._full_cap_reclaim(owner_pages * self.page_size),
+                short_ids * self.page_size,
+            )
+
+        return self._ask(
+            "owner_frees_serve", lambda: owner_pages, on_stage, combine=max
         )
 
     def window_pool_names(self) -> Tuple[str, ...]:
@@ -751,6 +971,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             demands[name] = -(-int(tokens) // page)
         if self.mamba_allocator is not None:
             demands[self.mamba_allocator.sub_pool_name] = int(demand.state_slots)
+        for name in self.request_allocators:
+            demands[name] = int(demand.request_rows)
         return demands
 
     def ensure_capacity(self, demand: KVDemand) -> bool:
@@ -769,58 +991,100 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         sub-pool, slots for state) are evicted, or in an empty pool. Every
         admission question asks this, so an admitted demand is one the take
         serves. Token counts may be fractional expected values."""
-        full_tokens = demand.full_tokens
         window_tokens = dict(demand.window_tokens)
-        state_slots = demand.state_slots
         if set(window_tokens) != set(self.window_pool_names()):
             raise ValueError(
                 f"admission must name every window: got {sorted(window_tokens)}, "
                 f"the pool keeps {sorted(self.window_pool_names())}"
             )
-        if full_tokens < 0 or any(t < 0 for t in window_tokens.values()):
-            return False
         evictable = {} if empty_pool or evictable is None else evictable
-        owner = self.full_attn_allocator
+        units = self._admission_units(demand, evictable, empty_pool)
+
+        def key():
+            return (
+                demand.full_tokens,
+                tuple(sorted(window_tokens.items())),
+                demand.state_slots,
+                demand.request_rows,
+                tuple(sorted(evictable.items())),
+                empty_pool,
+            )
+
+        if units is None:
+            return self._ask("admits", key, lambda snapshot: False)
+        demands, reclaim = units
+        return self._ask(
+            "admits",
+            key,
+            lambda snapshot: self._admits_on(
+                snapshot, demand.state_slots, demands, reclaim, empty_pool
+            ),
+        )
+
+    def _admission_units(
+        self, demand: KVDemand, evictable: Dict[str, int], empty_pool: bool
+    ) -> Optional[Tuple[Dict[str, int], Dict[str, int]]]:
+        """The units ``demand`` takes and those ``evictable`` frees, per band;
+        None when it fits no stage (negative counts, the FULL cap)."""
+        full_tokens = demand.full_tokens
+        if full_tokens < 0 or any(t < 0 for t in demand.window_tokens.values()):
+            return None
+        owner = self.full_attn_allocator.sub_pool_name
         # Expected decode lengths may be fractional; a page holds whole tokens.
         full_tokens = math.ceil(full_tokens)
         if self._full_cap_reclaim(full_tokens, empty_pool=True):
-            return False
+            return None
         if self._full_cap_reclaim(full_tokens, empty_pool=empty_pool) > evictable.get(
-            owner.sub_pool_name, 0
+            owner, 0
         ):
-            return False
+            return None
         page = self.page_size
-        demands = {owner.sub_pool_name: -(-full_tokens // page)}
-        reclaim = {owner.sub_pool_name: evictable.get(owner.sub_pool_name, 0) // page}
-        owner_pages = owner.ids.num_virtual_ids - owner.min_page_index
-        for window in self._windows:
-            name = window.sub_pool_name
-            demands[name] = -(-math.ceil(window_tokens[name]) // page)
-            # A window binds the owner's virtual pages: it can never hold more.
-            if demands[name] > owner_pages:
-                return False
+        demands = {owner: -(-full_tokens // page)}
+        reclaim = {owner: evictable.get(owner, 0) // page}
+        for name in self.window_pool_names():
+            demands[name] = -(-math.ceil(demand.window_tokens[name]) // page)
             reclaim[name] = evictable.get(name, 0) // page
+        state = self.mamba_allocator
+        if state is not None:
+            demands[state.sub_pool_name] = int(demand.state_slots)
+            reclaim[state.sub_pool_name] = int(evictable.get(state.sub_pool_name, 0))
+        # Request units are never cached, so nothing evictable frees one.
+        for name in self.request_allocators:
+            demands[name] = int(demand.request_rows)
+            reclaim[name] = 0
+        return demands, reclaim
+
+    def _admits_on(
+        self,
+        snapshot: ChainSnapshot,
+        state_slots,
+        demands: Dict[str, int],
+        reclaim: Dict[str, int],
+        empty_pool: bool,
+    ) -> bool:
+        """`admits` on one stage's ``snapshot``: its ids, then its layout."""
+        owner = snapshot.band(self.full_attn_allocator.sub_pool_name)
+        owner_pages = owner.num_virtual_pages - owner.min_page
+        # A window binds the owner's virtual pages: it can never hold more.
+        if any(demands[name] > owner_pages for name in self.window_pool_names()):
+            return False
         free_ids = (
             owner_pages
             if empty_pool
-            else len(owner.free_virtual_ids) + reclaim[owner.sub_pool_name]
+            else owner.free_virtual_pages + reclaim[owner.name]
         )
-        if demands[owner.sub_pool_name] > free_ids:
+        if demands[owner.name] > free_ids:
             return False
-        state = self.mamba_allocator
-        if state is not None:
-            demands[state.sub_pool_name] = int(state_slots)
-            reclaim[state.sub_pool_name] = int(evictable.get(state.sub_pool_name, 0))
+        if self.mamba_allocator is not None:
+            state = snapshot.band(self.mamba_allocator.sub_pool_name)
             free_slots = (
-                state.ids.num_virtual_ids - state.min_page_index
+                state.num_virtual_pages - state.min_page
                 if empty_pool
-                else len(state.free_virtual_ids) + reclaim[state.sub_pool_name]
+                else state.free_virtual_pages + reclaim[state.name]
             )
             if state_slots > free_slots:
                 return False
-        snapshot = reclaimed_snapshot(
-            self.pricing_snapshot(), reclaim, empty_pool=empty_pool
-        )
+        snapshot = reclaimed_snapshot(snapshot, reclaim, empty_pool=empty_pool)
         return feasible(snapshot, {n: d for n, d in demands.items() if d > 0})
 
     def prealloc_ceiling_fits(self, demand: KVDemand) -> bool | None:
@@ -828,10 +1092,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         return self.admits(demand, empty_pool=True)
 
     def window_capacity_and_available(self, sub_pool: str) -> Tuple[int, int]:
-        """Window sub-pool ``sub_pool``'s tokens held plus what a take from it
-        can serve now, and that take's reach (the planner's answer)."""
+        """Window ``sub_pool``'s tokens held plus its estimated availability, and that
+        estimate. Observers only."""
         band = self._window_band(sub_pool)
-        available = self.units_available(sub_pool)
+        available = self.estimated_units_available(sub_pool)
         return available + band.allocated_count(), available
 
     def _window_band(self, sub_pool: str):
@@ -840,36 +1104,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
 
-    def prealloc_fits(
-        self,
-        demand: KVDemand,
-        *,
-        evictable: Dict[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Dict[str, int]] = None,
-    ) -> bool:
-        """A decode-node preallocation on the admission rule: its tokens, window
-        tails and state slots priced together. What the scheduler's budgets
-        (after decode headroom and retraction) hold back from a side is charged
-        as pending demand, never as a per-side cap, since the sides share bytes."""
-        demand = demand.checked(self.window_pool_names())
-        full_tokens = demand.full_tokens
-        windows = dict(demand.window_tokens)
-        budgets = dict(window_budget_tokens or {})
-        evictable = dict(evictable)
-        owner = self.full_attn_allocator.sub_pool_name
-        full_tokens += max(
-            0,
-            self.full_available_size() + evictable.get(owner, 0) - full_budget_tokens,
-        )
-        for name, budget in budgets.items():
-            windows[name] += max(
-                0,
-                self.window_available_size(name) + evictable.get(name, 0) - budget,
-            )
-        return self.admits(
-            KVDemand(full_tokens, windows, demand.state_slots), evictable=evictable
-        )
+    def prealloc_fits(self, demand: KVDemand, **budgets) -> bool:
+        raise TypeError("Shared memory requires ChainPrefillBudget.admits")
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;
@@ -880,7 +1116,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             "Unified memory reclamation insufficient: "
             f"needed=(full={demand.full_tokens}, "
             f"windows={dict(demand.window_tokens)}, "
-            f"state_slots={demand.state_slots})"
+            f"state_slots={demand.state_slots}, "
+            f"request_rows={demand.request_rows})"
         )
 
     def fits_after_frees(self, demands: Dict[str, int]) -> bool:
@@ -897,32 +1134,16 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
 
     def usage(self) -> Dict[str, Tuple[int, int]]:
         """Each sub-pool's (capacity, available units), by sub-pool name: the
-        units it holds plus its availability, and its availability."""
-        owner = self.full_attn_allocator
-        usage = {
-            owner.sub_pool_name: (
-                self.current_full_capacity,
-                self.full_available_size(),
-            )
-        }
-        for window in self._windows:
-            free = self.units_available(window.sub_pool_name)
-            usage[window.sub_pool_name] = (window.allocated_count() + free, free)
-        if self.mamba_allocator is not None:
-            # Free state ids whose bytes another sub-pool holds now are neither
-            # held nor available, so the capacity is not the pool's slot count.
-            free = self.state_slots_available()
-            usage[self.mamba_allocator.sub_pool_name] = (
-                self.mamba_allocator.allocated_count() + free,
-                free,
-            )
+        units it holds plus its estimated availability, and that estimate
+        (`estimated_units_available`). The held units are exact, so a leak
+        census comparing what is held against the capacity stays exact.
+        Observers only."""
+        usage = {}
+        for band in self.bands:
+            name = band.sub_pool_name
+            free = self.estimated_units_available(name)
+            usage[name] = (band.allocated_count() + free, free)
         return usage
-
-    def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
-        return (
-            (self.current_full_capacity, self.full_available_size()),
-            (self.current_swa_capacity, self.swa_available_size()),
-        )
 
     def _ceiling_windows(self, sliding_window_size: int | None) -> Dict[str, int]:
         """The tail a lone request keeps of each window: the storage's retained
@@ -952,23 +1173,46 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
+        shares_prefixes: bool = True,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
-        ``input_tokens`` can be admitted with in an empty pool, within
-        ``token_capacity``; None when even the prompt cannot. Priced as
-        `DemandPurpose.CEILING`: all of its decode, a fresh request's state
-        slots, window retirement (`demand.window_retirement`), and the smallest
-        chunk admission may cut its prompt to (`smallest_admissible_chunk`)."""
-        page = self.page_size
-        paged_input = -(-input_tokens // page) * page
-        max_new_tokens = min(
-            max_new_tokens, max(0, token_capacity - paged_input - page - 1)
-        )
+        ``input_tokens`` can be admitted with in an empty pool; None when even
+        the prompt cannot. Priced as `DemandPurpose.CEILING`: all of its
+        decode, a fresh request's state slots and request row, window
+        retirement (`demand.window_retirement`), and the smallest chunk
+        admission may cut its prompt to (`smallest_admissible_chunk`).
+
+        ``token_capacity`` is not read: the bands share one memory, so the
+        sizing's nominal full-band share does not bound one request."""
         windows = self._ceiling_windows(sliding_window_size)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots
         )
+        # Every request of one prompt and decode length asks the same question
+        # of the same empty pool: answer it once.
+        key = (
+            input_tokens,
+            max_new_tokens,
+            tuple(windows.items()),
+            state_slots,
+            bool(self.request_allocators),
+            chunk_size,
+            chunk_align,
+            prefill_retire_lag,
+            eviction_interval,
+            checkpoint_interval,
+            decode_retire_lag,
+            reprefill_tail_tokens,
+            shares_prefixes,
+        )
+        memo = self._max_new_tokens_memo
+        if key in memo:
+            return memo[key]
+        if len(memo) >= _MAX_NEW_TOKENS_MEMO_SIZE:
+            memo.clear()
+        page = self.page_size
         # Below the grid no shorter chunk is admissible: admission runs the
         # request at the configured chunk or not at all.
         chunk = smallest_admissible_chunk(chunk_size, page, chunk_align) or chunk_size
@@ -986,23 +1230,35 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     eviction_interval=eviction_interval,
                     checkpoint_interval=checkpoint_interval,
                     decode_retire_lag=decode_retire_lag,
+                    reprefill_tail_tokens=reprefill_tail_tokens,
                     state_slots=state_slots,
+                    request_rows=int(bool(self.request_allocators)),
+                    shares_prefixes=shares_prefixes,
                 ).demand(),
                 empty_pool=True,
             )
 
-        if not fits(0):
-            return None
+        # A request that fits with all of its decode fits with less of it.
         if fits(max_new_tokens):
-            return max_new_tokens
-        low, high = 0, max_new_tokens
-        while low < high:
-            mid = (low + high + 1) // 2
-            if fits(mid):
-                low = mid
-            else:
-                high = mid - 1
-        return low
+            answer = max_new_tokens
+        elif max_new_tokens == 0 or not fits(0):
+            answer = None
+        else:
+            low, high = 0, max_new_tokens
+            while low < high:
+                mid = (low + high + 1) // 2
+                if fits(mid):
+                    low = mid
+                else:
+                    high = mid - 1
+            answer = low
+        memo[key] = answer
+        return answer
+
+    def _reset_geometry_memo(self) -> None:
+        """Forget the answers that depend on the pool's geometry: its size,
+        the FULL cap, and the pipeline stages every question is asked of."""
+        self._max_new_tokens_memo.clear()
 
     def get_extend_allocation_demand(
         self,
@@ -1030,7 +1286,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             "sglang.srt.mem_cache.capacity instead"
         )
 
-    admit_preallocation = _asks_the_cache
     create_prefill_budget = _asks_the_cache
     evict_to_free_tokens = _asks_the_cache
     check_decode_capacity = _asks_the_cache
@@ -1038,6 +1293,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     reclaim_for_load_back = _asks_the_cache
 
     def resize(self, config) -> None:
+        self._reset_geometry_memo()
         if (
             not self.arena.backed_after_capture
             or config.unified_memory_pool_bytes != self.arena.total_bytes
@@ -1059,11 +1315,16 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             else config.unified_full_cap_tokens
             * (owner.page_size // owner.pool_page_size)
         )
+        requests = set(self.request_allocators.values())
         for band in self.members:
             band._set_capacity(
                 self.arena.num_entries(band.sub_pool_name),
+                # A request band's virtual ids are the request table's rows,
+                # which resizing keeps; a window binds the owner's.
                 virtual_num_pages=None
                 if band.is_id_owner
+                else band.ids.num_virtual_ids
+                if band in requests
                 else owner.ids.num_virtual_ids,
             )
         self._set_token_shares(
@@ -1084,6 +1345,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             else owner.max_slots - 1
         )
         for band in self.members:
+            if band in requests:
+                # Read through the views of the parts it holds, which span the
+                # whole arena: nothing to update.
+                continue
             view = self.views[band.sub_pool_name]
             view.size = band.max_slots - band.pool_page_size
             if band.sub_pool_name == self.roles.state:
@@ -1142,11 +1407,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         return self.full_attn_allocator.ids.virtual_to_physical
 
     @property
-    def full_p2v_page_table(self) -> torch.Tensor:
-        """Page-level physical->virtual table of the owner."""
-        return self.full_attn_allocator.ids.physical_to_virtual
-
-    @property
     def swa_v2p_page_table(self) -> torch.Tensor:
         """Page-level virtual->physical table of the window."""
         return self.swa_attn_allocator.ids.virtual_to_physical
@@ -1172,6 +1432,13 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 defer_reads=defer_reads,
             )
         return spaces
+
+    def request_id_spaces(self) -> Dict[str, IdSpace]:
+        """Each request sub-pool's id space: its units, named by request row."""
+        return {
+            name: band.ids.slot_space((name, id(self)))
+            for name, band in self.request_allocators.items()
+        }
 
     def state_id_spaces(self) -> Dict[str, IdSpace]:
         """The state band's id space: its slots."""
@@ -1221,14 +1488,27 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def cpu_copy_carries_mamba(self) -> bool:
         return self.roles.state is not None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         """Retraction backup: `Req.offload_kv_cache` hands over `req_to_token`
         rows, which hold VIRTUAL ids here; each sub-pool's view copies its
-        physical ones."""
+        physical ones. ``kv``, the request's KV record, names the window rows
+        already released (as `KVStorage.free_row` reads them), which the copy
+        skips."""
         from sglang.srt.mem_cache.kv.memory.snapshot import copy_to_cpu
 
+        released = None
+        if kv is not None:
+            lo = kv.window_dead_lo(self.page_size)
+            released = {
+                name: (lo, max(lo, kv.get_evicted_seqlen(name)))
+                for name in self.window_allocators
+            }
         return copy_to_cpu(
-            self, indices, state_indices=mamba_indices, request_row=req_pool_index
+            self,
+            indices,
+            state_indices=mamba_indices,
+            request_row=req_pool_index,
+            released=released,
         )
 
     def load_cpu_copy(
@@ -1267,9 +1547,12 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             member.end_load_reservation()
 
     def prewarm_compaction(self) -> None:
-        """Prewarm the page-move path of every member that compacts."""
+        """Prewarm the page-move path of every member that compacts, and the
+        state copy-on-write that runs the same kernel."""
         for member in self.members:
             member.prewarm_compaction()
+        if self.state is not None:
+            self.state.pool.prewarm_copy()
 
     def compaction_can_run(self) -> bool:
         """Whether bytes freed on either side can serve the other side's next
@@ -1301,24 +1584,49 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         out_cache_loc_virtual: Optional[torch.Tensor],
         state_slots_virtual: Optional[torch.Tensor] = None,
         *,
+        request_rows: Optional[torch.Tensor] = None,
         token_writes_unknown: bool = False,
         state_writes_unknown: bool = False,
+        state_slots_owned: bool = False,
     ) -> None:
         """Hand the forward's metadata to every member; token bands translate the
         write set through their own v2p. The state band, written in place by
         state kernels rather than through `out_cache_loc`, takes the virtual
-        state slots the forward writes. ``token_writes_unknown`` /
+        state slots the forward writes; a request band takes the batch's request
+        rows, its virtual ids. ``token_writes_unknown`` /
         ``state_writes_unknown``: the token / state bands cannot read this
-        forward's write ids before it ends."""
+        forward's write ids before it ends. ``state_slots_owned``: the caller
+        hands ``state_slots_virtual`` over, so the state band keeps it as its
+        ledger's copy. Bands that record the same ids share one copy."""
         with record_function("ChainAllocator.set_inflight_forward"):
+            requests = set(self.request_allocators.values())
+            token_bands = sum(
+                member is not self.mamba_allocator and member not in requests
+                for member in self.members
+            )
+            tokens, copy_tokens = _shared_copy(
+                None if token_writes_unknown else out_cache_loc_virtual, token_bands
+            )
+            rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:
-                is_state = member is self.mamba_allocator
+                if member in requests:
+                    member.set_inflight_forward(
+                        forward_done, rows, writes_unknown=False, copy=copy_rows
+                    )
+                    continue
+                if member is self.mamba_allocator:
+                    member.set_inflight_forward(
+                        forward_done,
+                        state_slots_virtual,
+                        writes_unknown=state_writes_unknown,
+                        copy=not state_slots_owned,
+                    )
+                    continue
                 member.set_inflight_forward(
                     forward_done,
-                    state_slots_virtual if is_state else out_cache_loc_virtual,
-                    writes_unknown=(
-                        state_writes_unknown if is_state else token_writes_unknown
-                    ),
+                    tokens,
+                    writes_unknown=token_writes_unknown,
+                    copy=copy_tokens,
                 )
 
     def settle_pending_for_recovery(self, bands=None):
@@ -1366,10 +1674,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         no reachable layout serves the demand. With ``window_tail_pages`` (naming
         every window), each window binds only the last that many new pages."""
         owner = self.full_attn_allocator
-        if self._full_cap_reclaim(full_tokens) or num_owner_pages > len(
-            owner.free_virtual_ids
-        ):
-            return None
         demands = {owner.sub_pool_name: num_owner_pages}
         for window in self._windows:
             demands[window.sub_pool_name] = (
@@ -1377,10 +1681,19 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 if window_tail_pages is None
                 else window_tail_pages[window.sub_pool_name]
             )
+        decided = self._decided_take(demands)
+        if decided is False:
+            return None
+        if self._full_cap_reclaim(full_tokens) or num_owner_pages > len(
+            owner.free_virtual_ids
+        ):
+            self._refused_decided_take(decided, demands)
+            return None
         physical = self._plan_and_take(
             demands, bind_at_frontier=True, consumer=consumer
         )
         if physical is None:
+            self._refused_decided_take(decided, demands)
             return None
         # free_virtual_ids is rebound (slice/cat), never mutated in place, so
         # this prefix view still names the pages the owner is about to consume.
@@ -1400,6 +1713,19 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             # The extend kernel hands new pages out in token order, so the tail is
             # a slice, not a data-dependent filter that would block the host.
             bind = new_virtual_pages[new_virtual_pages.numel() - num_pages :]
+            if (
+                window_tail_pages is None
+                and consumer == Consumer.FORWARD
+                and window.grow_direction != "float"
+                and bind.numel() > 1
+                and (pages is not None or window.grow_direction == "up")
+            ):
+                # A prompt's early tokens are retired by SWA right after prefill
+                # while its tail survives into the radix tree and HiCache D2H
+                # backup. Placing early virtual pages at the frontier-most
+                # physical pages lets SWA retirement vacate the frontier cleanly
+                # without leaving active backup readers blocking peer growth.
+                bind = bind.flip(0)
             if pages is None:
                 if window.place_pages(bind, num_pages, consumer) is None:
                     raise RuntimeError(
@@ -1408,11 +1734,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     )
                 continue
             assert bind.numel() == pages.numel()
-            window.ids.bind(bind, pages)
-            window._maybe_zero_pages(pages)
+            window._bind_pages(bind, pages)
         return out
 
-    @_one_operation
     def _plan_and_take(
         self,
         demands: Dict[str, int],
@@ -1420,18 +1744,24 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         bind_at_frontier: bool = False,
         consumer: Consumer = Consumer.FORWARD,
     ) -> Optional[Dict[str, Optional[torch.Tensor]]]:
-        """Physical pages for ``demands`` (pages per band) in a planned layout;
-        None exactly when `feasible` says no, and a plan that does not realize
-        raises. With ``bind_at_frontier``, see `realize`."""
+        """Physical pages for ``demands`` (pages per band) in a planned layout,
+        as one allocator operation (`_one_operation`) that takes from the
+        demanded bands only; None exactly when `feasible` says no, and a plan
+        that does not realize raises. With ``bind_at_frontier``, see `realize`."""
         demands = {name: n for name, n in demands.items() if n > 0}
         if not demands:
             return {}
-        with self._relief(demands) as plan:
-            if plan is None:
-                return None
-            return self.realize(
-                plan, bind_at_frontier=bind_at_frontier, consumer=consumer
-            )
+        # Before the operation: a take of any band sees the state slots an
+        # open free group holds back as free, as an immediate free would.
+        self._settle_state_free_group()
+        with allocator_operation(self.members) as op:
+            op.declare_takes(demands)
+            with self._relief(demands) as plan:
+                if plan is None:
+                    return None
+                return self.realize(
+                    plan, bind_at_frontier=bind_at_frontier, consumer=consumer
+                )
 
     @_one_operation
     def realize(
@@ -1477,28 +1807,34 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
 
     @_one_operation
-    def lay_out_for(self, demands: Dict[str, int]) -> bool:
+    def lay_out_for(
+        self, demands: Dict[str, int], *, keep_host_holes: bool = False
+    ) -> bool:
         """Make the least rearrangement after which ``demands`` (pages per band)
         fit without moving a page, for takes issued later in any order; False
-        exactly when `feasible` says no."""
+        exactly when `feasible` says no. A scoped reservation sets
+        ``keep_host_holes``: its later takes may reserve the holes this demand
+        reuses by their host names, so a pack keeps that copy, read before its
+        first stream wait."""
         demands = {name: n for name, n in demands.items() if n > 0}
-        with self._relief(demands) as plan:
+        with self._relief(demands, keep_host_holes=keep_host_holes) as plan:
             if plan is None:
                 return False
             self._lay_out(plan)
             return True
 
     @contextmanager
-    def _relief(self, demands: Dict[str, int]):
+    def _relief(self, demands: Dict[str, int], *, keep_host_holes: bool = False):
         """The plan serving ``demands``, and the scope it is laid out in.
 
         Plans but the last resort keep out of the bytes unreleased network sends
-        still read (`held_snapshot`). A rearrangement reads every band's host
-        state before the layout's first stream wait, and keeps rows a network
-        transfer touches in place when some layout serves that way; only
-        otherwise does it move them, and a copy or reuse of their bytes then
-        waits on the host for the engine (`set_network_waiter`). The choice
-        reads logical releases only, alike on every rank."""
+        still read (`held_snapshot`), and a rearrangement keeps rows a network
+        transfer touches in place when some layout serves that way. It first
+        packs the ends on the device when that layout needs nothing more
+        (`_pack_ends_on_device`); a layout that does reads every band's host
+        state before its first stream wait, and only the last resort moves a
+        held row, waiting on the host for the engine (`set_network_waiter`).
+        The choice reads logical releases only, alike on every rank."""
         in_place = plan_layout(
             self.held_snapshot(), demands, NO_MOVE, growth=self._growth
         )
@@ -1509,10 +1845,138 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             # No layout serves it: refused before any pending page settles.
             yield None
             return
+        packed = self._pack_ends_on_device(demands, keep_host_holes=keep_host_holes)
+        if packed is not None:
+            yield packed
+            return
         # Settle pending pages first, so the plan and its realization see holes
         # and live pages only (a float left with no live page parks).
         with self.settle_pending_for_recovery(self.bands):
             yield from self._relief_plan(demands)
+
+    def _pack_ends_on_device(
+        self, demands: Dict[str, int], *, keep_host_holes: bool = False
+    ) -> Optional[TakePlan]:
+        """Lay the chain out for ``demands`` when its least rearrangement only
+        packs ends that can pack on the device (`Band.pack_on_device`): pack
+        them, and return the plan's takes left to realize. None, with nothing
+        changed, otherwise.
+
+        The unpinned flush plan comes first. When it packs only ends with no
+        network rows, and no end left in place holds a network-held pending
+        page, that plan is already the pinned one and nothing is read back;
+        pinned extents only tighten a layout, so no unpinned plan also means
+        no readback. Otherwise the planner sees the snapshot a host relief
+        plans on after fixing the ends' network rows, with one read carrying
+        every end's pinned extent (`network_pinned_pages`), since the
+        frontier is host state. Only an end can pack, and a float stays where
+        it is on this route, so a float's network rows decide nothing here;
+        held bytes still bound every extension. A fixed page, a float holding
+        pending pages or relocating, and a demand that only fits through held
+        rows or bytes keep the host relief. With ``keep_host_holes``, the
+        geometry of every band whose take reuses holes is read first, so a
+        scoped reservation names them without reading behind the pack's
+        waits."""
+        if any(
+            band.usage.fixed
+            or (band.grow_direction == "float" and band._pending_until_retire)
+            for band in self.bands
+        ):
+            return None
+        bands = {band.sub_pool_name: band for band in self.bands}
+        ends = tuple(b for b in self.bands if b.grow_direction != "float")
+        op = self.bands[0]._operation
+        snapshot = self.held_snapshot()
+        # The caller already refused NO_MOVE, and RELAYOUT would only be
+        # rejected here. This unpinned plan is also the precheck: pinned
+        # extents only tighten it, so a demand that needs a float relocation
+        # never pays the extent readback.
+        plan = flush_ends_plan(snapshot, demands, growth=self._growth)
+        if plan is None:
+            return None
+        flush = set(plan.flush)
+        # A bound network row on an end left in place changes neither its
+        # span nor its holes. A network-held pending page would count as
+        # occupied in the pinned snapshot, though, and a packed end with any
+        # network row needs its frontier read, so neither plan is reused.
+        needs_pinned = any(
+            bands[name].has_network_rows() for name in plan.flush
+        ) or any(
+            band.usage.network_held_pending()
+            for band in ends
+            if band.sub_pool_name not in flush
+        )
+        has_readers = any(band.has_stream_readers() for band in ends)
+        read_readers = has_readers and not op.waited
+        pinned = {band.sub_pool_name: PinnedPages() for band in ends}
+        if needs_pinned or read_readers:
+            if needs_pinned and op.waited and any(b.has_network_rows() for b in ends):
+                # The extents are a host read behind that wait. The bands read
+                # ahead before it, so the host relief reads nothing new.
+                return None
+            pinned = network_pinned_pages(ends, include_stream_readers=read_readers)
+            if needs_pinned and any(pin.extent for pin in pinned.values()):
+                no_pinned = PinnedPages(None, ())
+                snapshot = msgspec.structs.replace(
+                    snapshot,
+                    bands=tuple(
+                        snap
+                        if pinned.get(snap.name, no_pinned).extent is None
+                        else msgspec.structs.replace(
+                            snap,
+                            fixed=pinned[snap.name].extent,
+                            blocked=True,
+                            live=snap.live + len(pinned[snap.name].pending),
+                        )
+                        for snap in snapshot.bands
+                    ),
+                )
+                plan = flush_ends_plan(snapshot, demands, growth=self._growth)
+        if (
+            plan is None
+            or not plan.flush
+            or not all(bands[name].can_pack_on_device() for name in plan.flush)
+        ):
+            return None
+        # Clamp each flushed end's packed extent to at least its own post-take
+        # frontier (`plan.takes[name]`): evacuating interior holes that the same
+        # band will immediately re-extend into wastes copies and makes the
+        # band's own acquire stall on any backup reader of those pages.
+        # Decided strictly from shared `plan` + logical pinned extents (alike on
+        # every rank); `reader_ranges` never alters layout and only tightens
+        # rank-local GPU `StreamTransfer` fences inside `Band._move_packed_pages`.
+        pinned = {
+            name: (
+                PinnedPages(
+                    _own_take_extent(bands[name], plan.takes.get(name), pin.extent),
+                    pin.pending,
+                    pin.reader_ranges,
+                )
+                if name in plan.flush
+                else pin
+            )
+            for name, pin in pinned.items()
+        }
+        if keep_host_holes:
+            # The reservation's demand is known, so its takes can name only
+            # the holes their reuse counts cover -- in a float or an end left
+            # in place as well as a packed one. Read those bands now, before
+            # any pack queues a stream wait.
+            flush_set = set(plan.flush)
+            for name, take in plan.takes.items():
+                if take.reuse or (
+                    name in flush_set and pinned[name].extent is not None
+                ):
+                    bands[name]._read_ahead_geometry()
+        # Before the first wait, so no pack reads another band ahead.
+        op.packed.update(id(bands[name]) for name in plan.flush)
+        for name in plan.flush:
+            bands[name].pack_on_device(pinned[name])
+        # The other ends settle too, as at a host relief's entry, so their
+        # takes choose among the same holes.
+        for band in self.bands:
+            band.settle_pending()
+        return msgspec.structs.replace(plan, flush=())
 
     def _relief_plan(self, demands: Dict[str, int]):
         held = False
@@ -1552,23 +2016,15 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         bands = {band.sub_pool_name: band for band in self.bands}
         for name in plan.flush:
             band = bands[name]
-            band.flush_for_allocation()
+            keep = _own_take_extent(band, plan.takes.get(name), band.fixed_extent())
+            band.flush_for_allocation(keep_extent=keep)
             low_byte = band._byte_low_frontier()
             high_byte = band._byte_high_frontier()
             live = band.occupied_pages() if band.lazy_compaction else None
             if live is not None:
                 e = band.entry_bytes_per_page
-                fixed = band.fixed_extent()
-                if band.grow_direction == "up":
-                    top = band.min_page_index + live
-                    if fixed is not None:
-                        top = max(top, fixed[1])
-                    packed = (band.min_page_index * e, top * e)
-                else:
-                    bottom = band.num_pages - live
-                    if fixed is not None:
-                        bottom = min(bottom, fixed[0])
-                    packed = (bottom * e, band.num_pages * e)
+                pages = band._packed_span(live, keep)
+                packed = (pages[0] * e, pages[1] * e)
                 if (low_byte, high_byte) != packed:
                     raise RuntimeError(
                         f"{name}: an urgent flush left {(low_byte, high_byte)}, "
@@ -1831,14 +2287,19 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         state = self.mamba_allocator
         if need_size <= 0:
             return torch.empty(0, dtype=torch.int64, device=self.device)
+        self._settle_state_free_group()
+        demands = {state.sub_pool_name: need_size}
+        decided = self._decided_take(demands)
+        if decided is False:
+            return None
         if need_size > len(state.free_virtual_ids):
+            self._refused_decided_take(decided, demands)
             return None
         physical = self._plan_and_take(
-            {state.sub_pool_name: need_size},
-            bind_at_frontier=True,
-            consumer=Consumer.SCHEDULE_COPY,
+            demands, bind_at_frontier=True, consumer=Consumer.SCHEDULE_COPY
         )
         if physical is None:
+            self._refused_decided_take(decided, demands)
             return None
         slots = state.free_virtual_ids[:need_size]
         pages = physical[state.sub_pool_name]
@@ -1849,10 +2310,42 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     f"{need_size} slots was refused"
                 )
         else:
-            state.ids.bind(slots, pages)
-            state._maybe_zero_pages(pages)
+            state._bind_pages(slots, pages)
         state.free_virtual_ids = state.free_virtual_ids[need_size:]
         return state._expand_pages_to_tokens(slots)
+
+    def alloc_request_rows(self, rows: torch.Tensor) -> bool:
+        """Bind a unit of every request sub-pool to each of request rows
+        ``rows`` (their virtual ids), laid out with the token pages; False when
+        they do not fit. The units are zeroed on hand-out (on this stream); a
+        freed unit is reused only after the forwards that touched it retire."""
+        if not self.request_allocators or rows.numel() == 0:
+            return True
+        count = int(rows.numel())
+        demands = {name: count for name in self.request_allocators}
+        decided = self._decided_take(demands)
+        if decided is False:
+            return False
+        physical = self._plan_and_take(demands, bind_at_frontier=True)
+        if physical is None:
+            self._refused_decided_take(decided, demands)
+            return False
+        for name, band in self.request_allocators.items():
+            pages = physical[name]
+            if pages is None:
+                if band.place_pages(rows, count) is None:
+                    raise RuntimeError(
+                        f"{name}: the planned frontier take of {count} units was "
+                        "refused"
+                    )
+            else:
+                band._bind_pages(rows, pages)
+        return True
+
+    def free_request_rows(self, rows: torch.Tensor) -> None:
+        """Release the request sub-pools' units of request rows ``rows``."""
+        for band in self.request_allocators.values():
+            band.free(rows)
 
     def is_slot_allocated(self, slot: int) -> bool:
         """Token-slot surface = the owner (which owns the virtual ids)."""
@@ -1992,6 +2485,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         self.free_page_reps_group = []
         self.full_page_reps_group = []
         self.full_free_group = []
+        # A retire batch's state slots go back in one free of the state band.
+        if self.mamba_allocator is not None:
+            self.mamba_allocator.free_group_begin()
 
     def free_group_end(self) -> None:
         pending, self.free_page_reps_group = self.free_page_reps_group, None
@@ -2002,6 +2498,18 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             self.free_full(torch.cat(full_free_group))
         if pending or full_pending:
             self._release_page_reps(pending, full_pending)
+        if self.mamba_allocator is not None:
+            self.mamba_allocator.free_group_end()
+
+    def _settle_state_free_group(self) -> None:
+        """Free the state slots an open free group holds back, so a take or a
+        capacity read of any band inside the group sees them as a free outside
+        it would. A retire batch's frees with no take or read between them
+        still reach the state band as one free."""
+        state = self.mamba_allocator
+        if state is not None and state.free_group:
+            state.free_group_end()
+            state.free_group_begin()
 
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int) -> None:
         """Fixed-shape counterpart of `free()` for a segment whose window pages
@@ -2037,6 +2545,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         self._clear_inverse_history()
 
     def clear(self) -> None:
+        if self.forward_steps is not None:
+            # A retraction copy may still read pages the clear frees.
+            self.forward_steps.wait_copies()
         for member in self.members:
             member.clear()
         if self.state is not None:

@@ -3,7 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
-import orjson
+import meteorjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -24,9 +24,13 @@ from sglang.srt.function_call.utils import (
     _find_common_prefix,
     _is_complete_json,
     _partial_json_loads,
+    localize_root_refs,
 )
 
 logger = logging.getLogger(__name__)
+
+# A call takes a few steps; the bound only stops a detector that never idles.
+_MAX_STEPS_PER_CHUNK = 1024
 
 
 class BaseFormatDetector(ABC):
@@ -106,7 +110,7 @@ class BaseFormatDetector(ABC):
         Parses the text in one go. Returns success=True if the format matches, otherwise False.
         Note that leftover_text here represents "content that this parser will not consume further".
         """
-        action = orjson.loads(text)
+        action = meteorjson.loads(text)
         return StreamingParseResult(calls=self.parse_base_json(action, tools))
 
     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
@@ -343,12 +347,58 @@ class BaseFormatDetector(ABC):
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult()
 
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Parse a streamed chunk, stepping until a step makes no progress.
+
+        A step of parse_streaming_increment can emit as little as one name or
+        one argument diff, while a chunk can hold whole calls (batched
+        detokenization, stream_interval > 1, speculative decoding).
+
+        A result is sent text first, then calls, so text that follows calls
+        opens a new result; the results are in generation order.
+        """
+        results = [StreamingParseResult()]
+        for i in range(_MAX_STEPS_PER_CHUNK):
+            text = new_text if i == 0 else ""
+            held = self._buffer + text
+            step = self.parse_streaming_increment(text, tools)
+            if (
+                not step.calls
+                and self._buffer == held
+                and not (text and step.normal_text)
+            ):
+                # The step consumed nothing, so the next step would repeat it:
+                # send nothing, or resend the buffer as several detectors'
+                # error paths do. A detector that keeps its text outside
+                # _buffer must send it in one step.
+                break
+            if step.normal_text and results[-1].calls:
+                results.append(StreamingParseResult())
+            results[-1].normal_text += step.normal_text
+            results[-1].calls.extend(step.calls)
+        else:
+            logger.error(
+                "%s still makes progress after %d steps on one chunk; the rest "
+                "of the chunk waits for the next one",
+                type(self).__name__,
+                _MAX_STEPS_PER_CHUNK,
+            )
+        return results
+
     @abstractmethod
     def has_tool_call(self, text: str) -> bool:
         """
         Check if the given text contains function call markers specific to this format.
         """
         raise NotImplementedError()
+
+    def finish_streaming_segments(
+        self, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Flush buffered output in generation order."""
+        return [self.finish(tools)]
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Called once when the stream ends; flush any buffered state.
@@ -423,7 +473,16 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tools = []
+        for tool in tools or []:
+            dumped = tool.model_dump()
+            function = dumped.get("function")
+            if isinstance(function, dict) and isinstance(
+                function.get("parameters"), dict
+            ):
+                parameters = function["parameters"]
+                function["parameters"] = localize_root_refs(parameters, parameters)
+            converted_tools.append(dumped)
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)
@@ -449,5 +508,35 @@ class BaseFormatDetector(ABC):
         ``tool_choice="auto"`` unless strict mode is requested. Formats with a
         token that unambiguously starts a tool payload can override this hook
         to constrain only the payload after that token.
+        """
+        return None
+
+    def supports_json_answer_or_tools(self) -> bool:
+        """Whether this detector's tool calls can be combined with a JSON
+        ``response_format`` in an ``OrFormat(json_answer, tool_calls)`` grammar.
+
+        Detectors whose tool syntax collides with bare JSON (e.g. Llama 3.2),
+        use explicit answer channels without a custom override (e.g. Harmony),
+        or use token-ID framing override this to ``False``.
+        """
+        return True
+
+    def get_answer_structural_tag(
+        self,
+        tools: List[Tool],
+        answer_format: Any,
+        *,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+        strict_arguments: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+    ) -> Optional[StructuralTag]:
+        """Return a model-native structural tag for automatic tool choice that
+        admits either tool calls or a final answer matching ``answer_format``.
+
+        Detectors with explicit answer channels (e.g. Kimi-K3) override this;
+        standard detectors return ``None`` and use generic ``OrFormat``
+        composition in ``FunctionCallParser``.
         """
         return None

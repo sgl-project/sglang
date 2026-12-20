@@ -1,3 +1,4 @@
+import gc
 import os
 import re
 from collections.abc import Generator
@@ -9,6 +10,10 @@ from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.multimodal_gen.configs.models import EncoderConfig
+from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLConfig,
+)
+from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.pipeline_configs.longcat_image import (
     LongCatImageEditPipelineConfig,
     LongCatImagePipelineConfig,
@@ -51,6 +56,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
 from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
@@ -72,6 +78,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+    LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
@@ -109,7 +118,9 @@ from sglang.srt.model_loader.checkpoint_quantization import (
 
 logger = init_logger(__name__)
 
-_ONLINE_ENCODER_QUANTIZATIONS = frozenset({"fp8", "convrot_int8", "mxfp4"})
+_ONLINE_ENCODER_QUANTIZATIONS = frozenset(
+    {"fp8", "mxfp8", "convrot_int8", "mxfp4", "mxfp6", "a6w4"}
+)
 
 _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
     "T5EncoderModel": transformers.T5EncoderModel,
@@ -122,6 +133,57 @@ _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
     "MT5Model": transformers.MT5EncoderModel,
     "MT5ForConditionalGeneration": transformers.MT5EncoderModel,
 }
+
+
+def _drop_unread_encoder_layers(
+    model: nn.Module, output_layers: tuple[int, ...] | None
+) -> int:
+    """Drop the decoder layers that no read hidden state depends on.
+
+    ``hidden_states[k]`` is the input of layer ``k``. Layer ``max(k)`` is kept
+    too: the encoders append the final-normed output as the last hidden state,
+    so with only ``max(k)`` layers ``hidden_states[max(k)]`` would be normed.
+    Returns the number of layers dropped.
+    """
+    if not output_layers or min(output_layers) < 0:
+        return 0
+    # Same lookup as layerwise offload; skip unless exactly one stack matches.
+    named_modules = dict(model.named_modules())
+    stacks = [
+        named_modules[name]
+        for name in getattr(model, "layer_names", None) or ["layers"]
+        if isinstance(named_modules.get(name), nn.ModuleList)
+        and len(named_modules[name]) > 0
+    ]
+    if len(stacks) != 1:
+        return 0
+    layers = stacks[0]
+    keep = max(output_layers) + 1
+    num_dropped = max(0, len(layers) - keep)
+    del layers[keep:]
+    return num_dropped
+
+
+def _maybe_drop_unread_encoder_layers(
+    model: nn.Module, server_args: ServerArgs, component_name: str
+) -> None:
+    # Only the first text encoder: postprocess_text_funcs[0] reads its outputs.
+    if component_name != "text_encoder":
+        return
+    output_layers = getattr(
+        server_args.pipeline_config, "text_encoder_output_layers", None
+    )
+    num_dropped = _drop_unread_encoder_layers(model, output_layers)
+    if num_dropped:
+        # Each parameter's weight_loader is bound to its layer, so the dropped
+        # layers are reference cycles; free their weights now.
+        gc.collect()
+        logger.info(
+            "Dropped the last %d %s layers; the pipeline reads hidden states %s",
+            num_dropped,
+            component_name,
+            tuple(output_layers),
+        )
 
 
 def _delegate_quantized_checkpoint_to_transformers(
@@ -376,18 +438,48 @@ def _resolve_and_configure_encoder_quantization(
     return model_cls
 
 
+def _build_rope_caches_on(model: nn.Module, device: torch.device) -> None:
+    """Rebuild RoPE caches on ``device`` and keep them where they are.
+
+    CPU and CUDA ``cos``/``sin`` round some entries differently, so an encoder
+    constructed on CPU for offload would otherwise not match a resident one.
+    """
+    for module in model.modules():
+        if isinstance(module, RotaryEmbedding) and module.use_precomputed_cache:
+            with torch.device(device):
+                cache = module._compute_cos_sin_cache().to(module.dtype)
+            module.cos_sin_cache = cache.to(module.cos_sin_cache.device)
+
+
+def _maps_h3_text_layers(
+    model_config, keep_mapping: bool, quant_config, tp_size: int
+) -> bool:
+    """Whether MiniMax-H3's dense text layers keep their checkpoint's file
+    pages: one rank streaming them from a mapped host checkpoint."""
+    return (
+        isinstance(model_config, MiniMaxH3Qwen3VLConfig)
+        and keep_mapping
+        and quant_config is None
+        and tp_size == 1
+        and (current_platform.is_cuda() or current_platform.is_mps())
+    )
+
+
 def _require_quantized_encoder_layers(
     model: nn.Module,
     component_name: str,
     quant_config: QuantizationConfig | None = None,
 ) -> None:
+    linear_types = (LinearBase, SrtLinearBase)
     has_quantized_layers = any(
-        isinstance(module, (LinearBase, SrtLinearBase))
+        isinstance(module, linear_types)
         and module.quant_method is not None
         and not isinstance(
             module.quant_method,
             (UnquantizedLinearMethod, SrtUnquantizedLinearMethod),
         )
+        # a layer computed by linear layers inside it counts through them
+        and not any(isinstance(child, linear_types) for child in module.children())
         for module in model.modules()
     )
     if not has_quantized_layers:
@@ -714,9 +806,28 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             model_config.honor_cache_free_padding_mask = isinstance(
                 server_args.pipeline_config, LongCatImagePipelineConfig
             )
-            model = initialize_model(
-                model_cls, {"config": model_config}, param_dtype, model_device
+            keep_mapping = component_starts_on_cpu and (
+                current_platform.is_mps()
+                or keep_checkpoint_mapped(
+                    weight_bytes=checkpoint_bytes(model_path), component=component_name
+                )
             )
+            init_params = {"config": model_config}
+            if _maps_h3_text_layers(
+                model_config, keep_mapping, quant_config, encoder_tp_group.world_size
+            ):
+                init_params["map_text_layers"] = True
+            model = initialize_model(model_cls, init_params, param_dtype, model_device)
+            if (
+                encoder_tp_group.world_size > 1
+                and server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+            ):
+                # only an unsharded vocab table can stay in host memory
+                for module in model.modules():
+                    if hasattr(module, "keep_whole_embedding"):
+                        module.keep_whole_embedding()
+            if component_starts_on_cpu and isinstance(model_config, Qwen3TextConfig):
+                _build_rope_caches_on(model, local_torch_device)
 
             if not isinstance(model, EncoderTensorParallelMixin):
                 raise TypeError(
@@ -734,12 +845,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     model, component_name, quant_config=quant_config
                 )
 
-            if component_starts_on_cpu and (
-                current_platform.is_mps()
-                or keep_checkpoint_mapped(
-                    weight_bytes=checkpoint_bytes(model_path), component=component_name
-                )
-            ):
+            if keep_mapping:
                 model._keep_checkpoint_mapping = True
 
             weights_to_load = {name for name, _ in model.named_parameters()}
@@ -762,6 +868,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             self.validate_checkpoint_keys(
                 weights_to_load - loaded_weights, [], component_name
             )
+            _maybe_drop_unread_encoder_layers(model, server_args, component_name)
 
             # process_weights_after_loading for unquantized linear
             for _, module in model.named_modules():

@@ -130,7 +130,7 @@ class TestKimiK3PCPVisionDP(CustomTestCase):
                     model_specific_data={"grid_thws": torch.tensor([[1, 1, 1]])}
                 )
                 with patch(
-                    "sglang.srt.multimodal.mm_utils.run_dp_sharded_mrope_vision_model",
+                    "sglang.srt.multimodal.mm_utils.run_dp_sharded_vision_model_on_items",
                     run_dp,
                 ):
                     assert model.get_image_feature([item]) is expected

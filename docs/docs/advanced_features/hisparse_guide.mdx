@@ -6,7 +6,7 @@ metatags:
 
 HiSparse reduces per-request GPU memory consumption during the decode phase by maintaining only a small "hot" KV buffer on GPU while keeping complete KV data in CPU pinned memory. Combined with PD disaggregation, it enables significantly higher decode concurrency.
 
-> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
+> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, GLM-5.3-Flash, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
 
 ## Why HiSparse?
 
@@ -14,7 +14,7 @@ In long-context LLM inference, each decoding request holds a full-length KV cach
 
 - **Reducing GPU memory per request**: Each request occupies only a fixed-size device buffer (e.g., 4KB tokens) instead of the full sequence length.
 - **On-demand swap-in**: A CUDA kernel dynamically loads the top-k most relevant KV entries from host memory based on attention scores.
-- **Transparent to prefill**: HiSparse is entirely a decode-side optimization; the prefill instance requires no changes.
+- **Decode-side storage**: Enable HiSparse only on decode. Both instances must use compatible KV layouts.
 
 ## Design Overview
 
@@ -32,7 +32,7 @@ Each decode step follows this flow:
 
 ### PD Disaggregation Integration (Direct-to-Host)
 
-In PD disaggregation mode, the prefill instance transfers KV cache directly into the decode instance's host pool via RDMA, bypassing the GPU entirely on the decode side. This eliminates the transient GPU memory spike during KV transfer and removes the staging DMA step.
+In PD disaggregation mode, prefill transfers KV directly into decode's pinned host pool, without a temporary destination GPU KV buffer. Use a host-memory-capable transfer backend, such as NIXL or Mooncake with RDMA.
 
 ```
 Prefill GPU  ──RDMA──▶  Decode Host Pool (CPU pinned memory)
@@ -45,6 +45,8 @@ Prefill GPU  ──RDMA──▶  Decode Host Pool (CPU pinned memory)
 ```
 
 For DeepSeek V4, the direct-to-host path writes only C4 KV into the decode host pool. The c4_indexer and C128 KV remain device-to-device transfers.
+
+With hybrid DSA/KDA models such as GLM-5.3-Flash, decode stores DSA KV in the host pool and keeps KDA recurrent state on GPU.
 
 ## Server Arguments
 
@@ -63,12 +65,12 @@ For DeepSeek V4, the direct-to-host path writes only C4 KV into the decode host 
   </thead>
   <tbody>
     <tr>
-      <td><code>--enable-hisparse</code></td>
+      <td><code>{"--enable-hisparse"}</code></td>
       <td>flag; default: disabled</td>
       <td>Enable HiSparse on the decode instance</td>
     </tr>
     <tr>
-      <td><code>--hisparse-config</code></td>
+      <td><code>{"--hisparse-config"}</code></td>
       <td>JSON string</td>
       <td>Configuration for HiSparse (see below)</td>
     </tr>
@@ -95,17 +97,17 @@ Pass as a JSON string via `--hisparse-config`:
   <tbody>
     <tr>
       <td><code>top_k</code></td>
-      <td>int</td>
+      <td>int / 2048</td>
       <td>Number of topk entries</td>
     </tr>
     <tr>
       <td><code>device_buffer_size</code></td>
-      <td>int</td>
+      <td>int / 2 × <code>top_k</code></td>
       <td>Number of token slots in the per-request GPU device buffer</td>
     </tr>
     <tr>
       <td><code>host_to_device_ratio</code></td>
-      <td>int</td>
+      <td>int / 2</td>
       <td>Ratio of logical pool size to device pool size, determining host memory capacity</td>
     </tr>
     <tr>
@@ -163,7 +165,7 @@ python3 -m sglang.launch_server \
     --hisparse-config='{"top_k": 2048, "device_buffer_size": 6144, "host_to_device_ratio": 10, "swap_in_block_size": 960}'
 ```
 
-> **Note**: For DSA models, `--kv-cache-dtype` defaults to `auto`, which resolves to `fp8_e4m3` on SM100+ (Blackwell) and `bfloat16` on older architectures. The DSA decode backend is automatically selected based on KV dtype (`bfloat16` → `flashmla_sparse`, `fp8_e4m3` → `flashmla_kv`), except for GLM DSA models on SM120/SM121 with `fp8_e4m3`, which use `flashinfer_sparse_mla`. DSA backend flags apply only to DSA models; DeepSeek V4 uses its own `dsv4` attention backend.
+> **Note**: For DSA models, `--kv-cache-dtype` defaults to `auto`, which resolves to `fp8_e4m3` on SM100+ (Blackwell) and on MI355X (gfx950) with AITER enabled and the `triton` or `tilelang` DSA backends, and `bfloat16` elsewhere. Pass `--kv-cache-dtype bfloat16` to keep a BF16 KV cache. CUDA FP8 KPool models such as GLM-5.3-Flash require TileLang for both DSA phases with HiSparse; see [backend selection](#key-notes). DSA backend flags do not apply to DeepSeek V4, which uses its own `dsv4` attention backend.
 
 ### MiniMax M3
 
@@ -174,10 +176,19 @@ Dense-layer K/V and index K stay on GPU; sparse-layer K/V use host memory plus a
 - Set `device_buffer_size` to at least 2048 in `--hisparse-config`; `top_k` does not override the model's selection width.
 - PD retraction backup is not supported. Use `--num-reserved-decode-tokens` to reserve capacity for the expected output length.
 
+### Kimi-K3.1
+
+Only the DSA layers use HiSparse; the KDA recurrent state stays on GPU and is transferred as usual.
+
+- Run the decode instance without `--dcp-size` and without `--disaggregation-decode-enable-radix-cache`; both are rejected with `--enable-hisparse`. The prefill instance must not use DCP either, since Mooncake cannot move KV from a DCP prefill to a non-DCP decode.
+- The DSA backend resolves to `flashmla_kv`; `trtllm` is rejected.
+- Use `--disaggregation-transfer-backend mooncake`. On hosts that mix InfiniBand and RoCE HCAs, list only one kind in `--disaggregation-ib-device`.
+- DFLASH speculative decoding is supported up to block size 8 (`index_topk` 2048 times 8 draft tokens is the 16384-occurrence limit of the speculative swap kernel).
+
 ### Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
     --backend sglang \
     --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
     --dataset-name random \
@@ -195,10 +206,9 @@ python3 -m sglang.benchmark.serving \
 
 ### Key Notes
 
-- The prefill instance does not need `--enable-hisparse`; it is unaware of HiSparse.
-- On the decode instance, `--enable-hisparse` and `--hisparse-config` are required for HiSparse.
-- For DSA models, `--kv-cache-dtype bfloat16` uses `flashmla_sparse`, and `--kv-cache-dtype fp8_e4m3` uses `flashmla_kv`.
-- On SM120/SM121 (e.g. RTX PRO 6000, RTX 5090) with GLM DSA models and `--kv-cache-dtype fp8_e4m3`, both DSA backends resolve to `flashinfer_sparse_mla`, which is the only DSA kernel available on that architecture. HiSparse accepts it there; no extra flag is needed.
+- Set `--enable-hisparse` only on decode.
+- On the decode instance, `--enable-hisparse` is required for HiSparse; `--hisparse-config` is optional and falls back to the defaults listed above.
+- On CUDA, BF16 DSA HiSparse defaults to `flashmla_sparse`. FP8 KPool models with tail columns, such as GLM-5.3-Flash (`index_kpool > 1`), default to `tilelang` for both phases; incompatible explicit choices fail during argument resolution. Other FP8 DSA models retain `flashmla_kv` defaults, except GLM DSA on SM120/SM121 without KPool tails, which defaults to `flashinfer_sparse_mla`. ROCm and XPU retain their platform-specific backend selection. Set `--dsa-prefill-backend tilelang --dsa-decode-backend tilelang` on both prefill and decode when serving a CUDA FP8 KPool model with HiSparse.
 - For DeepSeek V4, DSA backend flags are not applicable. DeepSeek V4 uses the `dsv4` attention backend and `fp8_e4m3` KV cache by default.
 - `host_to_device_ratio` should be configured based on the host machine's available memory. For example:
   - **~1 TB** host memory → `host_to_device_ratio: 5`

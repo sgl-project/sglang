@@ -10,12 +10,12 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.token_dispatcher.base import (
-    BaseDispatcher,
     CombineInput,
     CombineInputFormat,
     DispatchOutput,
     DispatchOutputFormat,
 )
+from sglang.srt.layers.moe.token_dispatcher.staged import StagedDispatcher
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import (
     DeepEPMode,
@@ -268,7 +268,7 @@ class _PplxDispatcherImpl:
         if not self.use_fp8:
             return hidden_states, None
 
-        from sglang.srt.layers.quantization.fp8_kernel import (
+        from sglang.kernels.ops.quantization.fp8_kernel import (
             sglang_per_token_group_quant_fp8,
         )
 
@@ -414,12 +414,14 @@ class _Stage(Enum):
     AFTER_COMBINE_A = auto()
 
 
-class PplxDispatcher(BaseDispatcher):
+class PplxDispatcher(StagedDispatcher):
     """MoE all-to-all dispatcher backed by Perplexity's pplx-kernels.
 
     Reuse the DEEPEP_LL dispatch/combine format so the existing masked
     expert-compute path is unchanged.
     """
+
+    _stages = _Stage
 
     def __init__(
         self,
@@ -458,58 +460,6 @@ class PplxDispatcher(BaseDispatcher):
 
         self._stage = _Stage.INITIAL
 
-    def dispatch(
-        self,
-        hidden_states: torch.Tensor,
-        topk_output: TopKOutput,
-    ) -> DispatchOutput:
-        self.dispatch_a(hidden_states, topk_output)
-        return self.dispatch_b()
-
-    def dispatch_a(
-        self,
-        hidden_states: torch.Tensor,
-        topk_output: TopKOutput,
-    ):
-        self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
-        inner_state = self._get_impl().dispatch_a(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
-        self._dispatch_intermediate_state = inner_state
-
-    def dispatch_b(self):
-        self._update_stage(_Stage.AFTER_DISPATCH_A, _Stage.AFTER_DISPATCH_B)
-        inner_state = self._dispatch_intermediate_state
-        del self._dispatch_intermediate_state
-        return self._get_impl().dispatch_b(*inner_state)
-
-    def combine(
-        self,
-        combine_input: CombineInput,
-    ) -> torch.Tensor:
-        self.combine_a(combine_input)
-        return self.combine_b()
-
-    def combine_a(
-        self,
-        combine_input: CombineInput,
-    ):
-        hidden_states, topk_ids, topk_weights = combine_input
-        self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
-        inner_state = self._get_impl().combine_a(
-            hidden_states=hidden_states,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-        )
-        self._combine_intermediate_state = inner_state
-
-    def combine_b(self):
-        self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
-        inner_state = self._combine_intermediate_state
-        del self._combine_intermediate_state
-        return self._get_impl().combine_b(*inner_state)
-
     def set_quant_config(self, quant_config: dict) -> None:
         self.quant_config = quant_config
         self._low_latency_dispatcher.set_quant_config(quant_config)
@@ -525,7 +475,3 @@ class PplxDispatcher(BaseDispatcher):
             return self._low_latency_dispatcher
         else:
             raise ValueError(f"Invalid deepep_mode: {self.deepep_mode}")
-
-    def _update_stage(self, old_stage, new_stage):
-        assert self._stage == old_stage
-        self._stage = new_stage

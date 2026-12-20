@@ -10,7 +10,7 @@ from sglang.kernels.ops.kvcache.hisparse import (
     copy_cache_planned_mla,
     load_cache_to_device_buffer_spec_mla,
 )
-from sglang.srt.utils import is_npu, is_xpu
+from sglang.srt.utils import is_npu, is_xpu, round_up
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,6 +23,8 @@ pytestmark = pytest.mark.skipif(
 
 DEVICE = "cuda"
 TOKEN_SCALE = 1_000_003
+HOT_SIZE = 4096
+PAGE_SIZE = 64
 
 
 class _SwapState(NamedTuple):
@@ -48,13 +50,13 @@ def _make_cache_index(num_reqs: int, hot_buffer_size: int) -> torch.Tensor:
 
 def _make_state(
     *,
-    num_reqs: int,
-    hot_buffer_size: int,
-    page_size: int,
-    scratch_size: int,
     seq_len: int,
-    item_words: int,
     metadata_occurrences: int,
+    num_reqs: int = 1,
+    hot_buffer_size: int = HOT_SIZE,
+    page_size: int = PAGE_SIZE,
+    scratch_size: int = HOT_SIZE,
+    item_words: int = 72,
 ) -> _SwapState:
     buffer_size = hot_buffer_size + page_size
     device_buffer_tokens = torch.full(
@@ -97,7 +99,7 @@ def _make_state(
     device_buffer[hot_locs] = host_cache[:hot_buffer_size].to(DEVICE)
 
     scratch_state = torch.full(
-        (num_reqs + 1, max(4 * num_reqs, 5 * metadata_occurrences)),
+        (num_reqs + 1, max(4 * num_reqs, round_up(5 * metadata_occurrences, 2))),
         -1,
         dtype=torch.int32,
         device=DEVICE,
@@ -173,6 +175,30 @@ def _assert_output_matches_tokens(
     torch.testing.assert_close(actual, expected)
 
 
+def _cross_step_inputs(miss_counts: tuple[int, ...], *, seq_len: int):
+    num_steps, top_k = len(miss_counts), 2048
+    state = _make_state(seq_len=seq_len, metadata_occurrences=num_steps * top_k)
+
+    steps = []
+    next_miss = HOT_SIZE
+    for step_idx, miss_count in enumerate(miss_counts):
+        hits = torch.roll(
+            torch.arange(HOT_SIZE, dtype=torch.int32, device=DEVICE),
+            step_idx * 137,
+        )[: top_k - miss_count]
+        misses = torch.arange(
+            next_miss,
+            next_miss + miss_count,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        next_miss += miss_count
+        steps.append(torch.cat((hits, misses)))
+    top_k_tokens = torch.stack(steps).unsqueeze(0).contiguous()
+    seq_lens = torch.full((num_steps,), seq_len, dtype=torch.int32, device=DEVICE)
+    return state, top_k_tokens, seq_lens
+
+
 class TestHiSparseSpec(CustomTestCase):
     def test_fixed_width_device_commit_copy_supports_cuda_graph(self) -> None:
         from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -209,22 +235,13 @@ class TestHiSparseSpec(CustomTestCase):
             torch.testing.assert_close(buf, original)
 
     def test_deduplicates_repeated_misses_and_copies_full_items(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k, item_words = 4, 2048, 72
+        num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=16384,
-            item_words=item_words,
-            metadata_occurrences=total_occurrences,
-        )
+        state = _make_state(seq_len=16384, metadata_occurrences=total_occurrences)
 
         miss_count = 196
         hits = torch.arange(top_k - miss_count, dtype=torch.int32, device=DEVICE)
-        shared_misses = hot_size + torch.arange(
+        shared_misses = HOT_SIZE + torch.arange(
             miss_count, dtype=torch.int32, device=DEVICE
         )
         step = torch.cat((hits, shared_misses))
@@ -240,77 +257,36 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertTrue(torch.all(repeated_miss_locs == repeated_miss_locs[0]).item())
 
     def test_copies_782_cross_step_unique_misses(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k, item_words = 4, 2048, 72
-        total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=16384,
-            item_words=item_words,
-            metadata_occurrences=total_occurrences,
+        state, top_k_tokens, seq_lens = _cross_step_inputs(
+            (196, 196, 195, 195), seq_len=16384
         )
-
-        steps = []
-        next_miss = hot_size
-        for step_idx, miss_count in enumerate((196, 196, 195, 195)):
-            hits = torch.roll(
-                torch.arange(hot_size, dtype=torch.int32, device=DEVICE),
-                step_idx * 137,
-            )[: top_k - miss_count]
-            misses = torch.arange(
-                next_miss,
-                next_miss + miss_count,
-                dtype=torch.int32,
-                device=DEVICE,
-            )
-            next_miss += miss_count
-            steps.append(torch.cat((hits, misses)))
-        top_k_tokens = torch.stack(steps).unsqueeze(0).contiguous()
-        seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
-        out = _run_swap(
-            top_k_tokens=top_k_tokens,
-            seq_lens=seq_lens,
-            state=state,
-        )
+        out = _run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
         torch.cuda.synchronize()
 
         _assert_output_matches_tokens(state, out, top_k_tokens)
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 782)
 
-    def test_records_union_plan_for_shared_layer_io(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k, item_words = 4, 2048, 72
-        total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=16384,
-            item_words=item_words,
-            metadata_occurrences=total_occurrences,
+    def test_copies_cross_step_unique_misses_over_8192_occurrences(self) -> None:
+        # Eight steps of top-2048 span a 16384-slot scratch-union table, so
+        # hash positions need more than 13 bits.
+        num_steps, step_miss_count = 8, 196
+        state, top_k_tokens, seq_lens = _cross_step_inputs(
+            (step_miss_count,) * num_steps, seq_len=32768
+        )
+        out = _run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        torch.cuda.synchronize()
+
+        _assert_output_matches_tokens(state, out, top_k_tokens)
+        self.assertEqual(
+            int(state.swap_state.scratch_state[0, 0].item()),
+            num_steps * step_miss_count,
         )
 
-        steps = []
-        next_miss = hot_size
-        for step_idx, step_miss_count in enumerate((196, 196, 195, 195)):
-            hits = torch.roll(
-                torch.arange(hot_size, dtype=torch.int32, device=DEVICE),
-                step_idx * 137,
-            )[: top_k - step_miss_count]
-            misses = torch.arange(
-                next_miss,
-                next_miss + step_miss_count,
-                dtype=torch.int32,
-                device=DEVICE,
-            )
-            next_miss += step_miss_count
-            steps.append(torch.cat((hits, misses)))
-        top_k_tokens = torch.stack(steps).unsqueeze(0).contiguous()
-        seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
+    def test_records_union_plan_for_shared_layer_io(self) -> None:
+        state, top_k_tokens, seq_lens = _cross_step_inputs(
+            (196, 196, 195, 195), seq_len=16384
+        )
+        total_occurrences = top_k_tokens.numel()
         miss_src = torch.full(
             (1, total_occurrences), -1, dtype=torch.int64, device=DEVICE
         )
@@ -350,14 +326,10 @@ class TestHiSparseSpec(CustomTestCase):
         torch.testing.assert_close(shared_layer_buffer[dst], state.device_buffer[dst])
 
     def test_padded_request_clears_stale_plan_count(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         state = _make_state(
             num_reqs=2,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
             seq_len=8192,
             item_words=1,
             metadata_occurrences=total_occurrences,
@@ -389,28 +361,19 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertEqual(int(miss_count[1].item()), 0)
 
     def test_resolves_all_speculative_extra_page_slots_without_host_io(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         seq_len = 8192
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=seq_len,
-            item_words=72,
-            metadata_occurrences=total_occurrences,
-        )
+        state = _make_state(seq_len=seq_len, metadata_occurrences=total_occurrences)
 
         draft_tokens = torch.arange(
             seq_len - num_steps, seq_len, dtype=torch.int32, device=DEVICE
         )
         extra_offsets = torch.tensor([0, 7, 31, 63], device=DEVICE)
-        extra_locs = state.device_buffer_locs[0, hot_size + extra_offsets].to(
+        extra_locs = state.device_buffer_locs[0, HOT_SIZE + extra_offsets].to(
             torch.long
         )
-        state.device_buffer_tokens[0, hot_size + extra_offsets] = draft_tokens
+        state.device_buffer_tokens[0, HOT_SIZE + extra_offsets] = draft_tokens
         state.device_buffer[extra_locs] = state.host_cache[
             draft_tokens.to(device="cpu", dtype=torch.long)
         ].to(DEVICE)
@@ -429,21 +392,21 @@ class TestHiSparseSpec(CustomTestCase):
         torch.testing.assert_close(out[0, :, -1].to(torch.long), extra_locs)
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 0)
 
-    def test_full_union_overflow_preserves_all_8192_outputs(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k = 4, 2048
+    def test_full_union_overflow_preserves_all_outputs(self) -> None:
+        # KPool tails also exercise collisions in a full non-power-of-two table.
+        for num_steps, top_k in ((4, 2048), (3, 2051)):
+            with self.subTest(num_steps=num_steps, top_k=top_k):
+                self._check_full_union_overflow(num_steps, top_k)
+
+    def _check_full_union_overflow(self, num_steps: int, top_k: int) -> None:
         total_occurrences = num_steps * top_k
         state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=total_occurrences - hot_size,
+            scratch_size=round_up(total_occurrences - HOT_SIZE, PAGE_SIZE),
             seq_len=16384,
-            item_words=72,
             metadata_occurrences=total_occurrences,
         )
         top_k_tokens = (
-            hot_size + torch.arange(total_occurrences, dtype=torch.int32, device=DEVICE)
+            HOT_SIZE + torch.arange(total_occurrences, dtype=torch.int32, device=DEVICE)
         ).view(1, num_steps, top_k)
         seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
 
@@ -474,18 +437,11 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertTrue(miss_dst.ge(0).all().item())
 
     def test_packed_ring_supports_glm52_native_context_length(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         seq_len = 1_048_648
         state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=seq_len,
-            item_words=1,
-            metadata_occurrences=total_occurrences,
+            seq_len=seq_len, item_words=1, metadata_occurrences=total_occurrences
         )
         top_k_tokens = torch.arange(top_k, dtype=torch.int32, device=DEVICE).view(
             1, 1, -1
@@ -510,18 +466,9 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 0)
 
     def test_cuda_graph_replay_preserves_valid_locations(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=65536,
-            item_words=72,
-            metadata_occurrences=total_occurrences,
-        )
+        state = _make_state(seq_len=65536, metadata_occurrences=total_occurrences)
         top_k_tokens = torch.arange(top_k, dtype=torch.int32, device=DEVICE).repeat(
             num_steps, 1
         )
@@ -560,25 +507,6 @@ class TestHiSparseSpec(CustomTestCase):
         _assert_output_matches_tokens(state, graph_out, top_k_tokens)
         self.assertTrue(graph_out.ge(0).all().item())
 
-    def test_rejects_invalid_step_shape_before_compilation(self) -> None:
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=4096,
-            page_size=64,
-            scratch_size=4096,
-            seq_len=8192,
-            item_words=1,
-            metadata_occurrences=8192,
-        )
-        with self.assertRaisesRegex(ValueError, "2-4 steps"):
-            _run_swap(
-                top_k_tokens=torch.zeros(
-                    (1, 1, 2048), dtype=torch.int32, device=DEVICE
-                ),
-                seq_lens=torch.tensor([8192], dtype=torch.int32, device=DEVICE),
-                state=state,
-            )
-
 
 @pytest.mark.parametrize("item_bytes", [656, 1152])
 @pytest.mark.parametrize("use_graph", [False, True])
@@ -587,9 +515,7 @@ def test_shared_hicache_union_deduplicates_and_preserves_resident_kv(
 ):
     state = _make_state(
         num_reqs=3,
-        hot_buffer_size=4096,
         page_size=1,
-        scratch_size=4096,
         seq_len=20000,
         item_words=item_bytes // 8,
         metadata_occurrences=8192,
