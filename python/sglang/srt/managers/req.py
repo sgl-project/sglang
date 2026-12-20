@@ -71,8 +71,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import RetractionBackup
-from sglang.srt.mem_cache.prefill_match import PrefixMatchMode, needs_host_load_back
+from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -889,7 +889,11 @@ class Req(ReqDllmMixin):
 
     def needs_host_load_back(self) -> bool:
         """Whether any cache layer has a host hit that needs L2 H2D load_back."""
-        return needs_host_load_back(self)
+        return (
+            self.host_hit_length > 0
+            or self.mamba_host_hit_length > 0
+            or any(self.window_host_hit_lengths.values())
+        )
 
     def materialized_host_hit_len(self) -> int:
         """Host-hit tokens that actually reached the device: the metrics tier
@@ -1201,9 +1205,17 @@ class Req(ReqDllmMixin):
             key_limit = None
 
         if tree_cache is not None:
-            match_mode.match(
-                self, tree_cache, token_ids_to_match, max_prefix_len=key_limit
+            result = match_kv_cache(
+                self,
+                tree_cache,
+                token_ids_to_match,
+                max_prefix_len=key_limit,
+                **match_mode.flags(tree_cache),
             )
+            # Starting a new round also resets hints a ranking probe can leave intact.
+            self.mamba_branching_seqlen = result.mamba_branching_seqlen
+            if result.cache_protected_len is None:
+                self.kv.protect_prefix(self.prefix_len)
 
             if self.is_dllm():
                 self._update_block_offset_for_dllm()

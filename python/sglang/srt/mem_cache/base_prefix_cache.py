@@ -3,8 +3,10 @@ from __future__ import annotations
 import dataclasses
 import time
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from enum import Enum, auto
+from functools import partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -24,9 +26,15 @@ import torch
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import (
+    MatchScope,
+    PrefillMatcher,
+    PrefixMatchMode,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_RADIX_CACHE,
@@ -42,12 +50,14 @@ if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
         ComponentAction,
     )
+    from sglang.srt.session.streaming_session import StreamingSession
 
 
 @dataclasses.dataclass(frozen=True)
@@ -502,6 +512,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     # events (HiCacheStorage.publishes_kv_events) through this cache.
     storage_kv_events_enabled: bool = False
     buffer_pipeline: Optional[BufferModePipeline] = None
+    session: Optional[StreamingSession] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches with an L3 storage backend and storage metrics enabled.
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
@@ -551,6 +562,63 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         pass
+
+    @contextmanager
+    def prefill_scan(
+        self, budget: PrefillBudget, queue_size: int
+    ) -> Iterator[PrefillMatcher]:
+        """Group eager slot allocations until all candidates and aborts are handled."""
+        allocator = self.token_to_kv_pool_allocator
+        slots = allocator.state_slots
+        # Admission prices a deferred destination before taking it.
+        defer_slot = budget.has_state_slots or shares_memory(allocator)
+        mode = (
+            PrefixMatchMode.PREFILL_DEFERRED_SLOT
+            if defer_slot
+            else PrefixMatchMode.PREFILL
+        )
+        group = None if defer_slot else slots
+        if group is not None:
+            group.alloc_group_begin(queue_size)
+        try:
+            yield partial(
+                self._match_for_prefill, mode=mode, track_state=slots is not None
+            )
+        finally:
+            if group is not None:
+                group.alloc_group_end()
+
+    @contextmanager
+    def _match_for_prefill(
+        self, req: Req, *, mode: PrefixMatchMode, track_state: bool
+    ) -> Iterator[MatchScope]:
+        previous_kv = req.kv if track_state else None
+        scope = MatchScope(
+            previous_kv=previous_kv,
+            had_state_slot=previous_kv is not None and previous_kv.holds_mamba,
+        )
+        try:
+            req.init_next_round_input(self, match_mode=mode)
+            yield scope
+        finally:
+            if not scope.retained and track_state:
+                self._discard_prefill_match(req, scope)
+
+    def _discard_prefill_match(self, req: Req, scope: MatchScope) -> None:
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        kv = req.kv
+        if kv is not scope.previous_kv:
+            return
+        # A retry can already hold the session's record at entry.
+        if self.session is not None and self.session.borrowed_slot(req) is not None:
+            return
+        kv.mamba_cow_src_index = None
+        kv.mamba_needs_clear = False
+        if kv.holds_mamba and not scope.had_state_slot:
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_state_slot(req)
 
     def supports_fast_match_prefix(self) -> bool:
         return False

@@ -20,6 +20,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
 from sglang.srt.mem_cache.prefill_match import take_pending_state_init
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
@@ -177,15 +178,13 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             ),
             has_staged=Mock(return_value=False),
         )
-        tree_cache = SimpleNamespace(
-            page_size=128,
-            req_to_token_pool=req_to_token_pool,
-            buffer_pipeline=buffer_pipeline,
-            storage_prefetch_retries=None,
-            check_prefetch_progress=Mock(return_value=True),
-            pop_prefetch_loaded_span=Mock(return_value=(0, 0)),
-            free_kv_row=Mock(),
-        )
+        tree_cache = RadixCache.create_simulated(page_size=128)
+        tree_cache.req_to_token_pool = req_to_token_pool
+        tree_cache.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        tree_cache.buffer_pipeline = buffer_pipeline
+        tree_cache.check_prefetch_progress = Mock(return_value=True)
+        tree_cache.pop_prefetch_loaded_span = Mock(return_value=(0, 0))
+        tree_cache.free_kv_row = Mock()
         streaming_session = StreamingSession(tree_cache)
         if session is not None and active_session_slot is not None:
             streaming_session.slots[session.session_id] = active_session_slot
@@ -250,6 +249,24 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             sched.get_new_batch_prefill(sched.running_batch)
 
         self.assertEqual(at_close, [[10, 11, 12]])
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertFalse(req.kv.holds_mamba)
+
+    def test_interrupted_match_returns_new_slot(self):
+        """A match can stage the copy and fail before admission sees the request."""
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        match_prefix = sched.tree_cache.match_prefix
+
+        def interrupted(params):
+            match_prefix(params)
+            self.assertTrue(req.kv.holds_mamba)
+            raise RuntimeError("match interrupted")
+
+        sched.tree_cache.match_prefix = interrupted
+        with self.assertRaisesRegex(RuntimeError, "match interrupted"):
+            sched.get_new_batch_prefill(sched.running_batch)
+        self.adder.add_one_req.assert_not_called()
+        self.assertEqual(sorted(slots), [10, 11, 12])
         self.assertIsNone(req.kv.mamba_cow_src_index)
         self.assertFalse(req.kv.holds_mamba)
 

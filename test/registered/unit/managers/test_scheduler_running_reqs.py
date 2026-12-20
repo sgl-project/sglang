@@ -34,6 +34,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.scheduler_test_utils import empty_request_lists
 
@@ -230,10 +231,11 @@ class TestRunningReqsHooks(CustomTestCase):
         s.get_prefill_adder_class = lambda: _Adder
         s.request_retirer = None
         s.page_size = 1
-        s.tree_cache = SimpleNamespace(buffer_pipeline=None)
+        s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
+        s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
         s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False

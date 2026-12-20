@@ -24,6 +24,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -121,12 +122,11 @@ class TestHeldRowAdmission(CustomTestCase):
         )
         s.get_prefill_adder_class = lambda: adder_class
         s.page_size = 1
-        s.tree_cache = SimpleNamespace(
-            buffer_pipeline=None, storage_prefetch_retries=None
-        )
+        s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
+        s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
         s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False
