@@ -26,4 +26,5 @@ class SenderWrapper:
             # Scheduler Req is not a BaseReq but carries the same return route.
             output.http_worker_ipc = http_worker_ipc
 
-        sock_send(self.socket, output)
+        # Finished requests carry rows of tens of megabytes: send them uncopied.
+        sock_send(self.socket, output, out_of_band=True)

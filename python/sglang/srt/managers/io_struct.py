@@ -3138,9 +3138,62 @@ def msgpack_decode(data: bytes) -> Any:
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
-def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
+# A NumPy array at least this large leaves the pickle of a message sent with
+# ``out_of_band`` and travels in a ZMQ frame of its own.
+_OUT_OF_BAND_MIN_BYTES = 1 << 20
+
+
+class _OutOfBand:
+    """What the first frame of an out-of-band message unpickles to. The frames
+    after it are the pickle of the object, then the buffers it refers to."""
+
+
+_OUT_OF_BAND_FRAME = pickle.dumps(_OutOfBand(), protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _pickle_out_of_band(obj: Any) -> Tuple[bytes, List[memoryview]]:
+    """The pickle of ``obj`` and the large buffers it leaves out, in the order
+    the pickle refers to them."""
+    buffers = []
+
+    def keep_in_band(buffer: pickle.PickleBuffer) -> bool:
+        raw = buffer.raw()
+        if raw.nbytes < _OUT_OF_BAND_MIN_BYTES:
+            return True
+        buffers.append(raw)
+        return False
+
+    head = pickle.dumps(
+        obj, protocol=pickle.HIGHEST_PROTOCOL, buffer_callback=keep_in_band
+    )
+    return head, buffers
+
+
+def _unpickle_out_of_band(frames: List[zmq.Frame]) -> Any:
+    return pickle.loads(
+        frames[0].buffer, buffers=[frame.buffer for frame in frames[1:]]
+    )
+
+
+def sock_send(
+    socket: zmq.Socket, obj: Any, flags: int = 0, out_of_band: bool = False
+) -> None:
+    """Sends ``obj``. With ``out_of_band``, ZMQ sends the large NumPy arrays of
+    ``obj`` from their own memory instead of a pickled copy; the sender must not
+    write to them afterwards. An ``obj`` without one is sent as the same bytes
+    either way."""
     if _USE_PICKLE_IPC:
-        socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
+        if not out_of_band:
+            socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
+            return
+        head, buffers = _pickle_out_of_band(obj)
+        if buffers:
+            # One multipart message: the receiver gets all of its frames or none.
+            socket.send_multipart(
+                [_OUT_OF_BAND_FRAME, head, *buffers], flags=flags, copy=False
+            )
+        else:
+            socket.send(head, flags=flags)
         return
 
     socket.send(msgpack_encode(obj), flags=flags)
@@ -3148,7 +3201,10 @@ def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
 
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
     if _USE_PICKLE_IPC:
-        return socket.recv_pyobj(flags=flags)
+        obj = socket.recv_pyobj(flags=flags)
+        if isinstance(obj, _OutOfBand):
+            obj = _unpickle_out_of_band(socket.recv_multipart(copy=False))
+        return obj
 
     data = socket.recv(flags=flags)
     return msgpack_decode(data)
@@ -3164,7 +3220,10 @@ async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) 
 
 async def async_sock_recv(socket: zmq.asyncio.Socket, flags: int = 0) -> Any:
     if _USE_PICKLE_IPC:
-        return await socket.recv_pyobj(flags=flags)
+        obj = await socket.recv_pyobj(flags=flags)
+        if isinstance(obj, _OutOfBand):
+            obj = _unpickle_out_of_band(await socket.recv_multipart(copy=False))
+        return obj
 
     data = await socket.recv(flags=flags)
     return msgpack_decode(data)
