@@ -471,6 +471,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
 
     incompatible = (
         (
+            "--enable-return-aux-hidden-states",
+            cfg.enable_return_aux_hidden_states,
+        ),
+        (
             "LoRA without --lora-backend triton_v2",
             lora and cfg.lora_backend != "triton_v2",
         ),

@@ -2438,6 +2438,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # so a re-prepare (the rank-fault retry) rebuilds it instead of asserting.
         self.tbo_children = None
         bs = self.batch_size
+        is_per_req_seed = False
 
         # MLP-sync padding appended dummy rows after the real ones; slice the
         # per-request tensors back so post-forward consumers (seeded sampling,
@@ -2489,14 +2490,41 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.spec_info.num_accept_tokens = self.spec_info.num_accept_tokens[
                         :bs
                     ]
+                padded_bs = (
+                    self.extend_seq_lens.shape[0]
+                    if self.extend_seq_lens is not None
+                    else bs
+                )
                 if self.extend_seq_lens is not None:
                     self.extend_seq_lens = self.extend_seq_lens[:bs]
                 if logits_output.next_token_logits is not None:
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
+                full_token_rows = (
+                    self._original_num_tokens
+                    if self._original_num_tokens is not None
+                    else self.seq_lens_sum
+                )
+                is_per_req_seed = (
+                    self.capture_hidden_mode.is_full()
+                    and logits_output.hidden_states is not None
+                    and logits_output.last_hidden_states is not None
+                    and logits_output.hidden_states.shape[0] == padded_bs
+                )
                 if logits_output.hidden_states is not None:
-                    logits_output.hidden_states = logits_output.hidden_states[:bs]
+                    num_hidden_rows = (
+                        full_token_rows
+                        if self.capture_hidden_mode.is_full() and not is_per_req_seed
+                        else bs
+                    )
+                    logits_output.hidden_states = logits_output.hidden_states[
+                        :num_hidden_rows
+                    ]
+                if is_per_req_seed:
+                    logits_output.last_hidden_states = logits_output.last_hidden_states[
+                        :full_token_rows
+                    ]
             elif self.forward_mode.is_draft_extend_v2():  # draft extend_v2
                 bs = bs * self.spec_info.num_tokens_per_req
                 if logits_output.next_token_logits is not None:
@@ -2548,14 +2576,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     :num_tokens
                 ]
 
-        # Full aux capture keeps both outputs on the same token rows.
-        if (
-            logits_output.hidden_states is not None
-            and logits_output.last_hidden_states is not None
-        ):
-            logits_output.last_hidden_states = logits_output.last_hidden_states[
-                : logits_output.hidden_states.shape[0]
-            ]
+        # Full capture keeps all token-level hidden outputs on the unpadded rows.
+        if not is_per_req_seed and logits_output.hidden_states is not None:
+            num_rows = logits_output.hidden_states.shape[0]
+            if logits_output.last_hidden_states is not None:
+                logits_output.last_hidden_states = logits_output.last_hidden_states[
+                    :num_rows
+                ]
+            if logits_output.mtp_target_hidden_states is not None:
+                logits_output.mtp_target_hidden_states = (
+                    logits_output.mtp_target_hidden_states[:num_rows]
+                )
 
     @property
     def can_run_tbo(self):

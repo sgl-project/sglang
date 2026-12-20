@@ -21,7 +21,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     draft_extend_hidden_only = False
+    capture_contracted_hidden = False
 
     def __init__(
         self,
@@ -76,6 +77,9 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
+        self.capture_contracted_hidden = (
+            get_exec().features.enable_return_mtp_hidden_states
+        )
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(
@@ -173,6 +177,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     ) -> None:
         if hc_hidden_states is None:
             return
+        if (
+            self.capture_contracted_hidden
+            and forward_batch.capture_hidden_mode.is_full()
+        ):
+            logits_output.last_hidden_states = logits_output.hidden_states
 
         # The EAGLE v2 future map holds one hidden state per request;
         # reduce a token-shaped draft-extend HC tensor to its last token per request.

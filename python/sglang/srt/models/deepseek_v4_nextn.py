@@ -27,7 +27,7 @@ from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_num_fused_shared_experts,
@@ -51,7 +51,7 @@ from sglang.srt.models.deepseek_v4 import (
     _DeepSeekV4QuantTargetMapper,
     wo_a_fp8_gemm_enabled,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +245,8 @@ class DeepseekV4ModelNextN(nn.Module):
 
 
 class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
+    capture_contracted_hidden = False
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         mapper = super().get_hf_to_sglang_mapper(config)
@@ -298,10 +300,23 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
+        self.capture_contracted_hidden = (
+            get_exec().features.enable_return_mtp_hidden_states
+        )
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         if lm_head_vp_group() is not None:
             self.lm_head = target_lm_head
+
+    def _postprocess_output(self, hidden_states, input_ids, forward_batch):
+        contracted_hidden, _ = hidden_states
+        output = super()._postprocess_output(hidden_states, input_ids, forward_batch)
+        if (
+            self.capture_contracted_hidden
+            and forward_batch.capture_hidden_mode.is_full()
+        ):
+            output.last_hidden_states = contracted_hidden
+        return output
 
     @torch.no_grad()
     def forward(
@@ -309,15 +324,9 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-        hidden_states, pre_hc_head = self.model(input_ids, positions, forward_batch)
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            forward_batch,
-            hidden_states_before_norm=pre_hc_head,
-        )
+    ) -> LogitsProcessorOutput:
+        hidden_states = self.model(input_ids, positions, forward_batch)
+        return self._postprocess_output(hidden_states, input_ids, forward_batch)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
