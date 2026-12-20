@@ -23,7 +23,10 @@ from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
 from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
 from sglang.srt.hardware_backend.npu.eplb.exchange import (
     ExchangePlan,
+    RotationBuffers,
+    RotationPlan,
     _plan_exchange,
+    plan_rotation,
     stage_all_to_all,
     warm_up_all_to_all,
 )
@@ -220,6 +223,13 @@ class NpuEplbRuntime:
             not self.log_metrics
             and self._packed_fields is None
             and _use_layer_batches(world_size, ranks_per_node)
+        )
+        # Only ordered decode waits for submission. Trade a local pack for
+        # one collective instead of one per field on that critical path.
+        self._rotation_buffers = (
+            RotationBuffers.create(self._weight_staging)
+            if self.use_all_to_all and order_submissions
+            else None
         )
         # Reserve one layer before KV sizing. The owner event fences its reuse
         # after writes from the preceding layer have been enqueued.
@@ -455,11 +465,16 @@ class NpuEplbRuntime:
     def _plan_weights(
         self, source: torch.Tensor, target: torch.Tensor, *, lookahead: bool = False
     ) -> ExchangePlan | _P2PPlan:
+        local = self.spec.local_experts
+        if self.use_all_to_all:
+            rotation = plan_rotation(source, target, self.rank, self.world_size, local)
+            if rotation is not None:
+                return rotation
+
         old, new = source.tolist(), target.tolist()
         if old == new:
             return _P2PPlan(old, new, {})
 
-        local = self.spec.local_experts
         comm_ranks = _make_comm_rank_lookup(old, new, local)
         if self.use_all_to_all and _prefer_all_to_all(comm_ranks, self.world_size):
             first = self.rank * local
@@ -490,14 +505,20 @@ class NpuEplbRuntime:
                 submitted.set_result(None)
             device_rows.copy_from(host_rows)
 
+        send, recv, fields = weights, self._weight_staging, self._weight_staging
+        buffers = self._rotation_buffers
+        if isinstance(plan, RotationPlan) and buffers is not None:
+            plan = buffers.pack(weights, plan)
+            send, recv, fields = [buffers.send], [buffers.recv], buffers.fields
+
         rows = stage_all_to_all(
-            weights,
-            self._weight_staging,
+            send,
+            recv,
             plan,
             self.migration_group,
             on_submitted=on_submitted,
         )
-        return _make_weight_writeback(weights, self._weight_staging, rows)
+        return _make_weight_writeback(weights, fields, rows)
 
     def _stage_p2p(self, weights, plan: _P2PPlan, work_handles) -> WeightWriteback:
         """Pack narrow fields and submit matching batches through the shared updater."""

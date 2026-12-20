@@ -897,6 +897,66 @@ class TestAsyncEplbTransport(unittest.TestCase):
         peers = transport._make_comm_rank_lookup(old, old[2:6] + old[:2] + old[6:], 2)
         self.assertFalse(transport._prefer_all_to_all(peers, 8))
 
+    def test_rotation_uses_one_collective_including_idle_ranks(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+        from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
+
+        old = torch.arange(16)
+        new = old.clone()
+        slots = [0, 3, 4, 7, 9, 10]
+        new[slots] = old[slots[1:] + slots[:1]]
+        plans = [exchange.plan_rotation(old, new, r, 8, 2) for r in range(8)]
+
+        def fields(ids, rank):
+            values = ids[2 * rank : 2 * rank + 2, None].byte()
+            return [values.repeat(1, 3), values + 32]
+
+        for rank, plan in enumerate(plans):
+            step = plan.rounds[0]
+            self.assertEqual(
+                step.recv_splits, [p.rounds[0].send_splits[rank] for p in plans]
+            )
+            self.assertEqual(sum(step.send_splits), int(rank < 6))
+
+            weights = fields(old, rank)
+            target = fields(new, rank)
+            staging = [torch.empty(4, w.size(1), dtype=w.dtype) for w in weights]
+            packed = exchange.RotationBuffers.create(staging)
+            self.assertEqual(packed.send.data_ptr(), staging[0].data_ptr())
+            self.assertIsNone(exchange.RotationBuffers.create([s[:2] for s in staging]))
+            with patch.object(exchange.dist, "all_to_all_single") as transfer:
+                rows = exchange.stage_all_to_all(
+                    [packed.send],
+                    [packed.recv],
+                    packed.pack(weights, plan),
+                    None,
+                    on_submitted=Mock(),
+                )
+            transfer.assert_called_once()
+            recv, send, _, _ = transfer.call_args.args
+            self.assertTrue(torch.equal(send, torch.cat(weights, 1)[plan.indices]))
+            recv.copy_(torch.cat(target, 1)[plan.indices])
+            _make_weight_writeback(weights, packed.fields, rows)()
+            for result, expected in zip(weights, target, strict=True):
+                self.assertTrue(torch.equal(result, expected))
+
+    def test_rotation_requires_one_singleton_per_participating_rank(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import plan_rotation
+
+        old = torch.arange(16)
+        for slots in ([0, 2, 4, 6], [0, 1, 2, 4, 6]):
+            new = old.clone()
+            new[slots] = old[slots[1:] + slots[:1]]
+            self.assertIsNone(plan_rotation(old, new, 0, 8, 2))
+        new = old.clone()
+        new[::2] = old[::2].roll(1)
+        new[0] = 9  # Gains a replica instead of completing a cycle.
+        self.assertIsNone(plan_rotation(old, new, 0, 8, 2))
+        old[-1] = 0
+        new = old.clone()
+        new[::2] = old[::2].roll(1)
+        self.assertIsNone(plan_rotation(old, new, 0, 8, 2))
+
     def test_single_row_rotation_needs_no_gather_indices(self):
         from sglang.srt.hardware_backend.npu.eplb import exchange
 
