@@ -832,7 +832,9 @@ fn convert_text_format(text: &Value) -> Result<Option<Value>, String> {
 }
 
 /// Reasoning tiers the engine accepts, passed through unchanged.
-const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
+];
 
 fn convert_reasoning_effort(reasoning: &Value) -> Result<Option<&'static str>, String> {
     let Value::Object(r) = reasoning else {
@@ -1224,6 +1226,16 @@ mod tests {
         assert_eq!(c["max_completion_tokens"], 64);
         assert!(c.get("max_output_tokens").is_none());
         assert!(c.get("text").is_none());
+    }
+
+    #[test]
+    fn reasoning_effort_accepts_ultra() {
+        let c = chat(json!({
+            "model": "m",
+            "input": "x",
+            "reasoning": {"effort": "ultra"},
+        }));
+        assert_eq!(c["reasoning_effort"], "ultra");
     }
 
     #[test]
