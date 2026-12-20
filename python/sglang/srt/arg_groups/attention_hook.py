@@ -41,9 +41,6 @@ from sglang.srt.arg_groups.platform_hook import (
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.linear.selection import (
-    cutedsl_gdn_prefill_supported,
-)
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
@@ -431,29 +428,6 @@ def handle_linear_attn_backend(server_args: Any):
         raise ValueError(
             "--linear-attn-prefill-backend flashinfer on SM100+ requires CUDA 13+, "
             f"got CUDA {cuda_version or 'unknown'}"
-        )
-
-    # CuTe DSL GDN prefill writes per-chunk entering states `h` in activation
-    # dtype (bf16), so caching `h` into a float32 Mamba state pool drops the
-    # low mantissa bits kept by uninterrupted recurrence and breaks prefix-hit
-    # determinism under --enable-deterministic-inference
-    if (
-        prefill == "cutedsl"
-        and cfg.enable_deterministic_inference
-        and mamba_extra_buffer_of(resolved_view(server_args))
-        and not _uses_kda_backend(server_args)
-        and get_platform().is_cuda
-        and cutedsl_gdn_prefill_supported(tuple(torch.cuda.get_device_capability()))
-        and (state_dtype := ssm_state_dtype(server_args)) == "float32"
-    ):
-        raise ValueError(
-            "--linear-attn-prefill-backend cutedsl with "
-            "--enable-deterministic-inference and Mamba radix-cache tracking "
-            f"({cfg.mamba_radix_cache_strategy!r}) does not support "
-            f"SSM state dtype {state_dtype!r} because CuTe DSL emits bf16 "
-            "chunk-boundary states. Use --linear-attn-prefill-backend triton, "
-            "--mamba-ssm-dtype bfloat16, --mamba-radix-cache-strategy "
-            "no_buffer, or --disable-radix-cache."
         )
 
     # ReplaySSM buffered decode guards. Runs on Triton, or Helion for KDA.
