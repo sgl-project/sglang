@@ -461,8 +461,11 @@ try:
     if first_tok == THINK_TOKEN_ID:
         # Turn was kept in full-attention KV. If max_new_tokens=5 stopped before
         # <|im_end|>, finish the reasoning turn on the same session without
-        # eviction before advancing preserved_len and appending the next frame.
-        if IM_END_TOKEN_ID not in output_ids:
+        # eviction; abort the session if <|im_end|> is still missing after the
+        # continuation budget so we never advance preserved_len on an open turn.
+        for _ in range(2):
+            if IM_END_TOKEN_ID in output_ids:
+                break
             cont = run_step(
                 session_id=sid,
                 input_ids=[],
@@ -473,6 +476,11 @@ try:
             )
             output_ids = output_ids + cont["output_ids"]
             meta = cont["meta_info"]
+        if IM_END_TOKEN_ID not in output_ids:
+            raise RuntimeError(
+                "Reasoning turn did not emit <|im_end|> within continuation budget; "
+                "aborting session before advancing preserved_len."
+            )
         preserved_len = meta["prompt_tokens"] + meta["completion_tokens"]
         print(
             "Route: <think> (completed through <|im_end|>, kept in full-attention KV),"
