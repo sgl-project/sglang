@@ -144,6 +144,12 @@ class NvmeMmapHostCache(BaseHostCache):
         self._num_held_rows = 0
         self._hold_secs = 0.0
         self._hold_logged_at = 0.0
+        # Seconds and calls of the other reads and writes of the file.
+        self._op_secs = dict.fromkeys(
+            ("write_rows", "evict_page_cache", "read_rows", "read_held_rows"), 0.0
+        )
+        self._op_calls = dict.fromkeys(self._op_secs, 0)
+        self._ops_logged_at = time.monotonic()
         self._fd = -1
         self._mm: Optional[mmap.mmap] = None
         self._written_bytes_since_evict = 0
@@ -199,10 +205,29 @@ class NvmeMmapHostCache(BaseHostCache):
             self._nbytes / _GB,
         )
 
+    def _count_op(self, op: str, started: float) -> None:
+        """Count a call of ``op`` that began at ``started``, and log the counts
+        from time to time: these calls run between the engine's forwards."""
+        now = time.monotonic()
+        self._op_secs[op] += now - started
+        self._op_calls[op] += 1
+        if now - self._ops_logged_at >= _HOLD_LOG_INTERVAL_SECS:
+            self._ops_logged_at = now
+            logger.info(
+                "NvmeMmapHostCache[%s] has spent %s",
+                self.name,
+                ", ".join(
+                    f"{secs:.1f} s in {self._op_calls[op]} {op}"
+                    for op, secs in self._op_secs.items()
+                ),
+            )
+
     def write_rows(self, out_cache_loc: torch.Tensor, topk: torch.Tensor) -> None:
         if self.buffer is None or out_cache_loc.numel() == 0:
             return
+        started = time.monotonic()
         self.buffer[out_cache_loc] = topk
+        self._count_op("write_rows", started)
         self._written_bytes_since_evict += topk.numel() * topk.element_size()
         if (
             self._evict_interval_bytes > 0
@@ -212,7 +237,10 @@ class NvmeMmapHostCache(BaseHostCache):
 
     def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
         assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
-        return self.buffer.index_select(0, cache_pool_idx)
+        started = time.monotonic()
+        out = self.buffer.index_select(0, cache_pool_idx)
+        self._count_op("read_rows", started)
+        return out
 
     def hold_rows(self, cache_pool_idx: torch.Tensor) -> str:
         """Copy the stored rows of ``cache_pool_idx`` to a file of their own, next
@@ -252,20 +280,24 @@ class NvmeMmapHostCache(BaseHostCache):
     ) -> None:
         """Read rows ``[offset, offset + count)`` of a ``hold_rows`` file into
         ``out``, as ``read_rows`` returns them."""
+        started = time.monotonic()
         row_bytes = self.num_layers * self.topk_size * out.element_size()
         with open(path, "rb") as f:
             f.seek(offset * row_bytes)
             if f.readinto(out[:count].numpy()) != count * row_bytes:
                 raise ValueError(f"{path} holds fewer than {offset + count} rows")
+        self._count_op("read_held_rows", started)
 
     def evict_page_cache(self) -> None:
         self._written_bytes_since_evict = 0
         if self._fd < 0 or self._mm is None or self._nbytes <= 0:
             return
+        started = time.monotonic()
         os.fdatasync(self._fd)
         self._mm.madvise(mmap.MADV_DONTNEED)
         if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
             os.posix_fadvise(self._fd, 0, self._nbytes, os.POSIX_FADV_DONTNEED)
+        self._count_op("evict_page_cache", started)
 
     def on_flush_cache(self) -> None:
         self._written_bytes_since_evict = 0

@@ -342,6 +342,30 @@ class TestIndexerTopkHold(unittest.TestCase):
         with self.assertRaises(IndexError):
             cache.read_rows(torch.tensor([-1]))
 
+    def test_cache_counts_its_reads_and_writes(self):
+        engine = self.engine()
+        cache = engine.cache
+        req = engine.request()
+        engine.prefill(req)  # one write of six rows
+        engine.collect(req)
+        path = cache.hold_rows(torch.tensor([1, 2]))
+        cache.read_held_rows(
+            path, 0, 2, out=torch.empty((2, LAYERS, WIDTH), dtype=torch.int32)
+        )
+        cache._ops_logged_at = 0.0
+        with self.assertLogs(mod.logger, "INFO") as logs:
+            cache.evict_page_cache()
+        self.assertEqual(
+            cache._op_calls,
+            {
+                "write_rows": 1,
+                "evict_page_cache": 1,
+                "read_rows": 1,
+                "read_held_rows": 1,
+            },
+        )
+        self.assertRegex(logs.output[-1], r"has spent .* s in 1 write_rows, ")
+
     def test_release_req_snapshots_before_the_release(self):
         engine = self.engine()
         req = engine.request()
