@@ -328,6 +328,23 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertEqual(req.kv.mamba_pool_idx.item(), 10)
         self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)
 
+    def test_invalid_outcome_cannot_abort_an_admitted_request(self):
+        """Reject a contradictory result before it can queue an admitted row for abort."""
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        sched._abort_unavailable = Mock()
+
+        def inconsistent_admission(req, **kwargs):
+            return PrefillOutcome(
+                admitted=True, scan_verdict=AddReqResult.UNSCHEDULABLE
+            )
+
+        self.adder.add_one_req.side_effect = inconsistent_admission
+        with self.assertRaisesRegex(ValueError, "UNSCHEDULABLE"):
+            sched.get_new_batch_prefill(sched.running_batch)
+        sched._abort_unavailable.assert_not_called()
+        self.assertFalse(req.kv.holds_mamba)
+        self.assertEqual(sorted(slots), [10, 11, 12])
+
     def test_dllm_stop_retains_only_admitted_matches(self):
         """The same stop verdict can reject a row or admit the last row."""
         for admitted in (False, True):

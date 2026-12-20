@@ -161,6 +161,10 @@ class PrefillOutcome(msgspec.Struct, frozen=True, kw_only=True):
     admitted: bool
     scan_verdict: AddReqResult
 
+    def __post_init__(self) -> None:
+        if self.admitted and self.scan_verdict is AddReqResult.UNSCHEDULABLE:
+            raise ValueError("An admitted request cannot be UNSCHEDULABLE")
+
 
 @dataclass(frozen=True, slots=True)
 class _PrefillAdmission:
