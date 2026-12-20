@@ -657,5 +657,169 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
                 self._run(dtype)
 
 
+class TestBlockQuantDequant(CustomTestCase):
+    def _ref(self, x_q, x_s, block_size, dtype):
+        block_n, block_k = block_size[0], block_size[1]
+        *_, n, k = x_q.shape
+        x_scale_repeat = x_s.repeat_interleave(block_n, dim=-2).repeat_interleave(
+            block_k, dim=-1
+        )
+        x_scale_repeat = x_scale_repeat[..., :n, :k]
+        return (x_q.to(torch.float32) * x_scale_repeat).to(dtype)
+
+    def _devices(self):
+        return ("cuda", "cpu") if torch.cuda.is_available() else ("cpu",)
+
+    def test_block_quant_dequant_2d(self):
+        for device in self._devices():
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                with self.subTest(device=device, dtype=dtype):
+                    x_q = torch.randn(128, 256, device=device).to(torch.float8_e4m3fn)
+                    x_s = torch.rand(1, 2, dtype=torch.float32, device=device) + 0.5
+                    actual = fp8_utils.block_quant_dequant(x_q, x_s, [128, 128], dtype)
+                    expected = self._ref(x_q, x_s, [128, 128], dtype)
+                    self.assertEqual(actual.dtype, dtype)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_block_quant_dequant_3d_non_aligned(self):
+        for device in self._devices():
+            for dtype in (torch.bfloat16, torch.float32):
+                with self.subTest(device=device, dtype=dtype):
+                    x_q = torch.randint(
+                        -8, 8, (2, 130, 260), dtype=torch.int8, device=device
+                    )
+                    x_s = torch.rand(2, 2, 3, dtype=torch.float32, device=device) + 0.5
+                    actual = fp8_utils.block_quant_dequant(x_q, x_s, [128, 128], dtype)
+                    expected = self._ref(x_q, x_s, [128, 128], dtype)
+                    self.assertEqual(actual.dtype, dtype)
+                    self.assertEqual(tuple(actual.shape), (2, 130, 260))
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_block_quant_dequant_block_sizes_and_scale_dtypes(self):
+        for device in self._devices():
+            for block_size, shape in (
+                ([32, 32], (96, 160)),
+                ([64, 128], (130, 260)),
+            ):
+                bn, bk = block_size
+                s_shape = ((shape[0] + bn - 1) // bn, (shape[1] + bk - 1) // bk)
+                for scale_dtype in (torch.float16, torch.bfloat16, torch.float32):
+                    with self.subTest(
+                        device=device, block_size=block_size, scale_dtype=scale_dtype
+                    ):
+                        x_q = torch.randn(shape, device=device).to(torch.float8_e4m3fn)
+                        x_s = (
+                            torch.rand(s_shape, dtype=torch.float32, device=device)
+                            + 0.25
+                        ).to(scale_dtype)
+                        actual = fp8_utils.block_quant_dequant(
+                            x_q, x_s, block_size, torch.bfloat16
+                        )
+                        expected = self._ref(x_q, x_s, block_size, torch.bfloat16)
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_block_quant_dequant_transposed_and_offset_slice(self):
+        for device in self._devices():
+            with self.subTest(device=device):
+                base_q = torch.randint(
+                    -16, 16, (200, 320), dtype=torch.int8, device=device
+                )
+                base_s = torch.rand((4, 5), dtype=torch.float32, device=device) + 0.5
+                q_slice = base_q[17 : 17 + 130, 19 : 19 + 260]
+                s_slice = base_s[1:3, 1:4]
+                for x_q, x_s, bs in (
+                    (q_slice, s_slice, [128, 128]),
+                    (q_slice.t(), s_slice.t(), [128, 128]),
+                ):
+                    actual = fp8_utils.block_quant_dequant(x_q, x_s, bs, torch.bfloat16)
+                    expected = self._ref(x_q, x_s, bs, torch.bfloat16)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_block_quant_dequant_large_1d_grid_and_fallbacks(self):
+        for device in self._devices():
+            with self.subTest(device=device, case="requires_grad"):
+                x_q = torch.randn(64, 64, device=device).to(torch.float8_e4m3fn)
+                x_s = (
+                    torch.rand(1, 1, dtype=torch.float32, device=device) + 0.5
+                ).requires_grad_(True)
+                actual = fp8_utils.block_quant_dequant(
+                    x_q, x_s, [64, 64], torch.float32
+                )
+                self.assertTrue(actual.requires_grad)
+                expected = self._ref(x_q, x_s, [64, 64], torch.float32)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        if torch.cuda.is_available():
+            # Narrow K/N (<16) falls back cleanly to eager (avoiding wasted tile lanes)
+            # while matching the reference bitwise.
+            q_narrow = torch.randint(-8, 8, (1024, 1), dtype=torch.int8, device="cuda")
+            s_narrow = torch.rand(8, 1, dtype=torch.float32, device="cuda")
+            for q_t, s_t, bs in (
+                (q_narrow, s_narrow, [128, 1]),
+                (q_narrow.t(), s_narrow.t(), [1, 128]),
+            ):
+                self.assertFalse(
+                    fp8_utils._can_use_triton_block_quant_dequant(
+                        q_t, s_t, bs[0], bs[1], torch.bfloat16
+                    )
+                )
+                actual = fp8_utils.block_quant_dequant(q_t, s_t, bs, torch.bfloat16)
+                expected = self._ref(q_t, s_t, bs, torch.bfloat16)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+            # >65535 tiles along N (and transposed along K): 1D grid hits Triton safely
+            # without exceeding CUDA's 65535 grid.y/grid.z limits.
+            n_large = 65535 * 64 + 1
+            x_q = torch.randint(-8, 8, (n_large, 16), dtype=torch.int8, device="cuda")
+            x_s = torch.rand(
+                (n_large + 127) // 128, 1, dtype=torch.float32, device="cuda"
+            )
+            for q_t, s_t, bs in (
+                (x_q, x_s, [128, 16]),
+                (x_q.t(), x_s.t(), [16, 128]),
+            ):
+                self.assertEqual(
+                    fp8_utils._can_use_triton_block_quant_dequant(
+                        q_t, s_t, bs[0], bs[1], torch.bfloat16
+                    ),
+                    torch.version.hip is None,
+                )
+                actual = fp8_utils.block_quant_dequant(q_t, s_t, bs, torch.bfloat16)
+                expected = self._ref(q_t, s_t, bs, torch.bfloat16)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+            # Architecture/HIP guards: SM80 rejects FP8 E4M3FN; HIP rejects all Triton dispatch.
+            q_fp8 = torch.randn(64, 64, device="cuda").to(torch.float8_e4m3fn)
+            s_fp8 = torch.ones(1, 1, dtype=torch.float32, device="cuda")
+            with patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)):
+                self.assertFalse(
+                    fp8_utils._can_use_triton_block_quant_dequant(
+                        q_fp8, s_fp8, 64, 64, torch.bfloat16
+                    )
+                )
+            with patch.object(torch.version, "hip", "6.2"):
+                self.assertFalse(
+                    fp8_utils._can_use_triton_block_quant_dequant(
+                        q_fp8, s_fp8, 64, 64, torch.bfloat16
+                    )
+                )
+
+    def test_block_quant_dequant_empty(self):
+        for device in self._devices():
+            for q_shape, s_shape in (
+                ((0, 128), (0, 1)),
+                ((128, 0), (1, 0)),
+                ((0, 128, 256), (0, 1, 2)),
+            ):
+                with self.subTest(device=device, q_shape=q_shape):
+                    x_q = torch.empty(q_shape, dtype=torch.float8_e4m3fn, device=device)
+                    x_s = torch.empty(s_shape, dtype=torch.float32, device=device)
+                    actual = fp8_utils.block_quant_dequant(
+                        x_q, x_s, [128, 128], torch.bfloat16
+                    )
+                    self.assertEqual(tuple(actual.shape), q_shape)
+                    self.assertEqual(actual.device, x_q.device)
+
+
 if __name__ == "__main__":
     unittest.main()

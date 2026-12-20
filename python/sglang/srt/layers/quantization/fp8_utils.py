@@ -7,6 +7,8 @@ from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
@@ -2808,6 +2810,122 @@ def block_quant_to_tensor_quant(
     return x_q_tensor, scale
 
 
+_TRITON_BLOCK_QUANT_DEQUANT_IN_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.int8,
+)
+_TRITON_BLOCK_QUANT_DEQUANT_OUT_DTYPES = (
+    torch.bfloat16,
+    torch.float16,
+    torch.float32,
+)
+
+
+@triton.jit
+def _block_quant_dequant_kernel(
+    q_ptr,
+    s_ptr,
+    out_ptr,
+    n: tl.int64,
+    k: tl.int64,
+    num_n_tiles: tl.int64,
+    num_k_tiles: tl.int64,
+    stride_qb: tl.int64,
+    stride_qn: tl.int64,
+    stride_qk: tl.int64,
+    stride_sb: tl.int64,
+    stride_sn: tl.int64,
+    stride_sk: tl.int64,
+    stride_ob: tl.int64,
+    stride_on: tl.int64,
+    stride_ok: tl.int64,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+    TILE_N: tl.constexpr,
+    TILE_K: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    pid_k = pid % num_k_tiles
+    pid_bn = pid // num_k_tiles
+    pid_n = pid_bn % num_n_tiles
+    pid_b = pid_bn // num_n_tiles
+    offs_n = pid_n * TILE_N + tl.arange(0, TILE_N)
+    offs_k = pid_k * TILE_K + tl.arange(0, TILE_K)
+    mask = (offs_n[:, None] < n) & (offs_k[None, :] < k)
+    q = tl.load(
+        q_ptr
+        + pid_b * stride_qb
+        + offs_n[:, None] * stride_qn
+        + offs_k[None, :] * stride_qk,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    s = tl.load(
+        s_ptr
+        + pid_b * stride_sb
+        + (offs_n[:, None] // block_n) * stride_sn
+        + (offs_k[None, :] // block_k) * stride_sk,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        out_ptr
+        + pid_b * stride_ob
+        + offs_n[:, None] * stride_on
+        + offs_k[None, :] * stride_ok,
+        (q * s).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _block_quant_dequant_eager(
+    x_q_block: torch.Tensor,
+    x_s: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    *_, n, k = x_q_block.shape
+    x_scale_repeat = x_s.repeat_interleave(block_n, dim=-2).repeat_interleave(
+        block_k, dim=-1
+    )
+    x_scale_repeat = x_scale_repeat[..., :n, :k]
+    return (x_q_block.to(torch.float32) * x_scale_repeat).to(dtype)
+
+
+def _can_use_triton_block_quant_dequant(
+    x_q_block: torch.Tensor,
+    x_s: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    dtype: torch.dtype,
+) -> bool:
+    if (
+        not x_q_block.is_cuda
+        or not x_s.is_cuda
+        or torch.version.hip is not None
+        or x_q_block.device != x_s.device
+        or x_q_block.requires_grad
+        or x_s.requires_grad
+        or x_q_block.dtype not in _TRITON_BLOCK_QUANT_DEQUANT_IN_DTYPES
+        or dtype not in _TRITON_BLOCK_QUANT_DEQUANT_OUT_DTYPES
+        or x_s.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        or block_n < 16
+        or block_k < 16
+        or x_q_block.ndim != x_s.ndim
+        or x_q_block.shape[:-2] != x_s.shape[:-2]
+    ):
+        return False
+    *_, n, k = x_q_block.shape
+    if n < 16 or k < 16 or x_s.shape[-2] * block_n < n or x_s.shape[-1] * block_k < k:
+        return False
+    if x_q_block.dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability(
+        x_q_block.device
+    ) < (8, 9):
+        return False
+    return True
+
+
 def block_quant_dequant(
     x_q_block: torch.Tensor,
     x_s: torch.Tensor,
@@ -2820,17 +2938,71 @@ def block_quant_dequant(
     The output is an unquantized tensor with dtype.
     """
     block_n, block_k = block_size[0], block_size[1]
-    *_, n, k = x_q_block.shape
+    *batch_dims, n, k = x_q_block.shape
 
-    # NOTE: This is very memory inefficient, results in *16384 memory requirement for scales
-    # with block_size = [128, 128].
-    # ... n_scale k_scale -> ... (n_scale block_n) (k_scale block_k)
-    x_scale_repeat = x_s.repeat_interleave(block_n, dim=-2).repeat_interleave(
-        block_k, dim=-1
+    if not _can_use_triton_block_quant_dequant(x_q_block, x_s, block_n, block_k, dtype):
+        return _block_quant_dequant_eager(x_q_block, x_s, block_n, block_k, dtype)
+
+    if x_q_block.numel() == 0:
+        return torch.empty(x_q_block.shape, dtype=dtype, device=x_q_block.device)
+
+    batch = 1
+    for dim in batch_dims:
+        batch *= dim
+
+    TILE_N = min(64, max(16, triton.next_power_of_2(n)))
+    TILE_K = min(64, max(16, triton.next_power_of_2(k)))
+    num_n_tiles = triton.cdiv(n, TILE_N)
+    num_k_tiles = triton.cdiv(k, TILE_K)
+    total_tiles = batch * num_n_tiles * num_k_tiles
+    if total_tiles > 2147483647:
+        return _block_quant_dequant_eager(x_q_block, x_s, block_n, block_k, dtype)
+
+    q_3d = (
+        x_q_block
+        if x_q_block.ndim == 3
+        else (
+            x_q_block.unsqueeze(0)
+            if x_q_block.ndim == 2
+            else x_q_block.reshape(batch, n, k)
+        )
     )
-    x_scale_repeat = x_scale_repeat[..., :n, :k]
+    s_3d = (
+        x_s
+        if x_s.ndim == 3
+        else (
+            x_s.unsqueeze(0)
+            if x_s.ndim == 2
+            else x_s.reshape(batch, x_s.shape[-2], x_s.shape[-1])
+        )
+    )
+    out = torch.empty(x_q_block.shape, dtype=dtype, device=x_q_block.device)
+    out_3d = out.view(batch, n, k)
 
-    return (x_q_block.to(torch.float32) * x_scale_repeat).to(dtype)
+    with torch.cuda.device(x_q_block.device):
+        _block_quant_dequant_kernel[(total_tiles,)](
+            q_3d,
+            s_3d,
+            out_3d,
+            n,
+            k,
+            num_n_tiles,
+            num_k_tiles,
+            q_3d.stride(0),
+            q_3d.stride(1),
+            q_3d.stride(2),
+            s_3d.stride(0),
+            s_3d.stride(1),
+            s_3d.stride(2),
+            out_3d.stride(0),
+            out_3d.stride(1),
+            out_3d.stride(2),
+            block_n,
+            block_k,
+            TILE_N,
+            TILE_K,
+        )
+    return out
 
 
 def quantize_block_fp8_weight_to_mxfp4(
