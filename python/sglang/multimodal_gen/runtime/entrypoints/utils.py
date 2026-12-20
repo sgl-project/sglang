@@ -4,6 +4,11 @@
 """Shared entrypoint helpers: build a Req from SamplingParams and materialize/save generated images, videos and actions."""
 
 import atexit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 import json
 import mmap
 import os
@@ -47,6 +52,9 @@ logger = init_logger(__name__)
 _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
+# 1 MiB (Linux unprivileged fs.pipe-max-size default) avoids 64 KiB pipe wakeups
+# between the writer thread and ffmpeg's rawvideo demuxer.
+_FFMPEG_STDIN_PIPE_BYTES = 1024 * 1024
 _cuda_video_buffer_cache_lock = threading.Lock()
 _cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
 
@@ -313,6 +321,24 @@ def _cuda_video_conversion_chunk_frames(video: torch.Tensor) -> int:
     return _conversion_chunk_frames(num_frames, height, width, video.element_size())
 
 
+def _enlarge_ffmpeg_stdin_pipe(pipe: Any) -> None:
+    """Enlarge ffmpeg stdin pipe to 1 MiB on Linux to reduce pipe wakeups."""
+    if pipe is None or fcntl is None:
+        return
+    setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", None)
+    if setpipe_sz is None:
+        return
+    try:
+        fcntl.fcntl(pipe.fileno(), setpipe_sz, _FFMPEG_STDIN_PIPE_BYTES)
+    except OSError as error:
+        # A lowered fs.pipe-max-size or exhausted per-user pipe quota keeps
+        # the default pipe size (same bytes, only slower).
+        logger.warning_once(
+            "Could not enlarge ffmpeg's stdin pipe (%s); encoding is slower",
+            error,
+        )
+
+
 def _write_all(fd: int, data: memoryview) -> None:
     while data:
         data = data[os.write(fd, data) :]
@@ -480,6 +506,7 @@ class CudaVideoEncoder:
             stdout=subprocess.DEVNULL,
             stderr=self._stderr,
         )
+        _enlarge_ffmpeg_stdin_pipe(self._process.stdin)
 
     def write(self, frames: torch.Tensor) -> None:
         """Queue [3, t, H, W] frames; raise once the encoder has failed."""

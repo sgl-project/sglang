@@ -26,6 +26,7 @@ _BLOCK = 1024
 def _tile_assemble_kernel(
     out_ptr,
     tiles_ptr,
+    tile_map_ptr,
     y_index_ptr,
     x_index_ptr,
     y_weight_ptr,
@@ -36,6 +37,7 @@ def _tile_assemble_kernel(
     out_h,
     out_w,
     j_max,
+    HAS_TILE_MAP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     plane = tl.program_id(0).to(tl.int64)
@@ -52,16 +54,22 @@ def _tile_assemble_kernel(
     tile_x = tl.load(x_index_ptr + x * 3 + 1, mask=live, other=0)
     left_x = tl.load(x_index_ptr + x * 3 + 2, mask=live, other=-1)
     plane_size = tile_h * tile_w
-    tile = (tile_i * j_max + tile_j).to(tl.int64)
-    base = tiles_ptr + (tile * planes + plane) * plane_size
+    tile = tile_i * j_max + tile_j
+    if HAS_TILE_MAP:
+        cur_slot = tl.load(tile_map_ptr + tile, mask=live, other=0).to(tl.int64)
+    else:
+        cur_slot = tile.to(tl.int64)
+    base = tiles_ptr + (cur_slot * planes + plane) * plane_size
     value = tl.load(base + tile_y * tile_w + tile_x, mask=live, other=0.0)
 
     blend_y = live & (up_y >= 0)
+    if HAS_TILE_MAP:
+        up_idx = tl.where(blend_y, tile - j_max, 0)
+        up_slot = tl.load(tile_map_ptr + up_idx, mask=blend_y, other=0).to(tl.int64)
+    else:
+        up_slot = (tile - j_max).to(tl.int64)
     up = tl.load(
-        tiles_ptr
-        + ((tile - j_max) * planes + plane) * plane_size
-        + up_y * tile_w
-        + tile_x,
+        tiles_ptr + (up_slot * planes + plane) * plane_size + up_y * tile_w + tile_x,
         mask=blend_y,
         other=0.0,
     )
@@ -70,9 +78,14 @@ def _tile_assemble_kernel(
     value = tl.where(blend_y, up * weight_a + value * weight_b, value)
 
     blend_x = live & (left_x >= 0)
+    if HAS_TILE_MAP:
+        left_idx = tl.where(blend_x, tile - 1, 0)
+        left_slot = tl.load(tile_map_ptr + left_idx, mask=blend_x, other=0).to(tl.int64)
+    else:
+        left_slot = (tile - 1).to(tl.int64)
     left = tl.load(
         tiles_ptr
-        + ((tile - 1) * planes + plane) * plane_size
+        + (left_slot * planes + plane) * plane_size
         + tile_y * tile_w
         + left_x,
         mask=blend_x,
@@ -116,6 +129,7 @@ def _axis_tables(
 
 
 _TABLES: dict[tuple, tuple[torch.Tensor, ...]] = {}
+_TILE_MAPS: dict[tuple, torch.Tensor] = {}
 
 
 def h3_vae_assemble_tiles(
@@ -124,14 +138,32 @@ def h3_vae_assemble_tiles(
     j_max: int,
     y_overlap: tuple[int, ...],
     x_overlap: tuple[int, ...],
+    *,
+    tile_order: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Blend, crop and place ``[i_max * j_max, ..., h, w]`` FP32 tiles (row
-    major) into the ``[..., H, W]`` canvas."""
+    """Blend, crop and place ``[num_slots, ..., h, w]`` FP32 tiles into the
+    ``[..., H, W]`` canvas.
+
+    When ``tile_order`` is None, ``tiles`` holds ``i_max * j_max`` row-major
+    tiles. When ``tile_order`` is given (length ``i_max * j_max``), entry ``k``
+    gives the physical slot in ``tiles`` for row-major tile ``k``, allowing
+    zero-copy assembly directly out of a multi-GPU ``all_gather`` buffer.
+    """
+    num_tiles = i_max * j_max
+    if tile_order is not None:
+        if (
+            len(tile_order) != num_tiles
+            or not tile_order
+            or min(tile_order) < 0
+            or max(tile_order) >= tiles.shape[0]
+        ):
+            raise RuntimeError("invalid tile_order for the H3 VAE tile assembly")
+    elif tiles.shape[0] != num_tiles:
+        raise RuntimeError("unsupported input for the H3 VAE tile assembly")
     if not (
         tiles.is_cuda
         and tiles.dtype == torch.float32
         and tiles.is_contiguous()
-        and tiles.shape[0] == i_max * j_max
         and len(y_overlap) == i_max - 1
         and len(x_overlap) == j_max - 1
     ):
@@ -146,6 +178,13 @@ def h3_vae_assemble_tiles(
         )
         _TABLES[key] = tables
     y_index, y_weight, x_index, x_weight = tables
+    tile_map = y_index  # dummy pointer unused when HAS_TILE_MAP=False
+    if tile_order is not None:
+        map_key = (tile_order, tiles.device)
+        tile_map = _TILE_MAPS.get(map_key)
+        if tile_map is None:
+            tile_map = torch.tensor(tile_order, dtype=torch.int32, device=tiles.device)
+            _TILE_MAPS[map_key] = tile_map
     out_h, out_w = y_index.shape[0], x_index.shape[0]
     lead = tiles.shape[1:-2]
     planes = 1
@@ -156,6 +195,7 @@ def h3_vae_assemble_tiles(
         _tile_assemble_kernel[(planes, triton.cdiv(out_h * out_w, _BLOCK))](
             out,
             tiles,
+            tile_map,
             y_index,
             x_index,
             y_weight,
@@ -166,6 +206,7 @@ def h3_vae_assemble_tiles(
             out_h,
             out_w,
             j_max,
+            HAS_TILE_MAP=tile_order is not None,
             BLOCK=_BLOCK,
             num_warps=4,
             enable_fp_fusion=False,
