@@ -6831,6 +6831,12 @@ impl SamplingParams {
     pub fn no_stop_trim_or_default(&self) -> bool {
         self.no_stop_trim.clone().unwrap_or_else(|| false)
     }
+    /// The schema default when unset (protobuf arrival).
+    pub fn ignore_stop_in_reasoning_or_default(&self) -> bool {
+        self.ignore_stop_in_reasoning
+            .clone()
+            .unwrap_or_else(|| false)
+    }
     /// Protobuf arrival: unset defaulted fields become their schema
     /// defaults (JSON arrival already baked them at deserialization).
     pub fn apply_absent_defaults(&mut self) {
@@ -6875,6 +6881,9 @@ impl SamplingParams {
         }
         if self.no_stop_trim.is_none() {
             self.no_stop_trim = Some(false);
+        }
+        if self.ignore_stop_in_reasoning.is_none() {
+            self.ignore_stop_in_reasoning = Some(false);
         }
     }
 }
@@ -6980,6 +6989,9 @@ impl ::serde::Serialize for SamplingParams {
         if let Some(v) = &self.use_remaining_context {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "use_remaining_context", v)?;
         }
+        if let Some(v) = &self.ignore_stop_in_reasoning {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "ignore_stop_in_reasoning", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7016,6 +7028,7 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
             "watermark",
             "choice",
             "use_remaining_context",
+            "ignore_stop_in_reasoning",
         ];
         struct V;
         impl<'de> ::serde::de::Visitor<'de> for V {
@@ -7056,6 +7069,7 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                 let mut f_watermark = None;
                 let mut f_choice = None;
                 let mut f_use_remaining_context = None;
+                let mut f_ignore_stop_in_reasoning = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "max_new_tokens" => {
@@ -7285,6 +7299,16 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                             }
                             f_use_remaining_context = Some(map.next_value::<Option<bool>>()?);
                         }
+                        "ignore_stop_in_reasoning" => {
+                            if f_ignore_stop_in_reasoning.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "ignore_stop_in_reasoning",
+                                ));
+                            }
+                            f_ignore_stop_in_reasoning = Some(Some(
+                                map.next_value::<Option<bool>>()?.unwrap_or_else(|| false),
+                            ));
+                        }
                         other => {
                             return Err(::serde::de::Error::unknown_field(other, FIELDS));
                         }
@@ -7321,6 +7345,8 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                     watermark: f_watermark.flatten(),
                     choice: f_choice.unwrap_or_default(),
                     use_remaining_context: f_use_remaining_context.flatten(),
+                    ignore_stop_in_reasoning: f_ignore_stop_in_reasoning
+                        .unwrap_or_else(|| Some(false)),
                 })
             }
         }
@@ -7555,6 +7581,9 @@ impl ::serde::Serialize for GenerateRequest {
                     .unwrap_or(::serde_json::Value::Null),
             )?;
         }
+        if let Some(v) = &self.initial_reasoning_state {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "initial_reasoning_state", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7611,6 +7640,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_return_sampling_mask = None;
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
+                let mut f_initial_reasoning_state = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7904,6 +7934,15 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                                     .map(|v| v.to_string()),
                             );
                         }
+                        "initial_reasoning_state" => {
+                            if f_initial_reasoning_state.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "initial_reasoning_state",
+                                ));
+                            }
+                            f_initial_reasoning_state =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -7950,6 +7989,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     return_sampling_mask: f_return_sampling_mask.flatten(),
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
+                    initial_reasoning_state: f_initial_reasoning_state.flatten(),
                 })
             }
         }
