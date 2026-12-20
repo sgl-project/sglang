@@ -389,6 +389,7 @@ def _update_gather_batch(
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         # Fresh counts have not yet been adjusted by the coordination plan.
         batch.dp_spec_prefill_coordination_applied = False
+        batch.dp_spec_prefill_coordination_prefills = None
         info = mlp_sync_info.tp0_info_cpu
         batch.dp_spec_prefill_coordination_metadata = (
             mlp_sync_info.global_num_tokens,
@@ -506,7 +507,14 @@ def _local_prefill_cuda_graph_vote(
         num_tokens = local_batch.batch_size()
         input_embeds = None
         replace_embeds = None
-        prefix_lens = None
+        # Converted rows carry their context as prefix. A runner whose captured
+        # MHA companion refuses prefixes must vote eager here, not split from
+        # its peers at forward time; no other check reads them on this path.
+        prefix_lens = (
+            local_batch.decode_to_extend_prefix_lens()
+            if prefill_graph_runner.captured_mha_companion
+            else None
+        )
         return_logprob = False
     else:
         return False
