@@ -593,10 +593,21 @@ def _validate_gguf_runtime_support(
     # builder needs unquantized weights, and the online rebuild is handed the
     # safetensors file list, which is empty for a GGUF load.
     if server_args.minimax_h3_adaln_online:
-        raise ValueError(
-            "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
-            "safetensors checkpoint and cannot read a GGUF transformer."
-        )
+        if (
+            isinstance(server_args, ServerArgs)
+            and server_args.minimax_h3_adaln_online_auto
+        ):
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN for GGUF "
+                "transformer checkpoint; keeping resident AdaLN weights."
+            )
+            server_args.minimax_h3_adaln_online = False
+            server_args.minimax_h3_adaln_online_auto = False
+        else:
+            raise ValueError(
+                "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
+                "safetensors checkpoint and cannot read a GGUF transformer."
+            )
     if server_args.minimax_h3_adaln_cache_path is not None:
         raise ValueError(
             "--minimax-h3-adaln-cache-path requires the unquantized "

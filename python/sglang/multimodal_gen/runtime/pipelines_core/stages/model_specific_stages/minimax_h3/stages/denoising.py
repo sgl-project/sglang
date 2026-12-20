@@ -1027,6 +1027,12 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     audio_ref_rows=ctx.audio_ref_rows,
                     sigmas_video=sigmas_video,
                     sigmas_audio=[float(v) for v in ctx.sigmas["audio"]],
+                    adaln_prewarm_sigmas_video=(
+                        ctx.sigmas.get("full_video") if batch.is_warmup else None
+                    ),
+                    adaln_prewarm_sigmas_audio=(
+                        ctx.sigmas.get("full_audio") if batch.is_warmup else None
+                    ),
                     device=device,
                     imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),
                     audio_cond_noise_aug_for_inference=float(audio_noise_aug),

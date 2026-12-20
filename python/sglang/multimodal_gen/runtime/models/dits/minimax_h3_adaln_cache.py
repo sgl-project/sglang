@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import struct
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from typing import Callable
@@ -24,8 +25,12 @@ from sglang.multimodal_gen.runtime.distributed import (
     tensor_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_sp_group,
+    get_sp_parallel_rank,
+    get_sp_world_size,
     get_tp_rank,
     get_world_group,
+    model_parallel_is_initialized,
     world_group_is_initialized,
 )
 from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
@@ -65,6 +70,15 @@ def _plan_key(timesteps: torch.Tensor) -> tuple[int, ...]:
     )
 
 
+def has_native_adaln_weights(weight_files: Sequence[str]) -> bool:
+    """Return True if any safetensors shard contains native adaln_proj weights."""
+    for file in weight_files:
+        with safe_open(file, framework="pt", device="cpu") as handle:
+            if _NATIVE_ADALN_PROBE_KEY in handle.keys():
+                return True
+    return False
+
+
 def native_adaln_weight_files(weights_path: str) -> list[str]:
     """Safetensors under ``weights_path`` usable as an online rebuild source.
 
@@ -75,11 +89,17 @@ def native_adaln_weight_files(weights_path: str) -> list[str]:
     import glob as _glob
 
     files = sorted(_glob.glob(os.path.join(weights_path, "*.safetensors")))
-    for file in files:
-        with safe_open(file, framework="pt", device="cpu") as handle:
-            if _NATIVE_ADALN_PROBE_KEY in handle.keys():
-                return files
-    return []
+    return files if has_native_adaln_weights(files) else []
+
+
+def _get_sp_shard_context():
+    """Return ``(sp_size, sp_rank, sp_group)`` when SP layer sharding applies."""
+    if not torch.distributed.is_initialized() or not model_parallel_is_initialized():
+        return 1, 0, None
+    sp_size = get_sp_world_size()
+    if sp_size <= 1:
+        return 1, 0, None
+    return sp_size, get_sp_parallel_rank(), get_sp_group()
 
 
 @contextmanager
@@ -755,48 +775,109 @@ class MiniMaxH3AdalnCache(nn.Module):
         tp_rank: int,
         device: torch.device,
     ) -> None:
-        with ExitStack() as stack:
-            index = {}
-            move_to = None
-            for f in self.weight_files:
-                handle, move_to = on_device_or_cpu(
-                    partial(safe_open, f, framework="pt"), device=str(device)
-                )
-                stack.enter_context(handle)
-                index.update(dict.fromkeys(handle.keys(), handle))
+        sp_size, sp_rank, sp_group = _get_sp_shard_context()
+        owned_layers = range(sp_rank, self.num_layers, sp_size)
+        owns_final = sp_rank == 0
 
-            def read_shard(name: str, out_features: int) -> torch.Tensor:
-                if tp_size == 1:
-                    tensor = index[name].get_tensor(name)
-                else:
-                    shard = out_features // tp_size
-                    start = tp_rank * shard
-                    tensor = index[name].get_slice(name)[start : start + shard]
-                if move_to is not None:
-                    tensor = tensor.to(move_to)
-                if self.precision == "fp32":
-                    tensor = tensor.float()
-                return tensor
-
-            def project(adaln_input: torch.Tensor, weight, bias) -> torch.Tensor:
-                out = nn.functional.linear(adaln_input, weight, bias)
-                return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
-
-            for layer in range(self.num_layers):
-                prefix = f"blocks.{layer}.adaln_proj.linear"
-                weight = read_shard(f"{prefix}.weight", self.block_width)
-                bias = read_shard(f"{prefix}.bias", self.block_width)
-                for slot, length, adaln_input in slots:
-                    self.block_params[slot, :length, layer] = project(
-                        adaln_input, weight, bias
+        if owned_layers or owns_final:
+            with ExitStack() as stack:
+                index = {}
+                move_to = None
+                for f in self.weight_files:
+                    handle, move_to = on_device_or_cpu(
+                        partial(safe_open, f, framework="pt"), device=str(device)
                     )
-                del weight, bias
-            prefix = "final_layer.adaln_proj.linear"
-            weight = read_shard(f"{prefix}.weight", self.final_width)
-            bias = read_shard(f"{prefix}.bias", self.final_width)
-            for slot, length, adaln_input in slots:
-                self.final_params[slot, :length] = project(adaln_input, weight, bias)
-            del weight, bias
+                    stack.enter_context(handle)
+                    index.update(dict.fromkeys(handle.keys(), handle))
+
+                def read_shard(name: str, out_features: int) -> torch.Tensor:
+                    if tp_size == 1:
+                        tensor = index[name].get_tensor(name)
+                    else:
+                        shard = out_features // tp_size
+                        start = tp_rank * shard
+                        tensor = index[name].get_slice(name)[start : start + shard]
+                    if move_to is not None:
+                        tensor = tensor.to(move_to)
+                    if self.precision == "fp32":
+                        tensor = tensor.float()
+                    return tensor
+
+                def project(adaln_input: torch.Tensor, weight, bias) -> torch.Tensor:
+                    out = nn.functional.linear(adaln_input, weight, bias)
+                    return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
+
+                for layer in owned_layers:
+                    prefix = f"blocks.{layer}.adaln_proj.linear"
+                    weight = read_shard(f"{prefix}.weight", self.block_width)
+                    bias = read_shard(f"{prefix}.bias", self.block_width)
+                    for slot, length, adaln_input in slots:
+                        self.block_params[slot, :length, layer] = project(
+                            adaln_input, weight, bias
+                        )
+                    del weight, bias
+                if owns_final:
+                    prefix = "final_layer.adaln_proj.linear"
+                    weight = read_shard(f"{prefix}.weight", self.final_width)
+                    bias = read_shard(f"{prefix}.bias", self.final_width)
+                    for slot, length, adaln_input in slots:
+                        self.final_params[slot, :length] = project(
+                            adaln_input, weight, bias
+                        )
+                    del weight, bias
+
+        if sp_size <= 1:
+            return
+        assert sp_group is not None
+        # Each SP rank read and projected 1/sp_size of the layers in parallel
+        # at exact full-width GEMM shape; broadcast the compact projected
+        # outputs (~180 KiB/layer/timestep) across the SP group using one
+        # bounded scratch buffer (<= max_plans * max_plan_width * block_width).
+        total_timesteps = sum(length for _, length, _ in slots)
+        layer_buf = torch.empty(
+            (total_timesteps, self.block_width),
+            dtype=_BF16_DTYPE,
+            device=device,
+        )
+        for layer in range(self.num_layers):
+            owner = layer % sp_size
+            if sp_rank == owner:
+                offset = 0
+                for slot, length, _ in slots:
+                    layer_buf[offset : offset + length].copy_(
+                        self.block_params[slot, :length, layer]
+                    )
+                    offset += length
+            sp_group.broadcast(layer_buf, src=owner)
+            if sp_rank != owner:
+                offset = 0
+                for slot, length, _ in slots:
+                    self.block_params[slot, :length, layer].copy_(
+                        layer_buf[offset : offset + length]
+                    )
+                    offset += length
+        del layer_buf
+
+        final_buf = torch.empty(
+            (total_timesteps, self.final_width),
+            dtype=_BF16_DTYPE,
+            device=device,
+        )
+        if owns_final:
+            offset = 0
+            for slot, length, _ in slots:
+                final_buf[offset : offset + length].copy_(
+                    self.final_params[slot, :length]
+                )
+                offset += length
+        sp_group.broadcast(final_buf, src=0)
+        if not owns_final:
+            offset = 0
+            for slot, length, _ in slots:
+                self.final_params[slot, :length].copy_(
+                    final_buf[offset : offset + length]
+                )
+                offset += length
 
     def resolve_slots(
         self,

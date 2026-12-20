@@ -160,14 +160,19 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
         sigma_max = float(config.get("sigma_max", 1.0))
         sigmas = batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY]
         for modality in ("video", "audio"):
-            expected = minimax_h3_time_shift_sigmas(
+            full_expected = minimax_h3_time_shift_sigmas(
                 num_steps=config["num_inference_steps"],
                 shift_scale=config[f"{modality}_shift"],
             )
+            expected = full_expected
             if batch.is_warmup:
                 # Warmup may run fewer steps, but must use the same intervals
                 # as serving rather than rescaling a shorter grid to [1, 0].
-                expected = expected[: batch.num_inference_steps + 1]
+                expected = full_expected[: batch.num_inference_steps + 1]
+                if batch.num_inference_steps < config["num_inference_steps"]:
+                    sigmas[f"full_{modality}"] = [
+                        sigma * sigma_max for sigma in full_expected
+                    ]
             else:
                 actual = sigmas[modality]
                 if len(actual) != len(expected) or any(
@@ -275,15 +280,29 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
             # warmup truncates the trained rungs instead of rescaling a shorter grid
             num_steps = len(trained)
         sigmas: dict[str, list[float]] = {}
+        full_serving_steps = len(trained) if trained is not None else 50
         for modality in ("video", "audio"):
-            sigmas[modality] = minimax_h3_time_shift_sigmas(
+            full_grid = minimax_h3_time_shift_sigmas(
                 num_steps=num_steps,
                 shift_scale=scales[modality],
                 dmd_steps=dmd_steps,
                 raw_sigmas=raw_sigmas,
             )
             if num_steps != requested_num_steps:
-                sigmas[modality] = sigmas[modality][: requested_num_steps + 1]
+                sigmas[modality] = full_grid[: requested_num_steps + 1]
+            else:
+                sigmas[modality] = full_grid
+            if batch.is_warmup and requested_num_steps < full_serving_steps:
+                sigmas[f"full_{modality}"] = (
+                    full_grid
+                    if num_steps == full_serving_steps
+                    else minimax_h3_time_shift_sigmas(
+                        num_steps=full_serving_steps,
+                        shift_scale=scales[modality],
+                        dmd_steps=dmd_steps,
+                        raw_sigmas=raw_sigmas,
+                    )
+                )
         batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY] = sigmas
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:

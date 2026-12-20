@@ -46,6 +46,7 @@ from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
+    has_native_adaln_weights,
 )
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import (
@@ -137,6 +138,72 @@ def _validate_fsdp_quantization(quant_spec: TransformerQuantLoadSpec) -> None:
 
 def _minimax_h3_adaln_cache_key_filter(name: str) -> bool:
     return ".adaln_proj.linear." not in name
+
+
+def _check_minimax_h3_online_adaln_compat(
+    *,
+    is_minimax_h3: bool,
+    adaln_cache_path: str | None,
+    lora_path: str | None,
+    adaln_online_auto: bool,
+    arch_config: Any,
+    quant_spec: TransformerQuantLoadSpec,
+    safetensors_list: list[str],
+) -> tuple[str | None, str]:
+    """Return ``(incompatibility_reason, explicit_error_message)`` for online AdaLN.
+
+    Returns ``(None, "")`` when online AdaLN is compatible with this checkpoint.
+    """
+    if not is_minimax_h3:
+        return (
+            "non-MiniMax-H3 transformer",
+            "--minimax-h3-adaln-online is only supported by MiniMax H3",
+        )
+    if adaln_cache_path is not None:
+        return (
+            "explicit AdaLN sidecar path",
+            "--minimax-h3-adaln-online and --minimax-h3-adaln-cache-path "
+            "are mutually exclusive",
+        )
+    if lora_path is not None and adaln_online_auto:
+        return ("LoRA adapter active", "")
+    if quant_spec.gguf_file is not None:
+        return (
+            "GGUF checkpoint",
+            "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
+            "safetensors checkpoint and cannot read a GGUF transformer.",
+        )
+    if arch_config.adaln_curve_grid is not None:
+        return (
+            "pruned AdaLN curve checkpoint",
+            "MiniMax-H3 pruned curve checkpoints cannot use a separate AdaLN "
+            "cache or online AdaLN rebuild",
+        )
+    if arch_config.checkpoint_uses_diffusers_layout:
+        return (
+            "Diffusers-layout checkpoint",
+            "--minimax-h3-adaln-online requires the native-layout "
+            "MiniMax H3 checkpoint (FL2VA/transformer or "
+            "Ref2VA/transformer), not the Diffusers-layout one",
+        )
+    runtime_quant_config = quant_spec.runtime_quant_config
+    if runtime_quant_config is not None and not all(
+        sub_cfg.get_name() in ("fp8", "mxfp8")
+        and not getattr(sub_cfg, "is_checkpoint_fp8_serialized", True)
+        for sub_cfg in quant_sub_configs(runtime_quant_config)
+    ):
+        return (
+            f"incompatible quantization {type(runtime_quant_config).__name__}",
+            "MiniMax H3 AdaLN cache requires unquantized weights or online "
+            "FP8 with AdaLN rebuilt from native checkpoint weights",
+        )
+    if not has_native_adaln_weights(safetensors_list):
+        return (
+            "checkpoint lacks native adaln_proj safetensors",
+            "--minimax-h3-adaln-online requires native adaln_proj tensors in "
+            "the transformer safetensors checkpoint",
+        )
+    return None, ""
 
 
 def _default_quantized_attention_backend(
@@ -384,6 +451,30 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 cls_name != model_cls.__name__
             )
 
+        adaln_online_auto = (
+            isinstance(component_server_args, ServerArgs)
+            and component_server_args.minimax_h3_adaln_online_auto
+        )
+        use_online_adaln = bool(component_server_args.minimax_h3_adaln_online)
+
+        def _fallback_auto_online_adaln(reason: str) -> None:
+            nonlocal use_online_adaln
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN for %s (%s); "
+                "keeping resident AdaLN weights.",
+                component_name,
+                reason,
+            )
+            use_online_adaln = False
+            component_server_args.minimax_h3_adaln_online = False
+            component_server_args.minimax_h3_adaln_online_auto = False
+            if (
+                server_args is not component_server_args
+                and component_name == "transformer"
+            ):
+                server_args.minimax_h3_adaln_online = False
+                server_args.minimax_h3_adaln_online_auto = False
+
         checkpoint_quant_config = None
         if is_minimax_h3:
             selected_variant = str(component_server_args.model_variant or "fl2va")
@@ -407,14 +498,19 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                         dit_config.arch_config.adaln_curve_grid,
                         dit_config.arch_config.time_embed_dim,
                     ) = adaln_curve_shape
-                    if (
-                        component_server_args.minimax_h3_adaln_cache_path is not None
-                        or component_server_args.minimax_h3_adaln_online
-                    ):
+                    if component_server_args.minimax_h3_adaln_cache_path is not None:
                         raise ValueError(
                             "MiniMax-H3 pruned curve checkpoints cannot use a "
                             "separate AdaLN cache or online AdaLN rebuild"
                         )
+                    if use_online_adaln:
+                        if adaln_online_auto:
+                            _fallback_auto_online_adaln("pruned AdaLN curve checkpoint")
+                        else:
+                            raise ValueError(
+                                "MiniMax-H3 pruned curve checkpoints cannot use a "
+                                "separate AdaLN cache or online AdaLN rebuild"
+                            )
 
         resolve_checkpoint_quantization = getattr(
             model_cls, "resolve_checkpoint_quantization", None
@@ -497,25 +593,22 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 component_server_args.model_variant
             )
             checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
-        if component_server_args.minimax_h3_adaln_online:
-            if not is_minimax_h3:
-                raise ValueError(
-                    "--minimax-h3-adaln-online is only supported by MiniMax H3"
-                )
-            if adaln_cache_path is not None:
-                raise ValueError(
-                    "--minimax-h3-adaln-online and --minimax-h3-adaln-cache-path "
-                    "are mutually exclusive"
-                )
-            if dit_config.arch_config.checkpoint_uses_diffusers_layout:
-                # The rebuild reads native tensor names straight from the
-                # shards; on a Diffusers-layout checkpoint it would KeyError
-                # on the first request instead of failing here.
-                raise ValueError(
-                    "--minimax-h3-adaln-online requires the native-layout "
-                    "MiniMax H3 checkpoint (FL2VA/transformer or "
-                    "Ref2VA/transformer), not the Diffusers-layout one"
-                )
+        if use_online_adaln:
+            incompat_reason, explicit_error = _check_minimax_h3_online_adaln_compat(
+                is_minimax_h3=is_minimax_h3,
+                adaln_cache_path=adaln_cache_path,
+                lora_path=component_server_args.lora_path,
+                adaln_online_auto=adaln_online_auto,
+                arch_config=dit_config.arch_config,
+                quant_spec=quant_spec,
+                safetensors_list=safetensors_list,
+            )
+            if incompat_reason is not None:
+                if adaln_online_auto:
+                    _fallback_auto_online_adaln(incompat_reason)
+                else:
+                    raise ValueError(explicit_error)
+        if use_online_adaln:
             # Keep the weights off-device; the model rebuilds the AdaLN
             # outputs from the checkpoint for each request's timestep plan.
             init_params["adaln_weight_files"] = safetensors_list
