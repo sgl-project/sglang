@@ -330,31 +330,50 @@ def test_slots_buffer_offsets_are_tightly_packed_and_disjoint():
 
 
 class _FakeEvent:
-    pass
+    def __init__(self, stream_name: str, seq: int):
+        self.stream_name = stream_name
+        self.seq = seq
 
 
 class _FakeStream:
+    def __init__(self, name: str = "stream", log: list[tuple] | None = None):
+        self.name = name
+        self._log = log
+        self._seq = 0
+
     def record_event(self):
-        return _FakeEvent()
+        ev = _FakeEvent(self.name, self._seq)
+        self._seq += 1
+        if self._log is not None:
+            self._log.append(("record_event", self.name, ev))
+        return ev
 
-    def wait_event(self, _event):
-        pass
+    def wait_event(self, event):
+        if self._log is not None:
+            self._log.append(("wait_event", self.name, event))
 
-    def wait_stream(self, _other):
-        pass
+    def wait_stream(self, other):
+        if self._log is not None:
+            self._log.append(("wait_stream", self.name, other.name))
 
 
 class _CpuMemOps:
     """Byte-exact CPU implementation of _StreamMemOps over real tensor memory."""
 
-    def copy2d(self, _stream, dst, dst_pitch, src, src_pitch, width, height):
+    def copy2d(self, stream, dst, dst_pitch, src, src_pitch, width, height):
+        if getattr(stream, "_log", None) is not None:
+            stream._log.append(("copy2d", stream.name))
         for row in range(height):
             ctypes.memmove(dst + row * dst_pitch, src + row * src_pitch, width)
 
-    def write(self, _stream, ptr, value):
+    def write(self, stream, ptr, value):
+        if getattr(stream, "_log", None) is not None:
+            stream._log.append(("mem_write", stream.name))
         ctypes.c_int32.from_address(ptr).value = value & 0xFFFFFFFF
 
-    def wait(self, _stream, ptr, value):
+    def wait(self, stream, ptr, value):
+        if getattr(stream, "_log", None) is not None:
+            stream._log.append(("mem_wait", stream.name))
         deadline = time.monotonic() + 5.0
         while ctypes.c_int32.from_address(ptr).value < value:
             if time.monotonic() > deadline:
@@ -445,6 +464,23 @@ def _run_cpu_multirank_pipeline(
     results: list[torch.Tensor | None] = [None] * world
     errors: list[BaseException] = []
     seen_group_heads: list[list[int]] = [[] for _ in range(world)]
+    stream_logs: list[list[tuple]] = [[] for _ in range(world)]
+    tls = threading.local()
+
+    def current_stream():
+        stack = getattr(tls, "stream_stack", None)
+        return stack[-1] if stack else tls.main_stream
+
+    @contextlib.contextmanager
+    def use_stream(stream):
+        stack = getattr(tls, "stream_stack", None)
+        if stack is None:
+            stack = tls.stream_stack = []
+        stack.append(stream)
+        try:
+            yield
+        finally:
+            stack.pop()
 
     def make_pool():
         pool = SimpleNamespace(
@@ -465,12 +501,17 @@ def _run_cpu_multirank_pipeline(
 
     def worker(rank: int):
         try:
+            log = stream_logs[rank]
+            tls.main_stream = _FakeStream("main", log)
+            tls.stream_stack = []
             st = IpcA2AMultiState()
             st.world = world
             st.rank = rank
             st.memops = _CpuMemOps()
-            st.pipe_in = _FakeStream()
-            st.pipe_group_streams = [_FakeStream() for _ in range(plan.groups)]
+            st.pipe_in = _FakeStream("cin", log)
+            st.pipe_group_streams = [
+                _FakeStream(f"group{g}", log) for g in range(plan.groups)
+            ]
             st.pools[torch.bfloat16] = make_pool()
             st.slots[("pipeline", plan, torch.bfloat16)] = slots
 
@@ -497,6 +538,8 @@ def _run_cpu_multirank_pipeline(
             q_in, k_in, v_in = (t[0] for t in mine) if squeeze else mine
 
             def attend(qg, kg, vg):
+                cur = current_stream()
+                log.append(("attend", cur.name, qg.shape[-2]))
                 seen_group_heads[rank].append(qg.shape[-2])
                 return _ref_attend(qg, kg, vg)
 
@@ -526,6 +569,9 @@ def _run_cpu_multirank_pipeline(
                 def attend_into(qg, kg, vg, out):
                     if out is None:
                         return True
+                    cur = current_stream()
+                    log.append(("attend", cur.name, qg.shape[-2]))
+                    seen_group_heads[rank].append(qg.shape[-2])
                     out.copy_(_ref_attend(qg, kg, vg))
                     return True
 
@@ -538,10 +584,8 @@ def _run_cpu_multirank_pipeline(
 
     with (
         mock.patch.object(ipc_a2a_multi, "copy_head_groups", _cpu_copy_head_groups),
-        mock.patch.object(torch.cuda, "current_stream", return_value=_FakeStream()),
-        mock.patch.object(
-            torch.cuda, "stream", side_effect=lambda _s: contextlib.nullcontext()
-        ),
+        mock.patch.object(torch.cuda, "current_stream", side_effect=current_stream),
+        mock.patch.object(torch.cuda, "stream", side_effect=use_stream),
     ):
         threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
         for t in threads:
@@ -567,8 +611,8 @@ def _run_cpu_multirank_pipeline(
         if squeeze:
             expected = expected[0]
         assert torch.equal(got, expected), f"rank {rank} mismatch in mode={mode}"
-        if mode != "attend_into":
-            assert seen_group_heads[rank] == list(group_sizes)
+        assert seen_group_heads[rank] == list(group_sizes)
+    return stream_logs
 
 
 @pytest.mark.parametrize("mode", ["plain", "fill", "fill_all", "attend_into"])
@@ -618,22 +662,273 @@ def test_nonuniform_3_4_split_two_groups_bitwise_exact():
     )
 
 
+@pytest.mark.parametrize("mode", ["plain", "attend_into"])
 @pytest.mark.parametrize("serialize_attn", [False, True])
-def test_4x_b200_explicit_3_groups_4_5_5_bitwise_exact(serialize_attn: bool):
-    """4xB200 H3 explicit GROUPS=3 -> (4, 5, 5) with serialized & unserialized attention."""
+def test_4x_b200_explicit_3_groups_4_5_5_bitwise_exact(mode: str, serialize_attn: bool):
+    """4xB200 H3 explicit GROUPS=3 -> (4, 5, 5) with serialized & unserialized
+    attention, verifying both bitwise parity and inter-group CUDA event ordering."""
+    group_sizes = (4, 5, 5)
     with mock.patch.object(
         ipc_a2a_multi, "_serialize_group_attention", return_value=serialize_attn
     ):
-        _run_cpu_multirank_pipeline(
+        stream_logs = _run_cpu_multirank_pipeline(
             world=4,
             batch=1,
             s_local=4,
             heads=(56, 56, 56),
             head_dim=8,
-            group_sizes=(4, 5, 5),
-            squeeze=True,
-            mode="plain",
+            group_sizes=group_sizes,
+            squeeze=(mode == "plain"),
+            mode=mode,
         )
+
+    n_groups = len(group_sizes)
+    for rank, log in enumerate(stream_logs):
+        attend_done_events: list[_FakeEvent] = []
+        final_done_events: list[_FakeEvent] = []
+        for g in range(n_groups):
+            sname = f"group{g}"
+            ops = [entry for entry in log if entry[1] == sname]
+            attend_idxs = [i for i, e in enumerate(ops) if e[0] == "attend"]
+            assert len(attend_idxs) == 1, f"rank {rank} {sname} ops={ops}"
+            attend_idx = attend_idxs[0]
+
+            group_waits = [
+                (i, e[2])
+                for i, e in enumerate(ops)
+                if e[0] == "wait_event" and e[2].stream_name.startswith("group")
+            ]
+            if serialize_attn and g > 0:
+                assert len(group_waits) == 1, (
+                    f"rank {rank} {sname} expected 1 serialization wait, got {group_waits}"
+                )
+                wait_idx, waited_ev = group_waits[0]
+                assert waited_ev is attend_done_events[g - 1]
+                assert wait_idx < attend_idx
+                input_wait_idxs = [
+                    i for i, e in enumerate(ops[:attend_idx]) if e[0] == "mem_wait"
+                ]
+                assert input_wait_idxs and max(input_wait_idxs) < wait_idx
+            else:
+                assert group_waits == [], (
+                    f"rank {rank} {sname} unexpected inter-group waits: {group_waits}"
+                )
+
+            first_out_io = next(
+                i
+                for i, e in enumerate(ops[attend_idx + 1 :], start=attend_idx + 1)
+                if e[0] in ("copy2d", "mem_write")
+            )
+            post_attend_records = [
+                e[2]
+                for e in ops[attend_idx + 1 : first_out_io]
+                if e[0] == "record_event"
+            ]
+            if serialize_attn or mode == "attend_into":
+                assert len(post_attend_records) == 1, (
+                    f"rank {rank} {sname} expected post-attend record before output IO"
+                )
+                attend_done_events.append(post_attend_records[0])
+            else:
+                assert post_attend_records == []
+
+            assert ops[-1][0] == "record_event"
+            final_done_events.append(ops[-1][2])
+            if serialize_attn:
+                # Must wait on the post-attend event, not end-of-stream done,
+                # so prior group's output peer copies stay overlapped.
+                assert attend_done_events[-1] is not final_done_events[-1]
+
+        main_waits = [e[2] for e in log if e[0] == "wait_event" and e[1] == "main"]
+        for ev in final_done_events:
+            assert ev in main_waits
+        if mode == "attend_into":
+            assert attend_done_events[-1] in main_waits
+        assert ("wait_stream", "main", "cin") in log
+
+
+def _run_heterogeneous_group_planning(
+    *,
+    rank_sms: tuple[int, ...],
+    rank_caps: tuple[tuple[int, int] | None, ...],
+    rows: int,
+    heads: int,
+    call_pipelined_attention: bool = False,
+):
+    """Run auto planning concurrently across simulated ranks with per-rank SM
+    counts / compute capabilities and a real synchronized all_gather_object."""
+    world = len(rank_sms)
+    assert len(rank_caps) == world
+    fake_group = object()
+    tls = threading.local()
+    lock = threading.Lock()
+    barrier = threading.Barrier(world, timeout=5.0)
+    inbox: list = [None] * world
+    gather_calls = 0
+    fits_calls = 0
+
+    def fake_all_gather_object(output, value, group=None):
+        nonlocal gather_calls
+        assert group is fake_group
+        r = tls.rank
+        with lock:
+            inbox[r] = value
+            gather_calls += 1
+        barrier.wait()
+        output[:] = list(inbox)
+        barrier.wait()
+
+    s_local = rows // world
+    q = torch.zeros(1, s_local, heads, 64, dtype=torch.bfloat16)
+    outputs: list = [None] * world
+    states: list[IpcA2AMultiState | None] = [None] * world
+    errors: list[BaseException] = []
+
+    def worker(rank: int):
+        nonlocal fits_calls
+        try:
+            tls.rank = rank
+            st = IpcA2AMultiState()
+            st.world = world
+            st.rank = rank
+            st.group = fake_group
+
+            def spy_fits(*args, **kwargs):
+                nonlocal fits_calls
+                with lock:
+                    fits_calls += 1
+                return False
+
+            st._fits_on_every_rank = spy_fits
+            if call_pipelined_attention:
+                res1 = st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1)
+                res2 = st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1)
+                outputs[rank] = (res1, res2)
+            else:
+                p1 = st._plan(q, q, q, (None, None, None), True, -1, False)
+                p2 = st._plan(q, q, q, (None, None, None), True, -1, False)
+                outputs[rank] = (p1, p2)
+            states[rank] = st
+        except BaseException as exc:
+            errors.append(exc)
+
+    with (
+        mock.patch.object(torch.cuda, "current_device", side_effect=lambda: tls.rank),
+        mock.patch.object(
+            ipc_a2a_multi, "_sm_count", side_effect=lambda dev: rank_sms[dev]
+        ),
+        mock.patch.object(
+            ipc_a2a_multi, "_device_capability", side_effect=lambda dev: rank_caps[dev]
+        ),
+        mock.patch.object(
+            ipc_a2a_multi.dist,
+            "all_gather_object",
+            side_effect=fake_all_gather_object,
+        ),
+        mock.patch.object(IpcA2AMultiState, "_prebuild_group_copies"),
+    ):
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    assert not errors, f"Worker failed: {errors[0]!r}"
+    return outputs, states, gather_calls, fits_calls
+
+
+def test_heterogeneous_sm_counts_114_vs_132_15_heads_36_tiles_agree_collectively():
+    """With 15 local heads and 36 tiles, a 114-SM rank would pick (7, 8) while
+    a 132-SM peer returns (). The Ulysses group must agree on the effective
+    device profile before either rank branches into _fits_on_every_rank."""
+    plan = _plan(rows=36 * 128, heads=30, world=2)
+    assert _auto_pipeline_group_sizes(plan, sm_count=114, capability=(9, 0)) == (7, 8)
+    assert _auto_pipeline_group_sizes(plan, sm_count=132, capability=(9, 0)) == ()
+
+    outputs, states, gather_calls, fits_calls = _run_heterogeneous_group_planning(
+        rank_sms=(114, 132),
+        rank_caps=((9, 0), (9, 0)),
+        rows=36 * 128,
+        heads=30,
+        call_pipelined_attention=True,
+    )
+    assert outputs == [(None, None), (None, None)]
+    assert fits_calls == 0
+    # One all_gather_object across 2 ranks (cached for repeated calls).
+    assert gather_calls == 2
+    assert all(st.plan_device_profile == (132, (9, 0)) for st in states)
+
+
+def test_heterogeneous_sm_counts_and_capabilities_share_agreed_partition():
+    """Heterogeneous peers that can still share a valid partition agree on the
+    exact same group sizes (using max SM count and SM100 cap when present)."""
+    # SM80 108-SM wants (5, 5, 5), SM90 132-SM wants (7, 8) at 15 local heads, 48 tiles.
+    plan48 = _plan(rows=48 * 128, heads=30, world=2)
+    assert _auto_pipeline_group_sizes(plan48, sm_count=108, capability=(8, 0)) == (
+        5,
+        5,
+        5,
+    )
+    assert _auto_pipeline_group_sizes(plan48, sm_count=132, capability=(9, 0)) == (7, 8)
+
+    outputs, states, gather_calls, _ = _run_heterogeneous_group_planning(
+        rank_sms=(108, 132),
+        rank_caps=((8, 0), (9, 0)),
+        rows=48 * 128,
+        heads=30,
+    )
+    assert gather_calls == 2
+    for p1, p2 in outputs:
+        assert p1 is not None and p1.group_sizes == (7, 8)
+        assert p2 == p1
+    assert all(st.plan_device_profile == (132, None) for st in states)
+
+    # SM100 (148 SMs) vs SM90 (132 SMs) at 14 local heads, 290 tiles:
+    # individually (4, 5, 5) vs (2,)*7; collectively agree on (4, 5, 5).
+    plan_mixed = _plan(rows=290 * 128, heads=56, world=4)
+    assert _auto_pipeline_group_sizes(plan_mixed, sm_count=148, capability=(10, 0)) == (
+        4,
+        5,
+        5,
+    )
+    assert (
+        _auto_pipeline_group_sizes(plan_mixed, sm_count=132, capability=(9, 0))
+        == (2,) * 7
+    )
+
+    outputs_m, states_m, gather_calls_m, _ = _run_heterogeneous_group_planning(
+        rank_sms=(148, 132, 132, 132),
+        rank_caps=((10, 0), (9, 0), (9, 0), (9, 0)),
+        rows=290 * 128,
+        heads=56,
+    )
+    assert gather_calls_m == 4
+    for p1, p2 in outputs_m:
+        assert p1 is not None and p1.group_sizes == (4, 5, 5)
+        assert p2 == p1
+    assert all(st.plan_device_profile == (148, (10, 0)) for st in states_m)
+
+
+def test_auto_plan_declines_without_collective_during_cuda_graph_capture():
+    """Uncached auto planning must not invoke dist.all_gather_object during
+    CUDA stream capture, and must not poison the plan cache for later eager calls."""
+    st = IpcA2AMultiState()
+    st.world = 2
+    st.rank = 0
+    st.group = object()
+    q = torch.zeros(1, 32, 16, 64, dtype=torch.bfloat16)
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+        mock.patch.object(
+            ipc_a2a_multi.dist,
+            "all_gather_object",
+            side_effect=AssertionError("must not run collective during capture"),
+        ),
+    ):
+        assert st.pipelined_attention(q, q, q, lambda qg, kg, vg: qg, -1) is None
+    assert st.plans == {}
+    assert st.plan_device_profile is None
 
 
 def test_12_heads_world2_4_groups_1_2_2_1_bitwise_exact():

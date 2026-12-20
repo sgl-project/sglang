@@ -294,7 +294,15 @@ def _explicit_pipeline_group_sizes(plan: _PipelinePlan, groups: int) -> tuple[in
     return tuple(size * ratio for size in kv_sizes)
 
 
-def _auto_pipeline_group_sizes(plan: _PipelinePlan) -> tuple[int, ...]:
+_UNSET = object()
+
+
+def _auto_pipeline_group_sizes(
+    plan: _PipelinePlan,
+    *,
+    sm_count: int | None = None,
+    capability: tuple[int, int] | None | object = _UNSET,
+) -> tuple[int, ...]:
     """Per-group query head counts whose calls each fill at least
     ``_MIN_GROUP_WAVES`` waves of 128-row tiles, or ``()`` for none.
 
@@ -314,12 +322,19 @@ def _auto_pipeline_group_sizes(plan: _PipelinePlan) -> tuple[int, ...]:
     tiles = plan.batch * -(-plan.rows(0) // 128)
     if tiles <= 0:
         return ()
-    dev = torch.cuda.current_device()
-    floor = _MIN_GROUP_WAVES * _sm_count(dev)
+    if sm_count is None or capability is _UNSET:
+        dev = torch.cuda.current_device()
+        if sm_count is None:
+            sm_count = _sm_count(dev)
+        if capability is _UNSET:
+            capability = _device_capability(dev)
+    if sm_count <= 0:
+        return ()
+    floor = _MIN_GROUP_WAVES * sm_count
     hq_local = plan.heads[0] // plan.world
     hk_local = plan.heads[1] // plan.world
     hv_local = plan.heads[2] // plan.world
-    if _device_capability(dev) == (10, 0):
+    if capability == (10, 0):
         if hk_local != hv_local or hk_local <= 0 or hq_local % hk_local != 0:
             return ()
         ratio = hq_local // hk_local
@@ -654,6 +669,9 @@ class IpcA2AMultiState:
         # call shapes -> the plan they resolve to, None when they cannot
         # pipeline; repeated calls skip straight to the answer
         self.plans = {}
+        # (sm_count, capability) agreed across the Ulysses group so
+        # heterogeneous peers pick the exact same auto head-group partition
+        self.plan_device_profile = None
         # (dtype, row width) of the head-group copies already compiled
         self.prebuilt = set()
         # dtype -> the _PipelinePool every pipelined call of that dtype uses
@@ -920,6 +938,14 @@ class IpcA2AMultiState:
             filled,
         )
         if shapes not in self.plans:
+            if (
+                auto
+                and self.group is not None
+                and self.plan_device_profile is None
+                and torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return None
             self.plans[shapes] = self._plan(
                 q, k, v, replicated, replicated_first, groups, filled
             )
@@ -1425,8 +1451,32 @@ class IpcA2AMultiState:
             prebuild_copy_head_groups(new, dtype, torch.cuda.current_device())
             self.prebuilt.update((dtype, w) for w in new)
 
+    def _planning_device_profile(self) -> tuple[int, tuple[int, int] | None]:
+        """SM count and compute capability for auto head-group planning, agreed
+        across the Ulysses group so heterogeneous peers choose the same
+        partition (or all stay sequential) before any rank branches."""
+        if self.plan_device_profile is not None:
+            return self.plan_device_profile
+        dev = torch.cuda.current_device()
+        local = (_sm_count(dev), _device_capability(dev))
+        if self.group is None:
+            return local
+        world = self.world or dist.get_world_size(group=self.group)
+        profiles: list = [None] * world
+        dist.all_gather_object(profiles, local, group=self.group)
+        sm_count = max(sm for sm, _ in profiles)
+        caps = [cap for _, cap in profiles]
+        if (10, 0) in caps:
+            capability = (10, 0)
+        elif len(set(caps)) == 1:
+            capability = caps[0]
+        else:
+            capability = None
+        self.plan_device_profile = (sm_count, capability)
+        return self.plan_device_profile
+
     def _plan(self, q, k, v, replicated, replicated_first, groups, filled):
-        """The plan these shapes pipeline with, or None; rank-independent."""
+        """The plan these shapes pipeline with, or None; agreed across the group."""
         world = self.world
         batch, s_local, _, head_dim = q.shape
         parts = (q, k, v)
@@ -1456,11 +1506,13 @@ class IpcA2AMultiState:
             groups=groups,
         )
         auto = groups < 0
-        group_sizes = (
-            _auto_pipeline_group_sizes(plan)
-            if auto
-            else _explicit_pipeline_group_sizes(plan, groups)
-        )
+        if auto:
+            sm_count, capability = self._planning_device_profile()
+            group_sizes = _auto_pipeline_group_sizes(
+                plan, sm_count=sm_count, capability=capability
+            )
+        else:
+            group_sizes = _explicit_pipeline_group_sizes(plan, groups)
         if not group_sizes:
             return None
         plan = dataclasses.replace(
