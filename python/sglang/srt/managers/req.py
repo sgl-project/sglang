@@ -343,6 +343,7 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    eviction_request: Optional[Any] = None
 
     def __init__(
         self,
