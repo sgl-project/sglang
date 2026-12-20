@@ -104,7 +104,9 @@ def _queued_job(request_id: str, req: MeshGenerationsRequest) -> Dict[str, Any]:
 async def _dispatch_job_async(
     job_id: str, batch: Req, *, output_persistent: bool = True
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
 
     try:
         save_file_path_list, result = await process_generation_batch(

@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ShutdownReq,
     UnmergeLoraWeightsReq,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    sync_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     GenerationResult,
     format_lora_message,
@@ -44,7 +47,6 @@ from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     select_output_rollout_trajectory,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
@@ -196,7 +198,9 @@ class DiffGenerator:
     ) -> list[mp.Process]:
         """Check if a local server is running; if not, start it and return the process handles."""
         # Not module scope: launch_server pulls in the whole worker graph.
-        from sglang.multimodal_gen.runtime.launch_server import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
+            launch_server,
+        )
 
         # First, we need a client to test the server. Initialize it temporarily.
         sync_scheduler_client.initialize(self.server_args)

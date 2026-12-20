@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     resolve_sampling_params_cls,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     SchedulerProcessSpec,
     ServerArgsPayload,
@@ -32,7 +33,6 @@ from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
     init_diffusion_tracing,
 )
 from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
-from sglang.multimodal_gen.runtime.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.server_args import (
     ServerArgs,
     configure_media_url_policy,

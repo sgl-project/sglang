@@ -64,7 +64,7 @@ def test_default_launch_and_restore_on_failure(monkeypatch):
     from sglang.multimodal_gen import runtime
 
     original = lambda spec: None
-    module = types.ModuleType("sglang.multimodal_gen.runtime.launch_server")
+    module = types.ModuleType("sglang.multimodal_gen.runtime.entrypoints.launch_server")
     module.bootstrap_scheduler_process = original
     monkeypatch.setitem(sys.modules, module.__name__, module)
     # a launch_server imported by an earlier test is found on the package first
