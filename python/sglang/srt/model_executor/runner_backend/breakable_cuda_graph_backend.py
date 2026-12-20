@@ -386,3 +386,4 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         release_global_graph_memory_pool(self._pool, holder=self)
         self._pool = None
         self._shared_output_buffer = None
+        self._cuda_graph_runner = None

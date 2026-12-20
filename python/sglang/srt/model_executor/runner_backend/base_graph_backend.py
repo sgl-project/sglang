@@ -114,4 +114,5 @@ class BaseGraphBackend(ABC):
     ) -> Any: ...
 
     @abstractmethod
-    def cleanup(self) -> None: ...
+    def cleanup(self) -> None:
+        """Release captured artifacts and the owning reference to the runner."""

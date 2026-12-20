@@ -299,5 +299,85 @@ def test_release_decode_runner_from_frozen_heap():
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
 
 
+@pytest.mark.parametrize("disable_padding", [True, False])
+def test_retired_decode_runner_falls_back_to_eager(monkeypatch, disable_padding):
+    from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+    from sglang.srt.model_executor.runner.shape_key import ShapeKey
+    from sglang.srt.model_executor.runner_backend import full_cuda_graph_backend
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+
+    class Graph:
+        def reset(self):
+            pass
+
+    def make_runner():
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(
+            model=SimpleNamespace(),
+            spec_algorithm=SimpleNamespace(is_ngram=lambda: False),
+        )
+        runner.ragged_verify_mode = False
+        runner.record_nolora_graph = False
+        runner.require_mlp_tp_gather = False
+        runner.require_mlp_sync = False
+        runner.disable_padding = disable_padding
+        runner.max_bs = 4
+        runner.capture_bs = [2, 4]
+        runner.attention_graph_variants = None
+        runner._verify_logits_processor = None
+        runner.is_encoder_decoder = False
+        runner.enable_two_batch_overlap = False
+
+        backend = FullCudaGraphBackend.__new__(FullCudaGraphBackend)
+        backend._cuda_graph_runner = runner
+        backend._graphs = {ShapeKey(2 if disable_padding else 4): Graph()}
+        backend._outputs = {}
+        backend._capture_inputs = {}
+        backend._output_buffer = None
+        backend._pool = None
+        runner.backend = backend
+        return runner
+
+    monkeypatch.setattr(
+        cuda_graph_setup, "current_platform", SimpleNamespace(synchronize=lambda: None)
+    )
+    monkeypatch.setattr(
+        full_cuda_graph_backend, "sync_graph_pool_reader_events", lambda: None
+    )
+    forward_batch = SimpleNamespace(
+        replace_embeds=None,
+        spec_info=None,
+        beam=None,
+        batch_size=2 if disable_padding else 3,
+    )
+    active_owner = SimpleNamespace(decode_cuda_graph_runner=make_runner())
+    saved_state = SimpleNamespace(
+        decode_cuda_graph_runner=active_owner.decode_cuda_graph_runner
+    )
+    original_backend = active_owner.decode_cuda_graph_runner.backend
+    assert active_owner.decode_cuda_graph_runner.can_run_graph(forward_batch)
+
+    cuda_graph_setup.release_decode_cuda_graph(
+        decode_runner=active_owner.decode_cuda_graph_runner, eager_runner=object()
+    )
+    active_owner.decode_cuda_graph_runner = None
+    active_owner.decode_cuda_graph_runner = saved_state.decode_cuda_graph_runner
+    saved_runner = active_owner.decode_cuda_graph_runner
+    assert saved_runner.backend is original_backend
+    assert original_backend._cuda_graph_runner is None
+    assert not original_backend._graphs
+    assert not saved_runner.can_run_graph(forward_batch)
+    assert make_runner().can_run_graph(forward_batch)
+
+    cuda_graph_setup.release_decode_cuda_graph(
+        decode_runner=saved_runner, eager_runner=object()
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

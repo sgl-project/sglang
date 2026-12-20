@@ -438,9 +438,7 @@ def release_decode_cuda_graph(
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
         decode_runner.backend.cleanup()
-        # Break the runner/backend ownership cycle so the frozen
-        # serving heap does not retain the retired runner.
-        del decode_runner.backend
+        decode_runner._retired = True
         current_platform.synchronize()
 
 
