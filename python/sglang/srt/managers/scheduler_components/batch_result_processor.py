@@ -154,9 +154,14 @@ def _record_spec_verify(
     num_correct_drafts: int,
     block_accept_len: Optional[int],
     cap_len: Optional[int],
+    *,
+    has_draft_proposals: bool = True,
 ) -> None:
-    """Count one verify step in the per-request stats a response reports."""
+    """Record a completed decode round in its own proposal population."""
     req.spec_verify_ct += 1
+    if not has_draft_proposals:
+        req.spec_target_only_ct += 1
+        return
     req.spec_num_correct_drafts += num_correct_drafts
     req.update_spec_correct_drafts_histogram(num_correct_drafts)
     if block_accept_len is not None:
@@ -527,6 +532,7 @@ class SchedulerBatchResultProcessor:
                             next_token_ids=next_token_ids,
                             logprob_pt=logprob_pt,
                             store=False,
+                            prefix_len=batch.prefix_lens[i],
                         )
                     continue
 
@@ -608,6 +614,7 @@ class SchedulerBatchResultProcessor:
                             next_token_ids=next_token_ids,
                             logprob_pt=logprob_pt,
                             store=discard_finish_reason is None,
+                            prefix_len=batch.prefix_lens[i],
                         )
 
                     if discard_finish_reason is not None:
@@ -642,6 +649,7 @@ class SchedulerBatchResultProcessor:
                             extend_input_len_per_req=extend_input_len_per_req,
                             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
                             logprob_pt=logprob_pt,
+                            prefix_len=batch.prefix_lens[i],
                         )
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
@@ -813,6 +821,7 @@ class SchedulerBatchResultProcessor:
         extend_logprob_start_len_per_req: Optional[List[int]],
         next_token_ids: List[int],
         logprob_pt: int,
+        prefix_len: int,
         store: bool = True,
     ) -> int:
         """Advance the logprob cursor, optionally storing this request's values."""
@@ -825,6 +834,7 @@ class SchedulerBatchResultProcessor:
             req,
             extend_input_len,
             extend_logprob_start_len,
+            prefix_len,
         )
 
         if store and req.return_logprob:
@@ -990,6 +1000,7 @@ class SchedulerBatchResultProcessor:
         extend_input_len_per_req: Optional[List[int]],
         extend_logprob_start_len_per_req: Optional[List[int]],
         logprob_pt: int,
+        prefix_len: int,
     ) -> int:
         extend_logprob_start_len = extend_logprob_start_len_per_req[i]
         extend_input_len = extend_input_len_per_req[i]
@@ -1000,6 +1011,7 @@ class SchedulerBatchResultProcessor:
                     req,
                     extend_input_len,
                     extend_logprob_start_len,
+                    prefix_len,
                 )
             )
             if req.return_logprob:
@@ -1063,6 +1075,7 @@ class SchedulerBatchResultProcessor:
                     result.num_correct_drafts_per_req_cpu[i],
                     None if block_accept_lens is None else block_accept_lens[i],
                     None if cap_lens is None else cap_lens[i],
+                    has_draft_proposals=result.has_draft_proposals,
                 )
 
     def _accept_grammar_tokens(
@@ -1253,6 +1266,7 @@ class SchedulerBatchResultProcessor:
                 accept_lens[i] - num_non_draft,
                 None if block_accept_lens is None else block_accept_lens[i],
                 None if cap_lens is None else cap_lens[i],
+                has_draft_proposals=result.has_draft_proposals,
             )
             req.time_stats.set_last_decode_finish_time()
             req.output_ids.extend(accept_tokens)
@@ -1365,7 +1379,7 @@ class SchedulerBatchResultProcessor:
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        if not batch.spec_algorithm.is_none():
+        if not batch.spec_algorithm.is_none() and result.has_draft_proposals:
             self.metrics_reporter.update_spec_metrics(
                 batch_size,
                 result.num_correct_drafts,

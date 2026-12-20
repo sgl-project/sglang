@@ -3,9 +3,9 @@
 import json
 import unittest
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -13,64 +13,52 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 def _make_tools():
     return [
-        Tool(
-            type="function",
-            function=Function(
-                name="get_current_date",
-                description="Get the current date",
-                parameters={},
-            ),
+        function_tool(
+            name="get_current_date",
+            description="Get the current date",
+            parameters={},
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="get_weather",
-                description="Get weather information",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string", "description": "City name"},
-                        "date": {"type": "string", "description": "Date"},
-                    },
-                    "required": ["city"],
+        function_tool(
+            name="get_weather",
+            description="Get weather information",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City name"},
+                    "date": {"type": "string", "description": "Date"},
                 },
-            ),
+                "required": ["city"],
+            },
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="search",
-                description="Search the web",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Search query",
-                        },
-                        "count": {
-                            "type": "integer",
-                            "description": "Number of results",
-                        },
+        function_tool(
+            name="search",
+            description="Search the web",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query",
                     },
-                    "required": ["query"],
-                },
-            ),
-        ),
-        Tool(
-            type="function",
-            function=Function(
-                name="calculate",
-                description="Calculate expression",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "expression": {"type": "string"},
-                        "precision": {"type": "number"},
-                        "verbose": {"type": "boolean"},
+                    "count": {
+                        "type": "integer",
+                        "description": "Number of results",
                     },
                 },
-            ),
+                "required": ["query"],
+            },
+        ),
+        function_tool(
+            name="calculate",
+            description="Calculate expression",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "expression": {"type": "string"},
+                    "precision": {"type": "number"},
+                    "verbose": {"type": "boolean"},
+                },
+            },
         ),
     ]
 
@@ -173,20 +161,17 @@ class TestHunyuanDetectorArgDeserialization(CustomTestCase):
             with self.subTest(keyword=keyword):
                 function_name = f"composed_{keyword}"
                 tools = [
-                    Tool(
-                        type="function",
-                        function=Function(
-                            name=function_name,
-                            description="Composed schema",
-                            parameters={
-                                keyword: [
-                                    {
-                                        "type": "object",
-                                        "properties": {"value": arg_schema},
-                                    }
-                                ]
-                            },
-                        ),
+                    function_tool(
+                        name=function_name,
+                        description="Composed schema",
+                        parameters={
+                            keyword: [
+                                {
+                                    "type": "object",
+                                    "properties": {"value": arg_schema},
+                                }
+                            ]
+                        },
                     )
                 ]
                 text = (

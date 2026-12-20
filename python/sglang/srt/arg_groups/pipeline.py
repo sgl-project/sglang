@@ -107,6 +107,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
         validate_experimental_sgl_marlin,
+        validate_metrics_server_port,
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
@@ -117,6 +118,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
+    run_hook(validate_metrics_server_port, server_args)
     # Before any reader of speculative_algorithm: the flag may reset it.
     run_hook(handle_aux_hidden_state_capture, server_args)
 
@@ -206,6 +208,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_eplb_and_dispatch,
         handle_expert_distribution_metrics,
         handle_lm_head_vp,
+        handle_shared_experts_dwdp,
         handle_shared_experts_tp,
     )
 
@@ -264,7 +267,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_mlu_backends, server_args)
     run_hook(handle_platform_defaults, server_args)
 
-    from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
+    from sglang.srt.arg_groups.memory_hook import (
+        handle_gpu_memory_settings,
+        handle_mem_fraction_static,
+    )
 
     run_hook(handle_gpu_memory_settings, server_args)
 
@@ -333,6 +339,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     if cfg.enable_prefill_cp:
         run_hook(apply_prefill_cp_cuda_graph_default, server_args)
 
+    run_hook(handle_mem_fraction_static, server_args)
+
     # Validate logical-page KV cache sharding after its page size, attention
     # backend, memory budget, and shard topology have all resolved.
     run_hook(handle_kv_cache_sharding, server_args)
@@ -351,6 +359,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_shared_experts_tp, server_args)
     run_hook(handle_lm_head_vp, server_args)
     run_hook(handle_dense_dwdp, server_args)
+    run_hook(handle_shared_experts_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
     run_hook(handle_elastic_ep, server_args)

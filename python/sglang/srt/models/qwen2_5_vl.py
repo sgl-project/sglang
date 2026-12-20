@@ -75,6 +75,7 @@ from sglang.srt.models.utils import (
     vision_window_index,
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import is_cpu, is_cuda, is_npu
@@ -721,6 +722,15 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
+
+    def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
+        if not self.pp_group.is_first_rank:
+            return []
+        return qwen_vl_warmup_items(
+            vision_config=self.config.vision_config,
+            num_images=num_images,
+            device=self.visual.device,
+        )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         # in qwen-vl, last dim is the same
