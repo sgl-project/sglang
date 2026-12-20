@@ -183,6 +183,34 @@ class IndexPool:
             table = torch.zeros((1, self.bound), device=dev, dtype=torch.int32)
             step = IndexStep(self, table, req_ids, lengths, self.bound)
             step.select(query, pages, 0, 1)
+        if os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0" and self.draft_rows == 8:
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            fused = _require_amd_op("attention.minimax_m31.nvfp4.sparse_decode_fused")
+            _raw = torch.zeros((2, 18432), dtype=torch.uint8, device=dev)
+            class _WarmCache:
+                page_size = 128
+                num_heads = 1
+                def __init__(self, off):
+                    self.payload = _raw[:, off : off + 8192].as_strided((2, 1, 128, 64), (18432, 8192, 64, 1))
+                    self.scales = _raw[:, off + 8192 : off + 9216].as_strided((2, 1, 128, 8), (18432, 1024, 8, 1))
+                def payload_strides(self):
+                    return (self.payload.stride(0), self.payload.stride(1), self.payload.stride(2))
+                def scale_strides(self):
+                    return (self.scales.stride(0), self.scales.stride(1), self.scales.stride(2))
+            _kc, _vc = _WarmCache(0), _WarmCache(9216)
+            _q = torch.zeros((8, 16, 128), dtype=torch.bfloat16, device=dev)
+            _r2t = torch.zeros((1, 128), dtype=torch.int32, device=dev)
+            _sl = torch.ones((8,), dtype=torch.int32, device=dev)
+            _fl = torch.ones((1,), dtype=torch.int32, device=dev)
+            _sid = torch.zeros((8,), dtype=torch.int32, device=dev)
+            _tk = torch.zeros((1, 8, 16), dtype=torch.int32, device=dev)
+            _sc = torch.zeros((1, 8, 64), dtype=torch.float32, device=dev)
+            for _sp in (4, 8):
+                for _oq in ("", "mxfp8_o"):
+                    fused.flash_decode_nvfp4_fused(
+                        _q, _kc, _vc, _r2t, _sl, _sid, 128, _tk, 128.0 ** -0.5, 1.0, _oq,
+                        splits=_sp, index_score=_sc, final_seq_lens=_fl, index_max_seq_len=128,
+                    )
         torch.cuda.synchronize(dev)
 
 
@@ -218,7 +246,7 @@ class IndexStep:
             (self.lengths - WINDOW).clamp_min(0) if self.extra > 16 else None
         )
 
-    def select(self, iq, pages, init_blocks, local_blocks):
+    def select(self, iq, pages, init_blocks, local_blocks, *, defer_top16: bool = False):
         from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
         index_topk_decode_indices = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.topk").index_topk_decode_indices
 
@@ -241,6 +269,10 @@ class IndexStep:
                 query_len=8, max_seq_len=self._m31_bound,
             )
             top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=iq.device)
+            if defer_top16 and self.extra == 0 and os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0":
+                top._m31_prologue = (scores, self.final, self._m31_bound)
+                _report_local_small(self.rows // 8, self.cp.rank)
+                return top
             nvfp4_index_top16_from_scores(
                 scores, self.final, top, rows=self.rows, query_len=8,
                 max_seq_len=min(self._m31_bound, WINDOW),
@@ -313,10 +345,12 @@ class IndexStep:
             )
         return top
 
-    def __call__(self, q, cache, seq_lens, init_blocks, local_blocks):
+    supports_prologue_select = True
+
+    def __call__(self, q, cache, seq_lens, init_blocks, local_blocks, *, defer_top16: bool = False):
         if q.shape != (self.rows, 1, 128) or seq_lens.numel() != self.rows:
             raise ValueError("AKR CP requires one query head per TP4 rank")
         _report_fp8_dispatch()
         pages = _index_pages(cache)
         iq = q.reshape(self.rows, 128).to(torch.float8_e4m3fn).contiguous()
-        return self.select(iq, pages, init_blocks, local_blocks)
+        return self.select(iq, pages, init_blocks, local_blocks, defer_top16=defer_top16)

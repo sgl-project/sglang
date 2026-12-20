@@ -5485,10 +5485,13 @@ class Scheduler(
         if self.chunked_req is not None:
             req = self.chunked_req
             pending = len(req.full_untruncated_fill_ids) - req.prefix_len
+        lb_cap = int(os.getenv("SGLANG_PREFILL_MAX_LOAD_BACK_TOKENS", "0"))
         for req in self.waiting_queue:
             if pending >= budget:
                 break
             pending += prefill_work(self.tree_cache, req)
+            if lb_cap > 0 and getattr(req, "host_hit_length", 0) > 0:
+                pending += req.host_hit_length // 8
         return min(pending, budget)
 
     def _plan_zero_hol_chunk_fast_lane(
@@ -5737,6 +5740,7 @@ class Scheduler(
                 pending_tokens=self._coalesce_pending_tokens(),
                 partial=self.chunked_req is not None,
             ):
+                self._maybe_preload_waiting_host_cache(running_batch)
                 return None, running_batch
             prefill_delayer_single_pass = None
 

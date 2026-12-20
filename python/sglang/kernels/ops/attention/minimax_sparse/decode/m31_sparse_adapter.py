@@ -11,8 +11,33 @@ _CLAMP16 = os.getenv("M31_V5B_SPARSE_MULTI_CLAMP16", "1") != "0"
 _S2_384 = os.getenv("M31_V17_SPARSE_S2_384", "0") != "0"
 _ENABLE_Q2 = os.getenv("M31_V168_SPARSE_Q2", "0") != "0"
 _Q2_MIN = int(os.getenv("M31_V168_SPARSE_Q2_MIN", "256"))
+_ENABLE_PROLOGUE = os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0"
 _CACHE = None    # (orig_lens, orig_ids, lens_i32, ids_i32) during a single graph capture
 _SCRATCH = None  # ((n, splits, device), (part, cnt)) reused across all 60 layers of one capture
+
+
+def can_use_prologue_select(q, k_cache, v_cache, block_size: int, out_quant: str = "") -> bool:
+    if not (_ENABLE and _ENABLE_MULTI and _ENABLE_PROLOGUE):
+        return False
+    n = q.shape[0]
+    if n not in (8, 16) or block_size != 128 or not fast.is_contiguous_slab(k_cache, v_cache):
+        return False
+    return (
+        q.dtype == torch.bfloat16
+        and q.ndim == 3
+        and q.shape[1] == 16
+        and q.shape[2] == 128
+        and q.stride(2) == 1
+        and q.stride(0) % 2 == 0
+        and q.stride(1) % 2 == 0
+        and q.data_ptr() % 4 == 0
+        and k_cache.num_heads == 1
+        and v_cache.num_heads == 1
+        and k_cache.page_size % 128 == 0
+        and k_cache.payload.stride() == v_cache.payload.stride()
+        and k_cache.scales.stride() == v_cache.scales.stride()
+        and out_quant in ("", "mxfp8_o")
+    )
 
 
 def reset_cache():
@@ -76,6 +101,15 @@ def try_launch(q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size
         if _SCRATCH is None or _SCRATCH[0] != key:
             _SCRATCH = (key, fused.alloc_fused_scratch(n, splits, q.device))
         sb = _SCRATCH[1]
+    prologue = getattr(topk_idx, "_m31_prologue", None)
+    if prologue is not None:
+        index_score, final_seq_lens, index_max_seq_len = prologue
+        return fused.flash_decode_nvfp4_fused(
+            q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx,
+            sm_scale, v_scale, out_quant, scratch_bufs=sb, splits=splits,
+            index_score=index_score, final_seq_lens=final_seq_lens,
+            index_max_seq_len=index_max_seq_len,
+        )
     return fused.flash_decode_nvfp4_fused(
         q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx,
         sm_scale, v_scale, out_quant, scratch_bufs=sb, splits=splits,

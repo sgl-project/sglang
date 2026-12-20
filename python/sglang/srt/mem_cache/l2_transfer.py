@@ -146,12 +146,30 @@ class L2TransferEngine:
 
     def _prepare_transfers(self, transfers: list[L2Transfer]) -> list[L2Transfer]:
         prepared = []
+        seen_nvfp4: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         for transfer in transfers:
-            host_indices, device_indices = transfer.host_pool.prepare_transfer_indices(
-                transfer.host_indices,
-                self._resolve_device_indices(transfer),
-                self.io_backend,
-            )
+            dev_idx = self._resolve_device_indices(transfer)
+            hp = transfer.host_pool
+            is_nvfp4 = hasattr(hp, "_transfer_page_indices")
+            if is_nvfp4:
+                key = (
+                    id(transfer.host_indices),
+                    id(dev_idx),
+                    hp.page_size,
+                    self.io_backend,
+                )
+                cached = seen_nvfp4.get(key)
+                if cached is not None:
+                    host_indices, device_indices = cached
+                else:
+                    host_indices, device_indices = hp.prepare_transfer_indices(
+                        transfer.host_indices, dev_idx, self.io_backend
+                    )
+                    seen_nvfp4[key] = (host_indices, device_indices)
+            else:
+                host_indices, device_indices = hp.prepare_transfer_indices(
+                    transfer.host_indices, dev_idx, self.io_backend
+                )
             prepared.append(
                 transfer._replace(
                     host_indices=host_indices,

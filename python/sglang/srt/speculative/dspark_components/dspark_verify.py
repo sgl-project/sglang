@@ -255,6 +255,17 @@ class TargetVerifyExecutor:
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
+        probs_out = (
+            []
+            if (
+                self._simulated_num_correct_drafts is not None
+                and simulate_bonus_sampling_info is not None
+                and simulate_bonus_sampling_info.facts.truncates
+                and not simulate_bonus_sampling_info.facts.need_top_k
+                and not simulate_bonus_sampling_info.facts.need_min_p
+            )
+            else None
+        )
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
             target_logits=target_logits,
@@ -267,6 +278,7 @@ class TargetVerifyExecutor:
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
             local_graph=self._local_graph,
+            probs_out=probs_out,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -290,6 +302,8 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            prepared_target_probs=probs_out[0] if probs_out else None,
+            sync_cap_trim=layout is not None,
         )
 
     def begin_simulated_step(self) -> None:
@@ -1059,13 +1073,15 @@ def build_block_accept(
     gamma: int,
     verify_num_draft_tokens: int,
     tp_sync: SpecTpSync,
-    sync_site: SpecTpSyncSite,
+    sync_site: Optional[SpecTpSyncSite],
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    prepared_target_probs: Optional[torch.Tensor] = None,
+    sync_cap_trim: bool = True,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
@@ -1084,6 +1100,7 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                prepared_target_probs=prepared_target_probs,
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -1095,9 +1112,11 @@ def build_block_accept(
                 .to(bonus.dtype)
                 .view_as(bonus)
             )
-    tp_sync.sync(sync_site, correct_len)
-    tp_sync.sync(sync_site, bonus)
-    tp_sync.sync(sync_site, cap_trim_lens)
+    if sync_site is not None:
+        tp_sync.sync(sync_site, correct_len)
+        tp_sync.sync(sync_site, bonus)
+        if sync_cap_trim:
+            tp_sync.sync(sync_site, cap_trim_lens)
 
     finalized = FinalizeAcceptLens.execute(
         correct_len=correct_len,
@@ -1143,18 +1162,24 @@ def sample_simulated_bonus(
     bs: int,
     verify_num_draft_tokens: int,
     seed: int,
+    prepared_target_probs: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
     distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
     if sampling_info.facts.truncates:
-        probs = build_speculative_verify_target_probs(
-            next_token_logits=target_logits.index_select(
-                0, _simulated_rows(correct_len, verify_num_draft_tokens)
-            ),
-            sampling_info=sampling_info,
-            draft_token_num=1,
-            bs=bs,
-        ).view(bs, -1)
+        if prepared_target_probs is not None:
+            probs = prepared_target_probs[
+                torch.arange(bs, device=correct_len.device), correct_len.long()
+            ]
+        else:
+            probs = build_speculative_verify_target_probs(
+                next_token_logits=target_logits.index_select(
+                    0, _simulated_rows(correct_len, verify_num_draft_tokens)
+                ),
+                sampling_info=sampling_info,
+                draft_token_num=1,
+                bs=bs,
+            ).view(bs, -1)
         if torch.cuda.is_current_stream_capturing():
             bonus = torch.multinomial(probs, num_samples=1)
         else:
@@ -1260,6 +1285,7 @@ def accept_draft_tokens(
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     local_graph=None,
+    probs_out: Optional[list] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1341,6 +1367,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            probs_out=probs_out,
         )
     if not sampling_info.facts.any_greedy:
         return sampled

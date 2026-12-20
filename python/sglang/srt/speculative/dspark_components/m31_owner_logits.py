@@ -635,7 +635,7 @@ def _gather_decisions_akr(group, bs: int, cap: int, lengths: torch.Tensor, bonus
         _SAMPLER_GATHER(tok_in, ns_in, nr_in, None, cu_in, src, cap, out_tok, out_ns, out_nr, None)
         out_lens = out_ns.to(lengths.dtype).clone()
         out_bonus = out_tok[:, 0].contiguous()
-        return out_lens, out_bonus, torch.zeros_like(out_lens)
+        return out_lens, out_bonus, _SG_ZEROS_I32[:bs].to(out_lens.dtype) if out_lens.dtype != torch.int32 else _SG_ZEROS_I32[:bs]
     import sglang.srt.speculative.dspark_components.batch_sharded_verify as verifier
 
     if not _use_cyclic(bs):
@@ -660,7 +660,7 @@ def selected_target(group, local: torch.Tensor, bs: int, correct_len: torch.Tens
     return gathered_softcap_logits(stacked, None, out)
 
 
-def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, info, graph):
+def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, info, graph, *, gather: bool = True):
     import sglang.srt.speculative.dspark_components.batch_sharded_verify as verifier
 
     owned, local_bs, cap = owner_slice_and_count(bs, group.rank_in_group)
@@ -669,7 +669,13 @@ def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, i
     else:
         draft_dst = graph.draft[: local_bs * gamma] if (graph is not None and local_bs > 0) else None
         logits = exchange_draft_logits(group, draft.corrected_logits, bs, gamma, cap, out=draft_dst)
-    accept, final = verifier._accept_coins(group, bs, gamma, logits.device)
+    if os.getenv("M31_V19_LOCAL_COINS", "1") != "0":
+        accept_local = torch.rand((local_bs, gamma), dtype=torch.float32, device=logits.device)
+        final_local = torch.rand((local_bs,), dtype=torch.float32, device=logits.device)
+    else:
+        accept_all, final_all = verifier._accept_coins(group, bs, gamma, logits.device)
+        accept_local = accept_all[owned]
+        final_local = final_all[owned]
     lengths, bonus = graph.replay(
         bs=bs,
         candidates=ids[owned],
@@ -678,9 +684,11 @@ def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, i
         draft_temperatures=draft.temperatures[owned],
         temperatures=info.temperatures[owned],
         top_ps=info.top_ps[owned],
-        accept=accept[owned],
-        final=final[owned],
+        accept=accept_local,
+        final=final_local,
     )
+    if not gather:
+        return lengths, bonus, None
     return _gather_decisions_akr(group, bs, cap, lengths, bonus)
 
 
@@ -892,20 +900,45 @@ def finalize(worker, *, bs, ids, target, draft, info, prefix_lens, draft_tokens)
     _, _lbs, _ = owner_slice_and_count(bs, group.rank_in_group)
     _tdst = _g.target[: _lbs * stride] if (_g is not None and _lbs > 0) else None
     current = owned_target(group, target, bs, stride, out=_tdst)
-    lengths, bonus, trim = accept_owned(group, current, bs, gamma, ids, draft, info, _g)
     forced = worker._simulated_num_correct_drafts
-    if forced is not None:
+    use_owned_sim = forced is not None and os.getenv("M31_V6_OWNED_SIM_BONUS", "1") != "0"
+    if use_owned_sim:
         seed = executor._simulated_bonus_seed
         if seed is None:
             raise RuntimeError("Missing DSpark simulated bonus seed")
-        if os.getenv("M31_V6_OWNED_SIM_BONUS", "1") != "0":
-            bonus = simulated_bonus_owned(group, current, bs, stride, forced.expand(bs), bonus, info, seed, graph=_g)
-        else:
+        local_lengths, local_bonus, _ = accept_owned(
+            group, current, bs, gamma, ids, draft, info, _g, gather=False
+        )
+        # Skip redundant first _SAMPLER_GATHER: forced overwrites lengths, simulated_bonus_owned gathers bonus once.
+        lengths = forced.expand(bs).to(local_lengths.dtype)
+        trim = (
+            _SG_ZEROS_I32[:bs]
+            if (_SG_ZEROS_I32 is not None and bs <= MAX_BS and local_lengths.dtype == torch.int32)
+            else torch.zeros((bs,), dtype=local_lengths.dtype, device=local_lengths.device)
+        )
+        bonus_stub = (
+            _SG_OUT_TOK[:bs, 0].to(local_bonus.dtype)
+            if (_SG_OUT_TOK is not None and bs <= MAX_BS)
+            else torch.empty((bs,), dtype=local_bonus.dtype, device=local_bonus.device)
+        )
+        bonus = simulated_bonus_owned(
+            group, current, bs, stride, lengths, bonus_stub, info, seed, graph=_g
+        )
+        sync_site = None
+    else:
+        lengths, bonus, trim = accept_owned(group, current, bs, gamma, ids, draft, info, _g)
+        sync_site = None
+        if forced is not None:
+            seed = executor._simulated_bonus_seed
+            if seed is None:
+                raise RuntimeError("Missing DSpark simulated bonus seed")
             bonus = simulated_bonus(group, target, bs, stride, forced.expand(bs), bonus, info, seed)
+            sync_site = SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
     return build_block_accept(
         correct_len=lengths, bonus=bonus, cap_trim_lens=trim, prefix_lens=prefix_lens,
         draft_tokens=draft_tokens, gamma=gamma, verify_num_draft_tokens=stride,
-        tp_sync=worker._tp_sync, sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
-        simulated_num_correct_drafts=forced, target_logits=None,
+        tp_sync=worker._tp_sync, sync_site=sync_site,
+        simulated_num_correct_drafts=None if use_owned_sim else forced, target_logits=None,
         simulate_bonus_sampling_info=None, simulated_bonus_seed=executor._simulated_bonus_seed,
+        sync_cap_trim=False,
     )

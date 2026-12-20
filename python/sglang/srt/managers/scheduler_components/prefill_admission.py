@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -356,6 +357,10 @@ class PrefillAdder:
             else self.logical_page_size
         )
         self.prefill_max_requests = prefill_max_requests
+        self.max_load_back_tokens = int(
+            os.getenv("SGLANG_PREFILL_MAX_LOAD_BACK_TOKENS", "0")
+        )
+        self.batch_load_back_tokens = 0
         self.prefill_delayer_single_pass = prefill_delayer_single_pass
         self.max_prefill_bs = max_prefill_bs
         # Snapshot of scheduler waiting_queue length at the start of this
@@ -1279,6 +1284,14 @@ class PrefillAdder:
     ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
+        if (
+            self.max_load_back_tokens > 0
+            and self.can_run_list
+            and req.needs_host_load_back()
+            and self.batch_load_back_tokens + req.host_hit_length
+            > self.max_load_back_tokens
+        ):
+            return AddReqResult.OTHER
 
         if self.chunked_req_waits:
             return AddReqResult.NO_TOKEN
@@ -1391,6 +1404,7 @@ class PrefillAdder:
                 if loaded is None:
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
+                self.batch_load_back_tokens += req.host_loaded_length
                 state_slots = self._state_slots_for_req(req)
                 if 0 < req.host_loaded_length < promised_host_hit:
                     raise RuntimeError(

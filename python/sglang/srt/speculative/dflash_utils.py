@@ -1269,6 +1269,30 @@ def build_speculative_verify_target_probs(
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
     need_top_p = sampling_info.facts.need_top_p
+    if (
+        torch.version.hip is not None
+        and need_top_p
+        and not need_top_k
+        and not sampling_info.facts.need_min_p
+        and next_token_logits.dtype in (torch.float32, torch.bfloat16)
+        and next_token_logits.shape[-1] == 200064
+        and next_token_logits.shape[0] <= 128
+        and sampling_info.request_filtered_rows is None
+        and os.getenv("M31_V1_AKR_TOP_P", "1") != "0"
+        and os.getenv("M31_V20_FUSED_TOP_P_SOFTMAX", "1") != "0"
+    ):
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")
+        if hasattr(_op_mod, "fused_temp_top_p_softmax") and _op_mod.top_p_blocker(200064, float("-inf")) is None:
+            _temps = sampling_info.temperatures.reshape(-1)
+            if _temps.dtype != torch.float32 or not _temps.is_contiguous():
+                _temps = _temps.to(torch.float32).contiguous()
+            _ps = sampling_info.top_ps.reshape(-1)
+            if _ps.dtype != torch.float32 or not _ps.is_contiguous():
+                _ps = _ps.to(torch.float32).contiguous()
+            return _op_mod.fused_temp_top_p_softmax(
+                next_token_logits, _temps, _ps, draft_token_num
+            ).view(bs, draft_token_num, -1)
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
@@ -1337,20 +1361,34 @@ def build_speculative_verify_target_probs(
             and need_top_p
             and not need_top_k
             and not sampling_info.facts.need_min_p
-            and next_token_logits.dtype == torch.float32
+            and next_token_logits.dtype in (torch.float32, torch.bfloat16)
             and next_token_logits.shape[-1] == 200064
             and sampling_info.request_filtered_rows is None
             and os.getenv("M31_V1_AKR_TOP_P", "1") != "0"
         ):
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
             _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")
-            top_p_mask = _op_mod.top_p_mask
-            top_p_blocker = _op_mod.top_p_blocker
-            from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
-            if top_p_blocker(200064, float("-inf")) is None:
+            _n = next_token_logits.shape[0]
+            if (
+                os.getenv("M31_V20_FUSED_TOP_P_SOFTMAX", "1") != "0"
+                and _n <= 128
+                and hasattr(_op_mod, "fused_temp_top_p_softmax")
+                and _op_mod.top_p_blocker(200064, float("-inf")) is None
+            ):
+                _temps = sampling_info.temperatures.reshape(-1).to(torch.float32).contiguous()
+                _ps = sampling_info.top_ps.reshape(-1).to(torch.float32).contiguous()
+                target_probs = _op_mod.fused_temp_top_p_softmax(
+                    next_token_logits, _temps, _ps, draft_token_num
+                )
+                _used_akr_top_p = True
+            elif (
+                next_token_logits.dtype == torch.float32
+                and _op_mod.top_p_blocker(200064, float("-inf")) is None
+            ):
+                top_p_mask = _op_mod.top_p_mask
+                from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
                 scaled = next_token_logits / expanded_temperature
                 p_rows = torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0).to(torch.float32).contiguous()
-                _n = scaled.shape[0]
                 if _n <= 64:
                     top_p_mask(scaled, p_rows, buffer=None)
                 else:
@@ -1440,6 +1478,8 @@ def preallocate_akr_top_p_workspace(max_rows: int, device: torch.device) -> None
     if top_p_blocker(200064, float("-inf")) is not None:
         return
     warmup_top_p_mask(torch.device(device))
+    if hasattr(_op_mod, "warmup_fused_temp_top_p_softmax"):
+        _op_mod.warmup_fused_temp_top_p_softmax(torch.device(device))
     dev = torch.device(device)
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     key = torch.device("cuda", dev_idx)

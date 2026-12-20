@@ -70,6 +70,7 @@ class AcceptSampling:
         block_verification: bool = False,
         uniform_samples: Optional[torch.Tensor] = None,
         uniform_samples_final: Optional[torch.Tensor] = None,
+        probs_out: Optional[list] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling(
             candidates=candidates,
@@ -100,6 +101,7 @@ class AcceptSampling:
         block_verification: bool = False,
         uniform_samples: Optional[torch.Tensor] = None,
         uniform_samples_final: Optional[torch.Tensor] = None,
+        probs_out: Optional[list] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling_triton(
             candidates=candidates,
@@ -113,7 +115,22 @@ class AcceptSampling:
             block_verification=block_verification,
             uniform_samples=uniform_samples,
             uniform_samples_final=uniform_samples_final,
+            probs_out=probs_out,
         )
+
+
+_STATIC_CAP_TRIM_ZEROS: dict[tuple[torch.dtype, torch.device], torch.Tensor] = {}
+
+
+def _static_zero_cap_trim(ref: torch.Tensor) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing() or ref.ndim != 1 or ref.shape[0] > 512:
+        return torch.zeros_like(ref)
+    key = (ref.dtype, ref.device)
+    buf = _STATIC_CAP_TRIM_ZEROS.get(key)
+    if buf is None:
+        buf = torch.zeros((512,), dtype=ref.dtype, device=ref.device)
+        _STATIC_CAP_TRIM_ZEROS[key] = buf
+    return buf[: ref.shape[0]]
 
 
 def _prepare_uniform_samples(
@@ -183,6 +200,7 @@ def _accept_sampling_core(
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
     prepared_target_probs: Optional[torch.Tensor] = None,
+    probs_out: Optional[list] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -269,6 +287,8 @@ def _accept_sampling_core(
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
         )
+    if probs_out is not None:
+        probs_out.append(target_probs)
     (
         retrieve_index,
         retrieve_next_token,
@@ -318,7 +338,7 @@ def _accept_sampling_core(
             correct_len=correct_len, verify_lens=cutoff_verify_lens
         )
     else:
-        cap_trim_lens = torch.zeros_like(correct_len)
+        cap_trim_lens = _static_zero_cap_trim(correct_len)
     return correct_len, cap_trim_lens, accept_index, predicts
 
 
@@ -410,6 +430,7 @@ def accept_sampling_triton(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
     prepared_target_probs: Optional[torch.Tensor] = None,
+    probs_out: Optional[list] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -424,6 +445,7 @@ def accept_sampling_triton(
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
         prepared_target_probs=prepared_target_probs,
+        probs_out=probs_out,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len

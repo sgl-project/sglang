@@ -613,13 +613,40 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             and attn_fn is None
             and idx_q.shape[1:] == (1, 128)
         ):
-            _cached_topk = self._verify_indexer(
-                idx_q,
-                idx_k_cache,
-                forward_batch.seq_lens,
-                self.init_blocks,
-                self.local_blocks,
-            )
+            _defer_top16 = False
+            if (
+                getattr(self._verify_indexer, "supports_prologue_select", False)
+                and self.topk_blocks == 16
+                and _topk_out is None
+                and self.hisparse_coordinator is None
+                and not self.use_dense_sparse_decode
+                and not self._use_msa_decode
+                and hasattr(k_cache, "payload")
+            ):
+                from sglang.kernels.ops.attention.minimax_sparse.decode import (
+                    m31_sparse_adapter,
+                )
+
+                _defer_top16 = m31_sparse_adapter.can_use_prologue_select(
+                    q, k_cache, v_cache, self.block_size_k, out_quant
+                )
+            if _defer_top16:
+                _cached_topk = self._verify_indexer(
+                    idx_q,
+                    idx_k_cache,
+                    forward_batch.seq_lens,
+                    self.init_blocks,
+                    self.local_blocks,
+                    defer_top16=True,
+                )
+            else:
+                _cached_topk = self._verify_indexer(
+                    idx_q,
+                    idx_k_cache,
+                    forward_batch.seq_lens,
+                    self.init_blocks,
+                    self.local_blocks,
+                )
 
         hisparse_swap_in_fn = None
         if self.hisparse_coordinator is not None:
