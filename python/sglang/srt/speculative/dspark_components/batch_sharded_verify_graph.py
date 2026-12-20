@@ -57,7 +57,16 @@ class LocalVerifyGraphs:
             logger.info("M31_V15 LocalVerifyGraphs zero-copy aliased draft buffer (%s)", tuple(self.draft.shape))
         else:
             self.draft = torch.zeros((m * self.gamma, self.vocab), device=device, dtype=torch.bfloat16)
-        self.target = torch.zeros((m * self.stride, self.vocab), device=device, dtype=torch.float32)
+        self._target_bf16 = (
+            os.getenv("M31_V19_TARGET_BF16", "1") != "0"
+            and os.getenv("M31_V19_FUSED_TOP_P_SOFTMAX", "1") != "0"
+            and os.getenv("M31_V12_REUSE_PROBS", "1") != "0"
+        )
+        self.target = torch.zeros(
+            (m * self.stride, self.vocab),
+            device=device,
+            dtype=torch.bfloat16 if self._target_bf16 else torch.float32,
+        )
         self.temps = torch.ones(m, device=device, dtype=torch.float32)
         self.draft_temps = torch.ones(m, device=device, dtype=torch.float32)
         self.top_ps = torch.full((m,), 0.95, device=device, dtype=torch.float32)
@@ -164,7 +173,7 @@ class LocalVerifyGraphs:
             and candidates.device == self.device
             and draft_block.corrected_logits.device == self.device
             and target_logits.shape == (bs * self.stride, 50016 if target_shard else self.vocab)
-            and target_logits.dtype == (torch.bfloat16 if target_shard else torch.float32)
+            and target_logits.dtype == (torch.bfloat16 if (target_shard or self._target_bf16) else torch.float32)
             and target_logits.device == self.device
             and sampling_info.temperatures is not None
             and sampling_info.top_ps is not None

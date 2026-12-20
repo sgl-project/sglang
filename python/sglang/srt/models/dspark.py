@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
@@ -153,6 +154,20 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     if should_apply_lm_head_quant_method(lm_head, quant_method):
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
+    if (
+        torch.version.hip is not None
+        and os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0"
+        and hidden.shape[0] > 0
+        and hidden.ndim == 2
+        and hidden.shape[1] == 6144
+        and getattr(lm_head, "_minimax_gfx950_mxfp8_q", None) is not None
+    ):
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        _mx_gemm = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144").mxfp8_gemm_n50016_k6144
+        return _mx_gemm(
+            hidden.to(torch.bfloat16).contiguous(),
+            (lm_head._minimax_gfx950_mxfp8_q, lm_head._minimax_gfx950_mxfp8_s),
+        )
     dtype = get_spec().speculative_dspark_lm_head_dtype
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:

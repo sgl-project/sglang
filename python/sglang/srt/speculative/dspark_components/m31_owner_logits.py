@@ -327,6 +327,10 @@ def setup_draft_markov(worker) -> None:
     warmup_bf16_gemm_packed_rows(device)
     warmup_gumbel_partials_bias(device)
     warmup_gumbel_combine_markov_embed(device)
+    if os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0":
+        _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+        _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
+        _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
 
     _DM_OWNED_CACHE = torch.empty((max_cap, gamma, VOCAB), dtype=torch.bfloat16, device=device)
     _DM_BASE_BUF = torch.empty((max_cap * gamma, VOCAB), dtype=torch.bfloat16, device=device)
@@ -417,9 +421,17 @@ def run_draft_markov(
     cap = (bs + WORLD - 1) // WORLD
 
     # 1. Draft lm_head publishes directly into _DRAFT_A2A in cyclic owner order
-    bf16_gemm_n50016_k6144(
-        model_hidden, packed_w, shuffled=True, row_indices=send_rows, publish=_DRAFT_A2A.slot()
-    )
+    _mx_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
+    if _mx_q is not None and os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0":
+        mxfp8_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144").mxfp8_gemm_n50016_k6144
+        mxfp8_gemm_n50016_k6144(
+            model_hidden, (_mx_q, lm_head._minimax_gfx950_mxfp8_s),
+            row_indices=send_rows, publish=_DRAFT_A2A.slot(),
+        )
+    else:
+        bf16_gemm_n50016_k6144(
+            model_hidden, packed_w, shuffled=True, row_indices=send_rows, publish=_DRAFT_A2A.slot()
+        )
     base = _DM_BASE_BUF[: local_bs * gamma]
     _DRAFT_A2A.pull(bs * gamma, counts, base)
     base_3d = base.view(local_bs, gamma, VOCAB)
@@ -562,10 +574,11 @@ def _akr_exchange(group, source: torch.Tensor, bs: int, stride: int, out: torch.
 def owned_target(group, local: torch.Tensor, bs: int, stride: int, out: torch.Tensor | None = None) -> torch.Tensor:
     if _COMM is not None:
         rank = group.rank_in_group
+        _want_dtype = out.dtype if (out is not None and out.dtype in (torch.bfloat16, torch.float32)) else torch.float32
         if _use_cyclic(bs):
             real_local = cyclic_local_bs(bs, rank)
-            if out is None or tuple(out.shape) != (real_local * stride, VOCAB) or out.dtype != torch.float32 or not out.is_contiguous():
-                out = torch.empty((real_local * stride, VOCAB), dtype=torch.float32, device=local.device)
+            if out is None or tuple(out.shape) != (real_local * stride, VOCAB) or out.dtype != _want_dtype or not out.is_contiguous():
+                out = torch.empty((real_local * stride, VOCAB), dtype=_want_dtype, device=local.device)
             if is_published_sentinel(local):
                 pub_bs = _LAST_TARGET_GRAPH_BS if _LAST_TARGET_GRAPH_BS is not None else bs
                 _, _, counts = _cyclic_tables(pub_bs, stride, local.device)
@@ -573,8 +586,8 @@ def owned_target(group, local: torch.Tensor, bs: int, stride: int, out: torch.Te
             send_rows, _, counts = _cyclic_tables(bs, stride, local.device)
             return _COMM(local.index_select(0, send_rows).contiguous(), counts, out)
         send_shape, recv_shapes, counts = _plan_entry(bs, stride, local.device)
-        if out is None or tuple(out.shape) != tuple(recv_shapes[rank]) or out.dtype != torch.float32 or not out.is_contiguous():
-            out = torch.empty(recv_shapes[rank], dtype=torch.float32, device=local.device)
+        if out is None or tuple(out.shape) != tuple(recv_shapes[rank]) or out.dtype != _want_dtype or not out.is_contiguous():
+            out = torch.empty(recv_shapes[rank], dtype=_want_dtype, device=local.device)
         if is_published_sentinel(local):
             return _COMM.pull(bs * stride, counts, out)
         return _COMM(local.contiguous(), counts, out)

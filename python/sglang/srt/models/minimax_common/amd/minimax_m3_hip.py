@@ -64,6 +64,18 @@ def prepare_lm_head(lm_head) -> None:
     else:
         prev.copy_(packed)
 
+    if os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0":
+        _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+        wq, ws = _mx_mod.pack_mxfp8_weight(weight.detach())
+        prev_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
+        if prev_q is None:
+            lm_head.register_buffer("_minimax_gfx950_mxfp8_q", wq, persistent=False)
+            lm_head.register_buffer("_minimax_gfx950_mxfp8_s", ws, persistent=False)
+            _mx_mod.preallocate_workspace(1024, weight.device)
+        else:
+            prev_q.copy_(wq)
+            lm_head._minimax_gfx950_mxfp8_s.copy_(ws)
+
 
 def init_attention(attn) -> None:
     """The ROCm state of MiniMaxM3Attention.__init__."""
