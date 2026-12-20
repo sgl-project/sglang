@@ -741,7 +741,7 @@ def idle_ragged_layout(
     model_runner,
 ) -> Optional[RaggedVerifyLayout]:
     if ragged_capture_num_tokens(model_runner=model_runner) is None:
-        dp_tier_num_tokens = None
+        return None
     if dp_tier_num_tokens is None:
         return uniform_ragged_layout(
             bs=tier_num_reqs,
