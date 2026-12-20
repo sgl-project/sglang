@@ -1644,7 +1644,7 @@ class Req(ReqDllmMixin):
             try:
                 if self.output_ids:
                     live.rollback(len(self.output_ids))
-                saved.finished = False
+                saved = live.restore_after_rollback(saved)
             except Exception:
                 logger.exception("Cannot roll back grammar for request %s", self.rid)
                 return False

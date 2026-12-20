@@ -442,6 +442,7 @@ class TestAllocationIntegration(CustomTestCase):
                 self.accepted = []
 
             def accept_token(self, token):
+                self.current_token = token
                 self.accepted.append(token)
 
             def rollback(self, k):
@@ -453,11 +454,17 @@ class TestAllocationIntegration(CustomTestCase):
             def copy(self):
                 return copy(self)
 
+        class RebindingGrammar(ShallowGrammar):
+            def rollback(self, k):
+                self.accepted = self.accepted[:-k]
+
         for backend, wrapped, prefix in (
             (StatefulGrammar, False, ()),
             (ShallowGrammar, False, ()),
+            (RebindingGrammar, False, ()),
             (StatefulGrammar, True, ()),
             (ShallowGrammar, True, (7, 99)),
+            (RebindingGrammar, True, (7, 99)),
         ):
             with self.subTest(backend=backend.__name__, wrapped=wrapped, prefix=prefix):
                 scheduler = self._retry_scheduler()
@@ -480,7 +487,9 @@ class TestAllocationIntegration(CustomTestCase):
                     self._retry(scheduler=scheduler, req=req)
                     self.assertEqual(list(scheduler.waiting_queue), [req])
                     self.assertFalse(req.output_ids)
-                    self.assertEqual(inner.accepted, [])
+                    restored = req.grammar.grammar if wrapped else req.grammar
+                    self.assertEqual(restored.accepted, [])
+                    self.assertIsNone(restored.current_token)
                     self.assertFalse(req.grammar.finished)
                     self.assertIsNone(req.grammar.current_token)
 

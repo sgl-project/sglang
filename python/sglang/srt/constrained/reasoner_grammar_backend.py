@@ -454,6 +454,11 @@ class ReasonerGrammarObject(BaseGrammarObject):
     def copy_is_independent(self) -> bool:
         return self.grammar is None or self.grammar.copy_is_independent
 
+    def restore_after_rollback(self, snapshot):
+        # Keep the configured reasoning boundary around the rewound matcher.
+        snapshot.grammar = self.grammar.restore_after_rollback(snapshot.grammar)
+        return snapshot
+
     def copy(self):
         new_obj = type(self)(
             grammar=self.grammar.copy() if self.grammar is not None else None,
