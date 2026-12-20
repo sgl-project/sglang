@@ -485,11 +485,21 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         )
         self.assertEqual(plan.physical_to_logical.tolist(), [[0, 4, 5, 3, 1, 2, 6, 0]])
 
+    def test_static_match_can_keep_unequal_loads_on_their_own_ranks(self):
+        # The solver swaps 1/4 and 2/5, reducing the peak from 470 to 360.
+        # Keeping 1/4 local saves two transfers and lowers it further to 340.
+        result = self._plan_static_two_swaps([[0, 120, 240, 110, 100, 40, 0, 0]])
+        self.assertEqual(
+            result.physical_to_logical.tolist(), [[0, 1, 5, 3, 4, 2, 6, 0]]
+        )
+        self.assertEqual(result.logical_to_physical[0, 1].tolist(), [1, -1])
+        self.assertEqual(result.static_dispatch[0, 4].tolist(), [4, 4])
+
     def test_static_match_retains_residents_only_if_gain_is_preserved(self):
         def plan(load):
             return self._plan_static_two_swaps([[0, load, 150, 60, 100, 100, 0, 0]])
 
-        # Exchanging equal loads wastes two transfers.
+        # The broad match undoes both swaps. Retry with only close loads.
         result = plan(100)
         self.assertEqual(
             result.physical_to_logical.tolist(), [[0, 1, 5, 3, 4, 2, 6, 0]]

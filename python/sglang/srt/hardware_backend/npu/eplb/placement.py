@@ -27,8 +27,8 @@ _MAX_SCORING_STEPS = 64
 _EXCHANGE_BATCH_LAYERS = 16
 _LAYERS_PER_ALTERNATE_SEARCH = 8
 _MIN_COMPACTION_SKIP_FRACTION = 0.25
-# Only match local experts within 10% of the mean load of a migrating singleton.
-_STATIC_MATCH_LOAD_TOLERANCE = 0.1
+# Retry with a tighter load gap if retaining more residents hurts balance.
+_STATIC_MATCH_LOAD_TOLERANCES = (1.0, 0.1)
 # Approximate the fixed per-layer vote and writeback cost in receive rows.
 _LAYER_INSTALL_OVERHEAD_ROWS = 4
 # Single-copy EP8 replays favored saving 1.5% of ideal rank load per row
@@ -900,8 +900,8 @@ def _score_static_swaps(
     return best
 
 
-def _match_resident_singletons(current, inverse, counts, local):
-    """Match migrating singletons to similarly loaded slots on their own rank.
+def _resident_singleton_matches(current, inverse, counts, local):
+    """Yield local matches, trying a broad load range before a tighter one.
 
     Only permute slots that already require a transfer. Replicas, static picks
     for replicated experts, and all local hits stay on their planned ranks.
@@ -914,31 +914,33 @@ def _match_resident_singletons(current, inverse, counts, local):
     owner[current] = np.arange(len(current)) // local
     experts = np.flatnonzero(singleton & (owner != inverse[:, 0] // local))
     if len(experts) < 2:
-        return None
+        return
 
     load = counts[:, experts].sum(axis=0)
     order = load.argsort(kind="stable")
     experts, load = experts[order], load[order]
     slots = inverse[experts, 0]
     src, dst = owner[experts], slots // local
-    # Cap the assignment cost so a poor match can be left for another rank.
-    limit = load.mean() * _STATIC_MATCH_LOAD_TOLERANCE
-    free = np.ones(len(slots), dtype=bool)
-    chosen = np.full(len(experts), -1, dtype=np.intp)
-    for rank in range(len(current) // local):
-        residents = np.flatnonzero(src == rank)
-        targets = np.flatnonzero(dst == rank)
-        cost = np.abs(load[residents, None] - load[targets])
-        i, j = linear_sum_assignment(np.minimum(cost, limit))
-        keep = cost[i, j] < limit
-        matched = targets[j[keep]]
-        chosen[residents[i[keep]]] = matched
-        free[matched] = False
-    if free.all():
-        return None
-    # Both lists are load-sorted. Pair the remaining experts and slots in order.
-    chosen[chosen < 0] = np.flatnonzero(free)
-    return experts, slots[chosen]
+    mean = load.mean()
+    for tolerance in _STATIC_MATCH_LOAD_TOLERANCES:
+        # Capping costs lets the solver leave poor matches for another rank.
+        limit = mean * tolerance
+        free = np.ones(len(slots), dtype=bool)
+        chosen = np.full(len(experts), -1, dtype=np.intp)
+        for rank in range(len(current) // local):
+            residents = np.flatnonzero(src == rank)
+            targets = np.flatnonzero(dst == rank)
+            cost = np.abs(load[residents, None] - load[targets])
+            i, j = linear_sum_assignment(np.minimum(cost, limit))
+            keep = cost[i, j] < limit
+            matched = targets[j[keep]]
+            chosen[residents[i[keep]]] = matched
+            free[matched] = False
+        if free.all():
+            return
+        # Both lists are load-sorted. Pair the remaining experts and slots in order.
+        chosen[chosen < 0] = np.flatnonzero(free)
+        yield experts, slots[chosen]
 
 
 def _admit_dispatch_layers(
@@ -1030,27 +1032,26 @@ def _admit_dispatch_layers(
         # Keep the solver's replica placement. A cheaper permutation still
         # has to pass the same P95 guard and preserve the original score.
         for row, previous_gain in gains.items():
-            match = _match_resident_singletons(
+            matches = _resident_singleton_matches(
                 current_layout[row],
                 replicas[row],
                 logical_counts[:, row],
                 spec.local_experts,
             )
-            if match is None:
-                continue
-            experts, slots = match
-            target = planned[row].copy()
-            inverse = replicas[row].copy()
-            picks = routes[row].copy()
-            target[slots] = experts
-            inverse[experts, 0] = slots
-            picks[experts] = slots[:, None]
-            gain = score(row, target, inverse, picks)
-            if gain >= previous_gain:
-                planned[row] = target
-                replicas[row] = inverse
-                routes[row] = picks
-                gains[row] = gain
+            for experts, slots in matches:
+                target = planned[row].copy()
+                inverse = replicas[row].copy()
+                picks = routes[row].copy()
+                target[slots] = experts
+                inverse[experts, 0] = slots
+                picks[experts] = slots[:, None]
+                gain = score(row, target, inverse, picks)
+                if gain >= previous_gain:
+                    planned[row] = target
+                    replicas[row] = inverse
+                    routes[row] = picks
+                    gains[row] = gain
+                    break
 
         retries, extra, dense = _try_static_swaps(
             [i for i in candidate_rows if i not in gains],
