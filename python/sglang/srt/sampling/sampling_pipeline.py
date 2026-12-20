@@ -237,8 +237,12 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
+            _edit_logits = logits_output.gather_vocab_shard()
+            if _edit_logits.dtype != torch.float32:
+                _edit_logits = _edit_logits.float()
+                logits_output.next_token_logits = _edit_logits
             logits, sampling_info = self._run_stages(
-                logits_output.gather_vocab_shard(),
+                _edit_logits,
                 grammar_mask=grammar_mask,
                 uncommitted_output_ids=uncommitted_output_ids,
             )

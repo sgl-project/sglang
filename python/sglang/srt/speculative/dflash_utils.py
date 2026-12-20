@@ -1293,6 +1293,8 @@ def build_speculative_verify_target_probs(
             return _op_mod.fused_temp_top_p_softmax(
                 next_token_logits, _temps, _ps, draft_token_num
             ).view(bs, draft_token_num, -1)
+    if next_token_logits.dtype != torch.float32:
+        next_token_logits = next_token_logits.float()
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )

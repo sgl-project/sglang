@@ -13,7 +13,7 @@ _ENABLE_Q2 = os.getenv("M31_V168_SPARSE_Q2", "0") != "0"
 _Q2_MIN = int(os.getenv("M31_V168_SPARSE_Q2_MIN", "256"))
 _ENABLE_PROLOGUE = os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0"
 _CACHE = None    # (orig_lens, orig_ids, lens_i32, ids_i32) during a single graph capture
-_SCRATCH = None  # ((n, splits, device), (part, cnt)) reused across all 60 layers of one capture
+_SCRATCH_CACHE: dict = {}  # ((n, splits, device), (part, cnt)) reused across all 60 layers of one capture
 
 
 def can_use_prologue_select(q, k_cache, v_cache, block_size: int, out_quant: str = "") -> bool:
@@ -43,7 +43,7 @@ def can_use_prologue_select(q, k_cache, v_cache, block_size: int, out_quant: str
 def reset_cache():
     global _CACHE, _SCRATCH
     _CACHE = None
-    _SCRATCH = None
+    _SCRATCH_CACHE: dict = {}
 
 
 def _int32_meta(lens, ids):
@@ -62,7 +62,7 @@ def _int32_meta(lens, ids):
 
 def try_launch(q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size,
                topk_idx, sm_scale, v_scale, out_quant, num_topk_chunks):
-    global _SCRATCH
+    global _SCRATCH_CACHE
     if not _ENABLE:
         return None
     if num_topk_chunks != 1:
@@ -95,12 +95,11 @@ def try_launch(q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size
     from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
     fused = _require_amd_op("attention.minimax_m31.nvfp4.sparse_decode_fused")
     splits = 2 if num_topk_chunks == 1 else min(8, num_topk_chunks)
-    sb = None
-    if torch.cuda.is_current_stream_capturing():
-        key = (n, splits, q.device)
-        if _SCRATCH is None or _SCRATCH[0] != key:
-            _SCRATCH = (key, fused.alloc_fused_scratch(n, splits, q.device))
-        sb = _SCRATCH[1]
+    key = (n, splits, q.device)
+    sb = _SCRATCH_CACHE.get(key)
+    if sb is None:
+        sb = fused.alloc_fused_scratch(n, splits, q.device)
+        _SCRATCH_CACHE[key] = sb
     prologue = getattr(topk_idx, "_m31_prologue", None)
     if prologue is not None:
         index_score, final_seq_lens, index_max_seq_len = prologue

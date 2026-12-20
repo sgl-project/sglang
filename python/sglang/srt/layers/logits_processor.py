@@ -1689,6 +1689,36 @@ class LogitsProcessor(nn.Module):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
             else:
+                if (
+                    getattr(self, "_m31_owner_logits", False)
+                    and logits_metadata.forward_mode.is_target_verify()
+                    and logits.dtype == torch.bfloat16
+                    and logits.ndim == 2
+                    and logits.shape[1] == 50016
+                    and self.valid_vocab_limit == 200064
+                    and self.vocab_size == 200064
+                    and self.final_logit_softcapping is None
+                    and os.getenv("M31_V19_TARGET_BF16", "1") != "0"
+                    and os.getenv("M31_V20_FUSED_TOP_P_SOFTMAX", "1") != "0"
+                ):
+                    _buf = logits_metadata.next_token_logits_buffer
+                    _nr, _sw = logits.shape
+                    from sglang.srt.distributed.parallel_state import get_tp_group as _get_tp_group
+                    _tp = _get_tp_group()
+                    _ws = _tp.world_size
+                    if (
+                        _ws * _sw == self.vocab_size
+                        and _buf is not None
+                        and _buf.is_contiguous()
+                        and _buf.numel() * _buf.element_size() >= _nr * self.vocab_size * 4
+                    ):
+                        _raw = _buf.view(torch.bfloat16).reshape(-1)
+                        _tot = _nr * self.vocab_size
+                        _bf16_out = _raw[:_tot].view(_nr, self.vocab_size)
+                        _ag = _raw[_tot : 2 * _tot].view(_ws, _nr, _sw)
+                        _tp.all_gather_into_tensor(_ag.reshape(-1), logits.contiguous().reshape(-1))
+                        _bf16_out.view(_nr, _ws, _sw).copy_(_ag.permute(1, 0, 2))
+                        return _bf16_out
                 logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
                 "tp_logits_gather_returned", logits_shape=tuple(logits.shape)

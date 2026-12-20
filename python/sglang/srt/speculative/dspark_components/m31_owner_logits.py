@@ -19,6 +19,9 @@ _COMM = None
 _SAMPLER_GATHER = None
 _DRAFT_A2A = None
 _DRAFT_GATHER = None
+_DRAFT_SMALL_WALKER = None
+_DRAFT_SMALL_W2_SHARD: torch.Tensor | None = None
+_DRAFT_SMALL_W1: torch.Tensor | None = None
 _IDENTITY_IDX: torch.Tensor | None = None
 _SENTINEL_BASE: torch.Tensor | None = None
 _PUBLISH_ENABLED: bool = False
@@ -293,6 +296,7 @@ def setup_draft_markov(worker) -> None:
     """Initialize TP4 Batch-Sharded Cyclic Markov communicators & buffers before draft graph capture."""
     global _DRAFT_A2A, _DRAFT_GATHER, _DM_OWNED_CACHE, _DM_BASE_BUF, _DM_BIAS_BUF
     global _DM_LMAX_BUF, _DM_LARG_BUF, _DM_TOKENS7_BUF, _DM_PREV_OUT_BUF, _DM_OUT7_BUF
+    global _DRAFT_SMALL_WALKER, _DRAFT_SMALL_W2_SHARD, _DRAFT_SMALL_W1
 
     if not _DRAFT_MARKOV_ENABLED or _DRAFT_A2A is not None:
         return
@@ -331,6 +335,13 @@ def setup_draft_markov(worker) -> None:
         _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
         _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
         _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
+    if os.getenv("M31_V22_MARKOV_FUSED", "1") != "0":
+        _mw_mod = _require_amd_op("sampling.minimax_m31.bf16.markov_w2_gumbel_argmax")
+        _head = worker.draft_model.markov_head
+        _DRAFT_SMALL_W1 = _head.markov_w1.weight
+        _DRAFT_SMALL_W2_SHARD = _head.markov_w2.weight[rank * WIDTH : (rank + 1) * WIDTH].contiguous()
+        _DRAFT_SMALL_WALKER = _mw_mod.MarkovTP4Walker(rank, group.cpu_group, device)
+        _DRAFT_SMALL_WALKER.warmup(_DRAFT_SMALL_W1, _DRAFT_SMALL_W2_SHARD, gamma=gamma)
 
     _DM_OWNED_CACHE = torch.empty((max_cap, gamma, VOCAB), dtype=torch.bfloat16, device=device)
     _DM_BASE_BUF = torch.empty((max_cap * gamma, VOCAB), dtype=torch.bfloat16, device=device)
@@ -359,9 +370,48 @@ def reset_comm_counters() -> None:
 
 
 def reset_draft_comm_counters() -> None:
-    """Collectively reset draft RowAllToAll + I64C7AllGather counters after draft graph capture."""
+    """Collectively reset draft RowAllToAll + I64C7AllGather + small Markov walker counters after draft graph capture."""
     _reset_comm_pair(_DRAFT_A2A)
     _reset_comm_pair(_DRAFT_GATHER)
+    _reset_comm_pair(_DRAFT_SMALL_WALKER)
+
+
+def can_run_small_draft_markov(bs: int, gamma: int, sharded_accept: bool) -> bool:
+    return (
+        _DRAFT_SMALL_WALKER is not None
+        and _DRAFT_SMALL_W1 is not None
+        and _DRAFT_SMALL_W2_SHARD is not None
+        and sharded_accept
+        and gamma == _DRAFT_MARKOV_GAMMA
+        and 1 <= bs <= 12
+        and os.getenv("M31_V22_MARKOV_FUSED", "1") != "0"
+    )
+
+
+def run_small_draft_markov(
+    *,
+    base_logits: torch.Tensor,
+    anchor: torch.Tensor,
+    out: torch.Tensor,
+    corrected_out: torch.Tensor | None,
+    temperatures: torch.Tensor | None,
+    noise,
+    verify_ids: torch.Tensor | None,
+    greedy_draft: bool,
+) -> torch.Tensor:
+    bs, gamma, _ = base_logits.shape
+    return _DRAFT_SMALL_WALKER.walk(
+        w1=_DRAFT_SMALL_W1,
+        w2_shard=_DRAFT_SMALL_W2_SHARD,
+        base_logits=base_logits,
+        anchor=anchor,
+        out=out[: bs * gamma].view(bs, gamma),
+        corrected_out=None if greedy_draft else corrected_out,
+        temperatures=None if greedy_draft else temperatures,
+        key=int(noise.key) if not greedy_draft else 0,
+        offset=None if greedy_draft else noise.offset,
+        verify_ids=verify_ids,
+    )
 
 
 def can_run_draft_markov(bs: int, gamma: int, greedy_draft: bool, sharded_accept: bool) -> bool:

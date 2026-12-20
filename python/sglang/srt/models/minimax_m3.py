@@ -2576,9 +2576,11 @@ class MiniMaxM3Model(nn.Module):
                         hidden_states, _ = layer_out
                         fused_next_input = hidden_states
                         if next_captures_aux:
-                            # The fused path bypasses the next read or final norm.
+                            # The fused path bypasses the next read or final norm;
+                            # _ffn_and_read allocated a fresh res_out that later layers never mutate in-place.
                             aux_hidden_states.capture(
-                                forward_batch.residual_stream.residual
+                                forward_batch.residual_stream.residual,
+                                owned=True,
                             )
                     else:
                         hidden_states = layer_out

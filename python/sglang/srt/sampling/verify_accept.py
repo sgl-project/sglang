@@ -144,6 +144,8 @@ class BlockAccept(VerifyAccept):
         bs = len(batch.seq_lens)
         width = self.width
         next_token_logits = logits_output.next_token_logits
+        if next_token_logits.dtype != torch.float32:
+            next_token_logits = next_token_logits.float()
         assert next_token_logits.shape[0] == bs * width, (
             f"block layout expects {bs * width} logits rows, got "
             f"{next_token_logits.shape[0]}"

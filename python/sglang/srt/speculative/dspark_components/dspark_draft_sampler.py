@@ -204,6 +204,7 @@ class DsparkDraftSampler:
                 gamma=self.gamma,
             )
         anchor = input_ids.view(bs, self.query_token_num)[:, 0]
+        self._m31_small_wrote_verify_ids = False
         draft_tokens, confidence_features = self._draft_strategy.run(
             model_hidden=model_hidden,
             sample_hidden=sample_hidden,
@@ -226,7 +227,7 @@ class DsparkDraftSampler:
             )
             self.confidence_out[:bs].copy_(confidence)
             self.confidence_raw_out[:bs].copy_(confidence_raw)
-        if self.verify_ids is not None:
+        if self.verify_ids is not None and not self._m31_small_wrote_verify_ids:
             torch.cat(
                 [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, self.gamma)],
                 dim=1,
@@ -261,6 +262,20 @@ class DsparkDraftSampler:
                 model_hidden
             )
         base_logits = base_logits.view(bs, self.gamma, -1)
+        if _m31_ol.can_run_small_draft_markov(bs, self.gamma, self.sharded_accept) and base_logits.shape[-1] == 50016:
+            _vid = self.verify_ids[:bs] if self.verify_ids is not None else None
+            draft_tokens = _m31_ol.run_small_draft_markov(
+                base_logits=base_logits,
+                anchor=anchor,
+                out=self.out,
+                corrected_out=None if self.greedy_draft else self._step_logits(base_logits)[:bs],
+                temperatures=self.params.step_temperatures[:bs],
+                noise=self._noise,
+                verify_ids=_vid,
+                greedy_draft=self.greedy_draft,
+            )
+            self._m31_small_wrote_verify_ids = _vid is not None
+            return draft_tokens, confidence_features
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
             draft_tokens = self._markov_walker.walk(
