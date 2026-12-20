@@ -2084,7 +2084,7 @@ class KVCacheConfigurator:
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
             mamba_post_capture=self.post_capture_mamba_active,
-            mamba_min_slots=max(1, max_num_reqs) * self._calculate_mamba_ratio(),
+            mamba_min_slots=self._post_capture_mamba_min_slots(max_num_reqs),
         )
         return req_to_token_pool
 
@@ -3911,6 +3911,17 @@ class KVCacheConfigurator:
                 and get_schedule().max_running_requests is not None
             )
         )
+
+    def _post_capture_mamba_min_slots(self, max_num_reqs: int) -> int:
+        """The fewest state slots post-capture sizing may give the pool: those of
+        an explicit --max-running-requests, else one request's. A derived request
+        limit is capped by the slots the split leaves, as before capture."""
+        requests = (
+            max(1, max_num_reqs)
+            if get_schedule()._max_running_requests_explicitly_set
+            else 1
+        )
+        return requests * self._calculate_mamba_ratio()
 
     def _calculate_mamba_ratio(self) -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:

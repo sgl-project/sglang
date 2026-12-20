@@ -100,6 +100,26 @@ class TestPostCaptureStateSizing(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "reserved"):
             self._finalize([pool], 1000 * _MB)
 
+    def test_floor_follows_only_an_explicit_request_limit(self):
+        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+
+        fake = SimpleNamespace(_calculate_mamba_ratio=lambda: 3)
+        for explicit, expected in ((True, 48), (False, 3), (None, 3)):
+            with (
+                self.subTest(explicit=explicit),
+                patch.object(
+                    kvc,
+                    "get_schedule",
+                    return_value=SimpleNamespace(
+                        _max_running_requests_explicitly_set=explicit
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    kvc.KVCacheConfigurator._post_capture_mamba_min_slots(fake, 16),
+                    expected,
+                )
+
     def test_only_backed_pools_are_sized(self):
         with (
             patch.object(
