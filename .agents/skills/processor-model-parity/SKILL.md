@@ -62,9 +62,15 @@ renders the model:
   `ChatFormatter::from_tokenizer_config` from the template text (as
   `parser/template_detection.py` picks it, where it has a detector), and build the
   template context that `_process_messages` and `_apply_jinja_template` build, like
-  GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Dynamo's formatter
-  rewrites shapes its load-time probes find the template rejects (a later system
-  turn, for one); SGLang raises on them, so check those before rendering.
+  GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Reuse the shared
+  Jinja helpers in `src/render/models/template_context.rs`
+  (`prepare_model_jinja_args`, `template_tools`, `render_model_jinja`,
+  `join_text_parts`, `has_negative_zero`, `prints_unlike_python`,
+  `preserve_messages`) and `src/chat_protocol.rs` (`is_media_part_type`,
+  `pydantic_bool`) instead of duplicating kwargs validation or formatter tail code.
+  Dynamo's formatter rewrites shapes its load-time probes find the template rejects
+  (a later system turn, for one); SGLang raises on them, so check those before
+  rendering.
 
 ## Method
 
@@ -149,15 +155,19 @@ renders the model:
   inserted empty system turns. (`task_action`, `task_after_developer`, `consecutive_task`, `mid_system`)
 - **History**: the encoder's rules for earlier turns: reasoning kept or dropped,
   whole turns dropped, closing tags on empty reasoning. (`multi_turn`, `thinking_multi_turn`)
-- **Tokens**: Python encodes the rendered prompt without the tokenizer's own
+- **Tokens**: Python encodes Jinja and native prompts without the tokenizer's own
   special tokens (`_render_and_encode_chat_template` passes
   `add_special_tokens=False` to a tokenizer that adds them), and the continuation
   prefix alone with them, less a leading BOS
-  (`_append_assistant_prefix_to_prompt_ids`). `tests/parity.rs` does both, using the
-  fixture's `bos_token_id`; `render_prompt` returns the prefix as its own segment so
-  hosts keep that boundary. A template that prints `{{ bos_token }}` itself (StepFun)
-  over a tokenizer that adds BOS (`add_bos_token`) shows the difference.
-  (`continuation_bos`, `continuation_after_text`, StepFun's `continuation_starts_with_bos`)
+  (`_append_assistant_prefix_to_prompt_ids`); legacy conversation templates encode
+  the whole prompt with `add_special_tokens=True` (including any restored BOS).
+  `tests/parity.rs` delegates both paths to `DynamoTokenizer::load` and
+  `TextTokenizer::encode_chat_with_special_tokens(&segments, prefix, formatter.adds_special_tokens_on_encode())`;
+  `render_prompt` returns the prefix as its own segment so hosts keep that
+  boundary. A template that prints `{{ bos_token }}` itself (StepFun) over a
+  tokenizer that adds BOS (`add_bos_token`) shows the difference.
+  (`continuation_bos`, `continuation_after_text`, StepFun's `continuation_starts_with_bos`,
+  `legacy-bos.json`)
 - **Errors**: reject what Python rejects. A case Python raises on is recorded with
   `error`, and `tests/parity.rs` then requires `render_request` to fail. That
   includes pydantic rejections and Python crashes (a 500 is still a rejection).
@@ -170,16 +180,21 @@ renders the model:
 
 ## Generating fixtures
 
-`tests/scripts/generate_parity.py` loads the pinned snapshot and resolves the
-spec and per-checkpoint state with SGLang's own resolvers. It then validates every
-case with `OpenAIServingChat._validate_request`, which rewrites tool schemas, and
-renders it through the real `_process_messages`, under the case's
-`default_chat_template_kwargs` (the server's `--default-chat-template-kwargs`), and
-writes:
-- `prompt`, `token_count` and `token_sha256` for each case, or `error` when
-  Python raises (`name`, `request`, `default_chat_template_kwargs` and `known_gap`
-  are kept as written). An `AttributeError` aborts instead: the stub server lacks
-  something, so extend it;
+`tests/scripts/generate_parity.py` loads the pinned snapshot (or a committed
+offline directory named by `tokenizer_fixture` under `tests/fixtures/`, such as
+`tiny-chat`, with no `revision`) and resolves the spec and per-checkpoint state
+with SGLang's own resolvers, passing an optional `chat_template_name` (for
+built-in legacy templates) to `TemplateManager.load_chat_template`. It then
+validates every case with `OpenAIServingChat._validate_request`, which rewrites
+tool schemas, and drives `OpenAIServingChat._convert_to_internal_request`
+through `_process_messages` (so model-specific effort normalization runs as on a
+live server), under the case's `default_chat_template_kwargs` (the server's
+`--default-chat-template-kwargs`), and writes:
+- `prompt`, `token_count`, `token_sha256` (plus exact `token_ids` for local
+  `tokenizer_fixture` fixtures) for each case, or `error` when Python raises
+  (`name`, `request`, `default_chat_template_kwargs` and `known_gap` are kept as
+  written). An `AttributeError` aborts instead: the stub server lacks something,
+  so extend it;
 - the fixture-level `config` (the `config.json` fields the processor reads, plus
   resolved overrides such as the effort profile), `bos_token_id`, and for a Jinja
   checkpoint its `chat_template` and the `special_tokens` its template context
