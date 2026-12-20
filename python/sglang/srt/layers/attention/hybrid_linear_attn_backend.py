@@ -254,6 +254,21 @@ class MambaAttnBackendBase(AttentionBackend):
             None if units is None else units[:num_requests],
         )
 
+    def commit_verify_ssm(
+        self,
+        state_indices: torch.Tensor,
+        last_correct_step_indices: torch.Tensor,
+        track_indices: Optional[torch.Tensor],
+        steps_to_track: Optional[torch.Tensor],
+        src_indices_raw: Optional[torch.Tensor],
+    ) -> bool:
+        """Commit the accepted SSM state of an MTP verify without the per-step
+        snapshots; a row with a negative accepted step keeps its live state. An
+        implementation may replay from the live state it overwrites, so it is not
+        idempotent: call it exactly once per verify. False (the default): the
+        verify wrote snapshots, which the caller scatters."""
+        return False
+
     def state_layer(self, layer_id: int) -> KVLayer:
         """The layer's recurrent-state route, once a layer-wise host load-back
         has brought the layer in."""
@@ -2334,6 +2349,18 @@ class HybridLinearAttnBackend(AttentionBackend):
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
             "but no ReplaySSM commit handled this pool"
         )
+        # A backend whose verify kept replay records instead of snapshots commits
+        # the SSM state itself; the conv windows keep the scatter below.
+        ssm_committed = (
+            u_tuple_cache is None
+            and self.linear_attn_backend.commit_verify_ssm(
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                src_indices_raw,
+            )
+        )
         scatter_mamba_states_after_mtp_verify(
             mamba_caches,
             state_indices_tensor,
@@ -2341,7 +2368,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
-            skip_ssm=u_tuple_cache is not None,
+            skip_ssm=u_tuple_cache is not None or ssm_committed,
             conv_raw_indices=self.conv_scatter_raw_indices,
         )
 

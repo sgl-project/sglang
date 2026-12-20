@@ -27,12 +27,14 @@ tracking from ``GDPAttnBackend``, and adds:
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 import triton
 
 from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+from sglang.kernels.ops.attention.linear import gdp_verify_replay_sm90 as gdp_replay
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
     PAD_SLOT_ID,
@@ -45,6 +47,7 @@ from sglang.srt.layers.attention.linear.gdp_backend import (
     gdp_verify_flashinfer,
 )
 from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.mistral5_kernels import (
@@ -52,13 +55,17 @@ from sglang.srt.layers.mistral5_kernels import (
     fused_gdp_prefill_pack,
 )
 from sglang.srt.model_executor.forward_batch_info import mamba_track_aligned_len
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_spec, mamba_cache_chunk_size
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
+
+# H800 and H20: SM90 with FP64 (tensor cores included) cut to about 1 TFLOPS.
+_FP64_REDUCED_SM90 = re.compile(r"\bH(?:20|800)\b")
 
 # Discrete (T, num_seqs) buckets for cuDNN's graph cache key (exact tensor
 # shapes & strides). Keeping bucket count small eliminates 700-2500ms graph
@@ -251,6 +258,106 @@ class Mistral5GDPAttnBackend(GDPAttnBackend):
 
         if self.prefill_backend == "cudnn":
             self._warmup_cudnn_buckets(model_runner.model_config.dtype)
+
+        # Snapshot-free MTP verify + one-launch replay commit (SM90 kernels at
+        # Flash's per-rank shape), or None for the Cake snapshot verify.
+        self._verify_replay_ws: Optional[dict] = self._init_verify_replay(model_runner)
+
+    def _verify_replay_off_reason(self, model_runner) -> Optional[str]:
+        """Why the snapshot-free verify does not serve this backend, or None. It
+        serves the target worker of a chain-draft (topk 1) MTP with 4 draft tokens
+        on full-FP64 SM90 parts, BF16 activations, FP32 state at 10 heads x V 64 x
+        K 128 per rank with 3 Householder sub-steps (Mistral 5 Flash at TP4), and
+        verify scratch rows that are batch positions."""
+        spec = get_spec()
+        if self.is_draft_worker:
+            return "draft worker"
+        if not is_cuda() or torch.device(self.device).type != "cuda":
+            return "not CUDA"
+        if torch.cuda.get_device_capability(self.device) != (9, 0):
+            return "not SM90"
+        name = torch.cuda.get_device_name(self.device)
+        if _FP64_REDUCED_SM90.search(name):
+            # The commit runs on FP64 tensor cores; these parts have about 1 TFLOPS
+            # of FP64, where it would cost more than the snapshot path saves.
+            return f"reduced FP64 throughput on {name}"
+        if (
+            self.num_householder != gdp_replay.NUM_HOUSEHOLDER
+            or spec.speculative_num_draft_tokens != gdp_replay.NUM_DRAFT_TOKENS
+            or (spec.speculative_eagle_topk or 1) != 1
+        ):
+            return "not 3 Householder sub-steps, 4 chained draft tokens"
+        if model_runner.model_config.dtype != torch.bfloat16:
+            return "not BF16"
+        if (
+            pp_spec_stable_rows_enabled()
+            or self.state_pool.verify_scratch_by_request_unit
+        ):
+            return "verify scratch rows are not batch positions"
+        cache = self.state_pool.mamba_cache
+        temporal = cache.temporal
+        scratch = cache.intermediate_ssm
+        if (
+            scratch is None
+            or cache.intermediate_ssm_u is not None
+            or not scratch.is_contiguous()
+            or temporal.dtype != torch.float32
+            or temporal.dim() != 5
+            or tuple(temporal.shape[2:])
+            != (gdp_replay.NUM_HEADS, gdp_replay.HEAD_V_DIM, gdp_replay.HEAD_K_DIM)
+            or temporal.stride()[1:]
+            != (temporal[0, 0].numel(), temporal[0, 0, 0].numel(), temporal.shape[4], 1)
+        ):
+            return "state pool layout"
+        need = gdp_replay.gdp_verify_replay_workspace_bytes(
+            temporal.shape[0], self.verify_intermediate_state_indices.shape[0]
+        )
+        if scratch.numel() * scratch.element_size() < need:
+            return "verify scratch too small for the replay records"
+        return None
+
+    def _init_verify_replay(self, model_runner) -> Optional[dict]:
+        """The verify -> commit workspace when the snapshot-free verify serves this
+        worker's MTP verify, else None.
+
+        Static for this backend's lifetime (one per target attention backend, so
+        per tier under adaptive spec), so the verify and the commit of a step,
+        captured or eager, always take the same path. The per-token snapshot
+        scratch (intermediate_ssm) is then not written: the verify keeps its
+        replay records (~3.7 MB per row for 40 layers) in that allocation instead."""
+        reason = self._verify_replay_off_reason(model_runner)
+        if reason is not None:
+            if not self.is_draft_worker and get_spec().speculative_num_draft_tokens:
+                logger.info("GDP MTP verify: snapshot verify (%s).", reason)
+            return None
+        cache = self.state_pool.mamba_cache
+        temporal = cache.temporal
+        scratch = cache.intermediate_ssm
+        num_layers = temporal.shape[0]
+        max_batch = self.verify_intermediate_state_indices.shape[0]
+        gdp_replay.prewarm_gdp_verify_replay()
+        logger.info(
+            "GDP MTP verify: snapshot-free verify + one-launch replay commit "
+            "(%d layers, up to %d rows).",
+            num_layers,
+            max_batch,
+        )
+        ws = gdp_replay.gdp_verify_replay_workspace(scratch, num_layers, max_batch)
+        # One output buffer for every layer: out_proj reads a layer's output on the
+        # same stream before the next layer's verify. The kernel skips padding rows,
+        # which still feed out_proj and the MoE router, so they hold zeros or past outputs.
+        ws["out"] = torch.zeros(
+            (
+                max_batch * gdp_replay.NUM_DRAFT_TOKENS,
+                gdp_replay.NUM_HEADS * gdp_replay.HEAD_V_DIM,
+            ),
+            dtype=torch.bfloat16,
+            device=temporal.device,
+        )
+        ws["no_track"] = torch.full(
+            (max_batch,), -1, dtype=torch.int32, device=temporal.device
+        )
+        return ws
 
     @property
     def handles_extend_decay_clamp(self) -> bool:
@@ -753,11 +860,24 @@ class Mistral5GDPAttnBackend(GDPAttnBackend):
         forward_batch: ForwardBatch,
         projected: torch.Tensor,
         a_upper: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused PDL target-verify prep + Cake GDP MTP verify."""
+        norm_weight: Optional[torch.Tensor] = None,
+        norm_eps: Optional[float] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Fused PDL target-verify prep + GDP MTP verify. Returns (core, z) for the
+        caller's gated norm, or (normed core, None) when the snapshot-free verify
+        fused the norm (it needs ``norm_weight`` and ``norm_eps``)."""
         metadata = self.forward_metadata
         if metadata.retrieve_parent_token is not None:
             raise NotImplementedError("GDP verify supports chain drafts (topk=1) only.")
+        if self._verify_replay_ws is not None:
+            if norm_weight is None:
+                raise RuntimeError(
+                    "the snapshot-free GDP verify fuses the gated norm and needs "
+                    "its weight"
+                )
+            return self._forward_verify_replay(
+                layer, forward_batch, projected, a_upper, norm_weight, norm_eps
+            )
         layer_cache = self.state_layer_cache(layer.layer_id)
         cache_indices = metadata.mamba_cache_indices
         num_draft_tokens = forward_batch.spec_info.draft_token_num
@@ -796,6 +916,109 @@ class Mistral5GDPAttnBackend(GDPAttnBackend):
             num_draft_tokens=num_draft_tokens,
         )
         return out, prep.z
+
+    def _forward_verify_replay(
+        self, layer, forward_batch, projected, a_upper, norm_weight, norm_eps
+    ) -> tuple[torch.Tensor, None]:
+        """Snapshot-free verify: the live slot is read, never written (the commit
+        replays the accepted tokens), and the verify scratch rows are batch
+        positions, which the commit reads back in the same order."""
+        state = self.state_layer(layer.layer_id)
+        layer_idx = state.view_layer_id
+        layer_cache = state.view.mamba2_layer_cache(layer_idx)
+        cache_indices = self.forward_metadata.mamba_cache_indices
+        num_draft_tokens = forward_batch.spec_info.draft_token_num
+        batch = projected.shape[0] // num_draft_tokens
+        assert num_draft_tokens == gdp_replay.NUM_DRAFT_TOKENS
+        assert (
+            layer_cache.temporal.data_ptr()
+            == self.state_pool.mamba_cache.temporal[layer_idx].data_ptr()
+        ), "the commit replays into the pool the verify read"
+        slots = cache_indices[:batch]
+        prep = fused_gdp_decode_prep(
+            projected,
+            layer_cache.conv[0],
+            layer.conv_weights,
+            slots,
+            num_heads=layer.num_v_heads,
+            head_k_dim=layer.head_k_dim,
+            head_v_dim=layer.head_v_dim,
+            num_householder=self.num_householder,
+            a_upper=a_upper,
+            seqlen=num_draft_tokens,
+            intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+            intermediate_state_indices=self.verify_intermediate_state_indices[:batch],
+        )
+        if batch == 0:
+            return prep.q.new_empty((0, layer.num_v_heads * layer.head_v_dim)), None
+        if slots.dtype != torch.int32:
+            slots = slots.to(torch.int32)
+        ws = self._verify_replay_ws
+        out = gdp_replay.gdp_verify_replay(
+            ws,
+            layer_idx,
+            q=prep.q,
+            k=prep.k,
+            v=prep.v,
+            a=prep.a,
+            b=prep.b,
+            z=prep.z,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            norm_weight=norm_weight,
+            eps=norm_eps,
+            live_pool=layer_cache.temporal,
+            slots=slots,
+            out=ws["out"][: batch * num_draft_tokens],
+        )
+        return out, None
+
+    def commit_verify_ssm(
+        self,
+        state_indices: torch.Tensor,
+        last_correct_step_indices: torch.Tensor,
+        track_indices: Optional[torch.Tensor],
+        steps_to_track: Optional[torch.Tensor],
+        src_indices_raw: Optional[torch.Tensor],
+    ) -> bool:
+        """Commit the SSM state after the snapshot-free verify: one launch replays
+        each row's accepted tokens (and the tracked prefix) into the live pool of
+        every layer; rows with a negative accepted step keep their live slot. Not
+        idempotent: it replays from the live slot, which it overwrites, so it runs
+        exactly once per verify. False when the snapshot verify ran (the caller
+        scatters)."""
+        ws = self._verify_replay_ws
+        if ws is None:
+            return False
+        assert src_indices_raw is None, "verify scratch rows are batch positions"
+        num_rows = last_correct_step_indices.shape[0]
+        if num_rows == 0:
+            return True
+
+        def i32(t: torch.Tensor) -> torch.Tensor:
+            return t if t.dtype == torch.int32 else t.to(torch.int32)
+
+        if track_indices is None:
+            track_slots = track_steps = ws["no_track"][:num_rows]
+        else:
+            track_slots, track_steps = i32(track_indices), i32(steps_to_track)
+        gdp_replay.gdp_commit_replay(
+            ws,
+            live_pool_all=self.state_pool.mamba_cache.temporal,
+            slots=i32(state_indices[:num_rows]),
+            accept=i32(last_correct_step_indices),
+            track_slots=track_slots,
+            track_steps=track_steps,
+        )
+        return True
+
+    def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        if self._verify_replay_ws is not None:
+            raise RuntimeError(
+                "the snapshot-free GDP verify runs through forward_verify_fused; "
+                "the snapshot verify would leave the commit nothing to replay"
+            )
+        return super()._forward_target_verify(layer, forward_batch, mixed_qkv, a, b)
 
     def forward_extend(
         self,

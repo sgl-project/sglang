@@ -681,9 +681,15 @@ class Mistral5GDPMixer(nn.Module):
                 )
             else:
                 core, z = fused_backend.forward_verify_fused(
-                    self.attn, forward_batch, projected, a_upper
+                    self.attn,
+                    forward_batch,
+                    projected,
+                    a_upper,
+                    norm_weight=self.norm.weight,
+                    norm_eps=self.norm.eps,
                 )
-            core = self.norm(core.reshape(-1, self.value_dim), z)
+            if z is not None:  # else the verify fused the gated norm
+                core = self.norm(core.reshape(-1, self.value_dim), z)
             out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
             return out
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)

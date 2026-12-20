@@ -285,6 +285,19 @@ register_op(
     spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
+# mma.sync (tf32, fp64) kernels at Mistral 5 Flash's per-rank GDP shape; built for SM90.
+register_op(
+    "attention.gdp_verify_replay",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    module="linear.gdp_verify_replay_sm90",
+)
+register_op(
+    "attention.gdp_commit_replay",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    module="linear.gdp_verify_replay_sm90",
+)
 register_op("attention.fast_topk", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "attention.deep_select_topk",
