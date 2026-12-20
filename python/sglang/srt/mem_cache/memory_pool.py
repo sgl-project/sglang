@@ -34,6 +34,7 @@ from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 import triton
@@ -5276,7 +5277,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             end_layer,
         )
         self.post_capture_active = post_capture_active
-        self._post_capture_owners: List[KvVmmBufferOwner] = []
+        self._post_capture_owners: List[
+            Tuple[KvVmmBufferOwner, Callable[[int], int]]
+        ] = []
 
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -5364,7 +5367,11 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         return self.size + self.page_size
 
     def _create_post_capture_owner_buffers(
-        self, shapes: List[tuple], store_dtype: torch.dtype, tokens_per_row: int
+        self,
+        shapes: List[tuple],
+        store_dtype: torch.dtype,
+        tokens_per_row: int,
+        tokens_for: Callable[[int], int] = lambda rows: rows,
     ) -> List[torch.Tensor]:
         itemsize = store_dtype.itemsize
         descs, slots = [], []
@@ -5395,10 +5402,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 ),
                 store_dtype=store_dtype,
                 page_size=self.page_size,
-                reserved_num_tokens=self.size,
+                reserved_num_tokens=tokens_for(self.size),
                 buffer_descs=descs,
             )
-            self._post_capture_owners.append(owner)
+            self._post_capture_owners.append((owner, tokens_for))
             for slot, tensor in zip(slots, owner.tensors):
                 tensors[slot] = tensor
         return tensors
@@ -5407,17 +5414,18 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self._finalize_backing_tokens(config.max_total_num_tokens)
 
     def _finalize_backing_tokens(self, final_num_tokens: int) -> None:
-        for owner in self._post_capture_owners:
-            owner.finalize(final_num_tokens)
+        for owner, tokens_for in self._post_capture_owners:
+            owner.finalize(tokens_for(final_num_tokens))
         self.size = int(final_num_tokens)
 
     @property
     def post_capture_backed_bytes(self) -> int:
-        return sum(owner.backed_bytes for owner in self._post_capture_owners)
+        return sum(owner.backed_bytes for owner, _ in self._post_capture_owners)
 
     def ensure_backed_tokens(self, num_tokens: int) -> None:
-        for owner in self._post_capture_owners:
-            owner.ensure_prefix(min(int(num_tokens), self.size))
+        rows = min(int(num_tokens), self.size)
+        for owner, tokens_for in self._post_capture_owners:
+            owner.ensure_prefix(tokens_for(rows))
 
     def _create_buffers(self):
         if self.post_capture_active:
@@ -5465,7 +5473,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         kv_data_lens = [
             self.layer_buffer_rows(i) * row_bytes for i in range(self.layer_num)
         ]
-        kv_item_lens = [row_bytes * self.page_size for _ in range(self.layer_num)]
+        kv_item_lens = [
+            0 if self.layer_buffer_rows(i) == 0 else row_bytes * self.page_size
+            for i in range(self.layer_num)
+        ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
     def get_key_buffer(self, layer_id: int):
@@ -5503,8 +5514,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             (int(num_tokens) + self.page_size - 1) // self.page_size * self.page_size,
             self.size,
         )
-        for owner in self._post_capture_owners:
-            owner.ensure_prefix(rows)
+        for owner, tokens_for in self._post_capture_owners:
+            owner.ensure_prefix(tokens_for(rows))
         self._backed_view_rows = rows
         try:
             yield
@@ -6163,6 +6174,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
         if self._index_buf_size_follows_pool:
             self.index_buf_size = self._index_buf_size_for(self.size)
 
+    def _index_token_count(self, size: int) -> int:
+        """Index-key token slots for a pool of ``size`` rows."""
+        if self._index_buf_size_follows_pool:
+            return self._index_buf_size_for(size)
+        return self.index_buf_size
+
     def _index_buf_size_for(self, size: int) -> int:
         dcp_size = get_parallel().attn_dcp_size
         return (
@@ -6180,6 +6197,40 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         return not self.skip_topk_layers[local_layer_idx]
+
+    def _mla_buffer_info(self):
+        info = super()._mla_buffer_info()
+        skip_kv_layers = self.skip_kv_layers
+        if not any(skip_kv_layers):
+            return info
+        active_positions = [
+            pos
+            for pos, layer in enumerate(info.layer_indices)
+            if not skip_kv_layers[layer]
+        ]
+        if len(active_positions) == len(info.layer_indices):
+            return info
+        # PyTorch CUDA has no uint64 indexing, so gather through an int64 view.
+        data_ptrs = (
+            None
+            if info.data_ptrs is None
+            else info.data_ptrs.view(torch.int64)[
+                torch.tensor(
+                    active_positions, dtype=torch.long, device=info.data_ptrs.device
+                )
+            ].view(info.data_ptrs.dtype)
+        )
+        return msgspec.structs.replace(
+            info,
+            buffers=tuple(info.buffers[pos] for pos in active_positions),
+            data_ptrs=data_ptrs,
+            layer_indices=tuple(info.layer_indices[pos] for pos in active_positions),
+            scales=(
+                None
+                if info.scales is None
+                else tuple(info.scales[pos] for pos in active_positions)
+            ),
+        )
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import (

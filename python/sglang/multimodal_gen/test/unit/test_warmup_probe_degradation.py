@@ -11,7 +11,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.request_validation import (
     plan_segments,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
 
 def _server_args(temporal_compression_ratio: int = 4) -> SimpleNamespace:
@@ -269,7 +269,7 @@ class TestProbeFitTerminates:
 
 class TestOutOfMemoryClassification:
     def test_allocation_failures_from_libraries_count_as_out_of_memory(self):
-        from sglang.multimodal_gen.runtime.server_warmup import _is_out_of_memory
+        from sglang.multimodal_gen.runtime.warmup.server import _is_out_of_memory
 
         assert _is_out_of_memory("CUDA error: out of memory")
         assert _is_out_of_memory("cuBLAS error: CUBLAS_STATUS_ALLOC_FAILED")

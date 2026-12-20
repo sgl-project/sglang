@@ -219,16 +219,16 @@ def test_client_warmup_preserves_replica_routing_and_worker_health(
     monkeypatch.setattr(dg, "sync_scheduler_client", scheduler)
     monkeypatch.setattr(dg, "should_run_explicit_client_warmup", lambda _: True)
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_image",
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_image",
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_audio",
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_audio",
         lambda *args, **kwargs: False,
     )
     warmup_req = dg.Req(prompt="warmup", is_warmup=True)
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.build_client_warmup_reqs",
+        "sglang.multimodal_gen.runtime.warmup.server.build_client_warmup_reqs",
         lambda *args, **kwargs: [warmup_req],
     )
 
