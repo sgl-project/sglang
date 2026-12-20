@@ -5328,7 +5328,11 @@ class Scheduler(
 
     def _count_waiting_held_rows(self) -> int:
         """Count waiting requests holding or borrowing a req row in O(tracked)."""
-        tracked = self.waiting_queue.tracked_items()
+        tracked = (
+            self.waiting_queue.tracked_items()
+            if isinstance(self.waiting_queue, IndexedReqList)
+            else None
+        )
         if tracked is not None:
             if not tracked:
                 return 0

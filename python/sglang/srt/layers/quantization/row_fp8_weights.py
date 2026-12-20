@@ -56,6 +56,16 @@ def is_row_fp8_checkpoint(config: Any) -> bool:
     return get_row_fp8_precision(config) in ("fp8", "nvfp4")
 
 
+_W8A8_CORRECTION_QUANTS = frozenset({"fp8", "w8a8_fp8"})
+
+
+def should_apply_row_fp8_w8a8_corrections(
+    precision: Optional[str], quantization: Optional[str]
+) -> bool:
+    """Whether W8A8 byte-tie corrections apply for this checkpoint and quant mode."""
+    return precision == "fp8" and quantization in _W8A8_CORRECTION_QUANTS
+
+
 def resolve_row_fp8_quantization(
     hf_config: Any,
     quantization: Optional[str],
@@ -310,6 +320,7 @@ def expand_row_scale_weights(
     """Stream weights while expanding per-row FP8 projections on completion."""
     pending: dict[str, dict[str, torch.Tensor]] = {}
     expanded_prefixes: set[str] = set()
+    seen_corr_prefixes: set[str] = set()
     known_names = set(known_tensor_names) if known_tensor_names is not None else None
     suffix_fields = (
         (ROW_SCALE_SUFFIX, "row_scale"),
@@ -333,9 +344,10 @@ def expand_row_scale_weights(
             yield name, tensor
             continue
 
+        if not apply_w8a8_corrections and field in ("w8a8_indices", "w8a8_values"):
+            seen_corr_prefixes.add(prefix)
+            continue
         if prefix in expanded_prefixes:
-            if not apply_w8a8_corrections and field in ("w8a8_indices", "w8a8_values"):
-                continue
             raise ValueError(
                 f"Received {name!r} after projection {prefix!r} was already expanded."
             )
@@ -372,7 +384,12 @@ def expand_row_scale_weights(
             prefix, pending.pop(prefix), apply_w8a8_corrections=apply_w8a8_corrections
         )
         if emitted is not None:
+            expanded_prefixes.add(prefix)
             yield emitted
+    for prefix in sorted(seen_corr_prefixes - expanded_prefixes):
+        raise ValueError(
+            f"Found w8a8 correction tensors without .row_scale for {prefix!r}"
+        )
 
 
 class PrepackedNvFp4Linear(nn.Module):

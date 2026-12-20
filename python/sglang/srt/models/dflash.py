@@ -47,6 +47,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
     get_row_fp8_precision,
     has_learned_mask_embedding,
     reject_unexpanded_row_fp8_weight,
+    should_apply_row_fp8_w8a8_corrections,
 )
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
@@ -1363,10 +1364,11 @@ class DFlashDraftModel(nn.Module):
             )
         )
         self._apply_row_fp8_w8a8 = (
-            self._ora_precision == "fp8"
-            and self.quantizable
-            and quant_config is not None
-            and quant_config.get_name() == "fp8"
+            self.quantizable
+            and should_apply_row_fp8_w8a8_corrections(
+                self._ora_precision,
+                quant_config.get_name() if quant_config is not None else None,
+            )
         )
         self.own_lm_head = None
         self._own_lm_head_loaded = False

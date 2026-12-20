@@ -3011,27 +3011,29 @@ class DFlashWorkerV2(BaseSpecWorker):
             or self._acceptance_estimator is not None
             or self._verify_planner is not None
             or not batch.reqs
+            or not all(
+                req.sampling_params.max_new_tokens is not None
+                and req.sampling_params.max_new_tokens - len(req.output_ids) <= 1
+                for req in batch.reqs
+            )
         ):
             return False
         # Sampled batches need exact proposal verification under relaxed acceptance
-        # thresholds or when target-only sampling verify is unavailable (e.g. ROCm).
+        # thresholds (when target-only sampling verify consumes them) or when
+        # selector / LiLiCorr must supply proposal q rows on greedy-only backends.
         if not batch.sampling_info.facts.all_greedy:
-            spec = get_spec()
-            if (
-                float(spec.speculative_accept_threshold_single) < 1.0
-                or float(spec.speculative_accept_threshold_acc) < 1.0
-            ):
+            if is_dflash_sampling_verify_available():
+                spec = get_spec()
+                if (
+                    float(spec.speculative_accept_threshold_single) < 1.0
+                    or float(spec.speculative_accept_threshold_acc) < 1.0
+                ):
+                    return False
+            elif (
+                self.selector is not None and self._selector_sampling_enabled
+            ) or self._lilicorr_sampling_enabled:
                 return False
-            if not is_dflash_sampling_verify_available() and (
-                (self.selector is not None and self._selector_sampling_enabled)
-                or self._lilicorr_sampling_enabled
-            ):
-                return False
-        return all(
-            req.sampling_params.max_new_tokens is not None
-            and req.sampling_params.max_new_tokens - len(req.output_ids) <= 1
-            for req in batch.reqs
-        )
+        return True
 
     @in_draft_model_scope
     def _append_target_hidden_sequential(

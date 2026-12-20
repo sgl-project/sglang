@@ -18,6 +18,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
     has_learned_mask_embedding,
     reject_unexpanded_row_fp8_weight,
     resolve_row_fp8_quantization,
+    should_apply_row_fp8_w8a8_corrections,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -109,6 +110,11 @@ def test_model_config_auto_detects_ora_precision():
     )
     assert resolve_row_fp8_quantization(_cfg("fp8"), None) == "fp8"
     assert resolve_row_fp8_quantization(_cfg("bf16"), None) is None
+    assert should_apply_row_fp8_w8a8_corrections("fp8", "fp8") is True
+    assert should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8") is True
+    assert should_apply_row_fp8_w8a8_corrections("fp8", "mxfp8") is False
+    assert should_apply_row_fp8_w8a8_corrections("fp8", None) is False
+    assert should_apply_row_fp8_w8a8_corrections("nvfp4", "fp8") is False
     cases = [
         ("bf16", "modelopt_fp4", False, None),
         ("nvfp4", "modelopt_fp4", False, None),
@@ -281,6 +287,16 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
         patch(f"{m}.get_spec", return_value=r_sp),
     ):
         assert skip(w, NS(reqs=[r1], sampling_info=s)) is False
+    # Remaining-token check short-circuits before reading speculative thresholds.
+    with patch(f"{m}.get_spec", side_effect=AssertionError("must not read spec")):
+        assert skip(w, NS(reqs=[r2], sampling_info=s)) is False
+    # Greedy-only backend (plain DFlash, no selector) keeps 1-token skip under relaxed thresholds.
+    w_plain = NS(**{**vars(w), "selector": None})
+    with (
+        patch(f"{m}.is_dflash_sampling_verify_available", return_value=False),
+        patch(f"{m}.get_spec", return_value=r_sp),
+    ):
+        assert skip(w_plain, NS(reqs=[r1], sampling_info=s)) is True
 
 
 def _make_dflash2_cfg(**extra):
@@ -365,30 +381,23 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     from sglang.srt.runtime_context import get_parallel
 
     s, p = T([0.5, 0.25]), torch.ones((2, 4), dtype=torch.float8_e4m3fn)
-    ci, cv = T([0]), T([0x38], dtype=torch.uint8)
+    ci, cv = T([0]), T([0x40], dtype=torch.uint8)  # 0x40 (2.0) != 0x38 (1.0) in E4M3
     s0, s1 = str(tmp_path / "s0.safetensors"), str(tmp_path / "s1.safetensors")
-    save_file({"p0.weight": p.clone(), "p1.weight": p.clone()}, s0)
-    save_file(
-        {
-            "p0.row_scale": s.clone(),
-            "p0.w8a8_indices": ci,
-            "p0.w8a8_values": cv,
-            "p1.row_scale": s.clone(),
-        },
-        s1,
-    )
-    assert read_safetensors_tensor_names([s0, s1]) == {
-        "p0.weight",
-        "p1.weight",
-        "p0.row_scale",
-        "p0.w8a8_indices",
-        "p0.w8a8_values",
-        "p1.row_scale",
+    d0 = {"p0.weight": p.clone(), "p1.weight": p.clone()}
+    d1 = {
+        "p0.row_scale": s.clone(),
+        "p0.w8a8_indices": ci,
+        "p0.w8a8_values": cv,
+        "p1.row_scale": s.clone(),
     }
+    save_file(d0, s0)
+    save_file(d1, s1)
+    assert read_safetensors_tensor_names([s0, s1]) == set(d0) | set(d1)
     stopped = []
     pf = NS(stop=lambda: stopped.append(True))
+    _it = row_fp8_safetensors_weights_iterator
     out = dict(
-        row_fp8_safetensors_weights_iterator(
+        _it(
             [s0, s1],
             apply_w8a8_corrections=True,
             disable_mmap=True,
@@ -400,15 +409,23 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
         p, s, w8a8_indices=ci, w8a8_values=cv, apply_w8a8_corrections=True
     )
     exp1 = expand_row_scale_weight(p, s)
+    assert not torch.equal(exp0, exp1)
     assert torch.equal(out["p0.weight"], exp0) and torch.equal(out["p1.weight"], exp1)
-    out_u = dict(
-        row_fp8_safetensors_weights_iterator(
-            [s0, s1], apply_w8a8_corrections=False, disable_mmap=True
-        )
+    w8_ok = should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8")
+    assert torch.equal(
+        dict(_it([s0, s1], apply_w8a8_corrections=w8_ok, disable_mmap=True))[
+            "p0.weight"
+        ],
+        exp0,
     )
-    assert torch.equal(out_u["p0.weight"], exp1)
+    assert torch.equal(
+        dict(_it([s0, s1], apply_w8a8_corrections=False, disable_mmap=True))[
+            "p0.weight"
+        ],
+        exp1,
+    )
 
-    stream = [
+    st = [
         ("p0.row_scale", s),
         ("p0.weight", p),
         ("p1.row_scale", s),
@@ -418,12 +435,20 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     ]
     exp = dict(
         expand_row_scale_weights(
-            stream,
-            apply_w8a8_corrections=True,
-            known_tensor_names=[n for n, _ in stream],
+            st, apply_w8a8_corrections=True, known_tensor_names=[n for n, _ in st]
         )
     )
     assert torch.equal(exp["p0.weight"], exp0) and torch.equal(exp["p1.weight"], exp1)
+    sp = [
+        ("p0.w8a8_indices", ci),
+        ("p0.weight", p),
+        ("p0.row_scale", s),
+        ("p0.w8a8_values", cv),
+    ]
+    assert torch.equal(
+        dict(expand_row_scale_weights(sp, apply_w8a8_corrections=False))["p0.weight"],
+        exp1,
+    )
 
     tcfg = NS(
         model_type="qwen3_5_text",

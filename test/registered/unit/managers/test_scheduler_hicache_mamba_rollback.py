@@ -91,6 +91,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             cache_request_handle=CacheRequestHandle("req_mamba_defer", 0),
             kv=ReqKvInfo(),
             session=session,
+            eviction_request=None,
             shares_history=False,
             to_finish=None,
             prefix_len=128,
@@ -317,6 +318,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.token_to_kv_pool_allocator.state_slots = None
 
         class _NoHoldsMambaRead:
+            holds_kv = False
+
             @property
             def holds_mamba(self):
                 raise AssertionError("holds_mamba should not be read without state")

@@ -109,6 +109,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
     get_row_fp8_precision,
     read_safetensors_tensor_names,
     row_fp8_safetensors_weights_iterator,
+    should_apply_row_fp8_w8a8_corrections,
 )
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -797,10 +798,11 @@ class DefaultModelLoader(BaseModelLoader):
             if source.model_config is not None
             else None
         )
-        apply_w8a8 = (
-            row_fp8_precision == "fp8"
-            and source.model_config is not None
-            and source.model_config.quantization == "fp8"
+        apply_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            row_fp8_precision,
+            source.model_config.quantization
+            if source.model_config is not None
+            else None,
         )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:

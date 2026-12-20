@@ -103,6 +103,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
     expand_row_scale_weights,
     get_row_fp8_precision,
     reject_unexpanded_row_fp8_weight,
+    should_apply_row_fp8_w8a8_corrections,
 )
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
@@ -1848,6 +1849,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self._ora_precision = get_row_fp8_precision(config)
+        self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            self._ora_precision,
+            quant_config.get_name() if quant_config is not None else None,
+        )
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 
@@ -2065,7 +2070,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         if self._ora_precision in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
@@ -2173,7 +2178,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         if self._ora_precision in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
@@ -2475,6 +2480,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         super().__init__(config, quant_config, prefix, language_model_cls)
         # Preserve top-level precision tag because super() swaps self.config to text_config.
         self._ora_precision = get_row_fp8_precision(config)
+        self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            self._ora_precision,
+            quant_config.get_name() if quant_config is not None else None,
+        )
 
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
@@ -2538,7 +2547,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         if self._ora_precision in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
@@ -2707,6 +2716,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         super().__init__(config, quant_config, prefix, language_model_cls)
         # Preserve top-level precision tag because super() swaps self.config to text_config.
         self._ora_precision = get_row_fp8_precision(config)
+        self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
+            self._ora_precision,
+            quant_config.get_name() if quant_config is not None else None,
+        )
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
         )
@@ -2755,7 +2768,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         if self._ora_precision in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=(self._ora_precision == "fp8")
+                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
