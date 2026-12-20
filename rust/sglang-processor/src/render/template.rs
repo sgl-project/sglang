@@ -8,10 +8,11 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
-use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
+use super::models::{continues_final_message, function_dump, split_continuation};
 use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
 };
+use crate::chat_protocol::pydantic_bool;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]
@@ -63,8 +64,12 @@ impl ChatFormatter {
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
+        if let ChatFormatter::Legacy(legacy) = self {
+            return legacy
+                .render_with_continuation(request, continuing, args.kwargs.get("enable_thinking"))
+                .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+        }
         let (messages, continuation) = match self {
-            ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
             _ => last_assistant_message(request, continuing)?,
@@ -303,6 +308,62 @@ mod tests {
                 ("enable_thinking".to_owned(), json!(false)),
                 ("other".to_owned(), json!(1)),
             ])
+        );
+    }
+
+    /// Legacy templates honor `continue_final_message` across both `render_template`
+    /// and `render_request`, stripping trailing `stop_str`, `sep`, and `sep2` without
+    /// splitting off a separate continuation prefix.
+    #[test]
+    fn legacy_trailing_assistant_message_continues_and_strips_suffixes() {
+        let none = HashMap::new();
+        let assert_both = |template_name: &str, body: Value, expected: &str| {
+            let formatter =
+                super::super::load_chat_formatter(None, None, None, Some(template_name)).unwrap();
+            let (raw_prompt, raw_cont) = formatter.render_request(body.clone(), &none).unwrap();
+            assert_eq!(
+                (raw_prompt.into_text(), raw_cont),
+                (expected.to_owned(), String::new()),
+                "{template_name} (render_request)"
+            );
+            assert_eq!(
+                render(&formatter, body, &none),
+                (expected.to_owned(), String::new()),
+                "{template_name} (render_template)"
+            );
+        };
+
+        // `llama-2` strips `sep2` (" </s><s>"); lax boolean forms also continue.
+        for flag in [json!(true), json!(1), json!("true")] {
+            assert_both(
+                "llama-2",
+                json!({"messages": trailing("Hel".into()), "continue_final_message": flag}),
+                "[INST] Hi [/INST] Hel",
+            );
+        }
+        // Without a trailing assistant turn, `continue_final_message: true` still opens assistant.
+        assert_both(
+            "llama-2",
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "continue_final_message": true,
+            }),
+            "[INST] Hi [/INST]",
+        );
+        // `gme-qwen2-vl` strips single `stop_str` ("<|endoftext|>") and then `sep` ("<|im_end|>\n").
+        assert_both(
+            "gme-qwen2-vl",
+            json!({"messages": trailing("Hel".into()), "continue_final_message": true}),
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nHel",
+        );
+        // `llama-4` strips the matching entry from multi-stop `stop_str` ("<|eot|>").
+        assert_both(
+            "llama-4",
+            json!({"messages": trailing("Hel".into()), "continue_final_message": true}),
+            "<|header_start|>user<|header_end|>\n\nHi<|eot|>\
+             <|header_start|>assistant<|header_end|>\n\nHel",
         );
     }
 }

@@ -110,6 +110,7 @@ jobs:
     env:
       # Clippy covers only --all-features; catch warnings in feature subsets.
       RUSTFLAGS: -D warnings
+      SGLANG_TEST_REQUIRE_TOKENIZERS: "1"
     defaults:
       run:
         working-directory: rust
@@ -131,17 +132,24 @@ jobs:
       - name: Install libvpx
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvpx-dev
 
+      - name: Cache pinned chat tokenizers
+        run: |
+          sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+          sglang-processor/tests/scripts/cache_deepseek_files.sh
+
       # cargo test builds the library and runs unit, integration, and doc tests.
-      # These tests use local fixtures; no GPU or model downloads are needed.
       - name: Test default features
         run: cargo test --locked -p sglang-processor
+
+      - name: Test all features
+        run: cargo test --locked -p sglang-processor --all-features
 
       - name: Test without optional features
         run: cargo test --locked -p sglang-processor --no-default-features
 
-      - name: Test individual features and the render/tokenizer host configuration
+      - name: Test individual features and host feature subsets
         run: |
-          for features in parser render tokenizer render,tokenizer; do
+          for features in parser render tokenizer mm openai render,tokenizer render,openai parser,openai; do
             cargo test --locked -p sglang-processor --no-default-features --features "$features"
           done
 

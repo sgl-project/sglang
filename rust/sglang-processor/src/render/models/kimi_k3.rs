@@ -6,8 +6,10 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, pydantic_bool, tool_arguments};
+use super::pydantic_dump::{engine_message, tool_arguments};
 use super::schema_types::normalize_json_schema_types;
+use super::template_context::prints_unlike_python;
+use crate::chat_protocol::pydantic_bool;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -259,21 +261,6 @@ fn neutralize(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(neutralize),
         Value::Object(fields) => fields.values_mut().for_each(neutralize),
         _ => {}
-    }
-}
-
-/// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
-/// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
-/// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
-fn prints_unlike_python(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => number.as_f64().is_some_and(|f| {
-            let positive_zero = f == 0.0 && f.is_sign_positive();
-            number.is_f64() && !positive_zero && !(1e-4..1e16).contains(&f.abs())
-        }),
-        Value::Array(items) => items.iter().any(prints_unlike_python),
-        Value::Object(fields) => fields.values().any(prints_unlike_python),
-        _ => false,
     }
 }
 

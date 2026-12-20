@@ -69,71 +69,40 @@ impl ThinkingPolicy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ThinkingTemplates {
     default: ThinkingPolicy,
-    tool_use: Option<ThinkingPolicy>,
 }
 
 impl ThinkingTemplates {
     pub(crate) fn native(default_enabled: bool, named_tool_disables: bool) -> Self {
-        let policy = ThinkingPolicy::NativeToggle {
-            default_enabled,
-            named_tool_disables,
-        };
         Self {
-            default: policy,
-            tool_use: Some(policy),
+            default: ThinkingPolicy::NativeToggle {
+                default_enabled,
+                named_tool_disables,
+            },
         }
     }
 
     pub(crate) fn always() -> Self {
         Self {
             default: ThinkingPolicy::Always,
-            tool_use: Some(ThinkingPolicy::Always),
         }
     }
 
-    /// The policy a request without tools renders under.
+    /// The policy a request renders under.
     pub(super) fn default_policy(self) -> ThinkingPolicy {
         self.default
     }
 
-    pub(super) fn for_request(self, tools_enabled: bool) -> ThinkingPolicy {
-        if tools_enabled {
-            self.tool_use.unwrap_or(self.default)
-        } else {
-            self.default
-        }
+    pub(super) fn for_request(self, _tools_enabled: bool) -> ThinkingPolicy {
+        self.default
     }
 
     pub(super) fn from_config(config: &Value) -> Self {
-        let Some(template) = config.get("chat_template") else {
+        let Some(template) = config.get("chat_template").and_then(Value::as_str) else {
             return Self::default();
         };
-        if let Some(template) = template.as_str() {
-            let policy = detect_thinking_policy(template);
-            return Self {
-                default: policy,
-                tool_use: Some(policy),
-            };
+        Self {
+            default: detect_thinking_policy(template),
         }
-        let mut policies = Self::default();
-        for templates in template.as_array().into_iter().flatten() {
-            let Some(templates) = templates.as_object() else {
-                continue;
-            };
-            for (name, template) in templates {
-                let Some(template) = template.as_str() else {
-                    continue;
-                };
-                match name.as_str() {
-                    "default" => policies.default = detect_thinking_policy(template),
-                    "tool_use" => {
-                        policies.tool_use = Some(detect_thinking_policy(template));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        policies
     }
 }
 
