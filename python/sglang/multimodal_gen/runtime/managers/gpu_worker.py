@@ -10,15 +10,15 @@ import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Callable, Iterator, List, Union
+from typing import Any, Callable, Iterator, List, Mapping, Union
 
 import numpy as np
 import torch
 from setproctitle import setproctitle
 
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
-from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
+from sglang.multimodal_gen.runtime.observability.logging import (  # isort: skip
     globally_suppress_loggers,
 )
 
@@ -65,10 +65,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     estimate_default_workload_peak_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    WarmupPhasePeak,
     get_global_component_residency_manager,
     peek_global_component_residency_manager,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseUsageTracker,
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
@@ -79,9 +81,21 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
 from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
     init_metrics,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    PerformanceLogger,
+    RequestMetrics,
+    capture_memory_snapshot,
+)
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    init_diffusion_tracing,
+    trace_slice,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import (
     ComposedPipelineBase,
@@ -112,22 +126,9 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    PerformanceLogger,
-    capture_memory_snapshot,
-)
 from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import (
-    DiffStage,
-    init_diffusion_tracing,
-    trace_slice,
-)
 from sglang.srt.environ import third_party_cache_defaults
 from sglang.srt.utils.network import NetworkAddress
 
@@ -833,11 +834,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 int(req.width or 0),
                 int(req.height or 0),
                 int(req.num_frames or 1),
+                int(req.num_inference_steps or 1),
             )
             if measure_server_warmup
             else None
         )
         warmup_baseline_allocated_bytes = 0
+        warmup_baseline_reserved_bytes = 0
+        layerwise_usage_tracker: LayerwiseUsageTracker | None = None
         try:
             if measure_server_warmup:
                 # Drop the previous request's allocator pool so each probe
@@ -851,6 +855,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 warmup_baseline_allocated_bytes = (
                     torch.get_device_module().memory_allocated()
                 )
+                warmup_baseline_reserved_bytes = (
+                    torch.get_device_module().memory_reserved()
+                )
+                layerwise_usage_tracker = self._layerwise_usage_tracker(req)
 
             start_time = (
                 execution_start_time
@@ -999,15 +1007,24 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if not current_platform.is_cpu():
                 torch.get_device_module().empty_cache()
         finally:
+            layerwise_layer_uses, layerwise_layer_uses_by_stage = (
+                layerwise_usage_tracker.finish_with_stages()
+                if layerwise_usage_tracker is not None
+                else ({}, {})
+            )
             # also runs on the propagate_forward_errors re-raise: a warmup
             # forward that never completed must still leave a failed record,
             # or the estimator would plan from the remaining partial data
             if measure_server_warmup:
                 assert warmup_workload is not None
                 self._record_server_warmup_memory(
+                    req=req,
                     workload=warmup_workload,
                     baseline_allocated_bytes=warmup_baseline_allocated_bytes,
+                    baseline_reserved_bytes=warmup_baseline_reserved_bytes,
                     succeeded=output_batch is not None and output_batch.error is None,
+                    layerwise_layer_uses=layerwise_layer_uses,
+                    layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
                 )
         return output_batch
 
@@ -1142,23 +1159,57 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def _record_server_warmup_memory(
         self,
         *,
-        workload: tuple[int, int, int],
+        req: Req,
+        workload: tuple[int, int, int, int],
         baseline_allocated_bytes: int,
+        baseline_reserved_bytes: int,
         succeeded: bool,
+        layerwise_layer_uses: dict[str, dict[str, tuple[int, ...]]] | None = None,
+        layerwise_layer_uses_by_stage: (
+            dict[str, dict[str, dict[str, tuple[int, ...]]]] | None
+        ) = None,
     ) -> None:
         # Warmup phases reset the device peak at every boundary, so the request
         # peak is the largest per-phase peak or what ran after the last phase.
         residency_manager = peek_global_component_residency_manager()
-        phase_allocated_peaks = (
+        phase_peaks: dict[str, WarmupPhasePeak] = (
             residency_manager.take_warmup_phase_peaks()
             if residency_manager is not None
             else {}
         )
-        request_allocated_peak = max(
-            int(torch.get_device_module().max_memory_allocated()),
-            max(phase_allocated_peaks.values(), default=0),
+        device_module = torch.get_device_module()
+        tracked_peak = max(
+            (peak.allocated_bytes for peak in phase_peaks.values()), default=0
         )
-        width, height, num_frames = workload
+        final_allocated_peak = int(device_module.max_memory_allocated())
+        final_reserved_peak = int(device_module.max_memory_reserved())
+        request_allocated_peak = max(final_allocated_peak, tracked_peak)
+        request_reserved_peak = max(
+            final_reserved_peak,
+            max((peak.reserved_bytes for peak in phase_peaks.values()), default=0),
+        )
+        if request_allocated_peak > tracked_peak:
+            # work after the managed stage timeline (e.g. output
+            # materialization) still constrains placement
+            phase_peaks["request:untracked"] = WarmupPhasePeak(
+                (
+                    residency_manager.current_device_components()
+                    if residency_manager is not None
+                    else ()
+                ),
+                request_allocated_peak,
+                reserved_bytes=final_reserved_peak,
+            )
+        metrics = req.metrics if req.metrics is not None else RequestMetrics("")
+        # metrics are keyed by profiler stage name, phases by registered name
+        stage_names = self._registered_stage_names()
+
+        def by_stage(values: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                stage_names.get(name, name): value for name, value in values.items()
+            }
+
+        width, height, num_frames, num_inference_steps = workload
         self._auto_residency_warmup_records.append(
             WarmupMemoryRecord(
                 width=width,
@@ -1167,8 +1218,63 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 baseline_allocated_bytes=int(baseline_allocated_bytes),
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
+                baseline_reserved_bytes=int(baseline_reserved_bytes),
+                peak_reserved_bytes=request_reserved_peak,
+                phase_peak_allocated_bytes={
+                    phase: peak.allocated_bytes for phase, peak in phase_peaks.items()
+                },
+                phase_active_components={
+                    phase: peak.active_components for phase, peak in phase_peaks.items()
+                },
+                phase_used_components={
+                    phase: peak.used_components for phase, peak in phase_peaks.items()
+                },
+                phase_prefetched_components={
+                    phase: peak.prefetched_components
+                    for phase, peak in phase_peaks.items()
+                },
+                phase_full_weight_transition_components={
+                    phase: peak.full_weight_transition_components
+                    for phase, peak in phase_peaks.items()
+                },
+                layerwise_layer_uses=layerwise_layer_uses or {},
+                layerwise_layer_uses_by_stage=by_stage(
+                    layerwise_layer_uses_by_stage or {}
+                ),
+                num_inference_steps=num_inference_steps,
+                total_duration_ms=float(metrics.total_duration_ms),
+                stage_duration_ms=by_stage(metrics.stages),
+                step_duration_ms=tuple(metrics.steps),
+                step_duration_ms_by_stage=by_stage(
+                    {
+                        name: tuple(durations)
+                        for name, durations in metrics.steps_by_stage.items()
+                    }
+                ),
             )
         )
+
+    def _layerwise_usage_tracker(self, req: Req) -> LayerwiseUsageTracker | None:
+        # the global hook only runs while residency is being calibrated
+        metrics = req.metrics
+        if (
+            metrics is None
+            or not metrics.auto_residency_calibration
+            or self.pipeline is None
+        ):
+            return None
+        return LayerwiseUsageTracker(
+            self.pipeline.modules,
+            stage_name_provider=lambda: metrics.active_stage_name,
+        )
+
+    def _registered_stage_names(self) -> dict[str, str]:
+        if self.pipeline is None:
+            return {}
+        return {
+            stage._active_profile_stage_name(): stage._component_stage_name()
+            for stage in self.pipeline.stages
+        }
 
     def _materialize_output_transport(
         self,
@@ -1878,7 +1984,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         Start profiling in GPU Worker process.
         """
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         # Check if already profiling
         existing_profiler = SGLDiffusionProfiler.get_instance()
@@ -1908,7 +2016,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         Stop profiling and save traces.
         """
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         profiler = SGLDiffusionProfiler.get_instance()
         if profiler is None:

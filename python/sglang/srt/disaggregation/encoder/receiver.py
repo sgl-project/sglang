@@ -55,12 +55,13 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.media_collectives import gather_errors
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
     get_zmq_socket_on_host,
 )
-from sglang.srt.utils.serialization import safe_pickle_loads
 
 logger = logging.getLogger(__name__)
 
@@ -481,8 +482,6 @@ class EmbeddingData:
         # copy_without_embedding drops this process-local address.
         self._mr_ptr: Optional[int] = None
         self.error_msg = error_msg
-        # Coerce to plain int: this object crosses process boundaries via
-        # safe_pickle_loads, whose allowlist blocks http.HTTPStatus.
         self.error_code = int(error_code) if error_code is not None else None
         # Store additional metadata (e.g., video_timestamps for qwen3_vl)
         for key, value in kwargs.items():
@@ -497,6 +496,52 @@ class EmbeddingData:
 
     def __repr__(self):
         return f"EmbeddingData(req_id={self.req_id}, num_parts={self.num_parts}, part_idx={self.part_idx}) error_msg={self.error_msg}"
+
+    def encode_metadata(self) -> bytes:
+        fields = vars(self.copy_without_embedding()).copy()
+        del fields["embedding"], fields["_mr_ptr"]
+        return encode_media(fields)
+
+    @classmethod
+    def decode_metadata(cls, payload):
+        fields = MediaDecoder((Modality,)).decode(payload)
+        required = {
+            "req_id",
+            "num_parts",
+            "part_idx",
+            "grid_dim",
+            "modality",
+            "dtype",
+            "shape",
+            "error_msg",
+            "error_code",
+        }
+        if type(fields) is not dict or not required <= fields.keys() <= {
+            *required,
+            "send_time",
+            *_GENERAL_VIDEO_META_ATTRS,
+            *_GENERAL_IMAGE_META_ATTRS,
+            *_MIMO_VIDEO_AUDIO_META_ATTRS,
+        }:
+            raise ValueError("Unexpected embedding metadata")
+        parts, index = fields["num_parts"], fields["part_idx"]
+        if (
+            type(parts) is not int
+            or type(index) is not int
+            or not 0 <= index < parts
+            or not isinstance(fields["modality"], Modality)
+            or type(fields["req_id"]) is not str
+        ):
+            raise ValueError("Invalid embedding part")
+        shape = fields.pop("shape")
+        if fields["error_msg"] is None and (
+            not isinstance(shape, (list, tuple))
+            or len(shape) != 2
+            or any(type(n) is not int or n < 0 for n in shape)
+            or not isinstance(fields["dtype"], torch.dtype)
+        ):
+            raise ValueError("Invalid embedding shape or dtype")
+        return cls(embedding_shape=shape, **fields)
 
     def copy_without_embedding(self):
         new_data = EmbeddingData(
@@ -992,7 +1037,7 @@ class WaitingMMRequestBase(ABC):
             return
 
         try:
-            recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
+            recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
             if not self._is_valid_embedding_part(recv_obj):
                 return
             if getattr(recv_obj, "error_msg", None) is not None:
@@ -2300,7 +2345,7 @@ class MMReceiverBase(ABC):
                 parts = await recv_socket.recv_multipart(copy=False)
                 if not parts:
                     continue
-                recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
+                recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
                 if not _embedding_part_matches_request(recv_obj, req_id):
                     continue
                 if getattr(recv_obj, "error_msg", None) is not None:
@@ -2410,8 +2455,8 @@ class MMReceiverBase(ABC):
         if self.tp_size <= 1 or self.tp_group is None:
             return
 
-        gathered = self.tp_group.all_gather_object(
-            (waiting_req.error_msg, waiting_req.error_code)
+        gathered = gather_errors(
+            self.tp_group, (waiting_req.error_msg, waiting_req.error_code)
         )
         best_msg = waiting_req.error_msg
         best_code = waiting_req.error_code
@@ -2437,7 +2482,7 @@ class MMReceiverBase(ABC):
                 return
 
             try:
-                recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
+                recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
             except Exception as error:
                 logger.warning(
                     "Dropping malformed embedding data from the shared "
@@ -2521,7 +2566,7 @@ class MMReceiverBase(ABC):
                 rank_errors = (
                     [local_error]
                     if self.tp_size <= 1
-                    else self.tp_group.all_gather_object(local_error)
+                    else gather_errors(self.tp_group, local_error)
                 )
                 failed_ranks = [
                     rank for rank, error in enumerate(rank_errors) if error is not None
@@ -2687,6 +2732,7 @@ class MMReceiverBase(ABC):
             input_embeds=recv_req.input_embeds,
             custom_logit_processor=recv_req.custom_logit_processor,
             require_reasoning=recv_req.require_reasoning,
+            initial_reasoning_state=recv_req.initial_reasoning_state,
             return_hidden_states=recv_req.return_hidden_states,
             return_routed_experts=recv_req.return_routed_experts,
             routed_experts_start_len=recv_req.routed_experts_start_len,

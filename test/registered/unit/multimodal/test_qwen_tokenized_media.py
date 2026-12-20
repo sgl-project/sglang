@@ -29,6 +29,15 @@ One row per test: what it pins, then the test.
             -> test_omni_audio_mask_and_cnn_chunk_lengths
     video   the Qwen2 decoder keeps the legacy resize
             -> test_qwen2_video_reader_keeps_legacy_resize
+            the legacy processor samples a request's videos in one job, off the event loop
+            -> test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop
+            with two decode slots, a third request decodes only after the first
+            request's processor call returns and drops its frames
+            -> test_decode_slots_hold_back_a_third_video_until_the_first_is_processed
+            a cancelled request keeps its slot until its processor call returns
+            -> test_a_cancelled_request_keeps_its_slot_until_its_processor_call_returns
+            Intern-S1-Pro takes no slot for precomputed videos
+            -> test_interns1pro_takes_no_decode_slot_for_precomputed_videos
             Omni seconds per grid follow each video's own fps
             -> test_omni_seconds_per_grid_follow_the_item_fps
     audio   use_audio_in_video is rejected
@@ -41,6 +50,7 @@ import asyncio
 import functools
 import re
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -68,6 +78,7 @@ from sglang.srt.managers.multimodal_processor import get_mm_processor
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.processors.interns1pro import InternS1_1ImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
 )
@@ -418,6 +429,27 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     )
                     self.assertEqual(actual, expected)
 
+    def _legacy_image_output(self, legacy_processor, images, prompt):
+        return asyncio.run(
+            legacy_processor.process_mm_data_async(
+                image_data=images,
+                input_text=prompt,
+                request_obj=GenerateReqInput(text=prompt, image_data=images),
+            )
+        )
+
+    def _token_space_args(self):
+        return ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+            enable_token_space_processor=True,
+        )
+
     def test_serving_output_matches_legacy_processor(self):
         """A model moved to token space must hand the scheduler the legacy output.
 
@@ -428,16 +460,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         config = _qwen3_vl_config()
         reset_context()
         self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            mm_feature_transport="cpu",
-            mm_preprocess_cache_size_mb=0,
-            image_processor_backend="pil",
-            mm_processor_worker_num=1,
-            enable_token_space_processor=True,
-        )
+        server_args = self._token_space_args()
         publish(server_args, role="test")
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
         images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
@@ -447,13 +470,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.addCleanup(native.shutdown)
         input_ids = hf_processor.tokenizer.encode(prompt, add_special_tokens=False)
 
-        legacy = asyncio.run(
-            legacy_processor.process_mm_data_async(
-                image_data=images,
-                input_text=prompt,
-                request_obj=GenerateReqInput(text=prompt, image_data=images),
-            )
-        )
+        legacy = self._legacy_image_output(legacy_processor, images, prompt)
         served = asyncio.run(
             native.process_mm_data_async(image_data=images, input_text=input_ids)
         )
@@ -496,16 +513,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         pixel values in the model dtype, with the legacy route's bytes."""
         hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         config = _qwen3_vl_config()
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            mm_feature_transport="cpu",
-            mm_preprocess_cache_size_mb=0,
-            image_processor_backend="pil",
-            mm_processor_worker_num=1,
-            enable_token_space_processor=True,
-        )
+        server_args = self._token_space_args()
         reset_context()
         self.addCleanup(reset_context)
         publish(server_args, role="test")
@@ -528,13 +536,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         legacy_processor.bind_model_dtype(torch.bfloat16)
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
         images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
-        legacy = asyncio.run(
-            legacy_processor.process_mm_data_async(
-                image_data=images,
-                input_text=prompt,
-                request_obj=GenerateReqInput(text=prompt, image_data=images),
-            )
-        )
+        legacy = self._legacy_image_output(legacy_processor, images, prompt)
         served = asyncio.run(
             native.process_mm_data_async(
                 image_data=images,
@@ -552,9 +554,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         video = _process_media(native, videos=[frames])
         self.assertIs(video["pixel_values_videos"].dtype, torch.bfloat16)
 
-    def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
-        """An image prompt is encoded in an io thread, so it must not reconfigure
-        the tokenizer on which other threads set padding between their own calls."""
+    def _make_image_processor(self):
         hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         reset_context()
         self.addCleanup(reset_context)
@@ -564,6 +564,12 @@ class TestQwenTokenizedMedia(CustomTestCase):
         publish(server_args, role="test")
         processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
         self.addCleanup(processor.shutdown)
+        return hf, processor
+
+    def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
+        """An image prompt is encoded in an io thread, so it must not reconfigure
+        the tokenizer on which other threads set padding between their own calls."""
+        hf, processor = self._make_image_processor()
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|>"
         hf.tokenizer(["Describe"], padding=True)
 
@@ -575,15 +581,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertEqual(prompt_ids, hf.tokenizer.encode(prompt))
 
     def test_epd_image_identity_tracks_its_own_mrope_grid(self):
-        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
-        reset_context()
-        self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
-        )
-        publish(server_args, role="test")
-        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
-        self.addCleanup(processor.shutdown)
+        _, processor = self._make_image_processor()
 
         prompt = [START, IMAGE, END, 2]
         rows = torch.arange(24, dtype=torch.float32).reshape(8, 3)
@@ -634,6 +632,347 @@ class TestQwenTokenizedMedia(CustomTestCase):
         r = asyncio.run(proc.process_mm_data_async(img, ids, GenerateReqInput()))
         got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
         self.assertEqual(got, ([ids], ids[:3], False, 3))
+
+    def test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop(self):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _qwen3_vl_config(), server_args, hf_processor, None
+        )
+        self.addCleanup(processor.shutdown)
+        processor.retry_on_cpu_after_gpu_oom = True
+        lock, running, peak, threads, order = threading.Lock(), [0], [0], [], []
+
+        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+            self.assertTrue(retry_on_cpu_after_gpu_oom)
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            threads.append(threading.current_thread())
+            order.append(video)
+            time.sleep(0.05)
+            with lock:
+                running[0] -= 1
+            return video, {"source": video}
+
+        async def preprocess_two_requests():
+            return await asyncio.gather(
+                processor._preprocess_videos(["a", "b"]),
+                processor._preprocess_videos(["c"]),
+            )
+
+        with patch(
+            "sglang.srt.multimodal.processors.qwen_vl.preprocess_video_sync",
+            preprocess_video_sync,
+        ):
+            first, second = asyncio.run(preprocess_two_requests())
+
+        self.assertEqual(first, [("a", {"source": "a"}), ("b", {"source": "b"})])
+        self.assertEqual(second, [("c", {"source": "c"})])
+        self.assertEqual(peak[0], 1)
+        # a request's videos are not interleaved with another request's
+        self.assertIn(order, (["a", "b", "c"], ["c", "a", "b"]))
+        self.assertEqual(len(set(threads)), 1)
+        self.assertIsNot(threads[0], threading.main_thread())
+        self.assertTrue(threads[0].name.startswith("sglang-mm-video"))
+
+    def test_decode_slots_hold_back_a_third_video_until_the_first_is_processed(
+        self,
+    ):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_decode_slots=2,
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _qwen3_vl_config(), server_args, hf_processor, None
+        )
+        self.addCleanup(processor.shutdown)
+        events, held, peak, outputs = [], [0], [0], {}
+        lock = threading.Lock()
+
+        class Released(Exception):
+            pass
+
+        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+            with lock:
+                events.append(("decode", video))
+                held[0] += 1
+                peak[0] = max(peak[0], held[0])
+            time.sleep(0.05)
+            return video, {"source": video}
+
+        async def load_mm_data(*, video_data, **kwargs):
+            outputs[video_data[0]] = SimpleNamespace(
+                videos=list(video_data), input_ids=None
+            )
+            return outputs[video_data[0]]
+
+        async def process_and_combine(base_output, mm_tokens, **kwargs):
+            await asyncio.sleep(0.15)
+            events.append(("processed", base_output.videos[0]))
+            return [], torch.tensor([1]), {}
+
+        def after_release(mm_items):
+            with lock:
+                held[0] -= 1
+            raise Released
+
+        async def three_requests():
+            return await asyncio.gather(
+                *(
+                    processor._process_mm_data_uncached(
+                        [],
+                        "",
+                        SimpleNamespace(video_data=[video], audio_data=None, rid=video),
+                    )
+                    for video in ("a", "b", "c")
+                ),
+                return_exceptions=True,
+            )
+
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.qwen_vl.preprocess_video_sync",
+                preprocess_video_sync,
+            ),
+            patch.object(processor, "load_mm_data", load_mm_data),
+            patch.object(
+                processor, "process_and_combine_mm_data_async", process_and_combine
+            ),
+            patch.object(
+                processor,
+                "_mark_cuda_ipc_features_for_deferred_reconstruction",
+                after_release,
+            ),
+        ):
+            results = asyncio.run(three_requests())
+
+        self.assertTrue(all(isinstance(r, Released) for r in results), results)
+        self.assertEqual(peak[0], 2)
+        # the second decode overlaps the first processor call; the third waits for it
+        self.assertLess(events.index(("decode", "b")), events.index(("processed", "a")))
+        self.assertGreater(
+            events.index(("decode", "c")), events.index(("processed", "a"))
+        )
+        # a request drops its decoded frames before it gives up its slot
+        self.assertTrue(all(o.videos is None for o in outputs.values()))
+
+    def _legacy_processor(self, processor_cls=QwenVLImageProcessor, **server_args):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            **server_args,
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        processor = processor_cls(_qwen3_vl_config(), server_args, hf_processor, None)
+        self.addCleanup(processor.shutdown)
+        return processor
+
+    def test_a_cancelled_request_keeps_its_slot_until_its_processor_call_returns(
+        self,
+    ):
+        processor = self._legacy_processor(mm_decode_slots=1)
+        workers = MultimodalProcessorExecutor(lambda: None, max_workers=2)
+        self.addCleanup(workers.shutdown)
+        events, outputs = [], {}
+        started, release = threading.Event(), threading.Event()
+
+        class Released(Exception):
+            pass
+
+        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+            events.append(("decode", video))
+            return video, {"source": video}
+
+        async def load_mm_data(*, video_data, **kwargs):
+            outputs[video_data[0]] = SimpleNamespace(
+                videos=list(video_data), input_ids=None
+            )
+            return outputs[video_data[0]]
+
+        def processor_call(video, processor):
+            if video == "a":
+                started.set()
+                release.wait(5)
+            events.append(("processed", video))
+            return [], torch.tensor([1]), {}
+
+        async def process_and_combine(base_output, mm_tokens, **kwargs):
+            # through the processor workers, as with --mm-processor-worker-num
+            return await workers.run(processor_call, base_output.videos[0])
+
+        def after_release(mm_items):
+            raise Released
+
+        def request(video):
+            return processor._process_mm_data_uncached(
+                [], "", SimpleNamespace(video_data=[video], audio_data=None, rid=video)
+            )
+
+        async def cancel_a_during_its_processor_call():
+            a = asyncio.create_task(request("a"))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            b = asyncio.create_task(request("b"))
+            await asyncio.sleep(0.05)
+            a.cancel()
+            await asyncio.sleep(0.1)
+            events.append(("release", "a"))
+            release.set()
+            return await asyncio.gather(a, b, return_exceptions=True)
+
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.qwen_vl.preprocess_video_sync",
+                preprocess_video_sync,
+            ),
+            patch.object(processor, "load_mm_data", load_mm_data),
+            patch.object(
+                processor, "process_and_combine_mm_data_async", process_and_combine
+            ),
+            patch.object(
+                processor,
+                "_mark_cuda_ipc_features_for_deferred_reconstruction",
+                after_release,
+            ),
+        ):
+            results = asyncio.run(cancel_a_during_its_processor_call())
+
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertIsInstance(results[1], Released)
+        # b decodes once a's worker returns, not once a is cancelled
+        self.assertEqual(
+            events,
+            [
+                ("decode", "a"),
+                ("release", "a"),
+                ("processed", "a"),
+                ("decode", "b"),
+                ("processed", "b"),
+            ],
+        )
+        self.assertTrue(all(o.videos is None for o in outputs.values()))
+
+    def test_interns1pro_takes_no_decode_slot_for_precomputed_videos(self):
+        processor = self._legacy_processor(InternS1_1ImageProcessor, mm_decode_slots=1)
+        precomputed = {"format": "processor_output"}
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        async def load_mm_data(*, video_data, **kwargs):
+            return SimpleNamespace(videos=list(video_data), input_ids=None)
+
+        async def process_and_combine(base_output, mm_tokens, **kwargs):
+            seen.update(
+                videos=base_output.videos,
+                slot_held=processor.media_decode_slots.locked(),
+            )
+            raise Stop
+
+        with (
+            patch.object(processor, "load_mm_data", load_mm_data),
+            patch.object(processor, "_preprocess_videos", AsyncMock()) as decode,
+            patch.object(
+                processor, "process_and_combine_mm_data_async", process_and_combine
+            ),
+            self.assertRaises(Stop),
+        ):
+            asyncio.run(
+                processor.process_mm_data_async(
+                    [],
+                    "",
+                    SimpleNamespace(video_data=[precomputed], audio_data=None, rid="r"),
+                )
+            )
+
+        decode.assert_not_called()
+        self.assertEqual(seen, {"videos": [precomputed], "slot_held": False})
+
+    def test_a_request_mixing_precomputed_and_raw_videos_decodes_the_raw_ones(self):
+        """Whatever their order, the raw videos decode under one slot and the
+        precomputed ones reach the processor untouched, as on the parent commit."""
+        precomputed = {"format": "processor_output"}
+
+        class Stop(Exception):
+            pass
+
+        for processor_cls in (QwenVLImageProcessor, InternS1_1ImageProcessor):
+            for videos in ([precomputed, "raw"], ["raw", precomputed]):
+                with self.subTest(
+                    processor=processor_cls.__name__,
+                    precomputed_first=videos[0] is precomputed,
+                ):
+                    processor = self._legacy_processor(processor_cls, mm_decode_slots=1)
+                    seen = {}
+
+                    async def load_mm_data(*, video_data, **kwargs):
+                        return SimpleNamespace(videos=list(video_data), input_ids=None)
+
+                    async def preprocess_videos(videos):
+                        seen["decoded"] = list(videos)
+                        seen["slot_held"] = processor.media_decode_slots.locked()
+                        return [(video, None) for video in videos]
+
+                    async def process_and_combine(base_output, mm_tokens, **kwargs):
+                        seen["videos"] = base_output.videos
+                        raise Stop
+
+                    with (
+                        patch.object(processor, "load_mm_data", load_mm_data),
+                        patch.object(
+                            processor, "_preprocess_videos", preprocess_videos
+                        ),
+                        patch.object(
+                            processor,
+                            "process_and_combine_mm_data_async",
+                            process_and_combine,
+                        ),
+                        self.assertRaises(Stop),
+                    ):
+                        asyncio.run(
+                            processor.process_mm_data_async(
+                                [],
+                                "",
+                                SimpleNamespace(
+                                    video_data=videos, audio_data=None, rid="r"
+                                ),
+                            )
+                        )
+
+                    # the whole list goes to the video thread; a precomputed item
+                    # passes through preprocess_video_sync unchanged
+                    self.assertEqual(seen["decoded"], videos)
+                    self.assertTrue(seen["slot_held"])
+                    self.assertEqual(seen["videos"], videos)
+                    self.assertFalse(processor.media_decode_slots.locked())
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))
@@ -776,6 +1115,30 @@ class TestQwenTokenizedMedia(CustomTestCase):
                         media["pixel_values"].untyped_storage().data_ptr(),
                     )
 
+    def _video_inputs(self, processor):
+        processor._core.strategy.video_config = {
+            "do_sample_frames": False,
+            "fps": 2.0,
+        }
+        videos = [
+            torch.arange(4 * 3 * 112 * 168)
+            .remainder(251)
+            .to(torch.uint8)
+            .reshape(4, 3, 112, 168),
+            torch.ones(2, 3, 64, 128, dtype=torch.uint8),
+        ]
+        metadata = [
+            {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
+            {"fps": 6.0, "total_num_frames": 6, "frames_indices": [0, 3]},
+        ]
+        kwargs = {
+            "video_metadata": metadata,
+            "do_sample_frames": False,
+            "return_metadata": True,
+            "fps": 2.0,
+        }
+        return videos, metadata, kwargs
+
     def test_real_video_features_timestamps_and_sampling_intervals(self):
         for model_type, hf_class in (
             ("qwen2_vl", Qwen2VLProcessor),
@@ -791,27 +1154,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     16 if hf_class is Qwen3VLProcessor else 14,
                     model_type=model_type,
                 )
-                processor._core.strategy.video_config = {
-                    "do_sample_frames": False,
-                    "fps": 2.0,
-                }
-                videos = [
-                    torch.arange(4 * 3 * 112 * 168)
-                    .remainder(251)
-                    .to(torch.uint8)
-                    .reshape(4, 3, 112, 168),
-                    torch.ones(2, 3, 64, 128, dtype=torch.uint8),
-                ]
-                metadata = [
-                    {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
-                    {"fps": 6.0, "total_num_frames": 6, "frames_indices": [0, 3]},
-                ]
-                kwargs = {
-                    "video_metadata": metadata,
-                    "do_sample_frames": False,
-                    "return_metadata": True,
-                    "fps": 2.0,
-                }
+                videos, metadata, kwargs = self._video_inputs(processor)
                 reference = processor._processor(
                     text="<|video_pad|><|im_end|><|video_pad|>",
                     videos=videos,
@@ -871,23 +1214,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
             lambda: processor._processor, max_workers=2
         )
         self.addCleanup(processor._core.mm_processor_executor.shutdown)
-        processor._core.strategy.video_config = {"do_sample_frames": False, "fps": 2.0}
-        videos = [
-            torch.arange(4 * 3 * 112 * 168)
-            .remainder(251)
-            .to(torch.uint8)
-            .reshape(4, 3, 112, 168),
-            torch.ones(2, 3, 64, 128, dtype=torch.uint8),
-        ]
-        kwargs = {
-            "video_metadata": [
-                {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
-                {"fps": 6.0, "total_num_frames": 6, "frames_indices": [0, 3]},
-            ],
-            "do_sample_frames": False,
-            "return_metadata": True,
-            "fps": 2.0,
-        }
+        videos, _, kwargs = self._video_inputs(processor)
         reference = processor._processor(
             text="<|video_pad|><|im_end|><|video_pad|>",
             videos=videos,
