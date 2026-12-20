@@ -11,7 +11,7 @@ import torch
 from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal.media_io import _load_image, load_image
-from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
+from sglang.srt.utils.common import flatten_arrays_to_int64_tensor, lru_cache_frozenset
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
@@ -31,6 +31,21 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
+
+
+class TestConfigCache(CustomTestCase):
+    def test_nested_numeric_overrides_keep_their_types(self):
+        @lru_cache_frozenset()
+        def get_config(model_override_args):
+            return model_override_args
+
+        for value in (True, 1, 1.0, False, 0, 0.0):
+            with self.subTest(value=value):
+                overrides = {"layers": [{"value": value}], "name": "test"}
+                config = get_config(model_override_args=overrides)
+                self.assertIs(type(config["layers"][0]["value"]), type(value))
+                reordered = {"name": "test", "layers": [{"value": value}]}
+                self.assertIs(get_config(model_override_args=reordered), config)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
