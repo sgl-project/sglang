@@ -104,6 +104,10 @@ def find_steady_state_window(
 
 
 def _token_timestamps(output: RequestFuncOutput) -> List[float]:
+    # Without a token timestamp, count output at observed response completion.
+    if output.ttft == 0.0 and not output.itl and output.latency > 0.0:
+        return [output.start_time + output.latency]
+
     timestamps = [output.start_time + output.ttft]
     for inter_token_latency in output.itl:
         timestamps.append(timestamps[-1] + inter_token_latency)
