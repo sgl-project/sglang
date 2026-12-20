@@ -285,6 +285,9 @@ class DSparkAttention(MqaAttentionBase):
             q = q_padded
         attn_sink = self._local_attn_sink(self.n_local_heads if local_q_heads else None)
 
+        hopper_rope = None
+        if _is_cuda and not self._use_fused_wo_a:
+            hopper_rope = self._hopper_sparse_rope(positions, attn_backend)
         o = attn_backend.forward(
             q=q,
             k=kv,
@@ -294,6 +297,7 @@ class DSparkAttention(MqaAttentionBase):
             compress_ratio=0,
             attn_sink=attn_sink,
             save_kv_cache=False,
+            **({} if hopper_rope is None else {"hopper_rope": hopper_rope}),
         )
 
         if o.shape[1] != self.n_local_heads:
@@ -306,7 +310,9 @@ class DSparkAttention(MqaAttentionBase):
         ):
             return self._fused_rope_wo_a_wo_b(o, positions, defer_all_reduce)
 
-        if _model_ops is not None:
+        if hopper_rope is not None and hopper_rope.applied:
+            pass
+        elif _model_ops is not None:
             _model_ops.rope.draft_rope_(o, positions, self.freqs_cis, rd, inverse=True)
         else:
             fused_rope_inplace(

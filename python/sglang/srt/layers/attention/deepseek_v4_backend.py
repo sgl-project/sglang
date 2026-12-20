@@ -4525,6 +4525,8 @@ class DeepseekV4AttnBackend(
             window.commit(self.token_to_kv_pool._swa_local_layer_id(layer.layer_id))
         return result
 
+    supports_hopper_sparse_rope = True
+
     def _forward_attention(
         self,
         q: torch.Tensor,
@@ -4536,6 +4538,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        hopper_rope=None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4625,6 +4628,31 @@ class DeepseekV4AttnBackend(
                 extra_indices = extra_indices.unsqueeze(1)
 
             assert attn_sink is not None
+
+            if (
+                hopper_rope is not None
+                and self.is_dsv41
+                and cos_sin_cache is None
+                and (
+                    forward_batch.forward_mode.is_target_verify()
+                    or self.is_dspark_draft
+                )
+                and layer.tp_q_head_num == 16
+            ):
+                result = hopper_rope.try_forward(
+                    q,
+                    swa_k_cache,
+                    swa_page_indices,
+                    swa_topk_lengths,
+                    extra_k_cache,
+                    extra_indices,
+                    extra_topk_lengths,
+                    attn_sink,
+                    self.softmax_scale,
+                    fuse=envs.SGLANG_OPT_DSV41_HOPPER_LAST_CTA.get(),
+                )
+                if result is not None:
+                    return result
 
             flashmla_metadata = core_attn_metadata.get_flashmla_metadata(compress_ratio)
 
