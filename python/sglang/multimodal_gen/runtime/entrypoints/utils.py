@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
 from sglang.multimodal_gen.runtime.postprocess.png_encoder import encode_png
@@ -39,7 +40,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     log_saved_output,
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
 from sglang.srt.observability.trace import TraceReqContext
 
 logger = init_logger(__name__)
