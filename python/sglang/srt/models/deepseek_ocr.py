@@ -21,7 +21,6 @@
 
 import copy
 import logging
-import math
 from array import array
 from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
@@ -32,6 +31,10 @@ import transformers
 from torch import Tensor, nn
 from transformers.models.vitdet.modeling_vitdet import get_rel_pos
 
+from sglang.kernels.ops.attention.sam_rel_pos_attention import (
+    can_use_sam_rel_pos_attention,
+    sam_rel_pos_attention,
+)
 from sglang.kernels.ops.elementwise.sam_rel_pos_bias import (
     can_use_sam_rel_pos_bias,
     sam_rel_pos_bias,
@@ -51,6 +54,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV3ForCausalLM
+from sglang.srt.models.step3_vl import get_abs_pos
 from sglang.srt.models.transformers import maybe_prefix
 from sglang.srt.utils import cdiv, cpu_has_amx_support, get_compiler_backend, is_cpu
 
@@ -464,6 +468,7 @@ class Attention(nn.Module):
         use_rel_pos: bool = False,
         rel_pos_zero_init: bool = True,
         input_size: Optional[Tuple[int, int]] = None,
+        use_fused_rel_pos: bool = False,
     ) -> None:
         """
         Args:
@@ -473,6 +478,8 @@ class Attention(nn.Module):
             rel_pos_zero_init (bool): If True, zero initialize relative positional parameters.
             input_size (tuple(int, int) or None): Input resolution for calculating the relative
                 positional parameter size.
+            use_fused_rel_pos (bool): If True, use the fused relative-position attention
+                kernel when it supports the inputs.
         """
         super().__init__()
         self.num_heads = num_heads
@@ -483,6 +490,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
         self.use_rel_pos = use_rel_pos
+        self.use_fused_rel_pos = use_fused_rel_pos
         if self.use_rel_pos:
             assert input_size is not None, (
                 "Input size must be provided if using relative positional encoding."
@@ -517,7 +525,12 @@ class Attention(nn.Module):
             rel_w = rel_w.view(
                 B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3)
             )
-            x = self._attend_with_rel_pos_bias(q, k, v, rel_h, rel_w)
+            if self.use_fused_rel_pos and can_use_sam_rel_pos_attention(
+                q, k, v, rel_h, rel_w
+            ):
+                x = sam_rel_pos_attention(q, k, v, rel_h, rel_w, self.scale)
+            else:
+                x = self._attend_with_rel_pos_bias(q, k, v, rel_h, rel_w)
         else:
             x = torch.nn.functional.scaled_dot_product_attention(q, k, v)
 
@@ -662,6 +675,7 @@ class Block(nn.Module):
             use_rel_pos=use_rel_pos,
             rel_pos_zero_init=rel_pos_zero_init,
             input_size=input_size if window_size == 0 else (window_size, window_size),
+            use_fused_rel_pos=window_size == 0,
         )
 
         self.norm2 = norm_layer(dim)
@@ -907,41 +921,6 @@ def build_sam_vit_b(checkpoint=None, net_3_out_channels: int = 1024):
     )
 
 
-def get_abs_pos(abs_pos, tgt_size):
-    # abs_pos: L, C
-    # tgt_size: M
-    # return: M, C
-    dim = abs_pos.size(-1)
-    abs_pos_new = abs_pos.squeeze(0)
-    cls_token, old_pos_embed = abs_pos_new[:1], abs_pos_new[1:]
-
-    src_size = int(math.sqrt(abs_pos_new.shape[0] - 1))
-    tgt_size = int(math.sqrt(tgt_size))
-    dtype = abs_pos.dtype
-
-    if src_size != tgt_size:
-        old_pos_embed = (
-            old_pos_embed.view(1, src_size, src_size, dim)
-            .permute(0, 3, 1, 2)
-            .contiguous()
-        )
-        old_pos_embed = old_pos_embed.to(torch.float32)
-        new_pos_embed = F.interpolate(
-            old_pos_embed,
-            size=(tgt_size, tgt_size),
-            mode="bicubic",
-            antialias=True,
-            align_corners=False,
-        ).to(dtype)
-        new_pos_embed = new_pos_embed.permute(0, 2, 3, 1)
-        new_pos_embed = new_pos_embed.view(tgt_size * tgt_size, dim)
-        vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
-        vision_pos_embed = vision_pos_embed.view(1, tgt_size * tgt_size + 1, dim)
-        return vision_pos_embed
-    else:
-        return abs_pos
-
-
 class CLIPVisionEmbeddings(nn.Module):
     def __init__(self, hidden_size=1024, image_size=224, patch_size=14, num_channels=3):
         super().__init__()
@@ -1001,8 +980,6 @@ class NoTPAttention(torch.nn.Module):
             cfg["hidden_size"], cfg["hidden_size"], bias=True
         )
 
-        # self.core_attention = CoreAttention(cfg, AttnType.self_attn)
-
         self.attn_drop = cfg["attention_dropout"]
 
     def forward(
@@ -1013,36 +990,15 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        if self.use_flash_attention:
-            xq, xk, xv = torch.split(xqkv, 1, dim=2)
-            xq = xq.squeeze(2)
-            xk = xk.squeeze(2)
-            xv = xv.squeeze(2)
-            # xq, xk, xv = xqkv[:, :, 0, ...], xqkv[:, :, 1, ...], xqkv[:, :, 2, ...]
-
-            # （B, num_head, S, head_size)
-            xq = xq.permute(0, 2, 1, 3)
-            xk = xk.permute(0, 2, 1, 3)
-            xv = xv.permute(0, 2, 1, 3)
-            output = torch.nn.functional.scaled_dot_product_attention(
-                xq, xk, xv, attn_mask=None
-            )
-            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        else:
-            xq, xk, xv = torch.split(xqkv, 1, dim=2)
-            xq = xq.squeeze(2)
-            xk = xk.squeeze(2)
-            xv = xv.squeeze(2)
-
-            xq = xq.permute(0, 2, 1, 3)
-            xk = xk.permute(0, 2, 1, 3)
-            xv = xv.permute(0, 2, 1, 3)
-            output = torch.nn.functional.scaled_dot_product_attention(
-                xq, xk, xv, attn_mask=None
-            )
-            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        output = self.out_proj(output)
-        return output
+        xq, xk, xv = torch.split(xqkv, 1, dim=2)
+        xq = xq.squeeze(2).permute(0, 2, 1, 3)
+        xk = xk.squeeze(2).permute(0, 2, 1, 3)
+        xv = xv.squeeze(2).permute(0, 2, 1, 3)
+        output = torch.nn.functional.scaled_dot_product_attention(
+            xq, xk, xv, attn_mask=None
+        )
+        output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
+        return self.out_proj(output)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend())
@@ -1645,42 +1601,6 @@ class DeepseekOCRForCausalLM(nn.Module):
         )
         return features.view(-1, n_dim2)
 
-    def _parse_and_validate_image_input(self, **kwargs: object):
-
-        pixel_values = kwargs.pop("pixel_values", None)
-        images_spatial_crop = kwargs.pop("images_spatial_crop", None)
-        images_crop = kwargs.pop("images_crop", None)
-        has_images = kwargs.pop("has_images", None)
-
-        if pixel_values is None:
-            return None
-        if has_images is not None:
-            if not has_images:
-                return None
-        elif torch.sum(pixel_values).item() == 0:
-            return None
-
-        if pixel_values is not None:
-            if not isinstance(pixel_values, (torch.Tensor, list)):
-                raise ValueError(
-                    f"Incorrect type of pixel values. Got type: {type(pixel_values)}"
-                )
-
-            if not isinstance(images_spatial_crop, (torch.Tensor, list)):
-                raise ValueError(
-                    "Incorrect type of image sizes. "
-                    f"Got type: {type(images_spatial_crop)}"
-                )
-
-            if not isinstance(images_crop, (torch.Tensor, list)):
-                raise ValueError(
-                    f"Incorrect type of image crop. Got type: {type(images_crop)}"
-                )
-
-            return [pixel_values, images_crop, images_spatial_crop]
-
-        raise AssertionError("This line should be unreachable.")
-
     def _pixel_values_to_embedding(
         self,
         pixel_values: torch.Tensor,
@@ -1804,18 +1724,6 @@ class DeepseekOCRForCausalLM(nn.Module):
         vision_features = torch.cat(vision_feature_lists, dim=0).type(target_dtype)
 
         return vision_features
-
-    def get_language_model(self) -> torch.nn.Module:
-        return self.model
-
-    def get_multimodal_embeddings(
-        self, **kwargs: object
-    ) -> Optional[MultiModalEmbeddings]:
-        image_input = self._parse_and_validate_image_input(**kwargs)
-        if image_input is None:
-            return None
-        vision_embeddings = self._process_image_input(image_input)
-        return vision_embeddings
 
     def get_input_embeddings(
         self,

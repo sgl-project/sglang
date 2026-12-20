@@ -9,7 +9,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs, exportable_env_vars
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 class TestSchedulerInternalStateEnvVars(unittest.TestCase):
@@ -33,9 +33,16 @@ class TestSchedulerInternalStateEnvVars(unittest.TestCase):
     def test_a_field_marked_secret_is_never_exposed(self):
         """A declared credential is still a credential, so the declaration has to be able to say so."""
         with envs.SGLANG_EXPOSE_OWN_ENV_VARS.override(True):
-            with patch.dict("os.environ", {"EXA_API_KEY": "a-credential"}):
+            with patch.dict(
+                "os.environ",
+                {
+                    "EPOCHAL_API_KEY": "an-epochal-credential",
+                    "EXA_API_KEY": "a-credential",
+                },
+            ):
                 exported = exportable_env_vars()
 
+        self.assertNotIn("EPOCHAL_API_KEY", exported)
         self.assertNotIn("EXA_API_KEY", exported)
 
     def test_a_non_utf8_value_is_encoded_rather_than_dropped(self):

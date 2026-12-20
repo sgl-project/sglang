@@ -15,6 +15,7 @@
 
 import logging
 import signal
+import traceback
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -28,8 +29,8 @@ from sglang.srt.beam_search.output import (
     decode_beam_search_output,
     is_beam_search_batch,
 )
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.kv_canary.perturb.detokenizer import (
     maybe_perturb_batch_token_id_out,
 )
@@ -62,12 +63,16 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.utils import configure_logger, freeze_gc, kill_itself_when_parent_died
-from sglang.srt.utils.hf_transformers import get_tokenizer
+from sglang.srt.utils import (
+    configure_gc_logging,
+    configure_logger,
+    freeze_gc,
+    kill_itself_when_parent_died,
+)
+from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
 from sglang.srt.utils.watchdog import Watchdog
-from sglang.utils import TypeBasedDispatcher, get_exception_traceback
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +145,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             soft=True,
             test_stuck_time=envs.SGLANG_TEST_STUCK_DETOKENIZER.get(),
         )
+        configure_gc_logging("Detokenizer Manager")
 
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("detokenizer")
@@ -172,17 +178,34 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             return output
 
         matched = finished_reason.get("matched", None)
-        if matched is None:
+        trim_str = finished_reason.get("_trim_str", None)
+        if matched is None and trim_str is None:
             return output
 
         # TODO(lmzheng): handle the case where multiple stop strs are hit
 
-        # Trim stop str.
-        if isinstance(matched, str) and isinstance(output, str):
-            pos = output.find(matched)
+        # Trim stop str / regex match.
+        stop_text = trim_str if isinstance(trim_str, str) else matched
+        if isinstance(stop_text, str) and isinstance(output, str):
+            trim_suffix_len = finished_reason.get("_trim_suffix_len", None)
+            if isinstance(trim_suffix_len, int) and trim_suffix_len >= 0:
+                end = len(output) - trim_suffix_len
+                pos = end - len(stop_text)
+                if pos >= 0 and output[pos:end] == stop_text:
+                    return output[:end] if no_stop_trim else output[:pos]
+                # Fallback if BPE context or skip_special_tokens shifted the
+                # tail length: anchor from the right so a quoted stop inside
+                # reasoning is never cut.
+                if not stop_text:
+                    return output
+                pos = output.rfind(stop_text)
+            else:
+                if not stop_text:
+                    return output
+                pos = output.find(stop_text)
             if pos == -1:
                 return output
-            end = pos + len(matched)
+            end = pos + len(stop_text)
             return output[:end] if no_stop_trim else output[:pos]
 
         # Trim stop token.
@@ -345,10 +368,13 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         output_strs = []
         for i in range(bs):
             s = states[i]
+            finished_reason = recv_obj.finished_reasons[i]
             if s is None:
+                if isinstance(finished_reason, dict):
+                    finished_reason.pop("_trim_str", None)
+                    finished_reason.pop("_trim_suffix_len", None)
                 output_strs.append("")
                 continue
-            finished_reason = recv_obj.finished_reasons[i]
             if finished_reason is not None:
                 self.detokenize_state_table.release(recv_obj.rids[i])
             output_strs.append(
@@ -359,6 +385,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                     trim_matched_stop=self.trim_matched_stop,
                 )
             )
+            if isinstance(finished_reason, dict):
+                finished_reason.pop("_trim_str", None)
+                finished_reason.pop("_trim_suffix_len", None)
 
         return output_strs
 
@@ -444,6 +473,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             input_top_logprobs_val_flat=recv_obj.input_top_logprobs_val_flat,
             input_top_logprobs_idx_flat=recv_obj.input_top_logprobs_idx_flat,
             input_top_logprobs_flat_null_prefix=recv_obj.input_top_logprobs_flat_null_prefix,
+            input_top_logprobs_weights=recv_obj.input_top_logprobs_weights,
             output_top_logprobs_val=recv_obj.output_top_logprobs_val,
             output_top_logprobs_idx=recv_obj.output_top_logprobs_idx,
             input_token_ids_logprobs_val=recv_obj.input_token_ids_logprobs_val,
@@ -477,10 +507,6 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             logging.getLogger().setLevel(recv_req.log_level.upper())
 
 
-def is_health_check_request(rid: Optional[str]) -> bool:
-    return isinstance(rid, str) and rid.startswith(HEALTH_CHECK_RID_PREFIX)
-
-
 def run_detokenizer_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -501,8 +527,7 @@ def run_detokenizer_process(
         else:
             manager.multi_http_worker_event_loop()
     except Exception:
-        traceback = get_exception_traceback()
-        logger.error(f"DetokenizerManager hit an exception: {traceback}")
+        logger.error(f"DetokenizerManager hit an exception: {traceback.format_exc()}")
         if manager is not None:
             manager.maybe_clear_socket_mapping()
         parent_process.send_signal(signal.SIGQUIT)

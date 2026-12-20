@@ -32,9 +32,10 @@ from transformers import (
 )
 
 from sglang.srt.entrypoints.engine import Engine
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.model_loader.ci_weight_validation import ci_validate_and_clean_hf_cache
-from sglang.srt.utils import get_device, is_npu, load_image
-from sglang.srt.utils.hf_transformers import get_tokenizer
+from sglang.srt.multimodal.media_io import load_image
+from sglang.srt.utils import get_device, is_npu
 from sglang.test.test_utils import (
     DEFAULT_PORT_FOR_SRT_TEST_RUNNER,
     calculate_rouge_l,
@@ -110,7 +111,7 @@ def _get_sentence_transformer_embedding_model(
     from sentence_transformers import SentenceTransformer
     from sentence_transformers.util import is_sentence_transformer_model
 
-    from sglang.srt.utils.hf_transformers import _fix_v5_add_bos_eos_token
+    from sglang.srt.hf_transformers import _fix_v5_add_bos_eos_token
 
     if is_sentence_transformer_model(model_path):
         model = SentenceTransformer(
@@ -570,7 +571,7 @@ class SRTRunner:
         model_impl: str = "auto",
         port: int = DEFAULT_PORT_FOR_SRT_TEST_RUNNER,
         lora_paths: Optional[Union[List[str], List[dict[str, str]]]] = None,
-        max_loras_per_batch: int = 4,
+        max_device_loras: int = 4,
         attention_backend: Optional[str] = None,
         prefill_attention_backend: Optional[str] = None,
         decode_attention_backend: Optional[str] = None,
@@ -600,9 +601,9 @@ class SRTRunner:
         enable_lora: Optional[bool] = None,
         lora_use_virtual_experts: Optional[bool] = None,
         enable_lora_overlap_loading: Optional[bool] = None,
-        max_loaded_loras: Optional[int] = None,
+        max_host_loras: Optional[int] = None,
         json_model_override_args: Optional[dict[str, Any]] = None,
-        lora_eviction_policy: str = "lru",
+        device_lora_eviction_policy: str = "lru",
         enable_deterministic_inference: bool = False,
         lora_drain_wait_threshold: float = 0.0,
         load_format: str = "auto",
@@ -638,7 +639,7 @@ class SRTRunner:
             trust_remote_code=trust_remote_code,
             is_embedding=not self.is_generation,
             lora_paths=lora_paths,
-            max_loras_per_batch=max_loras_per_batch,
+            max_device_loras=max_device_loras,
             lora_backend=lora_backend,
             attention_backend=attention_backend,
             prefill_attention_backend=prefill_attention_backend,
@@ -660,13 +661,13 @@ class SRTRunner:
             enable_lora=enable_lora,
             lora_use_virtual_experts=bool(lora_use_virtual_experts),
             enable_lora_overlap_loading=enable_lora_overlap_loading,
-            max_loaded_loras=max_loaded_loras,
+            max_host_loras=max_host_loras,
             json_model_override_args=(
                 json.dumps(json_model_override_args)
                 if json_model_override_args
                 else "{}"
             ),
-            lora_eviction_policy=lora_eviction_policy,
+            device_lora_eviction_policy=device_lora_eviction_policy,
             enable_deterministic_inference=enable_deterministic_inference,
             lora_drain_wait_threshold=lora_drain_wait_threshold,
             **spec_kwargs,

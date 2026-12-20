@@ -65,7 +65,24 @@ def device_id_to_physical_device_id(device_id: int) -> int:
             )
             raise RuntimeError(msg)
         physical_device_id = device_ids[device_id]
-        return int(physical_device_id)
+        if not physical_device_id.startswith("GPU-"):
+            return int(physical_device_id)
+        pynvml.nvmlInit()
+        try:
+            matches = [
+                i
+                for i in range(pynvml.nvmlDeviceGetCount())
+                if pynvml.nvmlDeviceGetUUID(
+                    pynvml.nvmlDeviceGetHandleByIndex(i)
+                ).startswith(physical_device_id)
+            ]
+        finally:
+            pynvml.nvmlShutdown()
+        if len(matches) != 1:
+            raise ValueError(
+                f"Cannot uniquely resolve CUDA_VISIBLE_DEVICES entry {physical_device_id!r}"
+            )
+        return matches[0]
     else:
         return device_id
 
@@ -80,6 +97,21 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             pynvml.nvmlShutdown()
 
     return wrapper
+
+
+@with_nvml_context
+def query_nvlink_connected(
+    physical_device_id0: int, physical_device_id1: int
+) -> bool | None:
+    """Return whether two physical GPUs have 1-hop NVLink, or None if unknown."""
+    p2p_status = pynvml.nvmlDeviceGetP2PStatus(
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id0),
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id1),
+        pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+    )
+    if p2p_status == pynvml.NVML_P2P_STATUS_UNKNOWN:
+        return None
+    return p2p_status == pynvml.NVML_P2P_STATUS_OK
 
 
 class _CudaAttentionBackendResolver:
@@ -429,7 +461,8 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
     @classmethod
     def resolve(cls, platform) -> str:
         try:
-            from kernel.attn.vmoba_attn.vmoba import moba_attn_varlen  # noqa: F401
+            # the in-tree VMoBA runs on FlashAttention 2's varlen kernels
+            import flash_attn.flash_attn_interface  # noqa: F401
 
             from sglang.multimodal_gen.runtime.layers.attention.backends.vmoba import (  # noqa: F401
                 VMOBAAttentionBackend,
@@ -438,7 +471,9 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
             return "sglang.multimodal_gen.runtime.layers.attention.backends.vmoba.VMOBAAttentionBackend"
         except ImportError as e:
             logger.error("Failed to import Video MoBA Attention backend: %s", str(e))
-            raise ImportError("Video MoBA Attention backend is not installed. ") from e
+            raise ImportError(
+                "Video MoBA Attention backend requires flash-attn >= 2.7.1."
+            ) from e
 
 
 class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
@@ -516,16 +551,26 @@ class _FlashAttention2BackendResolver(_CudaAttentionBackendResolver):
         return "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn_2.FlashAttention2Backend"
 
 
+class _FlashInferFA2BackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.FLASHINFER_FA2
+
+    @classmethod
+    def resolve(cls, platform) -> str:
+        try:
+            from flashinfer import single_prefill_with_kv_cache  # noqa: F401
+        except ImportError as error:
+            raise ValueError("FlashInfer FA2 requires flashinfer-python.") from error
+        return "sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_fa2.FlashInferFA2Backend"
+
+
 class _FlashAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.FA
 
     @classmethod
     def resolve(cls, platform) -> AttentionBackendEnum:
-        if platform.is_sm120():
-            logger.info(
-                "FlashAttention is not supported on SM12.x in this build; falling back to Torch SDPA."
-            )
-            return AttentionBackendEnum.TORCH_SDPA
+        # Explicit FA requests use the native FA4 preparation on Blackwell.
+        # The SM12.x default is cuDNN SDPA with a Torch SDPA fallback, set in
+        # get_attn_backend_cls_str.
         return AttentionBackendEnum.FA
 
 
@@ -533,13 +578,13 @@ class _FP8FlashAttentionSM120BackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.FP8_FA_SM120
 
     # CuTe-DSL mma.sync FP8 kernel written for SM120 (GeForce RTX 50 / RTX PRO
-    # Blackwell). Dense non-causal head_dim 128 only; the backend itself falls
+    # Blackwell) and SM121 (GB10). Dense non-causal head_dim 128 only; it falls
     # back to cuDNN SDPA for other calls.
     @classmethod
     def resolve(cls, platform) -> str | AttentionBackendEnum:
-        if platform.get_device_capability() != (12, 0):
+        if platform.get_device_capability() not in ((12, 0), (12, 1)):
             logger.warning(
-                "fp8_fa_sm120 attention needs an SM120 device; falling back to cuDNN SDPA."
+                "fp8_fa_sm120 attention needs SM120/SM121; falling back to cuDNN SDPA."
             )
             return AttentionBackendEnum.TORCH_CUDNN_SDPA
         try:
@@ -581,6 +626,7 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _VMOBAAttentionBackendResolver,
         _SubBlockSparseAttentionBackendResolver,
         _FlashAttention2BackendResolver,
+        _FlashInferFA2BackendResolver,
         _FlashAttentionBackendResolver,
         _FP8FlashAttentionSM120BackendResolver,
     )
@@ -592,7 +638,6 @@ class CudaPlatformBase(Platform):
     device_name: str = "cuda"
     device_type: str = "cuda"
     dispatch_key: str = "CUDA"
-    device_control_env_var: str = "CUDA_VISIBLE_DEVICES"
 
     @classmethod
     def get_local_torch_device(cls) -> torch.device:
@@ -724,7 +769,8 @@ class CudaPlatformBase(Platform):
     def _resolve_default_attn_backend(cls) -> AttentionBackendEnum:
         if cls.is_sm120():
             # On SM12.x, the sgl-kernel FlashAttention wheels may not include
-            # support yet. Default to Torch SDPA for correctness.
+            # support yet. Default to Torch SDPA for correctness;
+            # get_attn_backend_cls_str routes it through cuDNN SDPA first.
             logger.info("Defaulting to Torch SDPA backend on SM12.x")
             return AttentionBackendEnum.TORCH_SDPA
         return AttentionBackendEnum.FA
@@ -810,8 +856,24 @@ class CudaPlatformBase(Platform):
         head_size: int,
         dtype: torch.dtype,
     ) -> str:
+        if selected_backend == AttentionBackendEnum.FLASHINFER_FA2 and dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            raise ValueError("FlashInfer FA2 requires float16 or bfloat16 inputs.")
         if selected_backend is None:
             target_backend = cls._resolve_default_attn_backend()
+            if (
+                target_backend == AttentionBackendEnum.TORCH_SDPA
+                and cls.is_sm120()
+                and dtype in (torch.float16, torch.bfloat16)
+                and "RTX PRO 6000 Blackwell" in cls.get_device_name()
+            ):
+                # cuDNN is faster on the RTX PRO 6000. Keep the Torch SDPA
+                # default on GeForce, where video consistency regresses.
+                # DYNAMIC_CUDNN_SDPA keeps Torch SDPA as the fallback for
+                # causal/GQA calls and for shapes cuDNN has no kernel for.
+                return _DYNAMIC_CUDNN_SDPA_BACKEND_CLS_STR
             if target_backend == AttentionBackendEnum.FA and cls.is_blackwell():
                 # cuDNN SDPA is 1.25-1.5x faster than the FA4 CuTe kernels on
                 # sm_100 for dense diffusion attention; DYNAMIC_CUDNN_SDPA
@@ -854,8 +916,8 @@ class CudaPlatformBase(Platform):
         """Install the quality-gated FLUX.2 / AutoencoderKL / Wan / Qwen-Image /
         MiniMax-H3 VAE fast paths.
 
-        Requests with quality="lossless" or "high" run the fast paths; the
-        "exact" default runs the original module path bit-for-bit. See
+        Requests with quality="lossless" (the default) or "high" run the fast
+        paths; "exact" runs the original module path bit-for-bit. See
         flux2_vae_cuda_opt, wan_vae_cuda_opt and minimax_h3_vae_cuda_opt for
         details.
         """
@@ -944,6 +1006,33 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
         except pynvml.NVMLError_NotSupported:
             return int(torch.cuda.get_device_properties(device_id).total_memory)
+
+    def get_available_gpu_memory_without_context(self, device_id: int = 0) -> float:
+        # NVML reads the driver's count, so asking creates no CUDA context
+        # (about 0.5 GiB per GPU) in this process. Integrated GPUs share host
+        # memory and MIG slices are not the whole GPU; both keep the CUDA query.
+        if not _device_is_integrated(device_id):
+            try:
+                free_bytes = self._get_nvml_free_memory(device_id)
+            except pynvml.NVMLError:
+                free_bytes = None
+            if free_bytes is not None:
+                return free_bytes / (1 << 30)
+        return super().get_available_gpu_memory_without_context(device_id)
+
+    @classmethod
+    @with_nvml_context
+    def _get_nvml_free_memory(cls, device_id: int) -> int | None:
+        # Match by UUID: CUDA and NVML can number devices differently.
+        uuid = torch.cuda.get_device_properties(device_id).uuid
+        handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid}")
+        try:
+            mig_mode = pynvml.nvmlDeviceGetMigMode(handle)[0]
+        except pynvml.NVMLError_NotSupported:
+            mig_mode = None
+        if mig_mode == pynvml.NVML_DEVICE_MIG_ENABLE:
+            return None
+        return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
 
     @classmethod
     @with_nvml_context

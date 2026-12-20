@@ -7,19 +7,19 @@ import unittest
 import jsonschema
 
 from sglang.srt.entrypoints.openai.protocol import (
-    Function,
-    Tool,
     ToolChoice,
     ToolChoiceFuncName,
 )
 from sglang.srt.function_call.utils import (
     _get_tool_schema_defs,
     get_json_schema_constraint,
+    hoist_json_schema_defs,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 
-register_cpu_ci(5, "base-a-test-cpu")
-register_cpu_ci(est_time=6, suite="stage-b-test-cpu-intel")
+register_cpu_ci(2, "base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
 
 class TestJsonSchemaConstraint(unittest.TestCase):
@@ -28,44 +28,38 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def setUp(self):
         """Set up test tools"""
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "location": {
-                                "type": "string",
-                                "description": "Location to get weather for",
-                            },
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                                "description": "Temperature unit",
-                            },
+            function_tool(
+                name="get_weather",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "location": {
+                            "type": "string",
+                            "description": "Location to get weather for",
                         },
-                        "required": ["location"],
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"],
+                            "description": "Temperature unit",
+                        },
                     },
-                ),
+                    "required": ["location"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search for information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query",
-                            },
+            function_tool(
+                name="search",
+                description="Search for information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query",
                         },
-                        "required": ["query"],
                     },
-                ),
+                    "required": ["query"],
+                },
             ),
         ]
 
@@ -109,6 +103,95 @@ class TestJsonSchemaConstraint(unittest.TestCase):
         item_schema = schema["items"]
         self.assertEqual(item_schema["properties"]["name"]["enum"], ["get_weather"])
         self.assertIn("parameters", item_schema["properties"])
+
+    def test_specific_tool_choice_resolves_defs(self):
+        for key in ("$defs", "definitions"):
+            with self.subTest(key=key):
+                self.tools[0].function.parameters = {
+                    "type": "object",
+                    "properties": {"wait": {"$ref": f"#/{key}/WaitFor"}},
+                    "required": ["wait"],
+                    key: {
+                        "WaitFor": {
+                            "type": "object",
+                            "properties": {"delay": {"$ref": f"#/{key}/Delay"}},
+                            "required": ["delay"],
+                        },
+                        "Delay": {"type": "integer", "minimum": 0},
+                    },
+                }
+                # A conflicting definition in an unselected tool must not leak in.
+                self.tools[1].function.parameters[key] = {"Delay": {"type": "string"}}
+                schema = get_json_schema_constraint(
+                    self.tools, ToolChoice(function={"name": "get_weather"})
+                )
+                validator = jsonschema.Draft202012Validator(schema)
+                validator.validate(
+                    [{"name": "get_weather", "parameters": {"wait": {"delay": 1}}}]
+                )
+                with self.assertRaises(jsonschema.ValidationError):
+                    validator.validate(
+                        [{"name": "get_weather", "parameters": {"wait": {"delay": -1}}}]
+                    )
+
+    def test_boolean_parameters_schema(self):
+        """A boolean ``parameters`` schema must yield a constraint, not raise."""
+        tools = [function_tool(name="noop", parameters=True)]
+        for tool_choice in (ToolChoice(function={"name": "noop"}), "required"):
+            with self.subTest(tool_choice=tool_choice):
+                schema = get_json_schema_constraint(tools, tool_choice)
+                jsonschema.Draft202012Validator(schema).validate(
+                    [{"name": "noop", "parameters": {"any": 1}}]
+                )
+
+    def test_required_tool_choice_after_hoisting_nested_defs(self):
+        """Nested definitions no live schema reaches (unused, or referenced only by
+        unused ones) must not conflict across tools once hoisted; reached ones resolve."""
+
+        def unreached_defs(leaf_type):
+            return {
+                "Unused": {"type": leaf_type},
+                "Dormant": {"$ref": "#/$defs/Leaf"},
+                "Leaf": {"type": leaf_type},
+            }
+
+        tools = [
+            function_tool(
+                name="f",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "$ref": "#/$defs/Used",
+                            "$defs": {
+                                "Used": {"type": "integer"},
+                                **unreached_defs("string"),
+                            },
+                        }
+                    },
+                },
+            ),
+            function_tool(
+                name="other",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "y": {
+                            "type": "integer",
+                            "$defs": unreached_defs("integer"),
+                        }
+                    },
+                },
+            ),
+        ]
+        for tool in tools:
+            hoist_json_schema_defs(tool.function.parameters)
+        validator = jsonschema.Draft202012Validator(
+            get_json_schema_constraint(tools, "required")
+        )
+        validator.validate([{"name": "f", "parameters": {"x": 1}}])
+        with self.assertRaises(jsonschema.ValidationError):
+            validator.validate([{"name": "f", "parameters": {"x": "1"}}])
 
     def test_specific_tool_choice_dict_schema(self):
         """Test schema generation for specific tool choice as ToolChoice object"""
@@ -219,31 +302,28 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_tools_with_defs(self):
         """Test schema generation with tools that have $defs"""
         tools_with_defs = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="complex_tool",
-                    description="Tool with complex schema",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "data": {
-                                "type": "object",
-                                "properties": {
-                                    "nested": {"$ref": "#/$defs/NestedType"},
-                                },
-                            },
-                        },
-                        "$defs": {
-                            "NestedType": {
-                                "type": "object",
-                                "properties": {
-                                    "value": {"type": "string"},
-                                },
+            function_tool(
+                name="complex_tool",
+                description="Tool with complex schema",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "data": {
+                            "type": "object",
+                            "properties": {
+                                "nested": {"$ref": "#/$defs/NestedType"},
                             },
                         },
                     },
-                ),
+                    "$defs": {
+                        "NestedType": {
+                            "type": "object",
+                            "properties": {
+                                "value": {"type": "string"},
+                            },
+                        },
+                    },
+                },
             ),
         ]
 
@@ -263,13 +343,10 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_tools_without_parameters(self):
         """Test schema generation with tools that have no parameters"""
         tools_without_params = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="simple_tool",
-                    description="Tool without parameters",
-                    parameters=None,
-                ),
+            function_tool(
+                name="simple_tool",
+                description="Tool without parameters",
+                parameters=None,
             ),
         ]
 
@@ -287,39 +364,33 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_conflicting_defs_raises_valueerror(self):
         """Test that conflicting tool definitions raise ValueError with proper message"""
         tools_with_conflicting_defs = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="tool1",
-                    description="Tool 1",
-                    parameters={
-                        "type": "object",
-                        "properties": {},
-                        "$defs": {
-                            "ConflictingType": {
-                                "type": "object",
-                                "properties": {"value": {"type": "string"}},
-                            },
+            function_tool(
+                name="tool1",
+                description="Tool 1",
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "$defs": {
+                        "ConflictingType": {
+                            "type": "object",
+                            "properties": {"value": {"type": "string"}},
                         },
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="tool2",
-                    description="Tool 2",
-                    parameters={
-                        "type": "object",
-                        "properties": {},
-                        "$defs": {
-                            "ConflictingType": {
-                                "type": "object",
-                                "properties": {"value": {"type": "number"}},
-                            },
+            function_tool(
+                name="tool2",
+                description="Tool 2",
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "$defs": {
+                        "ConflictingType": {
+                            "type": "object",
+                            "properties": {"value": {"type": "number"}},
                         },
                     },
-                ),
+                },
             ),
         ]
 
@@ -335,20 +406,17 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_tools_with_empty_defs(self):
         """Test tools with empty $defs objects"""
         tools_with_empty_defs = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="empty_defs_tool",
-                    description="Tool with empty $defs",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "data": {"type": "string"},
-                        },
-                        "required": ["data"],
-                        "$defs": {},
+            function_tool(
+                name="empty_defs_tool",
+                description="Tool with empty $defs",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "data": {"type": "string"},
                     },
-                ),
+                    "required": ["data"],
+                    "$defs": {},
+                },
             ),
         ]
 
@@ -367,53 +435,47 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_tools_with_identical_defs(self):
         """Test different tools with same $defs names but identical schemas (should not raise exception)"""
         tools_with_identical_defs = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="weather_tool",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "location": {"$ref": "#/$defs/Location"},
-                        },
-                        "required": ["location"],
-                        "$defs": {
-                            "Location": {
-                                "type": "object",
-                                "properties": {
-                                    "lat": {"type": "number"},
-                                    "lon": {"type": "number"},
-                                },
-                                "required": ["lat", "lon"],
+            function_tool(
+                name="weather_tool",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "location": {"$ref": "#/$defs/Location"},
+                    },
+                    "required": ["location"],
+                    "$defs": {
+                        "Location": {
+                            "type": "object",
+                            "properties": {
+                                "lat": {"type": "number"},
+                                "lon": {"type": "number"},
                             },
+                            "required": ["lat", "lon"],
                         },
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="address_tool",
-                    description="Get address information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "address": {"$ref": "#/$defs/Location"},
-                        },
-                        "required": ["address"],
-                        "$defs": {
-                            "Location": {
-                                "type": "object",
-                                "properties": {
-                                    "lat": {"type": "number"},
-                                    "lon": {"type": "number"},
-                                },
-                                "required": ["lat", "lon"],
+            function_tool(
+                name="address_tool",
+                description="Get address information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "address": {"$ref": "#/$defs/Location"},
+                    },
+                    "required": ["address"],
+                    "$defs": {
+                        "Location": {
+                            "type": "object",
+                            "properties": {
+                                "lat": {"type": "number"},
+                                "lon": {"type": "number"},
                             },
+                            "required": ["lat", "lon"],
                         },
                     },
-                ),
+                },
             ),
         ]
 
@@ -443,48 +505,45 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_tools_with_nested_defs(self):
         """Test tools with nested $defs"""
         tools_with_nested_defs = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="complex_tool",
-                    description="Tool with nested $defs",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "user": {"$ref": "#/$defs/User"},
-                            "settings": {"$ref": "#/$defs/Settings"},
+            function_tool(
+                name="complex_tool",
+                description="Tool with nested $defs",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "user": {"$ref": "#/$defs/User"},
+                        "settings": {"$ref": "#/$defs/Settings"},
+                    },
+                    "required": ["user"],
+                    "$defs": {
+                        "User": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "profile": {"$ref": "#/$defs/Profile"},
+                            },
+                            "required": ["id"],
                         },
-                        "required": ["user"],
-                        "$defs": {
-                            "User": {
-                                "type": "object",
-                                "properties": {
-                                    "id": {"type": "string"},
-                                    "profile": {"$ref": "#/$defs/Profile"},
-                                },
-                                "required": ["id"],
+                        "Profile": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "email": {"type": "string", "format": "email"},
                             },
-                            "Profile": {
-                                "type": "object",
-                                "properties": {
-                                    "name": {"type": "string"},
-                                    "email": {"type": "string", "format": "email"},
+                            "required": ["name"],
+                        },
+                        "Settings": {
+                            "type": "object",
+                            "properties": {
+                                "theme": {
+                                    "type": "string",
+                                    "enum": ["light", "dark"],
                                 },
-                                "required": ["name"],
-                            },
-                            "Settings": {
-                                "type": "object",
-                                "properties": {
-                                    "theme": {
-                                        "type": "string",
-                                        "enum": ["light", "dark"],
-                                    },
-                                    "notifications": {"type": "boolean"},
-                                },
+                                "notifications": {"type": "boolean"},
                             },
                         },
                     },
-                ),
+                },
             ),
         ]
 
@@ -506,57 +565,48 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_mixed_tools_with_and_without_defs(self):
         """Test mixed tools with and without $defs"""
         mixed_tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="simple_tool",
-                    description="Simple tool without $defs",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                        },
-                        "required": ["query"],
+            function_tool(
+                name="simple_tool",
+                description="Simple tool without $defs",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
                     },
-                ),
+                    "required": ["query"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="complex_tool",
-                    description="Complex tool with $defs",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "data": {"$ref": "#/$defs/DataType"},
-                        },
-                        "required": ["data"],
-                        "$defs": {
-                            "DataType": {
-                                "type": "object",
-                                "properties": {
-                                    "value": {"type": "string"},
-                                    "metadata": {"type": "object"},
-                                },
-                                "required": ["value"],
+            function_tool(
+                name="complex_tool",
+                description="Complex tool with $defs",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "data": {"$ref": "#/$defs/DataType"},
+                    },
+                    "required": ["data"],
+                    "$defs": {
+                        "DataType": {
+                            "type": "object",
+                            "properties": {
+                                "value": {"type": "string"},
+                                "metadata": {"type": "object"},
                             },
+                            "required": ["value"],
                         },
                     },
-                ),
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="another_simple_tool",
-                    description="Another simple tool",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                        },
-                        "required": ["id"],
+            function_tool(
+                name="another_simple_tool",
+                description="Another simple tool",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
                     },
-                ),
+                    "required": ["id"],
+                },
             ),
         ]
 
@@ -585,27 +635,24 @@ class TestJsonSchemaConstraint(unittest.TestCase):
     def test_tools_with_defs_but_no_refs(self):
         """Test tools with $defs but no $ref usage"""
         tools_with_unused_defs = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="unused_defs_tool",
-                    description="Tool with $defs but no $ref usage",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "data": {"type": "string"},
-                        },
-                        "required": ["data"],
-                        "$defs": {
-                            "UnusedType": {
-                                "type": "object",
-                                "properties": {
-                                    "value": {"type": "string"},
-                                },
+            function_tool(
+                name="unused_defs_tool",
+                description="Tool with $defs but no $ref usage",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "data": {"type": "string"},
+                    },
+                    "required": ["data"],
+                    "$defs": {
+                        "UnusedType": {
+                            "type": "object",
+                            "properties": {
+                                "value": {"type": "string"},
                             },
                         },
                     },
-                ),
+                },
             ),
         ]
 

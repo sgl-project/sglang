@@ -14,7 +14,7 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
 
 # Suppress TRT-LLM CUTLASS trace logs without overriding user configuration.
@@ -28,10 +28,17 @@ if TYPE_CHECKING:
 
 # MXFP4 group/block size (E8M0 scale per 32 fp4 weights).
 _GROUP_SIZE = 32
+# Bound SM90 Humming's temporary weight expansion without a user-facing knob.
+_HUMMING_EXPERT_CHUNK_SIZE = 4
+_W4A16_EXPERT_CHUNK_SIZE = 8
 
 
 def _prepare_mxfp4_weights_inplace(
-    weight: torch.Tensor, scale: torch.Tensor, *, use_humming: bool
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    use_humming: bool,
+    chunk_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     from flashinfer.fused_moe import (
         interleave_moe_scales_for_sm90_mixed_gemm,
@@ -43,13 +50,26 @@ def _prepare_mxfp4_weights_inplace(
             preprocess_moe_weights_for_sm90_mixed_gemm_humming,
         )
 
+    if chunk_size is None:
+        chunk_size = (
+            _HUMMING_EXPERT_CHUNK_SIZE if use_humming else _W4A16_EXPERT_CHUNK_SIZE
+        )
+    if chunk_size <= 0:
+        raise ValueError("MXFP4 preprocess expert chunk size must be positive")
+    if weight.shape[0] == 0:
+        raise ValueError("MXFP4 preprocess requires at least one local expert")
+    if scale.shape[0] != weight.shape[0]:
+        raise ValueError("MXFP4 weight and scale expert counts must match")
+
     # Loader inputs are contiguous; otherwise these make full-size copies.
     weight = weight.view(torch.uint8).contiguous()
     scale = scale.contiguous()
     residuals = []
     # FlashInfer processes weights and clamps Humming ranges per expert; scale
     # folding preserves dim 0. Fresh outputs can safely replace each input chunk.
-    for weight_block, scale_block in zip(weight.split(8), scale.split(8)):
+    for weight_block, scale_block in zip(
+        weight.split(chunk_size), scale.split(chunk_size)
+    ):
         if use_humming:
             weight_out, scale_out, residual = (
                 preprocess_moe_weights_for_sm90_mixed_gemm_humming(
@@ -81,7 +101,13 @@ class Mxfp4FlashinferCutlassMoEMethod:
     def __init__(self, fp8_method, prefix: str):
         if not is_flashinfer_available():
             raise RuntimeError("Mxfp4FlashinferCutlassMoEMethod requires FlashInfer.")
-        self._use_mxfp8_act_scaling = get_platform().is_sm120
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            _worker_device_capability,
+        )
+
+        # The layout follows this worker's GPU; the platform flags describe
+        # device 0, which is not this one under --base-gpu-id.
+        self._use_mxfp8_act_scaling = _worker_device_capability()[0] == 12
         precision = get_exec().moe.flashinfer_mxfp4_moe_precision
         # precision=fp8 is an SM90 knob (Humming W4A8); on SM120 the MXFP8
         # activation path already computes in FP8, so the flag is simply inert
@@ -187,10 +213,15 @@ class Mxfp4FlashinferCutlassMoEMethod:
         precision = (
             "W4A8" if self._use_sm90_humming or self._use_mxfp8_act_scaling else "W4A16"
         )
+        chunk_info = (
+            f", expert_chunk={_HUMMING_EXPERT_CHUNK_SIZE}"
+            if self._use_sm90_humming
+            else ""
+        )
         log_info_on_rank0(
             logger,
             f"Preparing DSv4 MXFP4 experts for FlashInfer {arch} CUTLASS {precision} "
-            f"(layer: {self.prefix})...",
+            f"(layer: {self.prefix}{chunk_info})...",
         )
 
         # FlashInfer consumes the raw bytes of the checkpoint's E8M0 scales.
@@ -233,7 +264,7 @@ class Mxfp4FlashinferCutlassMoEMethod:
                     (w2_residual * 64.0).contiguous(), requires_grad=False
                 )
                 layer.humming_fc2_act_scale = Parameter(
-                    torch.ones((), dtype=torch.float32, device=w13_scale_u8.device),
+                    torch.ones((), dtype=torch.float32, device=w2_scale_u8.device),
                     requires_grad=False,
                 )
             layer.w13_weight = Parameter(w13_il, requires_grad=False)

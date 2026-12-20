@@ -1,8 +1,8 @@
 name: Release Docker Runtime Images
 #
 # Builds and publishes runtime Docker images (production-optimized, ~50% smaller):
-#   - lmsysorg/sglang:v{version}-runtime, lmsysorg/sglang:latest-runtime
-#   - lmsysorg/sglang:v{version}-cu130-runtime, lmsysorg/sglang:latest-cu130-runtime
+#   - lmsysorg/sglang-runtime:v{version}, lmsysorg/sglang-runtime:latest
+#   - lmsysorg/sglang-runtime:v{version}-cu130, lmsysorg/sglang-runtime:latest-cu130
 #
 on:
   push:
@@ -16,7 +16,7 @@ on:
       image_repo:
         description: "Docker Hub repo to push to. Use lmsysorg/sglang-staging for testing."
         required: false
-        default: "lmsysorg/sglang"
+        default: "lmsysorg/sglang-runtime"
 
 jobs:
   resolve-version:
@@ -45,10 +45,13 @@ jobs:
     with:
       docker_target: runtime
       sgl_version: ${{ needs.resolve-version.outputs.version }}
+      # Manual rebuilds must read the pin from the release tag, not the run branch.
+      checkout_ref: refs/tags/v${{ needs.resolve-version.outputs.version }}
+      mega_use_release_pin: true
       use_environment: prod
-      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang' }}
+      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang-runtime' }}
       tag_config: |
         [
-          {"cuda": "cu130", "tags": ["v${{ needs.resolve-version.outputs.version }}-runtime", "latest-runtime", "v${{ needs.resolve-version.outputs.version }}-cu130-runtime", "latest-cu130-runtime"]}
+          {"cuda": "cu130", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest", "v${{ needs.resolve-version.outputs.version }}-cu130", "latest-cu130"]}
         ]
     secrets: inherit
