@@ -94,6 +94,10 @@ def _populate_fp8_layer(
     bias = (torch.randn(n, generator=g) * 0.05).to(torch.bfloat16)
 
     layer.quant_method.cutlass_fp8_supported = cutlass_supported
+    layer.quant_method.use_marlin = False
+    layer.quant_method.use_gfx1250_triton_fp8 = False
+    layer.quant_method.block_quant = False
+    layer.quant_method.per_channel_serialized = False
     layer.weight = torch.nn.Parameter(w_nk.t(), requires_grad=False)
     layer.weight_scale = torch.nn.Parameter(scale.contiguous(), requires_grad=False)
     layer.input_scale = None
@@ -221,12 +225,25 @@ def test_wan_fp8_qkv_large_m_falls_back_to_shared_quant(
         4,
     )
     monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo._FP8_FUSED_QKV_MIN_LOCAL_N",
+        dim,
+    )
+    monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.models.dits.wanvideo.request_allows_lossless",
         lambda: True,
     )
 
     quant_calls = []
     linear_shapes = []
+    fused_q_calls = 0
+    orig_fused_qkv_quantized = block._fused_qkv_quantized
+
+    def spy_fused_qkv_quantized(device):
+        nonlocal fused_q_calls
+        fused_q_calls += 1
+        return orig_fused_qkv_quantized(device)
+
+    monkeypatch.setattr(block, "_fused_qkv_quantized", spy_fused_qkv_quantized)
 
     def fake_per_token_quant(x_2d):
         quant_calls.append(x_2d.shape)
@@ -253,12 +270,50 @@ def test_wan_fp8_qkv_large_m_falls_back_to_shared_quant(
         def is_cuda(self) -> bool:
             return True
 
-    # M = 6 > threshold 4 -> skips packed 1x GEMM and shares 1x quant across 3 GEMMs.
+    # 1. SM100 + local N >= min_n + M > threshold -> skips _fused_qkv_quantized()
+    # completely and shares 1x activation quant across 3 GEMMs.
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo._is_sm100_device",
+        lambda _dev: True,
+    )
     x = torch.randn(1, 6, dim, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
     q, k, v = block._project_qkv(x)
+    assert fused_q_calls == 0
     assert len(quant_calls) == 1
     assert linear_shapes == [(dim, dim)] * 3
     assert q.shape == k.shape == v.shape == (1, 6, dim)
+
+    # 2. Non-SM100 (e.g. Hopper H100/H200) at M > threshold -> keeps 1x fused GEMM.
+    quant_calls.clear()
+    linear_shapes.clear()
+    fused_q_calls = 0
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo._is_sm100_device",
+        lambda _dev: False,
+    )
+    q2, k2, v2 = block._project_qkv(x)
+    assert fused_q_calls == 1
+    assert len(quant_calls) == 0
+    assert linear_shapes == [(dim, 3 * dim)]
+    assert q2.shape == k2.shape == v2.shape == (1, 6, dim)
+
+    # 3. SM100 with narrower / TP-sharded local N < min_n -> keeps 1x fused GEMM.
+    quant_calls.clear()
+    linear_shapes.clear()
+    fused_q_calls = 0
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo._is_sm100_device",
+        lambda _dev: True,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo._FP8_FUSED_QKV_MIN_LOCAL_N",
+        dim * 2,
+    )
+    q3, k3, v3 = block._project_qkv(x)
+    assert fused_q_calls == 1
+    assert len(quant_calls) == 0
+    assert linear_shapes == [(dim, 3 * dim)]
+    assert q3.shape == k3.shape == v3.shape == (1, 6, dim)
 
 
 def test_wan_fp8_qkv_declines_per_tensor_and_static_input_scale(

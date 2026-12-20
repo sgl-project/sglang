@@ -470,11 +470,26 @@ def _wan_temb_table_slices(
     return tuple(part.unsqueeze(2) for part in slices) if framewise else slices
 
 
-# Online per-channel FP8 `sgl_kernel.fp8_scaled_mm` on SM100 regresses on very
-# tall packed [M, 3*N] QKV matrices (e.g. M=75600, N=5120 -> 15360 is 27%
-# slower than 3x [75600, 5120]), whereas sharing 1x activation quantization
-# across the 3 projections is both faster and bit-exact at large M.
+# Online per-channel FP8 `sgl_kernel.fp8_scaled_mm` on SM100 (Blackwell)
+# regresses on tall wide packed [M, 3*N] QKV matrices (measured on B200 at
+# M=75600 / 37800, local N=5120 -> 15360: 27% slower than 3x [75600, 5120]),
+# whereas sharing 1x activation quantization across the 3 projections is faster
+# and bit-exact. Scope the cutoff strictly to SM100 and full-width local N>=5120
+# so Hopper (H100/H200) and TP-sharded projections keep using the 1x fused GEMM.
 _FP8_FUSED_QKV_MAX_TOKENS = 24576
+_FP8_FUSED_QKV_MIN_LOCAL_N = 5120
+
+
+@lru_cache(maxsize=None)
+def _is_sm100_cuda_index(device_index: int) -> bool:
+    return _is_cuda and torch.cuda.get_device_capability(device_index)[0] == 10
+
+
+def _is_sm100_device(device: torch.device) -> bool:
+    if device.type != "cuda" or not _is_cuda:
+        return False
+    idx = 0 if device.index is None else device.index
+    return _is_sm100_cuda_index(idx)
 
 
 class WanTransformerBlock(nn.Module):
@@ -960,6 +975,21 @@ class WanTransformerBlock(nn.Module):
         value, _ = self.to_v(norm_hidden_states)
         return query, key, value
 
+    def _should_skip_fused_fp8_qkv(self, norm_hidden_states: torch.Tensor) -> bool:
+        if self._qkv_fusion_kind != "fp8" or not _is_sm100_device(
+            norm_hidden_states.device
+        ):
+            return False
+        num_tokens = norm_hidden_states.numel() // norm_hidden_states.shape[-1]
+        if num_tokens <= _FP8_FUSED_QKV_MAX_TOKENS:
+            return False
+        weight = getattr(self.to_q, "weight", None)
+        return (
+            weight is not None
+            and weight.ndim == 2
+            and weight.shape[1] >= _FP8_FUSED_QKV_MIN_LOCAL_N
+        )
+
     def _project_qkv(
         self, norm_hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -970,14 +1000,11 @@ class WanTransformerBlock(nn.Module):
             if fused is not None:
                 qkv = apply_unquantized_linear(norm_hidden_states, *fused)
                 return qkv.split(self.to_q.weight.shape[0], dim=-1)
-            fused_q = self._fused_qkv_quantized(norm_hidden_states.device)
-            if fused_q is not None:
-                kind, weight, weight_scale, bias = fused_q
-                if kind == "fp8":
-                    num_tokens = (
-                        norm_hidden_states.numel() // norm_hidden_states.shape[-1]
-                    )
-                    if num_tokens <= _FP8_FUSED_QKV_MAX_TOKENS:
+            if not self._should_skip_fused_fp8_qkv(norm_hidden_states):
+                fused_q = self._fused_qkv_quantized(norm_hidden_states.device)
+                if fused_q is not None:
+                    kind, weight, weight_scale, bias = fused_q
+                    if kind == "fp8":
                         from sglang.srt.layers.quantization.fp8_utils import (
                             apply_fp8_linear,
                         )
@@ -997,32 +1024,32 @@ class WanTransformerBlock(nn.Module):
                             use_per_token_if_dynamic=self.to_q.quant_method.per_channel_serialized,
                         )
                         return qkv.split(self.to_q.weight.shape[1], dim=-1)
-                if kind == "mxfp8":
-                    from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
-                        mxfp8_quantize_swizzled,
-                    )
-                    from sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online import (
-                        mxfp8_scaled_mm,
-                    )
+                    if kind == "mxfp8":
+                        from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+                            mxfp8_quantize_swizzled,
+                        )
+                        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online import (
+                            mxfp8_scaled_mm,
+                        )
 
-                    lead, output_dtype = (
-                        norm_hidden_states.shape[:-1],
-                        norm_hidden_states.dtype,
-                    )
-                    a, a_scale = mxfp8_quantize_swizzled(
-                        norm_hidden_states.reshape(
-                            -1, norm_hidden_states.shape[-1]
-                        ).contiguous()
-                    )
-                    qkv = mxfp8_scaled_mm(
-                        a,
-                        a_scale.view(torch.float8_e8m0fnu),
-                        weight,
-                        weight_scale,
-                        bias=bias,
-                        output_dtype=output_dtype,
-                    ).view(*lead, weight.shape[0])
-                    return qkv.split(self.to_q.weight.shape[0], dim=-1)
+                        lead, output_dtype = (
+                            norm_hidden_states.shape[:-1],
+                            norm_hidden_states.dtype,
+                        )
+                        a, a_scale = mxfp8_quantize_swizzled(
+                            norm_hidden_states.reshape(
+                                -1, norm_hidden_states.shape[-1]
+                            ).contiguous()
+                        )
+                        qkv = mxfp8_scaled_mm(
+                            a,
+                            a_scale.view(torch.float8_e8m0fnu),
+                            weight,
+                            weight_scale,
+                            bias=bias,
+                            output_dtype=output_dtype,
+                        ).view(*lead, weight.shape[0])
+                        return qkv.split(self.to_q.weight.shape[0], dim=-1)
         return self._project_qkv_unfused(norm_hidden_states)
 
     def _fuses_qk_norm_rope(
