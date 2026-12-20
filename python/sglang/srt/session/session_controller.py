@@ -642,7 +642,11 @@ class Session:
 
     def abort_req(self, req: Optional[Req] = None):
         """Release only this request's ownership; preserve the last finished turn."""
-        if req is not None and req is not self._inflight_req:
+        if (
+            req is not None
+            and self._inflight_req is not None
+            and req is not self._inflight_req
+        ):
             return
         if (
             self.eviction_state is not None

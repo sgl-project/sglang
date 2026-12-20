@@ -5,20 +5,11 @@ import pytest
 import torch
 
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
+from sglang.srt.layers.quantization import row_fp8_weights as rfp8
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
-)
-from sglang.srt.layers.quantization.row_fp8_weights import (
-    PrepackedNvFp4Linear,
-    expand_row_scale_weight,
-    expand_row_scale_weights,
-    get_row_fp8_precision,
-    has_learned_mask_embedding,
-    reject_unexpanded_row_fp8_weight,
-    resolve_row_fp8_quantization,
-    should_apply_row_fp8_w8a8_corrections,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -50,16 +41,13 @@ def test_row_fp8_expansion_parity_and_w8a8_corrections():
     s = raw.abs().amax(dim=1) / 448.0
     p = (raw / s[:, None]).to(torch.float8_e4m3fn)
     exp = (p.float() * s[:, None].float()).to(torch.bfloat16)
-    assert torch.equal(expand_row_scale_weight(p, s, name="proj.weight"), exp)
+    assert torch.equal(rfp8.expand_row_scale_weight(p, s, name="proj.weight"), exp)
 
     tb = int(p.view(torch.uint8).view(-1)[1].item()) ^ 0x01
     idx, val = T([1]), T([tb], dtype=torch.uint8)
-    assert torch.equal(
-        expand_row_scale_weight(p, s, w8a8_indices=idx, w8a8_values=val), exp
-    )
-    patched = expand_row_scale_weight(
-        p, s, w8a8_indices=idx, w8a8_values=val, apply_w8a8_corrections=True
-    )
+    kw = dict(w8a8_indices=idx, w8a8_values=val)
+    assert torch.equal(rfp8.expand_row_scale_weight(p, s, **kw), exp)
+    patched = rfp8.expand_row_scale_weight(p, s, **kw, apply_w8a8_corrections=True)
     p2 = p.clone()
     p2.view(torch.uint8).view(-1)[1] = tb
     assert torch.equal(patched, (p2.float() * s[:, None].float()).to(torch.bfloat16))
@@ -72,63 +60,50 @@ def test_row_fp8_expansion_parity_and_w8a8_corrections():
         ("proj.w8a8_indices", idx),
         ("proj.w8a8_values", val),
     ]
-    out = list(expand_row_scale_weights(items, apply_w8a8_corrections=True))
+    out = list(rfp8.expand_row_scale_weights(items, apply_w8a8_corrections=True))
     assert out[0] == ("norm.weight", bf16) and out[1][0] == "proj.weight"
     assert torch.equal(out[1][1], patched)
 
 
 def test_row_fp8_refuses_silent_skip():
     with pytest.raises(ValueError, match="without float8_e4m3fn"):
-        list(expand_row_scale_weights([("proj.row_scale", torch.ones(4))]))
+        list(rfp8.expand_row_scale_weights([("proj.row_scale", torch.ones(4))]))
+    bad = [
+        ("proj.w8a8_indices", T([0])),
+        ("proj.w8a8_values", T([1], dtype=torch.uint8)),
+    ]
     with pytest.raises(ValueError, match="without .row_scale"):
-        list(
-            expand_row_scale_weights(
-                [
-                    ("proj.w8a8_indices", T([0])),
-                    ("proj.w8a8_values", T([1], dtype=torch.uint8)),
-                ]
-            )
-        )
-    sufs = (
-        ".row_scale",
-        ".w8a8_indices",
-        ".w8a8_values",
-        ".packed_weight",
-        ".block_scale",
-        ".input_quant",
-        ".weight_quant",
-    )
-    for suf in sufs:
+        list(rfp8.expand_row_scale_weights(bad))
+    for suf in rfp8._UNEXPANDED_SUFFIXES:
         with pytest.raises(ValueError, match="refusing to silently skip"):
-            reject_unexpanded_row_fp8_weight(f"layers.0.self_attn.q_proj{suf}")
-    reject_unexpanded_row_fp8_weight("model.layers.0.self_attn.rotary_emb.inv_freq")
+            rfp8.reject_unexpanded_row_fp8_weight(f"layers.0.self_attn.q_proj{suf}")
+    rfp8.reject_unexpanded_row_fp8_weight(
+        "model.layers.0.self_attn.rotary_emb.inv_freq"
+    )
 
 
 def test_model_config_auto_detects_ora_precision():
     _cfg = lambda p: NS(
         architectures=["Qwen3_5ForConditionalGeneration"], ora_precision=p
     )
-    assert resolve_row_fp8_quantization(_cfg("fp8"), None) == "fp8"
-    assert resolve_row_fp8_quantization(_cfg("bf16"), None) is None
-    assert should_apply_row_fp8_w8a8_corrections("fp8", "fp8") is True
-    assert should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8") is True
-    assert should_apply_row_fp8_w8a8_corrections("fp8", "mxfp8") is False
-    assert should_apply_row_fp8_w8a8_corrections("fp8", None) is False
-    assert should_apply_row_fp8_w8a8_corrections("nvfp4", "fp8") is False
-    cases = [
+    assert rfp8.resolve_row_fp8_quantization(_cfg("fp8"), None) == "fp8"
+    assert rfp8.resolve_row_fp8_quantization(_cfg("bf16"), None) is None
+    for pr, q, ok in [
+        ("fp8", "fp8", True),
+        ("fp8", "w8a8_fp8", True),
+        ("fp8", "mxfp8", False),
+        ("fp8", None, False),
+        ("nvfp4", "fp8", False),
+    ]:
+        assert rfp8.should_apply_row_fp8_w8a8_corrections(pr, q) is ok
+    for prec, base_q, expl, exp in [
         ("bf16", "modelopt_fp4", False, None),
         ("nvfp4", "modelopt_fp4", False, None),
         ("fp8", "modelopt_fp4", False, "fp8"),
-        (
-            "fp8",
-            None,
-            True,
-            None,
-        ),  # explicit --speculative-draft-model-quantization unquant
+        ("fp8", None, True, None),  # explicit draft unquant opt-out
         ("bf16", "fp8", True, "fp8"),
-    ]
-    for prec, base_q, expl, exp in cases:
-        got = resolve_row_fp8_quantization(
+    ]:
+        got = rfp8.resolve_row_fp8_quantization(
             _cfg(prec), base_q, is_draft_model=True, is_draft_quantization_explicit=expl
         )
         assert got == exp
@@ -159,13 +134,13 @@ def test_modelopt_fp4_mixed_row_fp8_dispatch():
 
 
 def test_prepacked_nvfp4_linear_forward_and_helpers():
-    assert get_row_fp8_precision(NS(ora_precision="NVFP4")) == "nvfp4"
-    assert has_learned_mask_embedding(NS(ora={"mask_embedding": True}))
-    assert not has_learned_mask_embedding(NS(ora={"mask_embedding": False}))
+    assert rfp8.get_row_fp8_precision(NS(ora_precision="NVFP4")) == "nvfp4"
+    assert rfp8.has_learned_mask_embedding(NS(ora={"mask_embedding": True}))
+    assert not rfp8.has_learned_mask_embedding(NS(ora={"mask_embedding": False}))
 
     pw = torch.randint(0, 255, (16, 16), dtype=torch.uint8)
     bs = torch.randint(0, 255, (16, 2), dtype=torch.uint8)
-    layer = PrepackedNvFp4Linear(pw, bs, T([2.0]), T([4.0]))
+    layer = rfp8.PrepackedNvFp4Linear(pw, bs, T([2.0]), T([4.0]))
     assert torch.allclose(layer.alpha, T([0.125]))
 
     cap = {}
@@ -195,7 +170,7 @@ def test_prepacked_nvfp4_linear_forward_and_helpers():
         x_r = torch.randn((16, 128), dtype=torch.bfloat16, device=dev) * 0.5
         gs = T([1.0], device=dev)
         rpw, rbs = fp4_quantize(w_ref, gs, sf_vec_size=16, is_sf_swizzled_layout=True)
-        y_fp4, _ = PrepackedNvFp4Linear(rpw, rbs, gs, gs).to(dev)(x_r)
+        y_fp4, _ = rfp8.PrepackedNvFp4Linear(rpw, rbs, gs, gs).to(dev)(x_r)
         y_ref = torch.nn.functional.linear(x_r.float(), w_ref.float())
         cos = torch.nn.functional.cosine_similarity(
             y_fp4.float().flatten(), y_ref.flatten(), dim=0
@@ -258,6 +233,8 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
         selector=sel,
         _selector_sampling_enabled=True,
         _lilicorr_sampling_enabled=False,
+        _target_only_sampling_verify_available=True,
+        _needs_sampled_proposal_rows=False,
         _acceptance_estimator=None,
         _verify_planner=None,
     )
@@ -269,34 +246,35 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
     assert skip(w, NS(reqs=[r1], sampling_info=g)) is True
     assert skip(w, NS(reqs=[r1, r2], sampling_info=g)) is False
     assert skip(w, NS(reqs=[], sampling_info=g)) is False
-    m = "sglang.srt.speculative.dflash_worker_v2"
+    spec_p = "sglang.srt.speculative.dflash_worker_v2.get_spec"
     d_sp = NS(
         speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=1.0
     )
     r_sp = NS(
         speculative_accept_threshold_single=0.1, speculative_accept_threshold_acc=1.0
     )
-    for avail in (True, False):
-        with (
-            patch(f"{m}.is_dflash_sampling_verify_available", return_value=avail),
-            patch(f"{m}.get_spec", return_value=d_sp),
-        ):
-            assert skip(w, NS(reqs=[r1], sampling_info=s)) is avail
-    with (
-        patch(f"{m}.is_dflash_sampling_verify_available", return_value=True),
-        patch(f"{m}.get_spec", return_value=r_sp),
-    ):
+    with patch(spec_p, return_value=d_sp):
+        assert skip(w, NS(reqs=[r1], sampling_info=s)) is True
+    with patch(spec_p, return_value=r_sp):
         assert skip(w, NS(reqs=[r1], sampling_info=s)) is False
     # Remaining-token check short-circuits before reading speculative thresholds.
-    with patch(f"{m}.get_spec", side_effect=AssertionError("must not read spec")):
+    with patch(spec_p, side_effect=AssertionError("must not read spec")):
         assert skip(w, NS(reqs=[r2], sampling_info=s)) is False
+    # Sampled selector without target-only sampling verify rejects BEFORE iterating reqs.
+    w_no = NS(
+        **{
+            **vars(w),
+            "_target_only_sampling_verify_available": False,
+            "_needs_sampled_proposal_rows": True,
+        }
+    )
+    assert skip(w_no, NS(reqs=[NS()], sampling_info=s)) is False
     # Greedy-only backend (plain DFlash, no selector) keeps 1-token skip under relaxed thresholds.
-    w_plain = NS(**{**vars(w), "selector": None})
-    with (
-        patch(f"{m}.is_dflash_sampling_verify_available", return_value=False),
-        patch(f"{m}.get_spec", return_value=r_sp),
-    ):
-        assert skip(w_plain, NS(reqs=[r1], sampling_info=s)) is True
+    w_pl = NS(
+        **{**vars(w), "selector": None, "_target_only_sampling_verify_available": False}
+    )
+    with patch(spec_p, side_effect=AssertionError("must not read spec")):
+        assert skip(w_pl, NS(reqs=[r1], sampling_info=s)) is True
 
 
 def _make_dflash2_cfg(**extra):
@@ -343,7 +321,10 @@ def test_dflash2_load_weights_ora_nvfp4_and_mask_embedding():
             (f"{p}.weight_quant", T([4.0])),
         ]
 
-    with published_topology():
+    with (
+        published_topology(),
+        patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+    ):
         model = DFlash2DraftModel(draft_cfg, quant_config=None)
         assert model.mask_embedding is not None and tuple(
             model.mask_embedding.shape
@@ -366,17 +347,13 @@ def test_dflash2_load_weights_ora_nvfp4_and_mask_embedding():
     assert torch.equal(model.mask_embedding, mask_vec)
     ref_fc = (fc_fp8.float() * fc_s[:, None].float()).to(torch.bfloat16).float()
     assert torch.allclose(model.fc.weight.float(), ref_fc)
-    assert isinstance(model.layers[0].mlp.gate_up_proj, PrepackedNvFp4Linear)
-    assert isinstance(model.layers[0].mlp.down_proj, PrepackedNvFp4Linear)
+    assert isinstance(model.layers[0].mlp.gate_up_proj, rfp8.PrepackedNvFp4Linear)
+    assert isinstance(model.layers[0].mlp.down_proj, rfp8.PrepackedNvFp4Linear)
 
 
 def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     from safetensors.torch import save_file
 
-    from sglang.srt.layers.quantization.row_fp8_weights import (
-        read_safetensors_tensor_names,
-        row_fp8_safetensors_weights_iterator,
-    )
     from sglang.srt.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
     from sglang.srt.runtime_context import get_parallel
 
@@ -392,10 +369,9 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     }
     save_file(d0, s0)
     save_file(d1, s1)
-    assert read_safetensors_tensor_names([s0, s1]) == set(d0) | set(d1)
-    stopped = []
+    assert rfp8.read_safetensors_tensor_names([s0, s1]) == set(d0) | set(d1)
+    stopped, _it = [], rfp8.row_fp8_safetensors_weights_iterator
     pf = NS(stop=lambda: stopped.append(True))
-    _it = row_fp8_safetensors_weights_iterator
     out = dict(
         _it(
             [s0, s1],
@@ -405,17 +381,15 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
         )
     )
     assert stopped == [True] and set(out) == {"p0.weight", "p1.weight"}
-    exp0 = expand_row_scale_weight(
+    exp0 = rfp8.expand_row_scale_weight(
         p, s, w8a8_indices=ci, w8a8_values=cv, apply_w8a8_corrections=True
     )
-    exp1 = expand_row_scale_weight(p, s)
+    exp1 = rfp8.expand_row_scale_weight(p, s)
     assert not torch.equal(exp0, exp1)
     assert torch.equal(out["p0.weight"], exp0) and torch.equal(out["p1.weight"], exp1)
-    w8_ok = should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8")
+    w8 = rfp8.should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8")
     assert torch.equal(
-        dict(_it([s0, s1], apply_w8a8_corrections=w8_ok, disable_mmap=True))[
-            "p0.weight"
-        ],
+        dict(_it([s0, s1], apply_w8a8_corrections=w8, disable_mmap=True))["p0.weight"],
         exp0,
     )
     assert torch.equal(
@@ -434,7 +408,7 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
         ("p0.w8a8_values", cv),
     ]
     exp = dict(
-        expand_row_scale_weights(
+        rfp8.expand_row_scale_weights(
             st, apply_w8a8_corrections=True, known_tensor_names=[n for n, _ in st]
         )
     )
@@ -446,9 +420,24 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
         ("p0.w8a8_values", cv),
     ]
     assert torch.equal(
-        dict(expand_row_scale_weights(sp, apply_w8a8_corrections=False))["p0.weight"],
+        dict(rfp8.expand_row_scale_weights(sp, apply_w8a8_corrections=False))[
+            "p0.weight"
+        ],
         exp1,
     )
+    with pytest.raises(ValueError, match="without .row_scale"):
+        list(
+            rfp8.expand_row_scale_weights(
+                [("p0.w8a8_indices", ci), ("p0.weight", p)],
+                apply_w8a8_corrections=False,
+            )
+        )
+    pt = list(
+        rfp8.expand_row_scale_weights(
+            [("plain.weight", p)], apply_w8a8_corrections=False
+        )
+    )
+    assert pt[0][0] == "plain.weight" and pt[0][1] is p
 
     tcfg = NS(
         model_type="qwen3_5_text",
@@ -481,6 +470,7 @@ def test_dflash2_bf16_draft_keeps_tp_fc_split_when_fc_is_unquantized():
         published_topology(tp_size=2, ranks={"world_rank": 1}),
         envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
         patch("sglang.srt.models.dflash._is_cuda", False),
+        patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
     ):
         model = DFlash2DraftModel(_make_dflash2_cfg(), quant_config=fp4)
         assert model._fc_is_quantized is False and model.fc_tp_columns == (16, 32)

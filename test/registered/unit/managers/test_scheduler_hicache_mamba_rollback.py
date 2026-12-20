@@ -137,6 +137,9 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 if order is not None:
                     self[:] = list(order)
 
+            def tracked_items(self):
+                return None
+
         sched = Scheduler.__new__(Scheduler)
         sched.running_batch = SimpleNamespace(
             is_empty=lambda: True,

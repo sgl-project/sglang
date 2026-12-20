@@ -235,6 +235,10 @@ def test_session_abort_identity_guard_and_match_tree_bypass():
     assert sess._inflight is True and sess._inflight_req is req_a
     sess.abort_req(req_a)
     assert sess._inflight is False and sess.eviction_state.failed is False
+    # Direct _inflight=True without _inflight_req still clears on abort_req(req).
+    sess._inflight = True
+    sess.abort_req(req_a)
+    assert sess._inflight is False
 
     empty = object()
     fail = MagicMock(side_effect=AssertionError("must not match tree"))

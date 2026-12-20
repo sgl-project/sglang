@@ -798,11 +798,12 @@ class DefaultModelLoader(BaseModelLoader):
             if source.model_config is not None
             else None
         )
-        apply_w8a8 = should_apply_row_fp8_w8a8_corrections(
-            row_fp8_precision,
-            source.model_config.quantization
-            if source.model_config is not None
-            else None,
+        apply_w8a8 = (
+            should_apply_row_fp8_w8a8_corrections(
+                row_fp8_precision, source.model_config.quantization
+            )
+            if row_fp8_precision == "fp8" and source.model_config is not None
+            else False
         )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:

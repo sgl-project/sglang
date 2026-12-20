@@ -2068,9 +2068,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         return hidden_states, aux_hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        if self._ora_precision in ("fp8", "nvfp4"):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
@@ -2176,9 +2177,10 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        if self._ora_precision in ("fp8", "nvfp4"):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
@@ -2545,9 +2547,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        if self._ora_precision in ("fp8", "nvfp4"):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [
@@ -2766,9 +2769,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        if self._ora_precision in ("fp8", "nvfp4"):
+        if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
             weights = expand_row_scale_weights(
-                weights, apply_w8a8_corrections=self._apply_row_fp8_w8a8
+                weights,
+                apply_w8a8_corrections=bool(vars(self).get("_apply_row_fp8_w8a8")),
             )
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
         stacked_params_mapping = [

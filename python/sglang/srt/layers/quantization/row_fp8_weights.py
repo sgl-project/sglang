@@ -379,17 +379,17 @@ def expand_row_scale_weights(
             if emitted is not None:
                 yield emitted
 
+    for prefix in sorted(seen_corr_prefixes - expanded_prefixes):
+        if prefix not in pending or "row_scale" not in pending[prefix]:
+            raise ValueError(
+                f"Found w8a8 correction tensors without .row_scale for {prefix!r}"
+            )
     for prefix in list(pending):
         emitted = _emit_row_fp8_projection(
             prefix, pending.pop(prefix), apply_w8a8_corrections=apply_w8a8_corrections
         )
         if emitted is not None:
-            expanded_prefixes.add(prefix)
             yield emitted
-    for prefix in sorted(seen_corr_prefixes - expanded_prefixes):
-        raise ValueError(
-            f"Found w8a8 correction tensors without .row_scale for {prefix!r}"
-        )
 
 
 class PrepackedNvFp4Linear(nn.Module):
