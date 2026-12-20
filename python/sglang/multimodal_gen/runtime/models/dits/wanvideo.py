@@ -53,6 +53,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     pack_rows_into_one_buffer,
     rows_of_one_buffer,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import (
+    ColumnParallelLinearWithLoRA,
+)
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -1484,13 +1487,14 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         """Every block's cross-attention (K, V) of ``context``, the embedding of ``source``.
 
         The denoising stage hands the same prompt tensor to every step of a loop, so the
-        K/V are projected once per (model, prompt tensor) and kept in the request's
+        K/V are projected once per (model, prompt tensor, LoRA scale) and kept in the request's
         DENOISING_LOOP_STATE, which the stage drops when the loop ends; the module holds
         none of them. Holding the tensor keeps its id from being reused while cached.
-        Off when the projections could differ step to step (LoRA wrappers, offloaded
-        weights) or would be captured.
+        The adapter set is fixed for a denoising loop, but its runtime scale may
+        change between steps. Never reuse projections across those changes.
         """
         req = get_forward_context().forward_batch
+        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
         if (
             req is None
             or not isinstance(source, torch.Tensor)
@@ -1500,17 +1504,16 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or not self._plain_blocks()
             or not all(
                 type(block.attn2) is WanT2VCrossAttention
-                and type(block.attn2.to_k) is ColumnParallelLinear
-                and type(block.attn2.to_v) is ColumnParallelLinear
+                and type(block.attn2.to_k) in projections
+                and type(block.attn2.to_v) in projections
                 for block in self.blocks
             )
         ):
             return None
-        # (id(model), id(prompt tensor)) -> (that tensor, every block's K/V)
         cached = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
             _TEXT_KV_STATE, {}
         )
-        key = (id(self), id(source))
+        key = (id(self), id(source), req.runtime_lora_scale)
         entry = cached.pop(key, None)
         if (
             entry is not None
