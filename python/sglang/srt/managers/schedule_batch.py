@@ -89,10 +89,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.model_executor.encoder_swa_replay import (
-    resets_swa_window,
-    validate_replay_inputs,
-)
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
@@ -982,9 +979,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
 
-        if get_exec().features.enable_encoder_swa_bounded_replay:
-            validate_replay_inputs(reqs)
-            self.encoder_swa_reset = [resets_swa_window(r) for r in reqs]
+        if (resets := prefill_replay_resets(reqs)) is not None:
+            self.encoder_swa_reset = resets
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
