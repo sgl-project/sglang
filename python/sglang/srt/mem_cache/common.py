@@ -375,7 +375,9 @@ def backup_kv_cache(
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
-    strategy = decode_retraction_strategy(token_to_kv_pool_allocator, backend)
+    strategy = decode_retraction_strategy(
+        allocator=token_to_kv_pool_allocator, backend=backend
+    )
     if strategy == "abort":
         return False
     if strategy == "rebootstrap":

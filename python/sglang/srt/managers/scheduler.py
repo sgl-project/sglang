@@ -6030,13 +6030,15 @@ class Scheduler(
         """Update the running decoding batch in place; None skips decode this step."""
         update = self._try_update_running_batch(batch)
         if isinstance(update, DecodePressure):
-            return self._resolve_decode_pressure(update, result_processed=False)
+            return self._resolve_decode_pressure(
+                pressure=update, result_processed=False
+            )
         return update
 
     def _try_update_running_batch(
         self, batch: ScheduleBatch
     ) -> ScheduleBatch | DecodePressure | None:
-        """Prepare once, defer (None), or stop before committing to retraction."""
+        # Defer with None or return pressure before selecting any victims.
         initial_bs = batch.batch_size()
 
         finishing_reqs = self._reqs_finishing_inflight(batch)
@@ -6057,9 +6059,11 @@ class Scheduler(
 
         forced = TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         if kv_full or forced:
-            return DecodePressure(batch, initial_bs, kv_full, forced)
+            return DecodePressure(
+                batch=batch, initial_bs=initial_bs, kv_full=kv_full, forced=forced
+            )
 
-        return self._finish_running_batch(batch, initial_bs)
+        return self._finish_running_batch(batch=batch, initial_bs=initial_bs)
 
     def _resolve_decode_pressure(
         self, pressure: DecodePressure, *, result_processed: bool
@@ -6084,7 +6088,10 @@ class Scheduler(
         # retract_decode takes its first victim unconditionally for a multi-row
         # batch. Recheck before entering it, even if the first check failed.
         return self._finish_running_batch(
-            batch, pressure.initial_bs, kv_full=kv_full, forced=pressure.forced
+            batch=batch,
+            initial_bs=pressure.initial_bs,
+            kv_full=kv_full,
+            forced=pressure.forced,
         )
 
     def _finish_running_batch(

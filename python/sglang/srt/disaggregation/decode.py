@@ -4247,7 +4247,7 @@ class SchedulerDisaggregationDecodeMixin:
 
     def _process_previous_decode_step(self: Scheduler) -> None:
         step = self.inflight_steps.popleft()
-        with _decode_span("process_result", step.batch.forward_iter):
+        with _decode_span(name="process_result", step=step.batch.forward_iter):
             self.process_batch_result(step.batch, step.result)
 
     @torch.no_grad()
@@ -4276,7 +4276,7 @@ class SchedulerDisaggregationDecodeMixin:
                 self._process_previous_decode_step()
 
             # Get the next batch to run
-            with _decode_span("select_batch", self.forward_ct + 1):
+            with _decode_span(name="select_batch", step=self.forward_ct + 1):
                 plan = self.get_next_disagg_decode_batch_to_run(
                     running_batch=self.running_batch, overlap=True
                 )
@@ -4297,14 +4297,14 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Launch the current batch
             if batch:
-                with _decode_span("forward", self.forward_ct + 1):
+                with _decode_span(name="forward", step=self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward,
                 # unless batch selection retracted a request onto retracted_queue.
                 if prealloc_now:
                     self._preallocate_new_requests()
-                with _decode_span("queue_result", batch.forward_iter):
+                with _decode_span(name="queue_result", step=batch.forward_iter):
                     self._apply_war_barrier()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
@@ -4342,7 +4342,10 @@ class SchedulerDisaggregationDecodeMixin:
     def get_next_disagg_decode_batch_to_run(
         self: Scheduler, running_batch: ScheduleBatch, *, overlap: bool = False
     ) -> NextBatchPlan:
-        """Only the overlap loop has a previous result to settle during selection."""
+        """Merge prebuilt requests and select the next decode batch.
+
+        Only the overlap loop can settle a pending result during selection.
+        """
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4379,13 +4382,15 @@ class SchedulerDisaggregationDecodeMixin:
                 if overlap and self.inflight_steps:
                     backend = get_disagg().disaggregation_decode_retraction_backup
                     strategy = decode_retraction_strategy(
-                        self.token_to_kv_pool_allocator, backend
+                        allocator=self.token_to_kv_pool_allocator, backend=backend
                     )
                     if strategy == "snapshot":
                         assert len(self.inflight_steps) == 1
                         self._process_previous_decode_step()
                         processed = True
-                ret = self._resolve_decode_pressure(ret, result_processed=processed)
+                ret = self._resolve_decode_pressure(
+                    pressure=ret, result_processed=processed
+                )
             if ret is not None and ret.is_empty():
                 ret = None
 
