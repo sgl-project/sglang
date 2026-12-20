@@ -14,7 +14,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillOutcome,
+)
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
 from sglang.srt.mem_cache.prefill_match import take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -101,10 +104,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             should_defer=Mock(return_value=(trigger == "should_defer")),
             batch_is_full_after_rejection=Mock(return_value=True),
             add_one_req=Mock(
-                return_value=(
-                    AddReqResult.NO_TOKEN
-                    if trigger == "no_token"
-                    else AddReqResult.CONTINUE
+                return_value=PrefillOutcome(
+                    admitted=False, verdict=AddReqResult.NO_TOKEN
                 )
             ),
         )
@@ -251,7 +252,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
         def admit_last(req, **kwargs):
             self.adder.can_run_list.append(req)
-            return AddReqResult.NO_TOKEN
+            return PrefillOutcome(admitted=True, verdict=AddReqResult.NO_TOKEN)
 
         # Stop at the handoff to batch construction.
         class Admitted(Exception):
@@ -288,7 +289,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 def reject(req, **kwargs):
                     self.assertFalse(req.kv.holds_mamba)
                     self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)
-                    return AddReqResult.NO_TOKEN
+                    return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
 
                 self.adder.add_one_req.side_effect = reject
                 sched.get_new_batch_prefill(sched.running_batch)
@@ -303,7 +304,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
         def replace_record(req, **kwargs):
             req.kv = replacement
-            return AddReqResult.NO_TOKEN
+            return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
 
         self.adder.memory_budget.has_state_slots = True
         self.adder.add_one_req.side_effect = replace_record

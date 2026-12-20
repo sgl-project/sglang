@@ -485,7 +485,7 @@ class SchedulerDllmMixin:
                 req,
                 has_chunked_req=True,
                 truncation_align_size=self.truncation_align_size,
-            )
+            ).verdict
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:

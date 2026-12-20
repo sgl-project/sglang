@@ -25,6 +25,7 @@ from sglang.srt.managers.scheduler_components.invariant_checker import (
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -205,7 +206,7 @@ class TestRunningReqsHooks(CustomTestCase):
                 return True
 
             def add_one_req(self, req, **_):
-                return AddReqResult.NO_TOKEN
+                return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
 
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = True

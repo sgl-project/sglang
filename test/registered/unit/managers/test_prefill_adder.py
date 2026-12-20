@@ -89,7 +89,7 @@ def _add_req(adder, req, *, has_chunked_req=False, truncation_align_size=None):
         req,
         has_chunked_req=has_chunked_req,
         truncation_align_size=truncation_align_size,
-    )
+    ).verdict
 
 
 class TestPrefillAdder(CustomTestCase):
@@ -846,9 +846,12 @@ class TestPrefillAdder(CustomTestCase):
                     req = self._create_delayer_req(
                         prompt, rid=f"req{i}", max_new_tokens=16
                     )
-                    result = _add_req(adder, req)
+                    outcome = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertTrue(outcome.admitted)
                     self.assertEqual(len(adder.can_run_list), i + 1)
-                    self.assertEqual(result, verdict)
+                    self.assertEqual(outcome.verdict, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
     def test_a_later_admitted_request_is_in_the_next_projection(self):
@@ -1324,8 +1327,11 @@ class TestPrefillAdder(CustomTestCase):
             with self.subTest(label=label):
                 adder, req = self._build_hicache_restore_admission(**options)
 
-                result = _add_req(adder, req)
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
 
+                self.assertTrue(outcome.admitted)
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(req.prefix_len, req.host_loaded_length)
                 prompt = len(req.full_untruncated_fill_ids)
@@ -1340,7 +1346,7 @@ class TestPrefillAdder(CustomTestCase):
                     expected = AddReqResult.OTHER
                 else:
                     expected = AddReqResult.CONTINUE
-                self.assertIs(result, expected)
+                self.assertIs(outcome.verdict, expected)
 
     def test_swa_partial_host_restore_fails_loudly_before_request_commit(self):
         adder, req = self._build_hicache_restore_admission(
@@ -1626,8 +1632,11 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 req = self.create_shared_req("transient")
                 req.full_untruncated_fill_ids = list(range(capacity // 2))
-                result = _add_req(adder, req)
-                self.assertIs(result, expected)
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertFalse(outcome.admitted)
+                self.assertIs(outcome.verdict, expected)
                 self.assertEqual(adder.can_run_list, [])
                 self.assertIsNone(adder.new_chunked_req)
 

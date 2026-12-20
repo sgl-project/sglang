@@ -16,6 +16,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -87,7 +88,7 @@ class _Adder(PrefillAdder):
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         self._admit(req)
-        return AddReqResult.CONTINUE
+        return PrefillOutcome(admitted=True, verdict=AddReqResult.CONTINUE)
 
 
 class _BatchBuilt(Exception):

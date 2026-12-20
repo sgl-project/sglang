@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import math
 
+import msgspec
+
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
@@ -151,6 +153,13 @@ class AddReqResult(Enum):
     # No memory comes back for a request no chunk of which fits now
     # (`PrefillBudget.unschedulable`): it is aborted, not queued.
     UNSCHEDULABLE = auto()
+
+
+class PrefillOutcome(msgspec.Struct, frozen=True, kw_only=True):
+    """A request can be admitted even when its verdict stops the scan."""
+
+    admitted: bool
+    verdict: AddReqResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -1305,12 +1314,12 @@ class PrefillAdder:
     @capacity_decision
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
-    ):
+    ) -> PrefillOutcome:
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
-            return AddReqResult.OTHER
+            return PrefillOutcome(admitted=False, verdict=AddReqResult.OTHER)
 
         if self.chunked_req_waits:
-            return AddReqResult.NO_TOKEN
+            return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
 
         max_new = self._swa_new_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)
@@ -1320,7 +1329,7 @@ class PrefillAdder:
                 and self.tree_cache.buffer_pipeline is not None
             ):
                 self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
-            return AddReqResult.NO_TOKEN
+            return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
@@ -1337,7 +1346,7 @@ class PrefillAdder:
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
-                return admission
+                return PrefillOutcome(admitted=False, verdict=admission)
 
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
@@ -1349,10 +1358,10 @@ class PrefillAdder:
                     waiting_queue_len=self.waiting_queue_len,
                 )
             ):
-                return AddReqResult.OTHER
+                return PrefillOutcome(admitted=False, verdict=AddReqResult.OTHER)
 
             if not self.memory_budget.prepare_state_slots(state_slots):
-                return AddReqResult.NO_TOKEN
+                return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
@@ -1365,7 +1374,7 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
-                    return AddReqResult.OTHER
+                    return PrefillOutcome(admitted=False, verdict=AddReqResult.OTHER)
 
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
@@ -1407,7 +1416,9 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
-                        return AddReqResult.NO_TOKEN
+                        return PrefillOutcome(
+                            admitted=False, verdict=AddReqResult.NO_TOKEN
+                        )
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
@@ -1418,7 +1429,7 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
-                    return AddReqResult.OTHER
+                    return PrefillOutcome(admitted=False, verdict=AddReqResult.OTHER)
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
                 if 0 < req.host_loaded_length < promised_host_hit:
@@ -1465,7 +1476,7 @@ class PrefillAdder:
                         has_chunked_req=has_chunked_req,
                     )
                     if isinstance(admission, AddReqResult):
-                        return admission
+                        return PrefillOutcome(admitted=False, verdict=admission)
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
@@ -1482,12 +1493,11 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
-                    return AddReqResult.OTHER
+                    return PrefillOutcome(admitted=False, verdict=AddReqResult.OTHER)
 
             self._commit_prefill_admission(req, admission, state_slots)
 
-        # This verdict controls the next candidate, not the committed request.
-        return self.budget_state()
+        return PrefillOutcome(admitted=True, verdict=self.budget_state())
 
     def _prefill_charge(self, req: Req) -> tuple[int, int]:
         """The total tokens and state slots `add_one_req` prices ``req`` at."""
