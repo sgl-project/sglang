@@ -1730,6 +1730,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.input_embeds = None
         self.replace_embeds = None
         self.replace_positions = None
+        self.engram_history = None
 
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None
