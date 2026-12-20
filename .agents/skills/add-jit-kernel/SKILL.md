@@ -615,8 +615,11 @@ Use `register_cuda_ci` for this CUDA example.
 
 Choose a runner that exercises the implementation. Check both `PER_COMMIT_SUITES`
 in `test/run_suite.py` and the matrix in `.github/workflows/pr-test-jit-kernel.yml`.
-PR unit tests use `stage="base-b-kernel-unit"` with `1-gpu-small` (SM120),
-`1-gpu-large` (H100) or `4-gpu-b200` (SM100). The example below targets H100.
+PR unit tests use `stage="base-b-kernel-unit"` with `1-gpu-small` (SM120) by
+default. Add `1-gpu-large` (H100) only when the kernel has an SM90-specific path
+(wgmma, warp-specialized TMA, FA3, DeepGEMM or FlashMLA SM90 kernels, a
+Hopper-only branch) or the test needs more than 32 GB, and `4-gpu-b200` (SM100)
+for Blackwell-specific paths. The H100 pool is the most contended per-PR runner.
 
 For nightly coverage use `stage="nightly"` with the appropriate runner.
 Scheduled runs set `SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1` in `_pr-test-stage.yml`,
@@ -627,7 +630,9 @@ Registration pattern (module level, **literal** `est_time`, `stage`, and `runner
 ```python
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# Optional H100 registration for tests that cover SM90-specific code paths
+# register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 # Optional B200/SM100 registration for tests that cover Blackwell-specific code paths
 # register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # Optional second registration: same file also runs nightly, same form,
@@ -635,7 +640,7 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-l
 # register_cuda_ci(est_time=120, stage="nightly", runner_config="1-gpu-large")
 ```
 
-CI generates the suite name as `{stage}-test-{runner_config}`, so `stage="base-b-kernel-unit", runner_config="1-gpu-large"` becomes the `base-b-kernel-unit-test-1-gpu-large` suite you pass to `run_suite.py` below — don't put the `-test-` infix in `register_cuda_ci`. Nightly uses the same shape with `stage="nightly"`; the single-string `suite=` form is left only for `stress` and non-CUDA pools.
+CI generates the suite name as `{stage}-test-{runner_config}`, so `stage="base-b-kernel-unit", runner_config="1-gpu-small"` becomes the `base-b-kernel-unit-test-1-gpu-small` suite you pass to `run_suite.py` below — don't put the `-test-` infix in `register_cuda_ci`. Nightly uses the same shape with `stage="nightly"`; the single-string `suite=` form is left only for `stress` and non-CUDA pools.
 
 Keep `est_time`, `stage`, `runner_config`, and `suite` as literal values. `run_suite.py` collects them from the file AST, so computed values and helper wrappers can break CI discovery.
 
@@ -644,6 +649,8 @@ For a temporary `disabled=` registration include an issue and `until YYYY-MM-DD`
 **Run like CI** (from repo root):
 
 ```bash
+(cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-unit-test-1-gpu-small)
+# For H100/SM90-specific coverage:
 (cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-unit-test-1-gpu-large)
 # For B200/SM100-specific coverage:
 (cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-unit-test-4-gpu-b200)
@@ -677,7 +684,7 @@ import torch
 from sglang.kernels.ops.elementwise.scale import scale
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
