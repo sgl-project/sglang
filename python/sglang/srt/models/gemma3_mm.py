@@ -172,6 +172,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
             config=config.vision_config,
             quant_config=quant_config,
             prefix=add_prefix("vision_tower", prefix),
+            one_image_per_call=True,
         )
 
         self.multi_modal_projector = Gemma3MultiModalProjector(config)

@@ -1588,6 +1588,18 @@ class TestGraniteThinkingDetector(CustomTestCase):
         self.assertEqual(reasoning, "")
         self.assertEqual(normal, "truncated")
 
+    def test_reopened_continuation_truncated_stays_reasoning_non_stream(self):
+        detector = BaseReasoningFormatDetector(
+            "<think>",
+            "</think>",
+            continue_final_message=True,
+            previous_content="<think>a</think>b<think>c",
+        )
+        self.assertTrue(detector.in_reasoning)
+        res = detector.detect_and_parse("still thinking")
+        self.assertEqual(res.reasoning_text, "still thinking")
+        self.assertEqual(res.normal_text, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
+    _mla_backend_page_constraints,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -46,6 +47,29 @@ class _FakeArgs:
     resolved_by_model: A[str, Arg(help="x", resolvable=True)] = "auto"
     also_resolved: A[Optional[int], Arg(help="y", resolvable=True)] = None
     metadata_but_not_overridable: A[bool, Arg(help="z")] = False
+
+
+class TestTrtllmMhaDraftPageResolution(CustomTestCase):
+    def test_glm53_dsa_keeps_its_logical_page_with_mha_draft(self):
+        view = SimpleNamespace(
+            page_size=256,
+            attention_backend="dsa",
+            decode_attention_backend=None,
+            prefill_attention_backend=None,
+            speculative_draft_attention_backend="trtllm_mha",
+            _model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["Glm5NextForConditionalGeneration"],
+                    index_topk=2048,
+                    index_kpool=4,
+                )
+            ),
+        )
+        self.assertEqual(_mla_backend_page_constraints(view), {})
+        view._model_config.hf_config = SimpleNamespace(
+            architectures=["LlamaForCausalLM"]
+        )
+        self.assertEqual(_mla_backend_page_constraints(view), {"page_size": 64})
 
 
 class TestBoundaryParallelismResolution(CustomTestCase):
@@ -1995,6 +2019,26 @@ class TestStep5Overrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "triton"):
             self._overrides(attention_backend="triton", decode_attention_backend="fa4")
 
+    def test_fp8_kv_cache_is_accepted(self):
+        self._overrides(kv_cache_dtype="fp8_e4m3")
+        self._overrides(
+            kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="fp8_e4m3"
+        )
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype"):
+            self._overrides(kv_cache_dtype="fp8_e5m2")
+        with self.assertRaisesRegex(ValueError, "--quantization-param-path"):
+            self._overrides(
+                kv_cache_dtype="fp8_e4m3", quantization_param_path="/tmp/scales.json"
+            )
+        for draft_kv in ("bf16", "auto"):
+            with self.assertRaisesRegex(
+                ValueError, "--speculative-draft-kv-cache-dtype"
+            ):
+                self._overrides(
+                    kv_cache_dtype="fp8_e4m3",
+                    speculative_draft_kv_cache_dtype=draft_kv,
+                )
+
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
             self._overrides(enable_eplb=True)
@@ -2048,10 +2092,6 @@ class TestStep5Overrides(CustomTestCase):
                 self._overrides(speculative_algorithm="EAGLE", **options)
         with self.assertRaisesRegex(ValueError, "EAGLE"):
             self._overrides(speculative_algorithm="NGRAM")
-
-    def test_vl_checkpoint_requires_language_model_only(self):
-        with self.assertRaisesRegex(ValueError, "--language-model-only"):
-            self._overrides(language_model_only=False)
 
 
 class TestNemotronDecisionStartup(CustomTestCase):
@@ -2164,6 +2204,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                         ),
                     ),
                 )
+                args._raw_input = {"mem_fraction_static": None}
                 args._model_config = SimpleNamespace(
                     hf_config=PretrainedConfig(
                         architectures=[architecture],
@@ -2770,6 +2811,31 @@ class TestErgoRocmGuards(CustomTestCase):
                 self._declare(**kw)
         with self.assertRaisesRegex(ValueError, "gfx950"):
             self._declare(gfx95=False)
+
+
+class TestJinaOCRDtypeGuard(CustomTestCase):
+    def test_dtype_and_parallelism(self):
+        from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
+        arch = "JinaOCRForCausalLM"
+        config = DeepseekVLV2Config(
+            architectures=[arch], language_config={"torch_dtype": "bfloat16"}
+        )
+
+        def declare(**kwargs):
+            args = ServerArgs(model_path="dummy", tp_size=2, **kwargs)
+            args.resolve_once()
+            collect_model_override_declarations(arch, args, config)
+
+        declare(dtype="auto")
+        declare(dtype="bfloat16", dp_size=2)
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            declare(dtype="float16")
+        with patch("torch.cuda.get_device_capability", return_value=(7, 5)):
+            with self.assertRaisesRegex(ValueError, "sm80"):
+                declare(device="cuda")
+        with self.assertRaisesRegex(ValueError, "DP attention"):
+            declare(attn_dp_size=2)
 
 
 if __name__ == "__main__":

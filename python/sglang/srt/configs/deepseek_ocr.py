@@ -240,6 +240,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         mask_prompt: bool = True,
         ignore_id: int = -100,
         ocr2_mode: bool = False,
+        max_crops: int = MAX_CROPS,
         **kwargs,
     ):
 
@@ -262,6 +263,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self.mask_prompt = mask_prompt
         self.ignore_id = ignore_id
         self.ocr2_mode = ocr2_mode
+        self.max_crops = max_crops
 
         super().__init__(
             tokenizer,
@@ -469,7 +471,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             else:
                 if cropping:
                     images_crop_raw, crop_ratio = dynamic_preprocess(
-                        image, image_size=self.image_size
+                        image, max_num=self.max_crops, image_size=self.image_size
                     )
                 else:
                     crop_ratio = [1, 1]
