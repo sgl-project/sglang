@@ -404,7 +404,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                         f"got {bias!r} for token {token_id}."
                     )
         if self.sampling_seed is not None:
-            if not isinstance(self.sampling_seed, int):
+            if isinstance(self.sampling_seed, bool) or not isinstance(
+                self.sampling_seed, int
+            ):
                 raise ValueError(
                     "sampling_seed must be an integer, got "
                     f"{type(self.sampling_seed).__name__}."

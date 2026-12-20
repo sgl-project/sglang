@@ -463,6 +463,15 @@ class TestSamplingParamsVerify(CustomTestCase):
         with self.assertRaises(ValueError):
             self._make(sampling_seed="100").verify(self.VOCAB_SIZE)
 
+    def test_boolean_sampling_seed_raises(self):
+        # bool subclasses int, but the scheduler decodes an optional integer.
+        for seed in (True, False):
+            with (
+                self.subTest(seed=seed),
+                self.assertRaisesRegex(ValueError, "sampling_seed must be an integer"),
+            ):
+                self._make(sampling_seed=seed).verify(self.VOCAB_SIZE)
+
     def test_multiple_grammars_raises(self):
         """Reject structural_tag combined with any other grammar constraint.
 
