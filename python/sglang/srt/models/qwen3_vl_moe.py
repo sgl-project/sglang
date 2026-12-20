@@ -172,20 +172,14 @@ def load_fused_expert_weights(
     params_dict: dict,
     loaded_weight: torch.Tensor,
     shard_id: str,
-    num_experts: int,
 ):
-    param = params_dict[name]
-    weight_loader = param.weight_loader
-    # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-    for expert_id in range(num_experts):
-        curr_expert_weight = loaded_weight[expert_id]
-        weight_loader(
-            param,
-            curr_expert_weight,
-            name,
-            shard_id,
-            expert_id,
-        )
+    """Load a checkpoint tensor that stacks every expert on its leading dim."""
+    FusedMoE.load_stacked_expert_weights(
+        param=params_dict[name],
+        loaded_weight=loaded_weight,
+        weight_name=name,
+        shard_id=shard_id,
+    )
     return True
 
 
@@ -242,8 +236,6 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
         ]
-
-        num_experts = self.config.num_experts
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
@@ -317,14 +309,12 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         else:
                             load_fused_expert_weights(
@@ -332,7 +322,6 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Skip loading extra parameters for GPTQ/modelopt models.
