@@ -20,7 +20,8 @@ from sglang.srt.layers.quantization.dequantization import (
     dequantize_fp8,
     dequantize_nvfp4,
 )
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8_weights import register_fp8_linear_weights
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
@@ -515,12 +516,11 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
                 # Create FP8 weight parameters on meta device to avoid device memory overhead during weight loading, as the resulting model uses MXFP4 using less device memory.
                 # The weight loader handles progressive FP8 weight materialization on device.
                 with torch.device("meta"):
-                    Fp8LinearMethod.create_fp8_weight_(
+                    register_fp8_linear_weights(
                         layer=layer,
                         block_quant=block_quant,
                         quant_config=self.dequantization_config,
                         use_mxfp8=False,
-                        output_size_per_partition=output_size_per_partition,
                         input_size_per_partition=input_size_per_partition,
                         output_partition_sizes=output_partition_sizes,
                         weight_loader=fp8_to_mxfp4_weight_loader,

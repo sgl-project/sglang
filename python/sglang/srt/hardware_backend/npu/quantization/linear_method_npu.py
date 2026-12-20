@@ -7,6 +7,7 @@ from torch.nn.parameter import Parameter
 
 from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.layers.quantization.fp8_weights import register_fp8_linear_weights
 from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
 
 if TYPE_CHECKING:
@@ -354,14 +355,11 @@ class NPUSerializedMXFP8LinearMethod(NPUMXFP8LinearMethod):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
-        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
-
-        Fp8LinearMethod.create_fp8_weight_(
+        register_fp8_linear_weights(
             layer,
             block_quant=True,
             quant_config=self.quant_config,
             use_mxfp8=True,
-            output_size_per_partition=sum(output_partition_sizes),
             input_size_per_partition=input_size_per_partition,
             output_partition_sizes=output_partition_sizes,
             input_size=input_size,
