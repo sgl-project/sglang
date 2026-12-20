@@ -322,6 +322,83 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
             torch.all(attn._fused_qkv_gate_weight[:, qkv_out:].float() == 3.0).item()
         )
 
+    def test_w4a8_prequantized_tuple_and_fusion_guards(self):
+        """W4A8 linears accept pre-quantized MXFP8 activation tuples and fuse
+        prologues/QKV while excluding ND QKV+gate weight concat."""
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_npu,
+        )
+        from sglang.srt.models.muse_glimmer import (
+            _can_fuse_npu_mxfp8_qkv,
+            _is_npu_mxfp8_linear,
+            _is_npu_w8a8_mxfp8_linear,
+        )
+
+        w8_lin = SimpleNamespace(quant_method=lm_npu.NPUMXFP8LinearMethod(None))
+        w4_lin = SimpleNamespace(quant_method=lm_npu.NPUMXFP4W4A8LinearMethod(None))
+        w4_off = SimpleNamespace(
+            quant_method=lm_npu.NPUMXFP4W4A8OfflineLinearMethod(None)
+        )
+
+        with mock.patch("sglang.srt.models.muse_glimmer._is_npu", True):
+            self.assertTrue(_is_npu_mxfp8_linear(w8_lin))
+            self.assertTrue(_is_npu_mxfp8_linear(w4_lin))
+            self.assertTrue(_is_npu_mxfp8_linear(w4_off))
+            self.assertTrue(_is_npu_w8a8_mxfp8_linear(w8_lin))
+            self.assertFalse(_is_npu_w8a8_mxfp8_linear(w4_lin))
+            self.assertFalse(_is_npu_w8a8_mxfp8_linear(w4_off))
+
+            class Mxfp4W4A8Config:
+                ignored_layers = []
+
+            self.assertTrue(
+                _can_fuse_npu_mxfp8_qkv(Mxfp4W4A8Config(), "model.layers.0.self_attn")
+            )
+
+            class Mxfp4W4A8ConfigHet:
+                ignored_layers = ["model.layers.0.self_attn.k_proj"]
+
+            Mxfp4W4A8ConfigHet.__name__ = "Mxfp4W4A8Config"
+            self.assertFalse(
+                _can_fuse_npu_mxfp8_qkv(
+                    Mxfp4W4A8ConfigHet(), "model.layers.0.self_attn"
+                )
+            )
+
+        captured_mm = {}
+
+        def _fake_qmm(qx, w, ws, **kwargs):
+            captured_mm["qx_shape"] = tuple(qx.shape)
+            captured_mm["ps_shape"] = tuple(kwargs["pertoken_scale"].shape)
+            return torch.zeros((qx.shape[0], 32), dtype=torch.bfloat16)
+
+        qx = torch.zeros((2, 3, 128), dtype=torch.float8_e4m3fn)
+        scale_2d = torch.full((6, 4), 127, dtype=torch.uint8)
+        with (
+            mock.patch.object(
+                lm_npu, "_get_float8_e8m0fnu_dtype", return_value=torch.uint8
+            ),
+            mock.patch.object(
+                lm_npu, "_get_float4_e2m1fn_x2_dtype", return_value=296
+            ),
+            mock.patch.object(
+                lm_npu.npu_quant_ops,
+                "dynamic_mx_quant",
+                side_effect=AssertionError("must not re-quantize tuple input"),
+            ),
+            mock.patch.object(
+                lm_npu.npu_matmul_ops, "quant_matmul", side_effect=_fake_qmm
+            ),
+        ):
+            out = lm_npu.npu_w4a8_mxfp4_linear(
+                (qx, scale_2d),
+                torch.zeros((64, 32), dtype=torch.uint8),
+                torch.zeros((2, 32, 2), dtype=torch.uint8),
+            )
+        self.assertEqual(tuple(out.shape), (2, 3, 32))
+        self.assertEqual(captured_mm["qx_shape"], (6, 128))
+        self.assertEqual(captured_mm["ps_shape"], (6, 2, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

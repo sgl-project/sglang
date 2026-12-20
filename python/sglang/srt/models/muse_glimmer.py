@@ -161,7 +161,23 @@ def _vendor_weight_name(name: str) -> str:
     return _VENDOR_TO_SGLANG.apply_list([name])[0]
 
 
+_NPU_MXFP8_ACT_LINEAR_METHODS = (
+    "NPUMXFP8LinearMethod",
+    "NPUMXFP4W4A8LinearMethod",
+    "NPUMXFP4W4A8OfflineLinearMethod",
+)
+
+
 def _is_npu_mxfp8_linear(linear: Optional[nn.Module]) -> bool:
+    """Return True if linear consumes pre-quantized MXFP8 (A8) activations."""
+    if not _is_npu or linear is None or hasattr(linear, "base_layer"):
+        return False
+    qm = getattr(linear, "quant_method", None)
+    return qm is not None and qm.__class__.__name__ in _NPU_MXFP8_ACT_LINEAR_METHODS
+
+
+def _is_npu_w8a8_mxfp8_linear(linear: Optional[nn.Module]) -> bool:
+    """Return True strictly for W8A8 MXFP8 linears supporting ND weight concat."""
     if not _is_npu or linear is None or hasattr(linear, "base_layer"):
         return False
     qm = getattr(linear, "quant_method", None)
@@ -263,8 +279,15 @@ class MuseGlimmerMLP(nn.Module):
 def _can_fuse_npu_mxfp8_qkv(
     quant_config: Optional[QuantizationConfig], prefix: str
 ) -> bool:
-    """Return True when Q, K, V, and qkv_proj share one homogeneous NPU MXFP8 decision."""
-    if not (_is_npu and getattr(quant_config, "use_mxfp8", False)):
+    """Return True when Q, K, V, and qkv_proj share one homogeneous NPU MXFP decision."""
+    is_mxfp_cfg = bool(
+        quant_config is not None
+        and (
+            getattr(quant_config, "use_mxfp8", False)
+            or quant_config.__class__.__name__ == "Mxfp4W4A8Config"
+        )
+    )
+    if not (_is_npu and is_mxfp_cfg):
         return False
     ignored = getattr(quant_config, "ignored_layers", None)
     if not ignored:
@@ -464,8 +487,8 @@ class MuseGlimmerAttention(nn.Module):
             and self.use_output_gate
             and not self.unfused_qkv
             and self.q_size % 64 == 0
-            and _is_npu_mxfp8_linear(self.qkv_proj)
-            and _is_npu_mxfp8_linear(self.output_gate_proj)
+            and _is_npu_w8a8_mxfp8_linear(self.qkv_proj)
+            and _is_npu_w8a8_mxfp8_linear(self.output_gate_proj)
             and not getattr(self.qkv_proj, "gather_output", False)
             and not getattr(self.output_gate_proj, "gather_output", False)
             and not hasattr(self.qkv_proj, "base_layer")

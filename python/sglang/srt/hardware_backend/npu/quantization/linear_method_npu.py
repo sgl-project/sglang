@@ -673,7 +673,7 @@ class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
 
 
 def npu_w4a8_mxfp4_linear(
-    x: torch.Tensor,
+    x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
@@ -681,25 +681,41 @@ def npu_w4a8_mxfp4_linear(
     """Execute W4A8 with a prepared packed-FP4 weight and paired UE8M0 scales.
 
     Online and offline callers prepare the FRACTAL_NZ transposed weight and
-    transposed scales in their own post-load paths. This function only quantizes
-    activations to MXFP8 and runs the matmul; it does not quantize or repack weights.
+    transposed scales in their own post-load paths. Accepts either a BF16/FP16
+    activation tensor or a pre-quantized ``(qx_fp8, dynamic_scale_e8m0)`` tuple
+    produced by fused norm/SwiGLU/sigmoid-mul MXFP8 prologues.
     """
     e8m0_dtype = _get_float8_e8m0fnu_dtype()
     fp4_dtype = _get_float4_e2m1fn_x2_dtype()
 
-    original_dtype = x.dtype
-    if original_dtype not in (torch.float16, torch.bfloat16):
-        x = x.to(torch.bfloat16)
+    if isinstance(x, tuple):
+        quantized_x, dynamic_scale = x
+        input_shape = quantized_x.shape
+        if quantized_x.ndim != 2:
+            quantized_x = quantized_x.reshape(-1, quantized_x.shape[-1])
+        if dynamic_scale.dtype == torch.uint8:
+            dynamic_scale = dynamic_scale.view(e8m0_dtype)
+        if not (dynamic_scale.ndim == 3 and dynamic_scale.is_contiguous()):
+            dynamic_scale = dynamic_scale.reshape(
+                quantized_x.shape[0],
+                quantized_x.shape[1] // (2 * MXFP4_BLOCK_SIZE),
+                2,
+            ).contiguous()
         original_dtype = torch.bfloat16
+    else:
+        original_dtype = x.dtype
+        if original_dtype not in (torch.float16, torch.bfloat16):
+            x = x.to(torch.bfloat16)
+            original_dtype = torch.bfloat16
 
-    # Flatten to 2D [tokens, hidden] for npu_dynamic_mx_quant.
-    input_shape = x.shape
-    x_2d = x.reshape(-1, x.shape[-1])
+        # Flatten to 2D [tokens, hidden] for npu_dynamic_mx_quant.
+        input_shape = x.shape
+        x_2d = x.reshape(-1, x.shape[-1])
 
-    # Dynamic MXFP8 activation quantisation (A8 — FP8, not FP4).
-    quantized_x, dynamic_scale = npu_quant_ops.dynamic_mx_quant(
-        x_2d, dst_type=torch.float8_e4m3fn
-    )
+        # Dynamic MXFP8 activation quantisation (A8 — FP8, not FP4).
+        quantized_x, dynamic_scale = npu_quant_ops.dynamic_mx_quant(
+            x_2d, dst_type=torch.float8_e4m3fn
+        )
 
     # A8W4 requires BF16 bias with shape [1, out_features].
     quant_bias = _prepare_mxfp4_w4a8_bias(bias)
