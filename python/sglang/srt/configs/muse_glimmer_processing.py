@@ -20,6 +20,7 @@ from typing import Optional
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image as PILImage
 from transformers import AutoTokenizer
 from transformers.image_processing_backends import TorchvisionBackend
@@ -244,7 +245,10 @@ class MuseGlimmerVideoProcessor:
         pool_factor = (
             math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
         )
-        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
+        if (
+            video_compression_ratio < 1
+            or pool_factor * pool_factor != video_compression_ratio
+        ):
             raise ValueError(
                 "`video_compression_ratio` must be a positive perfect square "
                 f"(e.g. 1, 4, 16), got {video_compression_ratio}."
@@ -283,7 +287,9 @@ class MuseGlimmerVideoProcessor:
         n = int(total_frames * sampling_fps / src_fps)
         n = min(max(pt, n), max_frames, total_frames)
         n = max(pt, (n // pt) * pt)
-        indices = torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
+        indices = (
+            torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
+        )
         timestamps = [float(i) / src_fps for i in indices]
         return indices, timestamps
 
@@ -348,27 +354,49 @@ class MuseGlimmerVideoProcessor:
                 chunk_frames = 32
                 resized_h = resized_w = 0
 
-            pil_frames = []
+            frame_chunks: list[torch.Tensor] = []
             for start_idx in range(0, len(indices), chunk_frames):
-                chunk = video.get_frames_at(indices[start_idx : start_idx + chunk_frames])
+                chunk = video.get_frames_at(
+                    indices[start_idx : start_idx + chunk_frames]
+                )
                 if isinstance(chunk, torch.Tensor):
-                    chunk = chunk.cpu().numpy()
-                for f in chunk:
-                    img = PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
-                    if already_resized:
-                        img = img.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
-                    pil_frames.append(img)
+                    t = chunk.to(device="cpu", dtype=torch.float32)
+                else:
+                    t = torch.from_numpy(np.asarray(chunk)).to(torch.float32)
+                # Normalize to [N, 3, H, W]
+                if t.ndim == 4 and t.shape[-1] in (1, 3, 4):
+                    t = t.permute(0, 3, 1, 2)
+                if t.shape[1] == 1:
+                    t = t.expand(-1, 3, -1, -1)
+                elif t.shape[1] == 4:
+                    t = t[:, :3]
+                if already_resized and (
+                    t.shape[-2] != resized_h or t.shape[-1] != resized_w
+                ):
+                    t = F.interpolate(
+                        t,
+                        size=(resized_h, resized_w),
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=True,
+                    ).clamp_(0.0, 255.0)
+                frame_chunks.append(t)
+            tensor = torch.cat(frame_chunks, dim=0) if frame_chunks else torch.empty(0)
         elif isinstance(video, (np.ndarray, torch.Tensor)):
-            arr = video.cpu().numpy() if isinstance(video, torch.Tensor) else video
-            if arr.ndim == 4 and arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
-                arr = np.transpose(arr, (0, 2, 3, 1))
-            pil_frames = [
-                PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
-                for f in arr
-            ]
+            if isinstance(video, torch.Tensor):
+                t = video.to(device="cpu", dtype=torch.float32)
+            else:
+                t = torch.from_numpy(np.asarray(video)).to(torch.float32)
+            if t.ndim == 4 and t.shape[-1] in (1, 3, 4) and t.shape[1] not in (1, 3, 4):
+                t = t.permute(0, 3, 1, 2)
+            if t.shape[1] == 1:
+                t = t.expand(-1, 3, -1, -1)
+            elif t.shape[1] == 4:
+                t = t[:, :3]
+            tensor = t
             frame_timestamps = [
                 float(i) / (sampling_fps if sampling_fps > 0 else 2.0)
-                for i in range(len(pil_frames))
+                for i in range(tensor.shape[0])
             ]
         else:
             pil_frames = [
@@ -377,22 +405,28 @@ class MuseGlimmerVideoProcessor:
                 else PILImage.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB")
                 for f in video
             ]
+            if not pil_frames:
+                raise ValueError("Video must contain at least one frame.")
+            frames_np = np.stack(
+                [np.asarray(f, dtype=np.uint8) for f in pil_frames], axis=0
+            )
+            tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).to(torch.float32)
             frame_timestamps = [
                 float(i) / (sampling_fps if sampling_fps > 0 else 2.0)
-                for i in range(len(pil_frames))
+                for i in range(tensor.shape[0])
             ]
 
-        if not pil_frames:
+        if tensor.numel() == 0:
             raise ValueError("Video must contain at least one frame.")
 
         # Pad to a multiple of temporal_patch_size by repeating the final frame.
-        rem = len(pil_frames) % pt
+        rem = tensor.shape[0] % pt
         if rem != 0:
             pad = pt - rem
-            pil_frames.extend([pil_frames[-1]] * pad)
+            tensor = torch.cat([tensor, tensor[-1:].expand(pad, -1, -1, -1)], dim=0)
             frame_timestamps.extend([frame_timestamps[-1]] * pad)
 
-        width, height = pil_frames[0].size
+        height, width = int(tensor.shape[-2]), int(tensor.shape[-1])
         if self.do_resize and not already_resized:
             resized_h, resized_w = get_aspect_ratio_preserving_size(
                 height=height,
@@ -400,22 +434,37 @@ class MuseGlimmerVideoProcessor:
                 patch_size=self.patch_size * self.merge_size * pool_factor,
                 max_tokens=max_tokens,
             )
-            pil_frames = [
-                f.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
-                for f in pil_frames
-            ]
+            if resized_h != height or resized_w != width:
+                tensor = F.interpolate(
+                    tensor,
+                    size=(resized_h, resized_w),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                ).clamp_(0.0, 255.0)
         else:
             resized_h, resized_w = height, width
 
-        # Convert to [T, C, H, W], rescale, normalize, and round to bf16 parity.
-        frames_np = np.stack([np.asarray(f, dtype=np.uint8) for f in pil_frames], axis=0)
-        tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).to(torch.float32)
-        if self.do_rescale:
+        # Rescale and normalize in a single pass, then round to bf16 parity.
+        if self.do_rescale and self.do_normalize:
+            inv_scale = (
+                255.0
+                if math.isclose(self.rescale_factor, 1.0 / 255.0, rel_tol=1e-7)
+                else (1.0 / self.rescale_factor)
+            )
+            mean = torch.tensor(
+                [m * inv_scale for m in self.image_mean], dtype=torch.float32
+            ).view(1, 3, 1, 1)
+            std = torch.tensor(
+                [s * inv_scale for s in self.image_std], dtype=torch.float32
+            ).view(1, 3, 1, 1)
+            tensor = (tensor - mean) / std
+        elif self.do_rescale:
             if math.isclose(self.rescale_factor, 1.0 / 255.0, rel_tol=1e-7):
                 tensor = tensor / 255.0
             else:
                 tensor = tensor * self.rescale_factor
-        if self.do_normalize:
+        elif self.do_normalize:
             mean = torch.tensor(self.image_mean, dtype=torch.float32).view(1, 3, 1, 1)
             std = torch.tensor(self.image_std, dtype=torch.float32).view(1, 3, 1, 1)
             tensor = (tensor - mean) / std

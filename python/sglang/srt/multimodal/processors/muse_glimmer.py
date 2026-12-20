@@ -47,6 +47,7 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
             getattr(vision_cfg, "video_compression_ratio", 1)
         )
 
+        self._ts_token_cache: dict[str, list[int]] = {}
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=_processor.image_token,
             image_token_id=self.image_token_id,
@@ -91,7 +92,9 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
                 )
             )
             num_groups = int(video_grid_thw[0, 0].item())
-            tokens_per_group = int(video_grid_thw[0, 1:].prod().item()) // video_merge_length
+            tokens_per_group = (
+                int(video_grid_thw[0, 1:].prod().item()) // video_merge_length
+            )
             video_items.append(
                 MultimodalDataItem(
                     modality=Modality.VIDEO,
@@ -103,7 +106,9 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
 
         prompt_ids = base_output.input_ids
         if prompt_ids is None:
-            prompt_ids = tokenizer.encode(base_output.input_text, add_special_tokens=False)
+            prompt_ids = tokenizer.encode(
+                base_output.input_text, add_special_tokens=False
+            )
         elif isinstance(prompt_ids, torch.Tensor):
             prompt_ids = prompt_ids.tolist()
 
@@ -126,7 +131,11 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
                 input_ids.append(self.vid_start_token_id)
                 for g in range(num_groups):
                     ts_text = f"Time: {float(group_ts[g]):.1f}s"
-                    input_ids.extend(tokenizer.encode(ts_text, add_special_tokens=False))
+                    ts_ids = self._ts_token_cache.get(ts_text)
+                    if ts_ids is None:
+                        ts_ids = tokenizer.encode(ts_text, add_special_tokens=False)
+                        self._ts_token_cache[ts_text] = ts_ids
+                    input_ids.extend(ts_ids)
                     start = len(input_ids)
                     input_ids.extend([self.video_token_id] * tokens_per_group)
                     group_offsets.append((start, start + tokens_per_group - 1))
