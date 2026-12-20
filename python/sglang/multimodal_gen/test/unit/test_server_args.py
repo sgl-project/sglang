@@ -569,6 +569,10 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                 return_value=80,
             ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                return_value=80,
+            ),
         ):
             args, unknown_args = parser.parse_known_args(argv)
             server_args = ServerArgs.from_cli_args(args, unknown_args)
@@ -1012,6 +1016,10 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                     ),
                     patch(
                         "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+                        return_value=80,
+                    ),
+                    patch(
+                        "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
                         return_value=80,
                     ),
                 ):
@@ -1634,6 +1642,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                 side_effect=get_available_gpu_memory,
             ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                side_effect=get_available_gpu_memory,
+            ),
         ):
             return ServerArgs.from_dict({"model_path": "/fake", **(kwargs or {})})
 
@@ -1662,6 +1674,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+                return_value=memory_gb,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
                 return_value=memory_gb,
             ),
         ):
@@ -2576,13 +2592,17 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         def sizer_call(pipeline_config, **kwargs):
             sizer = Mock(return_value=None)
-            self._from_dict_with_pipeline_config(
-                pipeline_config,
-                memory_gb=288,
-                available_memory_gb=280,
-                checkpoint_sizes=sizer,
-                kwargs={"performance_mode": "auto", **kwargs},
-            )
+            # Sizing does not depend on which attention kernels this host has.
+            with patch(
+                "sglang.multimodal_gen.runtime.layers.attention.selector.get_attn_backend"
+            ):
+                self._from_dict_with_pipeline_config(
+                    pipeline_config,
+                    memory_gb=288,
+                    available_memory_gb=280,
+                    checkpoint_sizes=sizer,
+                    kwargs={"performance_mode": "auto", **kwargs},
+                )
             return sizer.call_args.kwargs
 
         h3 = "MiniMaxAI/MiniMax-H3"
@@ -4258,6 +4278,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+                return_value=80,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
                 return_value=80,
             ),
         ):
