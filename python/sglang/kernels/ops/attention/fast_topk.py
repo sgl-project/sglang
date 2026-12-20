@@ -15,6 +15,10 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _FAST_TOPK_SUPPORTED_K = (512, 2048)
+_MULTI_CTA_MAX_BATCH = 16
+_MULTI_CTA_MIN_COLS = 8192
+_MULTI_CTA_CHUNKS = 16
+_MULTI_CTA_MAX_CAND = 4096
 
 
 @cache_once
@@ -31,7 +35,10 @@ def _jit_fast_topk_module(topk: int) -> Module:
         "fast_topk",
         *args,
         cuda_files=["elementwise/fast_topk.cuh"],
-        cuda_wrappers=[("fast_topk", f"FastTopKKernel<{args}>::run")],
+        cuda_wrappers=[
+            ("fast_topk", f"FastTopKKernel<{args}>::run"),
+            ("fast_topk_multi", f"FastTopKKernel<{args}>::run_multi"),
+        ],
     )
 
 
@@ -61,9 +68,27 @@ def fast_topk(
     -------
     CUDA int32 tensor [B, topk]
     """
-    batch = score.shape[0]
+    batch, cols = score.shape
     indices = score.new_empty((batch, topk), dtype=torch.int32)
 
     module = _jit_fast_topk_module(topk)
-    module.fast_topk(score, row_starts, indices, lengths)
+    if 1 <= batch <= _MULTI_CTA_MAX_BATCH and cols >= _MULTI_CTA_MIN_COLS:
+        partial_hist = score.new_empty(
+            (batch, _MULTI_CTA_CHUNKS, 256), dtype=torch.int32
+        )
+        cand_idx = score.new_empty((batch, _MULTI_CTA_MAX_CAND), dtype=torch.int32)
+        cand_hist = score.new_empty((batch, _MULTI_CTA_CHUNKS, 256), dtype=torch.int32)
+        row_meta = score.new_empty((batch, 2), dtype=torch.int32)
+        module.fast_topk_multi(
+            score,
+            row_starts,
+            indices,
+            lengths,
+            partial_hist,
+            cand_idx,
+            cand_hist,
+            row_meta,
+        )
+    else:
+        module.fast_topk(score, row_starts, indices, lengths)
     return indices
