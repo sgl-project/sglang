@@ -1682,6 +1682,8 @@ class Envs:
     SGLANG_EPLB_COV_CROSS_NODE_COST = EnvInt(0)
     # Load-time dispersion probe mode when --init-expert-location=covariance: relu, topk, or local.
     SGLANG_EPLB_COV_INIT_MODE = EnvStr("relu")
+    # Include extend/prefill steps in covariance recording and rebalancing (auto-enabled for TP=EP, DP=1).
+    SGLANG_EPLB_COV_INCLUDE_PREFILL = EnvBool(False)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
 

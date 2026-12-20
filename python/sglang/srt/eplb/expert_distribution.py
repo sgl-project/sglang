@@ -52,6 +52,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.runtime_context import get_device as get_device_namespace
 from sglang.srt.runtime_context import (
     get_exec,
+    get_parallel,
     get_platform,
     get_schedule,
     logs_expert_balancedness_to_server_log,
@@ -250,7 +251,17 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._prefill_only = (
             covariance and get_exec().moe.moe_a2a_backend == "deepep_v2"
         )
-        self._decode_only = covariance and not self._prefill_only
+        include_prefill = (
+            covariance
+            and not self._prefill_only
+            and (
+                envs.SGLANG_EPLB_COV_INCLUDE_PREFILL.get()
+                or get_parallel().attn_dp_size == 1
+            )
+        )
+        self._decode_only = (
+            covariance and not self._prefill_only and not include_prefill
+        )
         self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)

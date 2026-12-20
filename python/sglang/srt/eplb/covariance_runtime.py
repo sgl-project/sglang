@@ -425,11 +425,11 @@ class CovarianceRuntime:
         elif not (
             model_config.hf_config.model_type == "deepseek_v41"
             and moe.moe_a2a_backend in ("megamoe", "deepep")
-            and parallel.tp_size == parallel.attn_dp_size
+            and parallel.attn_dp_size in (1, parallel.tp_size)
         ):
             raise ValueError(
                 "Cov-EPLB requires DeepEP v2 prefill or DeepSeek V4.1 "
-                "with MegaMoE or DeepEP and TP=DP"
+                "with MegaMoE or DeepEP and DP=1 or TP=DP"
             )
         if not (
             moe.eplb_rebalance_num_iterations > 0
@@ -461,6 +461,9 @@ class CovarianceRuntime:
             parallel.nnodes < 1 or parallel.tp_size % parallel.nnodes
         ):
             raise ValueError("Cross-node costs require equally sized nodes")
+        include_prefill = not prefill and (
+            envs.SGLANG_EPLB_COV_INCLUDE_PREFILL.get() or parallel.attn_dp_size == 1
+        )
         return cls(
             moe.eplb_rebalance_num_iterations,
             0 if moe.eplb_algorithm == "covariance_token" else block_m,
@@ -473,6 +476,7 @@ class CovarianceRuntime:
             cross_node_cost=cross_node_cost,
             transfer=envs.SGLANG_EPLB_COV_TRANSFER.get(),
             prefill=prefill,
+            include_prefill=include_prefill,
             routed_layers=routed_layers,
         )
 
@@ -488,9 +492,11 @@ class CovarianceRuntime:
         cross_node_cost=0,
         transfer="auto",
         prefill=False,
+        include_prefill=False,
         routed_layers=None,
     ):
         self.prefill = prefill
+        self.include_prefill = include_prefill
         self.routed_layers = routed_layers
         if transfer not in ("auto", "symm_mem", "default", "batched", "peer"):
             raise ValueError(f"Unknown Cov-EPLB transfer mode {transfer!r}")

@@ -86,7 +86,10 @@ class EPLBManager:
     def on_forward_pass_end(self, *, is_extend_in_batch=False):
         if self._covariance is not None:
             self._covariance.report_ready()
-            if bool(is_extend_in_batch) != self._covariance.prefill:
+            if (
+                not self._covariance.include_prefill
+                and bool(is_extend_in_batch) != self._covariance.prefill
+            ):
                 return
         next(self._main_generator)
 

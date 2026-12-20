@@ -232,7 +232,6 @@ class DecoderReplayTail:
         if not (
             _is_cuda
             and batch.is_extend_in_batch
-            and get_parallel().attn_dp_size > 1
             and self.moe_a2a_backend.is_megamoe()
             and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
         ):
