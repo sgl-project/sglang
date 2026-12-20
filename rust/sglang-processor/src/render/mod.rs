@@ -23,14 +23,16 @@ mod thinking;
 use self::legacy::LegacyFormatter;
 use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
-pub use self::media::{extract_images, extract_videos};
+pub use self::media::{
+    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
+};
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam, is_glm53,
-    is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml, render_beam,
-    render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3, render_qwen38,
-    render_step3p5, takes_content_parts,
+    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
+    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml,
+    render_beam, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
+    render_qwen38, render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -254,6 +256,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                None,
             )
             .map(text),
             ChatFormatter::Qwen38 {
@@ -276,9 +279,60 @@ impl ChatFormatter {
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(|error| match error {
-            RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-            RenderError::Failed(message) => TemplateError::Renderer { message },
+        .map_err(template_error)
+    }
+
+    /// Placeholder tokens this formatter emits in
+    /// [`Self::render_request_with_media`], by modality. All fields are `None`
+    /// for formatters that decline media.
+    pub fn media_placeholders(&self) -> MediaPlaceholders {
+        match self {
+            ChatFormatter::MiniMaxM3 {
+                content_parts: Some(true),
+                ..
+            } => MediaPlaceholders {
+                image: Some(MINIMAX_M3_IMAGE_TOKEN),
+                ..MediaPlaceholders::default()
+            },
+            _ => MediaPlaceholders::default(),
+        }
+    }
+
+    /// Render an SGLang chat request body with its supported media parts as
+    /// placeholders, returning the prompt, continuation prefix, media items in
+    /// placeholder order, and placeholder tokens.
+    pub fn render_request_with_media(
+        &self,
+        request: Value,
+        default_kwargs: &HashMap<String, Value>,
+    ) -> Result<MediaPrompt, TemplateError> {
+        let ChatFormatter::MiniMaxM3 {
+            formatter,
+            xml_arguments,
+            content_parts,
+            message_context,
+        } = self
+        else {
+            return Err(template_error(RenderError::Declined(
+                "this formatter's media".into(),
+            )));
+        };
+        let mut media = Vec::new();
+        let (prompt, prefix) = render_minimax_m3(
+            formatter,
+            *xml_arguments,
+            *content_parts,
+            message_context,
+            request,
+            default_kwargs,
+            Some(&mut media),
+        )
+        .map_err(template_error)?;
+        Ok(MediaPrompt {
+            prompt: RenderedPrompt::text(prompt),
+            prefix,
+            media,
+            placeholders: self.media_placeholders(),
         })
     }
 
@@ -522,6 +576,13 @@ pub(crate) enum RenderError {
     Declined(String),
     /// An invalid request, or one the template rejects.
     Failed(String),
+}
+
+fn template_error(error: RenderError) -> TemplateError {
+    match error {
+        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
+        RenderError::Failed(message) => TemplateError::Renderer { message },
+    }
 }
 
 impl From<String> for RenderError {

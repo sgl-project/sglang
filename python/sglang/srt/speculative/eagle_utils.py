@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.kernels.ops.speculative import multi_cta_verify_sampling
 from sglang.kernels.ops.speculative.spec_tree import (
     TreeMaskMode,
     build_tree_kernel_efficient_func,
@@ -20,13 +21,14 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import ShardedLogitsView
+from sglang.kernels.plugin_kernels.megakernel.spec import ShardedLogitsView
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
 )
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -41,10 +43,12 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -64,6 +68,7 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
@@ -689,9 +694,11 @@ def _apply_joint_top_k_top_p(
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
     if sampling_info.facts.need_top_p:
-        probs = top_p_renorm_prob(
+        probs = request_top_p_renorm(
             probs,
             torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+            sampling_info,
+            top_p_renorm_prob,
         )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
     if sampling_info.facts.need_top_k:
@@ -1059,6 +1066,8 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                is_ngram=_is_npu
+                and verify_input.spec_input_type == SpecInputType.NGRAM_VERIFY,
             )
 
         if _is_hip:
@@ -1181,6 +1190,13 @@ def _tree_accept(
                 ),
             )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
+        if not use_rejection_sampling and multi_cta_verify_sampling.applies(
+            target_probs
+        ):
+            # Bitwise to the stock tree sampler.
+            sampling_fn = (
+                multi_cta_verify_sampling.tree_speculative_sampling_target_only
+            )
         draft_probs = (
             verify_input.draft_probs
             if use_rejection_sampling
