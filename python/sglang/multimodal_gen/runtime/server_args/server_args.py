@@ -73,6 +73,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     parse_request_time_limits,
 )
+from sglang.multimodal_gen.runtime.observability.logging import (
+    _sanitize_for_logging,
+    configure_logger,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -90,11 +94,7 @@ from sglang.multimodal_gen.runtime.utils.common import (
     is_port_available,
     normalize_gpu_ids,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
 from sglang.multimodal_gen.runtime.weights.source import (
     is_explicit_weight_file_reference,
@@ -400,6 +400,10 @@ class ServerArgs(DisaggServerArgsMixin):
     minimax_h3_adaln_cache_path: str | None = None
     # None lets the model choose; False explicitly keeps resident projections.
     minimax_h3_adaln_online: bool | None = None
+    # True only when pipeline config auto-enabled minimax_h3_adaln_online from
+    # None, allowing incompatible checkpoints to fall back cleanly to resident
+    # AdaLN while explicit --minimax-h3-adaln-online true stays fail-closed.
+    minimax_h3_adaln_online_auto: bool = field(default=False, init=False, repr=False)
     # None chooses 2 for image releases, otherwise MINIMAX_H3_ADALN_MAX_PLAN_WIDTH.
     minimax_h3_adaln_plan_width: int | None = None
     # Pinned-host cache for built AdaLN plans (decimal GB, 0 disables). Plans
@@ -744,9 +748,9 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_cfg_parallel()
         self._validate_batching()
         self._validate_breakable_cuda_graph()
-        self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_minimax_h3_adaln()
         self._validate_light_decoder()
 
     def _validate_light_decoder(self) -> None:
@@ -875,7 +879,7 @@ class ServerArgs(DisaggServerArgsMixin):
     def _bcg_default_warmup_num_frames(self):
         """Best-effort preview of the warmup frame count BCG will capture."""
         try:
-            from sglang.multimodal_gen.runtime.warmup_request_builder import (
+            from sglang.multimodal_gen.runtime.warmup.request_builder import (
                 _resolve_warmup_num_frames,
                 get_model_sampling_defaults,
             )
@@ -985,7 +989,7 @@ class ServerArgs(DisaggServerArgsMixin):
         warmup resolution so --enable-breakable-cuda-graph works standalone;
         requests at any other resolution fall back to eager.
         """
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             _resolve_default_warmup_resolution,
             get_model_sampling_defaults,
         )
