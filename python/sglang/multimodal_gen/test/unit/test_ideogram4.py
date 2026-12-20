@@ -337,6 +337,153 @@ class TestIdeogram4(unittest.TestCase):
         restored = Ideogram46DecodingStage._snapback(minor, reference)
         self.assertEqual(restored.tobytes(), reference.tobytes())
 
+        import cv2
+        import numpy as np
+
+        ref_arr = np.full((256, 256, 3), [40, 80, 120], dtype=np.uint8)
+        ref_arr[:, :, 0] = np.linspace(20, 120, 256, dtype=np.uint8)[None, :]
+        ref_arr[:, :, 1] = np.linspace(60, 140, 256, dtype=np.uint8)[:, None]
+        edit_arr = ref_arr.copy()
+        edit_arr[80:176, 80:176] = [180, 90, 60]
+        # Shift the unedited border slightly so the exact vs distance-transform
+        # ring boundary membership changes the LAB ring mean.
+        edit_arr[:, :, 2] = np.clip(edit_arr[:, :, 2].astype(int) + 6, 0, 255).astype(
+            np.uint8
+        )
+        edit_img = Image.fromarray(edit_arr)
+        ref_img = Image.fromarray(ref_arr)
+        snapped = np.array(Ideogram46DecodingStage._snapback(edit_img, ref_img))
+        snapped_exact = np.array(
+            Ideogram46DecodingStage._snapback(edit_img, ref_img, exact=True)
+        )
+        # Unchanged border snaps back to reference; edited center stays changed.
+        self.assertTrue(np.array_equal(snapped[0, 0], ref_arr[0, 0]))
+        self.assertGreater(
+            int(
+                np.abs(
+                    snapped[128, 128].astype(int) - ref_arr[128, 128].astype(int)
+                ).max()
+            ),
+            50,
+        )
+        # exact=True matches morphological-dilation reference bit-for-bit;
+        # default lossless path stays within <= 1/255.
+        out_f = edit_arr.astype(np.float32)
+        ref_f = ref_arr.astype(np.float32)
+        diff = cv2.GaussianBlur(np.abs(out_f - ref_f).mean(-1), (0, 0), 8.0)
+        changed = (diff >= 15.0).astype(np.uint8)
+        dist = cv2.distanceTransform(1 - changed, cv2.DIST_L2, 5)
+        alpha = np.clip(1 - dist / 60.0, 0, 1)
+        alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
+        ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+        lab = cv2.cvtColor(out_f / 255, cv2.COLOR_RGB2LAB)
+        ref_lab = cv2.cvtColor(ref_f / 255, cv2.COLOR_RGB2LAB)
+        for ch in range(3):
+            lab[..., ch] += ref_lab[..., ch][ring].mean() - lab[..., ch][ring].mean()
+        out_ref = (cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).clip(0, 1) * 255).round()
+        expected = (ref_f * (1 - alpha) + out_ref * alpha).clip(0, 255).astype(np.uint8)
+        self.assertTrue(np.array_equal(snapped_exact, expected))
+        self.assertFalse(np.array_equal(snapped, snapped_exact))
+        self.assertLessEqual(
+            int(np.abs(snapped.astype(int) - expected.astype(int)).max()), 1
+        )
+
+        # DecodingStage.forward passes exact=True only for quality="exact".
+        from sglang.multimodal_gen.configs.sample.ideogram import (
+            Ideogram46SamplingParams,
+        )
+
+        stage = Ideogram46DecodingStage(vae=FakeIdeogramVAE())
+        for quality, expected_exact in (("exact", True), ("lossless", False)):
+            fake_out = SimpleNamespace(
+                output=torch.from_numpy(edit_arr).permute(2, 0, 1).float().unsqueeze(0)
+                / 255
+            )
+            batch = Req(
+                sampling_params=Ideogram46SamplingParams(
+                    prompt="edit", quality=quality, width=256, height=256
+                ),
+                condition_image=[ref_img],
+            )
+            with (
+                patch.object(Ideogram4DecodingStage, "forward", return_value=fake_out),
+                patch.object(
+                    Ideogram46DecodingStage,
+                    "_snapback",
+                    wraps=Ideogram46DecodingStage._snapback,
+                ) as snapback_mock,
+            ):
+                res = stage.forward(batch, _fake_server_args())
+            snapback_mock.assert_called_once()
+            self.assertEqual(snapback_mock.call_args.kwargs["exact"], expected_exact)
+            out_u8 = (
+                (res.output[0].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
+            )
+            if expected_exact:
+                self.assertTrue(np.array_equal(out_u8, expected))
+            else:
+                self.assertTrue(np.array_equal(out_u8, snapped))
+
+    def test_ideogram_nvfp4_opts_into_edge_block_mxfp8(self):
+        from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+            NVFP4OnlineConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.ideogram import (
+            Ideogram46Transformer2DModel,
+            _accepts_mxfp8_input,
+            _accepts_nvfp4_input,
+        )
+
+        config = Ideogram4DistilledDiTConfig()
+        for key, value in dict(
+            adaln_dim=32,
+            attention_head_dim=16,
+            in_channels=32,
+            intermediate_size=32,
+            llm_features_dim=32,
+            mrope_section=(4, 2, 2),
+            num_attention_heads=2,
+            num_layers=3,
+        ).items():
+            setattr(config.arch_config, key, value)
+        standalone_quant = NVFP4OnlineConfig(per_token=True)
+        self.assertFalse(standalone_quant.edge_blocks_mxfp8)
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
+            return_value=1,
+        ):
+            for model_cls, hf_cfg in (
+                (Ideogram4Transformer2DModel, {}),
+                (Ideogram46Transformer2DModel, {"ref_in_channels": 32}),
+            ):
+                ideogram_quant = NVFP4OnlineConfig(per_token=True)
+                model = model_cls(config, hf_cfg, quant_config=ideogram_quant)
+                self.assertTrue(ideogram_quant.edge_blocks_mxfp8)
+                # Per-token SM100/SM103 NVFP4 methods inherit from SRT rather than
+                # diffusion LinearMethodBase; capability helpers must return False.
+                for layer in (model.layers[0], model.layers[1], model.layers[2]):
+                    self.assertFalse(_accepts_mxfp8_input(layer.feed_forward.w1))
+                    self.assertFalse(_accepts_nvfp4_input(layer.feed_forward.w1))
+            if (
+                torch.cuda.is_available()
+                and torch.cuda.get_device_capability()[0] >= 10
+            ):
+                sm120_quant = NVFP4OnlineConfig(per_token=False)
+                model = Ideogram4Transformer2DModel(
+                    config, {}, quant_config=sm120_quant
+                ).to(device="cuda", dtype=torch.bfloat16)
+                for module in model.modules():
+                    qm = getattr(module, "quant_method", None)
+                    if qm is not None:
+                        qm.process_weights_after_loading(module)
+                self.assertTrue(_accepts_mxfp8_input(model.layers[0].feed_forward.w1))
+                self.assertFalse(_accepts_nvfp4_input(model.layers[0].feed_forward.w1))
+                self.assertTrue(_accepts_nvfp4_input(model.layers[1].feed_forward.w1))
+                self.assertFalse(_accepts_mxfp8_input(model.layers[1].feed_forward.w1))
+                self.assertTrue(_accepts_mxfp8_input(model.layers[2].feed_forward.w1))
+                self.assertFalse(_accepts_nvfp4_input(model.layers[2].feed_forward.w1))
+
     def test_lossless_norm_postprocess_preserves_cpu_reference(self):
         norm = Ideogram4RMSNorm(16, eps=1e-5)
         x = torch.randn(1, 7, 16)
@@ -1851,12 +1998,23 @@ def test_llm_conditioning_is_projected_once_per_branch(request):
     for out, reference in zip(actual, expected):
         torch.testing.assert_close(out, reference, atol=0, rtol=0)
 
-    # BCG replays pad the raw features with the sequence, so they pass through
+    # BCG replays pad the raw features with the sequence, so they pass through,
+    # while quality="exact" still keeps enable_fused_qknorm_rope=False intact.
     stage._maybe_get_bcg_runner = lambda current_model: object()
     stage._bcg_run = Mock(return_value=expected[0])
-    call_kwargs = dict(inputs, x=steps[0][0], t=steps[0][1])
+    call_kwargs = dict(
+        inputs,
+        x=steps[0][0],
+        t=steps[0][1],
+        output_start=3,
+        step_cache={},
+        enable_fused_qknorm_rope=False,
+    )
     stage._run_ideogram_transformer(model, call_kwargs, {}, "positive")
     assert stage._bcg_run.call_args.args[1] is call_kwargs
+    assert "output_start" not in call_kwargs
+    assert "step_cache" not in call_kwargs
+    assert call_kwargs["enable_fused_qknorm_rope"] is False
 
 
 def test_decode_reuses_uploaded_latent_constants():

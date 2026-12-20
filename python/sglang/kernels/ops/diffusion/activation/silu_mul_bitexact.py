@@ -30,15 +30,22 @@ def _silu_mul_kernel(
     out_ptr,
     a_ptr,
     b_ptr,
+    amax_i32_ptr,
     numel,
     BLOCK: tl.constexpr,
+    COMPUTE_ABSMAX: tl.constexpr = False,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     s = round_bf16_to_fp32(a * tl.sigmoid(a))
-    tl.store(out_ptr + offs, s * b, mask=mask)  # store rounds the multiply
+    out = (s * b).to(tl.bfloat16)
+    tl.store(out_ptr + offs, out, mask=mask)
+    if COMPUTE_ABSMAX:
+        blk_max = tl.max(tl.abs(out.to(tl.float32)), axis=0)
+        # Non-negative IEEE-754 float32 values preserve order under signed int32 max.
+        tl.atomic_max(amax_i32_ptr, blk_max.to(tl.int32, bitcast=True))
 
 
 @triton.jit
@@ -95,10 +102,38 @@ def fused_silu_mul_bitexact(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             out,
             a,
             b,
+            out,
             numel,
             BLOCK=1024,
+            COMPUTE_ABSMAX=False,
         )
     return out
+
+
+def fused_silu_mul_with_absmax(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bit-exact ``out = silu(a) * b`` plus global ``amax(|out|)`` in one pass."""
+    a = a.contiguous()
+    b = b.contiguous()
+    out = torch.empty_like(a)
+    amax_i32 = torch.zeros(1, dtype=torch.int32, device=a.device)
+    numel = a.numel()
+    if numel == 0:
+        return out, amax_i32.view(torch.float32)
+    device_module = torch.get_device_module(a.device.type)
+    with device_module.device(a.device):
+        _silu_mul_kernel[(triton.cdiv(numel, 2048),)](
+            out,
+            a,
+            b,
+            amax_i32,
+            numel,
+            BLOCK=2048,
+            COMPUTE_ABSMAX=True,
+            num_warps=4,
+        )
+    return out, amax_i32.view(torch.float32)
 
 
 @replay_launches
