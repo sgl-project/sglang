@@ -149,6 +149,10 @@ from sglang.srt.hf_transformers.mistral_utils import (
     uses_mistral_common_image_placeholders,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.req_types import (
+    InitialReasoningState,
+    InitialReasoningStateType,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.parser.conversation import generate_chat_conv
@@ -1608,7 +1612,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
 
-    def _continues_open_reasoning(self, request: ChatCompletionRequest) -> bool:
+    def _continues_open_reasoning(
+        self,
+        request: ChatCompletionRequest,
+        *,
+        force_reasoning: Optional[bool] = None,
+    ) -> bool:
         if not (
             self.reasoning_parser
             and request.continue_final_message
@@ -1618,12 +1627,97 @@ class OpenAIServingChat(OpenAIServingBase):
             return False
         detector = ReasoningParser(
             model_type=self.reasoning_parser,
+            force_reasoning=force_reasoning,
             request=request,
             tokenizer=self.tokenizer_manager.tokenizer,
         ).detector
         return (
             isinstance(detector, BaseReasoningFormatDetector) and detector.in_reasoning
         )
+
+    @staticmethod
+    def _prompt_ends_with_open_reasoning(
+        detector: BaseReasoningFormatDetector,
+        processed_messages: MessageProcessingResult,
+    ) -> bool:
+        start_tok = detector.think_start_token
+        if not start_tok:
+            return False
+        prompt = processed_messages.prompt
+        if isinstance(prompt, str) and prompt:
+            return prompt.rstrip().endswith(start_tok)
+        return False
+
+    def _resolve_initial_reasoning_state(
+        self,
+        request: ChatCompletionRequest,
+        processed_messages: MessageProcessingResult,
+        *,
+        require_reasoning: bool,
+    ) -> InitialReasoningStateType:
+        """Compute the single-source 3-state initial reasoning boundary once at ingress."""
+        if not self.reasoning_parser:
+            return InitialReasoningState.CLOSED
+
+        detector = self._reasoning_detector
+        if (
+            request.continue_final_message
+            and request.messages
+            and request.messages[-1].role == "assistant"
+        ):
+            if request._inline_reasoning_open is not None:
+                return (
+                    InitialReasoningState.OPEN
+                    if request._inline_reasoning_open
+                    else InitialReasoningState.CLOSED
+                )
+            # When thinking is disabled, only an explicit unclosed think opener
+            # inside the assistant continuation itself leaves reasoning open.
+            return (
+                InitialReasoningState.OPEN
+                if self._continues_open_reasoning(
+                    request,
+                    force_reasoning=None if require_reasoning else False,
+                )
+                else InitialReasoningState.CLOSED
+            )
+
+        if isinstance(detector, ResponseTemplateReasoningDetector):
+            if detector.starts_message(request._response_parser_prefix):
+                return (
+                    InitialReasoningState.SELF_OPENED
+                    if require_reasoning
+                    else InitialReasoningState.CLOSED
+                )
+            return (
+                InitialReasoningState.OPEN
+                if require_reasoning
+                else InitialReasoningState.CLOSED
+            )
+
+        tokenizer = self.tokenizer_manager.tokenizer
+        if require_reasoning:
+            if (
+                detector is not None
+                and tokenizer is not None
+                and detector.get_optional_think_start_token_id(tokenizer) is not None
+                and not self._prompt_ends_with_open_reasoning(
+                    detector, processed_messages
+                )
+            ):
+                return InitialReasoningState.SELF_OPENED
+            return InitialReasoningState.OPEN
+
+        if (
+            detector is not None
+            and tokenizer is not None
+            and detector.get_self_opened_think_start_token_ids(tokenizer)
+        ):
+            if (request.chat_template_kwargs or {}).get("thinking_mode") == "disabled":
+                return InitialReasoningState.CLOSED
+            return InitialReasoningState.SELF_OPENED
+
+        return InitialReasoningState.CLOSED
 
     def _append_assistant_prefix_to_prompt_ids(
         self, prompt_ids: list[int], assistant_prefix: str
@@ -2637,6 +2731,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     processed_messages.message_start_tool_call_constraint
                 ),
             )
+        adapted_request.initial_reasoning_state = self._resolve_initial_reasoning_state(
+            request,
+            processed_messages,
+            require_reasoning=adapted_request.require_reasoning,
+        )
         return adapted_request, request
 
     def _tool_call_stripped_excludes(self) -> tuple[str, str] | None:
