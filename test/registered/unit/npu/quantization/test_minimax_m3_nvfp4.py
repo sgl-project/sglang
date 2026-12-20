@@ -6,9 +6,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_overrides import minimax_m3
+from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.serving_hook import handle_missing_default_values
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization import minimax_m3_nvfp4 as npu
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
@@ -83,17 +87,23 @@ def test_nvfp4_moe_preserves_gate_first_and_routes_mxfp8_activations():
         kernel.process_weights_after_loading.assert_called_once_with(layer, prefix)
 
 
-@pytest.mark.parametrize("speculative_algorithm", [None, "DSPARK"])
-def test_nvfp4_npu_defaults(speculative_algorithm):
-    args = SimpleNamespace(
-        quantization=None,
-        _quantization_explicitly_unset=False,
-        page_size=None,
+@pytest.mark.parametrize(
+    "speculative_algorithm, target, draft, expected",
+    [
+        (None, None, None, None),
+        ("DSPARK", None, None, "mxfp8"),
+        ("DSPARK", "minimax_m3_nvfp4", None, "mxfp8"),
+        ("DSPARK", None, "unquant", None),
+        ("DSPARK", None, "fp8", "fp8"),
+    ],
+)
+def test_nvfp4_npu_defaults(speculative_algorithm, target, draft, expected):
+    args = ServerArgs(
+        model_path="dummy",
+        device="npu",
+        quantization=target,
         speculative_algorithm=speculative_algorithm,
-        pp_size=1,
-        speculative_draft_model_quantization=None,
-        speculative_draft_attention_backend=None,
-        speculative_draft_kv_cache_dtype=None,
+        speculative_draft_model_quantization=draft,
     )
     config = SimpleNamespace(
         architectures=["MiniMaxM3SparseForConditionalGeneration"],
@@ -106,19 +116,23 @@ def test_nvfp4_npu_defaults(speculative_algorithm):
     platform = SimpleNamespace(is_npu=True, is_hip=False, is_blackwell=False)
     with (
         patch.object(minimax_m3, "get_platform", return_value=platform),
+        envs.SGLANG_USE_MODELSCOPE.override(False),
         envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
         envs.SGLANG_SPEC_TP_SYNC.override("rng"),
     ):
+        handle_missing_default_values(args)
         overrides = minimax_m3._minimax_m3_overrides(args, config)
-    assert overrides["quantization"] == "minimax_m3_nvfp4"
-    assert overrides["page_size"] == 128
+        declare_resolution(args, "minimax_m3", **overrides)
+    cfg = resolving_view(args)
+    assert cfg.quantization == "minimax_m3_nvfp4"
+    assert cfg.page_size == 128
     assert "moe_runner_backend" not in overrides
-    if speculative_algorithm:
-        assert overrides["speculative_draft_model_quantization"] == "mxfp8"
-        assert overrides["speculative_draft_attention_backend"] == "ascend"
-        assert overrides["speculative_draft_kv_cache_dtype"] == "bf16"
-    else:
+    assert cfg.speculative_draft_model_quantization == expected
+    if draft is not None or not speculative_algorithm:
         assert "speculative_draft_model_quantization" not in overrides
+    if speculative_algorithm:
+        assert cfg.speculative_draft_attention_backend == "ascend"
+        assert cfg.speculative_draft_kv_cache_dtype == "bf16"
 
 
 if __name__ == "__main__":

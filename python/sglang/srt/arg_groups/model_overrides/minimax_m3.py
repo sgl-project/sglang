@@ -59,9 +59,10 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         quant_resolved = quant_method
 
     if quant_resolved == "minimax_m3_nvfp4":
+        platform = get_platform()
         if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
             raise ValueError("M3.1 NVFP4 only supports DSPARK or DFLASH speculation")
-        if get_platform().is_hip:
+        if platform.is_hip:
             _hip.validate_nvfp4(cfg)
         if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
             algorithm = cfg.speculative_algorithm
@@ -71,7 +72,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                     f"M3.1 NVFP4 {algorithm} requires MiniMaxM3SparseForConditionalGeneration, "
                     f"got {hf_config.architectures[0]}"
                 )
-            if algorithm == "DFLASH" and not get_platform().is_blackwell:
+            if algorithm == "DFLASH" and not platform.is_blackwell:
                 raise ValueError("M3.1 NVFP4 DFLASH requires Blackwell")
             if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static":
                 raise ValueError(
@@ -85,25 +86,26 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 )
             if cfg.speculative_draft_kv_cache_dtype in (None, "auto"):
                 overrides["speculative_draft_kv_cache_dtype"] = "bf16"
-            # arch35 loads the draft's MXFP8 projections directly. Other
-            # non-Blackwell backends convert them to block FP8 like the target.
-            if (
-                not get_platform().is_blackwell
+            # A draft can inherit the target method or explicitly opt out
+            # with "unquant" (resolved to None). Only default the former.
+            if platform.is_npu:
+                if not cfg._speculative_draft_quantization_explicitly_set:
+                    overrides["speculative_draft_model_quantization"] = "mxfp8"
+            elif (
+                not platform.is_blackwell
                 and cfg.speculative_draft_model_quantization is None
             ):
-                overrides["speculative_draft_model_quantization"] = (
-                    "mxfp8" if get_platform().is_npu else "minimax_m3_nvfp4"
-                )
+                overrides["speculative_draft_model_quantization"] = "minimax_m3_nvfp4"
             # DFLASH resolves its backend against the draft's attention layout.
             if (
                 algorithm == "DSPARK"
                 and cfg.speculative_draft_attention_backend is None
             ):
-                if get_platform().is_npu:
+                if platform.is_npu:
                     overrides["speculative_draft_attention_backend"] = "ascend"
                 else:
                     overrides["speculative_draft_attention_backend"] = (
-                        "trtllm_mha" if get_platform().is_blackwell else "fa3"
+                        "trtllm_mha" if platform.is_blackwell else "fa3"
                     )
             # Draft tokens come from a cross-rank candidate gather and the greedy
             # accept from gathered target logits, so the ranks agree without
@@ -112,12 +114,12 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 envs.SGLANG_SPEC_TP_SYNC.set("rng")
         if cfg.page_size not in (None, 128):
             raise ValueError("M3.1 NVFP4 requires --page-size 128")
-        if get_platform().is_npu:
+        if platform.is_npu:
             overrides["page_size"] = 128
             return overrides
-        if get_platform().is_hip and get_platform().is_gfx95:
+        if platform.is_hip and platform.is_gfx95:
             return _hip.nvfp4_overrides(cfg, overrides)
-        if not get_platform().is_blackwell:
+        if not platform.is_blackwell:
             # MegaMoE and the packed NVFP4 KV cache are SM100-only; neither is
             # selected here, and the KV dtype stays at the model dtype.
             overrides.update(page_size=128)
