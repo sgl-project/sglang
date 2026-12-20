@@ -641,6 +641,100 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
 
         self.assertEqual(update_calls, [([0, 1], True)])
 
+    def test_fault_recovery_bypasses_hysteresis_and_rejects_regressing_layouts(self):
+        # 1. Exact 4-GPU fault scenario: GPU 3 failed, experts 3 & 4 have zero
+        # healthy replicas on GPUs 0..2 while active GPUs look 100% balanced.
+        old_map = torch.tensor([[0, 1, 1, 2, 2, 0, 3, 4]], dtype=torch.int64)
+        new_map = torch.tensor([[0, 3, 1, 2, 2, 4, -1, -1]], dtype=torch.int64)
+        counts = torch.tensor([[5, 5, 5, 100, 100]], dtype=torch.int64)
+        active = [True, True, True, False]
+
+        res = select_layers_for_rebalance(
+            old_map,
+            new_map,
+            counts,
+            candidate_layer_ids=[0],
+            num_gpus=4,
+            min_gain=0.25,
+            target_balancedness=0.95,
+            active_ranks=active,
+        )
+        self.assertEqual(res.selected_layer_ids, (0,))
+        self.assertEqual(res.skipped_layer_ids, ())
+        self.assertEqual(res.recovery_layer_ids, (0,))
+        self.assertEqual(res.invalid_new_layer_ids, ())
+        self.assertAlmostEqual(res.old_balancedness[0], 1.0)
+        self.assertLess(res.new_balancedness[0], 0.95)
+
+        # 2. Zero-load missing experts must STILL trigger mandatory recovery.
+        zero_missing_counts = torch.tensor([[5, 5, 5, 0, 0]], dtype=torch.int64)
+        res_zero = select_layers_for_rebalance(
+            old_map,
+            new_map,
+            zero_missing_counts,
+            candidate_layer_ids=[0],
+            num_gpus=4,
+            min_gain=0.5,
+            target_balancedness=0.5,
+            active_ranks=active,
+        )
+        self.assertEqual(res_zero.selected_layer_ids, (0,))
+        self.assertEqual(res_zero.recovery_layer_ids, (0,))
+
+        # 3. Online GPU recovery: GPU 3 comes back online while old_map still has
+        # -1 slots on GPU 3; new_map populates GPU 3 -> bypass hysteresis.
+        online_all = [True, True, True, True]
+        recovered_map = torch.tensor([[0, 3, 1, 2, 2, 4, 3, 4]], dtype=torch.int64)
+        res_online = select_layers_for_rebalance(
+            new_map,
+            recovered_map,
+            counts,
+            candidate_layer_ids=[0],
+            num_gpus=4,
+            min_gain=0.99,
+            target_balancedness=0.1,
+            active_ranks=online_all,
+        )
+        self.assertEqual(res_online.selected_layer_ids, (0,))
+        self.assertEqual(res_online.recovery_layer_ids, (0,))
+
+        # 4. Broken/regressing new_map that drops an active logical expert must be
+        # rejected even when balancedness improves.
+        complete_old = torch.tensor([[0, 3, 1, 2, 2, 4, -1, -1]], dtype=torch.int64)
+        broken_new = torch.tensor([[0, 1, 1, 2, 2, 0, -1, -1]], dtype=torch.int64)
+        res_broken = select_layers_for_rebalance(
+            complete_old,
+            broken_new,
+            counts,
+            candidate_layer_ids=[0],
+            num_gpus=4,
+            min_gain=0.0,
+            target_balancedness=1.0,
+            active_ranks=active,
+        )
+        self.assertEqual(res_broken.selected_layer_ids, ())
+        self.assertEqual(res_broken.invalid_new_layer_ids, (0,))
+
+    def test_sync_selected_layer_ids_broadcasts_rank0_decision(self):
+        # Simulate rank 1 having a locally empty selection while rank 0 selected [0, 2];
+        # _sync_selected_layer_ids must align every rank to rank 0's mask.
+        rank0_mask = torch.tensor([1, 0, 1], dtype=torch.int8)
+
+        def _fake_broadcast(tensor, src=0):
+            self.assertEqual(src, 0)
+            tensor.copy_(rank0_mask)
+
+        with (
+            mock.patch("torch.distributed.is_available", return_value=True),
+            mock.patch("torch.distributed.is_initialized", return_value=True),
+            mock.patch("torch.distributed.get_world_size", return_value=4),
+            mock.patch("torch.distributed.broadcast", side_effect=_fake_broadcast),
+        ):
+            synced = EPLBManager._sync_selected_layer_ids(
+                [], [0, 1, 2], device=torch.device("cpu")
+            )
+        self.assertEqual(synced, [0, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

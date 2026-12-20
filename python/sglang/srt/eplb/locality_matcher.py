@@ -48,6 +48,8 @@ class LayerSelectionResult(msgspec.Struct, frozen=True):
     skipped_layer_ids: Tuple[int, ...]
     old_balancedness: Dict[int, float]
     new_balancedness: Dict[int, float]
+    recovery_layer_ids: Tuple[int, ...] = ()
+    invalid_new_layer_ids: Tuple[int, ...] = ()
 
 
 def solve_deterministic_max_weight_assignment(
@@ -544,6 +546,33 @@ def compute_layer_balancedness(
     return balancedness
 
 
+def _inspect_active_layer_coverage(
+    row: Sequence[int],
+    *,
+    num_logical_experts: int,
+    slots_per_gpu: int,
+    active_gpu_set: set[int],
+) -> Tuple[set[int], int]:
+    """Return ``(missing_logical_experts, invalid_active_slots)`` on active GPUs.
+
+    Checks every logical expert in ``range(num_logical_experts)`` (including
+    zero-load experts that may still be routed in future steps) and counts any
+    invalid/unassigned physical slots (``< 0`` or ``>= num_logical_experts``)
+    hosted on active GPUs.
+    """
+    covered: set[int] = set()
+    invalid_active_slots = 0
+    for phys_id, log_id in enumerate(row):
+        if (phys_id // slots_per_gpu) not in active_gpu_set:
+            continue
+        if 0 <= log_id < num_logical_experts:
+            covered.add(log_id)
+        else:
+            invalid_active_slots += 1
+    missing = set(range(num_logical_experts)) - covered
+    return missing, invalid_active_slots
+
+
 def select_layers_for_rebalance(
     old_physical_to_logical_map: torch.Tensor,
     new_physical_to_logical_map: torch.Tensor,
@@ -555,7 +584,18 @@ def select_layers_for_rebalance(
     target_balancedness: float = 1.0,
     active_ranks: Optional[Sequence[bool]] = None,
 ) -> LayerSelectionResult:
-    """Filter candidate MoE layers via identical-map check and per-layer hysteresis."""
+    """Filter candidate MoE layers with strict availability-first priority:
+
+    1. **Expert availability & coverage completeness**: never install a new
+       layout that drops logical experts currently covered on active GPUs or
+       introduces invalid/unassigned slots on active GPUs.
+    2. **Fault recovery & slot repair**: when the new layout restores one or
+       more missing logical experts (including zero-load experts) or repairs
+       invalid slots on recovered online GPUs, ALWAYS select the layer and
+       bypass ``target_balancedness`` / ``min_gain`` hysteresis.
+    3. **Load balance hysteresis**: skip identical maps, layers already at or
+       above ``target_balancedness``, or layers with gain below ``min_gain``.
+    """
     if min_gain < 0.0:
         raise ValueError(f"min_gain must be >= 0.0, got {min_gain}")
     if not (0.0 <= target_balancedness <= 1.0):
@@ -580,10 +620,47 @@ def select_layers_for_rebalance(
 
     old_cpu = old_physical_to_logical_map.detach().cpu()
     new_cpu = new_physical_to_logical_map.detach().cpu()
+    old_rows = old_cpu.tolist()
+    new_rows = new_cpu.tolist()
+    num_physical = len(old_rows[0]) if old_rows else 0
+    slots_per_gpu = num_physical // num_gpus if num_physical else 1
+    num_logical_experts = int(logical_count.shape[-1])
+    if active_ranks is not None:
+        active_gpu_set = {g for g, ok in enumerate(active_ranks) if bool(ok)}
+    else:
+        active_gpu_set = set(range(num_gpus))
 
     selected: List[int] = []
     skipped: List[int] = []
+    recovery: List[int] = []
+    invalid_new: List[int] = []
     for layer_idx in candidate_layer_ids:
+        old_missing, old_invalid = _inspect_active_layer_coverage(
+            old_rows[layer_idx],
+            num_logical_experts=num_logical_experts,
+            slots_per_gpu=slots_per_gpu,
+            active_gpu_set=active_gpu_set,
+        )
+        new_missing, new_invalid = _inspect_active_layer_coverage(
+            new_rows[layer_idx],
+            num_logical_experts=num_logical_experts,
+            slots_per_gpu=slots_per_gpu,
+            active_gpu_set=active_gpu_set,
+        )
+
+        # Priority 1: never regress expert availability or active slot validity.
+        if (new_missing - old_missing) or new_invalid > old_invalid:
+            skipped.append(layer_idx)
+            invalid_new.append(layer_idx)
+            continue
+
+        # Priority 2: fault recovery / coverage restoration / online GPU slot repair
+        # MUST NOT be skipped by target_balancedness or min_gain hysteresis.
+        if len(new_missing) < len(old_missing) or new_invalid < old_invalid:
+            selected.append(layer_idx)
+            recovery.append(layer_idx)
+            continue
+
         if torch.equal(old_cpu[layer_idx], new_cpu[layer_idx]):
             skipped.append(layer_idx)
             continue
@@ -602,6 +679,8 @@ def select_layers_for_rebalance(
         skipped_layer_ids=tuple(skipped),
         old_balancedness=old_bal,
         new_balancedness=new_bal,
+        recovery_layer_ids=tuple(recovery),
+        invalid_new_layer_ids=tuple(invalid_new),
     )
 
 

@@ -564,6 +564,21 @@ class EPLBManager:
             target_balancedness=target_balancedness,
             active_ranks=active_ranks,
         )
+        if selection.invalid_new_layer_ids:
+            logger.warning(
+                "[EPLBManager] Rejected %d/%d candidate layers whose proposed "
+                "layout regressed active expert coverage or slot validity: %s",
+                len(selection.invalid_new_layer_ids),
+                len(candidate_layer_ids),
+                list(selection.invalid_new_layer_ids),
+            )
+        if selection.recovery_layer_ids:
+            logger.info(
+                "[EPLBManager] Bypassed hysteresis for %d/%d fault-recovery layers: %s",
+                len(selection.recovery_layer_ids),
+                len(candidate_layer_ids),
+                list(selection.recovery_layer_ids),
+            )
         if selection.skipped_layer_ids:
             logger.info(
                 "[EPLBManager] Per-layer hysteresis selected %d/%d layers "
@@ -573,7 +588,38 @@ class EPLBManager:
                 min_gain,
                 target_balancedness,
             )
-        return list(selection.selected_layer_ids)
+        selected_ids = list(selection.selected_layer_ids)
+        return self._sync_selected_layer_ids(
+            selected_ids,
+            candidate_layer_ids,
+            device=new_metadata.physical_to_logical_map.device,
+        )
+
+    @staticmethod
+    def _sync_selected_layer_ids(
+        selected_layer_ids: List[int],
+        candidate_layer_ids: List[int],
+        *,
+        device: torch.device,
+    ) -> List[int]:
+        """Broadcast rank 0's selected layer mask so all ranks update identical layers."""
+        if (
+            not candidate_layer_ids
+            or not dist.is_available()
+            or not dist.is_initialized()
+            or dist.get_world_size() <= 1
+        ):
+            return selected_layer_ids
+        selected_set = set(selected_layer_ids)
+        mask = torch.tensor(
+            [1 if lid in selected_set else 0 for lid in candidate_layer_ids],
+            dtype=torch.int8,
+            device=device,
+        )
+        dist.broadcast(mask, src=0)
+        return [
+            lid for lid, keep in zip(candidate_layer_ids, mask.tolist()) if keep
+        ]
 
     def _compute_update_layer_ids_chunks(
         self, layer_ids: Optional[List[int]] = None
