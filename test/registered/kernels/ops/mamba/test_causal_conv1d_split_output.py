@@ -21,10 +21,25 @@ class TestSplitConvOutput(CustomTestCase):
             with self.subTest(width=width, block_table=block_table):
                 self._check_split_output(width, block_table)
 
-    def _check_split_output(self, width, block_table):
+    def test_gdn_qkv_planes_preserve_state_and_replay_new_inputs(self):
+        for widths in ((128, 128, 384), (2048, 2048, 6144)):
+            for table in (False, True):
+                with self.subTest(widths=widths, table=table):
+                    self._check_split_output(4, table, widths)
+
+    def test_invalid_qkv_plane_sizes(self):
+        x = torch.empty((384, 10), device="cuda", dtype=torch.bfloat16)
+        weight = x.new_empty((384, 4))
+        for sizes in ((128, 127, 129), (128, 128, 0), (128, 128, 192)):
+            with self.subTest(sizes=sizes), self.assertRaises(ValueError):
+                causal_conv1d_fn(
+                    x, weight, None, None, None, [10], output_split_size=sizes
+                )
+
+    def _check_split_output(self, width, block_table, widths=None):
         torch.manual_seed(44)
         lengths, hidden = [1, 2, 7, 65], 128
-        tokens, dim = sum(lengths), 3 * hidden
+        tokens, dim = sum(lengths), sum(widths) if widths else 3 * hidden
         # The fused QKV/beta/gate projection leaves a row-strided QKV view.
         x = torch.randn(tokens, dim + 272, device="cuda", dtype=torch.bfloat16)
         x = x[:, :dim]
@@ -57,11 +72,14 @@ class TestSplitConvOutput(CustomTestCase):
                 slots,
                 initial,
                 block_table=table,
-                output_split_size=hidden if split else 0,
+                output_split_size=(widths or hidden) if split else 0,
             )
+            if widths:
+                return output if split else output.T.split(widths, dim=-1)
             return output.unbind(0) if split else output.T.split(hidden, dim=-1)
 
         expected, actual = run(False), run(True)
+        self.assertEqual(len(actual), 3)
         for before, after in zip(expected, actual):
             self.assertTrue(after.is_contiguous())
             torch.testing.assert_close(after, before, rtol=0, atol=0)
@@ -75,6 +93,7 @@ class TestSplitConvOutput(CustomTestCase):
             state.copy_(seed.transpose(-1, -2))
         expected = run(False)
         graph.replay()
+        self.assertEqual(len(actual), 3)
         for before, after in zip(expected, actual):
             torch.testing.assert_close(after, before, rtol=0, atol=0)
         torch.testing.assert_close(states[1], states[0], rtol=0, atol=0)
