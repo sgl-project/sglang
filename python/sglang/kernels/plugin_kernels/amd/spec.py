@@ -20,6 +20,16 @@ BACKEND = "amd"
 FLAG = "--enable-amd-monokernel"
 
 
+def backend_of(implementation: bool | str) -> str:
+    """The backend whose specs ``--enable-amd-monokernel [IMPLEMENTATION]`` runs.
+
+    A plugin registers each model's default implementation under ``BACKEND`` and
+    every other one it provides under ``"<BACKEND>-<implementation>"``:
+    ``--enable-amd-monokernel gluon`` runs the ``amd-gluon`` spec.
+    """
+    return BACKEND if implementation is True else f"{BACKEND}-{implementation}"
+
+
 class Feature(enum.Enum):
     """SGLang features refused unless a spec lists them."""
 
@@ -211,6 +221,22 @@ def spec_registered(
     return any(
         _spec_path(specs, arch, model_type) is not None for arch in architectures or ()
     )
+
+
+def amd_selections(
+    *, architectures: Optional[Sequence[str]], model_type: Optional[str] = None
+) -> list[str]:
+    """The ``--enable-amd-monokernel`` spellings with a spec registered for these
+    architectures, the default implementation's first."""
+    prefix = f"{BACKEND}-"
+    return [
+        FLAG if backend == BACKEND else f"{FLAG} {backend[len(prefix) :]}"
+        for backend in sorted(_REGISTRY, key=lambda b: (b != BACKEND, b))
+        if (backend == BACKEND or backend.startswith(prefix))
+        and spec_registered(
+            backend=backend, architectures=architectures, model_type=model_type
+        )
+    ]
 
 
 def find_spec(
