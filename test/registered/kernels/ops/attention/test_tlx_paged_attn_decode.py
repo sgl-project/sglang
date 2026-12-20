@@ -152,6 +152,8 @@ class TestTlxPagedAttentionDecode(CustomTestCase):
         rows, d, widths = 16, 64, range(129, 2049)
         kc, vc, bt, q = _inputs(rows, d, widths[-1], widths[-1], 7)
         out = torch.empty_like(q)
+        # The reference's first matmul allocates a BLAS workspace that stays allocated; take it before measuring.
+        _reference(q, kc, vc, bt, 0, None, PAGE)
         for window in (2048, 0):
             with self.subTest(window=window):
                 live = []
