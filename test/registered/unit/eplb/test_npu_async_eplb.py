@@ -606,8 +606,38 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         self.assertEqual(peak.tolist(), [5, 7])
         loads = static_rank_load_bound(slots, destinations, sources, 4, per_rank=True)
         self.assertEqual(loads.tolist(), [[0, 2, 0, 5], [0, 3, 0, 7]])
+        # Rank 3 contributes at least 6 from the split slot and all 4
+        # from slot one. A larger limit still requires exact step peaks.
+        self.assertIsNone(
+            static_rank_load_bound(slots, destinations, sources, 4, peak_sum_limit=10)
+        )
+        exact = static_rank_load_bound(
+            slots, destinations, sources, 4, peak_sum_limit=11
+        )
+        self.assertEqual(exact.tolist(), [5, 7])
         sources.fill(0)
         self.assertFalse(static_rank_load_bound(slots, destinations, sources, 4).any())
+
+    def test_static_peak_tie_can_still_save_cross_node_traffic(self):
+        from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
+            RankLoads,
+            score_dispatch_migration,
+        )
+
+        # Both sources currently send everything to the opposite node.
+        slots = torch.ones(2, 2, dtype=torch.int32).numpy()
+        gain = score_dispatch_migration(
+            slots,
+            slots,
+            RankLoads(slots.max(1), slots.sum(1)),
+            torch.arange(2).numpy(),
+            torch.tensor([[1], [0]]).numpy(),
+            local_experts=1,
+            ranks_per_node=1,
+            static_dispatch=torch.tensor([[1, 1], [0, 0]]).numpy(),
+            source_totals=torch.tensor([[0, 2], [2, 0]]).numpy(),
+        )
+        self.assertEqual(gain, 2)
 
     def test_static_peak_keeps_wide_window_and_rank_totals(self):
         from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (

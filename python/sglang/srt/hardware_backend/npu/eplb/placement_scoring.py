@@ -48,8 +48,10 @@ def estimate_migration_gain(
     )
 
 
-def static_rank_load_bound(slots, destinations, sources, ranks, *, per_rank=False):
-    """Return the step peaks or keep each rank's bound for singleton swaps."""
+def static_rank_load_bound(
+    slots, destinations, sources, ranks, *, per_rank=False, peak_sum_limit=None
+):
+    """Return step peaks or per-rank loads. Stop if the peak sum cannot improve."""
     # Bound each slot by its step count and by how many assignments its sources
     # send to the destination over the whole window. Exact for a single step.
     width = slots.shape[1]
@@ -73,10 +75,18 @@ def static_rank_load_bound(slots, destinations, sources, ranks, *, per_rank=Fals
         ([0], 1 + np.flatnonzero(destinations[1:] != destinations[:-1]))
     )
     limits = capacity[active]
-    # A larger window limit cannot constrain an int32 step. Narrow the limits
-    # once so minimum doesn't promote every step. Rank sums stay in int64.
-    if slots.dtype == np.int32:
-        limits = np.minimum(limits, np.iinfo(np.int32).max).astype(np.int32)
+    if peak_sum_limit is not None:
+        # Sum min(step, limit) over the window. If no step exceeds the
+        # limit, the slot contributes its full mass. Otherwise at least
+        # one step contributes the limit. Any rank bounds the peak from below.
+        high = slots.max(axis=0)[columns]
+        mass = sources.sum(axis=0)[columns]
+        lower = np.where(limits >= high, mass, limits)
+        if np.add.reduceat(lower, starts).max() >= peak_sum_limit:
+            return None
+    # The sum of the caps bounds every step's rank sum, even for split slots.
+    if slots.dtype == np.int32 and limits.sum() <= np.iinfo(np.int32).max:
+        limits = limits.astype(np.int32)
     # A replicated expert can contribute the same slot to multiple ranks.
     # Bound the scratch gather even on long recorder windows.
     steps = max(1, (64 * 1024) // max(len(columns), width))
@@ -85,7 +95,7 @@ def static_rank_load_bound(slots, destinations, sources, ranks, *, per_rank=Fals
         # Keep each step contiguous for the per-rank reduction below.
         loads = np.take(slots[block], columns, axis=1)
         np.minimum(loads, limits, out=loads)
-        totals = np.add.reduceat(loads, starts, axis=1, dtype=np.int64)
+        totals = np.add.reduceat(loads, starts, axis=1, dtype=limits.dtype)
         if per_rank:
             result[block, destinations[starts]] = totals
         else:
@@ -254,9 +264,24 @@ def score_dispatch_migration(
             )
         else:
             destinations = static_dispatch[current_layout].T // local_experts
+            # A tie can still save cross-node traffic. Skip the extra scan
+            # on bursty windows too, where slot maxima give a loose bound.
+            peak_sum_limit = None
+            if (
+                not compare_nodes
+                and len(totals) > 1
+                and len(totals) * totals.max() <= 2 * totals.sum()
+            ):
+                peak_sum_limit = before_peak.sum()
             peak = static_rank_load_bound(
-                physical_counts, destinations, source_totals, ranks
+                physical_counts,
+                destinations,
+                source_totals,
+                ranks,
+                peak_sum_limit=peak_sum_limit,
             )
+            if peak is None:
+                return 0.0
         if compare_nodes:
             source_nodes = np.arange(len(source_totals))
             if static_dispatch is not None:
@@ -316,8 +341,9 @@ def peak_gain(
     if compare_peak_share_p95:
         active = totals > 0
         tail = window_p95_index(np.count_nonzero(active))
-        shares = np.stack([before_peak[active], after_peak[active]]) / totals[active]
-        before_p95, after_p95 = np.partition(shares, tail, axis=1)[:, tail]
+        mass = totals[active]
+        before_p95 = np.partition(before_peak[active] / mass, tail)[tail]
+        after_p95 = np.partition(after_peak[active] / mass, tail)[tail]
         if after_p95 > before_p95 + _P95_ROUNDING_TOLERANCE:
             return 0.0
     return gain if gain > 0 else remote_saved / ranks
