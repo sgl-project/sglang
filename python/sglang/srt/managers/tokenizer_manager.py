@@ -2523,17 +2523,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and obj.contains_mm_input()
             and not self._will_process_mm_in_tokenizer(obj)
         ):
-            # Multimodal placeholders have not been expanded yet; the scheduler
-            # validates the upper bound against the expanded input_ids in
-            # WaitingMMRequestBase._finish_assemble.
-            return
-        if input_ids is not None:
+            # Only the upper bound depends on placeholder expansion.
+            # WaitingMMRequestBase._finish_assemble checks it against the
+            # expanded input_ids. Generation readout rules still apply here.
+            seq_len = None
+        elif input_ids is not None:
             seq_len = len(input_ids)
         elif obj.input_embeds is not None:
             seq_len = len(obj.input_embeds)
         else:
             return
-        if any(i >= seq_len for i in indices):
+        if seq_len is not None and any(i >= seq_len for i in indices):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
