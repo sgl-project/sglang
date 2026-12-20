@@ -955,7 +955,7 @@ def test_intree_table_keeps_block_m_32_for_inkling2_small_decode(
 
 @_needs_gfx950
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
-def test_eplb_swaps_keep_the_layer_function(fmt):
+def test_eplb_swaps_keep_the_layer_function(monkeypatch, fmt):
     """Applying an expert placement plan (expert tensors moved through the staging pool, gate rows, counts and
     expert_slots renumbered) leaves the layer's output unchanged up to stage 2's atomic order."""
     pytest.importorskip("aiter")
@@ -991,15 +991,19 @@ def test_eplb_swaps_keep_the_layer_function(fmt):
         return inkling2_moe_aiter.forward(experts, x, weights, ids, combine=True)
 
     before = layer()
-    placement = inkling2_eplb.InklingExpertPlacement.__new__(
-        inkling2_eplb.InklingExpertPlacement
+    # One rank, no process group: no communicator, and no warm-up (its collective and P2P need one).
+    monkeypatch.setattr(
+        inkling2_eplb.InklingExpertPlacement, "_p2p_group", lambda self: None
     )
-    slot_bytes = sum(t.shape[1] for t in inkling2_eplb._expert_tensors(experts))
-    placement.num_local = placement.num_experts = experts_n
-    placement.group = SimpleNamespace(rank_in_group=0, ranks=[0])
-    placement.staging = torch.empty((24, slot_bytes), dtype=torch.uint8, device="cuda")
-    placement.side = torch.cuda.Stream()
-    placement.p2p = None
+    monkeypatch.setattr(
+        inkling2_eplb.InklingExpertPlacement, "_warm", lambda self: None
+    )
+    placement = inkling2_eplb.InklingExpertPlacement(
+        moes=[moe], group=SimpleNamespace(rank_in_group=0, ranks=[0], world_size=1)
+    )
+    assert placement.num_local == placement.num_experts == experts_n
+    # The constructor starts the counts at zero; distinct counts show the renumbering.
+    gate.eplb_counts.copy_(torch.arange(experts_n, dtype=torch.int32))
     from sglang.srt.eplb.swap_planner import source_slots
 
     src = source_slots(swaps=[(0, 5), (3, 9), (12, 1)], num_experts=experts_n)

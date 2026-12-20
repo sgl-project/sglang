@@ -7,6 +7,7 @@ import json
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -1581,17 +1582,22 @@ def _placement_stub(monkeypatch, num_experts=4):
 
     from sglang.srt.models.inkling_common import inkling2_eplb as eplb
 
-    gate = SimpleNamespace(eplb_counts=torch.ones(num_experts, dtype=torch.int32))
-    p = eplb.InklingExpertPlacement.__new__(eplb.InklingExpertPlacement)
-    p.moes, p.num_local, p.num_experts, p.device = (
-        [SimpleNamespace(gate=gate)],
-        2,
-        num_experts,
-        "cpu",
+    # No staging, pinned buffer, side stream or communicator on CPU; the log line reads the staging size.
+    monkeypatch.setattr(
+        eplb.InklingExpertPlacement,
+        "_open_transfers",
+        lambda self: setattr(self, "staging", torch.empty(0, dtype=torch.uint8)),
     )
-    p.group = SimpleNamespace(rank_in_group=0, world_size=2, device_group=None)
-    p.started, p.passes, p.tokens, p.refits = False, 0, 0, 0
-    p.planning, p.pending, p.inflight = None, [], None
+    num_local = 2
+    gate = SimpleNamespace(weight=torch.empty(num_experts, 1))
+    experts = SimpleNamespace(
+        w13_weight=torch.empty(num_local, 1), num_global_experts=num_experts
+    )
+    p = eplb.InklingExpertPlacement(
+        moes=[SimpleNamespace(gate=gate, experts=experts)],
+        group=SimpleNamespace(rank_in_group=0, world_size=2, device_group=None),
+    )
+    gate.eplb_counts.fill_(1)  # rows counted during graph capture and warm-up
     p.events = []
 
     def finish():
@@ -1797,14 +1803,33 @@ def test_eplb_gate_counts_sequence_parallel_blocks(
     assert int(gate.eplb_counts.sum()) == (rows * EPLB_TOPK if counted else 0)
 
 
+def _eplb_model(encoder_only=False):
+    """Inkling2ForConditionalGeneration built through its constructor under --enable-eplb, its LLM and vision
+    tower stand-ins without parameters (unpatched afterwards, so post_load_weights skips them)."""
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.test.test_utils import published_topology
+
+    config = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_size=64, num_layer_visits=1),
+        vision_config=SimpleNamespace(),
+    )
+    with (
+        published_topology(device="cpu", eplb_by_model=True, encoder_only=encoder_only),
+        get_parallel().override(pp_group=SimpleNamespace(world_size=1)),
+        patch("sglang.srt.models.inkling2.Inkling2CausalLLM", nn.Identity),
+        patch("sglang.srt.models.inkling2_vision.Inkling2VisionEncoder", nn.Identity),
+    ):
+        target = Inkling2ForConditionalGeneration(config)
+    assert target.eplb_by_model and target.expert_placement is None
+    assert (target.llm is None) == encoder_only
+    return target
+
+
 def test_eplb_load_weights_quiesces_before_reading_a_tensor():
     """A reload first settles the expert placement (finishes the move in flight, drops plans), before any tensor
     is read or written."""
     events = []
-    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
-    nn.Module.__init__(target)
-    target.visual, target.quant_config, target.llm = None, None, nn.Module()
-    target.eplb_by_model = True
+    target = _eplb_model()
     target.expert_placement = SimpleNamespace(quiesce=lambda: events.append("quiesce"))
 
     def weights():
@@ -1822,13 +1847,7 @@ def test_eplb_controller_only_where_there_are_moe_layers(monkeypatch, encoder_on
 
     calls = []
     monkeypatch.setattr(eplb, "create", lambda moes: calls.append(moes) or "placement")
-    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
-    nn.Module.__init__(target)
-    target.eplb_by_model, target.expert_placement, target.encoder_only = (
-        True,
-        None,
-        encoder_only,
-    )
+    target = _eplb_model(encoder_only=encoder_only)
     target.post_load_weights()
     target.post_load_weights()  # a reload keeps the controller
     assert calls == ([] if encoder_only else [[]])

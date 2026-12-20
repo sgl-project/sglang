@@ -74,19 +74,7 @@ class InklingExpertPlacement:
                 self.num_experts, dtype=torch.int32, device=self.device
             )
             moe.gate.eplb_counting = counting
-        # A rank receives at most one expert per slot that changes on it: <= 2 per swap.
-        slot_bytes = max(
-            sum(t.shape[1] for t in _expert_tensors(m.experts)) for m in moes
-        )
-        self.staging = torch.empty(
-            (2 * MAX_SWAPS, slot_bytes), dtype=torch.uint8, device=self.device
-        )
-        self.pinned = torch.empty(
-            (len(moes), self.num_experts), dtype=torch.int64, pin_memory=True
-        )
-        self.side = torch.cuda.Stream(device=self.device)
-        self.p2p = self._p2p_group()
-        self._warm()
+        self._open_transfers()
         self.started = False
         self.passes = 0
         self.tokens = 0
@@ -99,6 +87,23 @@ class InklingExpertPlacement:
             f"every {REFIT_TOKENS} counted tokens (steps >= {COUNT_MIN_TOKENS}) up to {MAX_REFITS} times, staging "
             f"{self.staging.numel() / 2**20:.0f} MiB"
         )
+
+    def _open_transfers(self) -> None:
+        """The device side of the moves: staging, the pinned counts buffer, the side stream and the communicator,
+        then the warm-up. Kept apart so tests build the controller through its constructor without devices."""
+        # A rank receives at most one expert per slot that changes on it: <= 2 per swap.
+        slot_bytes = max(
+            sum(t.shape[1] for t in _expert_tensors(m.experts)) for m in self.moes
+        )
+        self.staging = torch.empty(
+            (2 * MAX_SWAPS, slot_bytes), dtype=torch.uint8, device=self.device
+        )
+        self.pinned = torch.empty(
+            (len(self.moes), self.num_experts), dtype=torch.int64, pin_memory=True
+        )
+        self.side = torch.cuda.Stream(device=self.device)
+        self.p2p = self._p2p_group()
+        self._warm()
 
     def _p2p_group(self):
         """A dedicated NCCL communicator for the moves, so they never order against the TP group's collectives."""
