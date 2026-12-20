@@ -5,7 +5,6 @@ token, so the over-drafted suffix is never committed to KV nor emitted.
 """
 
 import unittest
-from collections import deque
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -43,7 +42,10 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import release_only_retirer
+from sglang.test.scheduler_test_utils import (
+    make_inflight_steps,
+    release_only_retirer,
+)
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -102,6 +104,9 @@ def _make_processor() -> SchedulerBatchResultProcessor:
             think_end_ids=None,
             think_end_lookahead_id=None,
             self_opened_think_start_ids=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         token_to_kv_pool_allocator=None,
         tree_cache=None,
@@ -784,7 +789,7 @@ class TestSamplingBarrierOutput(CustomTestCase):
         result = _make_result(4, [2], [101, 102, 0, 0])
         scheduler = scheduler_cls.__new__(scheduler_cls)
         scheduler.batch_result_processor = retire.processor
-        scheduler.result_queue = deque([(_FakeBatch([req]), result)])
+        scheduler.inflight_steps = make_inflight_steps((_FakeBatch([req]), result))
         self.streams = _StreamModule(current="forward")
         scheduler.device_module = self.streams
         scheduler.schedule_stream = "schedule"

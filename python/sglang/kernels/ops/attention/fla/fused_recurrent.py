@@ -40,7 +40,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_KDA: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
+    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -150,7 +151,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     else:
         final_state = None
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -211,7 +212,8 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -385,7 +387,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     stride_indices_seq = ssm_state_indices.stride(0)
 
     NV = triton.cdiv(V, BV)
-    grid = (NV, B * HV)
+    grid = (B * HV, NV)
     fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
         mixed_qkv=mixed_qkv,
         a=a,
@@ -517,6 +519,21 @@ def fused_recurrent_kda_packed_decode_kernel(
     p_ht = ht + state_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+
+
+def _kda_packed_decode_value_tile(initial_state: torch.Tensor) -> int:
+    """V rows each program of the packed KDA decode updates."""
+    # With an FP32 state on SM90 and SM10x, 8-row tiles launch 4x the programs
+    # of BV = 32 and take 8-40% less kernel time on H20 and 1-25% on B300 at
+    # 8-64 heads, batch 1-256. Output and state are bit-identical to BV = 32.
+    # BF16 states keep BV = 32; not measured.
+    if (
+        is_cuda()
+        and initial_state.dtype == torch.float32
+        and torch.cuda.get_device_capability(initial_state.device)[0] in (9, 10)
+    ):
+        return 8
+    return 32
 
 
 def fused_recurrent_kda_packed_decode(
@@ -699,7 +716,7 @@ def fused_recurrent_kda_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), _kda_packed_decode_value_tile(initial_state))
     num_stages = 3
     num_warps = 1
 
@@ -940,7 +957,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
+    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -1123,7 +1141,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     else:
         o = q.new_empty(NK, *v.shape)
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
 
     # prepare retrieve next token buffer strides if provided
     if retrieve_parent_token is not None:
