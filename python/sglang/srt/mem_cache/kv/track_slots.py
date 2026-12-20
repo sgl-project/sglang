@@ -1,10 +1,16 @@
 """Resolve per-request state tracking positions to device slots."""
 
-from typing import List, Optional
+from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+import msgspec
 import torch
 
 from sglang.srt.utils.device import async_h2d
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
 
 
 def _gather_mamba_track_indices(
@@ -19,29 +25,39 @@ def _gather_mamba_track_indices(
     return torch.where(track_positions >= 0, slots, 0)
 
 
-def set_mamba_track_indices_from_reqs(
-    batch, track_positions: Optional[List[int]] = None
-):
-    """Build mamba_track_indices from req objects (authoritative source).
+def resolve_track_slots(
+    pool, req_pool_indices: torch.Tensor, positions: list[int]
+) -> torch.Tensor:
+    """Translate saved positions before an overlapping step can reuse a slot."""
+    mapping = pool.req_index_to_mamba_ping_pong_track_buffer_mapping
+    device_positions = async_h2d(
+        positions, dtype=torch.int64, device=mapping.device
+    )
+    if min(positions, default=0) >= 0:
+        return mapping[req_pool_indices, device_positions]
+    return _gather_mamba_track_indices(mapping, req_pool_indices, device_positions)
 
-    track_positions: optional per-req ping-pong position override (the lazy
-    spec track plan, see mamba_lazy_spec_prepare); -1 has no slot.
-    """
-    mapping = batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
-    if track_positions is None:
-        track_positions = [req.kv.mamba_next_track_idx for req in batch.reqs]
-    batch.mamba_track_buffer_indices = [0 if p is None else p for p in track_positions]
-    # A request with no ping-pong buffer (none given yet in spec v2 verify, or
-    # freed under overlap, when it may already belong to another request) has
-    # no slot.
-    host_positions = [
-        -1 if req.kv.mamba_next_track_idx is None else position
-        for req, position in zip(batch.reqs, track_positions)
-    ]
-    positions = async_h2d(host_positions, dtype=torch.int64, device=mapping.device)
-    if min(host_positions, default=0) >= 0:
-        batch.mamba_track_indices = mapping[batch.req_pool_indices, positions]
-    else:
-        batch.mamba_track_indices = _gather_mamba_track_indices(
-            mapping, batch.req_pool_indices, positions
-        )
+
+class RequestTrackSlots(msgspec.Struct, frozen=True):
+    positions: list[int]
+    indices: torch.Tensor
+
+
+def resolve_request_track_slots(
+    pool,
+    req_pool_indices: torch.Tensor,
+    reqs: list[Req],
+    track_positions: list[int] | None = None,
+) -> RequestTrackSlots:
+    """A verify plan can override a position only while its request owns a buffer."""
+    positions = []
+    active = []
+    for i, req in enumerate(reqs):
+        current = req.kv.mamba_next_track_idx
+        position = current if track_positions is None else track_positions[i]
+        positions.append(0 if position is None else position)
+        # Under overlap a freed slot may already belong to another request.
+        active.append(-1 if current is None else position)
+    return RequestTrackSlots(
+        positions, resolve_track_slots(pool, req_pool_indices, active)
+    )

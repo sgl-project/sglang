@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.layers.attention.mamba.prefill_track_metadata import PrefillSnapshots
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -22,6 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
+from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
@@ -124,13 +126,6 @@ class TestRequestEndCheckpoints(CustomTestCase):
                 req.refresh_fill_ids()
                 req.mamba_branching_seqlen = 8
                 req.kv.mamba_last_track_seqlen = None
-                batch = ScheduleBatch(reqs=[req])
-                batch.tree_cache = cache
-                batch.req_to_token_pool = pool
-                batch.token_to_kv_pool_allocator = allocator
-                batch.model_config = SimpleNamespace(
-                    hf_text_config=SimpleNamespace(mamba_chunk_size=4)
-                )
                 with get_context().override_server_args(
                     mamba_radix_cache_strategy=(
                         "extra_buffer_lazy" if lazy else "extra_buffer"
@@ -159,7 +154,13 @@ class TestRequestEndCheckpoints(CustomTestCase):
                                 truncation_align_size=alignment,
                             )
                         self.assertIn(req, adder.can_run_list)
-                        batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+                        prepare_checkpoint(
+                            req,
+                            tree_page=cache.page_size,
+                            snapshots=PrefillSnapshots(4),
+                            pool=pool,
+                            allocator=allocator,
+                        )
                         req.kv.kv_committed_len = req.extend_end
                         cache.checkpoint(req, up_to=req.extend_end)
                         req.prefix_len = req.extend_end

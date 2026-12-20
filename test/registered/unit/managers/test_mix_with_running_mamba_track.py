@@ -24,6 +24,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (  # noqa: E4
 )
 from sglang.srt.managers import schedule_batch as sb  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.mem_cache import prefill_checkpoint  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
@@ -125,7 +126,7 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             ("mamba_cache_chunk_size", lambda: STATE_CHUNK),
             ("mamba_checkpoint_grid", lambda page_size: GRID),
         ):
-            p = patch.object(sb, name, value)
+            p = patch.object(prefill_checkpoint, name, value)
             p.start()
             self.addCleanup(p.stop)
 
@@ -152,21 +153,12 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             return_logprob=False,
             is_prefill_only=True,
         )
-        with patch.object(sb, "get_exec", return_value=_settings(lazy)):
-            entries = [
-                extend._mamba_radix_cache_v2_req_prepare_for_extend(r)
-                for r in extend.reqs
-            ]
-        # The assembly at the end of prepare_for_extend.
-        extend.mamba_prefill_track_mask_cpu = [e.track_mask for e in entries]
-        extend.mamba_track_seqlens_cpu = [e.track_seqlen for e in entries]
-        extend.mamba_track_indices = sb._gather_mamba_track_indices(
-            torch.stack([r.kv.mamba_ping_pong_track_buffer for r in extend.reqs]),
-            extend.req_pool_indices,
-            torch.tensor([e.track_position for e in entries]),
+        pool.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.stack(
+            [r.kv.mamba_ping_pong_track_buffer for r in extend.reqs]
         )
-        extend.mamba_track_mask = torch.tensor([e.track_mask for e in entries])
-        extend.mamba_track_seqlens = torch.tensor([e.track_seqlen for e in entries])
+        extend.device = "cpu"
+        with patch.object(prefill_checkpoint, "get_exec", return_value=_settings(lazy)):
+            extend._prepare_prefill_tracking()
 
         # Decode tails after prepare_for_decode. d0 sits on a track boundary
         # (seq_len 640); in lazy mode the prealloc handed it slot 11 and moved

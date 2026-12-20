@@ -20,13 +20,24 @@ from sglang.kernels.ops.mamba.sconv_tracking import (
     exact_track_seqlen,
     track_window_ends,
 )
-from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_batch import (
-    ScheduleBatch,
-    _MambaRadixCacheV2TrackEntry,
+from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+    PrefillSnapshots,
+    build_prefill_track_plan,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts, prefill_alignment
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    PrefillCheckpoint,
+    prepare_checkpoint,
+)
+from sglang.srt.mem_cache.prefill_plan import (
+    GridPolicy,
+    PrefillCuts,
+    prefill_alignment,
+)
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    branching_checkpoint_depth,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
@@ -48,11 +59,15 @@ def _prepare_extend(
     dcp_enabled: bool = False,
     next_idx: int = 0,
     share_history: bool = False,
-) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
+    branch: int | None = None,
+    remaining: int = 0,
+    state_chunk_size: int = CHUNK,
+    cache_chunk_size: int = CHUNK,
+) -> tuple[PrefillCheckpoint, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
     # The property would otherwise load the HF config for the dummy model.
-    server_args._mamba_cache_chunk_size = CHUNK
+    server_args._mamba_cache_chunk_size = cache_chunk_size
     set_global_server_args_for_scheduler(server_args)
 
     sampling_params = SamplingParams(max_new_tokens=1)
@@ -60,43 +75,106 @@ def _prepare_extend(
     req = Req(
         rid="req",
         origin_input_text="",
-        origin_input_ids=array("q", [1] * (prefix_len + extend_len)),
+        origin_input_ids=array("q", [1] * (prefix_len + extend_len + remaining)),
         sampling_params=sampling_params,
         vocab_size=128,
     )
     req.prefix_len = prefix_len
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
-    req.mamba_branching_seqlen = None
+    req.refresh_fill_ids()
+    req.mamba_branching_seqlen = branch
     req.shares_history = share_history
 
-    batch = ScheduleBatch(reqs=[req])
-    batch.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
-    batch.model_config = SimpleNamespace(
-        hf_text_config=SimpleNamespace(mamba_chunk_size=CHUNK)
-    )
-    batch.tree_cache = SimpleNamespace(page_size=tree_page)
-    batch.req_to_token_pool = MagicMock()
-    batch.req_to_token_pool.get_mamba_ping_pong_other_idx.return_value = 1 - next_idx
-
+    pool = MagicMock()
+    pool.get_mamba_ping_pong_other_idx.return_value = 1 - next_idx
     with patch(
-        "sglang.srt.managers.schedule_batch.get_parallel",
+        "sglang.srt.mem_cache.prefill_checkpoint.get_parallel",
         return_value=SimpleNamespace(dcp_enabled=dcp_enabled),
     ):
-        entry = batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+        entry = prepare_checkpoint(
+            req,
+            tree_page=tree_page,
+            snapshots=PrefillSnapshots(state_chunk_size),
+            pool=pool,
+            allocator=SimpleNamespace(storage=None),
+        )
     return entry, req
 
 
 def _track_seqlen(**kwargs) -> int | None:
     """The donated depth of one extend, or None when it donates no checkpoint."""
     entry, req = _prepare_extend(**kwargs)
-    if not entry.track_mask:
+    if entry.depth is None:
         assert req.kv.mamba_last_track_seqlen is None
         return None
     return req.kv.mamba_last_track_seqlen
 
 
 class TestMambaCheckpointDepth(unittest.TestCase):
+    def test_donated_depth_matches_the_selected_state(self):
+        # A fork displaces the tail only if another checkpoint fits.
+        # The final state and an interior snapshot can have the same depth.
+        branch = branching_checkpoint_depth(192, 0, 128)
+        for extend, rest, depth, wire, source in (
+            (256, 0, 256, 256, None),
+            (320, 127, 256, 257, 4),
+            (320, 128, 128, 129, 2),
+        ):
+            with self.subTest(extend=extend, rest=rest):
+                row, req = _prepare_extend(
+                    tree_page=128,
+                    prefix_len=0,
+                    extend_len=extend,
+                    branch=branch,
+                    remaining=rest,
+                )
+                self.assertEqual(req.kv.mamba_last_track_seqlen, depth)
+                length = PrefillSnapshots(CHUNK).encode_track_seqlen(row, req)
+                self.assertEqual(length, wire)
+                plan = build_prefill_track_plan(
+                    [True], [length], [extend], [0], CHUNK, mamba2=False
+                )
+                self.assertEqual(plan.final_rows, [0] if source is None else [])
+                self.assertEqual(plan.h_src, [] if source is None else [source])
+
+    def test_branch_after_unaligned_row_uses_the_flat_mamba2_offset(self):
+        branch = branching_checkpoint_depth(576, 0, 512)
+        row, req = _prepare_extend(
+            tree_page=512,
+            prefix_len=0,
+            extend_len=1280,
+            branch=branch,
+            remaining=512,
+            state_chunk_size=256,
+            cache_chunk_size=256,
+        )
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 512)
+        length = PrefillSnapshots(256).encode_track_seqlen(row, req)
+        self.assertEqual(length, 513)
+        plan = build_prefill_track_plan(
+            [False, True], [-1, length], [37, 1280], [0, 0], 256, mamba2=True
+        )
+        self.assertEqual(plan.recompute_rows, [1])
+        self.assertEqual(plan.recompute_end_locs, [37 + 512])
+        self.assertEqual(plan.h_src, [])
+
+    def test_branch_in_partial_state_chunk(self):
+        """Synthetic fork below the tree grid exercises the selector's open
+        upper bound independently of the tree's branch rounding."""
+        for remaining, expected in ((511, 512), (512, 576)):
+            with self.subTest(remaining=remaining):
+                row, req = _prepare_extend(
+                    tree_page=512,
+                    prefix_len=0,
+                    extend_len=640,
+                    branch=576,
+                    remaining=remaining,
+                    state_chunk_size=256,
+                )
+                self.assertEqual(row.depth, expected)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, expected)
+
     def test_widened_tree_page_moves_the_donated_depth_onto_it(self):
         # 4066 tokens past a 16384 prefix: the chunk grid would stop at 20416,
         # which a 256-token page cannot name.
@@ -347,9 +425,10 @@ class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
         entry, req = _prepare_extend(
             tree_page=256, prefix_len=300, extend_len=579, share_history=True
         )
-        self.assertTrue(entry.track_mask)
-        self.assertEqual(entry.track_seqlen, exact_track_seqlen(768))
-        self.assertEqual(entry.track_seqlen, -770)
+        self.assertIsNotNone(entry.depth)
+        wire = PrefillSnapshots(CHUNK).encode_track_seqlen(entry, req)
+        self.assertEqual(wire, exact_track_seqlen(768))
+        self.assertEqual(entry.depth, 768)
         self.assertEqual(req.kv.mamba_last_track_seqlen, 768)
 
     def test_a_boundary_less_than_a_state_chunk_into_the_extend_tracks_nothing(self):
@@ -380,8 +459,8 @@ class TestMambaTrackPosition(unittest.TestCase):
                 entry, req = _prepare_extend(
                     tree_page=CHUNK, prefix_len=0, extend_len=96, next_idx=next_idx
                 )
-                self.assertTrue(entry.track_mask)
-                self.assertEqual(entry.track_position, next_idx)
+                self.assertIsNotNone(entry.depth)
+                self.assertEqual(entry.position, next_idx)
                 self.assertEqual(req.kv.mamba_next_track_idx, 1 - next_idx)
 
 
