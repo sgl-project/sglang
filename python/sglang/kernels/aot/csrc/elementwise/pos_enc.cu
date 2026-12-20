@@ -154,6 +154,9 @@ void rotary_embedding(
             query.size(1) == positions.size(1) && (!key.has_value() || key->size(1) == positions.size(1)),
         "query, key and positions must have the same batch_size and seq_len");
   }
+  if (num_tokens == 0) {
+    return;
+  }
 
   // Make sure head_size is valid for query and key
   // hidden_size = num_heads * head_size

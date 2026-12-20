@@ -349,6 +349,8 @@ class RotaryEmbedding(BaseFusedOp):
 
         positions = positions.flatten()
         num_tokens = positions.shape[0]
+        if num_tokens == 0:
+            return query, key
 
         if hasattr(self, "sin_cos_cache"):
             cos_sin = self.sin_cos_cache
@@ -387,6 +389,8 @@ class RotaryEmbedding(BaseFusedOp):
         assert fused_set_kv_buffer_arg is None, (
             "fused_set_kv_buffer_arg is not supported for npu implementation"
         )
+        if positions.numel() == 0:
+            return query, key
         if (
             query.dtype == torch.bfloat16
             and self.cos_sin_cache.dtype == torch.float
@@ -446,6 +450,8 @@ class RotaryEmbedding(BaseFusedOp):
         assert fused_set_kv_buffer_arg is None, (
             "fused_set_kv_buffer_arg is not supported for cpu implementation"
         )
+        if positions.numel() == 0:
+            return query, key
 
         positions = torch.add(positions, offsets) if offsets is not None else positions
         if _is_cpu_amx_available:
@@ -479,6 +485,8 @@ class RotaryEmbedding(BaseFusedOp):
         as the query. The JIT kernel writes it directly for full-head rotary
         and leaves ``query`` untouched; every other path rotates ``query`` and
         casts it into ``q_out``."""
+        if positions.numel() == 0:
+            return query, key
         if offsets is not None:
             positions = positions + offsets
 
@@ -578,6 +586,8 @@ class RotaryEmbedding(BaseFusedOp):
         assert fused_set_kv_buffer_arg is None, (
             "fused_set_kv_buffer_arg is not supported for xpu implementation"
         )
+        if positions.numel() == 0:
+            return query, key
         positions = torch.add(positions, offsets) if offsets is not None else positions
 
         # Fused_qk_rope only supports aligned head_size
