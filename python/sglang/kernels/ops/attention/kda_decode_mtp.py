@@ -296,7 +296,10 @@ def kda_decode_mtp_kernel(
     # CUDA-graph padding rows use slot == -1.
     if slot < 0:
         cute.arch.griddepcontrol_wait()
-        pad_bos = cu_seqlens[i_n]
+        # Dense verify reserves T_LOOP output rows per request.
+        # Graph padding can collapse trailing cu_seqlens entries to the
+        # last live endpoint, so padded rows use their dense batch offset.
+        pad_bos = i_n * T_LOOP
         for i_t in cutlass.range_constexpr(T_LOOP):
             if tidx < HEAD_DIM:
                 o[0, pad_bos + i_t, i_hv, tidx] = cutlass.BFloat16(0.0)

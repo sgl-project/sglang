@@ -334,6 +334,183 @@ def test_cutedsl_cuda_graph_padding_slot_is_safe(N):
         assert torch.count_nonzero(ring[name][N]).item() == 0
 
 
+def _make_repeated_tail_inputs(N, live, num_spec, *, H=8, cache_ring=True, onorm=False):
+    """Build dense MTP verify inputs whose trailing cu_seqlens collapse to live * T_req."""
+    T_req = 1 + num_spec
+    T = N * T_req
+    num_slots = N + 2
+    torch.manual_seed(99)
+
+    base = dict(
+        x_q=torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16),
+        x_k=torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16),
+        x_v=torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16),
+        w_q=torch.randn(H * K, W, device=DEV, dtype=torch.float32) * 0.1,
+        w_k=torch.randn(H * K, W, device=DEV, dtype=torch.float32) * 0.1,
+        w_v=torch.randn(H * K, W, device=DEV, dtype=torch.float32) * 0.1,
+        cs_q=torch.randn(num_slots, H * K, W - 1, device=DEV, dtype=torch.bfloat16),
+        cs_k=torch.randn(num_slots, H * K, W - 1, device=DEV, dtype=torch.bfloat16),
+        cs_v=torch.randn(num_slots, H * K, W - 1, device=DEV, dtype=torch.bfloat16),
+        g=torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16),
+        beta=torch.randn(1, T, H, device=DEV, dtype=torch.bfloat16),
+        A_log=torch.randn(H, device=DEV, dtype=torch.float32),
+        dt_bias=torch.randn(H * K, device=DEV, dtype=torch.float32),
+        recurrent_state=torch.randn(
+            num_slots, H, K, K, device=DEV, dtype=torch.float32
+        ),
+        lower_bound=-5.0,
+    )
+    if onorm:
+        base.update(
+            onorm_gate=torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16),
+            onorm_weight=torch.randn(K, device=DEV, dtype=torch.float32),
+            onorm_eps=1e-6,
+        )
+
+    def _build_kw(n_req, n_live, *, sentinel_pad=False):
+        t_tot = n_req * T_req
+        cu = torch.tensor(
+            [min(i, n_live) * T_req for i in range(n_req + 1)],
+            device=DEV,
+            dtype=torch.int32,
+        )
+        slots = torch.arange(1, n_req + 1, device=DEV, dtype=torch.int32)
+        slots[n_live:] = -1
+        scratch = torch.arange(n_req, device=DEV, dtype=torch.int32)
+        kw = {
+            **base,
+            "x_q": base["x_q"][:, :t_tot].contiguous(),
+            "x_k": base["x_k"][:, :t_tot].contiguous(),
+            "x_v": base["x_v"][:, :t_tot].contiguous(),
+            "g": base["g"][:, :t_tot].contiguous(),
+            "beta": base["beta"][:, :t_tot].contiguous(),
+            "intermediate_state_indices": scratch,
+            "intermediate_conv_q": torch.full(
+                (n_req, T_req, H * K, W - 1),
+                1.5 if sentinel_pad else 0.0,
+                device=DEV,
+                dtype=torch.bfloat16,
+            ),
+            "intermediate_conv_k": torch.full(
+                (n_req, T_req, H * K, W - 1),
+                1.5 if sentinel_pad else 0.0,
+                device=DEV,
+                dtype=torch.bfloat16,
+            ),
+            "intermediate_conv_v": torch.full(
+                (n_req, T_req, H * K, W - 1),
+                1.5 if sentinel_pad else 0.0,
+                device=DEV,
+                dtype=torch.bfloat16,
+            ),
+            "ssm_state_indices": slots,
+            "cu_seqlens": cu,
+        }
+        if onorm:
+            kw["onorm_gate"] = base["onorm_gate"][:, :t_tot].contiguous()
+        if cache_ring:
+            fill = 3.25 if sentinel_pad else 0.0
+            kw.update(
+                intermediate_ssm=None,
+                replayssm_rawv=torch.full(
+                    (num_slots, H, L, K), fill, device=DEV, dtype=torch.bfloat16
+                ),
+                replayssm_rawk=torch.full(
+                    (num_slots, H, L, K), fill, device=DEV, dtype=torch.bfloat16
+                ),
+                replayssm_g=torch.full(
+                    (num_slots, H, L, K), fill, device=DEV, dtype=torch.float32
+                ),
+                replayssm_beta=torch.full(
+                    (num_slots, H, L), fill, device=DEV, dtype=torch.float32
+                ),
+            )
+        else:
+            kw["intermediate_ssm"] = torch.full(
+                (n_req, T_req, H, K, K),
+                2.5 if sentinel_pad else 0.0,
+                device=DEV,
+                dtype=torch.float32,
+            )
+        return kw
+
+    return _build_kw(N, live, sentinel_pad=True), (
+        _build_kw(live, live) if live > 0 else None
+    )
+
+
+@pytest.mark.parametrize(
+    "N,live,num_spec,cache_ring,onorm",
+    [
+        (4, 2, 3, False, False),
+        (4, 2, 3, True, False),
+        (4, 2, 3, True, True),
+        (8, 5, 5, True, False),
+        (4, 0, 3, True, False),
+    ],
+    ids=["snap-pad2", "ring-pad2", "onorm-pad2", "ring-pad3-t6", "all-pad"],
+)
+def test_cutedsl_multiple_padding_requests_zero_all_output_rows(
+    N, live, num_spec, cache_ring, onorm
+):
+    """Under repeated-tail cu_seqlens (e.g. [0, 4, 8, 8, 8]), CUDA-graph replay
+    must zero every padded request's dense output rows [live * T_req :] without
+    relying on allocator block reuse or disturbing unused padding state slots."""
+    T_req = 1 + num_spec
+    kw, kw_live = _make_repeated_tail_inputs(
+        N, live, num_spec, cache_ring=cache_ring, onorm=onorm
+    )
+
+    # Warm up compilation before CUDA-graph capture.
+    _ = fused_kda_decode_mtp_dspark(**kw)
+    torch.cuda.synchronize()
+
+    # Re-seed sentinel values in unused padding scratch/ring rows before capture.
+    kw, _ = _make_repeated_tail_inputs(
+        N, live, num_spec, cache_ring=cache_ring, onorm=onorm
+    )
+    pad_slots = list(range(live + 1, N + 1))
+    unused_before = {}
+    if cache_ring:
+        for name in (
+            "replayssm_rawv",
+            "replayssm_rawk",
+            "replayssm_g",
+            "replayssm_beta",
+        ):
+            unused_before[name] = kw[name][pad_slots].clone()
+    else:
+        unused_before["intermediate_ssm"] = kw["intermediate_ssm"][live:].clone()
+    conv_before = {
+        k: kw[k][live:].clone()
+        for k in ("intermediate_conv_q", "intermediate_conv_k", "intermediate_conv_v")
+    }
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fused_kda_decode_mtp_dspark(**kw)
+    torch.cuda.synchronize()
+
+    # Deterministically poison the captured output address with finite and NaN sentinels.
+    for sentinel in (42.25, float("nan")):
+        out.fill_(sentinel)
+        graph.replay()
+        torch.cuda.synchronize()
+        padded = out[0, live * T_req :]
+        assert not torch.isnan(padded).any().item()
+        assert torch.count_nonzero(padded).item() == 0
+
+    for name, expected in unused_before.items():
+        actual = kw[name][pad_slots] if cache_ring else kw[name][live:]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for name, expected in conv_before.items():
+        torch.testing.assert_close(kw[name][live:], expected, rtol=0, atol=0)
+
+    if live > 0:
+        out_live = fused_kda_decode_mtp_dspark(**kw_live)
+        torch.testing.assert_close(out[:, : live * T_req], out_live, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     import sys
 
