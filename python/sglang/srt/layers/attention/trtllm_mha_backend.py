@@ -2285,7 +2285,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
         kv_pool_is_hnd = False
+        xqa_nvfp4 = self.is_nvfp4_kvcache and self.is_xqa_impl and not uses_native_fp4
         if uses_native_fp4:
+            kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
+            k_cache, v_cache = kv_cache
+        elif xqa_nvfp4:
+            # SM120 XQA decode also consumes the native FP4 cache (packed fp4 +
+            # block scales); a target-verify extend routed to this decode child
+            # (speculative_attention_mode=decode) must build that same view.
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
             k_cache, v_cache = kv_cache
         else:
@@ -2318,7 +2325,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             kv_cache_block_scales = None
         # sink: additional value per head in the denominator of the softmax.
         attention_sink = kwargs.get("sinks", None)
-        if uses_native_fp4:
+        if uses_native_fp4 or xqa_nvfp4:
             k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
             bmm1_scale = q_scale * k_scale * layer.scaling
             bmm2_scale = v_scale

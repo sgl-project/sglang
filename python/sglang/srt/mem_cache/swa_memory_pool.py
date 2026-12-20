@@ -301,6 +301,70 @@ class SWAKVPool(BaseSWAKVPool):
         else:
             return self.full_kv_pool.get_kv_scale_buffer(layer_id_pool)
 
+    def get_raw_kv_buffer(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._wait_for_layer(layer_id)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
+        pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        return pool.get_raw_kv_buffer(layer_id_pool)
+
+    def get_dequant_workspace(self):
+        # Return the dequant workspace of the pool the next layer will use.
+        # FlashInfer's prefill path asks the pool for a view immediately before
+        # calling get_flashinfer_dequant_workspace_kv_buffer with the same
+        # layer; route by kind is done inside that method.  Callers that need
+        # "the" workspace ask the full side (as the full attention does).
+        return self.full_kv_pool.get_dequant_workspace()
+
+    def get_flashinfer_dequant_workspace_kv_buffer(
+        self,
+        layer,
+        req_to_token,
+        req_pool_indices_cpu,
+        extend_prefix_lens_cpu,
+        extend_seq_lens_cpu,
+        page_size,
+        **kwargs,
+    ):
+        self._wait_for_layer(layer.layer_id)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        if is_swa_layer:
+            # A sliding-window sub-pool stores its tokens in SWA ids and a
+            # window layer only reads the prefix's last window tokens (plus
+            # the current chunk when not ragged): dequantize exactly that
+            # tail, translated into the sub-pool's own ids.
+            return self.swa_kv_pool.get_flashinfer_dequant_workspace_kv_buffer(
+                layer,
+                req_to_token,
+                req_pool_indices_cpu,
+                extend_prefix_lens_cpu,
+                extend_seq_lens_cpu,
+                page_size,
+                layer_id_override=layer_id_pool,
+                window=layer.sliding_window_size,
+                index_map=self.full_to_swa_index_mapping,
+                **kwargs,
+            )
+        return self.full_kv_pool.get_flashinfer_dequant_workspace_kv_buffer(
+            layer,
+            req_to_token,
+            req_pool_indices_cpu,
+            extend_prefix_lens_cpu,
+            extend_seq_lens_cpu,
+            page_size,
+            layer_id_override=layer_id_pool,
+            **kwargs,
+        )
+
+    def get_flashinfer_decode_dequant_workspace_kv_buffer(self, layer, *args, **kwargs):
+        self._wait_for_layer(layer.layer_id)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
+        sub_pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
+        return sub_pool.get_flashinfer_decode_dequant_workspace_kv_buffer(
+            layer, *args, layer_id_override=layer_id_pool, **kwargs
+        )
+
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
         assert self.full_to_swa_index_mapping is not None
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.

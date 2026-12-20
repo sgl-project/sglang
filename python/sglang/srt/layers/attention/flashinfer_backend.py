@@ -81,6 +81,32 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _dq_workspace_starts(lens_with_scratch, page_size: int):
+    """Per-request start offsets of a page-aligned dequant workspace.
+
+    The buffer begins with a ``page_size`` dummy prefix; each request then
+    occupies ``ceil(len / page_size) * page_size`` slots.
+    """
+    starts = []
+    next_start = page_size
+    for seq_len in lens_with_scratch:
+        starts.append(next_start)
+        next_start += ((int(seq_len) + page_size - 1) // page_size) * page_size
+    return starts
+
+
+def _dq_page_table(lens_with_scratch, page_size: int, device):
+    """Token offsets of the dequant workspace, skipping the padding gaps."""
+    starts = _dq_workspace_starts(lens_with_scratch, page_size)
+    parts = [
+        torch.arange(start, start + int(seq_len), device=device, dtype=torch.int32)
+        for start, seq_len in zip(starts, lens_with_scratch)
+        if seq_len > 0
+    ]
+    return (torch.cat(parts) if parts else None), starts
+
+
 if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._logging.set_logs(dynamo=logging.ERROR)
     torch._dynamo.config.suppress_errors = True
@@ -420,6 +446,7 @@ class FlashInferAttnBackend(AttentionBackend):
             for access in (self.prefill_kv_access, self.decode_kv_access)
         )
         self.dq_page_table = None
+        self.dq_page_table_swa = None
         self.dq_paged_kernel_lens = None
         self.cpu_req_pool_indices = None
         # FP4 fake-quant prefill/decode exposes an FP8 workspace to FlashInfer.
@@ -444,6 +471,8 @@ class FlashInferAttnBackend(AttentionBackend):
         self.page_size = model_runner.page_size
         self.skip_prefill = skip_prefill
         self.is_multimodal = model_runner.model_config.is_multimodal
+        # The window size the hybrid backends plan their window reads with.
+        self.sliding_window_size = model_runner.sliding_window_size
         assert not (
             model_runner.sliding_window_size is not None
             and model_runner.model_config.is_encoder_decoder
@@ -1108,6 +1137,7 @@ class FlashInferAttnBackend(AttentionBackend):
         the prefill kernel runs.
         """
         self.dq_page_table = None
+        self.dq_page_table_swa = None
         self.dq_paged_kernel_lens = None
         self.cpu_req_pool_indices = None
         if not (
@@ -1147,22 +1177,10 @@ class FlashInferAttnBackend(AttentionBackend):
         # padding gaps; dq_paged_kernel_lens stores real lengths so FlashInfer
         # causal offsets use seq_len - q_len, not page_align(seq_len) - q_len.
         seq_lens_with_scratch = paged_seq_lens + [256]
-        starts = []
-        next_start = self.page_size
-        for seq_len in seq_lens_with_scratch:
-            starts.append(next_start)
-            padded_len = (
-                (seq_len + self.page_size - 1) // self.page_size
-            ) * self.page_size
-            next_start += padded_len
-
         device = forward_batch.req_pool_indices.device
-        indices = [
-            torch.arange(start, start + seq_len, device=device, dtype=torch.int32)
-            for start, seq_len in zip(starts, seq_lens_with_scratch)
-            if seq_len > 0
-        ]
-        self.dq_page_table = torch.cat(indices) if indices else None
+        self.dq_page_table, starts = _dq_page_table(
+            seq_lens_with_scratch, self.page_size, device
+        )
         self.dq_paged_kernel_lens = torch.tensor(
             paged_seq_lens,
             dtype=torch.int32,
@@ -1171,6 +1189,44 @@ class FlashInferAttnBackend(AttentionBackend):
         self.cpu_req_pool_indices = forward_batch.req_pool_indices.to(
             "cpu", non_blocking=True
         )
+        # The sliding-window wrapper reads a window-read tail of the prefix
+        # (window_read): the last min(prefix, window) tokens, plus the current
+        # chunk in the non-ragged mode.  Its own dequant workspace region
+        # mirrors exactly that tail.
+        sw = getattr(self, "sliding_window_size", None)
+        if sw is not None and sw > 0:
+            prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
+            prefix_raw = (
+                prefix_lens_cpu
+                if isinstance(prefix_lens_cpu, list)
+                else prefix_lens_cpu.tolist()
+            )
+            prefix_lens = [int(x) for x in prefix_raw]
+            if use_ragged:
+                swa_lens = [min(p, sw) for p in prefix_lens]
+            else:
+                swa_lens = [
+                    min(p, sw) + (s - p) for p, s in zip(prefix_lens, paged_seq_lens)
+                ]
+            if self._swa_kv_pool is None:
+                # No window sub-pool: the window wrapper reads the tail of the
+                # full pool's dequant workspace region for each request.
+                swa_entries = [
+                    torch.arange(
+                        start + (s - lens),
+                        start + s,
+                        device=device,
+                        dtype=torch.int32,
+                    )
+                    for start, s, lens in zip(starts[:-1], paged_seq_lens, swa_lens)
+                    if lens > 0
+                ]
+                self.dq_page_table_swa = torch.cat(swa_entries) if swa_entries else None
+                return
+
+            self.dq_page_table_swa, _ = _dq_page_table(
+                swa_lens + [256], self.page_size, device
+            )
 
     def _kv_write_scales(self, layer: RadixAttention):
         if self.kv_cache_quant_method.needs_global_scale():
@@ -2285,11 +2341,12 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        dq_page_table_full: Optional[torch.Tensor] = None,
     ):
+        # NVFP4 dequant workspace with 2 wrappers (SWA wrapper 0, full wrapper 1):
+        # each wrapper needs its own page table; SWA one is window-clamped.
         if custom_kv_indices is not None:
-            raise RuntimeError(
-                "NVFP4 custom KV indices are only supported by the single-wrapper FlashInfer path."
-            )
+            dq_page_table_full = custom_kv_indices
         if (
             prefix_lens is None
             and spec_info is not None
@@ -2378,6 +2435,12 @@ class FlashInferIndicesUpdaterPrefill:
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
                 window=window if wrapper_id == 0 else None,
+                custom_kv_indices=(
+                    self.attn_backend.dq_page_table_swa
+                    if wrapper_id == 0
+                    else dq_page_table_full
+                ),
+                custom_kv_lens=(window.lens if wrapper_id == 0 else None),
                 plan=plan,
             )
 
@@ -2498,6 +2561,7 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        custom_kv_lens: Optional[torch.Tensor] = None,
         window: Optional[WindowRead] = None,
         *,
         plan: IterationIds,
@@ -2515,13 +2579,18 @@ class FlashInferIndicesUpdaterPrefill:
             # Normal extend
             # custom_kv_indices uses exact dq_paged_kernel_lens so FlashInfer causal
             # offsets are based on real token counts, not page-aligned padding.
-            if (
-                custom_kv_indices is not None
-                and self.attn_backend.dq_paged_kernel_lens is not None
-            ):
-                kv_indptr[1 : bs + 1] = torch.cumsum(
-                    self.attn_backend.dq_paged_kernel_lens, dim=0
-                )
+            if custom_kv_indices is not None:
+                # Custom (dequant-workspace) page tables carry their own real
+                # lengths: the full wrapper uses dq_paged_kernel_lens; the
+                # sliding-window wrapper uses its window-read lens.
+                if custom_kv_lens is not None:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(custom_kv_lens, dim=0)
+                elif self.attn_backend.dq_paged_kernel_lens is not None:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(
+                        self.attn_backend.dq_paged_kernel_lens, dim=0
+                    )
+                else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(paged_kernel_lens, dim=0)
             else:
                 kv_indptr[1 : bs + 1] = torch.cumsum(paged_kernel_lens, dim=0)
             kv_indptr = kv_indptr[: bs + 1]
@@ -2577,7 +2646,11 @@ class FlashInferIndicesUpdaterPrefill:
                 window_left=window.window if window is not None else -1,
             )
 
-        if use_sliding_window_kv_pool and not use_swa_source:
+        if (
+            use_sliding_window_kv_pool
+            and not use_swa_source
+            and custom_kv_indices is None
+        ):
             assert self._swa_kv_pool is not None
             kv_last_index = kv_indptr[-1]
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
