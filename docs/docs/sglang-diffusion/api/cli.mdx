@@ -87,7 +87,7 @@ Use `sglang generate --help` and `sglang serve --help` for the full argument lis
 - `--lora-alpha {N}`: supply the training alpha when a single-file adapter omits both per-layer alpha tensors and `adapter_config.json`. Do not set it when the adapter already records alpha metadata.
 - PEFT `adapter_config.json` semantics are applied automatically for named adapter slots, RSLoRA, and per-layer `alpha_pattern`. Adapters that require unsupported auxiliary parameters or runtime behavior, such as DoRA, fail before weight injection instead of silently using ordinary LoRA math.
 - `--lora-paths {NAME=PATH ...}`: adapters a request can select in its `lora` field (see [per-request LoRA](/docs/sglang-diffusion/api/openai_api#per-request-lora)). Each is a local file or Hugging Face repo, loaded the first time a request uses it.
-- `--max-loaded-loras {N}`: adapters kept in device memory at once (default 8). Loading another evicts the least recently used request adapter; the server's own adapters stay.
+- `--max-device-loras {N}`: adapters kept in device memory at once (default 8). Loading another evicts the least recently used request adapter; the server's own adapters stay.
 - `--allow-request-lora-paths`: let a request's `lora` field load any local path or Hugging Face repo, not only registered adapters. Loading an adapter otherwise takes the admin key, so enable it only for trusted clients.
 - `--lora-merge-mode {auto|merge|dynamic}`: choose how LoRA is applied. `auto` normally merges regular weights, but keeps FSDP-sharded weights and supported packed weights that cannot merge in place dynamic. It also stays dynamic when an estimate shows that merging would round away more than 50% of the update's norm, including with multiple adapters. `merge` forces merging where supported; `dynamic` applies the active adapters at forward time. See [LoRA management](/docs/sglang-diffusion/api/openai_api#lora-management) to activate multiple adapters through the API.
 - `--num-gpus {N}`: number of GPUs to use
@@ -880,38 +880,38 @@ Use `--backend diffusers` to force vanilla diffusers pipelines when no native SG
   </thead>
   <tbody>
     <tr>
-      <td><code>--backend</code></td>
+      <td><code>{"--backend"}</code></td>
       <td><code>auto</code>, <code>sglang</code>, <code>diffusers</code></td>
       <td>Choose native SGLang, force native, or force diffusers</td>
     </tr>
     <tr>
-      <td><code>--attention-backend</code></td>
+      <td><code>{"--attention-backend"}</code></td>
       <td><code>flash</code>, <code>_flash_3_hub</code>, <code>sage</code>, <code>xformers</code>, <code>native</code></td>
       <td>Attention backend for diffusers pipelines</td>
     </tr>
     <tr>
-      <td><code>--trust-remote-code</code></td>
+      <td><code>{"--trust-remote-code"}</code></td>
       <td>flag</td>
       <td>Required for models with custom pipeline classes</td>
     </tr>
     <tr>
-      <td><code>--vae-tiling</code> and <code>--vae-slicing</code></td>
+      <td><code>{"--vae-tiling"}</code> and <code>{"--vae-slicing"}</code></td>
       <td>flag</td>
       <td>Lower memory usage for VAE decode</td>
     </tr>
     <tr>
-      <td><code>--dit-precision</code> and <code>--vae-precision</code></td>
+      <td><code>{"--dit-precision"}</code> and <code>{"--vae-precision"}</code></td>
       <td><code>fp16</code>, <code>bf16</code>, <code>fp32</code></td>
       <td>Precision controls</td>
     </tr>
     <tr>
-      <td><code>--enable-torch-compile</code></td>
+      <td><code>{"--enable-torch-compile"}</code></td>
       <td>flag</td>
       <td>Enable <code>torch.compile</code></td>
     </tr>
     <tr>
-      <td><code>--cache-dit-config</code></td>
-      <td><code>{PATH}</code></td>
+      <td><code>{"--cache-dit-config"}</code></td>
+      <td><code>{"{PATH}"}</code></td>
       <td>Cache-DiT config for diffusers pipelines</td>
     </tr>
   </tbody>

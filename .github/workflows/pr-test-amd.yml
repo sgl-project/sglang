@@ -20,6 +20,7 @@ on:
   pull_request:
     paths:
       - "python/**"
+      - "!python/sglang/cli/_commands/**"
       - "scripts/ci/**"
       - "test/**"
       - "python/sglang/kernels/aot/**"
@@ -253,7 +254,8 @@ jobs:
               # trailing !(*.md) unchecked for a direct child.
               - "test/!(registered|*.md)/**/!(*.md)"
               - "test/registered/!(unit|e2e|vlm|*.md)/**/!(*.md)"
-              - "test/registered/{unit,e2e}/!(multimodal|*.md)/**/!(*.md)"
+              - "test/registered/unit/!(diffusion|multimodal|*.md)/**/!(*.md)"
+              - "test/registered/e2e/!(multimodal|*.md)/**/!(*.md)"
               # An extglob negation also rejects names it prefixes, such as multimodal_gen.
               - "test/registered/{unit,e2e}/multimodal?*/**/!(*.md)"
               - ".github/workflows/pr-test-amd.yml"
@@ -269,9 +271,7 @@ jobs:
               - ".github/workflows/pr-test-amd.yml"
               - "docker/rocm.Dockerfile"
             vlm:
-              - ".github/workflows/pr-test-amd.yml"
               - "scripts/ci/rerun_groups.py"
-              - "scripts/ci/rerun_test_groups.json"
               - "python/sglang/srt/multimodal/**/!(*.md)"
               - "test/registered/{vlm,unit/multimodal,e2e/multimodal}/**/!(*.md)"
             multimodal_gen:
@@ -282,7 +282,7 @@ jobs:
               # shared_media of _pr-test-detect-changes.yml
               - "python/sglang/media_input/**/!(*.md)"
               - "python/sglang/kernels/ops/mm/**/!(*.md)"
-              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
+              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing,serving_preprocessing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
               - "python/sglang/kernels/ops/diffusion/**"
               - "test/registered/kernels/ops/diffusion/**"
@@ -878,6 +878,7 @@ jobs:
             -e SGLANG_DENOISE_AGG_TOLERANCE=0.3 \
             -e SGLANG_SKIP_CONSISTENCY=1 \
             -e SGLANG_TEST_NUM_INFERENCE_STEPS=5 \
+            -e DIFFUSION_RETRY_DIR=/tmp \
             -e SGLANG_DIFFUSION_ARTIFACT_DIR=/sglang-checkout/diffusion-failures \
             -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
             -e HF_HUB_ENABLE_HF_TRANSFER=1 \
@@ -903,6 +904,7 @@ jobs:
         timeout-minutes: 30
         run: |
           docker exec \
+            -e DIFFUSION_RETRY_DIR=/tmp \
             -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
             -w /sglang-checkout/python \
             ci_sglang python3 sglang/multimodal_gen/test/run_suite.py \
@@ -1044,6 +1046,7 @@ jobs:
             -e SGLANG_DENOISE_AGG_TOLERANCE=0.3 \
             -e SGLANG_SKIP_CONSISTENCY=1 \
             -e SGLANG_TEST_NUM_INFERENCE_STEPS=5 \
+            -e DIFFUSION_RETRY_DIR=/tmp \
             -e SGLANG_DIFFUSION_ARTIFACT_DIR=/sglang-checkout/diffusion-failures \
             -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
             -e HF_HUB_ENABLE_HF_TRANSFER=1 \
