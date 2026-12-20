@@ -73,6 +73,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     parse_request_time_limits,
 )
+from sglang.multimodal_gen.runtime.observability.logging import (
+    _sanitize_for_logging,
+    configure_logger,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -90,11 +94,7 @@ from sglang.multimodal_gen.runtime.utils.common import (
     is_port_available,
     normalize_gpu_ids,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
 from sglang.multimodal_gen.runtime.weights.source import (
     is_explicit_weight_file_reference,
@@ -875,7 +875,7 @@ class ServerArgs(DisaggServerArgsMixin):
     def _bcg_default_warmup_num_frames(self):
         """Best-effort preview of the warmup frame count BCG will capture."""
         try:
-            from sglang.multimodal_gen.runtime.warmup_request_builder import (
+            from sglang.multimodal_gen.runtime.warmup.request_builder import (
                 _resolve_warmup_num_frames,
                 get_model_sampling_defaults,
             )
@@ -985,7 +985,7 @@ class ServerArgs(DisaggServerArgsMixin):
         warmup resolution so --enable-breakable-cuda-graph works standalone;
         requests at any other resolution fall back to eager.
         """
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             _resolve_default_warmup_resolution,
             get_model_sampling_defaults,
         )
