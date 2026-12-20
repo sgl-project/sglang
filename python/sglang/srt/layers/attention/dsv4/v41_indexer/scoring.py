@@ -425,11 +425,8 @@ def prefill_requests(
         )
     assert inputs.seq_lens_cpu is not None
     # First flattened-K column of each request row, as inputs.k_slots lays them out.
-    k_starts = dict(
-        zip(
-            inputs.req_pool_indices.tolist(),
-            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
-        )
+    k_starts = list(
+        itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0)
     )
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
@@ -437,14 +434,11 @@ def prefill_requests(
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
-        lc = int(lens.max().item())
+    for k_start, tok, lens, lc in _request_rows(inputs, req, compress_lens, k_starts):
         if lc == 0:
             continue
         j = torch.arange(lc, device=pos.device)
-        slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+        slots = inputs.k_slots[k_start : k_start + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
@@ -468,6 +462,40 @@ def prefill_requests(
                 candidate_block_size=candidate_block_size,
             ),
         )
+
+
+def _request_rows(
+    inputs: PrefillInputs,
+    req: torch.Tensor,
+    compress_lens: torch.Tensor,
+    k_starts: List[int],
+) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int]]:
+    """(first K column, rows, compressed lengths, visible width) of each request.
+
+    When the caller marks the rows grouped, as an extend lays them out, the host
+    lengths give the rows and the width without a device read. Other layouts, such
+    as prefill CP's interleaved subset of the batch, are read back.
+    """
+    rows = inputs.rows_per_request
+    if (
+        inputs.rows_grouped
+        and rows is not None
+        and len(rows) == len(inputs.seq_lens_cpu)
+        and sum(rows) == compress_lens.shape[0]
+    ):
+        start = 0
+        for k_start, n, seq_len in zip(k_starts, rows, inputs.seq_lens_cpu):
+            if n:
+                tok = torch.arange(start, start + n, device=compress_lens.device)
+                lens = compress_lens[start : start + n]
+                yield k_start, tok, lens, seq_len // inputs.compress_ratio
+            start += n
+        return
+    by_req = dict(zip(inputs.req_pool_indices.tolist(), k_starts))
+    for r in torch.unique_consecutive(req).tolist():
+        tok = (req == r).nonzero().squeeze(1)
+        lens = compress_lens[tok]
+        yield by_req[r], tok, lens, int(lens.max().item())
 
 
 def _score_chunks(

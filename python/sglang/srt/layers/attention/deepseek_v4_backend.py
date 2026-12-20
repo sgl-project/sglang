@@ -4400,6 +4400,8 @@ class DeepseekV4AttnBackend(
                 else None
             ),
             row_shard=row_shard,
+            # The extend's rows, or its late-layer tail's, in batch order.
+            rows_grouped=req is not None,
         )
 
     def _indexer_row_shard(self, layer, *, num_rows: int) -> Optional[RowShard]:
