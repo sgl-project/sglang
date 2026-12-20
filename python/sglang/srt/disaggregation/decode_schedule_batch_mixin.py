@@ -131,6 +131,10 @@ class ScheduleBatchDisaggregationDecodeMixin:
             # PREBUILT does not materialize a local SWA branching window.
             if req.swa_branching_seqlen is not None:
                 req.swa_branching_seqlen = None
+            # The transfer and checksum have succeeded. Checkpointing below
+            # publishes the new suffix and advances the consumed boundary.
+            if getattr(self.tree_cache, "page_metrics_enabled", False):
+                self.tree_cache.record_page_admission(req, req.prefix_len)
             checkpoint_kv_cache(req, self.tree_cache)
             if req.grammar is not None:
                 # FIXME: this try-except block is for handling unexpected xgrammar issue.
