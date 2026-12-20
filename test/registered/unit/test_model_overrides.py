@@ -21,6 +21,7 @@ from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
+from sglang.srt.arg_groups.model_overrides import muse_glimmer as muse_glimmer_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
@@ -2877,6 +2878,37 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
                 declare(device="cuda")
         with self.assertRaisesRegex(ValueError, "DP attention"):
             declare(attn_dp_size=2)
+
+
+class TestMuseGlimmerFp4GemmOverrides(CustomTestCase):
+    @staticmethod
+    def _overrides(fp4_gemm_runner_backend="auto", **platform):
+        args = SimpleNamespace(fp4_gemm_runner_backend=fp4_gemm_runner_backend)
+        facts = {"is_sm120": False, "device_sm": 90}
+        facts.update(platform)
+        with override_platform(**facts):
+            return muse_glimmer_module._muse_glimmer_fp4_gemm_runner_overrides(
+                args, SimpleNamespace()
+            )
+
+    def test_auto_backend_follows_the_sm12x_part(self):
+        for device_sm, backend in ((120, "marlin"), (121, "flashinfer_cutlass")):
+            with self.subTest(device_sm=device_sm):
+                self.assertEqual(
+                    self._overrides(is_sm120=True, device_sm=device_sm),
+                    {"fp4_gemm_runner_backend": backend},
+                )
+
+    def test_backend_is_left_alone_elsewhere_or_when_explicit(self):
+        self.assertEqual(self._overrides(device_sm=100), {})
+        for device_sm in (120, 121):
+            with self.subTest(device_sm=device_sm):
+                self.assertEqual(
+                    self._overrides(
+                        "flashinfer_cudnn", is_sm120=True, device_sm=device_sm
+                    ),
+                    {},
+                )
 
 
 if __name__ == "__main__":
