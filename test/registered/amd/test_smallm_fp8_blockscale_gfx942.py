@@ -76,6 +76,11 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
             (unaligned, wq, ws),
             (x, wq.view(torch.float8_e4m3fn), ws),
             (x, wq, ws.t()),
+            (x.unsqueeze(0), wq, ws),
+            (x, wq[:, : k // 2].contiguous(), ws),
+            (x.cpu(), wq, ws),
+            (x, wq.cpu(), ws),
+            (x, wq, ws.cpu()),
             (_x(4, k, "randn"), wq[:1024], ws[:8]),
             (
                 torch.empty(0, 1024, dtype=torch.bfloat16, device="cuda"),
