@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import time
+from math import log1p
 from typing import TYPE_CHECKING, Callable
 
 import msgspec
@@ -36,15 +37,35 @@ class PageMetrics:
         self.observe = observe
         self.clock = time.monotonic if clock is None else clock
         # Sampling must not perturb the scheduler's random stream.
-        self.draw = random.Random().random if draws is None else iter(draws).__next__
+        self.draw = random.Random().random
+        self.draws = iter(draws) if draws is not None else None
+        self.log_miss = log1p(-sample_rate) if sample_rate < 1 else None
         self.samples: dict[NodeId, list[_Sample]] = {}
 
+    def _offsets(self, pages: int):
+        if self.draws is not None:
+            # An explicit stream specifies one uniform draw per logical page.
+            for offset in range(pages):
+                if next(self.draws) < self.sample_rate:
+                    yield offset
+            return
+
+        # Independent Bernoulli trials have geometrically distributed runs
+        # of misses. Skip those runs in O(1) per sample, even on long nodes.
+        offset = 0
+        while offset < pages:
+            misses = log1p(-self.draw()) / self.log_miss
+            if misses >= pages - offset:
+                break
+            offset += int(misses)
+            yield offset
+            offset += 1
+
     def adopt(self, node: UnifiedTreeNode) -> None:
+        count = len(node.key) // self.page_size
+        pages = range(count) if self.sample_rate == 1 else self._offsets(count)
         now = self.clock()
-        pages = range(len(node.key) // self.page_size)
-        rate = self.sample_rate
-        draw = self.draw
-        samples = [_Sample(i, now) for i in pages if rate == 1 or draw() < rate]
+        samples = [_Sample(i, now) for i in pages]
         if samples:
             self.samples[node.id] = samples
 
