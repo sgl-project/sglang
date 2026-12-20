@@ -293,6 +293,24 @@ The command keeps 32 of 256 routed experts per layer on the GPU. The backing sto
 
 `RadixArk/Qwen4-35B-A3B-NVFP4` and `nvidia/Qwen4-35B-A3B-NVFP4` are both ModelOpt `MIXED_PRECISION` exports with the same layout: the routed experts are NVFP4 (W4A4, group size 16), the n-gram PLE table is FP8 E4M3, and everything else, including the MTP head and the vision tower, stays BF16. Neither export quantizes the KV cache. SGLang resolves both to `modelopt_mixed`, so do not pass `--quantization`. The two exports carry the same tensors and differ only in their calibrated scales, so the **NVFP4 (NVIDIA)** option uses the same flags as **NVFP4** on every platform.
 
+### 2.10 High-concurrency MTP on H100 PCIe and L20 (FP8)
+
+This single-node TP1 measurement checks whether MTP remains useful as the batch grows. It uses `Qwen/Qwen4-35B-A3B-FP8`, a deterministic 256-token input, 128 output tokens, temperature 0, `--disable-radix-cache`, and fixed MTP steps `k=0..3` (`--speculative-algorithm NEXTN --speculative-eagle-topk 1 --speculative-num-steps k --speculative-num-draft-tokens k+1`). Each cell is the request-level TPOT median for three measured rounds. On these workloads, MTP did not cross over to a loss within the tested range.
+
+| Batch | H100 PCIe no MTP (ms) | H100 best MTP (ms) | best k | H100 TPOT reduction | L20 no MTP (ms) | L20 best MTP (ms) | best k | L20 TPOT reduction |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6.75 | 3.93 | 3 | 41.8% | 10.54 | 7.51 | 3 | 28.7% |
+| 2 | 7.19 | 4.83 | 2 | 32.8% | 12.22 | 8.18 | 2 | 33.1% |
+| 4 | 7.87 | 5.30 | 3 | 32.7% | 13.47 | 9.72 | 2 | 27.8% |
+| 8 | 9.12 | 6.12 | 2 | 32.9% | 16.09 | 12.25 | 2 | 23.9% |
+| 16 | 13.70 | 8.12 | 3 | 40.7% | 20.52 | 15.15 | 2 | 26.1% |
+| 32 | 30.93 | 14.49 | 3 | 53.2% | 33.99 | 22.09 | 3 | 35.0% |
+| 64 | 62.35 | 27.90 | 3 | 55.3% | 63.36 | 36.02 | 3 | 43.1% |
+| 128 | 123.28 | 54.36 | 3 | 55.9% | — | — | — | — |
+
+The L20 batch 32 and 64 runs used `--mamba-ssm-dtype bfloat16` to fit the 32 and 64 request states; the baseline and MTP arms used the same setting there. L20 also needs an SM89 QSA decode path that was available as a local patch at measurement time, so reproduce that hardware result only after the corresponding upstream SM89 fallback is available. This fixed-step table is not a validation of `--speculative-adaptive`: its default candidate lists allow only `[0, 1]` at batch 32 and `[0]` at batch 64 (`python/sglang/srt/speculative/adaptive_spec_params.py`), so check the candidate list against your workload before expecting these numbers from adaptive mode. A hardware-dependent batch threshold should be measured for the target model and GPU rather than copied from one vendor's numbers.
+
+
 ## 3. Advanced Usage
 
 <Note>
