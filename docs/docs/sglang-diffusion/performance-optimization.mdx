@@ -129,7 +129,7 @@ These settings should preserve model behavior while changing residency, parallel
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500}}><code>--performance-mode</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--performance-mode"}</code></td>
       <td style={{padding: "9px 12px"}}>You want a safe preset for speed or memory without overriding explicit flags.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/deployment_cookbook">Deployment and Performance Modes</a></td>
     </tr>
@@ -149,7 +149,7 @@ These settings should preserve model behavior while changing residency, parallel
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/ring_sp_performance">Sequence Parallelism</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500}}><code>--encoder-parallel</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--encoder-parallel"}</code></td>
       <td style={{padding: "9px 12px"}}>Text/image encoding is a visible share of the request and the DiT replica sits idle during it.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/encoder_parallel">Encoder Parallelism</a></td>
     </tr>
@@ -169,7 +169,7 @@ These settings should preserve model behavior while changing residency, parallel
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/dynamic_batching">Inference Batching</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500}}><code>--async-output-save</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--async-output-save"}</code></td>
       <td style={{padding: "9px 12px"}}>Image/video encoding and disk writes leave the GPU idle between queued requests.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/performance-optimization#asynchronous-output-saving">Asynchronous output saving</a></td>
     </tr>
@@ -328,12 +328,12 @@ These techniques can change the denoising path, numerical representation, or gen
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500}}>Per-step precision</td>
-      <td style={{padding: "9px 12px"}}>A <code>quality="high"</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
+      <td style={{padding: "9px 12px"}}>A <code>{"quality=\"high\""}</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/attention_backends#per-step-precision">Per-step precision</a></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500}}>FP8 Ulysses exchange</td>
-      <td style={{padding: "9px 12px"}}>Carries the Ulysses all-to-alls of 16-bit attention in E4M3 (<code>ulysses_comm_quantization="fp8"</code>); pays off on PCIe and between nodes.</td>
+      <td style={{padding: "9px 12px"}}>Carries the Ulysses all-to-alls of 16-bit attention in E4M3 (<code>{"ulysses_comm_quantization=\"fp8\""}</code>); pays off on PCIe and between nodes.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/parallelism#the-ulysses-transport">The Ulysses transport</a></td>
     </tr>
   </tbody>
