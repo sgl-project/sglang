@@ -46,16 +46,16 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     request_types,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import init_metrics
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    RequestMetrics,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    RequestMetrics,
-)
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.glm_image import (

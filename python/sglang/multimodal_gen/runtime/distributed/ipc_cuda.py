@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,20 +26,8 @@ logger = init_logger(__name__)
 # and the allocation must stay alive until the consumer maps it.
 # Do not LRU-evict: a live handle that is dropped before the peer maps it
 # silently corrupts the hop.
-_PRODUCER_TENSORS: OrderedDict[tuple[bytes, int], torch.Tensor] = OrderedDict()
+_PRODUCER_TENSORS: dict[tuple[bytes, int, bytes, int], torch.Tensor] = {}
 _WARNED_ASYNC_ALLOC = False
-
-
-def _producer_key(handle: bytes, storage_offset_bytes: int) -> tuple[bytes, int]:
-    return (handle, storage_offset_bytes)
-
-
-def _retain_producer_tensor(
-    handle: bytes, storage_offset_bytes: int, tensor: torch.Tensor
-) -> None:
-    key = _producer_key(handle, storage_offset_bytes)
-    _PRODUCER_TENSORS[key] = tensor
-    _PRODUCER_TENSORS.move_to_end(key)
 
 
 def release_retained_producer_tensors() -> None:
@@ -64,6 +51,15 @@ class CudaIpcRef:
     ref_counter_offset: int
     event_handle: bytes
     event_sync_required: bool
+
+    def _producer_key(self):
+        # Views can share one allocation, but each export has its own counter.
+        return (
+            self.handle,
+            self.storage_offset_bytes,
+            self.ref_counter_handle,
+            self.ref_counter_offset,
+        )
 
     @classmethod
     def from_tensor(cls, tensor: torch.Tensor) -> CudaIpcRef:
@@ -94,7 +90,8 @@ class CudaIpcRef:
             event_handle=event_handle,
             event_sync_required=bool(event_sync_required),
         )
-        _retain_producer_tensor(handle, int(storage_offset_bytes), tensor)
+        if handle is not None and storage_size_bytes:
+            _PRODUCER_TENSORS[ref._producer_key()] = tensor
         return ref
 
     def materialize(self) -> torch.Tensor:
@@ -104,10 +101,13 @@ class CudaIpcRef:
                 self.shape, dtype=dtype, device=f"cuda:{self.device_index}"
             )
 
-        local = _PRODUCER_TENSORS.pop(
-            _producer_key(self.handle, self.storage_offset_bytes), None
-        )
+        local = _PRODUCER_TENSORS.pop(self._producer_key(), None)
         if local is not None:
+            # No peer mapping will consume this export's reference. As in
+            # PyTorch's CUDA storage cache hit, release it exactly once.
+            torch.UntypedStorage._release_ipc_counter_cuda(
+                self.ref_counter_handle, self.ref_counter_offset
+            )
             return local.detach().clone()
 
         torch.cuda._lazy_init()

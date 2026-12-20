@@ -68,9 +68,10 @@ The TP size is set to the minimum required for the selected model size.
 </Note>
 
 
-import { Devstral2Deployment } from "/src/snippets/autoregressive/devstral-2-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/mistralai/devstral-2.jsx";
 
-<Devstral2Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration tips
 

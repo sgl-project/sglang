@@ -1131,7 +1131,7 @@ class WaitingMMRequestBase(ABC):
             recv_embedding,
             **self.recv_embedding_data.get_mm_extra_meta(),
         )
-        indices = getattr(self.recv_req, "token_indices_to_pool", None)
+        indices = self.recv_req.token_indices_to_pool
         if indices is not None:
             seq_len = len(mm_inputs.input_ids)
             if (
@@ -2732,6 +2732,7 @@ class MMReceiverBase(ABC):
             input_embeds=recv_req.input_embeds,
             custom_logit_processor=recv_req.custom_logit_processor,
             require_reasoning=recv_req.require_reasoning,
+            initial_reasoning_state=recv_req.initial_reasoning_state,
             return_hidden_states=recv_req.return_hidden_states,
             return_routed_experts=recv_req.return_routed_experts,
             routed_experts_start_len=recv_req.routed_experts_start_len,

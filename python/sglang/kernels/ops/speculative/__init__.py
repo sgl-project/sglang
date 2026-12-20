@@ -26,6 +26,7 @@ _TRITON_KERNELS = [
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
+    ("gather_spec_extras", "gather_seq_lens_and_bonus"),
     ("multi_layer_eagle", "rotate_input_ids"),
     ("spec_tree", "sgl_build_tree_kernel_efficient_triton"),
     ("spec_tree", "verify_tree_greedy_kernel_triton"),
@@ -119,5 +120,12 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         module="dflash_select",
         capabilities=spec.CUDA_SM100_TO_SM103,
     )
+
+register_op(
+    "speculative.plan_dfly_inputs",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dfly",
+)
 
 __all__ = []
