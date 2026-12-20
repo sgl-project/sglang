@@ -879,6 +879,33 @@ class TestDecodeProjection(unittest.TestCase):
         self.assertTrue(self._fits(available, DecodingRequest(limit, 0)))
         self.assertFalse(self._fits(available, DecodingRequest(limit + 1, 0)))
 
+        # A speculative step allocates 32 rows ahead; the clip and the
+        # projection's reserve both keep them.
+        spec_limit = BaseTokenToKVPoolAllocator.max_new_tokens_for_memory(
+            allocator,
+            100,
+            1 << 30,
+            token_capacity=1000,
+            sliding_window_size=None,
+            chunk_size=None,
+            prefill_retire_lag=0,
+            eviction_interval=0,
+            decode_retire_lag=32,
+        )
+        self.assertEqual(spec_limit, limit + 1 - 32)
+
+        def spec_fits(tokens_left):
+            return self._admits(
+                DecodeProjection(
+                    [DecodingRequest(tokens_left, 0)],
+                    paged_input=1000 - available,
+                    reserve_tokens=32,
+                )
+            )
+
+        self.assertTrue(spec_fits(spec_limit))
+        self.assertFalse(spec_fits(spec_limit + 1))
+
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)
         nodes = (("a", 100), ("b", 40), ("c", 7))

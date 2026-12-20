@@ -184,8 +184,15 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         windows.
         """
         paged_input = -(-input_tokens // self.page_size) * self.page_size
+        # A decode step allocates `decode_retire_lag` rows ahead of the
+        # committed length: one, or a speculative step's double write.
+        decode_ahead = max(1, decode_retire_lag)
         return max(
-            0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
+            0,
+            min(
+                max_new_tokens,
+                token_capacity - paged_input - self.page_size - decode_ahead,
+            ),
         )
 
     def window_pool_names(self) -> Tuple[str, ...]:

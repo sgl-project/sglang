@@ -61,6 +61,7 @@ from sglang.srt.managers.schedule_batch import (
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -306,6 +307,9 @@ class PrefillAdder:
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
+        # Each exact-length decode keeps the rows its last step allocates
+        # ahead of the committed length: one, or a speculative step's double write.
+        self._decode_reserve_tokens = max(IGNORE_EOS_RESERVE_TOKENS, get_decode_ahead())
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted. A
@@ -1137,7 +1141,7 @@ class PrefillAdder:
         return DecodeProjection(
             requests=self._decoding_requests([*running, *admitted]),
             paged_input=self._paged_input(req),
-            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            reserve_tokens=self._decode_reserve_tokens,
             upfront_tokens=self._estimated_tokens(running, running=True)
             + self._estimated_tokens(admitted, running=False),
             headroom=self._decode_headroom,
@@ -1155,7 +1159,7 @@ class PrefillAdder:
             + self._exact_tokens(admitted)
             + self._estimated_tokens(admitted, running=False),
             paged_input=self._paged_input(req),
-            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            reserve_tokens=self._decode_reserve_tokens,
             headroom=self._decode_headroom,
         )
 
@@ -1203,7 +1207,7 @@ class PrefillAdder:
         """What the exact-length ``reqs`` decode to their ends, with the
         reserve of each."""
         tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
-        return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
+        return sum(t + self._decode_reserve_tokens for t in tokens_left if t > 0)
 
     def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
         """What the other ``reqs`` may decode, as the total budget charges
