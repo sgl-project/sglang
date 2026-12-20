@@ -2,6 +2,7 @@
 """Direct worker-to-worker transfers using the existing Mooncake buffer manager."""
 
 import asyncio
+import ipaddress
 import logging
 import pickle
 import uuid
@@ -11,6 +12,7 @@ import zmq
 import zmq.asyncio
 
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+    load_reply,
     pack_fields,
     unpack_fields,
 )
@@ -24,18 +26,65 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
 from sglang.multimodal_gen.runtime.disaggregation.transport.manager import (
     DiffusionTransferManager,
 )
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    RequestUnpickler,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.srt.utils.network import NetworkAddress, restrict_zmq_peers, zmq_connect
 
 logger = logging.getLogger(__name__)
+
+
+def bind_router(context, socket, endpoint):
+    """Resolve once and apply the same TCP peer policy as SRT before binding."""
+    if not endpoint.startswith("tcp://"):
+        raise ValueError("Expected a TCP stage endpoint")
+    address = NetworkAddress.parse(endpoint.removeprefix("tcp://"))
+    if address.host == "*":
+        raise ValueError("Stage endpoints require a concrete address")
+    address = address.resolved()
+    ip = ipaddress.ip_address(address.host)
+    if (getattr(ip, "ipv4_mapped", None) or ip).is_unspecified:
+        raise ValueError("Stage endpoints require a concrete address")
+    if address.is_ipv6:
+        socket.setsockopt(zmq.IPV6, 1)
+    restrict_zmq_peers(context, socket)
+    socket.bind(address.to_tcp())
+
+
+async def decode_request(socket, frames, allowed_globals, *, coordinator=False):
+    """Reject invalid REQ envelopes and messages without retiring the ROUTER."""
+    if len(frames) != 3 or frames[1] != b"":
+        return None
+    try:
+        message = RequestUnpickler(frames[-1], allowed_globals).load()
+        if isinstance(message, dict) and isinstance(message.get("method"), str):
+            return message
+        if coordinator:
+            batch = message if isinstance(message, list) else [message]
+            if len(batch) == 1 and isinstance(batch[0], Req):
+                return message
+    except Exception:
+        # Do not echo untrusted class names or decoder exceptions to the peer.
+        pass
+    await socket.send_multipart(
+        [*frames[:-1], pickle.dumps({"error": "Invalid stage request"})]
+    )
+    return None
 
 
 async def rpc(context, endpoint, message, timeout):
     """one private socket per call so cancellation cannot disturb another request"""
     socket = context.socket(zmq.REQ)
     socket.setsockopt(zmq.LINGER, 0)
-    socket.connect(endpoint)
     try:
+        if "[" in endpoint:
+            socket.setsockopt(zmq.IPV6, 1)
+        zmq_connect(socket, endpoint)
         await socket.send(pickle.dumps(message))
-        reply = pickle.loads(await asyncio.wait_for(socket.recv(), timeout))
+        reply = load_reply(await asyncio.wait_for(socket.recv(), timeout))
+        if not isinstance(reply, dict):
+            raise ValueError("Invalid stage reply")
         if "error" in reply:
             raise RuntimeError(reply["error"] or "Remote deployment request failed")
         return reply

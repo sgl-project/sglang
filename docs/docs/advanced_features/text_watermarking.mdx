@@ -320,13 +320,13 @@ A detector written from scratch instead of reusing this package must implement t
 | Feature | Status | Behavior and validation |
 | --- | --- | --- |
 | CUDA graphs | Verified | Decode graphs, eager fallback, and fused state updates use the same selector contract. |
-| Overlap scheduling | Verified | Prompt initialization is carried with the delayed sampling batch. |
+| Overlap scheduling | Verified | Prompt initialization is carried with the step's sampling batch. |
 | Tensor parallelism | Verified | TP2 and TP4 ordinary decode, plus NEXTN with TP2, produce detectable output without rank divergence. |
 | Mixed enabled and disabled requests | Verified | Keys, context windows, histories, and enablement are resolved per request. |
 | JSON schema and regex grammars | Verified | Grammar masking runs before watermark selection; strict outputs remain valid and detectable. |
 | Streaming chat completions | Verified | Streaming and non-streaming requests use the same watermark state and token selection. |
 | Parallel sampling (`n > 1`) | Verified | Each generated choice owns independent request state and history. |
-| Output log probabilities | Verified | Ordinary and speculative decode report the pre-watermark target distribution. Logits are cloned only for requests that ask for log probabilities. |
+| Output log probabilities | Verified | Ordinary and speculative decode report the pre-watermark target distribution. Logits are cloned for requests that ask for log probabilities and for entropy-gated (`max_probability < 1.0`) block verification. |
 | Top-k, top-p, and min-p | Verified | The selector reproduces SGLang's combined truncation support before keyed selection. |
 | Maximum-probability gate | Verified | Positions above `max_probability` use ordinary sampling and do not consume the repeated-context budget. |
 | Logit bias and frequency, presence, and repetition penalties | Verified | These transforms run before watermark selection. |
@@ -340,16 +340,21 @@ A detector written from scratch instead of reusing this package must implement t
 | EAGLE and EAGLE3 speculative decoding | Verified | Tree nodes use their own ancestor-derived contexts. |
 | NEXTN speculative decoding | Verified | NEXTN resolves to the EAGLE verification path. |
 | DSPARK speculative decoding | Verified | Verify rows form a linear chain; each row's context is the committed tail followed by the earlier draft tokens. On a forced row, DSPARK's rejection-sampling accept, with or without block verification, emits exactly the watermarked token. |
+| DFLASH speculative decoding | Supported | Use a CUDA build with sampled verification and the default acceptance thresholds of 1. The target selects the marked token at each eligible row. Only committed draft tokens and the bonus token advance the watermark state. Built-in speculative decoding requires `min_p=0`. |
 | Pipeline-parallel speculative decoding | Rejected | Startup validation fails closed. |
-| Other speculative algorithms | Rejected | Startup validation fails closed. |
+| Other speculative algorithms | Rejected unless opted in | Startup validation fails closed unless an external block verifier opts in via `CustomSpecAlgo.supports_watermark_block_verify()`. |
 | `--speculative-use-rejection-sampling` | Rejected | Startup validation fails closed. |
 | Custom logit processors | Rejected | Startup validation fails closed because processor ordering is not defined. |
 | Token-oracle sampling backend | Rejected | Startup validation fails closed because oracle-selected tokens bypass the watermark selector. |
 | Beam search | Rejected | Request validation rejects watermarked beam-search requests. |
 | Diffusion LLM | Rejected | Startup validation fails closed. |
-| PD disaggregation | Rejected | Startup validation fails closed because watermark state is not transferred between workers. |
+| PD disaggregation | Supported with PP1 | Upgrade both workers before enabling watermarking and use the same algorithm and settings on both. Workers compare deployment settings at bootstrap. Decode rebuilds the same conservative context history used on retraction from the prompt tail and committed output tokens. |
 | Embedded Rust API server | Rejected | Startup validation fails closed. |
 | Non-CUDA devices | Rejected | Startup validation fails closed. |
+
+Keep watermarking disabled on both workers during a rolling binary upgrade. Older decoders can ignore the policy advertised at bootstrap. Enable the same policy on both workers before routing marked traffic to the pool.
+
+To roll back, stop routing new requests to the marked pool and drain its in-flight requests. Disable watermarking on both roles before downgrading either worker.
 
 In speculative decoding, verification clones the target logits before forcing, so target-model log-probability computation still sees the pre-watermark distribution. Each draft node gets its own context, rebuilt from its ancestors in the verify tree. Repeated-context admission is conservative across the whole tree: once a context hash appears in an earlier row, later rows with the same hash are not forced, even on sibling branches. This keeps duplicate entries out of the history, but reconvergent wide trees may carry less signal.
 

@@ -2,8 +2,8 @@
 
 import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -33,12 +33,22 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    PrefillAttentionBreaks,
+    PrefillAttentionState,
+    captured_mha_companion_layers,
+    note_prefill_attention_break,
+    prefill_attention_replay_scope,
+    record_prefill_attention_breaks,
+    restore_prefill_attention_state,
+    restoring_prefill_attention_breaks,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def _static_pool_translator():
@@ -134,7 +144,6 @@ def _load_batch_runner(backend):
     runner._is_full_backend = False
     runner._is_breakable_backend = isinstance(backend, BreakableCudaGraphBackend)
     runner.backend = backend
-    runner.has_mha_companion_layers = False
     runner._prefill_static_buffers = None
     runner.static_draft_hidden_states = None
     runner.capture_return_pooled_hidden_states = False
@@ -405,6 +414,120 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertIs(static_batch.input_candidate_selectors, selectors)
         self.assertEqual(static_batch.token_ids_logprobs, [[7]])
 
+    @staticmethod
+    def _state_batch(state):
+        batch = SimpleNamespace(
+            mha_one_shot=state.mha_one_shot,
+            mha_return_lse=state.mha_return_lse,
+            attn_attend_prefix_cache=state.attn_attend_prefix_cache,
+        )
+        batch.set_attn_attend_prefix_cache = lambda value: setattr(
+            batch, "attn_attend_prefix_cache", value
+        )
+        return batch
+
+    def test_breakable_static_batch_starts_each_replay_in_the_default_attention_state(
+        self,
+    ):
+        """Replay skips the restore for graphs whose breaks all saw the default
+        attention state. That holds because load_batch builds every static batch
+        in it, even from a serving batch an eager forward left fields set on."""
+        runner = _load_batch_runner(SimpleNamespace())
+        runner._is_breakable_backend = True
+        forward_batch = _three_token_extend(runner)
+        PrefillAttentionState(
+            mha_one_shot=True, mha_return_lse=True, attn_attend_prefix_cache=True
+        ).apply(forward_batch)
+
+        static_batch, _ = runner.load_batch(forward_batch)
+
+        self.assertEqual(
+            PrefillAttentionState.of(static_batch), PrefillAttentionState()
+        )
+
+    def test_breakable_capture_keeps_only_graphs_that_restore_state(self):
+        """Each graph keeps the states its own breaks saw, in order; a graph
+        whose breaks all saw the default state is left out, so it replays
+        without the restore."""
+        layer = object()
+        mha = PrefillAttentionState(
+            mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
+        )
+        states_by_size = {
+            8: [mha, PrefillAttentionState()],
+            16: [PrefillAttentionState(), PrefillAttentionState()],
+        }
+        captured = {}
+        for size, states in states_by_size.items():
+            # A breakable capture notes each break it registers, once.
+            with record_prefill_attention_breaks() as breaks:
+                for state in states:
+                    note_prefill_attention_break(layer, self._state_batch(state))
+            captured[ShapeKey(size=size)] = breaks
+
+        restoring = restoring_prefill_attention_breaks(captured)
+
+        self.assertEqual(
+            {key.size: breaks.states for key, breaks in restoring.items()},
+            {8: {layer: states_by_size[8]}},
+        )
+        self.assertEqual(captured_mha_companion_layers(captured, [None]), [])
+
+    def test_breakable_capture_detects_the_mha_companion(self):
+        """A captured MHA companion break, in any graph, marks the capture; a
+        companion layer that no graph broke at does not."""
+        mla_layer, mha_layer, unused_layer = object(), object(), object()
+        mla, mha = PrefillAttentionState(), PrefillAttentionState(mha_one_shot=True)
+        default_only = {
+            ShapeKey(size=8): PrefillAttentionBreaks(states={mla_layer: [mla]}),
+        }
+        self.assertEqual(restoring_prefill_attention_breaks(default_only), {})
+        self.assertEqual(
+            captured_mha_companion_layers(default_only, [None, mha_layer]), []
+        )
+
+        with_companion = {
+            **default_only,
+            ShapeKey(size=16): PrefillAttentionBreaks(
+                states={mla_layer: [mla], mha_layer: [mha]}
+            ),
+        }
+        self.assertEqual(
+            set(restoring_prefill_attention_breaks(with_companion)),
+            {ShapeKey(size=16)},
+        )
+        self.assertEqual(
+            captured_mha_companion_layers(
+                with_companion, [None, mha_layer, unused_layer]
+            ),
+            [mha_layer],
+        )
+
+    def test_breakable_replay_restores_only_graphs_that_need_it(self):
+        """A graph that restores state replays inside the restore and gets its
+        own captured state back at each break; every other graph, and every
+        full-graph replay, replays without it."""
+        layer = object()
+        mha = PrefillAttentionState(
+            mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
+        )
+        restoring = {ShapeKey(size=8): PrefillAttentionBreaks(states={layer: [mha]})}
+
+        def replay(restoring, size):
+            # load_batch builds a new static batch, in the default state, for
+            # every replay.
+            static_batch = self._state_batch(PrefillAttentionState())
+            with prefill_attention_replay_scope(restoring, ShapeKey(size=size)):
+                restore_prefill_attention_state(layer, static_batch)
+            return PrefillAttentionState.of(static_batch)
+
+        self.assertEqual(
+            [replay(restoring, size) for size in (8, 16, 8)],
+            [mha, PrefillAttentionState(), mha],
+        )
+        # Full graphs record no breaks, so nothing is published for them.
+        self.assertEqual(replay(MappingProxyType({}), 8), PrefillAttentionState())
+
     def test_prefix_chunk_capacity_is_aggregate_and_can_be_overridden(self):
         graph_config = SimpleNamespace(
             prefill=SimpleNamespace(full_prefill_prefix_chunk_tokens=None, max_bs=8)
@@ -577,7 +700,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner.max_context_size = None
         runner.max_seq_len = None
         runner._capture_chunked_prefix = False
-        runner.has_mha_companion_layers = False
 
         batch = ForwardBatch(
             forward_mode=ForwardMode.EXTEND,
@@ -621,6 +743,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                         prefix_lens=[0, 0],
                         return_logprob=False,
                         multimodal_inputs=mm_inputs,
+                        reqs=[],
+                        has_bidir_reqs=False,
                     )
                     self.assertEqual(
                         _local_prefill_cuda_graph_vote(
@@ -646,7 +770,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner.max_seq_len = None
         runner.backend = SimpleNamespace()
         runner.prefill_backend_name = Backend.FULL
-        runner.has_mha_companion_layers = False
         runner._prefix_chunk_len = 2
         runner._prefix_capture_variants = (1, 2, 4)
 
@@ -662,6 +785,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             contains_mm_inputs=lambda: False,
             return_logprob=False,
             extend_prefix_lens_cpu=[8],
+            bidir_blocks=None,
         )
 
         # Prefix hits in BCG/TC-piecewise and ordinary non-MLA FullCG use the
@@ -692,14 +816,117 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
 
+    def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.backend = SimpleNamespace()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner._capture_chunked_prefix = False
+
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4]),
+            out_cache_loc=torch.arange(4),
+            seq_lens_sum=4,
+            extend_prefix_lens_cpu=[0],
+            bidir_blocks=[(2, 4)],
+        )
+        self.assertFalse(runner.can_run_graph(batch))
+        batch.bidir_blocks = None
+        self.assertTrue(runner.can_run_graph(batch))
+
+        schedule_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: 1,
+            extend_num_tokens=4,
+            input_embeds=None,
+            replace_embeds=None,
+            prefix_lens=[0],
+            return_logprob=False,
+            multimodal_inputs=None,
+            reqs=[SimpleNamespace(bidir_prefix_len=2)],
+            has_bidir_reqs=True,
+            decoding_reqs=None,
+        )
+        self.assertFalse(
+            _local_prefill_cuda_graph_vote(
+                local_batch=schedule_batch,
+                num_tokens=4,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=None,
+                model_config=None,
+            )
+        )
+        schedule_batch.reqs = [SimpleNamespace(bidir_prefix_len=-1)]
+        schedule_batch.has_bidir_reqs = False
+        self.assertTrue(
+            _local_prefill_cuda_graph_vote(
+                local_batch=schedule_batch,
+                num_tokens=4,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=None,
+                model_config=None,
+            )
+        )
+
+
+class TestExtendForwardKwargs(CustomTestCase):
+    def test_input_embeds_take_the_model_dtype(self):
+        """A fixed bfloat16 would reach the layers of a model that runs another dtype."""
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                runner = ModelRunner.__new__(ModelRunner)
+                runner.support_pp = False
+                runner.is_generation = True
+                runner.dtype = dtype
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=1,
+                    input_ids=torch.arange(2),
+                    input_embeds=torch.zeros(2, 8, dtype=torch.float32),
+                    req_pool_indices=torch.tensor([0]),
+                    seq_lens=torch.tensor([2]),
+                    out_cache_loc=torch.arange(2),
+                    seq_lens_sum=2,
+                )
+
+                kwargs = runner._extend_forward_kwargs(batch, pp_proxy_tensors=None)
+
+                self.assertEqual(kwargs["input_embeds"].dtype, dtype)
+
 
 class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
     @staticmethod
-    def _runner(counter, is_full_backend=True):
+    def _runner(counter, is_full_backend=True, layer_split=False):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = is_full_backend
+        pool = (
+            runner_module.LayerSplitDSATokenToKVPool.__new__(
+                runner_module.LayerSplitDSATokenToKVPool
+            )
+            if layer_split
+            else SimpleNamespace()
+        )
+        pool.layer_transfer_counter = counter
         runner.model_runner = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(layer_transfer_counter=counter),
+            token_to_kv_pool=pool,
             model=torch.nn.Module(),
         )
         return runner
@@ -733,6 +960,34 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.start()
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
+
+    def test_layer_split_breakable_replay_uses_counter_registered_after_capture(self):
+        runner = self._runner(None, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter = LayerWiseLoadCounter(num_layers=3)
+        counter.set_consumer(counter.update_producer())
+        runner.model_runner.token_to_kv_pool.layer_transfer_counter = counter
+        replayed = threading.Event()
+
+        def replay():
+            runner._wait_for_layer_loads()
+            replayed.set()
+
+        waiter = threading.Thread(target=replay, daemon=True)
+        waiter.start()
+        for layer in range(2):
+            counter.complete(0, layer)
+        self.assertFalse(replayed.wait(timeout=0.2))
+        counter.complete(0, 2)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        self.assertTrue(replayed.is_set())
+
+    def test_layer_split_breakable_replay_without_host_load_skips_wait(self):
+        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
+        runner = self._runner(counter, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter.wait_until.assert_not_called()
 
     def test_breakable_replay_of_an_external_body_waits_for_every_layer(self):
         counter = LayerWiseLoadCounter(num_layers=3)

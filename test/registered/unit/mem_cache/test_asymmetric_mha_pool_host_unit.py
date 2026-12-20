@@ -13,7 +13,7 @@ from sglang.srt.platforms.interface import PlatformCapabilities
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _make_host(layout: str) -> AsymmetricMHATokenToKVPoolHost:
@@ -122,6 +122,7 @@ class TestAsymmetricMHATokenToKVPoolHost(CustomTestCase):
         host.page_num = 4
         host.v_head_dim = 8
         buffer_info = SimpleNamespace(
+            buffers=SimpleNamespace(k=(), v=()),
             device=torch.device("cuda"),
             head_num=host.head_num,
             head_dim=host.head_dim,

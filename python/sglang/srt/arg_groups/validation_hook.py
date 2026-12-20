@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
@@ -22,6 +21,7 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
+    model_config_of,
     resolved_view,
     resolving_view,
 )
@@ -81,13 +81,29 @@ def check_watermark_server_args(server_args: Any) -> None:
         )
     if cfg.dllm_algorithm is not None:
         raise ValueError("--enable-watermark is not supported with diffusion LLM")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("--enable-watermark is not supported with PD disaggregation")
-    if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
+    if cfg.disaggregation_mode in ("prefill", "decode") and cfg.pp_size > 1:
         raise ValueError(
-            "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "
-            f"EAGLE3, and DSPARK, got {cfg.speculative_algorithm!r}"
+            "--enable-watermark with PD disaggregation requires --pp-size 1"
         )
+    if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if not algorithm.supports_watermark_block_verify():
+            raise ValueError(
+                f"--enable-watermark does not support speculative algorithm {algorithm.name}"
+            )
+        if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
+            raise ValueError(
+                f"{algorithm.name} watermarking requires real draft acceptance"
+            )
+        if (
+            cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                f"{algorithm.name} watermarking requires acceptance thresholds of 1"
+            )
     if cfg.pp_size > 1 and cfg.speculative_algorithm is not None:
         raise ValueError(
             "--enable-watermark is not supported with pipeline-parallel "
@@ -128,25 +144,32 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "ssl_ca_certs",
     "ssl_keyfile_password",
     "enable_ssl_refresh",
+    "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
-    "tokenizer_backend",
     "tokenizer_metrics_allowed_custom_labels",
     # The Rust multimodal pipelines keep no preprocessing-artifact cache, and
     # Python's changes the pad values of the items it serves. A model package
     # whose Rust server caches honors it (`rust_server_unsupported_args`).
     "mm_preprocess_cache_size_mb",
-    # The Rust server has no encoder dispatch.
+    # The Rust server has no encoder dispatch; an external router can supply
+    # one (SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF).
     "language_only",
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
     "delete_ckpt_after_loading",
+    # The Rust server does not serve the /checkpoint routes.
+    "checkpoint_prepare_on_startup",
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
@@ -160,18 +183,23 @@ def rust_server_unsupported_args(
     except those a model package's Rust server ``honored`` itself.
 
     An argument counts as set when it differs from its default; where the
-    default is off (``None``, ``False`` or empty), any falsy value is off too.
+    default is off (``None``, ``False`` or empty), a falsy value is normally off too.
     """
     cfg = resolving_view(server_args)
     defaults = {
         field.name: _field_default(field) for field in record_fields(type(server_args))
     }
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        honored = (*honored, "language_only")
     offending = []
     for name in RUST_SERVER_UNSUPPORTED_ARGS:
         if name in honored:
             continue
         value, default = getattr(cfg, name), defaults[name]
-        if default is None or default is False or default == []:
+        if name == "allowed_local_media_paths":
+            # An explicit empty allowlist denies every local media file.
+            is_set = value is not None
+        elif default is None or default is False or default == []:
             is_set = bool(value)
         else:
             is_set = value != default
@@ -195,9 +223,31 @@ def rust_server_refusal(offending: List[str], separator: str = ", ") -> ValueErr
     )
 
 
+def _validate_external_encoder_handoff(cfg: Any) -> None:
+    if not cfg.language_only or not envs.SGLANG_RUST_SERVER.get():
+        raise ValueError(
+            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only and "
+            "SGLANG_RUST_SERVER=1."
+        )
+    if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
+        raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
+    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler"):
+        raise ValueError(
+            "External encoder handoff requires --encoder-transfer-backend "
+            f"zmq_to_scheduler, got {cfg.encoder_transfer_backend}."
+        )
+    if cfg.enable_adaptive_dispatch_to_encoder:
+        raise ValueError(
+            "--enable-adaptive-dispatch-to-encoder is incompatible with external "
+            "encoder handoff."
+        )
+
+
 def validate_rust_server_unsupported_args(server_args: Any) -> None:
     """Refuse, in Rust-server mode, every argument the Rust server would ignore
     (``rust_server_unsupported_args``)."""
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        _validate_external_encoder_handoff(resolving_view(server_args))
     if not envs.SGLANG_RUST_SERVER.get():
         return
     offending = rust_server_unsupported_args(server_args)
@@ -217,6 +267,62 @@ def validate_response_store(server_args: Any) -> None:
 
 def validate_uocr_document_config(server_args: Any) -> None:
     UocrDocumentConfig.from_args(resolving_view(server_args))
+
+
+def validate_training_free_loop(server_args: Any) -> None:
+    """--training-free-loop: a valid config, for a model whose decoder stack
+    can loop, in a configuration the loop supports."""
+    from sglang.srt.layers.utils.looped_layers import loopable_call_contract
+    from sglang.srt.layers.utils.training_free_loop import (
+        check_loop_placement,
+        parse_loop_config,
+        unsupported_with,
+    )
+
+    cfg = resolving_view(server_args)
+    config = parse_loop_config(cfg.training_free_loop)
+    if config is None:
+        return
+    model_config = model_config_of(server_args)
+    loopable_call_contract(model_config.hf_config.architectures or [])
+    check_loop_placement(
+        config,
+        num_hidden_layers=model_config.num_hidden_layers,
+        pp_size=cfg.pp_size,
+    )
+    chunk = cfg.chunked_prefill_size
+    unsupported = unsupported_with(
+        config,
+        enabled=(
+            ("speculative decoding", cfg.speculative_algorithm is not None),
+            ("--enable-return-aux-hidden-states", cfg.enable_return_aux_hidden_states),
+            ("DP attention", attn_dp_enabled_of(cfg)),
+            ("PD disaggregation", cfg.disaggregation_mode != "null"),
+            ("--enable-two-batch-overlap", cfg.enable_two_batch_overlap),
+            ("--cpu-offload-gb", cfg.cpu_offload_gb > 0),
+            ("--offload-group-size", cfg.offload_group_size > 0),
+            (
+                "--enable-mixed-chunk",
+                cfg.enable_mixed_chunk and chunk is not None and chunk > 0,
+            ),
+            ("--enable-eplb", cfg.enable_eplb),
+            (
+                "--expert-distribution-recorder-mode",
+                cfg.expert_distribution_recorder_mode is not None,
+            ),
+            ("--enable-torch-compile", cfg.enable_torch_compile),
+            # Only the SGLang implementations build their stack with make_layers.
+            (
+                f"--model-impl {cfg.model_impl}",
+                cfg.model_impl not in ("auto", "sglang"),
+            ),
+        ),
+        layernorm_sp=cfg.enable_layernorm_sp,
+    )
+    if unsupported:
+        raise ValueError(
+            "--training-free-loop is not supported with " + ", ".join(unsupported)
+        )
 
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
@@ -300,6 +406,15 @@ def check_server_args(server_args: Any):
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
         f"Got: {cfg.pp_max_micro_batch_size}"
     )
+    if cfg.max_running_requests_cap is not None:
+        assert cfg.max_running_requests_cap >= 1, (
+            "max_running_requests_cap must be a positive integer or None. "
+            f"Got: {cfg.max_running_requests_cap}"
+        )
+        assert cfg.pp_size == 1, (
+            "max_running_requests_cap does not support pipeline parallelism; "
+            "use --pp-max-micro-batch-size instead."
+        )
 
     if cfg.device == "npu":
         from sglang.srt.hardware_backend.npu.compile_backend import (
@@ -335,6 +450,16 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
+
+    if cfg.checkpoint_prepare_on_startup:
+        assert cfg.enable_memory_saver, (
+            "--checkpoint-prepare-on-startup requires --enable-memory-saver"
+        )
+        # /checkpoint/prepare and /checkpoint/restore are ADMIN_FORCE.
+        assert cfg.admin_api_key, (
+            "--checkpoint-prepare-on-startup requires --admin-api-key "
+            "(or SGLANG_ADMIN_API_KEY)"
+        )
 
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1), (
         "multi-node data-parallel replicas are not supported; use attention DP "
@@ -410,6 +535,8 @@ def check_server_args(server_args: Any):
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
+    assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
+    validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
 
@@ -426,9 +553,17 @@ def check_server_args(server_args: Any):
         assert cfg.schedule_policy in [
             "fcfs",
             "lof",
+            "lpm",
+            "shortest-prefill-first",
+            "uniboost",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
+        if cfg.enable_uniboost_gamma_ada:
+            raise ValueError(
+                "--enable-uniboost-gamma-ada is incompatible with --enable-priority-scheduling"
+            )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
                 "--enable-unified-memory turns priority preemption off: a "
@@ -455,59 +590,6 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
-    halving_chunks = cfg.shortest_prefill_boundary_halving_chunks
-    budget_min_ratio = cfg.shortest_prefill_budget_min_ratio
-    doubling_chunks = cfg.shortest_prefill_budget_doubling_chunks
-    # Unset values derive from halving_chunks and the chunk when the policy is built.
-    explicit_values = [
-        value
-        for value in (
-            cfg.shortest_prefill_boundary_decay_start_chunks,
-            budget_min_ratio,
-            doubling_chunks,
-        )
-        if value is not None
-    ]
-    if not all(
-        math.isfinite(value) and value >= 0
-        for value in (halving_chunks, *explicit_values)
-    ):
-        raise ValueError(
-            "--shortest-prefill-boundary-* and --shortest-prefill-budget-* values "
-            "must be finite and >= 0"
-        )
-    if explicit_values and not halving_chunks:
-        raise ValueError(
-            "--shortest-prefill-boundary-decay-start-chunks and "
-            "--shortest-prefill-budget-* require "
-            "--shortest-prefill-boundary-halving-chunks"
-        )
-    if budget_min_ratio is not None and budget_min_ratio > 1:
-        raise ValueError(
-            f"--shortest-prefill-budget-min-ratio ({budget_min_ratio}) must be at "
-            "most 1, the chunked prefill size"
-        )
-    if doubling_chunks == 0 or (doubling_chunks is not None and budget_min_ratio == 0):
-        raise ValueError(
-            "--shortest-prefill-budget-doubling-chunks must be positive, and the "
-            "budget on (--shortest-prefill-budget-min-ratio not 0)"
-        )
-    if halving_chunks:
-        if cfg.schedule_policy != "shortest-prefill-first":
-            raise ValueError(
-                "--shortest-prefill-boundary-halving-chunks requires "
-                "--schedule-policy shortest-prefill-first"
-            )
-        if cfg.shortest_prefill_aging_factor:
-            raise ValueError(
-                "--shortest-prefill-boundary-halving-chunks and "
-                "--shortest-prefill-aging-factor cannot be combined"
-            )
-        if cfg.dllm_algorithm is not None:
-            raise ValueError(
-                "--shortest-prefill-boundary-halving-chunks is not supported with "
-                "--dllm-algorithm"
-            )
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:
@@ -600,6 +682,81 @@ def check_server_args(server_args: Any):
 
     check_load_publish_args(server_args)
     warn_multi_node_kv_events(server_args)
+
+
+def validate_mm_preprocessing_device(cfg: Any) -> None:
+    # The CLI restricts the value through its choices; programmatic
+    # construction reaches this check directly.
+    if cfg.mm_preprocessing_device not in ("auto", "cpu", "cuda"):
+        raise ValueError(
+            "--mm-preprocessing-device must be one of auto, cpu, cuda; got "
+            f"{cfg.mm_preprocessing_device!r}."
+        )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.device != "cuda":
+        raise ValueError(
+            "--mm-preprocessing-device=cuda requires --device=cuda; "
+            f"the server device is {cfg.device!r}."
+        )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.rl_on_policy_target is not None:
+        raise ValueError(
+            "--mm-preprocessing-device=cuda conflicts with --rl-on-policy-target, "
+            "which preprocesses on CPU to match the trainer."
+        )
+
+
+def validate_metrics_server_port(server_args: Any) -> None:
+    """Validate ``--metrics-server-port`` before model loading or dummy short-circuit."""
+    cfg = resolving_view(server_args)
+    if cfg.metrics_server_port is None:
+        return
+
+    if not (1 <= cfg.metrics_server_port <= 65535):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must be between 1 and 65535"
+        )
+    if not cfg.enable_metrics:
+        raise ValueError("--metrics-server-port requires --enable-metrics")
+    if cfg.metrics_server_port == cfg.port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --port ({cfg.port})"
+        )
+    effective_grpc_port = (
+        cfg.grpc_port if cfg.grpc_port is not None else envs.SGLANG_GRPC_PORT.get()
+    )
+    if (
+        effective_grpc_port is not None
+        and cfg.metrics_server_port == effective_grpc_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --grpc-port ({effective_grpc_port})"
+        )
+    if (
+        cfg.disaggregation_mode != "null"
+        and cfg.metrics_server_port == cfg.disaggregation_bootstrap_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+            f"--disaggregation-bootstrap-port ({cfg.disaggregation_bootstrap_port})"
+        )
+    if cfg.nccl_port is not None and cfg.metrics_server_port == cfg.nccl_port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --nccl-port ({cfg.nccl_port})"
+        )
+    if cfg.dist_init_addr and not envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get():
+        from sglang.srt.utils.network import NetworkAddress
+
+        dist_init_port = NetworkAddress.parse(cfg.dist_init_addr).port
+        if cfg.metrics_server_port == dist_init_port:
+            raise ValueError(
+                f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+                f"--dist-init-addr port ({dist_init_port})"
+            )
+    if cfg.encoder_only:
+        raise ValueError("--metrics-server-port is not supported with --encoder-only")
+    if cfg.grpc_mode:
+        raise ValueError("--metrics-server-port is not supported with --grpc-mode")
+    if cfg.use_ray:
+        raise ValueError("--metrics-server-port is not supported with --use-ray")
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

@@ -1,15 +1,18 @@
 """Unit tests for DeepSeekV32Detector DSML streaming — no server, no model loading."""
 
+import json
 import re
 import unittest
 from unittest.mock import patch
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 
 DSML = "｜DSML｜"
 
@@ -131,9 +134,7 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
 
         self.assertEqual(normal, "Writing.")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(
-            calls[0].parameters, f'{{"city": "{body.strip()}"}}'.replace("\n", "\\n")
-        )
+        self.assertEqual(json.loads(calls[0].parameters), {"city": body})
         # once when the end tag arrives, once more to look for a next invoke
         self.assertLessEqual(len(scans), 2)
 
@@ -461,6 +462,53 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
         self.assertEqual(first.normal_text, "Checking.")
         self.assertEqual(first.calls, [])
         self.assertEqual(second.normal_text, " tail")
+
+
+class TestDeepSeekV32StringArguments(CustomTestCase):
+    """DSML string arguments retain indentation and trailing newlines."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="write_file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                    },
+                ),
+            )
+        ]
+        self.content = "  def f():\n    return 1\n"
+
+    def _output(self, detector):
+        params = "\n".join(
+            (_param("path", "true", "f.py"), _param("content", "true", self.content))
+        )
+        return f"{detector.bot_token}\n{_invoke('write_file', params)}\n{detector.eot_token}"
+
+    def test_string_values_keep_whitespace(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV4Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                output = self._output(detector_cls())
+                calls = detector_cls().detect_and_parse(output, self.tools).calls
+                self.assertEqual(
+                    json.loads(calls[0].parameters),
+                    {"path": "f.py", "content": self.content},
+                )
+
+                detector = detector_cls()
+                arguments = ""
+                for char in output:
+                    result = detector.parse_streaming_increment(char, self.tools)
+                    arguments += "".join(c.parameters or "" for c in result.calls)
+                self.assertEqual(
+                    json.loads(arguments), {"path": "f.py", "content": self.content}
+                )
 
 
 if __name__ == "__main__":
