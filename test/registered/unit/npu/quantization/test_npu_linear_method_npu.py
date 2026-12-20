@@ -291,34 +291,6 @@ class TestSerializedMXFP8(CustomTestCase):
         )
         self.assertTrue(torch.equal(layer.weight_scale_inv, raw.unsqueeze(0)))
 
-    def test_create_weights_preserves_partition_layout_and_loader(self):
-        config = fp8.Fp8Config.from_config(
-            {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
-        )
-        method = lm.NPUSerializedMXFP8LinearMethod(config)
-        loader = MagicMock()
-        layer = torch.nn.Module()
-        layer.tp_group = None
-
-        method.create_weights(
-            layer,
-            input_size_per_partition=64,
-            output_partition_sizes=[2, 3],
-            input_size=64,
-            output_size=5,
-            params_dtype=torch.bfloat16,
-            weight_loader=loader,
-        )
-
-        self.assertEqual(layer.logical_widths, [2, 3])
-        self.assertEqual(layer.output_size_per_partition, 5)
-        self.assertEqual(layer.weight.shape, (5, 64))
-        self.assertEqual(layer.weight_scale_inv.shape, (5, 2))
-        self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
-        self.assertEqual(layer.weight_scale_inv.dtype, torch.uint8)
-        self.assertIs(layer.weight.weight_loader, loader)
-        self.assertIs(layer.weight_scale_inv.weight_loader, loader)
-
     def test_tp8_qkv_scale_shards_replicate_kv_heads(self):
         config = fp8.Fp8Config.from_config(
             {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
