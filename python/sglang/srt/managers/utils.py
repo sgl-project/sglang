@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.observability.forward_pass_metrics import (
         FpmTiming,
         ScheduledRequestMetrics,
@@ -262,6 +263,8 @@ class GenerationBatchResult:
     # `EAGLEWorkerV2._forward_prefill_batch` (`pp_size == 1`) or
     # `copy_pp_prefill_result_to_host` (`pp_size > 1`).
     prefill_draft_host: Optional[PrefillDraftHostRows] = None
+    # Transient ForwardBatch handle when a spec orchestrator defers ForwardObserver.
+    observer_forward_batch: Optional[ForwardBatch] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:

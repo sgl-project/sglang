@@ -106,6 +106,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import (
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
+        handle_mtp_hidden_state_capture,
         validate_experimental_sgl_marlin,
         validate_metrics_server_port,
         validate_prefill_decode_interval,
@@ -121,6 +122,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_metrics_server_port, server_args)
     # Before any reader of speculative_algorithm: the flag may reset it.
     run_hook(handle_aux_hidden_state_capture, server_args)
+    run_hook(handle_mtp_hidden_state_capture, server_args)
 
     # Reject an explicitly enabled but incompatible hardware runtime before
     # model path resolution, downloads, or the dummy-model short circuit.

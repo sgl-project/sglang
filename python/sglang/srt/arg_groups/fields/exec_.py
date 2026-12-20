@@ -190,9 +190,12 @@ class ExecFeatures(msgspec.Struct):
     aux_hidden_state_capture: A[
         Optional[str],
         Arg(
-            help="Resolved from --enable-return-aux-hidden-states and "
-            "--speculative-algorithm.",
-            no_cli=True,
+            help="Auxiliary hidden-state capture convention on the target model "
+            "('eagle3', 'dflash', or 'dspark') when "
+            "--enable-return-aux-hidden-states is set. Target 'dflash' and "
+            "'dspark' capture may coexist with --speculative-algorithm NEXTN; "
+            "when omitted, legacy --speculative-algorithm EAGLE3/DFLASH/DSPARK "
+            "names the capture convention and resets speculative decoding to None.",
             resolvable=True,
         ),
     ] = None
@@ -202,6 +205,17 @@ class ExecFeatures(msgspec.Struct):
         "differ from draft-checkpoint layer ids. Required for DFLASH and DSPARK; "
         "EAGLE3 defaults to the model's EAGLE3 layers.",
     ] = None
+    enable_return_mtp_hidden_states: A[
+        bool,
+        "Capture shifted post-norm hidden states from the target checkpoint's "
+        "native MTP/NextN layer on prefill via --speculative-algorithm NEXTN "
+        "(defaulted when unset) and attach mtp_hidden_states to "
+        "LogitsProcessorOutput for in-process ForwardObserver consumers (not "
+        "serialized into HTTP responses). Sets --return-hidden-states-mode to "
+        "full and --chunked-prefill-size to -1 when unset. Requires "
+        "pp_size == 1 and --disable-radix-cache; pass --disable-cuda-graph for "
+        "prefill-only (max_new_tokens=0) capture.",
+    ] = False
     enable_return_routed_experts: A[
         bool,
         "Enable returning routed experts of each layer with responses. With "
