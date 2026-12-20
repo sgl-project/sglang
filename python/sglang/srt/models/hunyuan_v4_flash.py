@@ -68,14 +68,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
-    prepare_mm_inputs,
-    require_vision_tower,
-)
+from sglang.srt.managers.mm_utils import prepare_mm_inputs
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
-    MultimodalDataItem,
     MultimodalInputs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -83,7 +78,6 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -92,8 +86,12 @@ from sglang.srt.models.hunyuan_v4 import (
     HYV4Attention,
     HYV4HCHeadLayer,
     HYV4HCLayer,
+    HYV4RotaryAdapter,
 )
-from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+from sglang.srt.models.hunyuan_v4 import (
+    hyv4_mrope_rows_are_equal as _mrope_rows_are_equal,
+)
+from sglang.srt.models.hunyuan_v4_vl import HYV4VisionMixin, HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_forward,
@@ -118,33 +116,8 @@ def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _mrope_rows_are_equal(forward_mode: ForwardMode) -> bool:
-    return (
-        forward_mode.is_decode()
-        or forward_mode.is_target_verify()
-        or forward_mode.is_draft_extend_v2()
-    )
-
-
-class _FlashMRotaryEmbedding(nn.Module):
-    def __init__(self, rope, mrope):
-        super().__init__()
-        self.rope = rope
-        self.mrope = mrope
-
-    @property
-    def cos_sin_cache(self):
-        return self.rope.cos_sin_cache
-
-    @property
-    def is_neox_style(self):
-        return self.rope.is_neox_style
-
-    def forward(self, positions, query, key):
-        if positions.ndim == 1:
-            return self.rope(positions, query, key)
-        query_out, key_out = self.mrope(positions, query.flatten(1), key.flatten(1))
-        return query_out.view_as(query), key_out.view_as(key)
+class _FlashMRotaryEmbedding(HYV4RotaryAdapter):
+    """Flash manages position deltas in the model's position store."""
 
 
 def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style):
@@ -1610,7 +1583,9 @@ _RENAMED_WEIGHTS = (
 )
 
 
-class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+class HYV4FlashForConditionalGeneration(
+    HYV4VisionMixin, nn.Module, DeepseekV2WeightLoaderMixin
+):
     vision_weight_prefixes = ("visual.", "vit.")
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
 
@@ -1719,20 +1694,7 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                 "Hy4-Flash was loaded language_model_only; multimodal inputs are "
                 "not supported."
             )
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
-
-    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "image_grid_thw")
-
-    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "video_grid_thw")
-
-    def _get_visual_feature(self, items, grid_key: str) -> torch.Tensor:
-        visual = require_vision_tower(self.visual, type(self).__name__)
-        pixel_values = torch.cat([item.feature for item in items], dim=0)
-        grid_thw = torch.cat([getattr(item, grid_key) for item in items], dim=0)
-        return torch.cat(visual(pixel_values, grid_thw.tolist()), dim=0)
+        return super().pad_input_ids(input_ids, mm_inputs)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
