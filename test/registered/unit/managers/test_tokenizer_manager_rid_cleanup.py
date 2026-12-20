@@ -3211,6 +3211,79 @@ class TestChatDisconnectAbort(CustomTestCase):
 
         asyncio.run(drive())
 
+    def test_completed_stream_cleanup_preserves_reused_rid(self):
+        """Issue #58463: a stream that finished normally must not abort the
+        next request that reused its rid when the delayed cleanup runs."""
+
+        async def drive():
+            tm = _make_tokenizer_manager(self)
+            tm.server_args.tokenizer_worker_num = 1
+            tm._dispatch_to_scheduler = Mock()
+
+            first = GenerateReqInput(text="A", rid="job", stream=True)
+            cleanup = tm.create_abort_task(first)
+            first.normalize_batch_and_arguments()
+            tm._init_req_state(first)
+            tm.rid_to_state["job"].dispatched = True
+            await tm._handle_batch_output(_make_batch_str_output("job"))
+            self.assertNotIn("job", tm.rid_to_state)
+
+            # The client immediately resubmits under the same rid.
+            second = GenerateReqInput(text="B", rid="job", stream=False)
+            second.normalize_batch_and_arguments()
+            tm._init_req_state(second)
+            state = tm.rid_to_state["job"]
+            state.dispatched = True
+
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await cleanup()
+            self.assertEqual(tm._dispatch_to_scheduler.call_args_list, [])
+            self.assertFalse(state.abort_sent)
+            self.assertIs(tm.rid_to_state["job"], state)
+
+            # Cleanup must still abort its own unfinished request.
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await tm.create_abort_task(second)()
+            sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
+            self.assertEqual(len(sent), 1)
+            self.assertIsInstance(sent[0], AbortReq)
+            self.assertEqual(sent[0].rid, "job")
+            self.assertTrue(state.abort_sent)
+
+        asyncio.run(drive())
+
+    def test_batch_cleanup_preserves_reused_rid(self):
+        """A batch cleanup aborts only the rids it still owns: one that
+        completed and was reused belongs to the next request."""
+
+        async def drive():
+            tm = _make_tokenizer_manager(self)
+            tm.server_args.tokenizer_worker_num = 1
+            tm._dispatch_to_scheduler = Mock()
+
+            batch = GenerateReqInput(text=["A", "B"], rid=["job", "other"], stream=True)
+            batch.normalize_batch_and_arguments()
+            tm._init_req_state(batch)
+            for state in tm.rid_to_state.values():
+                state.dispatched = True
+            # "job" finished; "other" is still running.
+            del tm.rid_to_state["job"]
+
+            second = GenerateReqInput(text="C", rid="job", stream=False)
+            second.normalize_batch_and_arguments()
+            tm._init_req_state(second)
+            reused = tm.rid_to_state["job"]
+            reused.dispatched = True
+
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await tm.create_abort_task(batch)()
+            sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
+            self.assertEqual([req.rid for req in sent], ["other"])
+            self.assertFalse(reused.abort_sent)
+            self.assertTrue(tm.rid_to_state["other"].abort_sent)
+
+        asyncio.run(drive())
+
     def test_orphan_unfinished_output_sends_no_abort(self):
         """An output for an rid with no state must not abort by rid prefix.
 
