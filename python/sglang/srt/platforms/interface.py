@@ -255,7 +255,7 @@ class SRTPlatform(DeviceMixin):
 
         For an io backend whose host transfers need another tree. Asked by
         ``default_radix_cache_factory`` when hierarchical caching is on, after
-        the LMCache, external-linker and pure-SWA caches. The factory is
+        the LMCache, external-linker, pure-SWA, and FlexKV caches. The factory is
         called with ``ctx``, like one given to ``register_radix_cache_backend``,
         and registers the cache's layer transfer counter with
         ``ctx.tp_worker`` as the built-in path does.

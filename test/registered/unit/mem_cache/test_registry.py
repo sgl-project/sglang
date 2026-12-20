@@ -183,6 +183,24 @@ class TestPlatformHiCacheRadixCache(CustomTestCase):
         platform.get_hicache_radix_cache_factory.assert_not_called()
         self.assertIs(result, pure_swa.return_value)
 
+    def test_flexkv_is_chosen_first(self):
+        ctx = _make_ctx(self, enable_hierarchical_cache=True)
+        enter_override(
+            self, get_context().override_server_args(enable_flexkv=True)
+        )
+        fake_flexkv = MagicMock()
+        with (
+            self._platform(MagicMock()) as platform,
+            patch.dict(
+                "sys.modules",
+                {"sglang.srt.mem_cache.storage.flexkv": fake_flexkv},
+            ),
+        ):
+            result = default_radix_cache_factory(ctx)
+        platform.get_hicache_radix_cache_factory.assert_not_called()
+        fake_flexkv._flexkv_factory.assert_called_once_with(ctx)
+        self.assertIs(result, fake_flexkv._flexkv_factory.return_value)
+
 
 class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
     def test_streaming_rejected_on_non_unified_cache(self):

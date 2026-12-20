@@ -137,14 +137,6 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
 
         return PureSWARadixCache(params=params)
 
-    if ctx.enable_hierarchical_cache:
-        # A platform may serve HiCache with its own prefix cache.
-        from sglang.srt.platforms import current_platform
-
-        factory = current_platform.get_hicache_radix_cache_factory(ctx)
-        if factory is not None:
-            return factory(ctx)
-
     if get_memory().enable_flexkv:
         # Importing the package side-effect registers the explicit
         # ``--radix-cache-backend=flexkv`` factory; we then call the
@@ -158,6 +150,14 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
         if get_memory().flexkv_config_file and not os.environ.get("FLEXKV_CONFIG_PATH"):
             os.environ["FLEXKV_CONFIG_PATH"] = get_memory().flexkv_config_file
         return _flexkv_factory(ctx)
+
+    if ctx.enable_hierarchical_cache:
+        # A platform may serve HiCache with its own prefix cache.
+        from sglang.srt.platforms import current_platform
+
+        factory = current_platform.get_hicache_radix_cache_factory(ctx)
+        if factory is not None:
+            return factory(ctx)
 
     return create_unified_radix_cache(ctx)
 
