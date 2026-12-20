@@ -398,6 +398,13 @@ class NpuEplbRuntime:
             host_rows=deque((step, pinned.row_at(i)) for i, step in enumerate(steps)),
             device_rows=device_rows,
         )
+        # Ordered decode waits for enqueue. Plan the first exchange on the
+        # worker before the planning vote, just as stage looks one step ahead.
+        if steps and self.order_submissions and self.use_all_to_all:
+            self._routing_plan.next_weights = self._plan_weights(
+                self.metadata.physical_to_logical_map_cpu[placement.layers[0]],
+                pinned.physical_to_logical[0],
+            )
         return steps
 
     def _check_stream(self):

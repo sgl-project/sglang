@@ -128,6 +128,7 @@ class TestNpuExpertWeightStorage(CustomTestCase):
                 rank=0,
                 world_size=1,
                 ranks_per_node=1,
+                order_submissions=True,
             )
         # No transport is opened for a local permutation. The updater accepts
         # the default group and must not submit a send or receive.
@@ -139,12 +140,6 @@ class TestNpuExpertWeightStorage(CustomTestCase):
         with torch.npu.graph(graph):
             torch.ops.npu.copy_memory_(observed, full.view(torch.uint8), True)
             routes.copy_(metadata.logical_to_all_physical_map)
-        steps = worker.prepare(
-            PlacementRows(
-                plan.layers, plan.physical_to_logical, plan.logical_to_physical, None
-            )
-        )
-        self.assertEqual(len(set(steps)), 3)
         # Enable CPU lookahead. A local rotation still sends nothing, but
         # each plan must use the preceding step's not-yet-published layout.
         worker.use_all_to_all = True
@@ -154,6 +149,18 @@ class TestNpuExpertWeightStorage(CustomTestCase):
                 runtime, "_make_comm_rank_lookup", wraps=runtime._make_comm_rank_lookup
             ) as lookup,
         ):
+            steps = worker.prepare(
+                PlacementRows(
+                    plan.layers,
+                    plan.physical_to_logical,
+                    plan.logical_to_physical,
+                    None,
+                )
+            )
+            self.assertEqual(len(set(steps)), 3)
+            lookup.assert_called_once_with(
+                initial[0].tolist(), plan.physical_to_logical[0].tolist(), 4
+            )
             for i, (step, layout) in enumerate(
                 zip(steps, plan.physical_to_logical, strict=True)
             ):
