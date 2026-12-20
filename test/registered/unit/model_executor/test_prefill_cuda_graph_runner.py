@@ -1208,6 +1208,7 @@ class TestPrefillCudaGraphRunnerMISAndReadout(CustomTestCase):
                     )
                     expected = backend == Backend.BREAKABLE
                     self.assertEqual(runner.can_run_graph(fb), expected)
+                    expected_vote = expected and req_field != "token_indices_to_pool"
                     self.assertEqual(
                         _local_prefill_cuda_graph_vote(
                             local_batch=schedule_batch,
@@ -1218,7 +1219,7 @@ class TestPrefillCudaGraphRunnerMISAndReadout(CustomTestCase):
                             spec_algorithm=None,
                             model_config=None,
                         ),
-                        expected,
+                        expected_vote,
                     )
 
     def test_eager_tail_backends_skip_custom_readout_checks(self):

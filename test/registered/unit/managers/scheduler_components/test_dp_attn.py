@@ -37,6 +37,7 @@ from sglang.srt.model_executor.forward_mode import (  # noqa: E402
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (  # noqa: E402
     PrefillCudaGraphRunner,
 )
+from sglang.srt.runtime_context import get_parallel  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=76, suite="base-a-test-cpu")
@@ -541,6 +542,124 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertTrue(vote(companion=False))
         batch.decode_to_extend_prefix_lens.assert_not_called()
         self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
+
+    def test_pooled_positions_vote_matches_model_runner_gate(self):
+        """A pooled-positions batch votes eager whenever
+        ModelRunner._prefill_cuda_graph_allows_pooled_positions would reject it,
+        preventing a setwise MIS rank from splitting off from an ordinary MIS
+        rank under TP>1 attention DP."""
+        runner_cls = dp_attn.PrefillCudaGraphRunner
+
+        def vote(backend, *, is_generation=True, reqs, **parallel):
+            runner = Mock(spec=runner_cls)
+            runner.enable_lora = False
+            runner.max_context_size = None
+            runner.max_seq_len = None
+            runner._qwen_bcg_hc_sidechannel = False
+            runner._qwen_bcg_mtp_draft = False
+            runner._backend_vote_prefill_cuda_graph = None
+            runner._is_full_backend = backend == Backend.FULL
+            runner._fa4_prefill = False
+            runner._capture_req_slots = 4
+            runner._capture_chunked_prefix = False
+            runner._captured_attn_metadata_max_bs = None
+            runner._captured_mha_companion = False
+            runner.has_mha_companion_layers = False
+            runner.prefer_eager_mixed_prefill = False
+            runner.prefill_backend_name = backend
+            runner._has_uncapturable_chunked_prefix.return_value = False
+            runner.capture_hidden_mode = CaptureHiddenMode.NULL
+            runner.max_num_tokens = 16
+            runner.capture_num_tokens = [4, 16]
+            runner.model_runner = SimpleNamespace(is_generation=is_generation)
+            runner._pad_to_bucket = runner_cls._pad_to_bucket
+            runner._uses_eager_prefill_tail.side_effect = lambda: (
+                backend in (Backend.BREAKABLE, Backend.FULL)
+            )
+            runner.can_replay_locally.side_effect = lambda **kwargs: (
+                runner_cls.can_replay_locally(self=runner, **kwargs)
+            )
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_num_tokens=4,
+                multimodal_inputs=None,
+                input_embeds=None,
+                replace_embeds=None,
+                prefix_lens=[0],
+                return_logprob=False,
+                batch_size=lambda: len(reqs),
+                reqs=reqs,
+                has_bidir_reqs=False,
+            )
+            with get_parallel().override(**parallel):
+                return dp_attn._local_prefill_cuda_graph_vote(
+                    local_batch=batch,
+                    num_tokens=4,
+                    prefill_graph_runner=runner,
+                    coordinated_prefill=True,
+                    breakable_prefill=(backend == Backend.BREAKABLE),
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                )
+
+        setwise_mis = [
+            SimpleNamespace(
+                multi_item_delimiter_indices=[2, 4],
+                token_indices_to_pool=[1, 3],
+                decision_layout=None,
+            )
+        ]
+        ordinary_mis = [
+            SimpleNamespace(
+                multi_item_delimiter_indices=[2, 4],
+                token_indices_to_pool=None,
+                decision_layout=None,
+            )
+        ]
+        packed_decision = [
+            SimpleNamespace(
+                multi_item_delimiter_indices=None,
+                token_indices_to_pool=[1, 3],
+                decision_layout=[4],
+            )
+        ]
+
+        # TP=2, attention DP=2: setwise MIS votes eager on both backends while
+        # ordinary MIS can still replay breakable prefill CUDA graphs.
+        for backend in (Backend.BREAKABLE, Backend.FULL):
+            with self.subTest(case="tp2_dp2_setwise_mis", backend=backend):
+                self.assertFalse(
+                    vote(
+                        backend, reqs=setwise_mis, tp_size=2, attn_dp_size=2, pp_size=1
+                    )
+                )
+        self.assertTrue(
+            vote(
+                Backend.BREAKABLE,
+                reqs=ordinary_mis,
+                tp_size=2,
+                attn_dp_size=2,
+                pp_size=1,
+            )
+        )
+
+        # TP=1, PP=1: breakable votes eager; full replays only generation,
+        # non-decision pooled batches.
+        self.assertFalse(
+            vote(Backend.BREAKABLE, reqs=setwise_mis, tp_size=1, pp_size=1)
+        )
+        self.assertTrue(vote(Backend.FULL, reqs=setwise_mis, tp_size=1, pp_size=1))
+        self.assertFalse(vote(Backend.FULL, reqs=packed_decision, tp_size=1, pp_size=1))
+        self.assertFalse(
+            vote(
+                Backend.FULL,
+                is_generation=False,
+                reqs=setwise_mis,
+                tp_size=1,
+                pp_size=1,
+            )
+        )
+        self.assertFalse(vote(Backend.FULL, reqs=setwise_mis, tp_size=1, pp_size=2))
 
 
 # The ring path (2), primes, an even non-power-of-two, and two powers of two
