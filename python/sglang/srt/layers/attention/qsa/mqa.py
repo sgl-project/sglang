@@ -765,9 +765,14 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
+    device_cc = (
+        torch.cuda.get_device_capability(q.device)
+        if q.is_cuda and not is_hip()
+        else (0, 0)
+    )
     use_grouped = (
         rows_per_request == 4
-        and 64 <= q.shape[0] <= 380
+        and q.shape[0] >= 4
         and q.shape[0] % 4 == 0
         and (query_heads if num_query_heads is None else num_query_heads) == 4
         and kernel_heads == 8
@@ -775,7 +780,7 @@ def tilelang_qsa_mqa_decode(
         and page_size == 16
         and not is_hip()
         and q.is_cuda
-        and torch.cuda.get_device_capability(q.device) == (10, 7)
+        and device_cc >= (8, 0)
     )
     kernel = (
         _tilelang_qsa_mqa_decode_grouped_kernel
@@ -784,11 +789,17 @@ def tilelang_qsa_mqa_decode(
     )
     # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
     # does not multiply the kernel specializations.
-    ctas = (
-        32
-        if use_grouped
-        else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
-    )
+    # For the grouped kernel, keep the SM107 (ctas=32 for 64..380 rows) tuning intact
+    # and scale ctas_per_row by request count elsewhere so small batches fill all SMs
+    # while large batches stay within _DECODE_CTAS_PER_ROW_LEVELS.
+    if use_grouped:
+        ctas = (
+            32
+            if device_cc == (10, 7) and 64 <= q.shape[0] <= 380
+            else _decode_ctas_per_row(q.shape[0] // 4, q.device)
+        )
+    else:
+        ctas = 1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
     kernel(
         heads=kernel_heads,
         head_dim=head_dim,
