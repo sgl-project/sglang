@@ -921,7 +921,7 @@ export const config = {
       ],
     },
     // GB300 (SM103), single 288GB GPU. Base and plain-MTP arms measured
-    // 2026-08-14 on lmsysorg/sglang:dev @ c4271c3fe (attention resolves to
+    // 2026-08-14 on lmsysorg/sglang-nightly:dev @ c4271c3fe (attention resolves to
     // engine default — no pin, so cell and measurement see the same kernel).
     // Verified envelope: spec none|eagle at engine-default tier/state dtype.
     {
