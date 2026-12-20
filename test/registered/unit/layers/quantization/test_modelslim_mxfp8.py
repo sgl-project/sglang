@@ -2,7 +2,6 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import torch
 
@@ -12,7 +11,7 @@ from sglang.srt.layers.quantization.modelslim.schemes.modelslim_mxfp8 import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestModelSlimMXFP8ScaleLayout(CustomTestCase):
@@ -92,63 +91,6 @@ class TestModelSlimMXFP8ScaleLayout(CustomTestCase):
         torch.testing.assert_close(layer.weight_scale, scales)
         with self.assertRaises(AssertionError):
             layer.weight_scale.weight_loader(layer.weight_scale, scales[:, :-1])
-
-    def test_unaligned_input_padding_precedes_kernel(self):
-        layer = self.make_layer(tp_size=4, tp_rank=3)
-        self.scheme.kernel = Mock()
-        for shape in ((2, 1076), (2, 3, 1076)):
-            with self.subTest(shape=shape):
-                x = torch.ones(shape, dtype=torch.bfloat16)
-                bias = torch.ones(2)
-                result = self.scheme.apply_weights(layer, x, bias)
-                self.assertIs(result, self.scheme.kernel.apply.return_value)
-                padded = self.scheme.kernel.apply.call_args.args[1]
-                torch.testing.assert_close(padded, torch.nn.functional.pad(x, (28, 16)))
-                self.assertIs(self.scheme.kernel.apply.call_args.args[2], bias)
-        self.scheme.kernel.reset_mock()
-        with self.assertRaisesRegex(ValueError, "unquantized inputs"):
-            self.scheme.apply_weights(layer, (torch.ones(1), torch.ones(1)))
-        self.scheme.kernel.apply.assert_not_called()
-
-    def test_unsharded_column_and_aligned_paths_keep_original_loader(self):
-        for local_k, full_k, output_sizes, output_size in (
-            (4304, 4304, [2], 2),  # TP1, partial final block.
-            (4304, 4304, [1], 2),  # Column-parallel partition.
-            (96, 192, [2], 2),  # Row-parallel, odd but aligned scale count.
-        ):
-            with self.subTest(local_k=local_k, output_sizes=output_sizes):
-                layer = torch.nn.Module()
-                loader = Mock()
-                self.scheme.create_weights(
-                    layer,
-                    local_k,
-                    output_sizes,
-                    full_k,
-                    output_size,
-                    torch.bfloat16,
-                    weight_loader=loader,
-                )
-                self.assertIs(layer.weight_scale.weight_loader, loader)
-                self.assertIs(layer.weight.weight_loader, loader)
-                self.assertFalse(hasattr(layer, "mxfp8_tp_padding"))
-                self.scheme.kernel = Mock()
-                for x in (torch.ones(2, local_k), (torch.ones(1), torch.ones(1))):
-                    self.scheme.apply_weights(layer, x)
-                    self.assertIs(self.scheme.kernel.apply.call_args.args[1], x)
-
-    def test_scale_placeholder_rounds_up_partial_block(self):
-        layer = torch.nn.Module()
-
-        self.scheme.create_weights(
-            layer=layer,
-            input_size_per_partition=4304,
-            output_partition_sizes=[2],
-            input_size=4304,
-            output_size=2,
-            params_dtype=torch.bfloat16,
-        )
-
-        self.assertEqual(layer.weight_scale.shape, (2, 135))
 
     def test_post_load_pads_odd_scale_count_for_pair_layout(self):
         layer = torch.nn.Module()

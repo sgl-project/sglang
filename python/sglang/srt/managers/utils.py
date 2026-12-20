@@ -34,12 +34,13 @@ from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.dllm.overlap import DllmBlock
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
         HostAuxiliaryOutput,
     )
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.observability.forward_pass_metrics import (
@@ -112,6 +113,28 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
     return [next(host_rows) if torch.is_tensor(row) else row for row in rows]
 
 
+class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
+    """Host copies of a PD prefill result's EAGLE draft rows, one row per request."""
+
+    hidden_states: torch.Tensor
+    topk_p: torch.Tensor
+    topk_index: torch.Tensor
+    dsa_topk_indices: Optional[torch.Tensor]
+
+    @classmethod
+    def from_draft_input(cls, draft_input) -> PrefillDraftHostRows:
+        return cls(
+            hidden_states=_async_d2h(draft_input.hidden_states),
+            topk_p=_async_d2h(draft_input.topk_p),
+            topk_index=_async_d2h(draft_input.topk_index),
+            dsa_topk_indices=(
+                None
+                if draft_input.dsa_topk_indices is None
+                else _async_d2h(draft_input.dsa_topk_indices)
+            ),
+        )
+
+
 @dataclasses.dataclass
 class GenerationBatchResult:
     logits_output: Optional[LogitsProcessorOutput] = None
@@ -126,12 +149,22 @@ class GenerationBatchResult:
     # FDFO dLLM batching: per-request accepted block length and carried algo state.
     accept_length_per_req_cpu: Optional[List[int]] = None
     dllm_algo_state: Optional[List[Any]] = None
+    # Block identities at launch. The corresponding token tensor is copied
+    # independently, so the next forward can consume its device rows.
+    dllm_blocks: Optional[tuple[DllmBlock, ...]] = None
+    dllm_block_done: Optional[torch.Tensor] = None
+    # The canvas decision can precede sampling and self-conditioning.
+    dllm_output_ready: Optional[torch.cuda.Event] = None
+    # Host stop bits are sufficient for scheduling a continuing canvas.
+    dllm_decision_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
 
-    # PP skip output comm: True when output send/recv was skipped and
-    # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
-    # to validate that skipped output is never consumed.
+    # PP: no output came over the ring and next_token_ids are placeholder zeros.
+    # A regular prefill result must never consume them; a PD prefill stage off
+    # the ring does, and leaves decode's aux to the last stage.
     skipped_output_comm: bool = False
+    # Requests whose external-linker load failed on this or an earlier PP stage.
+    pp_failed_load_rids: tuple[str, ...] = ()
 
     # For output processing
     extend_input_len_per_req: Optional[List[int]] = None
@@ -144,10 +177,8 @@ class GenerationBatchResult:
     # The unified pool's record of this forward; processing the result retires
     # it, so page moves stop treating its pages as in flight.
     unified_forward_done: Optional[torch.cuda.Event] = None
-    delay_sample_func: Optional[callable] = None
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
-    future_indices: Optional[torch.Tensor] = None
     speculative_num_draft_tokens: Optional[int] = None
     # Padded row width in flattened speculative output. Existing algorithms
     # default to speculative_num_draft_tokens; linear UNO emits F + 1 columns.
@@ -156,12 +187,16 @@ class GenerationBatchResult:
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
 
-    # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
-    # these once — eagerly via the scheduler's grammar barrier inside verify(), or
-    # lazily in _resolve_spec_v2_tokens — and the latter consumes
-    # grammar_retained_tokens instead of re-advancing the FSM.
-    grammar_advanced: bool = False
-    grammar_retained_tokens: Optional[list] = None
+    # Per batch row, set together by SchedulerBatchResultProcessor.resolve_output_ids:
+    # what this result adds to req.output_ids, grammar rejection, spec accept lens.
+    output_ids: Optional[List[List[int]]] = None
+    grammar_rejected_rows: Optional[List[bool]] = None
+    accept_lens_cpu: Optional[List[int]] = None
+
+    # Set by emit_decode_output, which streams a decode result before its retire;
+    # per row, the accepted tokens it sent (None for a row that left the batch).
+    output_emitted: bool = False
+    emitted_accept_tokens: Optional[List[Optional[List[int]]]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
@@ -223,12 +258,24 @@ class GenerationBatchResult:
     # ForwardObserver output, copied together with the sampling observer's.
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    # PD prefill: host copies of the EAGLE draft rows, taken in
+    # `EAGLEWorkerV2._forward_prefill_batch` (`pp_size == 1`) or
+    # `copy_pp_prefill_result_to_host` (`pp_size > 1`).
+    prefill_draft_host: Optional[PrefillDraftHostRows] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:
-        """True when this iter sampled token ids; False when none were produced
-        this rank/split (a non-last PP rank or a non-final prefill split)."""
-        return isinstance(self.next_token_ids, torch.Tensor)
+        """True when this iter produced next tokens (sampled, or a beam placeholder);
+        False when none were produced this rank/split (a non-last PP rank or a
+        non-final prefill split)."""
+        return self.dllm_blocks is None and isinstance(
+            self.next_token_ids, torch.Tensor
+        )
+
+    @property
+    def has_draft_proposals(self) -> bool:
+        """Whether to record this verification in speculative acceptance statistics."""
+        return True
 
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
@@ -258,10 +305,21 @@ class GenerationBatchResult:
                 self.logits_output.next_token_token_ids_logprobs_val = _async_d2h_rows(
                     self.logits_output.next_token_token_ids_logprobs_val
                 )
+            if self.logits_output.input_token_ids_logprobs_val:
+                # One tensor per request (a read at token_indices_to_pool). Left on the
+                # device, the scheduler's .tolist() waits for the next forward.
+                self.logits_output.input_token_ids_logprobs_val = _async_d2h_rows(
+                    self.logits_output.input_token_ids_logprobs_val
+                )
         if return_hidden_states and self.logits_output.hidden_states is not None:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
+        if self.dllm_block_done is not None:
+            self.dllm_block_done = _async_d2h(self.dllm_block_done)
+            if self.dllm_output_ready is not None:
+                self.dllm_decision_ready = torch.cuda.Event()
+                self.dllm_decision_ready.record()
         self.next_token_ids = _async_d2h(self.next_token_ids)
 
         if self.accept_lens is not None:
@@ -338,51 +396,110 @@ def truncate_input_ids(
     return truncated
 
 
+def get_request_length_limits(
+    context_len: int,
+    kv_capacity: int,
+    *,
+    dllm_block_size: int,
+    num_reserved_tokens: int,
+    single_token_read: bool = False,
+    kv_page_overhead: int = 1,
+) -> tuple[int, int]:
+    """(max_req_len, max_req_input_len): prompt + output cap, and the longest prompt (inclusive).
+
+    The prompt leaves room for the first output token, a dLLM block, and
+    reserved tokens. General generation keeps its existing five-token margin,
+    while single-token reads reserve one KV alignment page on the pool side so
+    an idle fixed-pool scheduler can admit the advertised maximum.
+    """
+    max_req_len = min(context_len, kv_capacity)
+    if single_token_read:
+        aligned_capacity = kv_capacity // kv_page_overhead * kv_page_overhead
+        kv_input_limit = aligned_capacity - kv_page_overhead - 1
+        max_req_input_len = (
+            min(context_len - 1, kv_input_limit) - dllm_block_size - num_reserved_tokens
+        )
+    else:
+        max_req_input_len = max_req_len - 1 - 5 - dllm_block_size - num_reserved_tokens
+    return max_req_len, max_req_input_len
+
+
+def get_context_length_sentence(max_tokens: int) -> str:
+    """OpenAI's context-overflow sentence; clients match on it."""
+    return f"This model's maximum context length is {max_tokens} tokens on this server."
+
+
+def get_input_length_error(
+    input_len: int,
+    max_req_input_len: int,
+    *,
+    is_multimodal: bool,
+    is_bidir: bool = False,
+) -> Optional[str]:
+    """The rejection of a prompt over max_req_input_len, or None.
+
+    A multimodal prompt is never truncated (a cut can split placeholder tokens),
+    nor is a block-bidirectional one (its boundary indexes the whole prompt).
+    """
+    if input_len <= max_req_input_len:
+        return None
+    error_msg = (
+        f"Input length ({input_len} tokens) exceeds the maximum allowed length "
+        f"({max_req_input_len} tokens). "
+        f"{get_context_length_sentence(max_req_input_len)} "
+    )
+    if is_multimodal:
+        return (
+            "Multimodal prompt is too long after expanding multimodal tokens. "
+            f"{error_msg}Use a shorter input."
+        )
+    if is_bidir:
+        return (
+            f"{error_msg}Use a shorter input because "
+            "a bidir_prefix_len prompt is never truncated."
+        )
+    return f"{error_msg}Use a shorter input or enable --allow-auto-truncate."
+
+
 def validate_input_length(
     req: Req,
     max_req_input_len: int,
     allow_auto_truncate: bool,
     preserve_last_token_id: Optional[int] = None,
+    *,
+    is_multimodal: bool,
 ) -> Optional[str]:
     """Validate and potentially truncate input length.
 
     Args:
         req: The request containing input_ids to validate
-        max_req_input_len: Maximum allowed input length
-        allow_auto_truncate: Whether to truncate long inputs
+        max_req_input_len: Maximum allowed input length, inclusive
+        allow_auto_truncate: Whether to truncate long inputs to that length
         preserve_last_token_id: See ``truncate_input_ids``.
+        is_multimodal: See ``get_input_length_error``.
 
     Returns:
         Error message if validation fails, None if successful
     """
-    if len(req.origin_input_ids) >= max_req_input_len:
-        if allow_auto_truncate:
-            logger.warning(
-                "Request length is longer than the KV cache pool size or "
-                "the max context length. Truncated. "
-                f"{len(req.origin_input_ids)=}, {max_req_input_len=}."
-            )
-            req.origin_input_ids = truncate_input_ids(
-                req.origin_input_ids,
-                max_len=max_req_input_len,
-                preserve_last_token_id=preserve_last_token_id,
-            )
-            return None
-        else:
-            # OpenAI-compatible clients (e.g. LiteLLM) recognize a context
-            # overflow by OpenAI's "This model's maximum context length is"
-            # sentence; without it this is a generic 400 to them.
-            # Both sentences quote the largest accepted prompt.
-            max_prompt_len = max_req_input_len - 1
-            error_msg = (
-                f"Input length ({len(req.origin_input_ids)} tokens) exceeds "
-                f"the maximum allowed length ({max_prompt_len} tokens). "
-                f"This model's maximum context length is {max_prompt_len} "
-                f"tokens on this server. "
-                f"Use a shorter input or enable --allow-auto-truncate."
-            )
-            return error_msg
-
+    is_bidir = req.bidir_prefix_len >= 0
+    error_msg = get_input_length_error(
+        input_len=len(req.origin_input_ids),
+        max_req_input_len=max_req_input_len,
+        is_multimodal=is_multimodal,
+        is_bidir=is_bidir,
+    )
+    if error_msg is None or is_multimodal or is_bidir or not allow_auto_truncate:
+        return error_msg
+    logger.warning(
+        "Request length is longer than the KV cache pool size or "
+        "the max context length. Truncated. "
+        f"{len(req.origin_input_ids)=}, {max_req_input_len=}."
+    )
+    req.origin_input_ids = truncate_input_ids(
+        req.origin_input_ids,
+        max_len=max_req_input_len,
+        preserve_last_token_id=preserve_last_token_id,
+    )
     return None
 
 
@@ -447,6 +564,23 @@ def pp_output_rows_to_host(tensor_dict: dict) -> bool:
             tensor_dict[key] = _async_d2h_rows(rows)
             copied = True
     return copied
+
+
+def copy_pp_prefill_result_to_host(
+    result: GenerationBatchResult, *, copy_draft: bool
+) -> None:
+    """Start host copies of a PD prefill result's sampled ids and (when
+    ``copy_draft`` is True) EAGLE draft rows on the current stream; an event
+    recorded after them on that stream retires them."""
+    result.next_token_ids = _async_d2h(result.next_token_ids)
+    if not copy_draft:
+        return
+    from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+    draft_input = result.next_draft_input
+    if not isinstance(draft_input, EagleDraftInput):
+        return
+    result.prefill_draft_host = PrefillDraftHostRows.from_draft_input(draft_input)
 
 
 def pp_output_rows_to_lists(tensor_dict: dict, rows_ready: torch.Event) -> None:
@@ -617,7 +751,8 @@ def compute_num_reserved_tokens() -> int:
 
     The current eagle implementation stores draft tokens in the output token
     slots, so the context budget has to account for them; every other algorithm
-    reserves nothing. Shared by `TokenizerManager` and the rust server's
+    reserves nothing. Shared by the scheduler's `max_req_input_len`
+    (`get_request_length_limits`), `TokenizerManager`, and the rust server's
     `server_args` handoff (`RustServer._build_server_args`), which needs the same
     number to run the total-token check in Rust.
     """

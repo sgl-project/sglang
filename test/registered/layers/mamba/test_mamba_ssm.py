@@ -4,7 +4,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-small")
 # The stochastic-rounding cases need SM10x; the 5090 above is SM120.
-register_cuda_ci(est_time=25, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=28, stage="base-b", runner_config="4-gpu-b200")
 register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd")
 
 # Adapted from https://github.com/vllm-project/vllm/blob/633f943e30a4444d890d26b81850f7217736f840/tests/kernels/mamba/test_mamba_ssm_ssd.py
@@ -129,6 +129,67 @@ def test_verify_intermediate_state_row_stride(capacity, tree):
     expected = (x * depth.view(1, steps, 1, 1)).unsqueeze(-1)
     torch.testing.assert_close(cache[:, :steps], expected.expand_as(cache[:, :steps]))
     assert (cache[:, steps:] == -1).all()
+
+
+def test_verify_scratch_rows_past_int32_elements():
+    """Verify scratch whose rows are a whole request entry apart, the last past
+    2**31 elements, is written at request units that are neither batch positions
+    nor state slots exactly as compact scratch; a padded request writes nothing."""
+    device = get_device()
+    if device != "cuda":
+        pytest.skip("Test only supports CUDA")
+    if torch.cuda.mem_get_info()[0] < 14 * 2**30:
+        pytest.skip("needs 14 GiB of free device memory")
+    torch.manual_seed(0)
+    batch, steps, heads, dim, dstate, rows = 3, 4, 2, 16, 16, 4
+    state_elems = heads * dim * dstate
+    entry = ((2**31 // (rows - 1)) // state_elems + 1) * state_elems
+    state = torch.randn(rows, heads, dim, dstate, device=device)
+    slots = torch.tensor([2, 0, PAD_SLOT_ID], dtype=torch.int32, device=device)
+    units = torch.tensor([1, 3, 0], dtype=torch.int32, device=device)
+    x = torch.randn(batch, steps, heads, dim, device=device)
+    dt = torch.randn(batch, steps, heads, dim, device=device)
+    A = -torch.rand(heads, dim, dstate, device=device)
+    B = torch.randn(batch, steps, 1, dstate, device=device)
+    C = torch.randn(batch, steps, 1, dstate, device=device)
+    D = torch.randn(heads, dim, device=device)
+    dt_bias = torch.rand(heads, dim, device=device)
+
+    def verify(buffer):
+        out = torch.zeros_like(x)
+        selective_state_update(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            out=out,
+            state_batch_indices=slots,
+            pad_slot_id=PAD_SLOT_ID,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            cache_steps=steps,
+            intermediate_state_indices=units,
+        )
+        return out
+
+    compact = torch.zeros(rows, steps, heads, dim, dstate, device=device)
+    expected = verify(compact)
+    raw = torch.zeros(rows * entry, device=device)
+    scratch = raw.as_strided(
+        (rows, steps, heads, dim, dstate),
+        (entry, state_elems, dim * dstate, dstate, 1),
+    )
+    assert 3 * scratch.stride(0) > 2**31
+    out = verify(scratch)
+
+    assert torch.equal(out[:2], expected[:2])
+    for unit in (1, 3):
+        assert torch.equal(scratch[unit], compact[unit])
 
 
 @pytest.mark.parametrize("itype", [torch.float32, torch.float16, torch.bfloat16])

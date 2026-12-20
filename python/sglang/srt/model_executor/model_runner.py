@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import logging
+import math
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 import torch
 import torch.distributed as dist
@@ -38,24 +40,52 @@ from sglang.srt.configs.model_config import (
     ModelImpl,
     is_kimi_k31,
 )
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    build_moe_backends,
+    entry_leaf_values,
+    model_execution_config,
+)
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
+    _lowest_survivor,
+    clear_expert_map_inbox,
+    clear_recover_cohort,
+    cohort_vote_via_store,
     get_healthy_expert_location_src_rank,
     get_scale_cohort,
+    join_faulted_rank_process_groups,
     join_process_groups,
     join_scale_process_group,
     maybe_rebalance_after_rank_fault,
-    maybe_recover_ep_ranks,
+    mooncake_world_settle_probe,
+    register_recover_cohort,
     register_scale_cohort,
+    reset_barriers_after_failure,
+    scale_ready_barrier_via_store,
+    seed_barrier_epochs,
+    sync_random_seed_via_store,
     try_admit_scale_ranks,
+    try_recover_faulted_ranks,
+    try_recover_ranks,
     update_dp_attention_for_elastic_ep,
     validate_scale_cohort_topology,
 )
 from sglang.srt.elastic_ep.expert_backup_client import ExpertBackupClient
+from sglang.srt.elastic_ep.expert_map_repair import (
+    local_relabelled_logicals,
+    shrink_expert_metadata,
+)
+from sglang.srt.elastic_ep.scale_down_driver import ScaleDownDriver, advance_scale_down
+from sglang.srt.elastic_ep.scale_down_finalizer import (
+    finalize_scale_down,
+    retire_and_exit,
+)
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
@@ -91,23 +121,33 @@ from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tu
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
 from sglang.srt.layers import deep_gemm_wrapper, model_parallel
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.attention.linear.verify_scratch_writers import (
+    check_verify_scratch_writers,
+)
+from sglang.srt.layers.cp.padding import get_cp_padding_align_size
 from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
     is_mla_cp_enabled,
 )
-from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
+from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
+from sglang.srt.layers.dp_attention import (
+    get_dp_tp_group,
+    require_gathered_buffer,
+    require_mlp_sync,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
+    OffloaderContext,
     create_offloader,
-    get_offloader,
+    finalize_weight_placement,
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
+from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -127,6 +167,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
+    resolve_moe_skips_dp_pad_rows,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -172,7 +213,6 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
-    dist_barrier_after_load,
     load_kv_cache_scales,
     load_model_with_memory_saver,
     maybe_downgrade_dtype_for_legacy_gpu,
@@ -183,6 +223,8 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
+    sync_after_load,
+    sync_before_load,
 )
 from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     check_quantized_moe_compatibility,
@@ -208,7 +250,10 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
+    DecodeCudaGraphRunner,
     EagerRunner,
+    PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
 from sglang.srt.model_executor.weight_checker import WeightChecker
@@ -220,6 +265,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_device,
     get_exec,
+    get_forward,
     get_global_dwdp_manager,
     get_lora,
     get_memory,
@@ -232,6 +278,7 @@ from sglang.srt.runtime_context import (
     set_global_dwdp_manager,
 )
 from sglang.srt.sampling.sampling_observer import SamplingObserver
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.watermarking.interface import WatermarkEngine
 from sglang.srt.sampling.watermarking.runtime import make_watermark_engine
@@ -260,6 +307,7 @@ from sglang.srt.utils import (
     slow_rank_detector,
 )
 from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
@@ -296,6 +344,38 @@ def _prefill_cuda_graph_allows_context_parallel(
     )
 
 
+def _prefill_cuda_graph_allows_pooled_positions(
+    prefill_runner, forward_batch: ForwardBatch
+) -> bool:
+    """Replay a read at token_indices_to_pool only where the LM head runs on the
+    live batch with every token's hidden state."""
+    if forward_batch.token_indices_to_pool is None:
+        return True
+    parallel = get_parallel()
+    return (
+        # A packed decision read plans its attention per batch, outside the graph.
+        forward_batch.decision_layouts is None
+        and isinstance(prefill_runner, PrefillCudaGraphRunner)
+        and prefill_runner.model_runner.is_generation
+        # The breakable graph runs the head on its static batch, without the positions.
+        and prefill_runner._is_full_backend
+        # A sequence-sharded body returns one rank's share of the hidden states;
+        # tp_size, not the attention TP size, which is 1 under attention DP and CP.
+        and parallel.tp_size == 1
+        # Not validated under pipeline parallelism.
+        and parallel.pp_size == 1
+    )
+
+
+def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
+    return reduced.tolist()
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -323,13 +403,29 @@ def resolve_draft_attention_backend(
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 
 
+def _in_model_scope(method):
+    """Run a ModelRunner phase inside the runner's ``model_context()``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.model_context():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
     watermark: Optional[WatermarkEngine] = None
+    # Set by __init__; a runner is the target's unless built as a draft.
+    is_draft_worker: bool = False
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    prefill_cuda_graph_runner: Optional[BaseRunner] = None
+    decode_cuda_graph_runner: Optional[BaseRunner] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -424,8 +520,13 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
+        self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
+        # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
+        # target's.
+        self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.mtp_draft_device_pools = ()
         self.mtp_draft_mamba_pools = ()
@@ -436,6 +537,9 @@ class ModelRunner:
         self.enable_elastic_ep = get_exec().moe.elastic_ep_backend is not None
         self.forward_pass_id = 0
         self._pending_elastic_scale_update = None
+        self._elastic_pending_graph_recapture = False
+        # Set by the scheduler, which owns the retiree's terminal park.
+        self.elastic_park_hook: Optional[Callable[[], None]] = None
         self.init_new_workspace = False
         self.draft_model_idx = draft_model_idx
         # HiSparse owns target KV only. Draft KV keeps its logical GPU page
@@ -444,6 +548,10 @@ class ModelRunner:
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
+        self.post_capture_transient_bytes = 0
+        self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
+        # Largest captured decode batch size, recorded with the transient.
+        self.post_capture_decode_max_bs: Optional[int] = None
 
         self.init_startup_observability()
 
@@ -490,6 +598,8 @@ class ModelRunner:
         # Stored for later use by alloc_memory_pool().
         self.init_torch_distributed()
 
+        self._announce_recover_join_width()
+
         # Init forward stream for overlap schedule
         self.forward_stream = torch.get_device_module(self.device).Stream(
             priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
@@ -501,8 +611,7 @@ class ModelRunner:
         # Set by the scheduler when every KV offload copy waits for forward_stream.
         self.kv_offload_fenced_on_forward_stream = False
 
-        # CPU offload
-        set_offloader(create_offloader())
+        self.init_offloader()
 
         self._weight_checker = WeightChecker(get_model=lambda: self.model)
 
@@ -528,6 +637,8 @@ class ModelRunner:
         self.initialize()
         self.check_quantized_moe_compatibility()
 
+        # Before the joiner hook, which fetches weights through the weight updater.
+        self.init_weight_updater()
         self._initialize_elastic_ep_joiner()
 
         if self.is_multimodal:
@@ -545,7 +656,6 @@ class ModelRunner:
                 )
 
         # For weight updates
-        self.init_weight_updater()
         self.init_weight_exporter()
 
     def init_startup_observability(self) -> None:
@@ -553,61 +663,118 @@ class ModelRunner:
         self.graph_memory_usage: dict[str, float] = {}
         self.graph_time_usage: dict[str, float] = {}
 
+    def _announce_recover_join_width(self) -> None:
+        """Publish a recover joiner's width ahead of weight load; grows plan from it."""
+        moe, parallel = get_exec().moe, get_parallel()
+        if (
+            moe.elastic_ep_backend is not None
+            and moe.is_ep_offset_joiner
+            and not moe.is_ep_scale_joiner
+            and parallel.tp_rank == 0
+        ):
+            offset = parallel.ep_join_rank_offset
+            register_recover_cohort(offset, offset + parallel.tp_size, parallel.tp_size)
+
     def _initialize_elastic_ep_joiner(self) -> None:
-        if not (
-            get_exec().moe.elastic_ep_backend is not None
-            and get_exec().moe.is_ep_scale_joiner
+        # Offset-0 recovery rejoins later; a second rendezvous here goes unanswered.
+        if (
+            get_exec().moe.elastic_ep_backend is None
+            or not get_exec().moe.is_ep_offset_joiner
         ):
             return
-
+        is_scale = get_exec().moe.is_ep_scale_joiner
         parallel = get_parallel()
-        join_effective_ep_size = parallel.ep_join_rank_offset + parallel.tp_size
-        dist.barrier(group=parallel.tp_group.cpu_group)
-        if parallel.tp_rank == 0:
-            register_scale_cohort(
-                parallel.ep_join_rank_offset,
-                join_effective_ep_size,
-                self._elastic_cuda_graph_enabled(),
-            )
-        join_scale_process_group()
-        get_context().override("elastic_ep.scale_join", ep_size=join_effective_ep_size)
+        offset = parallel.ep_join_rank_offset
+        width = offset + parallel.tp_size
+        # Ahead of the announce below, which is what lets survivors write our inbox.
+        clear_expert_map_inbox(parallel.tp_rank + offset)
+        # Before the announce, so every epoch minted for this grow sits above our floor;
+        # seeding later lets this rank adopt a stale epoch and cross a barrier alone.
+        seed_barrier_epochs()
+        if is_scale:
+            dist.barrier(group=parallel.tp_group.cpu_group)
+            if parallel.tp_rank == 0:
+                register_scale_cohort(offset, width, self._elastic_cuda_graph_enabled())
+            join_scale_process_group()
+            get_context().override("elastic_ep.scale_join", ep_size=width)
+        else:
+            join_process_groups()
 
-        global_ep_rank = parallel.tp_rank + parallel.ep_join_rank_offset
-        broadcast_global_expert_location_metadata(
-            model_config=self.model_config,
-            moe_ep_rank=global_ep_rank,
-            src_rank=0,
-        )
-        set_global_expert_distribution_recorder(
-            ExpertDistributionRecorder.init_new(
-                get_global_expert_location_metadata(),
-                rank=global_ep_rank,
+        global_ep_rank = parallel.tp_rank + offset
+        # What our weights were loaded against; the broadcast overwrites it in place.
+        prior = get_global_expert_location_metadata().physical_to_logical_map.clone()
+        # src 0 matches survivors' _lowest_survivor unless rank 0 is itself a retiree.
+        self._broadcast_expert_location(src_rank=0)
+        # Survivors cannot write our tensors: reload any slot the cohort relabelled.
+        metadata = get_global_expert_location_metadata()
+        self._reload_relabelled_expert_weights(
+            local_relabelled_logicals(
+                prior,
+                metadata.physical_to_logical_map,
+                num_local=metadata.num_local_physical_experts,
+                ep_rank=global_ep_rank,
             )
         )
+        self._reinit_expert_distribution_recorder()
 
         from sglang.srt.layers.dp_attention import enable_joiner_all_gather
 
         enable_joiner_all_gather()
-        update_dp_attention_for_elastic_ep(
-            physical_ep_size=join_effective_ep_size,
-            physical_ep_rank=global_ep_rank,
-        )
+        self._apply_dp_size(width, global_ep_rank)
         if self.eplb_manager is not None:
             self.eplb_manager.disable_rebalance(
                 "EPLB rebalance is disabled while elastic EP scale-up "
                 "is being finalized"
             )
-
         state = ElasticEPStateManager.instance()
         if state is not None:
-            state.active_ranks.zero_()
-            state.active_ranks[:join_effective_ep_size] = 1
-            state.snapshot_active_to_last()
-            state.sync_active_to_cpu()
+            state.effective_ep_size = width
+            state.reset()
             state.scale_phase = "syncing_new_world"
+        # Recover seeds over TCPStore: partial-recover retirees may have left WORLD.
+        if not is_scale:
+            sync_random_seed_via_store(is_source=False)
+        if not self._joiner_ready_is_deferred():
+            self._finish_joiner_ready(width)
+
+    def _joiner_ready_is_deferred(self) -> bool:
+        """Defer ready to capture; it resolves the graph config survivors all-gather."""
+        return (
+            get_exec().moe.is_ep_offset_joiner
+            and not self.is_draft_worker
+            and self._elastic_cuda_graph_enabled()
+        )
+
+    def _finish_joiner_ready(self, width: int) -> None:
+        try:
+            self._elastic_scale_ready_barrier(target_size=width, log_tag="JOINER")
+        except Exception as exc:
+            # Only a scale-requested regrow posts this; offset+tp_size is a tail width.
+            raise RuntimeError(
+                f"Joiner rendezvous at width {width} failed ({exc}). "
+                "Recovery into a slot must be driven by /scale_elastic_ep; recovering a "
+                "mid-cohort slot from a bare fault is unsupported."
+            ) from exc
+        if ElasticEPStateManager.instance() is not None:
+            # Not serving_expanded yet: prefill kernels JIT on the first forward.
+            ElasticEPStateManager.mark_warming_up()
+        # rebalance() is collective: a joiner left disabled hangs the next EPLB round.
+        self._rearm_eplb_after_elastic_scale()
 
     def init_msprobe(self):
         self.msprobe_debugger = misc_utils.create_msprobe_debugger()
+
+    def init_offloader(self) -> None:
+        self.offloader = create_offloader(
+            OffloaderContext(
+                device=self.device,
+                gpu_id=self.gpu_id,
+                tp_rank=get_parallel().tp_rank,
+                model_config=self.model_config,
+                is_draft_worker=self.is_draft_worker,
+            )
+        )
+        set_offloader(self.offloader)
 
     def init_weight_updater(self):
         self.weight_updater = WeightUpdater(
@@ -620,6 +787,7 @@ class ModelRunner:
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
+            weight_scope=self.weight_update_scope,
         )
 
     def init_spec_aux_hidden_state(self):
@@ -660,7 +828,7 @@ class ModelRunner:
         self.watermark = (
             make_watermark_engine(
                 max_num_reqs=self.req_to_token_pool.req_to_token.shape[0],
-                max_contexts_per_req=self.req_to_token_pool.req_to_token.shape[1],
+                max_contexts_per_req=self.req_to_token_pool.row_width,
                 vocab_size=self.model_config.vocab_size,
                 device=self.device,
             )
@@ -710,6 +878,7 @@ class ModelRunner:
             layer_info=self.layer_info,
             forward_stream=self.forward_stream,
             req_to_token_pool=self.req_to_token_pool,
+            sampling_params_pool=self.sampling_params_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             memory_pool_config=self.memory_pool_config,
             draft_model_idx=self.draft_model_idx,
@@ -747,6 +916,11 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        self._prepare_loaded_model()
+
+    @_in_model_scope
+    def _prepare_loaded_model(self):
+        """Everything ``initialize`` does to the model once it is loaded."""
         if self.model_config.is_layer_types_hybrid_swa:
             check_layer_types_hybrid_swa_split(
                 model=self.model, model_config=self.model_config
@@ -784,6 +958,9 @@ class ModelRunner:
             hf_config=self.model_config.hf_config,
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
+            launch_provider=getattr(
+                self.server_args, "_nvidia_megakernel_provider", None
+            ),
         )
         allocate_mega_moe_buffers(self.model)
 
@@ -801,7 +978,7 @@ class ModelRunner:
             return
         expert_rank = get_parallel().moe_ep_rank + (
             get_parallel().ep_join_rank_offset
-            if get_exec().moe.is_ep_scale_joiner
+            if get_exec().moe.is_ep_offset_joiner
             else 0
         )
         set_global_expert_location_metadata(
@@ -948,12 +1125,11 @@ class ModelRunner:
             self
         )
 
-    def max_decode_logits_rows(self) -> int:
-        """Rows the shared logits buffer needs."""
+    def _decode_draft_token_counts(self) -> list[Optional[int]]:
         # Resolution can turn speculative_adaptive off, so the effective value
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
-        draft_token_counts = [max_speculative_num_draft_tokens()]
+        draft_token_counts: list[Optional[int]] = [max_speculative_num_draft_tokens()]
         if spec.speculative_adaptive:
             draft_token_counts.extend(
                 steps + 1
@@ -961,9 +1137,12 @@ class ModelRunner:
                     spec.speculative_adaptive_config
                 )
             )
+        return draft_token_counts
 
+    def max_decode_logits_rows(self) -> int:
+        """Rows the shared logits buffer needs."""
         max_rows = 0
-        for draft_tokens in draft_token_counts:
+        for draft_tokens in self._decode_draft_token_counts():
             num_tokens_per_req = self.decode_num_tokens_per_req(
                 num_draft_tokens=draft_tokens
             )
@@ -974,6 +1153,34 @@ class ModelRunner:
             )
             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
         return max_rows
+
+    def _max_decode_capture_tokens(self) -> int:
+        mlp_sync = require_mlp_sync()
+        attn_tp_size = get_parallel().attn_tp_size if mlp_sync else 1
+        cp_align = get_cp_padding_align_size() if mlp_sync else 1
+        spec_algo = getattr(self, "spec_algorithm", None)
+        is_dspark = spec_algo is not None and spec_algo.is_dspark()
+        max_tokens = 0
+        for draft_tokens in self._decode_draft_token_counts():
+            width = self.decode_num_tokens_per_req(num_draft_tokens=draft_tokens)
+            tokens = self.max_running_requests * width
+            if mlp_sync:
+                align = (
+                    math.lcm(attn_tp_size, width)
+                    if is_dspark and width > 1
+                    else attn_tp_size
+                )
+                tokens = ceil_align(ceil_align(tokens, align), cp_align)
+            max_tokens = max(max_tokens, tokens)
+        graph_cfg = get_exec().graph.cuda_graph_config
+        if (
+            not get_exec().graph.disable_cuda_graph
+            and graph_cfg is not None
+            and graph_cfg.decode.backend != Backend.DISABLED
+            and graph_cfg.decode.bs
+        ):
+            max_tokens = max(max_tokens, self.max_decode_logits_rows())
+        return max_tokens
 
     @property
     def preloaded_weights_bytes(self) -> int:
@@ -1043,7 +1250,9 @@ class ModelRunner:
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool
+        self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
+        self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
         if self.is_hybrid_swa:
@@ -1114,6 +1323,69 @@ class ModelRunner:
             ),
         )
 
+    def replay_post_capture_shape(
+        self, phase: str, *, replay_graph: bool = True
+    ) -> None:
+        """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
+        as a served batch.
+
+        ``replay_graph=False`` replays the prefill chunk eagerly (under DP
+        attention, one rank that cannot replay the prefill graph makes every
+        rank run that step eagerly). Every rank replays a graph probe only when
+        every rank can (MIN over launch ranks), so no rank waits in a
+        collective another skipped."""
+        pp_proxy_tensors = None
+        if phase == "decode":
+            runner = self.decode_cuda_graph_runner
+            if not isinstance(runner, DecodeCudaGraphRunner):
+                return
+            size = runner.max_bs
+            self.post_capture_decode_max_bs = size
+            forward_batch, pp_proxy_tensors = runner.served_replay_batch(size)
+        else:
+            runner = self.prefill_cuda_graph_runner
+            if not isinstance(runner, PrefillCudaGraphRunner):
+                return
+            size = max(runner.capture_num_tokens)
+            forward_batch = runner.served_replay_batch(size, replay_graph=replay_graph)
+            if not replay_graph:
+                self.forward(forward_batch)
+                return
+        # A rank that skips a probe the others replay would leave them waiting
+        # in its collectives; replay a shape only where every rank can.
+        (can_run,) = _all_ranks(
+            [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
+        )
+        if not can_run:
+            # Post-capture sizing assumes every shape replays a graph; this one
+            # does not, so the resize keeps the eager activation reserve.
+            self.post_capture_unreplayable_shapes.append((phase, size))
+            logger.warning(
+                "Post-capture KV sizing: the %s CUDA graph rejected its largest "
+                "captured shape (%d) as a served batch (can_run_graph=False: "
+                "forward_mode=%s, batch_size=%d, num_tokens=%d, input_embeds=%s, "
+                "replace_embeds=%s, return_logprob=%s, dp_global_num_tokens=%s); "
+                "keeping the eager activation reserve",
+                phase,
+                size,
+                forward_batch.forward_mode,
+                forward_batch.batch_size,
+                len(forward_batch.input_ids),
+                forward_batch.input_embeds is not None,
+                forward_batch.replace_embeds is not None,
+                forward_batch.return_logprob,
+                forward_batch.global_num_tokens_cpu,
+            )
+            return
+        output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
+        if not output.can_run_graph:
+            logger.warning(
+                "Post-capture KV sizing: %s warmup at size %d ran eagerly; "
+                "the measured transient includes eager activations",
+                phase,
+                size,
+            )
+
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
         resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)
         self.max_total_num_tokens = resize.max_total_num_tokens
@@ -1139,7 +1411,7 @@ class ModelRunner:
                 )
 
     def post_capture_elastic_ep_recover(self):
-        join_process_groups()
+        join_faulted_rank_process_groups()
 
         global_ep_rank = get_parallel().tp_rank + get_parallel().ep_join_rank_offset
         broadcast_global_expert_location_metadata(
@@ -1158,6 +1430,35 @@ class ModelRunner:
 
         ElasticEPStateManager.instance().reset()
 
+    def get_or_create_fused_sparse_kv_manager(self, sparse_topk: int):
+        if not (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+        ):
+            return None
+
+        if self.fused_sparse_kv_manager is None:
+            pool = self.token_to_kv_pool
+            if pool.sparse_kv_budget_plan.uses_fp8_kv:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+                    FP8SparseKVCacheManager,
+                )
+
+                manager_type = FP8SparseKVCacheManager
+            else:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                    FusedSparseKVCacheManager,
+                )
+
+                manager_type = FusedSparseKVCacheManager
+            manager = manager_type(
+                self.req_to_token_pool, sparse_topk, index_k_pool=pool
+            )
+            pool.pd_host_pool = manager.host_pool
+            self.fused_sparse_kv_manager = manager
+        return self.fused_sparse_kv_manager
+
+    @_in_model_scope
     def init_attention_backends(self):
         """Initialize attention backends only (no cuda graph capture)."""
         # Must be called BEFORE init_decode_cuda_graph() so CUDA graph capture
@@ -1178,16 +1479,23 @@ class ModelRunner:
         backends = build_attention_backends(model_runner=self)
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
+        check_verify_scratch_writers(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+        if get_parallel().dcp_enabled:
+            # The owned route reads the replicated buffers prepared above.
+            init_dcp_prefill_crossover(
+                model=self.model,
+                attn_backend=self.attn_backend,
+                partial_dtype=self.dtype,
+            )
 
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1207,7 +1515,10 @@ class ModelRunner:
 
         n_prepared = 0
         for m in self.model.modules():
-            if not isinstance(m, DeepseekV2AttentionMLA) or m.w_kc is None:
+            if (
+                not getattr(m, "supports_dcp_replicated_q_proj", False)
+                or m.w_kc is None
+            ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
             # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
@@ -1245,6 +1556,7 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         return self.sampling_prewarm_result
 
+    @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
@@ -1259,7 +1571,9 @@ class ModelRunner:
         #     )
 
         #     warmup_all_flashinfer_megamoe_layers(self.model)
-        is_scale_joiner = get_exec().moe.is_ep_scale_joiner and not self.is_draft_worker
+        is_scale_joiner = (
+            get_exec().moe.is_ep_offset_joiner and not self.is_draft_worker
+        )
         defer_decode_capture = (
             is_scale_joiner
             and capture_decode_cuda_graph
@@ -1286,17 +1600,18 @@ class ModelRunner:
         self.graph_memory_usage = capture.memory_usage
         self.graph_time_usage = capture.time_usage
 
-        if is_scale_joiner:
-            if self._elastic_cuda_graph_enabled():
-                if defer_decode_capture:
-                    self._recapture_elastic_cuda_graphs()
-                    finalize_cuda_graph_capture(self)
-            # Scheduler startup calls this path even when CUDA graphs are disabled.
-            target_size = get_parallel().ep_join_rank_offset + get_parallel().tp_size
-            self._finalize_elastic_ep_joiner(target_size)
+        # Must match the joiner init's predicate exactly: a second post waits forever.
+        if self._joiner_ready_is_deferred():
+            if defer_decode_capture:
+                self._recapture_elastic_cuda_graphs()
+                finalize_cuda_graph_capture(self)
+            self._finish_joiner_ready(
+                get_parallel().ep_join_rank_offset + get_parallel().tp_size
+            )
 
         prebuild_deepep_v2_buffer(model=self.model)
 
+    @_in_model_scope
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
             # Capture is target-only. The draft worker runs in the same process
@@ -1306,7 +1621,6 @@ class ModelRunner:
 
         set_global_experts_capturer(
             RoutedExpertsCapturer.create(
-                model=self.model,
                 model_config=self.model_config,
                 num_tokens=self.runner_ids.capture_token_capacity(
                     self.max_token_pool_size
@@ -1315,6 +1629,7 @@ class ModelRunner:
                 stage_start_layer=self.layer_info.start_layer,
                 stage_end_layer=self.layer_info.end_layer,
                 device=self.device,
+                max_decode_tokens=self._max_decode_capture_tokens(),
             )
         )
 
@@ -1352,7 +1667,14 @@ class ModelRunner:
         cover; a first load during a PP prefill can hang in cuLibraryLoadData."""
         max_m = envs.SGLANG_WARMUP_BF16_GEMM_MAX_M.get()
         if max_m is None:
-            max_m = 16384 if is_kimi_k31(self.model_config.hf_config) else 0
+            # ROCm also spells its torch device "cuda", but has no cuBLASLt
+            # libraries to preload. An explicit sweep remains available there.
+            max_m = (
+                16384
+                if not current_platform.is_rocm()
+                and is_kimi_k31(self.model_config.hf_config)
+                else 0
+            )
         if max_m <= 0 or self.device != "cuda":
             return
         from sglang.srt.layers.quantization.unquant import warmup_bf16_gemms
@@ -1398,13 +1720,27 @@ class ModelRunner:
                 self.model_config, self.load_config, get_parallel().tp_size
             )
 
+        sync_before_load(model_config=self.model_config, load_config=self.load_config)
         maybe_trigger_remote_instance_nccl_send_group(
             tp_rank=get_parallel().tp_rank,
             load_format=draft_load_format,
         )
 
+        if model_execution_config(self.model_role) is None:
+            from sglang.srt.model_loader.loader import resolve_model_shared_experts
+
+            moe_backends = build_moe_backends(self.model_role)
+            with get_model().override(moe_backends=moe_backends):
+                shared_experts = resolve_model_shared_experts(
+                    self.model_config, self.load_config
+                )
+            self._unresolved_role_config = ModelExecutionConfig(
+                moe_backends=moe_backends,
+                shared_experts=shared_experts,
+                quantization=self.model_config.quantization,
+            )
         try:
-            with self._load_format_scope(draft_load_format):
+            with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1426,10 +1762,16 @@ class ModelRunner:
             self.remote_instance_weight_transporter.weight_info = (
                 loaded.remote_instance_weight_info
             )
+        # A placement provider may replace the model. Do not retain the old
+        # model through the load result while measuring the final placement.
+        del loaded
 
         if not self.is_draft_worker:
-            get_offloader().post_init()
+            self.model = finalize_weight_placement(
+                offloader=self.offloader, model=self.model
+            )
 
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(
             model=self.model,
@@ -1442,6 +1784,16 @@ class ModelRunner:
             pyt_hooks = PytHooks()
             pyt_hooks.register_hooks(self.model, module_prefix="model")
 
+        with sync_after_load(
+            load_group=self.load_group, deferred=self.startup_weight_load is not None
+        ):
+            self._finish_model_load(
+                tic_total=tic_total, before_avail_memory=before_avail_memory
+            )
+
+    def _finish_model_load(
+        self, *, tic_total: float, before_avail_memory: float
+    ) -> None:
         # Same leaf `configure_kv_cache_dtype` reads: the bag, not the startup
         # record, so the FP8 gate and the pool cannot disagree after an
         # override. (The runner's own stamp is not set yet -- load_model runs
@@ -1500,35 +1852,15 @@ class ModelRunner:
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
-        if self.startup_weight_load is None:
-            dist_barrier_after_load(
-                elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-                tp_rank=get_parallel().tp_rank,
-                is_ep_joiner=get_exec().moe.is_ep_joiner,
-            )
-
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
 
     def finalize_startup_weight_load(self) -> None:
-        """Commit the real weights, then run the post-load barrier.
-
-        The barrier moves here because ``load_model`` returns with sentinel
-        values under overlap, so this is the first point at which "weights are
-        loaded" is true for this rank. It follows the commit and its validation
-        deliberately: a rank that fails to commit must not report readiness. A
-        commit failure is terminal for the process, so peer ranks observe it as
-        a barrier timeout rather than a clean collective abort, which matches
-        the existing startup contract for load failures.
-        """
+        """Report readiness only after replacing and validating the sentinels."""
         assert self.startup_weight_load is not None
-        self.startup_weight_load.finalize()
-        dist_barrier_after_load(
-            elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-            tp_rank=get_parallel().tp_rank,
-            is_ep_joiner=get_exec().moe.is_ep_joiner,
-        )
+        with sync_after_load(load_group=self.load_group):
+            self.startup_weight_load.finalize()
         self.startup_weight_load = None
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
@@ -1556,7 +1888,7 @@ class ModelRunner:
         self.lora_manager = LoRAManager(
             base_model=self.model,
             base_hf_config=self.model_config.hf_config,
-            max_loras_per_batch=get_lora().max_loras_per_batch,
+            max_device_loras=get_lora().max_device_loras,
             load_config=self.load_config,
             dtype=self.dtype,
             server_args=self.server_args,
@@ -1628,6 +1960,27 @@ class ModelRunner:
                 return size_full
         return self.effective_max_total_num_tokens
 
+    @property
+    def model_role(self) -> ModelRole:
+        """Which of the process's models this runner builds and executes."""
+        return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
+
+    def model_context(self):
+        """Select this runner's resolved entry and restore prior values on exit, even on error."""
+        return get_model().override(**entry_leaf_values(self._execution_config()))
+
+    def weight_update_scope(self):
+        """Select this runner's model values for weight restore, loading, and post-processing."""
+        return self.model_context()
+
+    # Resolved here, once, only for a runner whose process installed no table
+    # (tools and tests that build a runner without a scheduler).
+    _unresolved_role_config: Optional[ModelExecutionConfig] = None
+
+    def _execution_config(self) -> Optional[ModelExecutionConfig]:
+        entry = model_execution_config(self.model_role)
+        return entry if entry is not None else self._unresolved_role_config
+
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
 
@@ -1672,9 +2025,11 @@ class ModelRunner:
                 ),
                 speculative_draft_attention_backend=self.draft_attention_backend,
                 speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
+                model_config=getattr(self, "model_config", None),
             )
         )
 
+    @_in_model_scope
     def _get_attention_backend(self, init_new_workspace: bool = False):
         return get_attention_backend(
             model_runner=self, init_new_workspace=init_new_workspace
@@ -1685,12 +2040,22 @@ class ModelRunner:
 
         Subclasses can override this to install specialized decode graph runners.
         """
+        if self.decode_graph_runner_cls is not None:
+            return self.decode_graph_runner_cls
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
             )
 
             return UnoDecodeCudaGraphRunner
+
+        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+            BeamDecodeCudaGraphRunner,
+        )
+
+        if BeamDecodeCudaGraphRunner.enabled(self.spec_algorithm):
+            return BeamDecodeCudaGraphRunner
 
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
             DecodeCudaGraphRunner,
@@ -1715,6 +2080,7 @@ class ModelRunner:
         if self.uocr_greedy_graph is not None:
             self.capture_tail_hooks.append(self.uocr_greedy_graph.capture_tail_hook)
 
+    @_in_model_scope
     def init_decode_cuda_graph(self):
         release_decode_cuda_graph(
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
@@ -1791,6 +2157,7 @@ class ModelRunner:
 
         self.init_decode_cuda_graph()
 
+    @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
         capture = capture_prefill_graph(
@@ -1882,7 +2249,7 @@ class ModelRunner:
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
+            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
         if (
             forward_batch.replace_embeds is not None
             and forward_batch.replace_positions is not None
@@ -1904,6 +2271,9 @@ class ModelRunner:
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
@@ -1955,6 +2325,7 @@ class ModelRunner:
                 self.forward_pass_id,
                 forward_batch,
             ) as recorder_outputs,
+            get_forward().scoped(forward_batch=forward_batch),
         ):
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
             if self.enable_elastic_ep:
@@ -1970,7 +2341,6 @@ class ModelRunner:
         ):
             placement.on_forward_end(forward_batch)
 
-        no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
             not self.is_draft_worker
             and (experts_capturer := get_global_experts_capturer()) is not None
@@ -1979,7 +2349,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
@@ -1987,7 +2356,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         output.kv_weight_version_record = KvWeightVersionRecord.maybe_capture(
@@ -2083,11 +2451,16 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
+    @_in_model_scope
     def _forward_raw(
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
+        # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
@@ -2100,10 +2473,7 @@ class ModelRunner:
                 ForwardContext(attn_backend=self.attn_backend),
                 forward_batch=forward_batch,
             )
-        with (
-            get_model().override(shared_experts=self.model.shared_experts_config),
-            ctx_mgr,
-        ):
+        with ctx_mgr:
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"
@@ -2159,7 +2529,9 @@ class ModelRunner:
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
-                and forward_batch.token_indices_to_pool is None
+                and _prefill_cuda_graph_allows_pooled_positions(
+                    self.prefill_cuda_graph_runner, forward_batch
+                )
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )
@@ -2197,12 +2569,15 @@ class ModelRunner:
         self,
         logits_output: LogitsProcessorOutput,
         forward_batch: ForwardBatch,
+        *,
+        uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample and compute logprobs and update logits_output.
 
         Args:
             logits_output: The logits output from the model forward
             forward_batch: The forward batch that generates logits_output
+            uncommitted_output_ids: Per row, the output ids not yet in req.output_ids
 
         Returns:
             A list of next_token_ids
@@ -2214,6 +2589,7 @@ class ModelRunner:
         next_token_ids = self.sampling_pipeline.sample(
             logits_output,
             forward_batch,
+            uncommitted_output_ids=uncommitted_output_ids,
             observer=self.sampling_observer,
             graph_token_ids=(
                 self.uocr_greedy_graph.recorded_ids(logits_output, forward_batch)
@@ -2298,7 +2674,7 @@ class ModelRunner:
             physical_to_logical_map=expanded_p2l,
             moe_ep_rank=self._elastic_global_rank(),
         )
-        set_global_expert_location_metadata(new_metadata, allow_overwrite=True)
+        metadata.adopt_scaled_in_place(new_metadata)
 
     def _elastic_global_rank(self) -> int:
         return get_parallel().tp_rank + get_parallel().ep_join_rank_offset
@@ -2322,8 +2698,30 @@ class ModelRunner:
         )
         self._rearm_eplb_after_elastic_scale()
 
+    def _reinit_expert_distribution_recorder(self, keep_gatherers=False) -> None:
+        previous = get_global_expert_distribution_recorder()
+        recorder = ExpertDistributionRecorder.init_new(
+            get_global_expert_location_metadata(), rank=self._elastic_global_rank()
+        )
+        if keep_gatherers:
+            recorder.adopt_single_pass_gatherers(previous)
+        set_global_expert_distribution_recorder(recorder)
+
+    def _broadcast_expert_location(self, src_rank: int) -> None:
+        broadcast_global_expert_location_metadata(
+            model_config=self.model_config,
+            moe_ep_rank=self._elastic_global_rank(),
+            src_rank=src_rank,
+        )
+
+    def _apply_dp_size(self, physical_ep_size: int, physical_ep_rank: int) -> int:
+        return update_dp_attention_for_elastic_ep(
+            physical_ep_size=physical_ep_size, physical_ep_rank=physical_ep_rank
+        )
+
     def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
-        if get_parallel().tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
+        # Global rank 0 only (ex-joiners also have tp_rank==0).
+        if self._elastic_global_rank() != 0:
             return
         from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
@@ -2341,7 +2739,10 @@ class ModelRunner:
                 log_tag,
                 target_size,
             )
-        dist.barrier(group=dist.group.WORLD)
+        # Store, not dist.barrier(WORLD): that races Mooncake digesting retirees' links.
+        scale_ready_barrier_via_store(target_size=target_size)
+        # Converge the bitmap here, or Mooncake refuses the next dp_attn collective.
+        mooncake_world_settle_probe(cohort_size=target_size)
         if get_parallel().tp_rank == 0:
             logger.debug(
                 "[Elastic EP][scale] %s passed post-scale WORLD barrier "
@@ -2350,27 +2751,18 @@ class ModelRunner:
                 target_size,
             )
 
-    def _finalize_elastic_ep_joiner(self, target_size: int) -> None:
-        self._elastic_scale_ready_barrier(target_size=target_size, log_tag="JOINER")
-        state = ElasticEPStateManager.instance()
-        if state is not None:
-            state.scale_phase = "serving_expanded"
-        self._rearm_eplb_after_elastic_scale()
-
     def _finalize_scale_up(
         self,
         ranks_to_join: list[int],
         target_size: int,
         effective_size: int,
+        is_recover: bool = False,
     ) -> None:
         self.forward_pass_id = 0
         ElasticEPStateManager.mark_configuring_data_plane()
 
         state = ElasticEPStateManager.instance()
-        for rank in ranks_to_join:
-            state.active_ranks[rank] = 1
-        state.snapshot_active_to_last()
-        state.sync_active_to_cpu()
+        state.activate_ranks(ranks_to_join)
         if self.eplb_manager is not None:
             self.eplb_manager.reset_generator()
 
@@ -2378,19 +2770,13 @@ class ModelRunner:
             from_ep_size=effective_size,
             effective_size=target_size,
         )
-        broadcast_global_expert_location_metadata(
-            model_config=self.model_config,
-            moe_ep_rank=self._elastic_global_rank(),
-            src_rank=0,
+        # Recover grows into a retired slot, where rank 0 may have exited WORLD.
+        self._broadcast_expert_location(
+            _lowest_survivor(set(ranks_to_join)) if is_recover else 0
         )
 
         ElasticEPStateManager.on_scale(effective_size, target_size)
-        set_global_expert_distribution_recorder(
-            ExpertDistributionRecorder.init_new(
-                get_global_expert_location_metadata(),
-                rank=self._elastic_global_rank(),
-            )
-        )
+        self._reinit_expert_distribution_recorder()
 
         if self.eplb_manager is not None:
             self.eplb_manager.disable_rebalance(
@@ -2400,30 +2786,39 @@ class ModelRunner:
 
         replica_size = attn_replica_size()
         effective_dp_size = physical_ep_size_to_dp_size(effective_size, replica_size)
-        target_dp_size = update_dp_attention_for_elastic_ep(
-            physical_ep_size=target_size,
-            physical_ep_rank=self._elastic_global_rank(),
-        )
+        target_dp_size = self._apply_dp_size(target_size, self._elastic_global_rank())
+
+        if is_recover and self._elastic_global_rank() == 0:
+            # Single-writer store: rank 0 publishes the seed the joiner waits on.
+            sync_random_seed_via_store(is_source=True)
 
         recapture_cuda_graph = self._elastic_cuda_graph_enabled()
         if recapture_cuda_graph:
             self._recapture_elastic_cuda_graphs()
         ElasticEPStateManager.mark_syncing_new_world()
-        self._elastic_scale_ready_barrier(
-            target_size=target_size,
-            log_tag="JOINER" if get_exec().moe.is_ep_scale_joiner else "PRIMARY",
-        )
+        # Commit before the barrier (see shrink finalizer note).
         ElasticEPStateManager.commit_scale()
+        self._elastic_scale_ready_barrier(target_size=target_size, log_tag="PRIMARY")
         self._rearm_eplb_after_elastic_scale()
 
-        if get_parallel().tp_rank == 0 and not get_exec().moe.is_ep_scale_joiner:
+        # A survivor drops the announce, not the joiner: a joiner that dies mid-join
+        # would leave the next grow onto these slots planned off a stale width.
+        if is_recover and self._elastic_global_rank() == _lowest_survivor(
+            set(ranks_to_join)
+        ):
+            for slot in ranks_to_join:
+                clear_recover_cohort(slot)
+
+        if self._elastic_global_rank() == 0:
             from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
+            # Mixed grows are rejected, so a recover batch is the contiguous tail too.
             self._pending_elastic_scale_update = ElasticScaleUpdateReq(
                 success=True,
                 effective_ep_size=target_size,
                 slot_offset=effective_dp_size,
                 slot_count=target_dp_size - effective_dp_size,
+                direction="grow",
             )
             logger.info(
                 "[Elastic EP] Scale completed: old_ep_size=%d "
@@ -2449,15 +2844,33 @@ class ModelRunner:
         validate_elastic_cuda_graph_recapture()
         self.attn_backend.validate_elastic_cuda_graph_recapture()
 
-    def _recapture_elastic_cuda_graphs(self) -> None:
-        if not self._elastic_cuda_graph_enabled():
+    def maybe_recapture_elastic_graphs(self) -> None:
+        """Rebuild decode graphs a shrink deferred. Runs between forward passes: a
+        capture at the tail of forward() frees the pool its output points into."""
+        if not self._elastic_pending_graph_recapture:
             return
+        self._elastic_pending_graph_recapture = False
+        # Not _elastic_cuda_graph_enabled(): shrink-only cohorts keep stale graphs too.
+        if not (
+            get_exec().moe.elastic_ep_backend is not None
+            and not self.is_draft_worker
+            and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+            and self.decode_cuda_graph_runner is not None
+        ):
+            return
+        # No config verify: its all-gather runs over WORLD, which counts departed ranks.
+        self._recapture_elastic_cuda_graphs(after_shrink=True)
 
-        sync_elastic_cuda_graph_config(
-            config=resolve_elastic_cuda_graph_config(self),
-            device=self.device,
-            world_group=dist.group.WORLD,
-        )
+    def _recapture_elastic_cuda_graphs(self, *, after_shrink: bool = False) -> None:
+        if not after_shrink and not self._elastic_cuda_graph_enabled():
+            return
+        tic = time.perf_counter()
+        if not after_shrink:
+            sync_elastic_cuda_graph_config(
+                config=resolve_elastic_cuda_graph_config(self),
+                device=self.device,
+                world_group=dist.group.WORLD,
+            )
         drop_elastic_cuda_graph_state(
             decode_runner=self.decode_cuda_graph_runner,
             eager_runner=self.eager_runner,
@@ -2465,6 +2878,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         capture = recapture_elastic_cuda_graph(model_runner=self)
         self.decode_cuda_graph_runner = capture.runner
+        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
             capture.memory_usage,
@@ -2475,6 +2889,50 @@ class ModelRunner:
             capture.time_usage,
             phases=("decode", "target_verify", "draft_decode"),
         )
+        logger.info(
+            "[Elastic EP] decode CUDA graphs rebuilt in %.2f s",
+            time.perf_counter() - tic,
+        )
+
+    def _fail_scale(self, error: str, effective_size: int) -> None:
+        ElasticEPStateManager.fail_scale(error)
+        reset_barriers_after_failure()
+        self._reset_eplb_after_elastic_scale_failure()
+        # Report the reconciled width: the tokenizer sizes its control fan-out from it.
+        reconciled = ElasticEPStateManager.get_effective_ep_size() or effective_size
+        self._narrow_to_reconciled_width(reconciled)
+        # A failure after the mask flip can narrow this rank under graphs captured at
+        # the old width. Read after the narrowing, which may itself have failed.
+        runner = self.decode_cuda_graph_runner
+        if runner is not None and runner.num_dp_ranks != get_parallel().num_dp_ranks:
+            self._elastic_pending_graph_recapture = True
+        self._report_elastic_scale_failure(error, reconciled)
+        if self._elastic_global_rank() == 0:
+            logger.error("[Elastic EP] %s", error)
+
+    def _narrow_to_reconciled_width(self, reconciled: int) -> None:
+        """Finish narrowing num_dp_ranks and the expert map to fail_scale's width: the
+        mask flip cannot be undone, and mlp_sync rejects a mismatched num_dp_ranks."""
+        applied = get_parallel().num_dp_ranks * attn_replica_size()
+        if reconciled >= applied:
+            return
+        try:
+            shrink_expert_metadata(
+                model_config=self.model_config,
+                from_ep_size=applied,
+                effective_size=reconciled,
+                moe_ep_rank=self._elastic_global_rank(),
+                reload_relabelled=self._reload_relabelled_expert_weights,
+            )
+            self._apply_dp_size(reconciled, self._elastic_global_rank())
+        except Exception:
+            logger.error(
+                "[Elastic EP] could not narrow dp_size/expert map to the reconciled "
+                "width %d after a failed scale; this rank is inconsistent and a "
+                "later scale is refused until it is recovered.",
+                reconciled,
+                exc_info=True,
+            )
 
     def maybe_join_ep_ranks(self) -> None:
         if not ElasticEPStateManager.is_scaling():
@@ -2486,119 +2944,106 @@ class ModelRunner:
 
         if pending_size is None:
             if state is not None and state.has_scaled:
-                error = (
-                    "Elastic EP rank recovery is unsupported after runtime scale-up. "
-                    "Restart the expanded deployment."
-                )
-                ElasticEPStateManager.fail_recovery(error)
-                self._report_elastic_scale_failure(error, effective_size)
-                if (
-                    get_parallel().tp_rank == 0
-                    and not get_exec().moe.is_ep_scale_joiner
-                ):
-                    logger.error("[Elastic EP] %s", error)
+                # Silent: marking the state failed would block every future scale.
                 return
-
-            recovered = maybe_recover_ep_ranks(
-                tp_group=get_parallel().tp_group,
-                eplb_manager=self.eplb_manager,
-                model_config=self.model_config,
-                moe_ep_rank=self._elastic_global_rank(),
-            )
-            if recovered:
-                self.forward_pass_id = 0
+            # Fault recovery is Mooncake's peer-state path; nixl only reports the fault.
+            if get_exec().moe.elastic_ep_backend != "mooncake":
+                return
+            active_cpu = state.active_ranks_cpu.detach().numpy()
+            ranks_to_recover = [i for i in range(effective_size) if not active_cpu[i]]
+            if not ranks_to_recover:
+                return
+            current_platform.synchronize()
+            if try_recover_faulted_ranks(ranks_to_recover):
+                self._finalize_recovered_ep_ranks(ranks_to_recover)
             return
 
-        local_timeout = (
+        # Shrinks run from is_shrink_pending(), whose timeout also abandons the FSM;
+        # voting here would stall peers' mlp_sync.
+        if pending_size < effective_size:
+            return
+
+        if (
             state.pending_since is not None
             and time.monotonic() - state.pending_since
-            > get_exec().moe.elastic_ep_scale_timeout
-        )
-        timeout = state.active_ranks.new_tensor(int(local_timeout))
-        dist.all_reduce(timeout, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
-        if timeout.item():
+            > self.server_args.elastic_ep_scale_timeout
+        ):
             error = f"Timed out waiting for ranks to join target EP size {pending_size}"
-            ElasticEPStateManager.fail_scale(error)
-            self._reset_eplb_after_elastic_scale_failure()
-            self._report_elastic_scale_failure(error, effective_size)
-            if get_parallel().tp_rank == 0 and not get_exec().moe.is_ep_scale_joiner:
-                logger.error("[Elastic EP] %s", error)
+            self._fail_scale(error, effective_size)
             return
 
+        # Grow into a retired slot: survivors take try_recover_ranks and skip the cohort
+        # rendezvous, since Mooncake peer-state polling replaces admit-side sync.
+        pending_recover = list(state.pending_recover_ranks)
+
         if state.scale_phase == "waiting_for_cohort":
-            cohort = get_scale_cohort(effective_size)
-            if cohort is None:
-                return
-            if cohort.target_ep_size != pending_size:
-                error = (
-                    f"Requested target EP size {pending_size} does not match "
-                    f"joining cohort target {cohort.target_ep_size}"
-                )
-                ElasticEPStateManager.fail_scale(error)
-                self._reset_eplb_after_elastic_scale_failure()
-                self._report_elastic_scale_failure(error, effective_size)
-                if (
-                    get_parallel().tp_rank == 0
-                    and not get_exec().moe.is_ep_scale_joiner
-                ):
-                    logger.error("[Elastic EP] %s", error)
-                return
-            try:
-                validate_scale_cohort_topology(cohort)
-            except ValueError as exc:
-                error = str(exc)
-                ElasticEPStateManager.fail_scale(error)
-                self._reset_eplb_after_elastic_scale_failure()
-                self._report_elastic_scale_failure(error, effective_size)
-                if (
-                    get_parallel().tp_rank == 0
-                    and not get_exec().moe.is_ep_scale_joiner
-                ):
-                    logger.error("[Elastic EP] %s", error)
-                return
-            cuda_graph_enabled = self._elastic_cuda_graph_enabled()
-            if cohort.cuda_graph_enabled != cuda_graph_enabled:
-                error = (
-                    "Primary and joining cohort must use the same CUDA graph "
-                    "configuration for Elastic EP scale-up"
-                )
-                ElasticEPStateManager.fail_scale(error)
-                self._reset_eplb_after_elastic_scale_failure()
-                self._report_elastic_scale_failure(error, effective_size)
-                if (
-                    get_parallel().tp_rank == 0
-                    and not get_exec().moe.is_ep_scale_joiner
-                ):
-                    logger.error("[Elastic EP] %s", error)
-                return
-            try:
-                self._validate_elastic_cuda_graph_recapture()
-            except ValueError as exc:
-                error = str(exc)
-                ElasticEPStateManager.fail_scale(error)
-                self._reset_eplb_after_elastic_scale_failure()
-                self._report_elastic_scale_failure(error, effective_size)
-                if (
-                    get_parallel().tp_rank == 0
-                    and not get_exec().moe.is_ep_scale_joiner
-                ):
-                    logger.error("[Elastic EP] %s", error)
-                return
+            # Only survivors vote: the tally is sized by the voter's own width, so a
+            # rank already at the target counts in a namespace nobody reads.
+            if not pending_recover:
+                cohort = get_scale_cohort(effective_size)
+                # Survivors read the cohort key microseconds apart, so one can
+                # branch into the scale path while peers post another mlp_sync.
+                # Branch together or not at all, under a sub-watchdog budget.
+                budget = float(self.server_args.elastic_ep_scale_timeout)
+                if state.pending_since is not None:
+                    budget -= time.monotonic() - state.pending_since
+                budget = max(1.0, min(budget, self.server_args.watchdog_timeout / 3.0))
+                try:
+                    unanimous = cohort_vote_via_store(
+                        cohort is not None,
+                        effective_size,
+                        tag=f"admit{pending_size}",
+                        timeout_s=budget,
+                    )
+                except RuntimeError as exc:
+                    logger.warning("[Elastic EP] cohort vote not settled yet (%s)", exc)
+                    return
+                if not unanimous:
+                    return
+                try:
+                    if cohort.target_ep_size != pending_size:
+                        raise ValueError(
+                            f"Requested target EP size {pending_size} does not match "
+                            f"joining cohort target {cohort.target_ep_size}"
+                        )
+                    validate_scale_cohort_topology(cohort)
+                    if cohort.cuda_graph_enabled != self._elastic_cuda_graph_enabled():
+                        raise ValueError(
+                            "Primary and joining cohort must use the same CUDA graph "
+                            "configuration for Elastic EP scale-up"
+                        )
+                    self._validate_elastic_cuda_graph_recapture()
+                except ValueError as exc:
+                    self._fail_scale(str(exc), effective_size)
+                    return
             if not ElasticEPStateManager.begin_scale():
                 return
 
-        ranks_to_join = list(range(effective_size, pending_size))
+        ranks_to_join = list(pending_recover or range(effective_size, pending_size))
         if not ranks_to_join:
             return
 
         current_platform.synchronize()
         ElasticEPStateManager.mark_joining()
-        if try_admit_scale_ranks(ranks_to_join):
-            self._finalize_scale_up(
-                ranks_to_join=ranks_to_join,
-                target_size=pending_size,
-                effective_size=effective_size,
+        admit = try_recover_ranks if pending_recover else try_admit_scale_ranks
+        try:
+            if admit(ranks_to_join):
+                self._finalize_scale_up(
+                    ranks_to_join=ranks_to_join,
+                    target_size=pending_size,
+                    effective_size=effective_size,
+                    is_recover=bool(pending_recover),
+                )
+        except Exception as exc:
+            error = (
+                f"scale finalize failed target={pending_size} join={ranks_to_join}: "
+                f"{type(exc).__name__}: {exc}"
             )
+            # Log on every rank: this one will be missing from the ready barrier.
+            logger.exception(
+                "[Elastic EP] rank=%d %s", self._elastic_global_rank(), error
+            )
+            self._fail_scale(error, effective_size)
 
     def _maybe_rebalance_after_rank_fault(
         self,
@@ -2619,6 +3064,7 @@ class ModelRunner:
         load_config: LoadConfig,
     ) -> None:
         self.model = new_model
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(new_model)
         # The record says what model this PROCESS serves; a draft's weight
         # update is not that (its own state is on the runner).
         if not self.is_draft_worker:
@@ -2628,6 +3074,83 @@ class ModelRunner:
                 load_format=load_format,
             )
         self.load_config = load_config
+
+    def _finalize_recovered_ep_ranks(self, ranks_to_recover: list[int]) -> None:
+        self.forward_pass_id = 0
+        if self.eplb_manager is not None:
+            self.eplb_manager.reset_generator()
+        # Collective, not _lowest_survivor: the rejoining rank elects over WORLD too.
+        self._broadcast_expert_location(
+            get_healthy_expert_location_src_rank(
+                invoked_in_elastic_ep_rejoin_path=False
+            )
+        )
+        self._reinit_expert_distribution_recorder()
+        ElasticEPStateManager.instance().reset()
+        reset_barriers_after_failure()
+        # Every survivor, verbatim: test_elastic_recover.py counts one per survivor.
+        logger.info("[Elastic EP] recover ranks %s done", ranks_to_recover)
+
+    def maybe_retire_ep_ranks(self, is_idle: Optional[Callable] = None) -> None:
+        """Advance a Mooncake-native scale-down one step, from tick_elastic_scale only so
+        every backend shares one stage cadence."""
+        if (
+            self.server_args.elastic_ep_backend != "mooncake"
+            or not ElasticEPStateManager.is_shrink_pending()
+        ):
+            return
+        self._scale_down_sm = advance_scale_down(
+            sm=getattr(self, "_scale_down_sm", None),
+            driver=ScaleDownDriver(
+                self._finalize_scale_down,
+                lambda: retire_and_exit(
+                    my_global_rank=self._elastic_global_rank(),
+                    park_hook=self.elastic_park_hook,
+                ),
+                is_idle,
+            ),
+            pending_size=ElasticEPStateManager.get_pending_ep_size(),
+            effective_size=ElasticEPStateManager.get_effective_ep_size(),
+            pending_since=ElasticEPStateManager.instance().pending_since,
+            my_global_rank=self._elastic_global_rank(),
+            scale_timeout=self.server_args.elastic_ep_scale_timeout,
+            fail_scale=self._fail_scale,
+        )
+
+    def _reload_relabelled_expert_weights(self, layers: dict[int, list[int]]) -> None:
+        """Fetch weights for logicals whose slot does not hold them yet."""
+        from sglang.srt.eplb.eplb_manager import reload_missing_expert_weights
+
+        if not layers:
+            return
+        reload_missing_expert_weights(
+            layers,
+            model=self.model,
+            expert_backup_client=self.expert_backup_client,
+            update_weights_from_disk_callable=self.weight_updater.update_weights_from_disk,
+        )
+
+    def _finalize_scale_down(
+        self, ranks_to_retire: list[int], target_size: int, effective_size: int
+    ) -> None:
+        result = finalize_scale_down(
+            model_config=self.model_config,
+            moe_ep_rank=self._elastic_global_rank(),
+            eplb=self.eplb_manager,
+            reload_relabelled=self._reload_relabelled_expert_weights,
+            apply_dp_size=self._apply_dp_size,
+            scale_ready_barrier=self._elastic_scale_ready_barrier,
+            init_lplb_solvers=self.maybe_init_lplb_solvers,
+            reinit_recorder=self._reinit_expert_distribution_recorder,
+            rearm_eplb=self._rearm_eplb_after_elastic_scale,
+            ranks_to_retire=ranks_to_retire,
+            target_size=target_size,
+            effective_size=effective_size,
+        )
+        self.forward_pass_id = 0
+        self._elastic_pending_graph_recapture |= result.request_graph_recapture
+        if result.scale_update is not None:
+            self._pending_elastic_scale_update = result.scale_update
 
 
 def _is_block_fp8(layer: torch.nn.Module) -> bool:

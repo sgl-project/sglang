@@ -45,7 +45,7 @@ You can install SGLang using one of the methods below.
 
 ```bash Command
 # Use the last release branch
-git clone -b v0.5.23 https://github.com/sgl-project/sglang.git
+git clone -b v1.0.0 https://github.com/sgl-project/sglang.git
 cd sglang
 
 # Compile sgl-kernel
@@ -61,7 +61,7 @@ pip install -e "python[all_hip]"
 
 ### Install Using Docker (Recommended)
 
-The docker images are available on Docker Hub at [lmsysorg/sglang](https://hub.docker.com/r/lmsysorg/sglang/tags), built from [rocm.Dockerfile](https://github.com/sgl-project/sglang/tree/main/docker).
+Stable ROCm images are published to [lmsysorg/sglang-rocm](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags) and nightly ones to [lmsysorg/sglang-rocm-nightly](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags), built from [rocm.Dockerfile](https://github.com/sgl-project/sglang/tree/main/docker). Releases earlier than v1.0.1 stay at `lmsysorg/sglang:vX.Y.Z-rocm<N>-mi<NN>x`; see [Docker image repositories](/docs/get-started/install#docker-image-repositories).
 
 The steps below show how to build and use an image.
 
@@ -105,7 +105,7 @@ The steps below show how to build and use an image.
 
    ```bash Command
    drun sglang_image \
-       python3 -m sglang.benchmark.serving \
+       python3 -m sglang.benchmark.server_traffic \
        --backend sglang \
        --dataset-name random \
        --num-prompts 4000 \
