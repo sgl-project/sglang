@@ -74,20 +74,16 @@ class InternlmDetector(BaseFormatDetector):
         :return: StreamingParseResult with normal text and parsed tool calls.
         """
 
-        # Find the first occurrence of tool call marker to extract normal text
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-
         if self.bot_token not in text:
             logger.warning("[InternLM Tool Call] No tool call markers found in text")
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
 
         # Use regex to find all tool call blocks
         # Pattern matches: {self.bot_token}{...}{self.eot_token}
         tool_call_pattern = (
             rf"{re.escape(self.bot_token)}\s*(.*?){re.escape(self.eot_token)}"
         )
-        matches = re.findall(tool_call_pattern, text, re.DOTALL)
+        matches = list(re.finditer(tool_call_pattern, text, re.DOTALL))
 
         if not matches:
             logger.warning("[InternLM Tool Call] No complete tool call blocks found")
@@ -99,8 +95,12 @@ class InternlmDetector(BaseFormatDetector):
         tool_indices = self._get_tool_indices(tools)
 
         try:
-            for idx, action_json in enumerate(matches):
-                action_json = action_json.strip()
+            text_parts = []
+            last_end = 0
+            for idx, match in enumerate(matches):
+                text_parts.append(text[last_end : match.start()])
+                last_end = match.end()
+                action_json = match.group(1).strip()
 
                 try:
                     # Parse the JSON
@@ -139,6 +139,9 @@ class InternlmDetector(BaseFormatDetector):
                     )
                     continue
 
+            # Keep prose after the last call, but don't expose a partial action.
+            text_parts.append(text[last_end:].partition(self.bot_token)[0])
+            normal_text = "".join(text_parts).strip()
             logger.info(
                 f"[InternLM Tool Call] Successfully parsed {len(calls)} tool call(s), "
                 f"normal_text_length={len(normal_text)}"
