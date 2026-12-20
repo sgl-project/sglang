@@ -1,11 +1,17 @@
+import math
 import unittest
 
 import torch
 
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    DenseAttentionCase,
+    build_dense_attention_fixture,
     make_dense_cases,
     run_dense_attention_case,
 )
@@ -57,6 +63,52 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
             "triton", "runner_frozen_kv_mtp_decode_cuda_graph", prefix_lens=(4, 7)
         ),
     )
+
+    @torch.no_grad()
+    def test_dcp_decode_weights_shards_by_local_lse(self):
+        """DCP decode must not return zeros where Lean attention is eligible."""
+
+        # Each shard owns 1024 keys. The peer has triple the softmax mass and V=0.
+        class Group:
+            world_size = 2
+            rank_in_group = 0
+
+            def all_gather(self, x, dim):
+                peer = torch.full_like(x, math.log(3 * 1024)) if dim == 0 else x
+                return torch.cat((x, peer), dim=dim)
+
+            def all_reduce(self, x):
+                return x
+
+        case = DenseAttentionCase(
+            name="dcp_decode",
+            backend="triton",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=8,
+            num_kv_heads=2,
+            page_size=1,
+            prefix_lens=(2047,),
+        )
+        with get_parallel().override(
+            attn_tp_size=2, attn_dcp_size=2, attn_dcp_rank=0, dcp_group=Group()
+        ):
+            fixture = build_dense_attention_fixture(
+                self, case, head_dim=64, max_context_len=2048
+            )
+            backend = fixture.backend
+            backend.enable_lean_attention = True
+            backend.init_forward_metadata(fixture.forward_batch)
+            kv = backend.kv_layers.read(0)
+            kv.key().zero_()
+            kv.value().fill_(2)
+            layer = RadixAttention(
+                num_heads=4, head_dim=64, scaling=0.125, num_kv_heads=2, layer_id=0
+            )
+            q = kv.key().new_zeros(1, 4 * 64)
+            out = backend.forward_decode(
+                q, None, None, layer, fixture.forward_batch, save_kv_cache=False
+            )
+        torch.testing.assert_close(out, torch.full_like(q, 0.5))
 
     def test_projected_dense_attention_cases(self):
         for case in self.CASES:

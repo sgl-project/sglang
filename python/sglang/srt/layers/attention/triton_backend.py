@@ -2840,6 +2840,15 @@ class TritonAttnBackend(AttentionBackend):
             layer.v_head_dim, self.forward_metadata.attn_logits
         )
 
+        # DCP needs a local LSE for every gathered query head. Lean only writes O.
+        lse = (
+            q.new_empty(
+                (q.shape[0], layer.tp_q_head_num * self.dcp_size), dtype=torch.float32
+            )
+            if return_lse or self.dcp_size > 1
+            else None
+        )
+
         # Resolve Work-Centric (Lean) Attention activation. In auto mode (None) the decision
         # depends on whether this forward is a CUDA-graph capture: during capture seq_lens are
         # the fill value (1), so the seq-len gate would always bake the standard kernel and Lean
@@ -2857,7 +2866,7 @@ class TritonAttnBackend(AttentionBackend):
         if (
             self.enable_deterministic
             or envs.SGLANG_DISABLE_LEAN_ATTENTION.get()
-            or return_lse
+            or lse is not None
             or gate_sink is not None
         ):
             enable_lean = False
@@ -2898,7 +2907,6 @@ class TritonAttnBackend(AttentionBackend):
                 dtype=torch.float32,
                 device=q.device,
             )
-            self.forward_metadata.attn_lse.fill_(-float("inf"))
             self.decode_attention_fwd(
                 q_for_decode,
                 self.kv_layers.read(layer.layer_id).key(),
@@ -2916,28 +2924,13 @@ class TritonAttnBackend(AttentionBackend):
                 logit_cap=logits_soft_cap,
                 sinks=sinks,
                 xai_temperature_len=layer.xai_temperature_len,
-                enable_lean=enable_lean,
-                lean_Mp=self.forward_metadata.lean_Mp,
-                lean_Lp=self.forward_metadata.lean_Lp,
-                lean_Op=self.forward_metadata.lean_Op,
-                lean_locks=self.forward_metadata.lean_locks,
+                lse_out=lse,
                 uneven_batch=self.forward_metadata.uneven_batch,
                 stop_at_request_splits=self.enable_deterministic,
             )
-            local_lse = torch.logsumexp(
-                self.forward_metadata.attn_lse[
-                    : q_for_decode.shape[0], : q_for_decode.shape[1], :
-                ],
-                dim=-1,
-            )
-            o = cp_lse_ag_out_rs_mha(o_for_decode, local_lse, group)
+            o = cp_lse_ag_out_rs_mha(o_for_decode, lse, group)
             return o.reshape(-1, layer.tp_q_head_num * layer.v_head_dim).to(q.dtype)
 
-        lse = (
-            q.new_empty((q.shape[0], layer.tp_q_head_num), dtype=torch.float32)
-            if return_lse
-            else None
-        )
         attn_lse = self.forward_metadata.attn_lse
         num_kv_splits = self.forward_metadata.num_kv_splits
         max_kv_splits = self.max_kv_splits
