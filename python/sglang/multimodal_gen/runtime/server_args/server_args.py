@@ -875,7 +875,7 @@ class ServerArgs(DisaggServerArgsMixin):
     def _bcg_default_warmup_num_frames(self):
         """Best-effort preview of the warmup frame count BCG will capture."""
         try:
-            from sglang.multimodal_gen.runtime.warmup_request_builder import (
+            from sglang.multimodal_gen.runtime.warmup.request_builder import (
                 _resolve_warmup_num_frames,
                 get_model_sampling_defaults,
             )
@@ -985,7 +985,7 @@ class ServerArgs(DisaggServerArgsMixin):
         warmup resolution so --enable-breakable-cuda-graph works standalone;
         requests at any other resolution fall back to eager.
         """
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             _resolve_default_warmup_resolution,
             get_model_sampling_defaults,
         )
@@ -1967,10 +1967,6 @@ class ServerArgs(DisaggServerArgsMixin):
                     "MPS supports only resident or layerwise-offload component "
                     "residency"
                 )
-            self.use_fsdp_inference = False
-
-        if current_platform.is_musa():
-            # TODO: Remove once FSDP inference supports MUSA.
             self.use_fsdp_inference = False
 
     def is_arg_explicitly_set(self, arg_name: str) -> bool:
