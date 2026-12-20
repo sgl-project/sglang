@@ -24,13 +24,19 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8LinearMethod,
     online_fp8_takes_prequant,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
+    ComfyMXFP8LinearMethod,
+    MXFP8Config,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online import (
     MXFP8OnlineLinearMethod,
     mxfp8_scaled_mm,
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import WanTransformerBlock
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 
 
 def _swizzled_scale_numel(rows: int, k: int) -> int:
@@ -197,6 +203,62 @@ def test_wan_fp8_qkv_fusion_packs_dispatches_once_and_invalidates(
     assert block._fused_qkv_quantized(device) is not None
     block.to_k.bias.data = block.to_k.bias.data.clone()
     assert block._fused_qkv_quantized(device) is None
+
+
+def test_wan_fp8_qkv_large_m_falls_back_to_shared_quant(
+    single_process_model_parallel, monkeypatch
+) -> None:
+    dim = 128
+    block = _make_wan_block(dim=dim, num_heads=4, quant_config=Fp8Config())
+    for i, layer in enumerate((block.to_q, block.to_k, block.to_v)):
+        _populate_fp8_layer(layer, seed=80 + i)
+    block.fuse_qkv_weights()
+    assert block._fused_qkv_quantized(torch.device("cpu")) is not None
+
+    monkeypatch.setattr(fp8_mod, "_is_cuda", True)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo._FP8_FUSED_QKV_MAX_TOKENS",
+        4,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.dits.wanvideo.request_allows_lossless",
+        lambda: True,
+    )
+
+    quant_calls = []
+    linear_shapes = []
+
+    def fake_per_token_quant(x_2d):
+        quant_calls.append(x_2d.shape)
+        return x_2d.to(torch.float8_e4m3fn), torch.ones(x_2d.shape[0], 1)
+
+    def fake_apply_fp8_linear(**kwargs):
+        linear_shapes.append(kwargs["weight"].shape)
+        return torch.zeros(
+            *kwargs["input"].shape[:-1], kwargs["weight"].shape[1], dtype=torch.bfloat16
+        )
+
+    monkeypatch.setattr(
+        "sglang.kernels.ops.quantization.fp8_kernel.sglang_per_token_quant_fp8",
+        fake_per_token_quant,
+    )
+    monkeypatch.setattr(fp8_mod, "apply_fp8_linear", fake_apply_fp8_linear)
+    monkeypatch.setattr(
+        "sglang.srt.layers.quantization.fp8_utils.apply_fp8_linear",
+        fake_apply_fp8_linear,
+    )
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    # M = 6 > threshold 4 -> skips packed 1x GEMM and shares 1x quant across 3 GEMMs.
+    x = torch.randn(1, 6, dim, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    q, k, v = block._project_qkv(x)
+    assert len(quant_calls) == 1
+    assert linear_shapes == [(dim, dim)] * 3
+    assert q.shape == k.shape == v.shape == (1, 6, dim)
 
 
 def test_wan_fp8_qkv_declines_per_tensor_and_static_input_scale(
@@ -482,6 +544,20 @@ def test_mxfp8_config_ignored_layers_and_online_loader_forwarding(monkeypatch) -
         MXFP8OnlineLinearMethod,
     )
 
+    # Serialized MXFP8 checkpoints must ignore SGLANG_FP8_IGNORED_LAYERS /
+    # ignored_layers here so checkpoint markers remain authoritative and
+    # scaled FP8 weights are never silently loaded as raw BF16 without scales.
+    with monkeypatch.context() as mp:
+        mp.setenv("SGLANG_FP8_IGNORED_LAYERS", "blocks.0.attn.out_proj")
+        serialized_cfg = MXFP8Config(
+            is_checkpoint_fp8_serialized=True,
+            ignored_layers=["blocks.0.attn.out_proj"],
+        )
+        assert isinstance(
+            serialized_cfg.get_quant_method(layer, "blocks.0.attn.out_proj"),
+            ComfyMXFP8LinearMethod,
+        )
+
     arch_config = SimpleNamespace(
         param_names_mapping={},
         reverse_param_names_mapping={},
@@ -583,12 +659,43 @@ def test_mxfp8_scaled_mm_safe_bias_handling(monkeypatch) -> None:
     assert seen_biases == [None]
     assert torch.equal(out_fb2, out_fb1)
 
+    # Case 4: Unrelated transient errors (e.g. OOM) must propagate without
+    # permanently disabling fused bias.
+    def oom_scaled_mm(mat_a, mat_b, *, bias=None, output_dtype=torch.bfloat16, **_kw):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_mm", oom_scaled_mm, raising=False)
+    monkeypatch.setattr(mxfp8_online_mod, "_MXFP8_FUSED_BIAS_SUPPORTED", None)
+    with pytest.raises(torch.OutOfMemoryError, match="out of memory"):
+        mxfp8_scaled_mm(
+            a, a_scale, w, w_scale, bias=bias_bf16, output_dtype=torch.bfloat16
+        )
+    assert mxfp8_online_mod._MXFP8_FUSED_BIAS_SUPPORTED is None
+
+    def generic_cuda_err_scaled_mm(
+        mat_a, mat_b, *, bias=None, output_dtype=torch.bfloat16, **_kw
+    ):
+        raise RuntimeError("CUDA error: misaligned address")
+
+    monkeypatch.setattr(
+        torch.nn.functional, "scaled_mm", generic_cuda_err_scaled_mm, raising=False
+    )
+    with pytest.raises(RuntimeError, match="misaligned address"):
+        mxfp8_scaled_mm(
+            a, a_scale, w, w_scale, bias=bias_bf16, output_dtype=torch.bfloat16
+        )
+    assert mxfp8_online_mod._MXFP8_FUSED_BIAS_SUPPORTED is None
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.no_grad()
 def test_wan_fp8_qkv_fusion_cuda_parity(
     single_process_model_parallel, monkeypatch
 ) -> None:
+    from sglang.srt.layers.quantization.fp8_utils import cutlass_fp8_supported
+
+    if not current_platform.is_cuda() or not cutlass_fp8_supported():
+        pytest.skip("CUDA CUTLASS FP8 GEMM required for FP8 QKV fusion")
     dim = 512
     block = _make_wan_block(dim=dim, num_heads=8, quant_config=Fp8Config()).to(
         device="cuda", dtype=torch.bfloat16
@@ -636,8 +743,8 @@ def test_wan_fp8_qkv_fusion_cuda_parity(
 def test_wan_mxfp8_qkv_fusion_sm100_parity(
     single_process_model_parallel, monkeypatch
 ) -> None:
-    if torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("cuBLASLt MXFP8 block scaling requires Blackwell or newer")
+    if not current_platform.is_cuda() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("cuBLASLt MXFP8 block scaling requires NVIDIA Blackwell or newer")
 
     dim = 512
     block = _make_wan_block(dim=dim, num_heads=8, quant_config=MXFP8Config()).to(

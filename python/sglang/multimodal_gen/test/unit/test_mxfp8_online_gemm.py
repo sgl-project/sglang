@@ -58,8 +58,10 @@ def test_mxfp8_linear_matches_bf16_and_accepts_prequantized(request) -> None:
 
 
 def test_mxfp8_linear_with_bias_matches_bf16(request) -> None:
-    if torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("cuBLASLt MXFP8 block scaling requires Blackwell or newer")
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_cuda() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("cuBLASLt MXFP8 block scaling requires NVIDIA Blackwell or newer")
     request.getfixturevalue("single_process_model_parallel")
 
     in_f, out_f, rows = 512, 384, 200

@@ -31,6 +31,26 @@ def _is_cuda_graph_capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
+def _is_unsupported_bias_error(exc: Exception) -> bool:
+    if isinstance(exc, torch.OutOfMemoryError):
+        return False
+    if isinstance(exc, NotImplementedError):
+        return True
+    msg = str(exc).lower()
+    if "out of memory" in msg or "cuda error" in msg:
+        return False
+    return "bias" in msg and any(
+        tok in msg
+        for tok in (
+            "not supported",
+            "unsupported",
+            "invalid",
+            "not implemented",
+            "epilogue",
+        )
+    )
+
+
 def mxfp8_scaled_mm(
     a: torch.Tensor,
     a_scale: torch.Tensor,
@@ -73,6 +93,8 @@ def mxfp8_scaled_mm(
         try:
             out = _run(bias if bias.is_contiguous() else bias.contiguous())
         except (RuntimeError, NotImplementedError) as exc:
+            if not _is_unsupported_bias_error(exc):
+                raise
             _MXFP8_FUSED_BIAS_SUPPORTED = False
             logger.info(
                 "cuBLASLt MXFP8 scaled_mm rejected fused bias (%s); "

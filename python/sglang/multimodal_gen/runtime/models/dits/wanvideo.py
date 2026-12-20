@@ -470,6 +470,13 @@ def _wan_temb_table_slices(
     return tuple(part.unsqueeze(2) for part in slices) if framewise else slices
 
 
+# Online per-channel FP8 `sgl_kernel.fp8_scaled_mm` on SM100 regresses on very
+# tall packed [M, 3*N] QKV matrices (e.g. M=75600, N=5120 -> 15360 is 27%
+# slower than 3x [75600, 5120]), whereas sharing 1x activation quantization
+# across the 3 projections is both faster and bit-exact at large M.
+_FP8_FUSED_QKV_MAX_TOKENS = 24576
+
+
 class WanTransformerBlock(nn.Module):
     def __init__(
         self,
@@ -967,25 +974,29 @@ class WanTransformerBlock(nn.Module):
             if fused_q is not None:
                 kind, weight, weight_scale, bias = fused_q
                 if kind == "fp8":
-                    from sglang.srt.layers.quantization.fp8_utils import (
-                        apply_fp8_linear,
+                    num_tokens = (
+                        norm_hidden_states.numel() // norm_hidden_states.shape[-1]
                     )
+                    if num_tokens <= _FP8_FUSED_QKV_MAX_TOKENS:
+                        from sglang.srt.layers.quantization.fp8_utils import (
+                            apply_fp8_linear,
+                        )
 
-                    x = (
-                        norm_hidden_states
-                        if norm_hidden_states.is_contiguous()
-                        else norm_hidden_states.contiguous()
-                    )
-                    qkv = apply_fp8_linear(
-                        input=x,
-                        weight=weight,
-                        weight_scale=weight_scale,
-                        input_scale=None,
-                        bias=bias,
-                        cutlass_fp8_supported=self.to_q.quant_method.cutlass_fp8_supported,
-                        use_per_token_if_dynamic=self.to_q.quant_method.per_channel_serialized,
-                    )
-                    return qkv.split(self.to_q.weight.shape[1], dim=-1)
+                        x = (
+                            norm_hidden_states
+                            if norm_hidden_states.is_contiguous()
+                            else norm_hidden_states.contiguous()
+                        )
+                        qkv = apply_fp8_linear(
+                            input=x,
+                            weight=weight,
+                            weight_scale=weight_scale,
+                            input_scale=None,
+                            bias=bias,
+                            cutlass_fp8_supported=self.to_q.quant_method.cutlass_fp8_supported,
+                            use_per_token_if_dynamic=self.to_q.quant_method.per_channel_serialized,
+                        )
+                        return qkv.split(self.to_q.weight.shape[1], dim=-1)
                 if kind == "mxfp8":
                     from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
                         mxfp8_quantize_swizzled,
