@@ -86,7 +86,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         mamba_comp._state = lambda: (storage, "mamba")
 
         current_match_node = [1]
-        req = SimpleNamespace(
+        req = Mock(
             rid="req_mamba_defer",
             cache_request_handle=CacheRequestHandle("req_mamba_defer", 0),
             kv=ReqKvInfo(),
@@ -189,6 +189,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.req_to_token_pool = req_to_token_pool
         sched.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         sched.get_num_allocatable_reqs = lambda *a, **kw: 16
+        self.adder = fake_adder
         sched.get_prefill_adder_class = lambda: lambda *a, **kw: fake_adder
 
         buffer_pipeline = SimpleNamespace(
@@ -263,6 +264,66 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
     def test_rollback_on_staged_prefetch_shrunk(self):
         self._run_admission_defer_case("staged_shrunk")
 
+    def test_rejected_hit_then_miss_leaves_no_copy(self):
+        sched, req, slots, node = self._build_fixture(trigger="no_token")
+        for node[0] in (1, 0):
+            plan = sched.get_new_batch_prefill(sched.running_batch)
+            self.assertIsNone(plan.batch_to_run)
+            self.assertIsNone(req.kv.mamba_cow_src_index)
+            self.assertFalse(req.kv.holds_mamba)
+            self.assertEqual(sorted(slots), [10, 11, 12])
+
+    def test_admitted_hit_survives_stop(self):
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+
+        def admit_last(req, **kwargs):
+            self.adder.can_run_list.append(req)
+            return AddReqResult.NO_TOKEN
+
+        # Stop at the handoff to batch construction.
+        class Admitted(Exception):
+            pass
+
+        self.adder.add_one_req.side_effect = admit_last
+        sched.invariant_checker = Mock()
+        sched.invariant_checker.check_admitted.side_effect = Admitted
+        with self.assertRaises(Admitted):
+            sched.get_new_batch_prefill(sched.running_batch)
+        sched.invariant_checker.check_admitted.assert_called_once_with([req])
+        self.assertFalse(sched.prefill_admission_no_token)
+        self.assertEqual(slots, [11, 12])
+        self.assertEqual(req.kv.mamba_pool_idx.item(), 10)
+        self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)
+
+    def test_rejection_keeps_existing_destination_but_drops_copy(self):
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        destination = req.kv.mamba_pool_idx = torch.tensor(99)
+        sched.get_new_batch_prefill(sched.running_batch)
+        self.assertIs(req.kv.mamba_pool_idx, destination)
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertEqual(slots, [10, 11, 12])
+
+    def test_deferred_binding_drops_source_without_reserving_a_slot(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                sched, req, slots, _ = self._build_fixture(trigger="no_token")
+                self.adder.memory_budget.has_state_slots = not shared
+                allocator = sched.token_to_kv_pool_allocator
+                allocator.pools_share_memory = shared
+                allocator.state_slots.alloc_group_begin = Mock()
+
+                def reject(req, **kwargs):
+                    self.assertFalse(req.kv.holds_mamba)
+                    self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)
+                    return AddReqResult.NO_TOKEN
+
+                self.adder.add_one_req.side_effect = reject
+                sched.get_new_batch_prefill(sched.running_batch)
+                self.adder.add_one_req.assert_called_once()
+                allocator.state_slots.alloc_group_begin.assert_not_called()
+                self.assertIsNone(req.kv.mamba_cow_src_index)
+                self.assertEqual(slots, [10, 11, 12])
+
     def test_non_streaming_session_rollback_frees_fresh_slot(self):
         session = Session(
             capacity_of_str_len=1024, session_id="sess-plain", streaming=False
@@ -305,9 +366,11 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
         # Second attempt (retry): req.kv is already active_slot.kv before match.
+        active_slot.kv.mamba_needs_clear = True
         plan2 = sched.get_new_batch_prefill(sched.running_batch)
 
         self.assertIsNone(plan2.batch_to_run)
+        self.assertTrue(active_slot.kv.mamba_needs_clear)
         self.assertIs(req.kv, active_slot.kv)
         self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
         self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
@@ -323,12 +386,11 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
         req.kv = _NoHoldsMambaRead()
         req.init_next_round_input = Mock()
-        sched._drop_unadmitted_match = Mock()
 
         plan = sched.get_new_batch_prefill(sched.running_batch)
 
         self.assertIsNone(plan.batch_to_run)
-        sched._drop_unadmitted_match.assert_not_called()
+        self.assertEqual(vars(req.kv), {})
 
 
 if __name__ == "__main__":
