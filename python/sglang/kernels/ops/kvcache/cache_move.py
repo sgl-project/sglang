@@ -44,10 +44,11 @@ def set_kv_buffer_prefix_valid_tiled(
     # int64 slot offsets: an int32 loc overflows past 2 GiB of the per-layer pool.
     loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
 
-    src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
-    src_v_ptr = tl.cast(src_v_ptr, tl.pointer_type(tl.uint8))
-    dst_k_ptr = tl.cast(dst_k_ptr, tl.pointer_type(tl.uint8))
-    dst_v_ptr = tl.cast(dst_v_ptr, tl.pointer_type(tl.uint8))
+    if src_k_ptr.dtype.element_ty != tl.uint8:
+        src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
+        src_v_ptr = tl.cast(src_v_ptr, tl.pointer_type(tl.uint8))
+        dst_k_ptr = tl.cast(dst_k_ptr, tl.pointer_type(tl.uint8))
+        dst_v_ptr = tl.cast(dst_v_ptr, tl.pointer_type(tl.uint8))
 
     # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
     dst_off = (

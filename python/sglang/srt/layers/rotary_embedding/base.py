@@ -49,6 +49,7 @@ if _is_cuda:
 
 if _is_npu:
     from sgl_kernel_npu.operators import rope as npu_rope_ops
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with
     # `sgl_kernel_npu`. Older NPU CANN / sgl_kernel_npu builds may not include
@@ -387,20 +388,30 @@ class RotaryEmbedding(BaseFusedOp):
             query.dtype == torch.bfloat16
             and self.cos_sin_cache.dtype == torch.float
             or key.ndim == 3
+            or is_npu_arch35()
         ):
+            pos = torch.add(positions, offsets) if offsets is not None else positions
             if hasattr(self, "sin_cos_cache"):
                 cos_sin = self.sin_cos_cache
             else:
-                cos_sin = self.cos_sin_cache.index_select(0, positions)
+                cos_sin = self.cos_sin_cache.index_select(0, pos)
 
             if fused_rope_qk_mqa is not None and query.shape[0] < 65535:
-                return fused_rope_qk_mqa(
-                    query,
-                    key,
+                query_shape = query.shape
+                key_shape = key.shape
+                if query.ndim == 2:
+                    q_in = query.view(query.shape[0], -1, self.head_size)
+                    k_in = key.view(key.shape[0], -1, self.head_size)
+                else:
+                    q_in, k_in = query, key
+                query_out, key_out = fused_rope_qk_mqa(
+                    q_in,
+                    k_in,
                     cos_sin,
                     self.rotary_dim,
                     self.is_neox_style,
                 )
+                return query_out.reshape(query_shape), key_out.reshape(key_shape)
             else:
                 return self.forward_native(positions, query, key, offsets)
         if self.is_neox_style:

@@ -139,7 +139,7 @@ _is_xpu = is_xpu()
 # import time and poison fork() startup (see get_device_sm's comment).
 @lru_cache(maxsize=1)
 def _fp8_fused_prefix_valid_supported() -> bool:
-    return _is_hip or get_device_sm() >= 89
+    return _is_hip or (_is_cuda and get_device_sm() >= 89)
 
 
 _cpu_has_amx_support = cpu_has_amx_support()
@@ -353,15 +353,36 @@ def _set_kv_buffer_prefix_valid_impl(
     if row_bytes <= 0:
         return
 
-    if row_bytes >= 8192:
-        bytes_per_tile = 512
-        num_warps = 8
-    elif row_bytes >= 4096:
-        bytes_per_tile = 256
+    if _is_npu:
+        # Normalize 4D NPU NHD buffers ([slots, 1, H, D] under FIA or
+        # [pages, page_size, H, D] when ASCEND_USE_FIA=0) to token-major 3D
+        # [slots, H, D] so stride(0) always represents exactly one token.
+        if page_size == 1 and k_cache.ndim == 4:
+            if not (k_cache.is_contiguous() and v_cache.is_contiguous()):
+                raise ValueError(
+                    "NPU 4D KV cache buffers must be contiguous for prefix-valid store."
+                )
+            k_cache = k_cache.view(-1, k_cache.shape[2], k_cache.shape[3])
+            v_cache = v_cache.view(-1, v_cache.shape[2], v_cache.shape[3])
+        # On Ascend 950 (56 AIV, 248 KB UB), tile up to 4 KB per block so each
+        # KV row (e.g. 2 KB = 8 heads x 128 x 2B) transfers in a single burst.
+        bytes_per_tile = min(triton.next_power_of_2(row_bytes), 4096)
         num_warps = 4
+        k_arg = k.view(torch.uint8)
+        v_arg = v.view(torch.uint8)
+        kc_arg = k_cache.view(torch.uint8)
+        vc_arg = v_cache.view(torch.uint8)
     else:
-        bytes_per_tile = 128
-        num_warps = 4
+        if row_bytes >= 8192:
+            bytes_per_tile = 512
+            num_warps = 8
+        elif row_bytes >= 4096:
+            bytes_per_tile = 256
+            num_warps = 4
+        else:
+            bytes_per_tile = 128
+            num_warps = 4
+        k_arg, v_arg, kc_arg, vc_arg = k, v, k_cache, v_cache
 
     grid = (
         int(loc_2d.shape[0]),
@@ -370,10 +391,10 @@ def _set_kv_buffer_prefix_valid_impl(
     )
 
     set_kv_buffer_prefix_valid_tiled[grid](
-        k,
-        v,
-        k_cache,
-        v_cache,
+        k_arg,
+        v_arg,
+        kc_arg,
+        vc_arg,
         loc_2d,
         commit_lens,
         int(k.stride(0) * k.element_size()),
@@ -463,7 +484,7 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
 @lru_cache(maxsize=1)
 def _fp8_no_scale_fused() -> bool:
     # The fused writer's Triton FP8 store needs SM89+ on CUDA.
-    return _is_hip or torch.cuda.get_device_capability() >= (8, 9)
+    return _is_hip or (_is_cuda and torch.cuda.get_device_capability() >= (8, 9))
 
 
 def _resolve_fused_scale(
@@ -2460,7 +2481,18 @@ def _set_mha_kv_buffer_prefix_valid(
     if commit_lens.dtype != torch.int32:
         commit_lens = commit_lens.to(torch.int32)
 
-    if not (_is_cuda or _is_hip):
+    layer_idx = layer_id - pool.start_layer
+    k_dst = pool.k_buffer[layer_idx]
+    v_dst = pool.v_buffer[layer_idx]
+    npu_needs_eager_fallback = False
+    if _is_npu and not pool.use_hnd and k_dst.ndim == 4:
+        if k_dst.is_contiguous() and v_dst.is_contiguous():
+            k_dst = k_dst.view(-1, k_dst.shape[2], k_dst.shape[3])
+            v_dst = v_dst.view(-1, v_dst.shape[2], v_dst.shape[3])
+        else:
+            npu_needs_eager_fallback = True
+
+    if not (_is_cuda or _is_hip or _is_npu) or npu_needs_eager_fallback:
         row_offsets = torch.arange(loc_2d.shape[1], device=loc_2d.device)
         valid_mask = row_offsets[None, :] < commit_lens.to(torch.int64)[:, None]
         valid_idx = torch.nonzero(valid_mask.reshape(-1), as_tuple=False).flatten()
@@ -2519,8 +2551,8 @@ def _set_mha_kv_buffer_prefix_valid(
         _set_kv_buffer_prefix_valid_impl_fp8(
             cache_k,
             cache_v,
-            pool.k_buffer[layer_id - pool.start_layer].view(pool.dtype),
-            pool.v_buffer[layer_id - pool.start_layer].view(pool.dtype),
+            k_dst.view(pool.dtype),
+            v_dst.view(pool.dtype),
             fused_k_scale,
             fused_v_scale,
             loc_2d,
@@ -2556,8 +2588,8 @@ def _set_mha_kv_buffer_prefix_valid(
     _set_kv_buffer_prefix_valid_impl(
         cache_k,
         cache_v,
-        pool.k_buffer[layer_id - pool.start_layer],
-        pool.v_buffer[layer_id - pool.start_layer],
+        k_dst,
+        v_dst,
         loc_2d,
         commit_lens,
         row_dim=pool.row_dim,

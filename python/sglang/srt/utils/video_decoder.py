@@ -1,5 +1,6 @@
-"""Unified video decoder: torchcodec preferred, decord as fallback."""
+"""Unified video decoder: torchcodec preferred, decord then pyav as fallback."""
 
+import io
 import logging
 import os
 from functools import cached_property
@@ -13,7 +14,130 @@ try:
 
     _BACKEND = "torchcodec"
 except (ImportError, RuntimeError):
-    _BACKEND = "decord"
+    try:
+        import decord  # noqa: F401
+
+        _BACKEND = "decord"
+    except ImportError:
+        try:
+            import av  # noqa: F401
+
+            _BACKEND = "pyav"
+        except ImportError:
+            _BACKEND = "decord"
+
+
+class _PyAVVideoReader:
+    """Lightweight bounded PyAV fallback implementing the decord.VideoReader subset.
+
+    Probes container metadata without decoding every frame upfront, and decodes
+    only requested indices directly into a single pre-allocated buffer after
+    enforcing the decoded-media memory budget.
+    """
+
+    def __init__(self, source):
+        import av
+
+        self._source = source
+        self._avg_fps = 24.0
+        self._num_frames = 0
+        self._height = 0
+        self._width = 0
+        with av.open(self._open_source()) as container:
+            stream = container.streams.video[0]
+            if stream.average_rate:
+                self._avg_fps = float(stream.average_rate)
+            elif stream.base_rate:
+                self._avg_fps = float(stream.base_rate)
+            if self._avg_fps <= 0:
+                self._avg_fps = 24.0
+            self._height = int(getattr(stream.codec_context, "height", 0) or 0)
+            self._width = int(getattr(stream.codec_context, "width", 0) or 0)
+            if stream.frames and stream.frames > 0:
+                self._num_frames = int(stream.frames)
+            else:
+                # Count decoded frames without retaining RGB arrays when
+                # container headers omit total frame count (e.g. MKV / raw H.264).
+                count = 0
+                for frame in container.decode(stream):
+                    if self._height <= 0 or self._width <= 0:
+                        self._height, self._width = int(frame.height), int(frame.width)
+                    count += 1
+                self._num_frames = count
+        if self._num_frames <= 0:
+            raise ValueError("PyAV found zero video frames.")
+        if self._height <= 0 or self._width <= 0:
+            with av.open(self._open_source()) as container:
+                stream = container.streams.video[0]
+                first = next(container.decode(stream), None)
+                if first is None:
+                    raise ValueError("PyAV decoded zero video frames.")
+                self._height, self._width = int(first.height), int(first.width)
+
+    def _open_source(self):
+        return io.BytesIO(self._source) if isinstance(self._source, bytes) else self._source
+
+    @property
+    def frame_shape(self) -> tuple[int, int]:
+        return self._height, self._width
+
+    def __len__(self):
+        return self._num_frames
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return self.get_batch(range(*idx.indices(self._num_frames)))
+        return self.get_batch([int(idx)])[0]
+
+    def get_avg_fps(self) -> float:
+        return self._avg_fps
+
+    def get_batch(self, indices):
+        import av
+
+        from sglang.srt.multimodal.media_budget import check_decoded_bytes
+
+        idx_list = [int(i) for i in indices]
+        count = len(idx_list)
+        if count == 0:
+            return np.empty((0, self._height, self._width, 3), dtype=np.uint8)
+
+        norm_indices = []
+        for idx in idx_list:
+            if idx < 0:
+                idx += self._num_frames
+            if not (0 <= idx < self._num_frames):
+                raise IndexError(
+                    f"Frame index {idx} out of bounds for video with {self._num_frames} frames."
+                )
+            norm_indices.append(idx)
+
+        check_decoded_bytes(self._height * self._width * 3 * count)
+        out = np.empty((count, self._height, self._width, 3), dtype=np.uint8)
+        needed: dict[int, list[int]] = {}
+        for out_pos, frame_idx in enumerate(norm_indices):
+            needed.setdefault(frame_idx, []).append(out_pos)
+        max_idx = max(needed)
+        remaining = len(needed)
+
+        with av.open(self._open_source()) as container:
+            stream = container.streams.video[0]
+            for frame_idx, frame in enumerate(container.decode(stream)):
+                positions = needed.get(frame_idx)
+                if positions is not None:
+                    rgb = frame.to_ndarray(format="rgb24")
+                    for pos in positions:
+                        out[pos] = rgb
+                    remaining -= 1
+                    if remaining == 0:
+                        break
+                if frame_idx >= max_idx:
+                    break
+        if remaining != 0:
+            raise IndexError(
+                f"PyAV reached end of stream before decoding all requested indices (max={max_idx})."
+            )
+        return out
 
 
 _cuda_backend_enabled: bool | None = None
@@ -76,6 +200,8 @@ class VideoDecoderWrapper:
                     self._decoder = VideoDecoder(source, **kwargs)
                 else:
                     raise
+        elif _BACKEND == "pyav":
+            self._decoder = _PyAVVideoReader(source)
         else:
             from decord import VideoReader, cpu
 
@@ -130,6 +256,8 @@ class VideoDecoderWrapper:
             width = getattr(metadata, "width", None)
             if height and width:
                 return int(height), int(width)
+        if _BACKEND == "pyav":
+            return self._decoder.frame_shape
         shape = self._decoder[0].shape
         return int(shape[-3]), int(shape[-2])
 
@@ -145,6 +273,8 @@ class VideoDecoderWrapper:
         if _BACKEND == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
             return batch.data if batch.data.is_cuda else batch.data.numpy()
+        elif _BACKEND == "pyav":
+            return self._decoder.get_batch(indices)
         else:
             return self._decoder.get_batch(indices).asnumpy()
 
@@ -167,6 +297,8 @@ class VideoDecoderWrapper:
 
         if _BACKEND == "torchcodec":
             return self._decoder.get_frames_at(indices).data
+        elif _BACKEND == "pyav":
+            return torch.from_numpy(self._decoder.get_batch(indices))
         else:
             arr = self._decoder.get_batch(indices).asnumpy()
             return torch.from_numpy(arr)
