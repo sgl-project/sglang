@@ -295,6 +295,7 @@ register_op(
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",
+    "attention.fused_k_indexer_norm_store",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op
@@ -582,6 +583,7 @@ for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
     ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
+    ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn

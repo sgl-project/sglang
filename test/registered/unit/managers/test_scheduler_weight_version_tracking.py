@@ -55,7 +55,14 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         )
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            model_config=SimpleNamespace(think_end_ids=None),
+            model_config=SimpleNamespace(
+                think_end_ids=None,
+                think_end_lookahead_id=None,
+                self_opened_think_start_ids=None,
+                think_start_ids=None,
+                think_implicit_end_ids=None,
+                request_selectable_think_end_id_sequences=None,
+            ),
             token_to_kv_pool_allocator=MagicMock(),
             tree_cache=tree_cache,
             hisparse_coordinator=None,
@@ -620,9 +627,9 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
 
 class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
     def test_sync_before_each_pause(self):
-        kv = ["release_queue", "sync", "kv_cache", "flush"]
-        weights = ["export", "barrier", "sync", "weights"]
-        graph = ["sync", "cuda_graph"]
+        kv = ["release_queue", "release_sync", "pause_sync", "kv_cache", "flush"]
+        weights = ["export", "barrier", "pause_sync", "weights"]
+        graph = ["pause_sync", "cuda_graph"]
         for tags, expected in (
             (["kv_cache", "weights", "cuda_graph"], kv + weights + graph),
             (["kv_cache"], kv),
@@ -653,15 +660,17 @@ class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
                 ):
                     export.side_effect = lambda model: events.append("export")
                     barrier.side_effect = lambda: events.append("barrier")
-                    for module in (device, release_device):
-                        module.return_value.synchronize.side_effect = lambda: (
-                            events.append("sync")
-                        )
+                    release_device.return_value.synchronize.side_effect = lambda: (
+                        events.append("release_sync")
+                    )
+                    device.return_value.synchronize.side_effect = lambda: events.append(
+                        "pause_sync"
+                    )
                     result = manager.release_memory_occupation(
                         ReleaseMemoryOccupationReqInput(tags=tags)
                     )
                 self.assertTrue(result.success)
-                self.assertEqual(events, expected + ["sync", "barrier"])
+                self.assertEqual(events, expected + ["release_sync", "barrier"])
 
     def test_disabled_saver_delegates_without_sync(self):
         backend = Mock(enabled=False)

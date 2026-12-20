@@ -131,4 +131,11 @@ for _fn in ("fused_dspark_mla_qkv_rope_pad", "fused_dspark_mla_context_kv"):
     )
 del _fn
 
+register_op(
+    "speculative.plan_dfly_inputs",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dfly",
+)
+
 __all__ = []
