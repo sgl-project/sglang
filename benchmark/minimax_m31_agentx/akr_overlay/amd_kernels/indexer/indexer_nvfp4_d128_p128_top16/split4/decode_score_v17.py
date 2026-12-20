@@ -151,7 +151,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
     NR_LOG = NR.bit_length() - 1
     NG = (HEADS * QL + 15) // 16
     tk_tag = "_tkpp" if topk else ""
-    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v189{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
+    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v25b{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
     if small:
         name += "_n32"
 
@@ -578,6 +578,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
                 if want:
                     f = _flag_read(w_addr)
                 while fx.Int64(fx.rocdl.ballot(T.i64, want & (f < calls))) != 0:
+                    fx.rocdl.s_sleep(1)
                     if want & (f < calls):
                         f = _flag_read(w_addr)
                 base = base + 64
@@ -612,44 +613,42 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
                             fx.copy(atom16, val, fx.slice(stage16, (None, base)))
                 fx.rocdl.s_waitcnt(lgkmcnt=0)
                 fx.gpu.barrier()
-                if wave == m % NW:
-                    if const_expr(UNIT):
-                        qsel = (b % CHUNK) // (NW * WORLD)
-                    elif const_expr(HALF):
-                        qsel = ((b % CHUNK) // (2 * NW * WORLD)) * 2 + (_s_kl & 1)
-                    else:
-                        qsel = _s_kl
-                    for g in range_constexpr(NG):
-                        base = (slot * NG + g) * 16 + _s_col
-                        got = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        fx.copy(
-                            atom16,
-                            fx.slice(
-                                stage16,
-                                (
-                                    None,
-                                    base
-                                    if UNIT
-                                    else (base * 2 + (_s_kl & 1) if HALF else base * NW + _s_kl),
-                                ),
+                # V25b: 4-wave parallel 1-head-per-wave emit_store (zero vmcnt=0 stall; drains asynchronously)
+                if const_expr(UNIT):
+                    qsel = (b % CHUNK) // (NW * WORLD)
+                elif const_expr(HALF):
+                    qsel = ((b % CHUNK) // (2 * NW * WORLD)) * 2 + (_s_kl & 1)
+                else:
+                    qsel = _s_kl
+                dr_w = buffer_ops.create_buffer_resource_from_addr(
+                    _sel4(wave, ds[0], ds[1], ds[2], ds[3]), num_records_bytes=i64_d_bytes
+                )
+                for g in range_constexpr(NG):
+                    base = (slot * NG + g) * 16 + _s_col
+                    got = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                    fx.copy(
+                        atom16,
+                        fx.slice(
+                            stage16,
+                            (
+                                None,
+                                base
+                                if UNIT
+                                else (base * 2 + (_s_kl & 1) if HALF else base * NW + _s_kl),
                             ),
-                            got,
-                        )
-                        off = (r * QL + 4 * g + _s_qoff) * i32_s + (b - b % CHUNK) + i32_me * CP_CH + qsel * 4
-                        for h in range_constexpr(HEADS):
-                            if const_expr(UNIT):
-                                ok_h = (_s_head == h) & (_s_kl == 0)
-                            elif const_expr(HALF):
-                                ok_h = (_s_head == h) & (_s_kl < 2)
-                            else:
-                                ok_h = _s_head == h
-                            if const_expr(4 * g + 4 > QL):
-                                ok_h = ok_h & (4 * g + _s_qoff < QL)
-                            dr_h = buffer_ops.create_buffer_resource_from_addr(
-                                ds[h], num_records_bytes=i64_d_bytes
-                            )
-                            buffer_ops.buffer_store(got.load(), dr_h, off, mask=ok_h, cache_modifier=SYS)
-                    fx.rocdl.s_waitcnt(vmcnt=0)
+                        ),
+                        got,
+                    )
+                    off = (r * QL + 4 * g + _s_qoff) * i32_s + (b - b % CHUNK) + i32_me * CP_CH + qsel * 4
+                    if const_expr(UNIT):
+                        ok_h = (_s_head == wave) & (_s_kl == 0)
+                    elif const_expr(HALF):
+                        ok_h = (_s_head == wave) & (_s_kl < 2)
+                    else:
+                        ok_h = _s_head == wave
+                    if const_expr(4 * g + 4 > QL):
+                        ok_h = ok_h & (4 * g + _s_qoff < QL)
+                    buffer_ops.buffer_store(got.load(), dr_w, off, mask=ok_h, cache_modifier=SYS)
 
         def run_window(w0, n, rj, bj, seqj, pgj, qdv, qsh, MODE, r_first, r_last):
             UNIT = MODE == 2
@@ -697,10 +696,23 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
                 fx.rocdl.sched_barrier(0)
                 cur_st = j & 1
                 nxt_st = cur_st ^ 1
-                mx0, mx1, nc = page_pass_fast(
-                    (c0, c1, c2, c3, c4, c5, c6, c7), cur_st, qf0, qf1, krn, okn, nxt_st
-                )
-                c0, c1, c2, c3, c4, c5, c6, c7 = nc[0], nc[1], nc[2], nc[3], nc[4], nc[5], nc[6], nc[7]
+                mx0 = neg_inf
+                mx1 = neg_inf
+                if cur_ok:
+                    mx0, mx1, nc = page_pass_fast(
+                        (c0, c1, c2, c3, c4, c5, c6, c7), cur_st, qf0, qf1, krn, okn, nxt_st
+                    )
+                    c0, c1, c2, c3, c4, c5, c6, c7 = nc[0], nc[1], nc[2], nc[3], nc[4], nc[5], nc[6], nc[7]
+                else:
+                    dma_scales(krn, okn, nxt_st)
+                    c0 = load_code(krn, okn, 0)
+                    c1 = load_code(krn, okn, 1)
+                    c2 = load_code(krn, okn, 2)
+                    c3 = load_code(krn, okn, 3)
+                    c4 = load_code(krn, okn, 4)
+                    c5 = load_code(krn, okn, 5)
+                    c6 = load_code(krn, okn, 6)
+                    c7 = load_code(krn, okn, 7)
                 if no_local & cur_ok & (b * BLK + (BLK - 1) > seq - QL):
                     lim = seq - QL + ((lane & 15) >> 2) - b * BLK - (lane >> 4) * 4
                     mx0, mx1 = recompute_masked_page_dyn(cur_pg, qf0, qf1, lim)
@@ -805,6 +817,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
 
             lo = done_min()
             while fx.Int64(fx.rocdl.ballot(T.i64, lo < calls)) != 0:
+                fx.rocdl.s_sleep(1)
                 lo = done_min()
             fx.gpu.barrier()
 
@@ -812,6 +825,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
             if tx < WORLD:
                 f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
                 while f < calls:
+                    fx.rocdl.s_sleep(1)
                     f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
             fx.gpu.barrier()
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")

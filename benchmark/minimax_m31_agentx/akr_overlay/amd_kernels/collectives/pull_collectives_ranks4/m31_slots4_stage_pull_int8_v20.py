@@ -31,13 +31,13 @@ MAGIC_RNE = 12582912.0
 TINY_F32 = 1.17549435e-38
 
 
-def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 192):
-    assert pullers > 0 and pullers % 4 == 0 and pullers + stagers <= 256
+def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 160):
+    assert pullers > 0 and pullers % 4 == 0 and pullers + stagers <= 224
     unroll = UNROLL
     step = NT * 4 * unroll
     pps = pullers // 4
     nwg = pullers + stagers
-    name = f"m31_v20_slots4_stage_pull_int8_p{pullers}_s{stagers}_h6144_ranks4"
+    name = f"m31_v20_slots4_stage_pull_int8_sf_p{pullers}_s{stagers}_h6144_ranks4"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -52,8 +52,10 @@ def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 192):
         slot_off = fx.Int64((i32_seq - 1) & 1) * i64_stride
         br = i32_rows // 4
         my_c = _sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
-        if bid >= pullers:
-            sid = bid - pullers
+        # Dispatch STAGERS FIRST (bid < stagers) and PULLERS SECOND (bid >= stagers) with nwg<=224:
+        # mathematically deadlock-proof even when concurrent streams occupy CUs.
+        if bid < stagers:
+            sid = bid
             lane = tx % 64
             w_in_p = tx // 64
             l8 = lane & 7
@@ -137,7 +139,8 @@ def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 192):
                         buffer_ops.buffer_store(i32_seq, fr, k, cache_modifier=SYS)
                 k = k + 1
         else:
-            src = bid % 4
+            pbid = bid - stagers
+            src = pbid % 4
             fa = _sel4(src, arg_c0, arg_c1, arg_c2, arg_c3)
             block = fx.Int64(br) * INT8_ROWB
             srs = buffer_ops.create_buffer_resource_from_addr(
@@ -158,7 +161,7 @@ def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 192):
                 fx.gpu.barrier()
                 _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
                 d1 = ((j + 1) * br // PARTS) * INT8_ROW_DW
-                off = (j * br // PARTS) * INT8_ROW_DW + (bid // 4) * step + tx * 4
+                off = (j * br // PARTS) * INT8_ROW_DW + (pbid // 4) * step + tx * 4
                 while off < d1:
                     vals = []
                     for u in range_constexpr(unroll):

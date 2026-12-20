@@ -4,6 +4,7 @@
 
 import functools
 import math
+import os
 
 import torch
 
@@ -194,10 +195,16 @@ def _score_plan(heads, batch, max_query_len, max_seq_len, device, exact=False,
     small = max_query_len * heads <= 128 or work < SMALL_WORK
     shared = exact or (small if PIN_SHARED is None else PIN_SHARED)
     mq = PIN_MQ or (1 if small else 2)
+    _long_twg = int(os.getenv("M31_V18_SCORE_PREFILL_TWG", "512"))
+    _default_twg = (
+        _long_twg
+        if (not shared and target_workgroups is None and _long_twg > 0 and (max_seq_len - max_query_len) >= 32768)
+        else (target_workgroups or TARGET_WORKGROUPS)
+    )
     target = PIN_TARGET or (
         SMALL_TARGET
         if shared and work < MID_WORK
-        else (target_workgroups or TARGET_WORKGROUPS)
+        else _default_twg
     )
     tile_q = _kernel_shared().tile_q(mq) if shared else _kernel.TILE_Q
     qt = _cdiv(max_query_len * heads, tile_q)
@@ -229,6 +236,6 @@ def _score_plan(heads, batch, max_query_len, max_seq_len, device, exact=False,
     exe = (
         _get_kernel_causal() if compact
         else _get_kernel_shared(heads, mq, not exact) if shared
-        else _get_kernel(heads, STAGED_STORES and constants.INDEX_SCORE_STAGED)
+        else _get_kernel(heads, STAGED_STORES and constants.INDEX_SCORE_STAGED and (os.getenv("M31_V18_SCORE_PREFILL_STAGED", "1") != "0"))
     )
     return exe, nseg, qt, grid, shared

@@ -511,6 +511,11 @@ ARG SGL_AMD_MONO_REPO="https://github.com/sgl-project/sgl-amd-mono.git"
 # empty: the commit pip installed through the monokernels_hip extra
 ARG SGL_AMD_MONO_COMMIT=""
 
+# Inferact/amd-kernels + M3.1 AgentX FlyDSL overlay (gfx950 only).
+ARG ENABLE_AMD_KERNELS_M31=1
+ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
+ARG AMD_KERNELS_COMMIT="3d62453931fe3958dde4a5c5c08e9f39f48d6c59"
+
 ARG ENABLE_MORI=0
 ARG NIC_BACKEND=none
 
@@ -978,6 +983,29 @@ RUN /bin/bash -lc 'set -euo pipefail; \
     python3 -m pip install --no-cache-dir --no-deps -e .; \
     python3 -c "from importlib.metadata import entry_points; \
 assert any(e.name == \"sgl_amd_mono\" for e in entry_points(group=\"sglang.srt.plugins\")), \"sgl-amd-mono plugin not registered\""'
+
+# -----------------------
+# Inferact/amd-kernels + M3.1 AgentX FlyDSL overlay (gfx950 only)
+RUN /bin/bash -lc 'set -euo pipefail; \
+    [ "${ENABLE_AMD_KERNELS_M31}" = "1" ] || { echo "[amd-kernels] skip (ENABLE_AMD_KERNELS_M31=${ENABLE_AMD_KERNELS_M31})"; exit 0; }; \
+    case "${GPU_ARCH}" in gfx950*) ;; *) echo "[amd-kernels] skip (GPU_ARCH=${GPU_ARCH})"; exit 0 ;; esac; \
+    [ -d /sgl-workspace/sglang/benchmark/minimax_m31_agentx/akr_overlay/amd_kernels ] || { echo "[amd-kernels] skip (no akr_overlay)"; exit 0; }; \
+    mkdir -p /sgl-workspace/amd-kernels; \
+    cd /sgl-workspace/amd-kernels; \
+    git init; \
+    git remote add origin "${AMD_KERNELS_REPO}"; \
+    git fetch --depth 1 origin "${AMD_KERNELS_COMMIT}"; \
+    git checkout -f FETCH_HEAD; \
+    cp -a /sgl-workspace/sglang/benchmark/minimax_m31_agentx/akr_overlay/amd_kernels/. /sgl-workspace/amd-kernels/amd_kernels/; \
+    python3 -c "from pathlib import Path; \
+p1 = Path(\"/sgl-workspace/amd-kernels/amd_kernels/common/hip_runtime.py\"); \
+s1 = p1.read_text(); assert \"    return ctypes.CDLL(hip_runtime_path())\" in s1; \
+p1.write_text(s1.replace(\"    return ctypes.CDLL(hip_runtime_path())\", \"    return ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)\", 1)); \
+p2 = Path(\"/sgl-workspace/amd-kernels/amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/hip_ipc.py\"); \
+s2 = p2.read_text(); old2 = \"    lib = ctypes.CDLL(path if os.path.exists(path) else \\\"libamdhip64.so\\\")\"; assert old2 in s2; \
+p2.write_text(s2.replace(old2, \"    lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)\", 1))"; \
+    python3 -m pip install --no-cache-dir --no-deps --no-build-isolation -e /sgl-workspace/amd-kernels; \
+    python3 -c "import amd_kernels; print(\"amd-kernels installed:\", amd_kernels.__file__)"'
 
 # -----------------------
 # Python tools

@@ -189,7 +189,7 @@ def _stage_rows():
 
 @functools.cache
 def _stage_pull_int8(pullers: int):
-    return compile_slots4_stage_pull_int8(pullers=pullers, stagers=192)
+    return compile_slots4_stage_pull_int8(pullers=pullers, stagers=min(192, 224 - pullers))
 
 
 @functools.cache
