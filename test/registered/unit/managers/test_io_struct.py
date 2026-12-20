@@ -705,6 +705,24 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             rid=["id1", "id2"],
         )
 
+    def test_beam_width_checked_before_parallel_sampling(self):
+        for width in ("2", 1.5, True):
+            params = {"n": 2, "beam_width": width}
+            for sampling_params in (params, [params, params]):
+                req = GenerateReqInput(text=["a", "b"], sampling_params=sampling_params)
+                with (
+                    self.subTest(params=sampling_params),
+                    self.assertRaisesRegex(ValueError, "beam_width"),
+                ):
+                    req.normalize_batch_and_arguments()
+
+        for width, expected in ((None, 4), (1, 4), (2, 2)):
+            req = GenerateReqInput(
+                text=["a", "b"], sampling_params={"n": 2, "beam_width": width}
+            )
+            req.normalize_batch_and_arguments()
+            self.assertEqual(len(req.text), expected)
+
     def test_sampling_params_are_owned_by_each_request(self):
         """Adjusting one request's token budget must preserve peers and caller defaults."""
         for n in (1, 2):

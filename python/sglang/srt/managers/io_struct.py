@@ -75,7 +75,11 @@ from sglang.srt.observability.req_time_stats import (
 )
 from sglang.srt.runtime_context import uses_multimodal_ipc
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
-from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    validate_beam_width,
+    validate_n,
+)
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
     validate_optional_list_i64_1d_2d,
@@ -651,9 +655,9 @@ class GenerateReqInput:
     def _sampling_params_beam_width(self) -> int:
         # 1 means not a beam request.
         if isinstance(self.sampling_params, dict):
-            return self.sampling_params.get("beam_width") or 1
+            return validate_beam_width(self.sampling_params.get("beam_width"))
         elif isinstance(self.sampling_params, list) and self.sampling_params:
-            return self.sampling_params[0].get("beam_width") or 1
+            return validate_beam_width(self.sampling_params[0].get("beam_width"))
         return 1
 
     def _handle_beam_search_parallel_sampling(self) -> int:

@@ -211,6 +211,14 @@ def validate_custom_params(custom_params: Any) -> None:
         ) from None
 
 
+def validate_beam_width(beam_width: Any) -> int:
+    if beam_width is None:
+        return 1
+    if type(beam_width) is not int or beam_width < 1:
+        raise ValueError(f"beam_width must be a positive integer, got {beam_width!r}.")
+    return beam_width
+
+
 def validate_n(n: Any) -> int:
     # A negative limit disables the cap, matching the Rust server.
     max_n = envs.SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ.get()
@@ -342,8 +350,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
 
     def verify(self, vocab_size):
         validate_n(self.n)
-        if self.beam_width is not None and self.beam_width < 1:
-            raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
+        validate_beam_width(self.beam_width)
         if not math.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError(
                 f"temperature must be a non-negative finite number, got {self.temperature}."

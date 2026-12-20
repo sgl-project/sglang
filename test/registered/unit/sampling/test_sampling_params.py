@@ -123,6 +123,16 @@ class TestSamplingParamsVerify(CustomTestCase):
         sp = self._make()
         sp.verify(self.VOCAB_SIZE)
 
+    def test_beam_width_requires_positive_integer(self):
+        for width in (None, 1, 4):
+            self._make(beam_width=width).verify(self.VOCAB_SIZE)
+        for width in (0, -1, 1.5, True, False, "2"):
+            with (
+                self.subTest(width=width),
+                self.assertRaisesRegex(ValueError, "beam_width"),
+            ):
+                self._make(beam_width=width).verify(self.VOCAB_SIZE)
+
     def test_n_bounds(self):
         """Native n is bounded by SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ, not OpenAI's."""
         with envs.SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ.override(4096):
