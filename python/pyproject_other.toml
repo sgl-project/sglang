@@ -124,7 +124,7 @@ fastokens = [
 
 # Monokernels for gfx950 (--enable-amd-monokernel); the ROCm image checks out this pin too.
 monokernels_hip = [
-  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@9062c7f47f71b5a3b8e4bf9d8d37d8ca1567e982",
+  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@40e0f80a6719dcfe0f8843e574eeef44891bbc68",
 ]
 
 # HIP (Heterogeneous-computing Interface for Portability) for AMD

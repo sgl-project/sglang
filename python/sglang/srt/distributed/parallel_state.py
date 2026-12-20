@@ -1501,6 +1501,35 @@ class GroupCoordinator:
             else:
                 ca_comm.all_gather_unreg(input, out=output, dim=0)
                 return
+        elif (
+            is_hip()
+            and envs.SGLANG_USE_AITER_AG.get()
+            and self._has_aiter_custom_all_gather()
+            and input.is_contiguous()
+            and output.is_contiguous()
+            and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and not getattr(ca_comm, "_IS_CAPTURING", False)
+            and input.numel() > 0
+            and (input.numel() * input.element_size()) % 16 == 0
+        ):
+            elem_bytes = input.element_size()
+            chunk_elems = (1024 * 1024) // elem_bytes
+            flat_in = input.reshape(-1)
+            out_2d = output.reshape(self.world_size, -1)
+            probe = flat_in[: min(chunk_elems, flat_in.numel())]
+            if ca_comm.should_custom_ag(probe):
+                total = flat_in.numel()
+                for s in range(0, total, chunk_elems):
+                    e = min(s + chunk_elems, total)
+                    sub = flat_in[s:e]
+                    tmp = torch.empty(
+                        self.world_size * (e - s),
+                        dtype=input.dtype,
+                        device=input.device,
+                    )
+                    ca_comm.all_gather_unreg(sub, out=tmp, dim=0)
+                    out_2d[:, s:e].copy_(tmp.view(self.world_size, e - s))
+                return
 
         pymscclpp_comm = self.pymscclpp_comm
         if pymscclpp_comm is not None and pymscclpp_comm.should_mscclpp_allgather(
@@ -1780,6 +1809,56 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+
+        # On ROCm, route small contiguous GPU broadcasts (e.g., sampled token IDs
+        # during prefill/decode TP sync) through the IPC all-gather instead of
+        # launching 1-WG RCCL ncclDevKernel_Generic_1 (which requires dynamic
+        # scratch on a separate HW queue and can trigger HSA_STATUS_ERROR_OUT_OF_RESOURCES
+        # under concurrent 32K SP prefill + RDMA).
+        ca_comm = self.ca_comm
+        if (
+            is_hip()
+            and envs.SGLANG_USE_AITER_AG.get()
+            and self._has_aiter_custom_all_gather()
+            and input_.is_cuda
+            and input_.is_contiguous()
+            and input_.numel() > 0
+            and input_.element_size() in (2, 4, 8)
+            and (
+                not getattr(ca_comm, "_IS_CAPTURING", False)
+                or torch.cuda.is_current_stream_capturing()
+                or is_in_tc_piecewise_cuda_graph()
+            )
+        ):
+            nbytes = input_.numel() * input_.element_size()
+            pad_bytes = (16 - (nbytes % 16)) % 16
+            if pad_bytes == 0:
+                src_bf16 = input_.view(torch.uint8).reshape(-1).view(torch.bfloat16)
+            else:
+                raw = torch.empty(
+                    nbytes + pad_bytes, dtype=torch.uint8, device=input_.device
+                )
+                raw[:nbytes].copy_(input_.view(torch.uint8).reshape(-1))
+                src_bf16 = raw.view(torch.bfloat16)
+            if ca_comm.should_custom_ag(src_bf16):
+                gathered = torch.empty(
+                    self.world_size * src_bf16.numel(),
+                    dtype=torch.bfloat16,
+                    device=input_.device,
+                )
+                if (
+                    getattr(ca_comm, "_IS_CAPTURING", False)
+                    and torch.cuda.is_current_stream_capturing()
+                    and _aiter_capture_registered(ca_comm)
+                ):
+                    ca_comm.all_gather_reg(src_bf16, out=gathered, dim=0)
+                else:
+                    ca_comm.all_gather_unreg(src_bf16, out=gathered, dim=0)
+                rank_slice = gathered.view(self.world_size, -1)[src]
+                input_.view(torch.uint8).reshape(-1).copy_(
+                    rank_slice.view(torch.uint8)[:nbytes]
+                )
+                return input_
 
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and not pynccl_comm.disabled:

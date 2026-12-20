@@ -257,12 +257,55 @@ def _pack(layer, tp=None):
     return w, s
 
 
+def _gather_gate_up(t, tp):
+    """Gather TP4 [2*768, K] gate+up shards into TP1 [2*3072, K] (3072 gate then 3072 up)."""
+    two_i, k = t.shape
+    half = two_i // 2
+    packed = t.detach().contiguous().view(torch.uint8)
+    buf = packed.new_empty((4 * two_i, k))
+    dist.all_gather_into_tensor(buf, packed, group=tp.device_group)
+    r4 = buf.view(4, 2, half, k)
+    return torch.cat((r4[:, 0].reshape(4 * half, k), r4[:, 1].reshape(4 * half, k)), dim=0).contiguous().view(t.dtype)
+
+
+def _pack_shared_full(mlp, tp):
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    moe_op = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
+    gate = mlp.shared_experts.gate_up_proj
+    down = mlp.shared_experts.down_proj
+    gs = getattr(gate, "weight_scale_inv", None)
+    if gs is None:
+        gs = gate.weight_scale
+    ds = getattr(down, "weight_scale_inv", None)
+    if ds is None:
+        ds = down.weight_scale
+    if (
+        gate.weight.shape != (1536, 6144)
+        or down.weight.shape != (6144, 768)
+        or gate.weight.dtype != torch.float8_e4m3fn
+        or down.weight.dtype != torch.float8_e4m3fn
+    ):
+        return None
+    w13 = _gather_gate_up(gate.weight, tp)
+    s13 = _gather_gate_up(gs.detach().view(torch.uint8), tp)
+    w2 = _gather_k(down.weight, tp)
+    s2 = _gather_k(ds.detach().view(torch.uint8), tp)
+    return moe_op.SharedFullWeights.from_row_major(w13, s13, w2, s2)
+
+
 @torch.no_grad()
 def pack_before_quant(model):
     """Run before per-layer postprocessing can change the weight layouts."""
     tp = _tp()
     _require(model.start_layer == 0 and model.end_layer == 60, "the full 60-layer model")
     _require(model.use_gemma_norm and model.finalize_norm is None, "Gemma norms")
+    _is_decode_only = False
+    try:
+        from sglang.srt.runtime_context import get_disagg
+        _is_decode_only = get_disagg().disaggregation_mode == "decode"
+    except Exception:
+        pass
+    use_local_shared = (os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0") and not _is_decode_only
     for layer in model.layers:
         a = layer.self_attn
         _require(
@@ -284,6 +327,8 @@ def pack_before_quant(model):
             _require(layer.mlp.fuse_swiglu_oai_mxfp8, "the dense SwiGLU-OAI MLP")
             layer.mlp._m31_sp_up = _pack(layer.mlp.gate_up_proj)
             layer.mlp._m31_sp_down = _pack(layer.mlp.down_proj)
+        elif use_local_shared and getattr(layer.mlp, "shared_experts", None) is not None:
+            layer.mlp._m31_sp_shared_full = _pack_shared_full(layer.mlp, tp)
 
 
 def _project(codes, scales, weights):
@@ -380,6 +425,7 @@ class Prefill:
         self.seen = set()
         moe = None
         self._use_qkv_a2a = os.getenv("M31_V21_QKV_A2A", "1") != "0"
+        self._use_local_shared = os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0"
         for layer in model.layers:
             a = layer.self_attn
             proj = a._fused_qkv_index
@@ -421,6 +467,11 @@ class Prefill:
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
             warmup_qkv_peer_slab = _require_amd_op("gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144").warmup_qkv_peer_slab
             warmup_qkv_peer_slab(device)
+        if self._use_local_shared:
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _moe_op = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
+            _moe_op.warm_up_shared_dense_full(device)
+            logger.info("M31_V33_SP_LOCAL_SHARED warmed replicated TP1 shared expert (I=3072)")
         self.single = (ph,)
         self.pair = None
         self.dual = ()
@@ -727,10 +778,22 @@ class Prefill:
                             handoff_in = out_i
                         mlp = layer.mlp
                         post = layer.post_attention_layernorm
+                        last = li + 1 == model.end_layer
                         args = (handoff_in, *attn._m31_sp_o, res, post.weight, post.variance_epsilon)
+                        shared_local = None
                         if layer.is_layer_sparse:
                             weights = mlp._mxfp4_weights
-                            features, res = ph.attention_moe(*args, weights, **kw)
+                            sf = (
+                                getattr(mlp, "_m31_sp_shared_full", None)
+                                if (self._use_local_shared and not last)
+                                else None
+                            )
+                            if sf is not None:
+                                features, res, shared_local = ph.attention_moe(
+                                    *args, weights, shared_full=sf, **kw
+                                )
+                            else:
+                                features, res = ph.attention_moe(*args, weights, **kw)
                             partial = mlp._mxfp4_moe(
                                 features, weights, return_partials=True,
                                 between=(switch if dbo6_moe else None),
@@ -741,7 +804,6 @@ class Prefill:
                             partial = _dense(mlp, q, s, between=(switch if dbo6_moe else None))
                             del q, s
                         del out_i, handoff_in, send_buf
-                        last = li + 1 == model.end_layer
                         if last:
                             normed, res = model.norm(ph.ffn_reduce_scatter(partial, **kw), res)
                             ph.gather(normed, out=hidden_buf[cuts[i]], **kw)
@@ -753,16 +815,19 @@ class Prefill:
                             nxt = nxt_layer.input_layernorm
                             proj_full, res = ph.ffn_norm_qkv_a2a(
                                 partial, res, nxt.weight, nxt.variance_epsilon,
-                                *nxt_layer.self_attn._m31_sp_qkv_full, **kw,
+                                *nxt_layer.self_attn._m31_sp_qkv_full,
+                                shared_local=shared_local, **kw,
                             )
                             pair = None
                         else:
                             nxt = model.layers[li + 1].input_layernorm
                             q, s, res = ph.ffn_norm_gather(
-                                partial, res, nxt.weight, nxt.variance_epsilon, **kw
+                                partial, res, nxt.weight, nxt.variance_epsilon,
+                                shared_local=shared_local, **kw,
                             )
                             pair = (q, s)
                             proj_full = None
+                        del shared_local
                         if _use_local_fc:
                             if li + 1 in captures:
                                 lane_taps.append(res)

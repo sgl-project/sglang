@@ -19,10 +19,13 @@ ALIGN = 4 * 32  # four ranks and whole 32-row UE8M0 scale groups
 def sp_lane_mode() -> int:
     if os.getenv("M31_V6_SP_QUAD", "0") != "0":
         return 4
+    # V33: with replicated local shared expert (-55% COMPACT SDMA bytes), 2-lane 32K
+    # (2 x 16,384) beats 3-lane by -31 ms (-9.6% vs V32) via 33% fewer MoE weight reads.
+    default_lanes = "2" if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0" else "3"
     try:
-        return 2 if int(os.getenv("M31_V5_SP_LANES", "3")) <= 2 else 3
+        return 2 if int(os.getenv("M31_V5_SP_LANES", default_lanes)) <= 2 else 3
     except ValueError:
-        return 3
+        return int(default_lanes)
 
 
 def partitions(tokens: int, paired: bool) -> tuple[slice, ...]:

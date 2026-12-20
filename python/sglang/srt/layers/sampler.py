@@ -122,10 +122,12 @@ def _select_sampling_mask_rows(
 class Sampler(nn.Module):
     def __init__(self):
         super().__init__()
-        self.tp_sync_group = get_parallel().tp_group.device_group
+        self.tp_sync_coord = get_parallel().tp_group
+        self.tp_sync_group = self.tp_sync_coord.device_group
         self.cp_sync_group = None
         if is_dp_attention_enabled():
-            self.tp_sync_group = get_parallel().attn_tp_group.device_group
+            self.tp_sync_coord = get_parallel().attn_tp_group
+            self.tp_sync_group = self.tp_sync_coord.device_group
             # Single-shard drafts may have no context-parallel group.
             if get_parallel().attn_cp_size > 1:
                 self.cp_sync_group = get_parallel().attn_cp_group.device_group
@@ -767,11 +769,14 @@ class Sampler(nn.Module):
             # A 1-rank all-reduce is the identity, but its first call lazily creates
             # the communicator, which stalls the first grammar batch after startup.
             if dist.get_world_size(self.tp_sync_group) > 1:
-                torch.distributed.all_reduce(
-                    batch_next_token_ids,
-                    op=dist.ReduceOp.MIN,
-                    group=self.tp_sync_group,
-                )
+                if _is_hip:
+                    self.tp_sync_coord.broadcast(batch_next_token_ids, src=0)
+                else:
+                    torch.distributed.all_reduce(
+                        batch_next_token_ids,
+                        op=dist.ReduceOp.MIN,
+                        group=self.tp_sync_group,
+                    )
 
     def compute_logprobs_only(
         self,
