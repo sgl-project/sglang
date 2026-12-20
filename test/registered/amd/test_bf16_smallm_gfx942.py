@@ -62,6 +62,22 @@ class TestBf16SmallMGfx942(CustomTestCase):
             self.assertEqual(hook.call_count, 1)
         self.assertTrue(torch.equal(out, F.linear(x, layer.weight)))
 
+    def test_graph_on_side_stream(self):
+        w = (torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16()
+        stream = torch.cuda.Stream()
+        for m in (1, 6, 16):
+            x = _x(m, 2048, "randn")
+            graph = torch.cuda.CUDAGraph()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                self.assertIsNotNone(B.try_bf16_smallm_linear(x, w))
+                with torch.cuda.graph(graph, stream=stream):
+                    out = B.try_bf16_smallm_linear(x, w)
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(out, F.linear(x, w)), m)
+
     def test_fallback(self):
         w = (torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16()
         x = _x(4, 2048, "randn")
@@ -73,6 +89,9 @@ class TestBf16SmallMGfx942(CustomTestCase):
             (x.view(1, 4, 2048), w),
             (_x(4, 4096, "randn"), torch.zeros(4096, 4096, device="cuda").bfloat16()),
             (x, w.t().contiguous().t()),
+            (x.cpu(), w),
+            (x, w.cpu()),
+            (x.cpu(), w.cpu()),
         ):
             self.assertIsNone(B.try_bf16_smallm_linear(bad_x, bad_w))
         with mock.patch.object(

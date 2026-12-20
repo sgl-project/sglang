@@ -14,10 +14,11 @@ KERNELS = {
     "a": ("bf16_gfx942_n4096_k2048_a.co", "glm_oproj_gfx942_a"),
     "b": ("bf16_gfx942_n4096_k2048_b.co", "glm_oproj_gfx942_b"),
     "c": ("bf16_gfx942_n4096_k2048_c.co", "glm_oproj_gfx942_c"),
+    "d": ("bf16_gfx942_n4096_k2048_d.co", "glm_oproj_gfx942_d"),
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
-    (4096, 2048): "aabcbbbcbccccccc",
+    (4096, 2048): "aabcbddcdddddddd",
 }
 _GRID, _BLOCK = 512, 512
 _fns = {}
@@ -36,7 +37,7 @@ class Args(ctypes.Structure):
 
 def try_bf16_smallm_linear(x, weight):
     """Return F.linear(x, weight) from a prebuilt kernel, or None for fallback."""
-    if x.dim() != 2:
+    if not (x.dim() == 2 and x.is_cuda):
         return None
     (M, K), N = x.shape, weight.shape[0]
     table = SHAPES.get((N, weight.shape[1]))
@@ -55,7 +56,7 @@ def try_bf16_smallm_linear(x, weight):
         and not torch.compiler.is_compiling()
     ):
         return None
-    key = table[M - 1]
+    key = (x.device.index, table[M - 1])
     fn = _fns.get(key)
     if fn is False:
         return None
@@ -67,20 +68,22 @@ def try_bf16_smallm_linear(x, weight):
             ):
                 _fns[key] = False
                 return None
-            co, name = KERNELS[key]
+            co, name = KERNELS[key[1]]
             mod = ctypes.c_void_p()
-            check_hip(
-                hip_lib().hipModuleLoad(
-                    ctypes.byref(mod), os.path.join(_DIR, co).encode()
-                ),
-                "hipModuleLoad",
-            )
-            fn = _fns[key] = HipKernel(mod, name)
+            with torch.cuda.device(x.device):
+                check_hip(
+                    hip_lib().hipModuleLoad(
+                        ctypes.byref(mod), os.path.join(_DIR, co).encode()
+                    ),
+                    "hipModuleLoad",
+                )
+                fn = _fns[key] = HipKernel(mod, name)
         except (OSError, RuntimeError) as e:
             _fns[key] = False
-            logger.warning("bf16_smallm_gfx942 %s disabled: %s", key, e)
+            logger.warning("bf16_smallm_gfx942 %s disabled: %s", key[1], e)
             return None
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     args = Args(x.data_ptr(), weight.data_ptr(), out.data_ptr(), M)
-    fn.launch(_GRID, args, torch.cuda.current_stream().cuda_stream, block=_BLOCK)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    fn.launch(_GRID, args, stream, block=_BLOCK)
     return out
