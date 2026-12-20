@@ -118,6 +118,7 @@ PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
     AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
+    AttentionBackendEnum.FLASHINFER_CUTE_DSL,
 )
 
 

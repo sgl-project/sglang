@@ -563,6 +563,33 @@ class _FlashInferFA2BackendResolver(_CudaAttentionBackendResolver):
         return "sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_fa2.FlashInferFA2Backend"
 
 
+class _FlashInferCuteDSLBackendResolver(_CudaAttentionBackendResolver):
+    backend = AttentionBackendEnum.FLASHINFER_CUTE_DSL
+    supported_capabilities = {(10, 0), (10, 3)}
+
+    @classmethod
+    def resolve(cls, platform) -> str:
+        capability = platform.get_device_capability()
+        capability_tuple = (
+            (capability.major, capability.minor) if capability is not None else None
+        )
+        if capability_tuple not in cls.supported_capabilities:
+            found = capability.as_version_str() if capability else "unknown"
+            raise ValueError(
+                "FlashInfer cute-dsl attention requires Blackwell compute capability "
+                f"10.0 (B200/GB200) or 10.3 (B300/GB300); found {found}."
+            )
+        try:
+            from flashinfer.prefill import (  # noqa: F401
+                BatchPrefillWithRaggedKVCacheWrapper,
+            )
+        except ImportError as error:
+            raise ValueError(
+                "FlashInfer cute-dsl attention requires flashinfer-python."
+            ) from error
+        return "sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl.FlashInferCuteDSLBackend"
+
+
 class _FlashAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.FA
 
@@ -627,6 +654,7 @@ _CUDA_ATTENTION_BACKEND_RESOLVERS = {
         _SubBlockSparseAttentionBackendResolver,
         _FlashAttention2BackendResolver,
         _FlashInferFA2BackendResolver,
+        _FlashInferCuteDSLBackendResolver,
         _FlashAttentionBackendResolver,
         _FP8FlashAttentionSM120BackendResolver,
     )
@@ -861,6 +889,13 @@ class CudaPlatformBase(Platform):
             torch.bfloat16,
         ):
             raise ValueError("FlashInfer FA2 requires float16 or bfloat16 inputs.")
+        if (
+            selected_backend == AttentionBackendEnum.FLASHINFER_CUTE_DSL
+            and dtype not in (torch.float16, torch.bfloat16)
+        ):
+            raise ValueError(
+                "FlashInfer cute-dsl attention requires float16 or bfloat16 inputs."
+            )
         if selected_backend is None:
             target_backend = cls._resolve_default_attn_backend()
             if (
@@ -899,6 +934,14 @@ class CudaPlatformBase(Platform):
                         raise ValueError(
                             f"SageAttention 2 does not support head size {head_size}; "
                             "supported head sizes are 1 through 128"
+                        )
+                if selected_backend == AttentionBackendEnum.FLASHINFER_CUTE_DSL:
+                    backend_cls = resolve_name(resolved_backend)
+                    if head_size not in backend_cls.get_supported_head_sizes():
+                        raise ValueError(
+                            f"FlashInfer cute-dsl attention does not support head size "
+                            f"{head_size}; supported head sizes are "
+                            f"{backend_cls.get_supported_head_sizes()}"
                         )
                 return resolved_backend
             target_backend = resolved_backend

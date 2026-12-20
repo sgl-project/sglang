@@ -14,6 +14,7 @@ try:
 except ImportError:
     torch_varlen_attn = None
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     QUALITY_LEVELS,
     quality_allows,
@@ -455,6 +456,58 @@ def _prefers_fa4_on_sm103(query: torch.Tensor, key: torch.Tensor) -> bool:
     )
 
 
+def _quality_allows_lossless() -> bool:
+    """Whether the current forward pass allows lossless fast paths (rejects exact).
+
+    Reads ``forward_batch.sampling_params.quality`` when present (MiniMax-H3
+    sets ``forward_batch`` without passing ``quality=`` to ``set_forward_context``),
+    falling back to ``context.quality`` otherwise.
+    """
+    context = get_forward_context_or_none()
+    if context is None:
+        return False
+    sampling_params = getattr(context.forward_batch, "sampling_params", None)
+    req_quality = getattr(sampling_params, "quality", None)
+    if req_quality is not None:
+        return quality_allows(req_quality, "lossless")
+    return quality_allows(context.quality, "lossless")
+
+
+def _build_sm100_flashinfer_cute_dsl_impl(
+    *,
+    num_heads: int,
+    head_size: int,
+    causal: bool,
+    softmax_scale: float,
+    num_kv_heads: int | None,
+    prefix: str,
+    extra_impl_args: dict,
+):
+    """Lazily instantiate FlashInferCuteDSLImpl on SM100 (B200) if flashinfer is installed."""
+    if causal or head_size != 128:
+        return None
+    try:
+        from flashinfer.prefill import (  # noqa: F401
+            BatchPrefillWithRaggedKVCacheWrapper,
+        )
+
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            FlashInferCuteDSLImpl,
+        )
+    except ImportError:
+        return None
+    return FlashInferCuteDSLImpl(
+        num_heads=num_heads,
+        head_size=head_size,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        num_kv_heads=num_kv_heads,
+        prefix=f"{prefix}.flashinfer_cute_dsl",
+        enforce_sm100_guards=False,
+        **extra_impl_args,
+    )
+
+
 class DynamicCudnnSDPABackend(SDPABackend):
     @staticmethod
     def get_enum() -> AttentionBackendEnum:
@@ -487,11 +540,26 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             torch.cuda.get_device_capability() if torch.cuda.is_available() else None
         )
         self._is_sm100 = capability is not None and capability[0] == 10
+        self._is_sm100_b200 = capability == (10, 0)
         self._is_sm103 = capability == (10, 3)
         self._is_sm120 = capability is not None and capability[0] == 12
-        # Set once cuDNN SDPA raised for this layer; permanently pins the
-        # fail-safe path so we do not retry a failing kernel every step.
+        # Set once cuDNN SDPA / FlashInfer cute-dsl raised for this layer;
+        # permanently pins the fail-safe path so we do not retry every step.
         self._cudnn_failed = False
+        self._flashinfer_cute_dsl_failed = False
+        self.flashinfer_cute_dsl_impl = (
+            _build_sm100_flashinfer_cute_dsl_impl(
+                num_heads=num_heads,
+                head_size=head_size,
+                causal=causal,
+                softmax_scale=softmax_scale,
+                num_kv_heads=num_kv_heads,
+                prefix=prefix,
+                extra_impl_args=extra_impl_args,
+            )
+            if self._is_sm100_b200
+            else None
+        )
         if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
             set_fa_ver(4)
         self.cudnn_impl = CudnnSDPAImpl(
@@ -558,6 +626,34 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             return False
         return query.shape[-1] == 64 and query.shape[1] == 1024 and query.shape[0] >= 4
 
+    def _use_flashinfer_cute_dsl(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> bool:
+        if (
+            not self._is_sm100_b200
+            or self._flashinfer_cute_dsl_failed
+            or self.flashinfer_cute_dsl_impl is None
+            or not envs.SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL
+        ):
+            return False
+        if not _quality_allows_lossless():
+            return False
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            prefers_flashinfer_cute_dsl_on_sm100,
+        )
+
+        return prefers_flashinfer_cute_dsl_on_sm100(
+            sq=query.shape[1],
+            skv=key.shape[1],
+            num_heads=query.shape[2],
+            num_kv_heads=key.shape[2],
+            head_dim=query.shape[3],
+            value_head_dim=value.shape[3],
+            dtype=query.dtype,
+            device_type=query.device.type,
+            causal=self.causal,
+        )
+
     def forward_into(
         self,
         query: torch.Tensor,
@@ -566,7 +662,9 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         out: torch.Tensor | None,
         attn_metadata: AttentionMetadata,
     ) -> bool:
-        if self._use_cudnn_sdpa(query, key, value):
+        if self._use_flashinfer_cute_dsl(query, key, value) or self._use_cudnn_sdpa(
+            query, key, value
+        ):
             return False
         return self.fa_impl.forward_into(query, key, value, out, attn_metadata)
 
@@ -579,6 +677,20 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         **kwargs,
     ) -> torch.Tensor:
         # LSE is only produced by the FA impl (e.g. ring attention).
+        if not kwargs.get("return_softmax_lse") and self._use_flashinfer_cute_dsl(
+            query, key, value
+        ):
+            try:
+                return self.flashinfer_cute_dsl_impl.forward(
+                    query, key, value, attn_metadata
+                )
+            except RuntimeError as e:
+                logger.warning_once(
+                    "FlashInfer cute-dsl attention failed (%s); falling back to cuDNN SDPA for %s.",
+                    e,
+                    type(self).__name__,
+                )
+                self._flashinfer_cute_dsl_failed = True
         if not kwargs.get("return_softmax_lse") and self._use_cudnn_sdpa(
             query, key, value
         ):
