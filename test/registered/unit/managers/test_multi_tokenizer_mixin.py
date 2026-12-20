@@ -231,7 +231,11 @@ class TestMultiTokenizerMixin(CustomTestCase):
                         async_sock_recv=fake_recv,
                         kill_process_tree=fake_kill,
                         get_parallel=MagicMock(),
+                        get_serving=MagicMock(
+                            return_value=SimpleNamespace(tokenizer_worker_num=2)
+                        ),
                         PushedToRanks=MagicMock(),
+                        UnsentToRanks=MagicMock(),
                     ),
                     # The handler exits the router thread after the kill.
                     patch.object(multi_tokenizer_mixin.sys, "exit"),
@@ -552,6 +556,96 @@ class TestMultiTokenizerMixin(CustomTestCase):
             worker.multi_http_worker_event_loop()
 
         self.assertEqual(sent, [("worker-a", ["rid-0", "rid-1"])])
+
+    def test_spawned_detokenizer_router_uses_multimodal_msgpack_ipc(self):
+        """With detokenizer_worker_num=2 and default SGLANG_USE_PICKLE_IPC=1, a
+        spawned MultiDetokenizerRouter must publish server_args so it decodes
+        and forwards MessagePack frames instead of calling recv_pyobj."""
+        import multiprocessing as mp
+        import tempfile
+        import zlib
+
+        import zmq
+
+        from sglang.srt.managers import io_struct
+        from sglang.srt.managers.multi_tokenizer_mixin import (
+            run_multi_detokenizer_router_process,
+        )
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.server_args import ServerArgs
+        from sglang.srt.utils.network import get_zmq_socket
+
+        server_args = ServerArgs(model_path="dummy", detokenizer_worker_num=2)
+        server_args.resolve_once()
+        server_args._model_config = SimpleNamespace(is_multimodal=True)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            router_ipc = f"ipc://{tmpdir}/detok_router"
+            worker_ipcs = [f"ipc://{tmpdir}/detok_w0", f"ipc://{tmpdir}/detok_w1"]
+            port_args = SimpleNamespace(detokenizer_ipc_name=router_ipc)
+
+            # Pick two rids that hash to distinct detokenizer workers.
+            rid_by_worker = {}
+            idx = 0
+            while len(rid_by_worker) < 2:
+                rid = f"mm-rid-{idx}"
+                rid_by_worker.setdefault(zlib.crc32(rid.encode()) % 2, rid)
+                idx += 1
+            rids = [rid_by_worker[0], rid_by_worker[1]]
+
+            ctx = zmq.Context()
+            workers = [
+                get_zmq_socket(ctx, zmq.PULL, ipc, bind=True) for ipc in worker_ipcs
+            ]
+            for sock in workers:
+                sock.setsockopt(zmq.RCVTIMEO, 15000)
+            sched_tx = get_zmq_socket(ctx, zmq.PUSH, router_ipc, bind=False)
+
+            proc = mp.get_context("spawn").Process(
+                target=run_multi_detokenizer_router_process,
+                args=(worker_ipcs, server_args, port_args),
+                kwargs={"enable_metrics": False},
+            )
+            proc.start()
+            try:
+                batch = _make_batch_token_id_output()
+                batch.rids = rids
+                with (
+                    get_context().override_server_args(
+                        _model_config=SimpleNamespace(is_multimodal=True)
+                    ),
+                    patch.object(io_struct, "_USE_PICKLE_IPC", True),
+                    patch("pickle.dumps", side_effect=AssertionError),
+                    patch("pickle.loads", side_effect=AssertionError),
+                ):
+                    io_struct.sock_send(sched_tx, batch)
+                    io_struct.sock_send(
+                        sched_tx, ConfigureLoggingReq(log_level="warning")
+                    )
+
+                    received_rids = []
+                    for worker_idx, sock in enumerate(workers):
+                        out = io_struct.sock_recv(sock)
+                        self.assertIsInstance(out, BatchTokenIDOutput)
+                        self.assertEqual(out.rids, [rids[worker_idx]])
+                        received_rids.extend(out.rids)
+                        ctrl = io_struct.sock_recv(sock)
+                        self.assertIsInstance(ctrl, ConfigureLoggingReq)
+                        self.assertEqual(ctrl.log_level, "warning")
+
+                    self.assertEqual(received_rids, rids)
+                    self.assertTrue(proc.is_alive())
+            finally:
+                if proc.is_alive():
+                    proc.terminate()
+                proc.join(timeout=10)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5)
+                sched_tx.close(linger=0)
+                for sock in workers:
+                    sock.close(linger=0)
+                ctx.term()
 
 
 if __name__ == "__main__":

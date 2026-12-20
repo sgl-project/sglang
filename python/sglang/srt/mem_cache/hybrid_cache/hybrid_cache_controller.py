@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     merge_source_transfers,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
@@ -365,6 +366,9 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
+    # Logical-page KV sharding: pools on their own slots that are not page-interleaved
+    # (the SWA window); every shard rank moves all their rows.
+    kv_shard_replicated_pools: frozenset = frozenset()
 
     def _register_thread_trace_info(self, thread_label: str) -> None:
         """Register the storage thread's caller and rank attribution."""
@@ -412,6 +416,13 @@ class HybridCacheController(BaseHiCacheController):
         self.is_kv_sharded = isinstance(
             mem_pool_host.anchor_entry.host_pool, PageInterleaveHostPool
         )
+        if self.is_kv_sharded:
+            self.kv_shard_replicated_pools = frozenset(
+                name
+                for name, entry in mem_pool_host.entry_map.items()
+                if entry is not mem_pool_host.anchor_entry
+                and not isinstance(entry.device_pool, PageInterleaveKVPoolMixin)
+            )
         self.extra_host_mem_release_queues: dict[PoolName, Queue[torch.Tensor]] = {}
         self.pp_prefetch_command_group = None
         self.pp_prefetch_command_thread = None
@@ -806,7 +817,10 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         flush: bool = True,
         start_owner: Optional[int] = None,
+        node_ids: Optional[list[int]] = None,
     ) -> Optional[torch.Tensor]:
+        """Queue a D2H backup; flush=False defers the start_writing() submit.
+        node_ids, when given, replaces node_id as the op's ack list."""
         allocation = self.allocate_host_transfers(
             device_indices, extra_pools, start_owner=start_owner
         )
@@ -814,15 +828,16 @@ class HybridCacheController(BaseHiCacheController):
             return None
         host_indices, pool_transfers = allocation
 
-        self.write_queue.append(
-            CacheOperation(
-                host_indices,
-                device_indices,
-                node_id,
-                priority,
-                pool_transfers=pool_transfers or None,
-            )
+        operation = CacheOperation(
+            host_indices,
+            device_indices,
+            node_id,
+            priority,
+            pool_transfers=pool_transfers or None,
         )
+        if node_ids is not None:
+            operation.node_ids = list(node_ids)
+        self.write_queue.append(operation)
         if flush:
             self.start_writing()
         return host_indices
@@ -1250,8 +1265,8 @@ class HybridCacheController(BaseHiCacheController):
         """
         anchor = self.mem_pool_host.anchor_entry
 
-        def transferred_tokens(indices):
-            if self.is_kv_sharded:
+        def transferred_tokens(indices, pool=None):
+            if self.is_kv_sharded and pool not in self.kv_shard_replicated_pools:
                 return int(
                     anchor.host_pool.placement.local_mask(
                         indices, anchor.host_pool.shard_rank
@@ -1270,7 +1285,7 @@ class HybridCacheController(BaseHiCacheController):
         for t in op.pool_transfers or []:
             if t.indices_from_pool is None and t.host_indices is not None:
                 source_len[t.name] = source_len.get(t.name, 0) + transferred_tokens(
-                    t.host_indices
+                    t.host_indices, t.name
                 )
         for t in op.pool_transfers or []:
             entry = self.mem_pool_host.entry_map.get(t.name)
@@ -1280,7 +1295,7 @@ class HybridCacheController(BaseHiCacheController):
                 num_slots = source_len.get(t.indices_from_pool, 0)
             else:
                 num_slots = (
-                    transferred_tokens(t.host_indices)
+                    transferred_tokens(t.host_indices, t.name)
                     if t.host_indices is not None
                     else 0
                 )
@@ -1951,11 +1966,21 @@ class HybridCacheController(BaseHiCacheController):
             for transfer in operation.pool_transfers:
                 if transfer.host_indices is None or transfer.device_indices is None:
                     raise ValueError(f"Unresolved L2 transfer for {transfer.name}.")
-                host, device = prepare(
-                    self.mem_pool_host.entry_map[transfer.name].host_pool,
-                    transfer.host_indices,
-                    transfer.device_indices,
-                )
+                host_pool = self.mem_pool_host.entry_map[transfer.name].host_pool
+                if (
+                    transfer.indices_from_pool is None
+                    and transfer.name in self.kv_shard_replicated_pools
+                ):
+                    host, device = self._move_pool_indices(
+                        host_pool,
+                        transfer.host_indices,
+                        transfer.device_indices,
+                        write_back_jit=write_back_jit,
+                    )
+                else:
+                    host, device = prepare(
+                        host_pool, transfer.host_indices, transfer.device_indices
+                    )
                 if host.numel() == 0:
                     continue
                 resolved_pool_transfers.append(
