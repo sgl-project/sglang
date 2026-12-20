@@ -30,10 +30,12 @@ import multiprocessing as mp
 import os
 import random
 import signal
+import socket
 import tempfile
 import threading
 import time
 import types
+from contextlib import ExitStack
 from typing import (
     Any,
     AsyncIterator,
@@ -64,7 +66,9 @@ from sglang.srt.entrypoints.engine_info_bootstrap_server import (
 from sglang.srt.entrypoints.engine_score_mixin import EngineScoreMixin
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.server_utils import (
+    dedicated_metrics_server,
     launch_dummy_health_check_server,
+    reserve_metrics_socket,
     set_prometheus_multiproc_dir,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
@@ -165,6 +169,7 @@ from sglang.srt.utils import (
     set_ulimit,
     warn_if_torch_cuda_untested,
 )
+from sglang.srt.utils.device import local_worker_rank_ranges
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.network import (
@@ -175,11 +180,8 @@ from sglang.srt.utils.network import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
-from sglang.srt.weight_cache.protocol import (
-    cleanup_stale_daemon_files,
-    compute_local_gpu_id,
-    get_ready_path,
-)
+from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
+from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -209,6 +211,9 @@ class SchedulerInitResult:
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
+    # Pre-bound listening socket for --metrics-server-port (leader handoff to
+    # launch_server; non-inheritable and unbound until uvicorn serves on it).
+    reserved_metrics_socket: Optional[socket.socket] = None
 
 
 def init_tokenizer_manager(
@@ -363,6 +368,10 @@ class Engine(EngineScoreMixin, EngineBase):
         self.tokenizer_manager = tokenizer_manager
         self.template_manager = template_manager
         self._scheduler_init_result = scheduler_init_result
+        if scheduler_init_result.reserved_metrics_socket is not None:
+            # Python API Engine() runs no HTTP server; release any reserved FD.
+            scheduler_init_result.reserved_metrics_socket.close()
+            scheduler_init_result.reserved_metrics_socket = None
         # Engine-spawned weight cache daemons owned by *this* instance (empty
         # unless --weight-cache-mode daemon), so shutdown() reaps exactly what
         # this Engine spawned.
@@ -1241,11 +1250,52 @@ class Engine(EngineScoreMixin, EngineBase):
         # caller can hand back -- but only once the publication goes with it:
         # the validation stage writes through late resolution, which refuses a
         # record that is already published.
+        reserved_metrics_socket = None
         try:
             _check_rust_server_warmups()
+            # Reserve --metrics-server-port before PortArgs.init_new and model
+            # load so an occupied port fails fast and random port pickers skip it.
+            # Subprocesses use the "spawn" start method (_set_envs_and_config),
+            # so FD_CLOEXEC (set_inheritable(False)) prevents child inheritance.
+            obs = get_observability()
+            if obs.enable_metrics and obs.metrics_server_port is not None:
+                serving = get_serving()
+                if envs.SGLANG_RUST_SERVER.get():
+                    from sglang.srt.rust_server.server import node_listener_ports
+
+                    rust_http_ports = node_listener_ports()
+                    if obs.metrics_server_port in rust_http_ports:
+                        raise ValueError(
+                            f"--metrics-server-port ({obs.metrics_server_port}) "
+                            f"collides with Rust HTTP listener port "
+                            f"({obs.metrics_server_port})"
+                        )
+                    if serving.grpc_port is not None:
+                        rust_grpc_ports = [
+                            serving.grpc_port + (p - serving.port)
+                            for p in rust_http_ports
+                        ]
+                        if obs.metrics_server_port in rust_grpc_ports:
+                            raise ValueError(
+                                f"--metrics-server-port ({obs.metrics_server_port}) "
+                                f"collides with Rust gRPC listener port "
+                                f"({obs.metrics_server_port})"
+                            )
+                reserved_metrics_socket = reserve_metrics_socket(
+                    serving.host, obs.metrics_server_port
+                )
             # Allocate ports for inter-process communications
             if port_args is None:
                 port_args = PortArgs.init_new(server_args)
+            if (
+                obs.enable_metrics
+                and obs.metrics_server_port is not None
+                and port_args.nccl_port == obs.metrics_server_port
+            ):
+                raise ValueError(
+                    f"--metrics-server-port ({obs.metrics_server_port}) collides with "
+                    f"allocated nccl_port ({port_args.nccl_port})"
+                )
             logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
             # Start the engine info bootstrap server if per-rank info is needed.
@@ -1273,34 +1323,92 @@ class Engine(EngineScoreMixin, EngineBase):
                     server_args
                 )
         except BaseException:
+            if reserved_metrics_socket is not None:
+                reserved_metrics_socket.close()
             restore_context(context_before_publish)
             raise
 
-        # Launch scheduler processes
-        # Passed only when there is one: this hook is an override point, and a
-        # subclass written against the three-argument signature must keep working.
-        launch_kwargs = (
-            {"placement_group": placement_group} if placement_group is not None else {}
-        )
-        scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-            server_args, port_args, run_scheduler_process_func, **launch_kwargs
-        )
-        scheduler_init_result.engine_info_bootstrap_server = (
-            engine_info_bootstrap_server
-        )
+        try:
+            # Launch scheduler processes
+            # Passed only when there is one: this hook is an override point, and a
+            # subclass written against the three-argument signature must keep working.
+            launch_kwargs = (
+                {"placement_group": placement_group}
+                if placement_group is not None
+                else {}
+            )
+            scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
+                server_args, port_args, run_scheduler_process_func, **launch_kwargs
+            )
+            scheduler_init_result.engine_info_bootstrap_server = (
+                engine_info_bootstrap_server
+            )
 
-        if (
-            get_exec().moe.enable_elastic_expert_backup
-            and get_exec().moe.elastic_ep_backend is not None
-        ):
-            run_expert_backup_manager(server_args, port_args)
+            if (
+                get_exec().moe.enable_elastic_expert_backup
+                and get_exec().moe.elastic_ep_backend is not None
+            ):
+                run_expert_backup_manager(server_args, port_args)
 
-        if get_parallel().node_rank >= 1:
-            # Non-zero-rank nodes do not run tokenizer processes.
-            scheduler_init_result.wait_for_ready()
+            if get_parallel().node_rank >= 1:
+                # Non-zero-rank nodes do not run tokenizer processes.
+                scheduler_init_result.wait_for_ready()
 
-            if not envs.SGLANG_BLOCK_NONZERO_RANK_CHILDREN.get():
-                # When using `Engine` as a Python API, we don't want to block here.
+                if not envs.SGLANG_BLOCK_NONZERO_RANK_CHILDREN.get():
+                    # When using `Engine` as a Python API, we don't want to block here.
+                    if reserved_metrics_socket is not None:
+                        reserved_metrics_socket.close()
+                        reserved_metrics_socket = None
+                    return (
+                        None,
+                        None,
+                        port_args,
+                        scheduler_init_result,
+                        None,
+                        weight_cache_daemon_procs,
+                    )
+
+                # With a local Rust listener, `_block_until_follower_schedulers_exit`
+                # relays SIGTERM to it instead. Install before the health server
+                # starts, so a ready follower always handles SIGTERM.
+                if (
+                    threading.current_thread() is threading.main_thread()
+                    and not scheduler_init_result.rust_listener_procs
+                ):
+                    signal.signal(signal.SIGTERM, cls._handle_follower_sigterm)
+
+                # A node-local Rust listener owns the health endpoints when present.
+                rust_server_owns_base_port = (
+                    envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
+                )
+                with ExitStack() as follower_stack:
+                    obs = get_observability()
+                    if not rust_server_owns_base_port:
+                        launch_dummy_health_check_server(
+                            get_serving().host,
+                            get_serving().port,
+                            obs.enable_metrics,
+                            mount_metrics=obs.metrics_server_port is None,
+                        )
+                    if obs.enable_metrics and obs.metrics_server_port is not None:
+                        metrics_sock = reserved_metrics_socket
+                        reserved_metrics_socket = None
+                        follower_stack.enter_context(
+                            dedicated_metrics_server(
+                                get_serving().host,
+                                obs.metrics_server_port,
+                                reserved_socket=metrics_sock,
+                            )
+                        )
+                    _block_until_follower_schedulers_exit(
+                        scheduler_init_result,
+                        scheduler_procs,
+                        port_args.instance_id,
+                        rust_server_owns_base_port,
+                    )
+                if reserved_metrics_socket is not None:
+                    reserved_metrics_socket.close()
+                    reserved_metrics_socket = None
                 return (
                     None,
                     None,
@@ -1310,131 +1418,111 @@ class Engine(EngineScoreMixin, EngineBase):
                     weight_cache_daemon_procs,
                 )
 
-            # With a local Rust listener, `_block_until_follower_schedulers_exit`
-            # relays SIGTERM to it instead. Install before the health server
-            # starts, so a ready follower always handles SIGTERM.
-            if (
-                threading.current_thread() is threading.main_thread()
-                and not scheduler_init_result.rust_listener_procs
-            ):
-                signal.signal(signal.SIGTERM, cls._handle_follower_sigterm)
-
-            # A node-local Rust listener owns the health endpoints when present.
-            rust_server_owns_base_port = (
-                envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
-            )
-            if not rust_server_owns_base_port:
-                launch_dummy_health_check_server(
-                    get_serving().host,
-                    get_serving().port,
-                    get_observability().enable_metrics,
+            # The embedded Rust server (started inside the rank-0 scheduler) owns
+            # the API server, tokenization, and detokenization. In that mode we do
+            # not start the Python detokenizer subprocess(es) or tokenizer manager.
+            # Do not use RayEngine with the Rust server, as it is not supported.
+            if envs.SGLANG_RUST_SERVER.get():
+                # In place of the tokenizer manager, which starts the KV bootstrap
+                # server in Python mode.
+                scheduler_init_result.kv_bootstrap_server = (
+                    start_disagg_service_for_rust_server()
                 )
-            _block_until_follower_schedulers_exit(
-                scheduler_init_result,
-                scheduler_procs,
-                port_args.instance_id,
-                rust_server_owns_base_port,
-            )
-            return (
-                None,
-                None,
-                port_args,
-                scheduler_init_result,
-                None,
-                weight_cache_daemon_procs,
-            )
+                scheduler_init_result.wait_for_ready()
+                cls._set_startup_time(
+                    _rust_server_startup_time_sink(), scheduler_init_result, startup_tic
+                )
+                # Set up subprocess liveness watchdog to detect crashes
+                processes = list(scheduler_procs or [])
+                names = [f"scheduler_{i}" for i in range(len(processes))]
+                subprocess_watchdog = SubprocessWatchdog(
+                    processes=processes, process_names=names
+                )
+                subprocess_watchdog.start()
+                cls._wait_for_rust_crash_dumps_on_sigquit(
+                    server_args, scheduler_init_result, subprocess_watchdog
+                )
+                scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
+                reserved_metrics_socket = None
 
-        # The embedded Rust server (started inside the rank-0 scheduler) owns
-        # the API server, tokenization, and detokenization. In that mode we do
-        # not start the Python detokenizer subprocess(es) or tokenizer manager.
-        # Do not use RayEngine with the Rust server, as it is not supported.
-        if envs.SGLANG_RUST_SERVER.get():
-            # In place of the tokenizer manager, which starts the KV bootstrap
-            # server in Python mode.
-            scheduler_init_result.kv_bootstrap_server = (
-                start_disagg_service_for_rust_server()
-            )
-            scheduler_init_result.wait_for_ready()
-            cls._set_startup_time(
-                _rust_server_startup_time_sink(), scheduler_init_result, startup_tic
-            )
-            # Set up subprocess liveness watchdog to detect crashes
-            processes = list(scheduler_procs or [])
-            names = [f"scheduler_{i}" for i in range(len(processes))]
-            subprocess_watchdog = SubprocessWatchdog(
-                processes=processes, process_names=names
-            )
-            subprocess_watchdog.start()
-            cls._wait_for_rust_crash_dumps_on_sigquit(
-                server_args, scheduler_init_result, subprocess_watchdog
-            )
+                return (
+                    None,
+                    None,
+                    port_args,
+                    scheduler_init_result,
+                    subprocess_watchdog,
+                    None,
+                )
 
+            # Launch detokenizer process(es) — optionally fronted by a router when
+            # detokenizer_worker_num > 1.
+            detoken_procs, detoken_names = cls._launch_detokenizer_subprocesses(
+                server_args=server_args,
+                port_args=port_args,
+                run_detokenizer_process_func=run_detokenizer_process_func,
+            )
+            for p in detoken_procs:
+                scheduler_init_result.all_child_pids.append(p.pid)
+
+            # Init tokenizer manager first, as the bootstrap server is initialized here
+            if get_serving().tokenizer_worker_num == 1:
+                tokenizer_manager, template_manager = init_tokenizer_manager_func(
+                    server_args, port_args
+                )
+            else:
+                # Launch multi-tokenizer router
+                tokenizer_manager = MultiTokenizerRouter(server_args, port_args)
+                template_manager = None
+
+            startup_complete = False
+            try:
+                # Wait for the model to finish loading
+                scheduler_init_result.wait_for_ready()
+
+                cls._set_startup_time(
+                    tokenizer_manager.set_startup_time,
+                    scheduler_init_result,
+                    startup_tic,
+                )
+
+                # Get back some info from scheduler to tokenizer_manager
+                scheduler_info = scheduler_init_result.scheduler_infos[0]
+                tokenizer_manager.max_req_len = scheduler_info["max_req_len"]
+                tokenizer_manager.max_req_input_len = scheduler_info[
+                    "max_req_input_len"
+                ]
+
+                # Set up subprocess liveness watchdog to detect crashes
+                # Note: RayEngine returns scheduler_procs=None as it uses Ray actors instead of mp.Process
+                processes = list(scheduler_procs or [])
+                names = [f"scheduler_{i}" for i in range(len(processes))]
+                processes.extend(detoken_procs)
+                names.extend(detoken_names)
+                subprocess_watchdog = SubprocessWatchdog(
+                    processes=processes, process_names=names
+                )
+                subprocess_watchdog.start()
+                startup_complete = True
+            finally:
+                if not startup_complete and isinstance(
+                    tokenizer_manager, TokenizerManager
+                ):
+                    tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+
+            scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
+            reserved_metrics_socket = None
             return (
-                None,
-                None,
+                tokenizer_manager,
+                template_manager,
                 port_args,
                 scheduler_init_result,
                 subprocess_watchdog,
-                None,
+                weight_cache_daemon_procs,
             )
-
-        # Launch detokenizer process(es) — optionally fronted by a router when
-        # detokenizer_worker_num > 1.
-        detoken_procs, detoken_names = cls._launch_detokenizer_subprocesses(
-            server_args=server_args,
-            port_args=port_args,
-            run_detokenizer_process_func=run_detokenizer_process_func,
-        )
-        for p in detoken_procs:
-            scheduler_init_result.all_child_pids.append(p.pid)
-
-        # Init tokenizer manager first, as the bootstrap server is initialized here
-        if get_serving().tokenizer_worker_num == 1:
-            tokenizer_manager, template_manager = init_tokenizer_manager_func(
-                server_args, port_args
-            )
-        else:
-            # Launch multi-tokenizer router
-            tokenizer_manager = MultiTokenizerRouter(server_args, port_args)
-            template_manager = None
-
-        startup_complete = False
-        try:
-            # Wait for the model to finish loading
-            scheduler_init_result.wait_for_ready()
-
-            cls._set_startup_time(
-                tokenizer_manager.set_startup_time, scheduler_init_result, startup_tic
-            )
-
-            # Get back some info from scheduler to tokenizer_manager
-            scheduler_info = scheduler_init_result.scheduler_infos[0]
-            tokenizer_manager.max_req_len = scheduler_info["max_req_len"]
-            tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
-
-            # Set up subprocess liveness watchdog to detect crashes
-            # Note: RayEngine returns scheduler_procs=None as it uses Ray actors instead of mp.Process
-            processes = list(scheduler_procs or [])
-            names = [f"scheduler_{i}" for i in range(len(processes))]
-            processes.extend(detoken_procs)
-            names.extend(detoken_names)
-            subprocess_watchdog = SubprocessWatchdog(
-                processes=processes, process_names=names
-            )
-            subprocess_watchdog.start()
-            startup_complete = True
-        finally:
-            if not startup_complete and isinstance(tokenizer_manager, TokenizerManager):
-                tokenizer_manager.cuda_vmm_feature_transport.shutdown()
-
-        return (
-            tokenizer_manager,
-            template_manager,
-            port_args,
-            scheduler_init_result,
-            subprocess_watchdog,
-            weight_cache_daemon_procs,
-        )
+        except BaseException:
+            if reserved_metrics_socket is not None:
+                reserved_metrics_socket.close()
+            raise
 
     @staticmethod
     def _init_tokenizer_worker(
@@ -2133,22 +2221,12 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - tp_size_per_node: number of TP ranks per node.
     """
     parallel = get_parallel()
-    nnodes = parallel.nnodes
-    pp_size_per_node = max(parallel.pp_size // nnodes, 1)
-    nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
-    pp_rank_range = range(
-        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
-        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    return local_worker_rank_ranges(
+        nnodes=parallel.nnodes,
+        node_rank=node_rank,
+        pp_size=parallel.pp_size,
+        tp_size=parallel.tp_size,
     )
-
-    nnodes_per_tp_group = nnodes_per_pp_rank
-    tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
-    tp_rank_range = range(
-        tp_size_per_node * (node_rank % nnodes_per_tp_group),
-        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
-    )
-
-    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
 
 
 def _check_rust_server_warmups() -> None:
