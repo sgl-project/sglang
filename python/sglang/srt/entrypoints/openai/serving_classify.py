@@ -199,7 +199,11 @@ class OpenAIServingClassify(OpenAIServingBase):
         rows = self._score_rows(scores=scores, num_tokens=num_tokens)
         probs = (
             torch.sigmoid(rows) if self.is_multi_label else torch.softmax(rows, dim=-1)
-        ).tolist()
+        )
+        # Infinite logits can still yield valid probabilities, e.g. masked classes.
+        if not torch.isfinite(probs).all():
+            raise RuntimeError("Model produced non-finite classification probabilities")
+        probs = probs.tolist()
         labels = [self._label(class_id) for class_id in rows.argmax(dim=-1).tolist()]
         if not self.is_token_classifier:
             probs, labels = probs[0], labels[0]
