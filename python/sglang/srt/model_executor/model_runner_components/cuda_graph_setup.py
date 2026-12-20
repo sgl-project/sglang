@@ -438,6 +438,7 @@ def release_decode_cuda_graph(
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
         decode_runner.backend.cleanup()
+        decode_runner.backend.detach_runner()
         decode_runner._retired = True
         current_platform.synchronize()
 

@@ -334,4 +334,6 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._output_buffer = None
         release_global_graph_memory_pool(self._pool, holder=self)
         self._pool = None
+
+    def detach_runner(self) -> None:
         self._cuda_graph_runner = None

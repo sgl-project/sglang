@@ -231,6 +231,7 @@ def test_release_decode_runner_from_frozen_heap():
         from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
             FullCudaGraphBackend,
         )
+        from sglang.srt.runtime_context import get_resources
 
         class Resource:
             pass
@@ -280,6 +281,12 @@ def test_release_decode_runner_from_frozen_heap():
 
         platform = SimpleNamespace(synchronize=lambda: None)
         with (
+            get_resources().override(
+                graph_memory_pool=None,
+                graph_memory_pool_holders=None,
+                graph_pool_had_bcg_cleanup=False,
+                graph_pool_borrow=None,
+            ),
             patch.object(cuda_graph_setup, "current_platform", new=platform),
             patch.object(
                 full_cuda_graph_backend, "sync_graph_pool_reader_events", new=lambda: None
