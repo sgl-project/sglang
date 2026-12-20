@@ -545,7 +545,10 @@ jobs:
       diffusion_srt_smoke: ${{ (!inputs.test_parallel_dispatch && !inputs.run_all_tests) && needs.check-changes.outputs.diffusion_srt_smoke || '' }}
       diffusion_sm103: ${{ needs.check-changes.outputs.diffusion_sm103 }}
       sgl_kernel: ${{ needs.check-changes.outputs.sgl_kernel }}
-      continue_on_error: ${{ needs.check-changes.outputs.continue_on_error }}
+      continue_on_error: >-
+        ${{ (contains(github.event.pull_request.labels.*.name, 'bypass-fail-fast') ||
+        contains(github.event.pull_request.labels.*.name, 'highest-priority')) &&
+        'true' || needs.check-changes.outputs.continue_on_error }}
       git_ref: ${{ inputs.git_ref || '' }}
       test_parallel_dispatch: ${{ inputs.test_parallel_dispatch == true && 'true' || 'false' }}
       caller_needs_failure: ${{ (needs.call-gate.result == 'failure' || needs.sgl-kernel-build-wheels.result == 'failure' || needs.check-changes.result == 'failure' || needs.wait-for-base-a.result == 'failure' || needs.wait-for-base-a.result == 'cancelled') && 'true' || 'false' }}

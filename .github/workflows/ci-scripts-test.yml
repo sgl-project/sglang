@@ -36,7 +36,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install PyGithub PyYAML
+        run: pip install PyGithub PyYAML pytest tabulate
 
       - name: Run tests
         run: |
