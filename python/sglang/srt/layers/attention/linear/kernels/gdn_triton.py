@@ -52,6 +52,7 @@ def _gdn_packed_decode(
     initial_state: torch.Tensor,
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
+    round_beta_to_input_dtype: bool = False,
 ) -> None:
     fused_recurrent_gated_delta_rule_packed_decode(
         mixed_qkv=mixed_qkv,
@@ -64,6 +65,7 @@ def _gdn_packed_decode(
         out=out,
         ssm_state_indices=ssm_state_indices,
         use_qk_l2norm_in_kernel=True,
+        round_beta_to_input_dtype=round_beta_to_input_dtype,
     )
 
 
@@ -184,6 +186,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=ssm_states,
             out=out,
             ssm_state_indices=cache_indices,
+            **self._recurrent_kwargs,
         )
 
         # Convert [B, 1, HV, V] → [1, B, HV, V] to match existing output

@@ -114,6 +114,42 @@ def test_packed_decode_writes_one_layer_in_place():
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("round_beta_to_input_dtype", [False, True])
+def test_packed_decode_beta_precision(compiled, round_beta_to_input_dtype):
+    kernel = TritonGDNKernel(round_beta_to_input_dtype=round_beta_to_input_dtype)
+    mixed_qkv = torch.ones(1, 3, device="cuda", dtype=torch.bfloat16)
+    a = torch.zeros(1, 1, device="cuda", dtype=torch.bfloat16)
+    b = torch.full_like(a, 0.5)
+    gate_params = torch.zeros(1, device="cuda")
+    indices = torch.zeros(1, device="cuda", dtype=torch.int32)
+    pool = torch.zeros(1, 1, 1, 1, device="cuda")
+
+    def step(pool):
+        return kernel.packed_decode(
+            mixed_qkv,
+            a,
+            b,
+            A_log=gate_params,
+            dt_bias=gate_params,
+            scale=1.0,
+            ssm_states=pool,
+            cache_indices=indices,
+            num_v_heads=1,
+            head_v_dim=1,
+        )
+
+    run = torch.compile(step, backend="eager", fullgraph=True) if compiled else step
+    run(pool)
+
+    # From a zero state with unit k and v, the stored value is beta times normalized k.
+    beta = b.float().sigmoid()
+    if round_beta_to_input_dtype:
+        beta = beta.to(b.dtype).float()
+    expected = beta.reshape_as(pool) / (1.0 + 1e-6) ** 0.5
+    torch.testing.assert_close(pool, expected, rtol=0, atol=1e-6)
+
+
 def test_kv_store_writes_k_and_v_in_place():
     torch.manual_seed(0)
     head_num, head_dim = 2, 64
