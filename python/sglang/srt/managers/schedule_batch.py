@@ -10,7 +10,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
-from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -85,6 +85,10 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retire_interval,
     window_retirement,
     windows_retire_by_forward,
+)
+from sglang.srt.mem_cache.kv.track_slots import (
+    _gather_mamba_track_indices,
+    set_mamba_track_indices_from_reqs,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import (
@@ -170,18 +174,6 @@ class _MambaRadixCacheV2TrackEntry(NamedTuple):
     track_seqlen: int
 
 
-def _gather_mamba_track_indices(
-    ping_pong_mapping: torch.Tensor,
-    req_pool_indices: torch.Tensor,
-    track_positions: torch.Tensor,
-) -> torch.Tensor:
-    """Each request's ping-pong slot id at its track position, read on the device.
-    A negative position has no slot and gives the reserved slot 0, which a
-    forward may write but nothing reads."""
-    slots = ping_pong_mapping[req_pool_indices, track_positions.clamp(min=0)]
-    return torch.where(track_positions >= 0, slots, 0)
-
-
 def mamba_lazy_spec_in_window(
     req, mamba_track_interval: int, max_draft_tokens: int
 ) -> bool:
@@ -193,34 +185,6 @@ def mamba_lazy_spec_in_window(
     seq_len = req.kv.kv_committed_len
     window = 2 * max_draft_tokens
     return seq_len // mamba_track_interval != (seq_len + window) // mamba_track_interval
-
-
-def set_mamba_track_indices_from_reqs(
-    batch, track_positions: Optional[List[int]] = None
-):
-    """Build mamba_track_indices from req objects (authoritative source).
-
-    track_positions: optional per-req ping-pong position override (the lazy
-    spec track plan, see mamba_lazy_spec_prepare); -1 has no slot.
-    """
-    mapping = batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
-    if track_positions is None:
-        track_positions = [req.kv.mamba_next_track_idx for req in batch.reqs]
-    batch.mamba_track_buffer_indices = [0 if p is None else p for p in track_positions]
-    # A request with no ping-pong buffer (none given yet in spec v2 verify, or
-    # freed under overlap, when it may already belong to another request) has
-    # no slot.
-    host_positions = [
-        -1 if req.kv.mamba_next_track_idx is None else position
-        for req, position in zip(batch.reqs, track_positions)
-    ]
-    positions = async_h2d(host_positions, dtype=torch.int64, device=mapping.device)
-    if min(host_positions, default=0) >= 0:
-        batch.mamba_track_indices = mapping[batch.req_pool_indices, positions]
-    else:
-        batch.mamba_track_indices = _gather_mamba_track_indices(
-            mapping, batch.req_pool_indices, positions
-        )
 
 
 def unresumable_abort_message(*, is_bidir: bool = False) -> str:

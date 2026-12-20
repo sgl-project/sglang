@@ -8,10 +8,7 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_batch import (
-    ScheduleBatch,
-    set_mamba_track_indices_from_reqs,
-)
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
     get_batch_result_processor_class,
@@ -24,6 +21,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocation import alloc_tracking_slots
 from sglang.srt.mem_cache.kv.advance import advance_tracking, retire_window_rows
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN
+from sglang.srt.mem_cache.kv.track_slots import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.unified_cache.components import (
     BASE_COMPONENT_TYPE,
     ComponentType,

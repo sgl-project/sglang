@@ -1031,7 +1031,7 @@ class TestTriFactorySizing(_PoolTestCase):
         from types import SimpleNamespace
 
         from sglang.srt.managers.req import ReqKvInfo
-        from sglang.srt.managers.schedule_batch import _gather_mamba_track_indices
+        from sglang.srt.mem_cache.kv.track_slots import _gather_mamba_track_indices
         from sglang.srt.runtime_context import get_parallel
 
         for lazy in (True,):
