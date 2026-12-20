@@ -694,36 +694,37 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
     still has to score the resulting static picks against every recorded step.
     """
     if not rejected and not gains:
-        return []
+        return [], set(), []
     mass = sources.numpy().sum(axis=0)
     load = mass.reshape(len(mass), -1, local).sum(axis=2)
     num_ranks = load.shape[1]
     totals = load.sum(axis=1)
     excess = load.max(axis=1) * num_ranks - totals
 
-    # Reconsider an accepted reshuffle only if a one-row swap would move
-    # fewer experts and the original gain falls short of the transfer cost.
-    expensive = []
+    # A singleton exchange moves at most one row per rank. A layer that
+    # receives more than that in total also has a higher peak receive count.
+    same_layer = []
+    dense = []
     for layer, gain in gains.items():
         ideal = totals[layer] / num_ranks
-        if _covers_transfer_cost(gain, ideal, local):
-            continue
         rows = _receive_rows(
             current[layer].reshape(num_ranks, local),
             physical[layer].numpy().reshape(num_ranks, local),
         )
-        if rows.sum() > num_ranks and not _covers_transfer_cost(
-            gain, ideal, rows.max()
-        ):
-            expensive.append(layer)
+        if rows.sum() > num_ranks:
+            dense.append(layer)
+            if not _covers_transfer_cost(gain, ideal, rows.max()):
+                same_layer.append(layer)
 
-    def most_skewed(rows):
-        budget = _alternate_budget(len(rows))
-        return sorted(rows, key=excess.__getitem__, reverse=True)[:budget]
-
-    # Append admitted layers last to preserve the seeded picks for rejected ones.
+    # Appending the extra candidates preserves the seeded replica picks
+    # for the original retries. Try at most one extra swap per dense plan.
+    rejected.sort(key=excess.__getitem__, reverse=True)
+    same_layer.sort(key=excess.__getitem__, reverse=True)
+    budget = _alternate_budget(len(rejected))
+    extra = rejected[budget : budget + min(len(dense), budget)]
     retries = []
-    for layer in most_skewed(rejected) + most_skewed(expensive):
+    primary = rejected[:budget] + same_layer[: _alternate_budget(len(same_layer))]
+    for layer in primary + extra:
         row = current[layer]
         counts = np.bincount(row, minlength=logical.size(1))
         # Keep the inverse within the width reserved by the primary solver.
@@ -752,7 +753,7 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
             inverse = torch.full_like(logical[layer], -1)
             fill_replica_slots(inverse.numpy(), target, counts)
             retries.append((layer, torch.from_numpy(target), inverse))
-    return retries
+    return retries, set(extra), dense
 
 
 def _score_static_swaps(
@@ -1011,7 +1012,7 @@ def _admit_dispatch_layers(
                 static_dispatch[row].copy_(picks)
                 gains[row] = gain
 
-        retries = _try_static_swaps(
+        retries, extra, dense = _try_static_swaps(
             [i for i in candidate_rows if i not in gains],
             gains,
             current_layout,
@@ -1027,6 +1028,7 @@ def _admit_dispatch_layers(
                 spec.physical_experts,
                 ep_rank=None,
             )
+            alternatives = {}
             for (row, target, inverse), picks in zip(retries, dispatches, strict=True):
                 gain = _score_static_swaps(
                     current_layout[row],
@@ -1043,8 +1045,24 @@ def _admit_dispatch_layers(
                     physical[row].copy_(target)
                     logical[row].copy_(inverse)
                     static_dispatch[row].copy_(picks)
-                    gains[row] = gain
+                    if row in extra:
+                        alternatives[row] = gain
+                    else:
+                        if row in dense:
+                            dense.remove(row)  # Already replaced by its own swap.
+                        gains[row] = gain
+            _prefer_sparse_layers(gains, alternatives, dense)
     return gains, static_dispatch
+
+
+def _prefer_sparse_layers(gains, alternatives, dense):
+    """Keep the layer count fixed and preserve or improve projected savings."""
+    offers = sorted(alternatives, key=alternatives.get, reverse=True)
+    for layer, swap in zip(sorted(dense, key=gains.get), offers, strict=False):
+        if alternatives[swap] < gains[layer]:
+            break
+        del gains[layer]
+        gains[swap] = alternatives[swap]
 
 
 def _receive_rows(live, target):

@@ -352,20 +352,21 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 )
             )
 
-    def _plan_static_two_swaps(self, steps):
+    def _plan_static_two_swaps(self, *layer_steps):
         from sglang.srt.eplb import expert_location as el
 
-        current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 0]])
+        layers = len(layer_steps)
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 0]]).repeat(layers, 1)
         spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek, "static")
 
-        counts = torch.tensor(steps)[:, None]
-        sources = torch.zeros(2, 1, 8, dtype=torch.long)
+        counts = torch.tensor(layer_steps).transpose(0, 1).contiguous()
+        sources = torch.zeros(2, layers, 8, dtype=torch.long)
         sources[0] = counts.sum(0)
         # The solver swaps both 1/4 and 2/5. Expert 0 has a local replica.
-        target = torch.tensor([[0, 4, 5, 3, 1, 2, 6, 0]])
+        target = torch.tensor([[0, 4, 5, 3, 1, 2, 6, 0]]).repeat(layers, 1)
         inverse = torch.tensor(
             [[[0, 7], [4, -1], [5, -1], [3, -1], [1, -1], [2, -1], [6, -1]]]
-        )
+        ).repeat(layers, 1, 1)
         with (
             patch.object(el, "_prefer_same_node_experts", return_value=False),
             patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
@@ -375,9 +376,33 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 current,
                 spec,
                 2,
-                (0,),
+                tuple(range(layers)),
                 num_logical_experts=7,
             )
+
+    def test_static_swap_can_displace_a_denser_layer(self):
+        # The solver moves four rows per layer. Only layer 0 improves.
+        # Each rejected layer can instead save 100 with a single pair.
+        current = torch.tensor([0, 1, 2, 3, 4, 5, 6, 0])
+        rejected = [0, 400, 100, 600, 300, 300, 300, 0]
+        for load, expected in (
+            ([0, 400, 200, 500, 300, 275, 325, 0], {1, 2}),
+            ([0, 400, 200, 600, 300, 180, 320, 0], {0, 1}),
+        ):
+            with self.subTest(load=load):
+                plan = self._plan_static_two_swaps([load], [rejected], [rejected])
+                self.assertEqual(set(plan.layers), expected)
+                for i, layer in enumerate(plan.layers):
+                    row = plan.physical_to_logical[i]
+                    self.assertEqual(
+                        (row != current).sum().item(), 4 if layer == 0 else 2
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            row[plan.static_dispatch[i]],
+                            torch.arange(7)[:, None].expand(7, 2),
+                        )
+                    )
 
     def test_static_swap_replaces_costly_plan_only_if_no_step_is_worse(self):
         # The solver moves four rows to save 12 assignments per step.
