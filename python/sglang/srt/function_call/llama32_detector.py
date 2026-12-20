@@ -73,6 +73,10 @@ class Llama32Detector(BaseFormatDetector):
             pass
         return text
 
+    def supports_json_answer_or_tools(self) -> bool:
+        # has_tool_call() matches bare "{" without <|python_tag|>, colliding with JSON answers.
+        return False
+
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a Llama 3.2 format tool call."""
         # depending on the prompt format the Llama model may or may not
