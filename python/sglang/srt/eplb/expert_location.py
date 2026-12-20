@@ -762,11 +762,29 @@ def compute_logical_to_rank_dispatch_physical_map(
     seed: int = 42,
 ):
     """Return one rank's static picks, or the full table when ep_rank is None."""
-    r = random.Random(seed)
+    # Most experts have just one slot, shared by all ranks. Only rows with
+    # a valid slot after column zero need compaction and a locality search.
+    # This includes a lone replica that follows a hole in a narrowed table.
+    mapping = logical_to_all_physical_map.cpu()
+    first = mapping[..., 0]
+    if ep_rank is None:
+        first = first.unsqueeze(-1).expand(*first.shape, ep_size)
+    result = first.clone(memory_format=torch.contiguous_format)
+    rows = (mapping[..., 1:] != -1).any(dim=-1).nonzero(as_tuple=True)
+    if rows[0].numel():
+        picks = _dispatch_replica_rows(
+            mapping[rows], ep_size, num_physical_experts, seed
+        )
+        if ep_rank is not None:
+            picks = picks[:, ep_rank]
+        result[rows] = picks.to(result.dtype)
+    assert torch.all(result != -1)
+    return result.to(logical_to_all_physical_map.device)
 
-    device = logical_to_all_physical_map.device
-    logical_to_all_physical_map = logical_to_all_physical_map.cpu()
 
+def _dispatch_replica_rows(
+    mapping: torch.Tensor, ep_size: int, num_physical_experts: int, seed: int
+) -> torch.Tensor:
     num_local_gpu_physical_experts = num_physical_experts // ep_size
     prefer_same_node = _prefer_same_node_experts()
     num_gpus_per_node = (
@@ -777,10 +795,8 @@ def compute_logical_to_rank_dispatch_physical_map(
         if num_gpus_per_node is not None
         else None
     )
-    dtype = logical_to_all_physical_map.dtype
 
-    candidates, num_valid = _compact_candidates(logical_to_all_physical_map)
-    # [layer, logical expert, rank]; -1 where no same-GPU / narrowing same-node replica exists.
+    candidates, num_valid = _compact_candidates(mapping)
     result = _nearest_expert_dispatch(
         candidates,
         num_valid,
@@ -797,6 +813,7 @@ def compute_logical_to_rank_dispatch_physical_map(
         rows = candidates[unresolved].tolist()
         counts = num_valid[unresolved].tolist()
         remaining = missing[unresolved].sum(dim=-1).tolist()
+        r = random.Random(seed)
         choices = []
         for row, count, k in zip(rows, counts, remaining, strict=True):
             choices.extend(_fair_choices(row[:count], k=k, r=r))
@@ -804,10 +821,7 @@ def compute_logical_to_rank_dispatch_physical_map(
             missing, torch.tensor(choices, dtype=result.dtype, device=result.device)
         )
 
-    assert torch.all(result != -1)
-    if ep_rank is not None:
-        result = result[:, :, ep_rank]
-    return result.contiguous().to(dtype=dtype, device=device)
+    return result
 
 
 def _compact_candidates(
@@ -873,20 +887,12 @@ def _nearest_expert_dispatch(
     num_local_node_physical_experts: Optional[int],
 ) -> torch.Tensor:
     """Vectorized _find_nearest_expert for every (layer, logical expert, rank)."""
-    # Only replicated experts need a rank search. With a small redundancy
-    # budget nearly all rows dispatch to the same slot on every rank.
-    result = candidates[..., :1].expand(*num_valid.shape, ep_size).clone()
-    search = (num_valid != 1).nonzero(as_tuple=True)
-    if not search[0].numel():
-        return result
-    candidates = candidates[search]
-    num_valid = num_valid[search]
     width = candidates.shape[-1]
     device = candidates.device
     valid = torch.arange(width, device=device) < num_valid[..., None]
     ranks = torch.arange(ep_size, device=device)
 
-    _, picks = _first_match(
+    _, result = _first_match(
         candidates, valid, candidates // num_local_gpu_physical_experts, ranks
     )
     # On a single node, node locality cannot narrow the candidate set.
@@ -902,9 +908,9 @@ def _nearest_expert_dispatch(
             ranks // num_gpus_per_node,
         )
         narrows = (node_count > 0) & (node_count < num_valid[..., None])
-        picks = torch.where((picks == -1) & narrows, node_pick, picks)
-    result[search] = picks
-    return result
+        result = torch.where((result == -1) & narrows, node_pick, result)
+    single = (num_valid == 1)[..., None]
+    return torch.where(single, candidates[..., :1].expand_as(result), result)
 
 
 def _compute_gpu_id_of_physical_expert(

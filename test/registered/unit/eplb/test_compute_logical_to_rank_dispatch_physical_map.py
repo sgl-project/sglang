@@ -139,6 +139,11 @@ class TestComputeLogicalToRankDispatchPhysicalMap(CustomTestCase):
             picks = compute_logical_to_rank_dispatch_physical_map(
                 mapping, 4, 8, ep_rank=None, seed=42
             )
+            for rank in range(4):
+                local = compute_logical_to_rank_dispatch_physical_map(
+                    mapping, 4, 8, ep_rank=rank, seed=42
+                )
+                self.assertTrue(torch.equal(local, picks[..., rank]))
         self.assertEqual(
             picks.tolist(),
             [
@@ -148,6 +153,20 @@ class TestComputeLogicalToRankDispatchPhysicalMap(CustomTestCase):
         )
 
     # ------------------------------------------------------------------ edge cases
+
+    def test_singletons_have_independent_contiguous_dispatch_storage(self):
+        mapping = torch.tensor([[[2], [0], [3], [1]]], dtype=torch.int32)
+        with _published(ep_size=2, nnodes=1):
+            picks = compute_logical_to_rank_dispatch_physical_map(mapping, 2, 4, None)
+            local = compute_logical_to_rank_dispatch_physical_map(mapping, 2, 4, 0)
+        self.assertTrue(picks.is_contiguous() and local.is_contiguous())
+        self.assertEqual(picks.dtype, mapping.dtype)
+        self.assertTrue(torch.equal(picks, mapping.expand(1, 4, 2)))
+        # Routing tables are updated in place while the inverse stays live.
+        picks[0, 0, 0] = 3
+        local[0, 0] = 1
+        self.assertEqual(picks[0, 0, 1].item(), 2)
+        self.assertEqual(mapping[0, 0, 0].item(), 2)
 
     def test_scale_joiner_maps_appended_expert_slots(self):
         physical_to_logical = torch.arange(64).unsqueeze(0)
