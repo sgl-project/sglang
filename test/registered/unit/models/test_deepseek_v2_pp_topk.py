@@ -13,6 +13,10 @@ from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    enable_breakable_cuda_graph,
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.models import deepseek_v2
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -31,6 +35,14 @@ class TestDeepseekV2PPTopK(CustomTestCase):
         ):
             with self.subTest(mode=mode, shard_q_bounds=shard_q_bounds):
                 self._run_boundary(mode, shard_q_bounds, rows, expected_keys)
+
+    def test_prefill_graph_without_bounds_uses_shard_q_config(self):
+        with enable_breakable_cuda_graph():
+            for shard_q, keys in ((True, {"topk_indices"}), (False, set())):
+                with self.subTest(shard_q=shard_q):
+                    self._run_boundary(
+                        ForwardMode.EXTEND, None, 2, keys, prefill_shard_q=shard_q
+                    )
 
     def test_idle_counts_match_topk_rows(self):
         for rows, producer_rows in ((0, 0), (2, 2), (2, 0)):
@@ -86,6 +98,7 @@ class TestDeepseekV2PPTopK(CustomTestCase):
         producer_rows=None,
         consumer_rows=None,
         consumer_skips_topk=True,
+        prefill_shard_q=True,
     ):
         config = SimpleNamespace(
             architectures=["GlmMoeDsaForCausalLM"],
@@ -122,6 +135,8 @@ class TestDeepseekV2PPTopK(CustomTestCase):
             expected_consumer_counts.fill_(-1)
         backend = DSAMetadataManagementMixin()
         backend.dsa_shards_index_k = True
+        backend._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
+        backend._prims_ts_prefill_shard_q = prefill_shard_q
         backend.use_mha = False
         producer_counts = backend._dcp_topk_length_buffer(mode, lengths)
         consumer_counts = backend._dcp_topk_length_buffer(
