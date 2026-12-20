@@ -66,6 +66,7 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
+    generates_input_ids_from_raw_prompt = False
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 
