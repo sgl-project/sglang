@@ -4245,16 +4245,10 @@ class SchedulerDisaggregationDecodeMixin:
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
         ) or envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
 
-    def _process_previous_decode_step(
-        self: Scheduler, *, defer_incremental_offload: bool = False
-    ) -> Optional[List[Tuple[Req, int]]]:
+    def _process_previous_decode_step(self: Scheduler) -> None:
         step = self.inflight_steps.popleft()
         with _decode_span(name="process_result", step=step.batch.forward_iter):
-            return self.process_batch_result(
-                batch=step.batch,
-                result=step.result,
-                defer_incremental_offload=defer_incremental_offload,
-            )
+            self.process_batch_result(step.batch, step.result)
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
@@ -4383,30 +4377,25 @@ class SchedulerDisaggregationDecodeMixin:
             if isinstance(ret, DecodePressure):
                 # A live recurrent slot may already have consumed the last
                 # output. Commit the sample before choosing snapshot victims.
-                offload = self.decode_offload_manager
-                processed = False
-                deferred_offloads = None
+                settle = False
                 if overlap and self.inflight_steps:
                     backend = get_disagg().disaggregation_decode_retraction_backup
                     strategy = decode_retraction_strategy(
                         allocator=self.token_to_kv_pool_allocator, backend=backend
                     )
-                    if strategy == "snapshot":
+                    settle = strategy == "snapshot"
+                offload = self.decode_offload_manager
+                with (
+                    offload.defer_incremental_offloads(self.running_reqs)
+                    if settle and offload is not None
+                    else contextlib.nullcontext()
+                ):
+                    if settle:
                         assert len(self.inflight_steps) == 1
-                        deferred_offloads = self._process_previous_decode_step(
-                            defer_incremental_offload=offload is not None
-                        )
-                        processed = True
-                ret = self._resolve_decode_pressure(
-                    pressure=ret, result_processed=processed
-                )
-                # Submit after the copy drain. New admissions have no result
-                # in the previous step and victims no longer own their KV.
-                if deferred_offloads:
-                    for req, output_len in deferred_offloads:
-                        if req in self.running_reqs:
-                            assert len(req.output_ids) == output_len
-                            offload.offload_kv_cache(req)
+                        self._process_previous_decode_step()
+                    ret = self._resolve_decode_pressure(
+                        pressure=ret, result_processed=settle
+                    )
             if ret is not None and ret.is_empty():
                 ret = None
 

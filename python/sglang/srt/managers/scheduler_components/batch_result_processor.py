@@ -1337,9 +1337,7 @@ class SchedulerBatchResultProcessor:
         self,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
-        *,
-        defer_incremental_offload: bool = False,
-    ) -> Optional[List[Tuple[Req, int]]]:
+    ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
         still_in_batch_rows = self._rows_still_in_batch(batch)
@@ -1390,7 +1388,6 @@ class SchedulerBatchResultProcessor:
         self.token_to_kv_pool_allocator.free_group_begin()
         # Releases of the requests finishing in this step, run after their send.
         release_ops: List[Callable[[], None]] = []
-        deferred_offloads = [] if defer_incremental_offload else None
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1418,7 +1415,6 @@ class SchedulerBatchResultProcessor:
                     logits_output,
                     len(output_ids[i]),
                     output_emitted=True,
-                    deferred_offloads=deferred_offloads,
                 )
                 if req.grammar is not None:
                     req.grammar.finished = req.finished()
@@ -1427,13 +1423,7 @@ class SchedulerBatchResultProcessor:
             if req.beam_group is not None:
                 req.time_stats.set_last_decode_finish_time()
                 self._handle_finish_state_updated_req(
-                    req,
-                    batch,
-                    result,
-                    i,
-                    logits_output,
-                    release_ops=release_ops,
-                    deferred_offloads=deferred_offloads,
+                    req, batch, result, i, logits_output, release_ops=release_ops
                 )
                 continue
 
@@ -1480,7 +1470,6 @@ class SchedulerBatchResultProcessor:
                 logits_output,
                 new_accept_len,
                 release_ops=release_ops,
-                deferred_offloads=deferred_offloads,
             )
 
             if req.return_logprob:
@@ -1543,7 +1532,6 @@ class SchedulerBatchResultProcessor:
             running_batch=batch,
             num_generated_tokens=num_generated_tokens,
         )
-        return deferred_offloads
 
     def _normalize_decode_outputs(
         self,
@@ -1821,7 +1809,6 @@ class SchedulerBatchResultProcessor:
         *,
         release_ops: Optional[List[Callable[[], None]]] = None,
         output_emitted: bool = False,
-        deferred_offloads: Optional[List[Tuple[Req, int]]] = None,
     ):
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
@@ -1882,11 +1869,7 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            # A finished row still needs its normal copy before release.
-            if deferred_offloads is None:
-                self.decode_offload_manager.offload_kv_cache(req)
-            else:
-                deferred_offloads.append((req, len(req.output_ids)))
+            self.decode_offload_manager.offload_incremental(req)
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):

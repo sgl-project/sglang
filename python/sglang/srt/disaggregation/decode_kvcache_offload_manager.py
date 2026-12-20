@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Dict, Optional
 from weakref import WeakKeyDictionary as WeakKeyDict
 
@@ -76,6 +77,7 @@ class DecodeKVCacheOffloadManager:
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.page_size = get_schedule().page_size
         self.request_counter = 0
+        self._deferred_offloads: Optional[list[tuple[Req, int]]] = None
         self.tree_cache = tree_cache
         self.request_retirer = request_retirer
         env_stride = envs.SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE.get()
@@ -200,6 +202,27 @@ class DecodeKVCacheOffloadManager:
                 hit_policy=PoolHitPolicy.TRAILING_PAGES,
             )
         ]
+
+    def offload_incremental(self, req: Req) -> None:
+        if self._deferred_offloads is None:
+            self.offload_kv_cache(req)
+        else:
+            self._deferred_offloads.append((req, len(req.output_ids)))
+
+    @contextmanager
+    def defer_incremental_offloads(self, running_reqs: ReqList):
+        # Final copies still go directly to offload_kv_cache before release.
+        assert self._deferred_offloads is None
+        self._deferred_offloads = pending = []
+        try:
+            yield
+        finally:
+            self._deferred_offloads = None
+
+        for req, output_len in pending:
+            if req in running_reqs:
+                assert len(req.output_ids) == output_len
+                self.offload_kv_cache(req)
 
     def offload_kv_cache(self, req) -> bool:
         """Offload incremental KV cache for decode side."""

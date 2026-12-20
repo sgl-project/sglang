@@ -5,6 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
+    DecodeKVCacheOffloadManager,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.runtime_context import get_disagg, publish, reset_context
@@ -13,6 +16,27 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _offload_manager():
+    allocator = Mock(hands_out_virtual_ids=True)
+    with (
+        patch("torch.distributed.get_world_size", return_value=1),
+        patch(
+            "sglang.srt.disaggregation.decode_kvcache_offload_manager.build_unified_host_stack"
+        ),
+    ):
+        manager = DecodeKVCacheOffloadManager(
+            req_to_token_pool=Mock(),
+            token_to_kv_pool_allocator=allocator,
+            tp_group=Mock(),
+            tree_cache=Mock(),
+            request_retirer=Mock(),
+        )
+    manager.offload_kv_cache = Mock()
+    manager.check_offload_progress = Mock()
+    manager.require_no_pending_offload = Mock()
+    return manager
 
 
 class _DecodeLoop(SchedulerDisaggregationDecodeMixin):
@@ -112,17 +136,15 @@ class TestPDDecodePressure(CustomTestCase):
             )
             offload.offload_kv_cache.side_effect = lambda req: events.append("write")
 
-        s.running_reqs = b.reqs
+        s.running_reqs = list(b.reqs)
 
-        def process(batch, result, *, defer_incremental_offload=False):
-            deferred_offloads = [] if defer_incremental_offload else None
+        def process(batch, result):
             events.append("process")
             for i, req in enumerate(batch.reqs):
                 req.output_ids.extend(result)
                 req.done = i < finish
-                if deferred_offloads is not None and not req.done:
-                    deferred_offloads.append((req, len(req.output_ids)))
-            return deferred_offloads
+                if offload is not None and not req.done:
+                    offload.offload_incremental(req)
 
         def retract(*, batch, request_retirer):
             events.append("retract")
@@ -130,7 +152,7 @@ class TestPDDecodePressure(CustomTestCase):
                 self.assertEqual(batch.reqs[-1].output_ids, [1, 2, 3])
             if offload is not None:
                 victim = batch.reqs.pop()
-                s.running_reqs = [r for r in s.running_reqs if r is not victim]
+                s.running_reqs.remove(victim)
             return [], 0.2, []
 
         s.process_batch_result = process
@@ -227,8 +249,19 @@ class TestPDDecodePressure(CustomTestCase):
         self.assertIs(s.inflight_steps.oldest(), pending)
         batch.prepare_for_decode.assert_called_once()
 
+    def test_failed_selection_discards_pending_writes(self):
+        manager = _offload_manager()
+        req = SimpleNamespace(output_ids=[1])
+        with self.assertRaisesRegex(RuntimeError, "selection failed"):
+            with manager.defer_incremental_offloads([req]):
+                manager.offload_incremental(req)
+                raise RuntimeError("selection failed")
+        manager.offload_kv_cache.assert_not_called()
+        manager.offload_incremental(req)
+        manager.offload_kv_cache.assert_called_once_with(req)
+
     def test_offload_guard_before_retract(self):
-        manager = Mock()
+        manager = _offload_manager()
         events, s = self.run_step([False, False], offload=manager)
         self.assertEqual(
             events, ["process", "poll", "guard", "retract", "write", "launch"]
@@ -238,13 +271,13 @@ class TestPDDecodePressure(CustomTestCase):
     def test_no_incremental_writes_when_every_request_finishes(self):
         for idle in (False, True):
             with self.subTest(idle=idle):
-                manager = Mock()
+                manager = _offload_manager()
                 self.run_step([False], offload=manager, finish=2, idle=idle)
                 manager.offload_kv_cache.assert_not_called()
                 manager.require_no_pending_offload.assert_not_called()
 
     def test_offload_release_can_cancel_retraction(self):
-        manager = Mock()
+        manager = _offload_manager()
         events, s = self.run_step(
             [False, True], offload=manager, finish=1, prebuilt=True
         )
