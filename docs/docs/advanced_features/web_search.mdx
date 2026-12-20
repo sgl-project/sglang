@@ -23,7 +23,7 @@ python3 -m sglang.launch_server \
   --port 30000
 ```
 
-When a request enables web search, SGLang adds `web_search` and `web_fetch` tool definitions to it (renaming them if the request already declares a tool by that name), runs the calls the model makes concurrently on the server across turns, and returns the final grounded answer. The built-in calls never reach your client.
+SGLang runs built-in web calls on the server and passes the results back to the model. A `web_fetch` call fails if the provider returns no page or no readable text. By default, calls in the same turn can run concurrently. Set `parallel_tool_calls=false` in Chat Completions or Responses, or `tool_choice.disable_parallel_tool_use=true` in Messages, to run only the first built-in web call per turn. Additional web calls in that turn fail without consuming the request's call budget.
 
 ## Chat Completions (`/v1/chat/completions`)
 
@@ -60,6 +60,64 @@ print(response.choices[0].message.annotations)
 - `allowed_domains` / `blocked_domains` *(SGLang extension)*: domain allowlist and blocklist, enforced on search results and on page fetches, including the URL a fetch redirects to.
 - `user_location`: geographic hint, for example `{"type": "approximate", "approximate": {"country": "US"}}`.
 
+## Responses API (`/v1/responses`)
+
+Declare `web_search` or `web_search_preview` in `tools` to let the model search and open pages. Responses report these actions as `web_search_call` items. Both streaming and non-streaming requests support web search. The tools require live web access, so `external_web_access=false` returns HTTP 400.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:30000/v1", api_key="None")
+
+response = client.responses.create(
+    model="Qwen/Qwen3-8B",
+    input="Find the latest SGLang release notes and summarize the highlights.",
+    tools=[
+        {
+            "type": "web_search",
+            "filters": {"allowed_domains": ["github.com", "lmsys.org"]},
+            "search_context_size": "medium",
+        }
+    ],
+)
+
+print(response.output_text)
+```
+
+`max_output_tokens` limits generated tokens across all turns. `max_tool_calls` limits built-in calls across the request. Set it to `0` to prevent built-in calls.
+
+- **GPT-OSS (Harmony)** uses its browser tool. It rejects `filters` and `web_fetch` declarations. The browser honors `max_tool_calls` independently of `SGLANG_WEB_SEARCH_MAX_CALLS`.
+- **Other models** use `--tool-call-parser`. Here `max_tool_calls` can only lower `SGLANG_WEB_SEARCH_MAX_CALLS`. Declare `{"type": "web_fetch"}` alone to allow fetching without search. Fetches use their own domain filters when provided and otherwise inherit the search filters.
+
+## Anthropic Messages API (`/v1/messages`)
+
+Pass Anthropic's server tools in `tools`: `web_search_20250305`, `web_fetch_20250910`, or both. Each is enabled only where the request declares it, so `web_search` alone never fetches a page. SGLang runs the calls across turns, streaming or not, and reports them as `server_tool_use`, `web_search_tool_result` and `web_fetch_tool_result` content blocks. Each tool's `max_uses` caps its own calls, below the `SGLANG_WEB_SEARCH_MAX_CALLS` default.
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://127.0.0.1:30000", api_key="None")
+
+message = client.messages.create(
+    model="Qwen/Qwen3-8B",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Look up the latest SGLang release."}],
+    tools=[
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 5,
+            "allowed_domains": ["github.com", "lmsys.org"],
+        },
+        {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 2},
+    ],
+)
+
+for block in message.content:
+    if block.type == "text":
+        print(block.text)
+```
+
 ## Configuration
 
 | Environment variable | Default | Description |
@@ -67,12 +125,15 @@ print(response.choices[0].message.annotations)
 | `SGLANG_WEB_SEARCH_PROVIDER` | unset (disabled) | `epochal` or `exa`; `none` (or `off` / `disabled`) keeps web search off even when a vendor key is set. |
 | `EPOCHAL_API_KEY` | unset | Epochal API key ([console.epochal.com/keys](https://console.epochal.com/keys)). Selects Epochal when no provider is named; optional once it is. |
 | `EXA_API_KEY` | unset | Exa API key. Selects Exa when no provider is named; required for `SGLANG_WEB_SEARCH_PROVIDER=exa`. |
-| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Search results per query (`1`-`20`). |
-| `SGLANG_WEB_SEARCH_MAX_CALLS` | `8` | Server-side web tool calls per request. |
+| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Results per query. Epochal accepts 1–20 and Exa accepts 1–100. |
+| `SGLANG_WEB_SEARCH_MAX_CALLS` | `8` | Web calls per request, excluding the Harmony browser. |
 
 ## Limitations
 
-- Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`) or with `n > 1`.
-- The server must run with `--tool-call-parser`; `web_search_options` is rejected without it.
-- The model's prompt must come from its own chat template. A server started with a named `--chat-template` conversation template is rejected, because those templates cannot render the `role="tool"` messages the search results are replayed as.
-- Per-generation echoes of the answer are rejected: `logprobs`, `return_token_ids`, `return_prompt_token_ids`, `return_meta_info`, `return_hidden_states`, `return_routed_experts`, `return_cached_tokens_details`, `return_spec_tokens_details`, and the `return_input_ids_in_sglext` / `return_output_ids_in_sglext` extensions. An answer spans several generations, including the hidden search and fetch calls, so each of these reports one turn of it: the token ids would expose the calls the caller never sees, and the rest would describe a turn the caller cannot tell apart from the answer. The token-id extensions are rejected the same way when they are asked for by the `x-sglext-return-input-ids` / `x-sglext-return-output-ids` headers or by a server started with `--return-input-ids` / `--return-output-ids`.
+- Built-in web tools do not support prefill-decode disaggregation. Chat Completions rejects `n > 1`. Non-Harmony Responses requests cannot use `background=true`.
+- Outside the Harmony browser, use `--tool-call-parser` and the model's own chat template. Named `--chat-template` conversation templates cannot render tool results.
+- On `/v1/chat/completions`, per-generation echoes of the answer are rejected: `logprobs`, `return_token_ids`, `return_prompt_token_ids`, `return_meta_info`, `return_hidden_states`, `return_routed_experts`, `return_cached_tokens_details`, `return_spec_tokens_details`, and the `return_input_ids_in_sglext` / `return_output_ids_in_sglext` extensions. An answer spans several generations, including the hidden search and fetch calls, so each of these reports one turn of it: the token ids would expose the calls the caller never sees, and the rest would describe a turn the caller cannot tell apart from the answer. The token-id extensions are rejected the same way when they are asked for by the `x-sglext-return-input-ids` / `x-sglext-return-output-ids` headers or by a server started with `--return-input-ids` / `--return-output-ids`.
+- Non-Harmony Responses and Messages buffer each generation turn before emitting its streaming events.
+- On `/v1/responses`, `include=["message.output_text.logprobs"]` is rejected for the same reason: the logprobs would cover one turn of the answer, the server's own web tool calls among them.
+- Non-Harmony Responses requests skip `web_search_call` items when replaying history via `previous_response_id`. Messages requests skip prior `server_tool_use`, `web_search_tool_result` and `web_fetch_tool_result` blocks.
+- On `/v1/messages`, the web tools are rejected together with tool search and deferred tools, which re-render the prompt from the model's own tool state.
