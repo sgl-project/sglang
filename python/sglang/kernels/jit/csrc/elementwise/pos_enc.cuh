@@ -256,6 +256,7 @@ struct RotaryEmbeddingKernel {
     RuntimeCheck(num_heads % num_kv_heads == 0);
 
     int rot_dim = cos_sin_cache.size(1);
+    RuntimeCheck(rot_dim <= head_size, "rot_dim must not exceed head_size");
     int seq_dim_idx = positions_ndim - 1;
     int64_t query_stride = query.stride(seq_dim_idx);
     int64_t key_stride = key.has_value() ? key.value().stride(seq_dim_idx) : 0;

@@ -489,5 +489,23 @@ def test_performance(
     assert jit_time >= 0 and sgl_time >= 0
 
 
+def test_rot_dim_exceeding_head_size_rejected():
+    """rot_dim > head_size must fail before the kernel reads/writes OOB."""
+    positions = torch.zeros(1, dtype=torch.int64, device="cuda")
+    query = torch.zeros(1, 1, dtype=torch.float16, device="cuda")
+    cos_sin_cache = torch.zeros(1, 2, dtype=torch.float16, device="cuda")
+    with pytest.raises(Exception, match="rot_dim must not exceed head_size"):
+        rotary_embedding(
+            positions=positions,
+            query=query,
+            key=None,
+            head_size=1,
+            cos_sin_cache=cos_sin_cache,
+            is_neox=True,
+        )
+    # The rejected call must not have modified the query in place.
+    assert query.item() == 0.0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
