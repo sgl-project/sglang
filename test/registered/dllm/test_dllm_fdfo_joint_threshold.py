@@ -6,12 +6,12 @@ import unittest
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 PROMPTS = [
@@ -24,7 +24,7 @@ PROMPTS = [
 
 class TestBatchingFDFOJointThreshold(CustomTestCase):
     """At a single in-flight request, FDFO and synchronous execution run identical
-    forward shapes, so a correct stateful (``dllm_algo_state``) carry must produce
+    forward shapes, so a correct state carry must produce
     byte-identical multi-block output.
     """
 
@@ -57,6 +57,10 @@ class TestBatchingFDFOJointThreshold(CustomTestCase):
             other_args=other_args,
         )
         try:
+            response = requests.get(self.base_url + "/server_info", timeout=10)
+            response.raise_for_status()
+            state = response.json()["internal_states"][0]
+            self.assertEqual(state["disable_overlap_schedule"], not fdfo)
             outputs = []
             for prompt in PROMPTS:
                 response = requests.post(
@@ -69,10 +73,11 @@ class TestBatchingFDFOJointThreshold(CustomTestCase):
                     },
                     timeout=120,
                 )
+                response.raise_for_status()
                 outputs.append(response.json()["choices"][0]["text"])
             return outputs
         finally:
-            kill_process_tree(process.pid)
+            terminate_and_kill_process_tree(process)
 
     def test_fdfo_matches_sync(self):
         sync_outputs = self._collect_outputs(fdfo=False)
@@ -81,7 +86,7 @@ class TestBatchingFDFOJointThreshold(CustomTestCase):
             fdfo_outputs,
             sync_outputs,
             "JointThreshold FDFO output must match synchronous output, which "
-            "validates the cross-step dllm_algo_state carry across blocks.",
+            "validates the cross-step device state carry across blocks.",
         )
 
 

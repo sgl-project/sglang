@@ -44,7 +44,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=150, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=95, stage="base-b", runner_config="1-gpu-small")
 register_cpu_ci(est_time=185, suite="extra-test-cpu-intel")
 register_amd_ci(est_time=230, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -92,7 +92,13 @@ def _prompt_tokens(base_url, input_ids, image):
 class TestQwenVLTokenIdRetokenize(CustomTestCase):
     model = "Qwen/Qwen2.5-VL-3B-Instruct"
     image_token = "<|vision_start|><|image_pad|><|vision_end|>"
-    other_args = ["--trust-remote-code", "--mem-fraction-static", "0.7"]
+    other_args = [
+        "--trust-remote-code",
+        "--mem-fraction-static",
+        "0.7",
+        "--disable-decode-cuda-graph",
+        "--disable-prefill-cuda-graph",
+    ]
 
     def test_flag_off_drifts_flag_on_does_not(self):
         input_ids, drift_delta = _build_drift_prompt(self.model, self.image_token)

@@ -1,12 +1,13 @@
-"""Label-gated vision/omni server launches too expensive for the per-commit
-budget; the per-commit set lives in test_vision_openai_server_a.py."""
+"""Nightly vision/omni server launches too expensive for the per-commit
+budget; the per-commit sets live in test_vision_openai_server_a.py and
+test_vision_openai_server_small.py."""
 
 import unittest
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.vlm_utils import OmniOpenAITestMixin, TestOpenAIMLLMServerBase
 
-register_cuda_ci(est_time=369, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=369, stage="nightly", runner_config="1-gpu-large")
 
 
 class TestQwen3OmniServer(OmniOpenAITestMixin):

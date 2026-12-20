@@ -8,15 +8,24 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import sglang.srt.model_executor.runner_utils.prefill_graph as prefill_graph
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    use_breakable_capture_recorder,
+)
 from sglang.srt.model_executor.runner_utils.forward_batch import (
     set_forward_batch,
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    PrefillAttentionBreaks,
+    PrefillAttentionState,
     get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     prefill_graph_scope,
+    record_prefill_attention_breaks,
+    replay_prefill_attention_breaks,
+    restore_prefill_attention_state,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -151,6 +160,186 @@ def test_prefill_graph_policy_restores_after_exception():
         assert get_prefill_raw_num_tokens() == 3
     assert not is_in_full_prefill_graph()
     assert get_prefill_raw_num_tokens() is None
+
+
+MHA = PrefillAttentionState(
+    mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
+)
+PREFIX_PASS = PrefillAttentionState(
+    mha_one_shot=False, mha_return_lse=True, attn_attend_prefix_cache=True
+)
+
+
+def make_state_batch():
+    """A batch in the default attention state, as load_batch builds each replay's."""
+    batch = make_batch()
+    batch.set_attn_attend_prefix_cache = lambda value: setattr(
+        batch, "attn_attend_prefix_cache", value
+    )
+    PrefillAttentionState().apply(batch)
+    return batch
+
+
+class _FakeCapture:
+    """Registers eager breaks the way a breakable graph capture does."""
+
+    def __init__(self):
+        self.breaks = []
+
+    def end_current_segment(self):
+        pass
+
+    def begin_next_segment(self):
+        pass
+
+    def register_eager_call(self, callback):
+        self.breaks.append(callback)
+
+    def retain_for_replay(self, value):
+        return value
+
+
+def state_recording_backend(seen):
+    def forward(q, k, v, layer, forward_batch, *args, **kwargs):
+        seen.append((layer, PrefillAttentionState.of(forward_batch)))
+        out = torch.zeros_like(q)
+        if forward_batch.mha_return_lse:
+            return out, torch.zeros(q.shape[0], q.shape[1])
+        return out
+
+    return SimpleNamespace(forward=forward)
+
+
+@contextmanager
+def breakable_capture_scope(batch, backend):
+    with (
+        attention_scope(batch, backend, raw_num_tokens=2),
+        patch(
+            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
+            return_value=True,
+        ),
+    ):
+        yield
+
+
+def test_breakable_replay_restores_each_captured_break_in_order():
+    """Capture records the state at each break it registers, per layer in order;
+    replay restores it at that break, so a layer that breaks twice in different
+    states replays both. An eager run outside the capture records nothing."""
+    first = RadixAttention(2, 3, 1.0, 2, 7)
+    second = RadixAttention(2, 3, 1.0, 2, 8)
+    q = torch.zeros(4, 2, 3)
+    capture = _FakeCapture()
+    batch = make_state_batch()
+    with (
+        breakable_capture_scope(batch, state_recording_backend([])),
+        record_prefill_attention_breaks() as breaks,
+    ):
+        MHA.apply(batch)
+        first(q, q, q, batch, key_value_num_tokens=3)
+        with use_breakable_capture_recorder(capture):
+            for layer, state in (
+                (first, MHA),
+                (second, PrefillAttentionState()),
+                (first, PREFIX_PASS),
+            ):
+                state.apply(batch)
+                layer(q, q, q, batch, key_value_num_tokens=3)
+    assert breaks.states == {
+        first: [MHA, PREFIX_PASS],
+        second: [PrefillAttentionState()],
+    }
+    assert breaks.num_breaks == len(capture.breaks) == 3
+
+    seen = []
+    replay_batch = make_state_batch()
+    with (
+        attention_scope(replay_batch, state_recording_backend(seen), raw_num_tokens=2),
+        replay_prefill_attention_breaks(breaks, "graph 4"),
+    ):
+        for replay_break in capture.breaks:
+            replay_break()
+    assert seen == [
+        (first, MHA),
+        (second, PrefillAttentionState()),
+        (first, PREFIX_PASS),
+    ]
+
+
+def test_breakable_replay_runs_exactly_the_captured_breaks():
+    """A replay that runs more or fewer breaks of a layer than its capture
+    registered fails with what went wrong, and a complete one checks only a
+    count. An attention body that runs inside another break, for a layer that
+    registered none, reads the state the replay left; outside a replay nothing
+    is restored."""
+    layer = RadixAttention(2, 3, 1.0, 2, 7)
+    nested = RadixAttention(2, 3, 1.0, 2, 9)
+
+    class _NoWalk(dict):
+        def items(self):
+            raise AssertionError("a complete replay walked the layers")
+
+    # A replay that ran every break checks its count, not each layer.
+    batch = make_state_batch()
+    with replay_prefill_attention_breaks(
+        PrefillAttentionBreaks(states=_NoWalk({layer: [MHA, PREFIX_PASS]})), "graph 4"
+    ):
+        restore_prefill_attention_state(layer, batch)
+        restore_prefill_attention_state(layer, batch)
+    assert PrefillAttentionState.of(batch) == PREFIX_PASS
+
+    breaks = PrefillAttentionBreaks(states={layer: [MHA]})
+    batch = make_state_batch()
+    with pytest.raises(
+        RuntimeError,
+        match="graph 4 reached attention break 2 of RadixAttention 7, but its "
+        "capture registered 1",
+    ):
+        with replay_prefill_attention_breaks(breaks, "graph 4"):
+            restore_prefill_attention_state(layer, batch)
+            restore_prefill_attention_state(layer, batch)
+    with pytest.raises(
+        RuntimeError,
+        match=r"graph 4 did not run every attention break .*\(RadixAttention 7: "
+        r"0 of 1\)",
+    ):
+        with replay_prefill_attention_breaks(breaks, "graph 4"):
+            pass
+
+    seen = []
+    q = torch.zeros(4, 2, 3)
+    batch = make_state_batch()
+    with (
+        attention_scope(batch, state_recording_backend(seen), raw_num_tokens=2),
+        replay_prefill_attention_breaks(breaks, "graph 4"),
+    ):
+        restore_prefill_attention_state(layer, batch)
+        nested._eager_attention.run_eager(
+            q, q, q, torch.empty_like(q), key_value_num_tokens=3
+        )
+    assert seen == [(nested, MHA)]
+
+    batch = make_state_batch()
+    restore_prefill_attention_state(layer, batch)
+    assert PrefillAttentionState.of(batch) == PrefillAttentionState()
+
+
+def test_attention_break_captured_without_recording_warns_once():
+    """A breakable capture outside the prefill runner's recording leaves its
+    replay unable to restore state, which must not pass silently."""
+    prefill_graph._warn_unrecorded_attention_break.cache_clear()
+    layer = RadixAttention(2, 3, 1.0, 2, 7)
+    q = torch.zeros(4, 2, 3)
+    batch = make_state_batch()
+    with (
+        patch.object(prefill_graph, "logger") as logger,
+        breakable_capture_scope(batch, state_recording_backend([])),
+        use_breakable_capture_recorder(_FakeCapture()),
+    ):
+        layer(q, q, q, batch, key_value_num_tokens=3)
+        layer(q, q, q, batch, key_value_num_tokens=3)
+    logger.warning.assert_called_once()
+    assert "will not restore" in logger.warning.call_args.args[0]
 
 
 if __name__ == "__main__":
