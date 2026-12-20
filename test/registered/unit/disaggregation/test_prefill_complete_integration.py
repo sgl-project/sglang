@@ -6,6 +6,7 @@ import unittest
 from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from copy import copy
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -448,12 +449,21 @@ class TestAllocationIntegration(CustomTestCase):
                     raise ValueError("cannot roll back reasoning tokens")
                 del self.accepted[-k:]
 
-        for wrapped, prefix in ((False, ()), (True, ()), (True, (7, 99))):
-            with self.subTest(wrapped=wrapped, prefix=prefix):
+        class ShallowGrammar(StatefulGrammar):
+            def copy(self):
+                return copy(self)
+
+        for backend, wrapped, prefix in (
+            (StatefulGrammar, False, ()),
+            (ShallowGrammar, False, ()),
+            (StatefulGrammar, True, ()),
+            (ShallowGrammar, True, (7, 99)),
+        ):
+            with self.subTest(backend=backend.__name__, wrapped=wrapped, prefix=prefix):
                 scheduler = self._retry_scheduler()
                 req = Req("retry", "", array("q", [1]), SamplingParams())
                 req.pending_bootstrap = True
-                inner = StatefulGrammar()
+                inner = backend()
                 req.grammar = inner
                 if wrapped:
                     req.grammar = ReasonerGrammarObject(

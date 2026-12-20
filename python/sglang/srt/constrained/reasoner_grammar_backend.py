@@ -450,13 +450,9 @@ class ReasonerGrammarObject(BaseGrammarObject):
             return self.grammar.apply_vocab_mask
         return self.apply_vocab_mask_fn
 
-    def shares_matcher_with(self, other: BaseGrammarObject) -> bool:
-        return self is other or (
-            isinstance(other, ReasonerGrammarObject)
-            and self.grammar is not None
-            and other.grammar is not None
-            and self.grammar.shares_matcher_with(other.grammar)
-        )
+    @property
+    def copy_is_independent(self) -> bool:
+        return self.grammar is None or self.grammar.copy_is_independent
 
     def copy(self):
         new_obj = type(self)(

@@ -118,9 +118,8 @@ class BaseGrammarObject:
     def copy(self) -> "BaseGrammarObject":
         return self
 
-    def shares_matcher_with(self, other: "BaseGrammarObject") -> bool:
-        """Whether advancing this grammar also advances the saved matcher."""
-        return self is other
+    # A custom copy() may wrap the same mutable matcher. Retry must then roll back.
+    copy_is_independent = False
 
     def memory_size_bytes(self) -> Optional[int]:
         """Approximate host memory held by the compiled artifact behind this

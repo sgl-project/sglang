@@ -1639,7 +1639,7 @@ class Req(ReqDllmMixin):
             return True
         live = self.grammar
         assert isinstance(live, BaseGrammarObject)
-        if live.shares_matcher_with(saved):
+        if live is saved or not live.copy_is_independent:
             # Only the live wrapper knows which tokens reached the inner matcher.
             try:
                 if self.output_ids:
