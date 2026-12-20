@@ -19,6 +19,13 @@ class _Round(NamedTuple):
     recv_rows: slice
 
 
+class ExchangePlan(NamedTuple):
+    rounds: list[_Round]
+    indices: list[int]
+    local_start: int
+    rows: list[tuple[int, int]]
+
+
 def _ordered_moves(comm_ranks, world_size, by_pair):
     """Assign sends as in P2P and give every rank the same global move order."""
     queues = defaultdict(list)
@@ -120,7 +127,7 @@ def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
     if len(staged) > capacity:
         raise ValueError("Insufficient EPLB staging capacity for local experts")
     # A compact prefix with unique sources enables one scatter per field.
-    return rounds, indices, local_start, sorted(rows)
+    return ExchangePlan(rounds, indices, local_start, sorted(rows))
 
 
 def warm_up_all_to_all(send, recv, world_size, group):
@@ -141,10 +148,8 @@ def warm_up_all_to_all(send, recv, world_size, group):
             torch_npu.npu_scatter_nd_update_(source, picks[:, None], target)
 
 
-def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, group):
-    rounds, indices, local_start, rows = _plan_exchange(
-        old, new, comm_ranks, rank, world_size, buffers[0].size(0)
-    )
+def stage_all_to_all(weights, buffers, plan: ExchangePlan, group):
+    rounds, indices, local_start, rows = plan
     # A one-row rotation can run entirely on views, including on idle ranks.
     # Only multi-row sends and resident copies need a device gather index.
     has_local_copies = local_start < len(indices)

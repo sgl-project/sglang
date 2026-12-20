@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -21,6 +22,8 @@ from sglang.srt.eplb.expert_location_updater import update_expert_weights_single
 from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
 from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
 from sglang.srt.hardware_backend.npu.eplb.exchange import (
+    ExchangePlan,
+    _plan_exchange,
     stage_all_to_all,
     warm_up_all_to_all,
 )
@@ -130,13 +133,19 @@ def _make_layer_writeback(
     return writeback
 
 
-@dataclass(frozen=True)
+class _P2PPlan(NamedTuple):
+    old: list[int]
+    new: list[int]
+    comm_ranks: dict[int, tuple[list[int], list[int]]]
+
+
+@dataclass
 class _RoutingPlan:
     """Pinned host tables and views of the reusable one-layer device buffers."""
 
-    host_rows: dict[int, _RoutingTensors]
+    host_rows: deque[tuple[int, _RoutingTensors]]
     device_rows: _RoutingTensors
-    last_step: int
+    next_weights: ExchangePlan | _P2PPlan | None = None
 
 
 class NpuEplbRuntime:
@@ -350,9 +359,8 @@ class NpuEplbRuntime:
                 i * self.metadata.num_layers + layer for i, layer in enumerate(steps)
             )
         self._routing_plan = _RoutingPlan(
-            host_rows={step: pinned.row_at(i) for i, step in enumerate(steps)},
+            host_rows=deque((step, pinned.row_at(i)) for i, step in enumerate(steps)),
             device_rows=device_rows,
-            last_step=steps[-1],
         )
         return steps
 
@@ -379,8 +387,9 @@ class NpuEplbRuntime:
         start = time.perf_counter()
         routing = self._routing_plan
         assert routing is not None
-        step = layer
-        host_rows = routing.host_rows[step]
+        step, host_rows = routing.host_rows.popleft()
+        if layer != step:
+            raise RuntimeError("EPLB staging steps must follow the prepared order")
         layer = step % self.metadata.num_layers
         # Keep the Work handles alive through stream completion.
         work_handles: list[dist.Work] = []
@@ -390,54 +399,75 @@ class NpuEplbRuntime:
                 if destination is not None:
                     assert source is not None
                     destination.copy_(source, non_blocking=True)
-            write_weights = self._stage_weights(
-                layer, host_rows.physical_to_logical, work_handles
+            plan = routing.next_weights or self._plan_weights(
+                self.metadata.physical_to_logical_map_cpu[layer],
+                host_rows.physical_to_logical,
             )
+            write_weights = self._stage_weights(layer, plan, work_handles)
             if submitted is not None:
                 submitted.set_result(None)
             writeback = _make_layer_writeback(
                 self.metadata, layer, host_rows, routing.device_rows, write_weights
             )
-            # The caller can install only after the stream and its Work handles drain.
-            self._migration_stream.synchronize()
-        if step == routing.last_step:
-            # The writeback holds the final row. Release the other pinned views
-            # on this worker instead of in the forward callback.
+            try:
+                if self.use_all_to_all and routing.host_rows:
+                    # Hide CPU planning under the current transfer. Only stage
+                    # device data after the next owner event, as before.
+                    next_step, target = routing.host_rows[0]
+                    next_layer = next_step % self.metadata.num_layers
+                    # The live map still predates the current install. A split
+                    # layer must continue from the row we are about to publish.
+                    source = (
+                        host_rows.physical_to_logical
+                        if next_layer == layer
+                        else self.metadata.physical_to_logical_map_cpu[next_layer]
+                    )
+                    routing.next_weights = self._plan_weights(
+                        source, target.physical_to_logical
+                    )
+            finally:
+                self._migration_stream.synchronize()
+        if not routing.host_rows:
             self._routing_plan = None
-            del routing
         self.stage_seconds += time.perf_counter() - start
         return writeback
 
-    def _stage_weights(
-        self, layer: int, planned_layout: torch.Tensor, work_handles: list[dist.Work]
-    ) -> WeightWriteback:
-        old_layout = self.metadata.physical_to_logical_map_cpu[layer].tolist()
-        new_layout = planned_layout.tolist()
-        if old_layout == new_layout:
-            # A replica-order update only publishes the staged routing rows.
-            return lambda: None
+    def _plan_weights(
+        self, source: torch.Tensor, target: torch.Tensor
+    ) -> ExchangePlan | _P2PPlan:
+        old, new = source.tolist(), target.tolist()
+        if old == new:
+            return _P2PPlan(old, new, {})
 
-        comm_ranks = _make_comm_rank_lookup(
-            old_layout, new_layout, self.spec.local_experts
-        )
-        weights, staging = self.weights[layer], self._weight_staging
+        local = self.spec.local_experts
+        comm_ranks = _make_comm_rank_lookup(old, new, local)
         if self.use_all_to_all and _prefer_all_to_all(comm_ranks, self.world_size):
-            first = self.rank * self.spec.local_experts
-            slots = slice(first, first + self.spec.local_experts)
-            rows = stage_all_to_all(
-                weights,
-                staging,
-                old_layout[slots],
-                new_layout[slots],
+            first = self.rank * local
+            slots = slice(first, first + local)
+            return _plan_exchange(
+                old[slots],
+                new[slots],
                 comm_ranks,
                 self.rank,
                 self.world_size,
-                self.migration_group,
+                self.staging_rows,
             )
-            return _make_weight_writeback(weights, staging, rows)
+        return _P2PPlan(old, new, comm_ranks)
 
+    def _stage_weights(
+        self, layer: int, plan: ExchangePlan | _P2PPlan, work_handles: list[dist.Work]
+    ) -> WeightWriteback:
+        weights = self.weights[layer]
+        if isinstance(plan, ExchangePlan):
+            rows = stage_all_to_all(
+                weights, self._weight_staging, plan, self.migration_group
+            )
+            return _make_weight_writeback(weights, self._weight_staging, rows)
+        if plan.old == plan.new:
+            # A replica-order update only publishes the staged routing rows.
+            return lambda: None
         return self._stage_p2p(
-            weights, old_layout, new_layout, comm_ranks, work_handles
+            weights, plan.old, plan.new, plan.comm_ranks, work_handles
         )
 
     def _stage_p2p(self, weights, old_layout, new_layout, comm_ranks, work_handles):

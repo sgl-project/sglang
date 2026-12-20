@@ -838,9 +838,8 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 patch.object(exchange.torch, "tensor", side_effect=AssertionError),
                 patch.object(exchange.dist, "all_to_all_single") as transfer,
             ):
-                rows = exchange.stage_all_to_all(
-                    [weight], [buffer], [rank], [target], peers, rank, 3, None
-                )
+                plan = exchange._plan_exchange([rank], [target], peers, rank, 3, 1)
+                rows = exchange.stage_all_to_all([weight], [buffer], plan, None)
             transfer.assert_called_once()
             recv, send, rx, tx = transfer.call_args.args
             self.assertEqual(rx, tx)
@@ -877,9 +876,8 @@ class TestAsyncEplbTransport(unittest.TestCase):
             ),
             patch.object(exchange.dist, "all_to_all_single", transfer),
         ):
-            exchange.stage_all_to_all(
-                weights, buffers, old[:8], new[:8], peers, 0, 2, None
-            )
+            plan = exchange._plan_exchange(old[:8], new[:8], peers, 0, 2, 8)
+            exchange.stage_all_to_all(weights, buffers, plan, None)
         for weight, buffer in zip(weights, buffers, strict=True):
             self.assertTrue(torch.equal(buffer, weight + 8))
 

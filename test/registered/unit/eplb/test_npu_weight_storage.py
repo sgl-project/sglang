@@ -145,10 +145,25 @@ class TestNpuExpertWeightStorage(CustomTestCase):
             )
         )
         self.assertEqual(len(set(steps)), 3)
-        with patch.object(runtime, "get_global_expert_distribution_recorder"):
-            for step, layout in zip(steps, plan.physical_to_logical, strict=True):
+        # Enable CPU lookahead. A local rotation still sends nothing, but
+        # each plan must use the preceding step's not-yet-published layout.
+        worker.use_all_to_all = True
+        with (
+            patch.object(runtime, "get_global_expert_distribution_recorder"),
+            patch.object(
+                runtime, "_make_comm_rank_lookup", wraps=runtime._make_comm_rank_lookup
+            ) as lookup,
+        ):
+            for i, (step, layout) in enumerate(
+                zip(steps, plan.physical_to_logical, strict=True)
+            ):
                 worker.record_source_ready()
                 writeback = worker.stage(step)
+                self.assertEqual(lookup.call_count, min(i + 2, len(steps)))
+                if i + 1 < len(steps):
+                    lookup.assert_called_with(
+                        layout.tolist(), plan.physical_to_logical[i + 1].tolist(), 4
+                    )
                 # The final writeback must outlive the worker's pinned plan.
                 self.assertEqual(worker._routing_plan is None, step == steps[-1])
                 worker.install(step, writeback)
