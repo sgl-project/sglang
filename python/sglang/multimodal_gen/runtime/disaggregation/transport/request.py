@@ -46,14 +46,14 @@ from sglang.multimodal_gen.runtime.ipc_array import (
     NumpyArrayFileRef,
     TorchTensorFileRef,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    RequestMetrics,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     BatchMetricsWindow,
     OutputBatch,
     Req,
-)
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    RequestMetrics,
 )
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder, _name

@@ -1308,8 +1308,13 @@ class SamplingParams:
         backend = kwargs.pop("backend", None)
         model_id = kwargs.pop("model_id", None)
         revision = kwargs.pop("revision", None)
+        transformer_path = kwargs.pop("transformer_path", None)
         model_info = get_model_info(
-            model_path, backend=backend, model_id=model_id, revision=revision
+            model_path,
+            backend=backend,
+            model_id=model_id,
+            revision=revision,
+            transformer_path=transformer_path,
         )
         sampling_params: SamplingParams = model_info.sampling_param_cls(**kwargs)
         return sampling_params
@@ -1335,6 +1340,9 @@ class SamplingParams:
                     backend=server_args.backend,
                     model_id=server_args.model_id,
                     revision=getattr(server_args, "revision", None),
+                    transformer_path=(
+                        getattr(server_args, "component_paths", None) or {}
+                    ).get("transformer"),
                 )
         except (AttributeError, ValueError):
             # Handle safetensors files or other cases where model_index.json is not available

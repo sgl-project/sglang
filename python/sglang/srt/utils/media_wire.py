@@ -21,6 +21,7 @@ class _Message(msgspec.Struct, forbid_unknown_fields=True):
     value: object
 
 
+_encoder = msgspec.msgpack.Encoder()
 _decoder = msgspec.msgpack.Decoder(_Message)
 _dtypes = {
     str(dtype): dtype
@@ -81,7 +82,7 @@ class MediaEncoder:
         self._memo = {}
 
     def encode(self, obj):
-        return msgspec.msgpack.encode(_Message(1, self.pack(obj)))
+        return _encoder.encode(_Message(1, self.pack(obj)))
 
     def pack(self, obj):
         cls = type(obj)
@@ -132,6 +133,18 @@ class MediaEncoder:
     def pack_buffer(self, obj):
         if isinstance(obj, torch.Generator):
             return ["rng", str(obj.device), self.pack(obj.get_state())]
+        if obj.numel() > 1 and all(s == 0 for s in obj.stride()):
+            elem = (
+                torch.as_strided(obj.detach(), (1,), (1,), obj.storage_offset())
+                .cpu()
+                .contiguous()
+            )
+            return [
+                "fill_tensor",
+                str(elem.dtype),
+                list(obj.shape),
+                memoryview(elem.view(torch.uint8).numpy()),
+            ]
         t = obj.detach().contiguous().cpu()
         return [
             "tensor",
@@ -226,6 +239,18 @@ class MediaDecoder:
             if device != "cpu":
                 raise ValueError("Device RNG requires a stage tensor reference")
             return torch.Generator().set_state(self.unpack(state))
+        if tag == "fill_tensor":
+            name, shape, data = args
+            dtype = _dtypes[name]
+            if (
+                type(shape) is not list
+                or len(shape) > 64
+                or any(type(n) is not int or not 0 < n <= 2**31 - 1 for n in shape)
+                or type(data) not in (bytes, memoryview)
+                or len(data) != dtype.itemsize
+            ):
+                raise ValueError("Inconsistent media buffer")
+            return torch.frombuffer(bytearray(data), dtype=dtype).expand(shape)
         if tag == "tensor":
             name, shape, data = args
             dtype = _dtypes[name]

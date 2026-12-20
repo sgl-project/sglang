@@ -24,9 +24,9 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     encode_message,
     request_types,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 
 
 class DeploymentServer:

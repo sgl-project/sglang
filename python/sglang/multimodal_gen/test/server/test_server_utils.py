@@ -28,12 +28,12 @@ from openai import Client
 from PIL import Image
 
 from sglang.multimodal_gen.benchmarks.compare_perf import calculate_upper_bound
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     globally_suppress_loggers,
     init_logger,
 )
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.utils.process import kill_process_tree
 from sglang.multimodal_gen.test.server.common.slack import upload_file_to_slack
 from sglang.multimodal_gen.test.server.realtime_consistency import (
@@ -1340,7 +1340,7 @@ def get_generate_fn(
         img_data = base64.b64decode(result.data[0].b64_json)
         # Infer expected format from request parameters
         expected_ext = get_expected_image_format(req_output_format, req_background)
-        expected_filename = f"{result.created}.{expected_ext}"
+        expected_filename = f"{rid}.{expected_ext}"
         tmp_path = expected_filename
         with open(tmp_path, "wb") as f:
             f.write(img_data)

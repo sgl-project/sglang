@@ -543,7 +543,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
             PythonMmFallback.wrap(UnlimitedOCRV2ProcessorOutput(mm_items=[item]))
         )
         out = PythonMmFallback.unwrap({"mm.feature.0": words})
-        self.assertIsInstance(out, UnlimitedOCRV2ProcessorOutput)
+        self.assertIsInstance(out, MultimodalProcessorOutput)
         self.assertTrue(out.shm_model_specific_data)
         self.assertTrue(torch.equal(out.mm_items[0].feature, item.feature))
 
