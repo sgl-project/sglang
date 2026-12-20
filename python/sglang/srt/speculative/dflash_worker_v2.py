@@ -189,6 +189,20 @@ from sglang.srt.utils import (
 _is_npu = is_npu()
 
 
+def _npu_selector_sampling_available() -> bool:
+    """Return True when Ascend NPU has chain_speculative_sampling available."""
+    if not _is_npu:
+        return False
+    try:
+        from sgl_kernel_npu.operators.speculative import (
+            chain_speculative_sampling,
+        )
+
+        return chain_speculative_sampling is not None
+    except Exception:
+        return False
+
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
@@ -412,10 +426,10 @@ class _SelectorDraftSampler:
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
         self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
-        self.candidate_out = torch.empty(
+        self.candidate_out = torch.zeros(
             (max_bs, gamma, top_k), dtype=torch.int64, device=device
         )
-        self.q_out = torch.empty(
+        self.q_out = torch.zeros(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
         )
         # The verify planner's acceptance feature and confidence, when it
@@ -474,6 +488,9 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs, :active_gamma].copy_(candidate_ids)
         self.q_out[:bs, :active_gamma].copy_(q_rows)
+        if active_gamma < self.block_size - 1:
+            self.candidate_out[:bs, active_gamma:].zero_()
+            self.q_out[:bs, active_gamma:].zero_()
         if self.acceptance_estimator is not None:
             _walked_confidence(
                 self.acceptance_estimator,
@@ -618,17 +635,14 @@ class DFlashWorkerV2(BaseSpecWorker):
     def requires_greedy_sampling(self) -> bool:
         """True when ragged verify (compact or cap-accept) runs on NPU without
         selector sampling, so non-greedy requests are rejected at admission."""
+        if not (_is_npu and read_ragged_verify_mode() is not RaggedVerifyMode.STATIC):
+            return False
+        if not self._hosts_draft:
+            return not _npu_selector_sampling_available()
         return (
-            _is_npu
-            and read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
-            and (
-                not self._hosts_draft
-                or (
-                    self._verify_planner is not None
-                    and self.selector is not None
-                    and not self._selector_sampling_enabled
-                )
-            )
+            self._verify_planner is not None
+            and self.selector is not None
+            and not self._selector_sampling_enabled
         )
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
@@ -763,8 +777,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.selector = self.draft_model.candidate_selector
         # Before the scheduler sizes the KV pools, so they account for the hot head copy.
         self._bind_hot_vocab()
-        # Ascend keeps selector proposal aligned with its greedy-only verify path.
-        self._selector_sampling_enabled = not _is_npu
+        # Enable selector sampling on NPU when chain_speculative_sampling is available.
+        self._selector_sampling_enabled = (
+            not _is_npu or _npu_selector_sampling_available()
+        )
         self.lilicorr = self.draft_model.lilicorr
         # The sampled commit rides the selector's accept path.
         self._lilicorr_sampling_enabled = self.lilicorr is not None and (
@@ -2365,17 +2381,41 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
         bs, block = candidates.shape
-        gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
+        active_gamma = int(candidate_ids.shape[1])
+        active_block = active_gamma + 1
+        if active_block < block:
+            # Adaptive draft narrowing produced fewer drafts than self.block_size - 1.
+            # Slice to the active width so chain rejection sampling never inspects
+            # unproposed tail slots and samples the bonus from target_probs[:, active_gamma].
+            candidates = candidates[:, :active_block].contiguous()
+            next_token_logits = (
+                next_token_logits.view(bs, block, vocab)[:, :active_block, :]
+                .contiguous()
+                .reshape(bs * active_block, vocab)
+            )
+            block = active_block
+        gamma = block - 1
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
+        # Keep a flat [cap_rows, vocab] buffer so any (bs, gamma) view is contiguous.
+        needed_rows = bs * gamma
         buffer = self._draft_probs_buf
-        if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
-            cap = bs if buffer is None else max(bs, buffer.shape[0] * 2)
+        if (
+            buffer is None
+            or buffer.ndim != 2
+            or buffer.shape[0] < needed_rows
+            or buffer.shape[1] != vocab
+        ):
+            cap_rows = (
+                needed_rows
+                if buffer is None or buffer.ndim != 2
+                else max(needed_rows, buffer.shape[0] * 2)
+            )
             buffer = torch.zeros(
-                (cap, gamma, vocab), dtype=torch.float32, device=candidates.device
+                (cap_rows, vocab), dtype=torch.float32, device=candidates.device
             )
             self._draft_probs_buf = buffer
-        draft_probs = buffer[:bs]
+        draft_probs = buffer[:needed_rows].view(bs, gamma, vocab)
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
             num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
@@ -4218,8 +4258,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 and self._selector_sampling_enabled
             ):
                 self._selector_sample = (
-                    self._draft_sampler.candidate_out[:bs],
-                    self._draft_sampler.q_out[:bs],
+                    self._draft_sampler.candidate_out[:bs, : draft_block_size - 1],
+                    self._draft_sampler.q_out[:bs, : draft_block_size - 1],
                 )
             elif (
                 self.lilicorr is not None

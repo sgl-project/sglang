@@ -437,7 +437,13 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
         w_pp_no_draft = DFlashWorkerV2.__new__(DFlashWorkerV2)
         w_pp_no_draft._hosts_draft = False
 
-        with mock.patch("sglang.srt.speculative.dflash_worker_v2._is_npu", True):
+        with (
+            mock.patch("sglang.srt.speculative.dflash_worker_v2._is_npu", True),
+            mock.patch(
+                "sglang.srt.speculative.dflash_worker_v2._npu_selector_sampling_available",
+                return_value=False,
+            ),
+        ):
             for mode, expect_greedy_only in (
                 ("static", False),
                 ("compact", True),
@@ -471,6 +477,18 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
                             self.assertIn("greedy", err.lower())
                         else:
                             self.assertIsNone(err)
+
+        w_host._selector_sampling_enabled = True
+        with (
+            mock.patch("sglang.srt.speculative.dflash_worker_v2._is_npu", True),
+            mock.patch(
+                "sglang.srt.speculative.dflash_worker_v2._npu_selector_sampling_available",
+                return_value=True,
+            ),
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+        ):
+            self.assertFalse(w_host.requires_greedy_sampling)
+            self.assertFalse(w_pp_no_draft.requires_greedy_sampling)
 
     def test_draftless_pp_refresh_weight_copies_safe(self):
         from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
@@ -684,6 +702,93 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
 
         self.assertEqual(captured_kwargs["capture_bs"], [1, 2, 4, 8])
         self.assertEqual(len(captured_kwargs["capture_compact_tokens"]), 12)
+
+    @unittest.skipUnless(_IS_NPU, "Requires Ascend NPU")
+    def test_npu_selector_sampling_accept_adaptive_width_and_buffer_reuse(self):
+        """NPU selector sampling accepts mixed greedy + non-greedy batches across
+        both full block=16 and narrowed adaptive block=10 without tail-padding bias."""
+        from sglang.srt.layers import sampling_renorm
+        from sglang.srt.speculative.dflash_worker_v2 import (
+            DFlashWorkerV2,
+            _npu_selector_sampling_available,
+        )
+
+        if not _npu_selector_sampling_available():
+            self.skipTest("sgl_kernel_npu chain_speculative_sampling unavailable")
+
+        device = torch.device("npu")
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker._draft_probs_buf = None
+        worker._block_verification = False
+        worker._split_accept_group = None
+
+        vocab = 4096
+        block = 16
+        bs = 2
+        torch.manual_seed(7)
+
+        for active_gamma, cutoff_vals in ((9, [10, 8]), (15, [16, 12])):
+            logits = torch.randn((bs * block, vocab), dtype=torch.float32, device=device)
+            logits_3d = logits.view(bs, block, vocab)
+            greedy_targets = torch.randint(
+                0, vocab, (block,), dtype=torch.int64, device=device
+            )
+            for j in range(block):
+                logits_3d[0, j, greedy_targets[j]] = 25.0
+
+            cands = torch.zeros((bs, block), dtype=torch.int64, device=device)
+            cands[:, 0] = 1
+            cands[0, 1 : active_gamma + 1] = greedy_targets[:active_gamma]
+            top16 = logits_3d[1, :active_gamma].topk(16, dim=-1).indices
+            cands[1, 1 : active_gamma + 1] = top16[:, 0]
+
+            cand_ids = torch.zeros((bs, active_gamma, 16), dtype=torch.int64, device=device)
+            q_rows = torch.zeros((bs, active_gamma, 16), dtype=torch.float32, device=device)
+            cand_ids[0, :, 0] = cands[0, 1 : active_gamma + 1]
+            q_rows[0, :, 0] = 1.0
+            cand_ids[1] = top16
+            q_rows[1] = torch.softmax(
+                logits_3d[1, :active_gamma].gather(-1, top16), dim=-1
+            )
+
+            sinfo = SimpleNamespace(
+                temperatures=torch.tensor([[1.0], [0.8]], dtype=torch.float32, device=device),
+                top_ks=torch.tensor([1, 64], dtype=torch.int32, device=device),
+                top_ps=torch.tensor([1.0, 0.95], dtype=torch.float32, device=device),
+                min_ps=torch.zeros((bs,), dtype=torch.float32, device=device),
+                sampling_seeds=None,
+                request_filtered_rows=None,
+                facts=SimpleNamespace(
+                    need_top_k=True,
+                    need_top_p=True,
+                    need_min_p=False,
+                    truncates=True,
+                    all_greedy=False,
+                    seeded=False,
+                ),
+            )
+            dinput = SimpleNamespace(max_top_k=64, uniform_top_k_value=None)
+            cutoff = torch.tensor(cutoff_vals, dtype=torch.int32, device=device)
+
+            with mock.patch.object(
+                sampling_renorm, "renorm_deterministic", return_value=False
+            ):
+                num_corr, bonus, trim = worker._selector_sampling_accept(
+                    candidates=cands,
+                    next_token_logits=logits,
+                    candidate_ids=cand_ids,
+                    q_rows=q_rows,
+                    sampling_info=sinfo,
+                    draft_input=dinput,
+                    cutoff_verify_lens=cutoff,
+                )
+            torch.npu.synchronize()
+            self.assertEqual(int(num_corr[0].item()), active_gamma)
+            self.assertEqual(
+                int(bonus[0].item()), int(greedy_targets[active_gamma].item())
+            )
+            self.assertLessEqual(int(num_corr[1].item()), cutoff_vals[1] - 1)
+            self.assertEqual(float(worker._draft_probs_buf.abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":
