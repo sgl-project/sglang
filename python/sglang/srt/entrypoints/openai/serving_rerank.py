@@ -640,25 +640,24 @@ class OpenAIServingRerank(OpenAIServingBase):
         # Use output_top_logprobs[0] - the model's prediction for the first generated token
         top_logprobs = output_top_logprobs[0] if output_top_logprobs else []
 
-        # Find yes and no token probabilities
         # Format: list of tuples (logprob, token_id, token_text)
-        p_yes = 0.0
-        p_no = 0.0
-        found_yes = False
-        found_no = False
-
+        log_yes = log_no = -math.inf
         for item in top_logprobs:
             logprob, token_id = item[0], item[1]
             if token_id == self._yes_token_id:
-                p_yes = math.exp(logprob)
-                found_yes = True
+                log_yes = logprob
             elif token_id == self._no_token_id:
-                p_no = math.exp(logprob)
-                found_no = True
-            if found_yes and found_no:
+                log_no = logprob
+            if log_yes != -math.inf and log_no != -math.inf:
                 break
 
-        return _qwen3_rerank_score(p_yes, p_no)
+        # Both labels can underflow even when their relative probability is clear.
+        maximum = max(log_yes, log_no)
+        if maximum == -math.inf:
+            return 0.0
+        return _qwen3_rerank_score(
+            math.exp(log_yes - maximum), math.exp(log_no - maximum)
+        )
 
     def _build_rerank_response(
         self, ret: Union[List[Dict[str, Any]], List[float]], request: V1RerankReqInput

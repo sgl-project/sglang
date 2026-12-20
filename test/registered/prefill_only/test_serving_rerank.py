@@ -326,6 +326,22 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         self.assertEqual(res[0].index, 1)
         self.assertAlmostEqual(res[0].score, 0.9)
 
+    def test_vl_rerank_logprob_normalization(self):
+        yes, no = self.handler._yes_token_id, self.handler._no_token_id
+        for labels, expected in [
+            ([(-1000.0, yes), (-1001.0, no)], 0.7310585786300049),
+            ([(-1000.0, no), (-1000.0, yes)], 0.5),
+            ([(-1000.0, yes)], 1.0),
+            ([(-1000.0, no)], 0.0),
+            ([(-float("inf"), yes), (-float("inf"), no)], 0.0),
+            ([], 0.0),
+        ]:
+            with self.subTest(labels=labels):
+                ret = {"meta_info": {"output_top_logprobs": [labels]}}
+                self.assertAlmostEqual(
+                    self.handler._extract_score_from_logprobs(ret), expected
+                )
+
     def test_handle_vl_reranker_request(self):
         """Test the Qwen3-VL reranker path with mocked logprobs."""
         import math
