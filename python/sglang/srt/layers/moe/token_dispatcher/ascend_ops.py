@@ -443,7 +443,15 @@ class AscendOpsDispatcher(BaseDispatcher):
         padded_bs: int,
     ):
         """Copy a possibly shorter batch into reusable padded buffers."""
-        key = (padded_bs, hidden_states.shape[1], topk_ids.shape[1])
+        key = (
+            padded_bs,
+            hidden_states.shape[1],
+            topk_ids.shape[1],
+            hidden_states.dtype,
+            topk_ids.dtype,
+            topk_weights.dtype,
+            hidden_states.device,
+        )
         bufs = self._pad_buffers.get(key)
         if bufs is None:
             bufs = (
@@ -451,28 +459,20 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids.new_zeros((padded_bs, topk_ids.shape[1])),
                 topk_weights.new_zeros((padded_bs, topk_weights.shape[1])),
                 torch.zeros(padded_bs, dtype=torch.bool, device=hidden_states.device),
-                0,
             )
-        padded_x, padded_ids, padded_weights, mask, filled = bufs
+            self._pad_buffers[key] = bufs
+        padded_x, padded_ids, padded_weights, mask = bufs
 
         padded_x[:num_tokens] = hidden_states
         padded_ids[:num_tokens] = topk_ids
         padded_weights[:num_tokens] = topk_weights
-
         mask[:num_tokens] = True
-        if filled > num_tokens:
-            padded_x[num_tokens:filled] = 0
-            padded_ids[num_tokens:filled] = 0
-            padded_weights[num_tokens:filled] = 0
-            mask[num_tokens:filled] = False
+        if num_tokens < padded_bs:
+            padded_x[num_tokens:].zero_()
+            padded_ids[num_tokens:].zero_()
+            padded_weights[num_tokens:].zero_()
+            mask[num_tokens:].fill_(False)
 
-        self._pad_buffers[key] = (
-            padded_x,
-            padded_ids,
-            padded_weights,
-            mask,
-            num_tokens,
-        )
         return padded_x, padded_ids, padded_weights, mask
 
     def _combine_mc2(
