@@ -71,9 +71,9 @@ def prepare(model):
     fly_qknr_fn = None
     if fly_qknr:
         from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        _qknr_mod = _require_amd_op("attention.minimax_m31.fp8.norm_rope_insert_d128_rot64")
-        fly_qknr_fn = _qknr_mod.qkv_norm_rope_insert.host.qkv_norm_rope_inplace
-        _qknr_mod.qkv_norm_rope_insert.host.warmup_qkv_norm_rope_inplace(
+        _qknr_host = _require_amd_op("attention.minimax_m31.fp8.norm_rope_insert_d128_rot64.qkv_host")
+        fly_qknr_fn = _qknr_host.qkv_norm_rope_inplace
+        _qknr_host.warmup_qkv_norm_rope_inplace(
             16, 1, layers[0].self_attn.q_norm.weight.device
         )
     for layer in layers:
