@@ -1,10 +1,11 @@
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
@@ -24,13 +25,16 @@ class TestSamplingMaskValidation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         self.manager = TokenizerManager.__new__(TokenizerManager)
+        self.manager.mm_processor = None
         self.manager.is_single_token_read = False
+        self.manager.decision_packing_error = None
         self.manager.max_req_len = 128
         self.manager.max_req_input_len = 122
         self.manager.num_reserved_tokens = 0
         self.manager.allow_auto_truncate = False
         self.manager.validate_total_tokens = False
         self.manager.is_generation = True
+        self.manager.disaggregation_mode = DisaggregationMode.NULL
         self.manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None
         )
@@ -78,6 +82,102 @@ class TestSamplingMaskValidation(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, "top_logprobs"):
                         self.manager._validate_one_request(req, req.input_ids)
 
+    def test_packed_decision_layout_rejects_misaligned_reads_before_scheduling(self):
+        self.manager.model_config.hf_config = SimpleNamespace(
+            mask_token_id=100, state_end_token_id=101
+        )
+        self.manager.model_config.nemotron_decision_config = {"max_questions": 2}
+        self.manager.model_config.vocab_size = 128
+        self.manager.model_config.token_id_vocab_size = 128
+        self.manager.max_req_input_len = 128
+        self.manager.single_read_max_input_tokens = 128
+        ids = [1, 101, 3, 100, 4, 100]
+
+        def request(**updates):
+            values = dict(
+                input_ids=ids,
+                decision_layout=[2, 2, 2],
+                token_indices_to_pool=[3, 5],
+                token_ids_logprob=[10, 11],
+                return_logprob=True,
+                logprob_start_len=0,
+                sampling_params={"max_new_tokens": 0},
+            )
+            values.update(updates)
+            return GenerateReqInput(**values)
+
+        with self.assertRaisesRegex(ValueError, "requires Nemotron"):
+            self.manager._validate_one_request(request(), ids)
+        self.manager.is_single_token_read = True
+        self.manager.decision_packing_error = "Packed decision reads require CUDA"
+        with self.assertRaisesRegex(
+            ValueError, "packed decision_layout: Packed decision reads require CUDA"
+        ):
+            self.manager._validate_one_request(request(), ids)
+        self.manager.decision_packing_error = None
+        self.manager._validate_one_request(request(), ids)
+        for updates, error in (
+            (
+                {"input_ids": None, "input_embeds": [[0.1, 0.2]] * len(ids)},
+                "requires input token IDs",
+            ),
+            ({"decision_layout": [2, 2, 1]}, "decision_layout"),
+            ({"decision_layout": [True, 2, 3]}, "decision_layout"),
+            ({"decision_layout": [1, 1, 2, 2]}, "decision_layout"),
+            ({"decision_layout": [2, 1, 3]}, "mask token"),
+            ({"input_ids": [1, 2, 3, 100, 4, 100]}, "state-end token"),
+            ({"input_ids": [101, 2, 3, 100, 4, 100]}, "state-end token"),
+            ({"input_ids": [101, 101, 3, 100, 4, 100]}, "state-end token"),
+            ({"token_indices_to_pool": [5]}, "packed Decision reads"),
+            ({"session_id": "session"}, "packed Decision reads"),
+        ):
+            with (
+                self.subTest(updates=updates),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                req = request(**updates)
+                self.manager._validate_one_request(req, req.input_ids)
+        batch = GenerateReqInput(
+            input_ids=[ids, ids],
+            decision_layout=[[2, 2, 1], None],
+            token_indices_to_pool=[[3, 5], None],
+            token_ids_logprob=[[10, 11], None],
+            logprob_start_len=[0, None],
+            return_logprob=[True, False],
+            sampling_params={"max_new_tokens": 0},
+        )
+        batch.normalize_batch_and_arguments()
+        with self.assertRaisesRegex(ValueError, "decision_layout"):
+            self.manager._validate_one_request(batch[0], ids)
+        self.manager._validate_one_request(batch[1], ids)
+
+    def test_packed_layouts_stay_with_their_inputs_during_normalization(self):
+        ids = [1, 101, 3, 100]
+        valid = GenerateReqInput(
+            input_ids=[ids, ids],
+            decision_layout=[[2, 2], None],
+            sampling_params={"max_new_tokens": 0},
+        )
+        valid.normalize_batch_and_arguments()
+        self.assertEqual(valid[0].decision_layout, [2, 2])
+        self.assertIsNone(valid[1].decision_layout)
+        for layout in ([[2, 2]], [2, None]):
+            with (
+                self.subTest(layout=layout),
+                self.assertRaisesRegex(ValueError, "one layout per input"),
+            ):
+                GenerateReqInput(
+                    input_ids=[ids, ids],
+                    decision_layout=layout,
+                    sampling_params={"max_new_tokens": 0},
+                ).normalize_batch_and_arguments()
+        with self.assertRaisesRegex(ValueError, "parallel sampling"):
+            GenerateReqInput(
+                input_ids=ids,
+                decision_layout=[2, 2],
+                sampling_params={"n": 2},
+            ).normalize_batch_and_arguments()
+
     def test_token_indices_to_pool_must_be_prompt_positions(self):
         prompt_only = {"max_new_tokens": 0}
         for indices, sampling_params, accepted in (
@@ -91,12 +191,89 @@ class TestSamplingMaskValidation(CustomTestCase):
                     input_ids=[1, 2, 3],
                     sampling_params=sampling_params,
                     token_indices_to_pool=indices,
+                    return_logprob=True,
+                    logprob_start_len=0,
                 )
                 if accepted:
                     self.manager._validate_one_request(req, req.input_ids)
                 else:
                     with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
                         self.manager._validate_one_request(req, req.input_ids)
+
+    def _positions_read(self, indices, return_logprob=True, logprob_start_len=0):
+        req = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"max_new_tokens": 0},
+            token_indices_to_pool=indices,
+            return_logprob=return_logprob,
+            logprob_start_len=logprob_start_len,
+        )
+        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_token_indices_to_pool_on_a_generation_model_requires_return_logprob(self):
+        """The positions are read as next-token logprobs: without them no row returns."""
+        self._positions_read([1, 2])
+        with self.assertRaisesRegex(ValueError, "requires return_logprob"):
+            self._positions_read([1, 2], return_logprob=False)
+
+    def test_position_reads_require_local_logits_and_result_processing(self):
+        with get_parallel().override(tp_size=2, attn_dp_size=2, moe_tp_size=2):
+            with get_parallel().override(enable_dp_lm_head=False):
+                with self.assertRaisesRegex(ValueError, "independent LM head"):
+                    self._positions_read([1])
+            with get_parallel().override(enable_dp_lm_head=True, lm_head_vp_size=0):
+                self._positions_read([1])
+            with get_parallel().override(enable_dp_lm_head=True, lm_head_vp_size=2):
+                with self.assertRaisesRegex(ValueError, "independent LM head"):
+                    self._positions_read([1])
+        with get_parallel().override(pp_size=2):
+            with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+                self._positions_read([1])
+        self.manager.disaggregation_mode = DisaggregationMode.PREFILL
+        with self.assertRaisesRegex(ValueError, "disaggregated"):
+            self._positions_read([1])
+
+    def test_token_indices_to_pool_starts_at_or_after_logprob_start_len(self):
+        """A position before logprob_start_len has no row and may be in a cached prefix."""
+        for indices, logprob_start_len, accepted in (
+            ([1, 2], 0, True),
+            ([1, 2], 1, True),
+            ([1, 2], 2, False),
+            ([2, 1], 2, False),
+            ([1, 2], -1, False),  # the default: the rows start after the prompt
+            ([1, 2], None, False),
+        ):
+            with self.subTest(indices=indices, logprob_start_len=logprob_start_len):
+                if accepted:
+                    self._positions_read(indices, logprob_start_len=logprob_start_len)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "requires logprob_start_len"
+                    ):
+                        self._positions_read(
+                            indices, logprob_start_len=logprob_start_len
+                        )
+
+    def test_token_indices_to_pool_on_a_generation_model_is_in_ascending_order(self):
+        """A prompt split into prefill chunks returns its rows chunk by chunk."""
+        self._positions_read([1, 1, 2])
+        with self.assertRaisesRegex(ValueError, "ascending order"):
+            self._positions_read([2, 1])
+
+    def test_token_indices_to_pool_rules_are_for_generate_on_a_generation_model(self):
+        """Pooling hidden states (embedding or non-generation) skips logprob rules."""
+        self.manager.is_generation = False
+        requests = [
+            request_type(
+                input_ids=[1, 2, 3],
+                sampling_params={"max_new_tokens": 0},
+                token_indices_to_pool=[2, 1],
+            )
+            for request_type in (EmbeddingReqInput, GenerateReqInput)
+        ]
+        for req in requests:
+            with self.subTest(request=type(req).__name__):
+                self.manager._validate_token_indices_to_pool(req, req.input_ids)
 
     def test_logprob_start_len_must_be_at_least_minus_one(self):
         for logprob_start_len, return_logprob, accepted in (

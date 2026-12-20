@@ -55,6 +55,10 @@ class TestCanaryHeadroom(CustomTestCase):
             gpu_id=0,
             pre_model_load_memory=32,
             mem_fraction_static=0.875,
+            # 2 GiB measured plus the 2 GiB fixed margin: the 4 GiB these tests assume.
+            post_capture_transient_bytes=2 * _GIB,
+            post_capture_unreplayable_shapes=[],
+            model=SimpleNamespace(modules=lambda: ()),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),

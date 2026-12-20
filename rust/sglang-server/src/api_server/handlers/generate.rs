@@ -14,9 +14,7 @@ use crate::multi_modality::worker::MediaError;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission};
 use crate::utils::error::Error;
 
-use super::handle::{
-    CoreHandle, ExpectedResponse, LastOutput, RuntimeCall, translate_runtime_error,
-};
+use super::handle::{CoreHandle, ExpectedResponse, LastOutput, RuntimeCall};
 use crate::api_server::core::{
     BodySnapshot, CoreError, CoreEvent, InFlight, LoggedHeaders, OpenAiRequest, RawBody,
     ReceivedAs, RequestMetrics, RequestRecord, prefetch,
@@ -48,7 +46,8 @@ impl CoreHandle {
     /// A native `/generate` body as the request log and the crash dump see
     /// it, captured before the adapter merges launch-time defaults into it;
     /// `None` when neither is on.
-    /// `raw` is the body as received, for a body that came over HTTP.
+    /// `raw` is the body as received, for a body that came over HTTP; without
+    /// it the crash dump serializes `body`.
     pub(crate) fn snapshot_body(
         &self,
         body: &serde_json::Value,
@@ -365,7 +364,7 @@ impl CoreHandle {
     /// its `return_hidden_states` against the server's mode,
     /// a `"last"` without a bootstrap host on a prefill server, then the launch's
     /// [`crate::GenerateValidator`]; the first refusal is the error.
-    fn validate(&self, requests: &[GenerateRequest]) -> Result<(), CoreError> {
+    pub(super) fn validate(&self, requests: &[GenerateRequest]) -> Result<(), CoreError> {
         requests.iter().try_for_each(|request| {
             self.check_routed_dp_rank(request.routed_dp_rank)
                 .inspect_err(|error| {
@@ -433,7 +432,10 @@ impl CoreHandle {
         Ok(())
     }
 
-    async fn prepare_generations(&self, requests: &mut [GenerateRequest]) -> Result<(), CoreError> {
+    pub(super) async fn prepare_generations(
+        &self,
+        requests: &mut [GenerateRequest],
+    ) -> Result<(), CoreError> {
         // This worker has no local MM pool: the router's encoder owns the media.
         // Reject raw media before fetching any URL or admitting the request.
         if self.inner.metadata.external_encoder_handoff {
@@ -449,9 +451,9 @@ impl CoreHandle {
         // no deadline: the pool starts during launch, and runtime shutdown
         // cancels a waiting handler with the api runtime.
         let processor = if self.inner.multimodal {
-            Some(self.inner.mm_processor.wait().await)
+            Some(self.wait_mm_processor().await)
         } else {
-            self.inner.mm_processor.get()
+            self.mm_processor()
         };
         prefetch::prefetch_all(
             requests,
@@ -534,6 +536,7 @@ impl CoreCall {
             .expect("new response channel has room for its terminal error");
         Self::new(
             RuntimeCall {
+                mm_queue_full_shed: false,
                 rid,
                 response_rx,
                 abort_tx,
@@ -543,6 +546,7 @@ impl CoreCall {
                 generation: None,
                 last_output: LastOutput::default(),
                 abort_deadline: None,
+                request_end: None,
             },
             None,
             None,
@@ -610,6 +614,7 @@ impl CoreCall {
         assert!(admission.try_accept(), "test calls start already admitted");
         Self::new(
             RuntimeCall {
+                mm_queue_full_shed: false,
                 rid,
                 response_rx,
                 abort_tx,
@@ -619,6 +624,7 @@ impl CoreCall {
                 generation: None,
                 last_output: LastOutput::default(),
                 abort_deadline: None,
+                request_end: None,
             },
             None,
             None,
@@ -630,7 +636,7 @@ impl CoreCall {
     }
 
     fn generation_event(&self, item: ResponseItem) -> CoreEvent {
-        let mut event = generation_event(item);
+        let mut event = generation_event(item, &self.runtime);
         let output = match &mut event {
             CoreEvent::Delta(output) | CoreEvent::Finished(output) => Some(output),
             // A status abort's output ends a native stream as a normal frame.
@@ -674,7 +680,7 @@ pub(crate) async fn recv_indexed(
     (index, call, items)
 }
 
-fn generation_event(item: ResponseItem) -> CoreEvent {
+fn generation_event(item: ResponseItem, runtime: &RuntimeCall) -> CoreEvent {
     match item {
         ResponseItem::Frame(output) => CoreEvent::Delta(output.into()),
         ResponseItem::Done(output) => {
@@ -692,12 +698,13 @@ fn generation_event(item: ResponseItem) -> CoreEvent {
                 CoreEvent::Finished(output.into())
             }
         }
-        ResponseItem::Error(error) => CoreEvent::Failed(translate_runtime_error(error)),
-        ResponseItem::Control(_) | ResponseItem::Data(_) | ResponseItem::TokenIds(_) => {
-            CoreEvent::Failed(CoreError::InvalidResponse(
-                "unexpected non-generation response".into(),
-            ))
-        }
+        ResponseItem::Error(error) => CoreEvent::Failed(runtime.translate_error(error)),
+        ResponseItem::Control(_)
+        | ResponseItem::Data(_)
+        | ResponseItem::TokenIds(_)
+        | ResponseItem::Processed { .. } => CoreEvent::Failed(CoreError::InvalidResponse(
+            "unexpected non-generation response".into(),
+        )),
     }
 }
 
@@ -997,6 +1004,48 @@ mod tests {
     use crate::tokenizer_manager::wiring::TmEvent;
     use bytes::Bytes;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn only_full_mm_queues_opt_into_shedding() {
+        use crate::utils::error::QueueStage::{Mm, Scheduler, Tokenizer};
+        for (enabled, stage, expected) in [
+            (false, Mm, 503),
+            (true, Mm, 429),
+            (true, Tokenizer, 503),
+            (true, Scheduler, 503),
+        ] {
+            let mut harness = Harness::unbounded(8);
+            Arc::get_mut(&mut harness.handle.inner)
+                .unwrap()
+                .metadata
+                .mm_queue_full_shed = enabled;
+            let mut call = harness
+                .handle
+                .generate(public_request("full"), ReceivedAs::without_headers())
+                .await
+                .unwrap();
+            let request = accept_intake(harness.intake_rx.recv().unwrap());
+            request
+                .sink
+                .try_send(ResponseItem::Error(Error::QueueFull(stage)))
+                .unwrap();
+            let Some(CoreEvent::Failed(error)) = call.recv().await else {
+                panic!("expected a terminal queue refusal");
+            };
+            assert_eq!(
+                error.http_status().as_u16(),
+                expected,
+                "{stage:?}, shed={enabled}"
+            );
+            assert_eq!(error.kind(), CoreErrorKind::ResourceExhausted);
+            let message = if expected == 429 {
+                "mm queue full"
+            } else {
+                "to_scheduler channel full"
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
 
     #[tokio::test]
     async fn external_encoder_rejects_raw_media_before_prefetch() {
@@ -1508,6 +1557,42 @@ mod tests {
             assert!(!harness.handle.abort(None, CancelledError));
             assert!(harness.abort_rx.try_recv().is_err());
         }
+    }
+
+    /// A multimodal processing counts as accepted and not pushed while its
+    /// media is fetched and processed, as a `/generate` does, so the backlog
+    /// the overload guard and `/v1/loads` read includes it; a processing that
+    /// ends (here, cancelled mid-fetch) takes its count back.
+    #[tokio::test]
+    async fn a_multimodal_processing_counts_as_accepted_until_it_ends() {
+        let mut harness = Harness::unbounded(8);
+        Arc::get_mut(&mut harness.handle.inner)
+            .unwrap()
+            .metadata
+            .media_policy
+            .domains = vec!["127.0.0.1".into()];
+        harness
+            .handle
+            .set_pushed_counters(Arc::new(PushedCounters::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut request = public_request("p");
+        request.input_ids = Some(vec![7; 5]);
+        request.mm = Some(Box::new(MmData {
+            image_data: vec![MmItem::Source(format!("http://{addr}/blocked.png"))],
+            ..Default::default()
+        }));
+        let mut processing = Box::pin(harness.handle.process_multimodal(request));
+        assert!(futures::poll!(processing.as_mut()).is_pending());
+        let (media, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(harness.handle.pushed(), (1, 5), "accepted with its ids");
+        drop(processing);
+        drop(media);
+        assert_eq!(harness.handle.pushed(), (0, 0));
+        assert!(harness.intake_rx.try_recv().is_err());
     }
 
     #[tokio::test]
