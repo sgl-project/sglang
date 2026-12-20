@@ -502,6 +502,62 @@ class TestQwenTokenizedMedia(CustomTestCase):
             ],
         )
 
+    def test_image_artifacts_without_a_cache_match_the_full_processor_call(self):
+        """Every model type that does not opt out composes image requests from
+        artifacts without a cache, never through the whole-prompt call, and equals
+        its output."""
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
+        images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
+        for model_type, architecture in (
+            ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_vl_moe", "Qwen3VLMoeForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+            ("qwen4_exp", "Qwen4ExpForConditionalGeneration"),
+            ("intern_s2_preview", "InternS2PreviewForConditionalGeneration"),
+            ("interns2_mobius", "InternS2MobiusForConditionalGeneration"),
+            ("cosmos3_omni", "Cosmos3ForConditionalGeneration"),
+        ):
+            with self.subTest(model_type=model_type):
+                config = _qwen3_vl_config()
+                config.model_type = model_type
+                config.architectures = [architecture]
+                config.to_dict = functools.partial(dict, model_type=model_type)
+                processor = QwenVLImageProcessor(
+                    config, server_args, hf_processor, None
+                )
+                self.addCleanup(processor.shutdown)
+                request = GenerateReqInput(text=prompt, image_data=images)
+
+                with patch.object(
+                    processor,
+                    "_process_mm_data_uncached",
+                    side_effect=AssertionError("took the whole-prompt path"),
+                ):
+                    composed = asyncio.run(
+                        processor.process_mm_data_async(
+                            image_data=images, input_text=prompt, request_obj=request
+                        )
+                    )
+                full = asyncio.run(
+                    processor._process_mm_data_uncached(images, prompt, request)
+                )
+
+                self.assert_same_output(composed, full)
+
     def test_served_pixels_travel_in_the_model_dtype_as_legacy(self):
         """Built by the server's factory, the token-space route hands the scheduler
         pixel values in the model dtype, with the legacy route's bytes."""
@@ -642,9 +698,18 @@ class TestQwenTokenizedMedia(CustomTestCase):
         proc = QwenVLImageProcessor(cfg, sa, b, None)
         self.addCleanup(lambda: (proc.shutdown(), reset_context()))
         img = [Image.new("RGB", (64, 64))]
-        r = asyncio.run(proc.process_mm_data_async(img, ids, GenerateReqInput()))
-        got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
-        self.assertEqual(got, ([ids], ids[:3], False, 3))
+        # Composed from artifacts by default, without the processor call; the
+        # whole-prompt call is the fallback. Both keep the request's token ids.
+        for process, calls in (
+            (proc.process_mm_data_async, []),
+            (proc._process_mm_data_uncached, [ids]),
+        ):
+            with self.subTest(path=process.__name__):
+                seen.clear()
+                r = asyncio.run(process(img, ids, GenerateReqInput()))
+                offset = r.mm_items[0].offsets[0][0]
+                got = (seen, r.input_ids[:3], EOS in r.input_ids, offset)
+                self.assertEqual(got, (calls, ids[:3], False, 3))
 
     def test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop(self):
         hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor

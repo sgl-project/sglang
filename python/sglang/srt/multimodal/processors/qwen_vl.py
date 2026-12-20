@@ -262,9 +262,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         self.model_type = hf_config.model_type
-        self.uses_media_artifacts_without_cache = self.model_type in (
-            "qwen3_vl",
-            "qwen3_vl_moe",
+        self.uses_media_artifacts_without_cache = self.model_type not in (
+            "qwen2_vl",
+            "qwen2_5_vl",
+            "qwen3_omni_moe",
         )
         if self.model_type in (
             "qwen2_vl",
