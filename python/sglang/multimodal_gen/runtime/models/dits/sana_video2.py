@@ -12,6 +12,10 @@ from torch.nn import functional as F
 
 from sglang.kernels.ops.diffusion import (
     SANA_VIDEO2_SOFTMAX_ATTENTION,
+    BitExactFusionGate,
+    fused_silu_mul_bitexact,
+    rmsnorm_cast_after_weight_bitexact,
+    tensors_equal,
     try_sana_video2_softmax_attention,
 )
 from sglang.multimodal_gen.configs.models.dits.sana_video2 import SanaVideo2Config
@@ -38,6 +42,14 @@ from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
     _RMSNorm,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+_SANA_VIDEO2_RMSNORM = BitExactFusionGate(
+    "SANA-Video 2.0 fused RMSNorm", per_signature=True
+)
+_SWIGLU_FUSION = BitExactFusionGate("SANA-Video 2.0 fused SiLU-mul", per_signature=True)
 
 
 def _apply_rope(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
@@ -64,6 +76,35 @@ class ChannelRMSNorm(_RMSNorm):
         return (self.weight[None, None, :, None] * normalized).type_as(x)
 
 
+class _VideoRMSNorm(_RMSNorm):
+    """Width-2560 RMSNorm with a one-pass ordered Triton fast path."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.dtype is torch.bfloat16
+            and x.ndim == 3
+            and x.shape[-1] == 2560
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+            and self.weight.dtype in (torch.bfloat16, torch.float32)
+            and self.weight.device == x.device
+            and x.numel() >= 16 * 2560
+            and x.numel() < 2**29
+            and self.eps in (1e-5, 1e-6)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            return _SANA_VIDEO2_RMSNORM.run(
+                lambda: rmsnorm_cast_after_weight_bitexact(x, self.weight, self.eps),
+                lambda: _RMSNorm.forward(self, x),
+                sig=(x.device, x.shape, x.stride(), self.weight.dtype, self.eps),
+                equal=tensors_equal,
+                logger=logger,
+            )
+        return _RMSNorm.forward(self, x)
+
+
 class GatedLinearAttention(nn.Module):
     def __init__(self, dim, head_dim, qk_norm=True, fp32_attention=True):
         super().__init__()
@@ -72,8 +113,8 @@ class GatedLinearAttention(nn.Module):
         self.fp32_attention = fp32_attention
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim)
-        self.q_norm = _RMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
-        self.k_norm = _RMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
+        self.q_norm = _VideoRMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
+        self.k_norm = _VideoRMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
         self.beta_proj = nn.Linear(dim, self.heads)
         self.output_gate = nn.Linear(dim, dim)
         self.o_norm = ChannelRMSNorm(head_dim, eps=1e-5)
@@ -124,8 +165,8 @@ class GatedSoftmaxAttention(nn.Module):
         self.fp32_attention = fp32_attention
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim)
-        self.q_norm = _RMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
-        self.k_norm = _RMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
+        self.q_norm = _VideoRMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
+        self.k_norm = _VideoRMSNorm(dim, eps=1e-5) if qk_norm else nn.Identity()
         self.output_gate = nn.Linear(dim, dim)
         SANA_VIDEO2_SOFTMAX_ATTENTION.mark(self)
 
@@ -169,8 +210,8 @@ class CrossAttention(nn.Module):
         self.q_linear = nn.Linear(dim, dim)
         self.kv_linear = nn.Linear(dim, 2 * dim)
         self.proj = nn.Linear(dim, dim)
-        self.q_norm = _RMSNorm(dim, eps=1e-6) if qk_norm else nn.Identity()
-        self.k_norm = _RMSNorm(dim, eps=1e-6) if qk_norm else nn.Identity()
+        self.q_norm = _VideoRMSNorm(dim, eps=1e-6) if qk_norm else nn.Identity()
+        self.k_norm = _VideoRMSNorm(dim, eps=1e-6) if qk_norm else nn.Identity()
 
     def forward(self, x, y, mask=None):
         batch, tokens, channels = x.shape
@@ -197,7 +238,26 @@ class SwiGLU(nn.Module):
         self.down_proj = nn.Linear(hidden_dim, dim)
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if (
+            gate.is_cuda
+            and gate.dtype is torch.bfloat16
+            and gate.is_contiguous()
+            and up.is_contiguous()
+            and up.shape == gate.shape
+            and gate.numel() > 0
+        ):
+            hidden = _SWIGLU_FUSION.run(
+                lambda: fused_silu_mul_bitexact(gate, up),
+                lambda: F.silu(gate) * up,
+                sig=(gate.device, gate.shape),
+                equal=tensors_equal,
+                logger=logger,
+            )
+        else:
+            hidden = F.silu(gate) * up
+        return self.down_proj(hidden)
 
 
 class SanaVideo2Block(nn.Module):
@@ -305,7 +365,7 @@ class SanaVideo2Transformer3DModel(BaseDiT):
             c.caption_channels, c.hidden_size, c.model_max_length
         )
         if c.y_norm:
-            self.attention_y_norm = _RMSNorm(
+            self.attention_y_norm = _VideoRMSNorm(
                 c.hidden_size, c.y_norm_scale_factor, c.norm_eps
             )
         self.rope_linear = SanaVideo2RotaryPosEmbed(c.linear_head_dim, c.patch_size)

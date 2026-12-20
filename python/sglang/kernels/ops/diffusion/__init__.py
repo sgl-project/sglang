@@ -125,6 +125,7 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_cast_before_weight_scale_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_modulate_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_rope_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "rmsnorm_cast_after_weight_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
@@ -390,6 +391,7 @@ _register("fused_gelu_tanh_cat", KernelBackend.JIT, spec.CUDA_ONLY, op="gelu_tan
 for _symbol in (
     "apply_rms_weight_bf16",
     "head_rmsnorm_fp32_bitexact",
+    "rmsnorm_cast_after_weight_bitexact",
     "rmsnorm_indexed_scale_bitexact",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
