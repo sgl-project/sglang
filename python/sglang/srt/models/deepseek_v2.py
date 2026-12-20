@@ -383,6 +383,7 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
+        self._fused_clamp_bpreshuffle_gfx942 = False
         self._enable_silu_fp8_down_fusion = enable_silu_fp8_down_fusion
 
     @cached_property
@@ -556,7 +557,9 @@ class DeepseekV2MLP(nn.Module):
                 from aiter import dtypes
 
                 _emit_bpre = emit_transposed_bpreshuffle_scale(
-                    gate_up.shape[0], on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95
+                    gate_up.shape[0],
+                    on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
+                    bpreshuffled_gfx942=self._fused_clamp_bpreshuffle_gfx942,
                 )
                 x_fp8, x_scale = fused_clamp_act_mul(
                     gate_up,

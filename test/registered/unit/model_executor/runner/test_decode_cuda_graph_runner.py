@@ -31,11 +31,13 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner_backend import capture_profile as profile_mod
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -496,6 +498,143 @@ class TestMetadataGluePrecapture(CustomTestCase):
         )
         runner._glue_draft_inputs.assert_called_once_with(fb_view, 4)
         self.assertEqual(runner.device_module.synchronize.call_count, 2)
+
+
+class TestCapturePadsRows(CustomTestCase):
+    """A graph captured without the padded-row count routes every row, so the
+    predicate must hold for each bucket the replay rounding can pad."""
+
+    @staticmethod
+    def _runner(capture_bs, **layout):
+        runner = SimpleNamespace(
+            capture_bs=capture_bs,
+            ragged_verify_mode=False,
+            require_mlp_sync=False,
+            enable_two_batch_overlap=False,
+        )
+        for name, value in layout.items():
+            setattr(runner, name, value)
+        runner._capture_pads_rows = DecodeCudaGraphRunner._capture_pads_rows.__get__(
+            runner
+        )
+        return runner
+
+    @classmethod
+    def _pads(cls, capture_bs, bs, *, gfx942=True, moe_shard=False, **layout):
+        # Deliberate single-accessor stub: the MoE layout accessor is pinned so
+        # that only the predicate is under test.
+        with (
+            override_platform(is_gfx942=gfx942),
+            mock.patch.object(
+                mod, "is_moe_input_scattered_across_dp_ranks", return_value=moe_shard
+            ),
+        ):
+            return cls._runner(capture_bs, **layout)._capture_pads_rows(bs)
+
+    @classmethod
+    def _captured_count(cls, capture_bs, bs, *, expert_parallel=True, gfx942=True):
+        """What the graph of bucket ``bs`` is captured with: "count" or None."""
+        count_buffer = torch.zeros(1, dtype=torch.int32)
+        # Deliberate single-accessor stubs, as in _pads; enable_num_token_non_padded
+        # stands for "expert parallelism (or another consumer of the count) is on".
+        with (
+            override_platform(is_gfx942=gfx942),
+            mock.patch.object(
+                mod, "is_moe_input_scattered_across_dp_ranks", return_value=False
+            ),
+            mock.patch.object(
+                mod, "enable_num_token_non_padded", return_value=expert_parallel
+            ),
+        ):
+            captured = DecodeCudaGraphRunner._capture_num_token_non_padded(
+                cls._runner(capture_bs), bs=bs, count_buffer=count_buffer
+            )
+        return "count" if captured is count_buffer else captured
+
+    def test_agrees_with_replay_bucket_rounding(self):
+        for capture_bs in ([1, 2, 3, 4, 6, 8, 12], [2, 4], [1], [3]):
+            for bs in capture_bs:
+                padded_replay = any(
+                    DecodeCudaGraphRunner._pad_to_bucket(raw_bs, capture_bs) == bs
+                    for raw_bs in range(1, bs)
+                )
+                self.assertEqual(
+                    self._pads(capture_bs, bs), padded_replay, f"{capture_bs=} {bs=}"
+                )
+
+    def test_layouts_sized_per_step_keep_the_count(self):
+        for layout in (
+            "ragged_verify_mode",
+            "require_mlp_sync",
+            "enable_two_batch_overlap",
+        ):
+            self.assertTrue(self._pads([1, 2], 2, **{layout: True}), layout)
+        self.assertTrue(self._pads([1, 2], 2, moe_shard=True))
+
+    def test_other_targets_keep_the_count_for_every_bucket(self):
+        for capture_bs in ([1, 2, 3, 4, 6, 8, 12], [2, 4], [1]):
+            for bs in capture_bs:
+                self.assertTrue(
+                    self._pads(capture_bs, bs, gfx942=False), f"{capture_bs=} {bs=}"
+                )
+
+    def test_capture_hands_the_count_only_to_buckets_a_replay_can_pad(self):
+        capture_bs = [1, 2, 4]  # 4 is padded by a replay of 3 rows; 1 and 2 never are
+        self.assertEqual(self._captured_count(capture_bs, 4), "count")
+        for bs in (1, 2):
+            self.assertIsNone(self._captured_count(capture_bs, bs), f"{bs=}")
+        for bs in capture_bs:
+            # No consumer of the count: no graph gets it, padded bucket or not.
+            for gfx942 in (True, False):
+                self.assertIsNone(
+                    self._captured_count(
+                        capture_bs, bs, expert_parallel=False, gfx942=gfx942
+                    ),
+                    f"{bs=} {gfx942=}",
+                )
+            # Off gfx942 every bucket keeps it, as before this predicate existed.
+            self.assertEqual(
+                self._captured_count(capture_bs, bs, gfx942=False), "count", f"{bs=}"
+            )
+
+    @classmethod
+    def _prepared_count(cls, capture_bs, bs):
+        """What ``capture_prepare`` puts on the batch of bucket ``bs``."""
+        count_buffer = torch.zeros(1, dtype=torch.int32)
+        # Deliberate stand-in: the fields capture_prepare only forwards are mocks;
+        # the ones the count depends on, and the method deciding it, are real.
+        runner = mock.MagicMock(
+            **vars(cls._runner(capture_bs)),
+            require_mlp_tp_gather=False,
+            captured_req_width=6,
+            pp_size=1,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+        )
+        runner.buffers.num_token_non_padded = count_buffer
+        runner.buffers.ngram_embedding_info = None
+        runner.model_runner.attn_tp_sequence_sharded.return_value = False
+        runner.model_runner.lora_manager = None
+        runner.model_runner.hisparse_coordinator = None
+        runner._global_num_tokens_for_graph.return_value = None
+        runner.get_spec_info.return_value = None
+        runner._capture_num_token_non_padded = (
+            DecodeCudaGraphRunner._capture_num_token_non_padded.__get__(runner)
+        )
+        with (
+            override_platform(is_gfx942=True),
+            mock.patch.object(
+                mod, "is_moe_input_scattered_across_dp_ranks", return_value=False
+            ),
+            mock.patch.object(mod, "enable_num_token_non_padded", return_value=True),
+        ):
+            forward_batch, _, _ = DecodeCudaGraphRunner.capture_prepare(runner, bs)
+        captured = forward_batch.num_token_non_padded
+        return "count" if captured is count_buffer else captured
+
+    def test_capture_prepare_decides_per_bucket(self):
+        capture_bs = [1, 2, 4]  # as above: only 4 can be padded by a replay
+        self.assertEqual(self._prepared_count(capture_bs, 4), "count")
+        self.assertIsNone(self._prepared_count(capture_bs, 2))
 
 
 if __name__ == "__main__":

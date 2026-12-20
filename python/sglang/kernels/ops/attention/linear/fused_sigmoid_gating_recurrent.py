@@ -11,12 +11,14 @@ from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_hip,
     is_sm90_supported,
 )
 
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
+_is_gfx942 = is_gfx942_supported()
 # The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
 # other backends (e.g. Ascend NPU) must keep the generic add.
 _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
@@ -93,6 +95,18 @@ def _select_recurrent_launch_config(
         # programs of BV=32 at TP4 small batch. Bit-identical across BV. Only
         # measured at 16 heads per GPU (GLM-5.3-Flash TP4).
         return (4 if n <= 2 else 8 if n <= 8 else 16), 1
+    if (
+        _is_gfx942
+        and is_kda
+        and target_verify
+        and 0 < n <= 4
+        and hv == 16
+        and k == 128
+        and v == 128
+    ):
+        # Measured on MI300X (GLM-5.3-Flash TP4, 6-token verify), bit-identical across
+        # widths; past 4 requests the BV=32 default is within 6% of the best width.
+        return (4 if n <= 2 else 8), 1
     if (
         target_verify
         and not _is_hip

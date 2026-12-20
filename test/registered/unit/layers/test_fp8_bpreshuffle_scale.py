@@ -1,15 +1,23 @@
+import sys
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
+    emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
     view_aiter_fused_rms_transposed_fp8_scale,
 )
+from sglang.srt.models import deepseek_v2
+from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_act
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _simulate_transpose_scale_emit(values: torch.Tensor) -> torch.Tensor:
@@ -106,6 +114,115 @@ class TestBpreshuffleScaleFreshQuantNoCopy(CustomTestCase):
         self.assertEqual(materialized.stride(), (scale.shape[1], 1))  # (G, 1)
         self.assertEqual(materialized.data_ptr(), scale.data_ptr())  # no-op share
         self.assertTrue(materialized.t().is_contiguous())
+
+
+class TestTransposedScaleEmitGfx942(CustomTestCase):
+    """On gfx942 the fused clamp activation emits its scale transposed only for a
+    ``down_proj`` that runs the preshuffled CK GEMM. Any other consumer reads the
+    scale row-major and would compute from a transposed one without an error."""
+
+    def test_producer_gate_takes_the_gfx942_opt_in_from_two_rows(self):
+        def emit(m, **kwargs):
+            return emit_transposed_bpreshuffle_scale(
+                m, on_bpreshuffle_gfx95=False, **kwargs
+            )
+
+        for m in (2, 6, 300):
+            self.assertTrue(emit(m, bpreshuffled_gfx942=True), f"{m=}")
+        # [1, G] and [G, 1] hold the same bytes: a single row keeps the plain emit.
+        self.assertFalse(emit(1, bpreshuffled_gfx942=True))
+        for m in (1, 2, 6):
+            self.assertFalse(emit(m, bpreshuffled_gfx942=False), f"{m=}")
+            self.assertFalse(emit(m), f"{m=}")
+
+    @staticmethod
+    def _route_flag(
+        *, aiter_gfx942=True, ck_gemm=True, preshuffled=True, method="block_128"
+    ):
+        if method == "not_fp8":
+            quant_method = SimpleNamespace()
+        else:
+            block_size = {"block_128": [128, 128], "block_32": [32, 32]}.get(method)
+            quant_method = mock.Mock(
+                spec=Fp8LinearMethod,
+                block_quant=block_size is not None,
+                weight_block_size=block_size,
+                block_fp8_as_mxfp8=False,
+            )
+        down_proj = SimpleNamespace(
+            quant_method=quant_method, block_fp8_mxfp8_ready=False
+        )
+        if preshuffled is not None:  # the tag only exists on layers shuffled at load
+            down_proj.aiter_bpreshuffled = preshuffled
+        mlp = SimpleNamespace(down_proj=down_proj)
+        # Deliberate single-value stubs: the platform probe and the CK switch are
+        # pinned so that only the route decision is under test.
+        with (
+            mock.patch.object(deepseek_v2_hip_act, "_use_aiter_gfx942", aiter_gfx942),
+            envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.override(ck_gemm),
+        ):
+            deepseek_v2_hip_act.resolve_fused_clamp_route(mlp, 512)
+        return mlp._fused_clamp_bpreshuffle_gfx942
+
+    def test_route_asks_for_the_transposed_scale_only_for_the_ck_consumer(self):
+        self.assertIs(self._route_flag(), True)
+        self.assertIs(self._route_flag(aiter_gfx942=False), False)
+        self.assertIs(self._route_flag(ck_gemm=False), False)
+        self.assertIs(self._route_flag(preshuffled=False), False)
+        self.assertIs(self._route_flag(preshuffled=None), False)
+        # The CK GEMM this serves is the 128x128 block one.
+        self.assertIs(self._route_flag(method="block_32"), False)
+        self.assertIs(self._route_flag(method="per_channel"), False)
+        self.assertIs(self._route_flag(method="not_fp8"), False)
+
+    @staticmethod
+    def _forward_emit(rows, *, bpreshuffled_gfx942):
+        """What ``DeepseekV2MLP.forward`` asks the activation kernel for, and the
+        scale it hands to ``down_proj``, for a stand-in MLP on the FP8 clamp route."""
+        asked = []
+
+        def fused_clamp_act_mul(gate_up, *, transpose_scale, **kwargs):
+            asked.append(transpose_scale)
+            scale = torch.arange(gate_up.shape[0] * 4, dtype=torch.float32)
+            return gate_up[:, :128], scale.view(gate_up.shape[0], 4)
+
+        mlp = SimpleNamespace(
+            is_replicated=False,
+            allow_fused_down=False,
+            swiglu_limit=10.0,
+            use_fused_clamp_act_mul=True,
+            _enable_silu_fp8_down_fusion=False,
+            _fused_clamp_fp8_checked=True,
+            _fused_clamp_use_fp8=True,
+            _hip_act_fp8_grid=False,
+            _fused_clamp_bpreshuffle_gfx942=bpreshuffled_gfx942,
+            gate_up_proj=lambda x: (torch.zeros(x.shape[0], 256), None),
+            down_proj=lambda x: (x, None),
+        )
+        stubs = {
+            "aiter": SimpleNamespace(dtypes=SimpleNamespace(fp8=None)),
+            "aiter.ops.triton.fusions.fused_clamp_act_mul": SimpleNamespace(
+                fused_clamp_act_mul=fused_clamp_act_mul
+            ),
+        }
+        # Deliberate stubs: AITER's kernel is replaced and the gfx95 switch pinned off;
+        # only the route flag's wiring to transpose_scale is under test, on any host.
+        with (
+            mock.patch.dict(sys.modules, stubs),
+            mock.patch.object(deepseek_v2, "_use_aiter_bpreshuffle_gfx95", False),
+        ):
+            _, scale = deepseek_v2.DeepseekV2MLP.forward(mlp, torch.zeros(rows, 8))
+        return asked, scale
+
+    def test_forward_hands_the_route_flag_to_the_activation_kernel(self):
+        asked, scale = self._forward_emit(6, bpreshuffled_gfx942=True)
+        self.assertEqual(asked, [True])
+        self.assertEqual(scale.stride(), (1, 6))  # the no-copy bpreshuffle view
+        asked, scale = self._forward_emit(6, bpreshuffled_gfx942=False)
+        self.assertEqual(asked, [False])
+        self.assertEqual(scale.stride(), (4, 1))  # row-major, as emitted
+        asked, _ = self._forward_emit(1, bpreshuffled_gfx942=True)
+        self.assertEqual(asked, [False])
 
 
 if __name__ == "__main__":

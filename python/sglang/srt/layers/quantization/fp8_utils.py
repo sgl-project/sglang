@@ -316,7 +316,9 @@ def view_aiter_fused_rms_transposed_fp8_scale_tuple(
     return (value[0], view_aiter_fused_rms_transposed_fp8_scale(value[1]), *value[2:])
 
 
-def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> bool:
+def emit_transposed_bpreshuffle_scale(
+    m: int, *, on_bpreshuffle_gfx95: bool, bpreshuffled_gfx942: bool = False
+) -> bool:
     """Whether a producer should emit its fp8 scale already transposed.
 
     Producer sites choose between two equivalent gfx95 bpreshuffle scale layouts:
@@ -326,9 +328,11 @@ def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> 
     zero-copy path is only taken on gfx95 bpreshuffle and only for M(tokens) >= 2:
     at M == 1 the ``[1, G]`` and ``[G, 1]`` byte orders coincide, so the transposed
     emit buys nothing and the materialize path is used. Centralizes the gate shared
-    by the gfx95 bpreshuffle producer sites.
+    by the gfx95 bpreshuffle producer sites. ``bpreshuffled_gfx942`` opts in a
+    producer whose consumer runs the gfx942 preshuffled CK GEMM, which reads the
+    same layout.
     """
-    return on_bpreshuffle_gfx95 and m >= 2
+    return (on_bpreshuffle_gfx95 or bpreshuffled_gfx942) and m >= 2
 
 
 def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
