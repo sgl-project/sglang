@@ -257,6 +257,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     skip_special_tokens: bool = True
     spaces_between_special_tokens: bool = True
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     stream_interval: Optional[int] = None
     logit_bias: Optional[Dict[str, float]] = None
     sampling_seed: Optional[int] = None
@@ -323,6 +324,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.no_stop_trim = (
             self.no_stop_trim if self.no_stop_trim is not None else False
+        )
+        self.ignore_stop_in_reasoning = (
+            self.ignore_stop_in_reasoning
+            if self.ignore_stop_in_reasoning is not None
+            else False
         )
         self.watermark = normalize_watermark_request(self.watermark)
 

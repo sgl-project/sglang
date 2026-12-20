@@ -1215,6 +1215,8 @@ class ModelConfig:
         self.think_end_ids: Optional[List[int]] = None
         self.think_end_lookahead_id: Optional[int] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
+        self.think_start_ids: Optional[List[int]] = None
+        self.think_implicit_end_ids: Optional[List[tuple[List[int], bool]]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 
         # multimodal
