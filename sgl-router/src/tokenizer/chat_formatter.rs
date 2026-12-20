@@ -443,7 +443,7 @@ impl ChatFormatter {
         let segments = prompt
             .encode_segments()
             .context("a DeepSeek prompt is segmented")?;
-        Ok(tokenizer.encode_segments(&segments)?.token_ids().to_vec())
+        Ok(tokenizer.encode_segments(&segments)?.into_token_ids())
     }
     /// Request kwargs plus the thinking/effort defaults SGLang derives from
     /// `reasoning` / `reasoning_effort` (`protocol.py::normalize_reasoning_inputs`).
@@ -630,7 +630,7 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, mistral_common)?;
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
+            Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
             None => super::adapter::encode(tokenizer, prompt.as_str())?,
         };
         if !prefix.is_empty() {
