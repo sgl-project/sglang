@@ -78,11 +78,14 @@ def test_nvfp4_moe_preserves_gate_first_and_routes_mxfp8_activations():
 
     scheme.process_weights_after_loading(layer)
     assert layer.moe_dispatch_dtype == "mxfp8"
+    # With the MX kernels mocked, only the decoded projections should remain.
+    assert set(dict(layer.named_parameters())) == {"w13_weight", "w2_weight"}
     assert torch.all(layer.w13_weight[:, :64] == 1.0)
     assert torch.all(layer.w13_weight[:, 64:] == 0.5)
     assert torch.all(layer.w2_weight == 0.25)
     for prefix in ("w13", "w2"):
-        assert not hasattr(layer, f"{prefix}_weight_packed")
+        weight = getattr(layer, f"{prefix}_weight")
+        assert weight.dtype == torch.bfloat16 and not weight.requires_grad
         kernel = getattr(layer, f"{prefix}_kernel")
         kernel.process_weights_after_loading.assert_called_once_with(layer, prefix)
 

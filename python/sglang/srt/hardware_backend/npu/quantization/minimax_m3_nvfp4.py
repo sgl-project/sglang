@@ -35,6 +35,23 @@ def _decode_experts(
     return out
 
 
+def _materialize_bf16_weight(layer: torch.nn.Module, prefix: str) -> None:
+    """Replace one packed NVFP4 projection with the input to the MXFP4 kernel."""
+    weight = _decode_experts(
+        getattr(layer, f"{prefix}_weight_packed"),
+        getattr(layer, f"{prefix}_weight_scale"),
+        getattr(layer, f"{prefix}_weight_global_scale"),
+    )
+    layer.register_parameter(
+        f"{prefix}_weight", torch.nn.Parameter(weight, requires_grad=False)
+    )
+    # The MXFP4 kernel creates its own block scales during online quantization.
+    delattr(layer, f"{prefix}_weight_packed")
+    delattr(layer, f"{prefix}_weight_scale")
+    delattr(layer, f"{prefix}_weight_global_scale")
+    delattr(layer, f"{prefix}_input_global_scale")
+
+
 class NPUMiniMaxNvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
     """Keep the checkpoint's packed TP loader, then quantize each local shard once."""
 
@@ -65,24 +82,11 @@ class NPUMiniMaxNvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Keep the temporary BF16 tensor scoped to one projection at a time.
         for prefix in ("w13", "w2"):
-            weight = _decode_experts(
-                getattr(layer, f"{prefix}_weight_packed"),
-                getattr(layer, f"{prefix}_weight_scale"),
-                getattr(layer, f"{prefix}_weight_global_scale"),
-            )
-            setattr(
-                layer,
-                f"{prefix}_weight",
-                torch.nn.Parameter(weight, requires_grad=False),
-            )
-            delattr(layer, f"{prefix}_weight_packed")
-            # Both activation and weight scales now come from the MX kernels.
-            delattr(layer, f"{prefix}_input_global_scale")
-            delattr(layer, f"{prefix}_weight_global_scale")
-            getattr(layer, f"{prefix}_kernel").process_weights_after_loading(
-                layer, prefix
-            )
+            _materialize_bf16_weight(layer, prefix)
+            kernel = getattr(layer, f"{prefix}_kernel")
+            kernel.process_weights_after_loading(layer, prefix)
         # Keep the no-A2A routing quantization identical to W8A8.
         standard_dispatch.set_dispatch_dtype(layer, "mxfp8")
 
