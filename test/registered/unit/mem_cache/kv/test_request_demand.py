@@ -13,14 +13,16 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
-    branch_checkpoint,
-    prefill_checkpoint_boundary,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
     WindowRetirement,
     largest_fitting_chunk,
     request_demand,
+)
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    branch_checkpoint,
+    prefill_checkpoint_boundary,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
