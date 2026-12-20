@@ -215,6 +215,49 @@ def _run_cached_causal_conv(
     return out
 
 
+def _dropout_is_identity(dropout: nn.Module) -> bool:
+    return isinstance(dropout, nn.Dropout) and dropout.p == 0.0
+
+
+def _norm_silu_cached_conv(
+    norm: nn.Module,
+    conv: nn.Module,
+    x: torch.Tensor,
+    cache_list: list,
+    idx: int,
+    residual: torch.Tensor | None = None,
+    skip_bias: bool = False,
+    conv_bias: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """``SiLU(norm(x))`` followed by a cached causal conv in one fused kernel.
+
+    The fused RMSNorm+SiLU kernel writes the channels_last_3d conv input
+    (cache frames + normalized frame + causal/spatial padding) and the
+    compact next-chunk cache directly, so the normalized frame is neither
+    materialized nor re-read by ``cat_pad_channels_last_3d``. It is verified
+    bit-exact against that two-kernel chain on first sight (see
+    ``FusedWanRMSNormSiLU.cat_pad_input``). ``None`` = the fused path does
+    not apply; the caller runs the unfused chain.
+    """
+    if not _fused_conv_cache_supported(conv, x):
+        return None
+    cat_pad_input = getattr(norm, "cat_pad_input", None)
+    # Winograd reads the hidden state and the cache itself.
+    if cat_pad_input is None or conv._winograd_cache() is not None:
+        return None
+    cache = cache_list[idx]
+    payload = None if isinstance(cache, str) else _cache_payload(cache)
+    if payload is not None and (payload.device != x.device or payload.dtype != x.dtype):
+        return None
+    pair = cat_pad_input(
+        x, conv._padding, payload, keep_cache_t=CACHE_T, conv_bias=conv_bias
+    )
+    if pair is None:
+        return None
+    inp, cache_list[idx] = pair
+    return conv._conv_with_epilogue(inp, residual, skip_bias)
+
+
 class DupUp3D(DupUp3DBase):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         _first_chunk = first_chunk.get() if first_chunk is not None else None
@@ -578,9 +621,6 @@ def residual_block_forward(self, x):
     h = self.conv_shortcut(x)
 
     # First normalization and activation
-    x = self.norm1(x)
-    x = self.nonlinearity(x)
-
     # conv1's bias is deferred into norm2 (fused RMSNorm+SiLU absorbs it in
     # the same pass; the eager norm adds it first with the same arithmetic).
     defer_bias = isinstance(self.conv1, WanCausalConv3d) and self.conv1.bias is not None
@@ -588,33 +628,56 @@ def residual_block_forward(self, x):
     _feat_idx = feat_idx.get()
     if _feat_cache is not None:
         idx = _feat_idx
-        x = _run_cached_causal_conv(
-            self.conv1, x, _feat_cache, idx, skip_bias=defer_bias
+        # norm1 -> SiLU is fused into the conv1 input build when the fast
+        # path applies; otherwise the eager chain runs unchanged.
+        conv1_out = _norm_silu_cached_conv(
+            self.norm1, self.conv1, x, _feat_cache, idx, skip_bias=defer_bias
         )
+        if conv1_out is None:
+            conv1_out = _run_cached_causal_conv(
+                self.conv1,
+                self.nonlinearity(self.norm1(x)),
+                _feat_cache,
+                idx,
+                skip_bias=defer_bias,
+            )
+        x = conv1_out
         _feat_idx += 1
         feat_cache.set(_feat_cache)
         feat_idx.set(_feat_idx)
     else:
+        x = self.nonlinearity(self.norm1(x))
         x = self.conv1(x, skip_bias=True) if defer_bias else self.conv1(x)
 
-    # Second normalization and activation
-    x = self.norm2(x, conv_bias=self.conv1.bias if defer_bias else None)
-    x = self.nonlinearity(x)
-
-    # Dropout
-    x = self.dropout(x)
-
-    # conv2's bias and the residual add are one epilogue pass (bit-exact with
-    # the eager ``conv2(x) + h`` chain).
+    # Second normalization and activation; conv2's bias and the residual add
+    # are one epilogue pass (bit-exact with the eager ``conv2(x) + h`` chain).
+    conv_bias = self.conv1.bias if defer_bias else None
     _feat_cache = feat_cache.get()
     _feat_idx = feat_idx.get()
     if _feat_cache is not None:
         idx = _feat_idx
-        x = _run_cached_causal_conv(self.conv2, x, _feat_cache, idx, residual=h)
+        conv2_out = None
+        if _dropout_is_identity(self.dropout):
+            conv2_out = _norm_silu_cached_conv(
+                self.norm2,
+                self.conv2,
+                x,
+                _feat_cache,
+                idx,
+                residual=h,
+                conv_bias=conv_bias,
+            )
+        if conv2_out is None:
+            x = self.dropout(self.nonlinearity(self.norm2(x, conv_bias=conv_bias)))
+            conv2_out = _run_cached_causal_conv(
+                self.conv2, x, _feat_cache, idx, residual=h
+            )
+        x = conv2_out
         _feat_idx += 1
         feat_cache.set(_feat_cache)
         feat_idx.set(_feat_idx)
     else:
+        x = self.dropout(self.nonlinearity(self.norm2(x, conv_bias=conv_bias)))
         if isinstance(self.conv2, WanCausalConv3d):
             x = self.conv2(x, residual=h)
         else:
@@ -1605,17 +1668,26 @@ class WanDecoder3d(nn.Module):
             x = up_block(x)
 
         ## head
-        x = self.norm_out(x)
-        x = self.nonlinearity(x)
         _feat_cache = feat_cache.get()
         _feat_idx = feat_idx.get()
         if _feat_cache is not None:
             idx = _feat_idx
-            x = _run_cached_causal_conv(self.conv_out, x, _feat_cache, idx)
+            conv_out_out = _norm_silu_cached_conv(
+                self.norm_out, self.conv_out, x, _feat_cache, idx
+            )
+            if conv_out_out is None:
+                conv_out_out = _run_cached_causal_conv(
+                    self.conv_out,
+                    self.nonlinearity(self.norm_out(x)),
+                    _feat_cache,
+                    idx,
+                )
+            x = conv_out_out
             _feat_idx += 1
             feat_cache.set(_feat_cache)
             feat_idx.set(_feat_idx)
         else:
+            x = self.nonlinearity(self.norm_out(x))
             x = self.conv_out(x)
 
         if self.use_parallel_decode and self.world_size > 1:

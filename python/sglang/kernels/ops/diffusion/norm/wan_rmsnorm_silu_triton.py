@@ -36,6 +36,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 _MAX_CHANNELS = 1024
+_MAX_INT32 = 2**31 - 1
 
 
 @triton.jit
@@ -217,4 +218,297 @@ def wan_rmsnorm_silu(
     )
 
 
-__all__ = ["can_use_wan_rmsnorm_silu", "wan_rmsnorm_silu"]
+_CAT_PAD_SIZES = ["T", "H", "W", "out_t", "out_h", "out_w"]
+
+
+@triton.jit(do_not_specialize=_CAT_PAD_SIZES)
+def _wan_rmsnorm_silu_cat_pad_kernel(
+    x_ptr,
+    gamma_ptr,
+    bias_ptr,
+    conv_bias_ptr,
+    cache_ptr,
+    out_ptr,
+    keep_ptr,
+    n_pixels,
+    out_t,
+    out_h,
+    out_w,
+    T,
+    H,
+    W,
+    cache_t,
+    pad_t_zero,
+    pad_h,
+    pad_w,
+    keep_t,
+    channels: tl.constexpr,
+    rms_scale,
+    eps,
+    has_bias: tl.constexpr,
+    has_conv_bias: tl.constexpr,
+    has_cache: tl.constexpr,
+    keep_any: tl.constexpr,
+    idx64: tl.constexpr,
+    rows: tl.constexpr,
+    block_c: tl.constexpr,
+):
+    """``wan_rmsnorm_silu`` output written straight into the causal conv input.
+
+    Programs iterate over output pixels of the ``cat_pad_channels_last_3d``
+    result. A pixel is either a cached frame (copied), a zero-padded border
+    (zero filled) or a pixel of the hidden state, which takes the exact
+    arithmetic of ``_wan_rmsnorm_silu_kernel`` (same tile, reduction and
+    dtype boundaries) before it is stored. The compact next-chunk cache is
+    emitted from the same values in the same pass.
+    """
+    if idx64:
+        pix = tl.program_id(0).to(tl.int64) * rows + tl.arange(0, rows).to(tl.int64)
+    else:
+        pix = tl.program_id(0) * rows + tl.arange(0, rows)
+    pmask = pix < n_pixels
+    ow = pix % out_w
+    rest = pix // out_w
+    oh = rest % out_h
+    rest = rest // out_h
+    o_t = rest % out_t
+    ob = rest // out_t
+
+    iw = ow - pad_w
+    ih = oh - pad_h
+    it = o_t - pad_t_zero
+    spatial_ok = (iw >= 0) & (iw < W) & (ih >= 0) & (ih < H)
+    spatial_in = pmask & spatial_ok
+    # Front zero-fill frames (when the cache is shorter than the temporal
+    # padding) are outside the sourced interior, so they take the zero fill.
+    inside = spatial_in & (it >= 0)
+    from_cache = inside & (it < cache_t)
+    from_x = inside & (it >= cache_t) & (it < cache_t + T)
+    xt = it - cache_t
+
+    col = tl.arange(0, block_c)
+    col_mask = col < channels
+
+    x_off = (((ob * T + xt) * H + ih) * W + iw)[:, None] * channels + col[None, :]
+    x = tl.load(x_ptr + x_off, mask=from_x[:, None] & col_mask[None, :], other=0.0).to(
+        tl.float32
+    )
+    if has_conv_bias:
+        conv_bias = tl.load(conv_bias_ptr + col, mask=col_mask, other=0.0)
+        x = (x + conv_bias.to(tl.float32)[None, :]).to(x_ptr.dtype.element_ty)
+        x = x.to(tl.float32)
+    norm = tl.sqrt(tl.sum(x * x, axis=1))
+    inv_norm = 1.0 / tl.maximum(norm, eps)
+    y = (x * inv_norm[:, None]).to(x_ptr.dtype.element_ty)
+    gamma = tl.load(gamma_ptr + col, mask=col_mask, other=1.0)
+    y = (y * rms_scale).to(x_ptr.dtype.element_ty)
+    y = (y.to(tl.float32) * gamma.to(tl.float32)[None, :]).to(out_ptr.dtype.element_ty)
+    if has_bias:
+        bias = tl.load(bias_ptr + col, mask=col_mask, other=0.0)
+        y = (y.to(tl.float32) + bias.to(tl.float32)[None, :]).to(
+            out_ptr.dtype.element_ty
+        )
+    y = y.to(tl.float32)
+    y = y * tl.sigmoid(y)
+
+    vals = y
+    if has_cache:
+        c_off = (((ob * cache_t + it) * H + ih) * W + iw)[:, None] * channels + col[
+            None, :
+        ]
+        c_vals = tl.load(
+            cache_ptr + c_off, mask=from_cache[:, None] & col_mask[None, :], other=0.0
+        )
+        vals = tl.where(from_cache[:, None], c_vals.to(tl.float32), vals)
+    # Padded positions are zero filled, as cat_pad_channels_last_3d does.
+    vals = tl.where(inside[:, None], vals, 0.0)
+
+    out_off = pix[:, None] * channels + col[None, :]
+    tl.store(out_ptr + out_off, vals, mask=pmask[:, None] & col_mask[None, :])
+    if keep_any:
+        ct = o_t - (out_t - keep_t)
+        k_off = (((ob * keep_t + ct) * H + ih) * W + iw)[:, None] * channels + col[
+            None, :
+        ]
+        k_mask = (spatial_in & (ct >= 0))[:, None] & col_mask[None, :]
+        tl.store(keep_ptr + k_off, vals, mask=k_mask)
+
+
+def can_use_wan_rmsnorm_silu_cat_pad(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_bias: torch.Tensor | None,
+    cache: torch.Tensor | None,
+    padding: list[int] | tuple[int, ...],
+    keep_cache_t: int,
+) -> bool:
+    """Predicate for :func:`wan_rmsnorm_silu_cat_pad`: a
+    :func:`can_use_wan_rmsnorm_silu` input whose output dtype is ``x.dtype``, a
+    dense ``channels_last_3d`` hidden state and cache, and a symmetric,
+    causal-front ``padding`` as ``cat_pad_channels_last_3d`` takes."""
+    if not can_use_wan_rmsnorm_silu(x, gamma, bias, conv_bias):
+        return False
+    # One buffer holds the conv input and the cache, so the normalized
+    # frame must keep x's dtype (an fp32 affine on half-precision x does not).
+    if torch.promote_types(x.dtype, gamma.dtype) != x.dtype:
+        return False
+    if bias is not None and bias.dtype != x.dtype:
+        return False
+    if len(padding) != 6:
+        return False
+    pw_l, pw_r, ph_t, ph_b, pt_front, pt_back = padding
+    if pw_l != pw_r or ph_t != ph_b or pt_back != 0:
+        return False
+    bsz, channels, t_size, h_size, w_size = x.shape
+    if x.stride() != (
+        t_size * h_size * w_size * channels,
+        1,
+        h_size * w_size * channels,
+        w_size * channels,
+        channels,
+    ):
+        return False
+    cache_t = 0
+    if cache is not None:
+        if (
+            cache.dim() != 5
+            or cache.dtype != x.dtype
+            or cache.device != x.device
+            or cache.shape[0] != bsz
+            or cache.shape[1] != channels
+            or cache.shape[3:] != (h_size, w_size)
+        ):
+            return False
+        cache_t = cache.shape[2]
+        if cache.stride() != (
+            cache_t * h_size * w_size * channels,
+            1,
+            h_size * w_size * channels,
+            w_size * channels,
+            channels,
+        ):
+            return False
+    if pt_front - cache_t < 0:
+        return False
+    out_t = pt_front + t_size
+    out_h = h_size + 2 * ph_t
+    out_w = w_size + 2 * pw_l
+    keep_t = min(keep_cache_t, out_t)
+    if bsz * channels * out_t * out_h * out_w > _MAX_INT32 * 4:
+        return False
+    if keep_t > 0 and bsz * channels * keep_t * h_size * w_size > _MAX_INT32 * 4:
+        return False
+    return True
+
+
+def wan_rmsnorm_silu_cat_pad(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    rms_scale: float | None = None,
+    eps: float = 1e-12,
+    conv_bias: torch.Tensor | None = None,
+    cache: torch.Tensor | None = None,
+    padding: list[int] | tuple[int, ...] = (1, 1, 1, 1, 2, 0),
+    keep_cache_t: int = 0,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """``cat_pad_channels_last_3d(SiLU(F.normalize(x, dim=1) * scale * gamma +
+    bias), cache, padding, keep_cache_t)`` in one kernel: the normalized frame
+    is never materialized or re-read by the input build.
+
+    Same arithmetic as :func:`wan_rmsnorm_silu` (hence, like it, not
+    guaranteed bitwise-equal to aten), followed by a pure data movement
+    identical to ``cat_pad_channels_last_3d``. Guard with
+    :func:`can_use_wan_rmsnorm_silu_cat_pad` and verify against the two-kernel
+    chain before relying on bit equality.
+    """
+    if not can_use_wan_rmsnorm_silu_cat_pad(
+        x, gamma, bias, conv_bias, cache, padding, keep_cache_t
+    ):
+        raise ValueError("unsupported input for wan_rmsnorm_silu_cat_pad")
+
+    bsz, channels, t_size, h_size, w_size = x.shape
+    pw_l, pw_r, ph_t, ph_b, pt_front, pt_back = padding
+    cache_t = 0 if cache is None else cache.shape[2]
+    pad_t_zero = pt_front - cache_t
+    out_t = pt_front + t_size
+    out_h = h_size + 2 * ph_t
+    out_w = w_size + 2 * pw_l
+    keep_t = min(keep_cache_t, out_t)
+
+    gamma = gamma.reshape(channels).contiguous()
+    has_bias = bias is not None
+    bias_arg = gamma if bias is None else bias.reshape(channels).contiguous()
+    has_conv_bias = conv_bias is not None
+    conv_bias_arg = (
+        gamma
+        if conv_bias is None
+        else conv_bias.reshape(channels).to(x.dtype).contiguous()
+    )
+    if rms_scale is None:
+        rms_scale = channels**0.5
+
+    out = torch.empty(
+        (bsz, channels, out_t, out_h, out_w),
+        device=x.device,
+        dtype=x.dtype,
+        memory_format=torch.channels_last_3d,
+    )
+    keep_arg = out
+    if keep_t > 0:
+        keep_arg = torch.empty(
+            (bsz, channels, keep_t, h_size, w_size),
+            device=x.device,
+            dtype=x.dtype,
+            memory_format=torch.channels_last_3d,
+        )
+    cache_arg = x if cache is None else cache
+    n_pixels = bsz * out_t * out_h * out_w
+    block_c = triton.next_power_of_2(channels)
+    rows = max(4, min(32, 4096 // block_c))
+    num_warps = 8 if rows * block_c >= 2048 else 4
+    with torch.get_device_module().device(x.device):
+        _wan_rmsnorm_silu_cat_pad_kernel[(triton.cdiv(n_pixels, rows),)](
+            x,
+            gamma,
+            bias_arg,
+            conv_bias_arg,
+            cache_arg,
+            out,
+            keep_arg,
+            n_pixels,
+            out_t,
+            out_h,
+            out_w,
+            t_size,
+            h_size,
+            w_size,
+            cache_t,
+            pad_t_zero,
+            ph_t,
+            pw_l,
+            keep_t,
+            channels,
+            float(rms_scale),
+            eps,
+            has_bias,
+            has_conv_bias,
+            cache is not None,
+            keep_t > 0,
+            bsz * channels * out_t * out_h * out_w >= _MAX_INT32,
+            rows,
+            block_c,
+            num_warps=num_warps,
+        )
+    if keep_cache_t > 0:
+        return out, keep_arg
+    return out
+
+
+__all__ = [
+    "can_use_wan_rmsnorm_silu",
+    "can_use_wan_rmsnorm_silu_cat_pad",
+    "wan_rmsnorm_silu",
+    "wan_rmsnorm_silu_cat_pad",
+]
