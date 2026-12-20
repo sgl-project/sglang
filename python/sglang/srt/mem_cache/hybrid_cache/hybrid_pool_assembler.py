@@ -45,7 +45,8 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.npu_host_memory import (
-    reserve_dsv4_paged_host_memory,
+    ensure_memfabric_host_capacity,
+    memfabric_host_memory_enabled,
 )
 from sglang.srt.mem_cache.pool_host.page_interleave import (
     PageInterleaveHostPool,
@@ -58,6 +59,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     tree_slot_ids,
 )
 from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -957,6 +959,8 @@ def _dsv4_low_ratio_entries(
     page_size: int,
     num_host_pages: int,
     transfer_layer_id_max: int,
+    *,
+    defer_allocation: bool = False,
 ):
     """Mirror shared KV; ratio-2 request state is rebuilt at page boundaries."""
     entries = []
@@ -974,6 +978,7 @@ def _dsv4_low_ratio_entries(
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
                     allocator_type=_get_allocator_type(),
+                    defer_allocation=defer_allocation,
                     page_aligned_only=True,
                 ),
                 device_pool=device_pool,
@@ -990,6 +995,8 @@ def _extra_host_region_entries(
     num_host_pages: int,
     transfer_layer_id_max: int,
     draft_device_pools: tuple[Any, ...],
+    *,
+    defer_allocation: bool = False,
 ) -> list[PoolEntry]:
     """FULL-page HiCache entries for the regions a pool keeps beside the
     compressed-KV layout (``extra_host_regions``); packed draft buffers follow
@@ -1032,6 +1039,7 @@ def _extra_host_region_entries(
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
                     allocator_type=_get_allocator_type(),
+                    defer_allocation=defer_allocation,
                     page_aligned_only=True,
                 ),
                 device_pool=region.device_pool,
@@ -1056,6 +1064,7 @@ def _build_dsv4_rope_entry(
     num_host_pages: int,
     slot_page_size: int,
     transfer_layer_id_max: int,
+    defer_allocation: bool = False,
 ) -> Optional[PoolEntry]:
     if info is None:
         return None
@@ -1071,32 +1080,13 @@ def _build_dsv4_rope_entry(
             slot_page_size=slot_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=True,
         ),
         device_pool=device_pool,
         layer_mapping=layer_mapping,
         transfer_layer_id_max=transfer_layer_id_max,
     )
-
-
-def _sidecar_draft_swa_layer_bytes(
-    params: CacheInitParams, *, swa_num_host_pages: int
-) -> list[int]:
-    """Host bytes of each sidecar DSpark SWA layer, matching build_swa_draft_pools."""
-    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-
-    layer_bytes = []
-    for pool in params.sidecar_draft_device_pools:
-        if not isinstance(pool, DeepSeekV4TokenToKVPool):
-            continue
-        draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
-        if draft_swa is None or not draft_swa.layer_ids:
-            continue
-        layer_bytes.extend(
-            [swa_num_host_pages * draft_swa.buffer_info.page_bytes]
-            * len(draft_swa.buffer_info.buffers)
-        )
-    return layer_bytes
 
 
 def build_deepseek_v4_hicache_stack(
@@ -1176,21 +1166,8 @@ def build_deepseek_v4_hicache_stack(
         c128_attn_allocator=c128_attn_allocator,
     )
 
-    reserve_dsv4_paged_host_memory(
-        infos=infos,
-        num_host_pages=num_host_pages,
-        swa_num_host_pages=swa_num_host_pages,
-        c128_num_host_pages=c128_num_host_pages,
-        num_draft_swa_layers=len(mtp_swa_device_buffers),
-        sidecar_draft_swa_layer_bytes=(
-            _sidecar_draft_swa_layer_bytes(
-                params, swa_num_host_pages=swa_num_host_pages
-            )
-            if swa_info is not None
-            else ()
-        ),
-    )
-
+    # The shared MemFabric instance needs every block size before the first alloc.
+    defer_allocation = is_npu() and memfabric_host_memory_enabled()
     logical_host_pool = LogicalHostPool(
         num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
     )
@@ -1217,6 +1194,7 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=kvcache.swa_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=_dsv4_region_page_aligned_only(swa_info),
         )
         swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
@@ -1249,6 +1227,7 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=_dsv4_region_page_aligned_only(c4_info),
         )
         entries.append(
@@ -1282,6 +1261,7 @@ def build_deepseek_v4_hicache_stack(
                         slot_page_size=page_size,
                         layout=get_memory().hicache_mem_layout,
                         allocator_type=_get_allocator_type(),
+                        defer_allocation=defer_allocation,
                         page_aligned_only=_dsv4_region_page_aligned_only(region),
                     ),
                     device_pool=kvcache.c4_indexer_kv_pool,
@@ -1298,6 +1278,7 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=num_host_pages,
             slot_page_size=page_size,
             transfer_layer_id_max=transfer_layer_id_max,
+            defer_allocation=defer_allocation,
         )
         if c4_rope_entry is not None:
             entries.append(c4_rope_entry)
@@ -1312,6 +1293,7 @@ def build_deepseek_v4_hicache_stack(
                 swa_page_size=kvcache.swa_page_size,
                 layout=get_memory().hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                defer_allocation=defer_allocation,
             )
             c4_indexer_state_host_pool = DeepSeekV4StateHostPool(
                 pool_name=str(PoolName.DEEPSEEK_V4_C4_INDEXER_STATE),
@@ -1320,6 +1302,7 @@ def build_deepseek_v4_hicache_stack(
                 swa_page_size=kvcache.swa_page_size,
                 layout=get_memory().hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                defer_allocation=defer_allocation,
             )
             entries.extend(
                 [
@@ -1355,6 +1338,7 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=c128_slot_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=_dsv4_region_page_aligned_only(c128_info),
         )
         # C128 state pool is intentionally not registered with hicache.
@@ -1392,13 +1376,19 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=c128_num_host_pages,
             slot_page_size=c128_slot_page_size,
             transfer_layer_id_max=transfer_layer_id_max,
+            defer_allocation=defer_allocation,
         )
         if c128_rope_entry is not None:
             entries.append(c128_rope_entry)
 
     entries.extend(
         _dsv4_low_ratio_entries(
-            kvcache, infos, page_size, num_host_pages, transfer_layer_id_max
+            kvcache,
+            infos,
+            page_size,
+            num_host_pages,
+            transfer_layer_id_max,
+            defer_allocation=defer_allocation,
         )
     )
     entries.extend(
@@ -1408,8 +1398,17 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages,
             transfer_layer_id_max,
             draft_device_pools=params.mtp_draft_device_pools,
+            defer_allocation=defer_allocation,
         )
     )
+
+    if defer_allocation:
+        # The logical FULL anchor has no backing buffer.
+        pools = [e.host_pool for e in entries if not e.is_primary_index_anchor]
+        total_bytes = sum(sum(pool.get_mapping_lengths()) for pool in pools)
+        ensure_memfabric_host_capacity(total_bytes)
+        for pool in pools:
+            pool.init_kv_buffer()
 
     host_pool_group = HostPoolGroup(entries)
     cache_controller = _build_cache_controller(

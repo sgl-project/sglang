@@ -3,12 +3,17 @@
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.mem_cache import memory_pool_host
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+from sglang.srt.mem_cache.memory_pool_host import (
+    DeepSeekV4PagedHostPool,
+    DeepSeekV4StateHostPool,
+)
 from sglang.srt.mem_cache.pool_host import npu_host_memory as hm
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -31,11 +36,6 @@ def _sgl_modules(**attrs):
         setattr(leaf, key, value)
     mods[leaf_name] = leaf
     return mods
-
-
-def _mla_split_buffers(**attrs) -> Any:
-    """The MLA split-buffer fields the reserve path reads."""
-    return SimpleNamespace(**attrs)
 
 
 class TestBackendSelection(CustomTestCase):
@@ -283,226 +283,150 @@ class TestGetHostMemoryBackend(CustomTestCase):
         self.assertIsInstance(backend, hm.AclHostMemoryBackend)
 
 
-class TestReserveMlaSplit(CustomTestCase):
+class TestMemfabricReservation(CustomTestCase):
     def test_no_backend_returns(self):
         npu_ns = SimpleNamespace(current_device=MagicMock())
         with (
-            patch.object(hm, "is_npu", return_value=True),
+            patch.object(hm, "memfabric_host_memory_enabled", return_value=True),
             patch.object(hm, "get_host_memory_backend", return_value=None),
             patch.object(torch, "npu", npu_ns, create=True),
         ):
-            hm.reserve_mla_split_host_memory(
-                num_pages=1,
-                page_size=1,
-                num_layers=1,
-                k_width=1,
-                v_width=0,
-                dtype=torch.float32,
-                v_dtype=torch.float32,
-                buffers=_mla_split_buffers(
-                    index_k=None,
-                    index_scales=None,
-                    index_layer_indices=[],
-                    index_width=0,
+            hm.ensure_memfabric_host_capacity(16)
+        npu_ns.current_device.assert_not_called()
+
+
+class TestDsv4HostMappings(CustomTestCase):
+    def test_draft_swa_uses_its_own_memfabric_pool(self):
+        def allocate(dims, *, dtype, device, **kwargs):
+            return torch.empty(dims, dtype=dtype, device=device)
+
+        for layout, lengths in (("layer_first", [48, 48]), ("page_first", [96])):
+            with self.subTest(layout=layout):
+                pool = DeepSeekV4PagedHostPool(
+                    pool_name=str(PoolName.DRAFT_SWA),
+                    device_buffers=[torch.empty((2, 16), dtype=torch.uint8)] * 2,
+                    item_bytes=16,
+                    num_host_pages=3,
+                    slot_page_size=1,
+                    layout=layout,
+                    pin_memory=False,
+                    defer_allocation=True,
+                )
+                pool.gpu_device = "npu"
+                with (
+                    patch.dict(
+                        "os.environ", SGLANG_HICACHE_HOST_MEM_BACKEND="memfabric"
+                    ),
+                    patch.object(
+                        memory_pool_host, "create_memfabric_host_backend"
+                    ) as create,
+                    patch.object(
+                        memory_pool_host,
+                        "host_memory_preflight",
+                        return_value=(96, 1024),
+                    ),
+                    patch.object(memory_pool_host, "make_kernel_ptr_table"),
+                    patch.object(torch, "tensor"),
+                    patch.object(pool, "_init_write_back_staging_buffers"),
+                ):
+                    backend = create.return_value
+                    backend.alloc.side_effect = allocate
+                    pool.init_kv_buffer()
+                create.assert_called_once_with(
+                    lengths,
+                    allocator=pool.allocator,
+                    device="npu",
+                )
+                self.assertEqual(backend.alloc.call_count, len(lengths))
+                self.assertEqual(
+                    [t.nbytes for t in pool.get_hybrid_pool_buffer()], lengths
+                )
+
+    def test_mappings_match_paged_and_state_allocations(self):
+        # Each row gives host pages, bytes per page and layer count.
+        paged = {
+            PoolName.SWA: (5, 16, 3),  # Two target layers and one packed draft.
+            PoolName.DEEPSEEK_V4_C4: (10, 32, 1),
+            PoolName.DEEPSEEK_V4_C4_INDEXER: (10, 8, 1),
+            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE: (10, 4, 1),
+            PoolName.DEEPSEEK_V4_C4_ROPE: (10, 4, 1),
+            PoolName.DEEPSEEK_V4_C128: (2, 16, 1),
+            PoolName.DEEPSEEK_V4_C128_ROPE: (2, 4, 1),
+        }
+        state = SimpleNamespace(
+            pages=torch.empty((1, 3), dtype=torch.uint8), ring_size=1
+        )
+        for layout in (
+            "layer_first",
+            "page_first",
+            "page_first_direct",
+            "page_unified",
+        ):
+            with self.subTest(layout=layout):
+                pools = {}
+                for name, (pages, width, layers) in paged.items():
+                    pools[name] = DeepSeekV4PagedHostPool(
+                        pool_name=str(name),
+                        device_buffers=[torch.empty((2, width), dtype=torch.uint8)]
+                        * layers,
+                        item_bytes=width,
+                        num_host_pages=pages,
+                        slot_page_size=1,
+                        layout=layout,
+                        pin_memory=False,
+                        defer_allocation=True,
+                    )
+                pools[PoolName.DEEPSEEK_V4_C4_STATE] = DeepSeekV4StateHostPool(
+                    pool_name=str(PoolName.DEEPSEEK_V4_C4_STATE),
+                    state_infos=[state, state],
+                    num_host_pages=5,
+                    swa_page_size=1,
+                    layout=layout,
+                    pin_memory=False,
+                    defer_allocation=True,
+                )
+                lengths = [
+                    size
+                    for pool in pools.values()
+                    for size in pool.get_mapping_lengths()
+                ]
+                self.assertEqual(sum(lengths), 790)
+                actual = []
+                for pool in pools.values():
+                    self.assertIsNone(pool.kv_buffer)
+                    pool.init_kv_buffer()
+                    actual.extend(t.nbytes for t in pool.get_hybrid_pool_buffer())
+                self.assertEqual(lengths, actual)
+
+    def test_v41_indexer_page_tiling(self):
+        def region(rows, width, slots):
+            return SimpleNamespace(
+                layer_ids=(0,),
+                buffer_info=SimpleNamespace(
+                    buffers=[torch.empty((rows, width), dtype=torch.uint8)],
+                    page_slots=slots,
                 ),
             )
-        npu_ns.current_device.assert_not_called()
 
-    def test_computes_bytes(self):
-        backend = MagicMock()
-        buffers = _mla_split_buffers(
-            index_k=torch.zeros(2, 1, 4),
-            index_layer_indices=[0],
-            index_width=8,
-            index_scales=torch.zeros(1),
+        kv = SimpleNamespace(
+            start_layer=0, kv_pools={1: object()}, index_pools={1: object()}
         )
-        npu_ns = SimpleNamespace(current_device=MagicMock(return_value=0))
-        with (
-            patch.object(hm, "is_npu", return_value=True),
-            patch.object(hm, "get_host_memory_backend", return_value=backend),
-            patch.object(torch, "npu", npu_ns, create=True),
-        ):
-            hm.reserve_mla_split_host_memory(
-                num_pages=2,
-                page_size=4,
-                num_layers=3,
-                k_width=8,
-                v_width=8,
-                dtype=torch.float32,
-                v_dtype=torch.float32,
-                buffers=buffers,
-            )
-        backend.ensure_capacity.assert_called_once()
-        total = backend.ensure_capacity.call_args.args[0]
-        num_tokens = 2 * 4
-        num_kv_rows = num_tokens * 3
-        expected = num_kv_rows * 8 * 4 * 2
-        num_index_tokens = 2 * 4
-        num_indexer_rows = num_index_tokens * 1
-        expected += num_indexer_rows * 8 * 4
-        expected += num_indexer_rows * 4
-        self.assertEqual(total, expected)
-
-    def test_no_v_width_no_index(self):
-        backend = MagicMock()
-        buffers = _mla_split_buffers(
-            index_k=None,
-            index_scales=None,
-            index_layer_indices=[],
-            index_width=0,
-        )
-        npu_ns = SimpleNamespace(current_device=MagicMock(return_value=0))
-        with (
-            patch.object(hm, "is_npu", return_value=True),
-            patch.object(hm, "get_host_memory_backend", return_value=backend),
-            patch.object(torch, "npu", npu_ns, create=True),
-        ):
-            hm.reserve_mla_split_host_memory(
-                num_pages=1,
-                page_size=1,
-                num_layers=1,
-                k_width=4,
-                v_width=0,
-                dtype=torch.float32,
-                v_dtype=torch.float32,
-                buffers=buffers,
-            )
-        self.assertEqual(backend.ensure_capacity.call_args.args[0], 16)
-
-
-class TestReserveDsv4Paged(CustomTestCase):
-    def _info(self, page_bytes, n_buffers=1, n_states=0, page_slots=1) -> Any:
-        return SimpleNamespace(
-            buffer_info=SimpleNamespace(
-                page_bytes=page_bytes,
-                page_slots=page_slots,
-                buffers=[object()] * n_buffers,
-                states=[
-                    SimpleNamespace(pages=torch.zeros(1, 3)) for _ in range(n_states)
-                ],
-            ),
-            layer_ids=[0],
-        )
-
-    def test_non_npu_returns(self):
-        with (
-            patch.object(hm, "is_npu", return_value=False),
-            patch.object(hm, "get_host_memory_backend") as get_backend,
-        ):
-            hm.reserve_dsv4_paged_host_memory(
-                infos={},
-                num_host_pages=1,
-                swa_num_host_pages=1,
-                c128_num_host_pages=1,
-                num_draft_swa_layers=0,
-            )
-        get_backend.assert_not_called()
-
-    def test_layer_first_with_c4_and_c128(self):
-        backend = MagicMock()
         infos = {
-            PoolName.SWA: self._info(16, n_buffers=2),
-            PoolName.DEEPSEEK_V4_C4: self._info(32, n_buffers=1),
-            PoolName.DEEPSEEK_V4_C4_INDEXER: self._info(8, n_buffers=1),
-            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE: self._info(4, n_buffers=1),
-            PoolName.DEEPSEEK_V4_C4_ROPE: self._info(4, n_buffers=1),
-            PoolName.DEEPSEEK_V4_C4_STATE: self._info(0, n_buffers=0, n_states=2),
-            PoolName.DEEPSEEK_V4_C128: self._info(16, n_buffers=1),
-            PoolName.DEEPSEEK_V4_C128_ROPE: self._info(4, n_buffers=1),
+            PoolName.DEEPSEEK_V4_C1: region(3, 10, 128),
+            PoolName.DEEPSEEK_V4_C1_INDEXER: region(6, 4, 64),
         }
-        memory = SimpleNamespace(hicache_mem_layout="layer_first")
-        npu_ns = SimpleNamespace(current_device=MagicMock(return_value=0))
-        with (
-            patch.object(hm, "is_npu", return_value=True),
-            patch.object(hm, "get_memory", return_value=memory),
-            patch.object(hm, "get_host_memory_backend", return_value=backend),
-            patch.object(torch, "npu", npu_ns, create=True),
-        ):
-            hm.reserve_dsv4_paged_host_memory(
-                infos=infos,
-                num_host_pages=10,
-                swa_num_host_pages=5,
-                c128_num_host_pages=2,
-                num_draft_swa_layers=1,
-            )
-        # SWA: (2+1)*5*16=240; C4+indexer+scale+rope: 10*(32+8+4+4)=480;
-        # C4 states: 2*(5*3)=30; C128+rope: 2*(16+4)=40 -> 790B total.
-        backend.ensure_capacity.assert_called_once_with(790, 0)
-
-    def test_page_first_without_ratio_pools(self):
-        backend = MagicMock()
-        infos = {PoolName.SWA: self._info(16, n_buffers=2)}
         memory = SimpleNamespace(hicache_mem_layout="page_first")
-        npu_ns = SimpleNamespace(current_device=MagicMock(return_value=0))
         with (
-            patch.object(hm, "is_npu", return_value=True),
-            patch.object(hm, "get_memory", return_value=memory),
-            patch.object(hm, "get_host_memory_backend", return_value=backend),
-            patch.object(torch, "npu", npu_ns, create=True),
+            patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
         ):
-            hm.reserve_dsv4_paged_host_memory(
-                infos=infos,
-                num_host_pages=10,
-                swa_num_host_pages=5,
-                c128_num_host_pages=2,
-                num_draft_swa_layers=0,
+            entries = assembler._dsv4_low_ratio_entries(
+                kv, infos, 128, 3, 1, defer_allocation=True
             )
-        # one block for the entire pool (page-first): 2 buffers * 5 pages * 16B
-        self.assertEqual(backend.ensure_capacity.call_args.args[0], 2 * 5 * 16)
-
-    def test_no_backend_no_reserve(self):
-        infos = {PoolName.SWA: self._info(16, n_buffers=1)}
-        memory = SimpleNamespace(hicache_mem_layout="page_first")
-        npu_ns = SimpleNamespace(current_device=MagicMock(return_value=0))
-        with (
-            patch.object(hm, "is_npu", return_value=True),
-            patch.object(hm, "get_memory", return_value=memory),
-            patch.object(hm, "get_host_memory_backend", return_value=None),
-            patch.object(torch, "npu", npu_ns, create=True),
-        ):
-            hm.reserve_dsv4_paged_host_memory(
-                infos=infos,
-                num_host_pages=10,
-                swa_num_host_pages=5,
-                c128_num_host_pages=2,
-                num_draft_swa_layers=0,
-            )
-        npu_ns.current_device.assert_not_called()
-
-    def test_v41_tiling_and_mismatch_error(self):
-        backend = MagicMock()
-        memory = SimpleNamespace(hicache_mem_layout="page_first")
-        npu_ns = SimpleNamespace(current_device=MagicMock(return_value=0))
-        infos = {
-            PoolName.DEEPSEEK_V4_C1: self._info(10, page_slots=128),
-            PoolName.DEEPSEEK_V4_C1_INDEXER: self._info(4, page_slots=64),
-        }
-        with (
-            patch.object(hm, "is_npu", return_value=True),
-            patch.object(hm, "get_memory", return_value=memory),
-            patch.object(hm, "get_host_memory_backend", return_value=backend),
-            patch.object(torch, "npu", npu_ns, create=True),
-        ):
-            hm.reserve_dsv4_paged_host_memory(
-                infos=infos,
-                num_host_pages=3,
-                swa_num_host_pages=0,
-                c128_num_host_pages=0,
-                num_draft_swa_layers=0,
-            )
-            backend.ensure_capacity.assert_called_once_with(3 * 10 + 3 * 2 * 4, 0)
-            bad_infos = {
-                PoolName.DEEPSEEK_V4_C1: self._info(10, page_slots=128),
-                PoolName.DEEPSEEK_V4_C1_INDEXER: self._info(4, page_slots=48),
-            }
-            with self.assertRaisesRegex(ValueError, "not tiled by native pages"):
-                hm.reserve_dsv4_paged_host_memory(
-                    infos=bad_infos,
-                    num_host_pages=3,
-                    swa_num_host_pages=0,
-                    c128_num_host_pages=0,
-                    num_draft_swa_layers=0,
-                )
+        lengths = [
+            size for entry in entries for size in entry.host_pool.get_mapping_lengths()
+        ]
+        self.assertEqual(lengths, [3 * 10, 3 * 2 * 4])
 
 
 class TestPinnedStaging(CustomTestCase):
