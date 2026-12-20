@@ -387,10 +387,17 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         self.assertEqual(plan.static_dispatch[0, 1].tolist(), [4, 4])
         self.assertEqual(plan.logical_to_physical[0, 4].tolist(), [1, -1])
 
-        # Same average loads, but the smaller swap overshoots on the first step.
-        # It improves both the sum and P95, yet the primary peak is lower there.
+        # Same averages. The swap beats the live peak on both steps, but
+        # the primary saves 12 instead of 8 assignments on the first step.
         plan = self._plan_static_two_swaps(
-            [[0, 400, 200, 430, 300, 288, 382, 0], [0, 400, 200, 570, 300, 288, 242, 0]]
+            [[0, 400, 200, 454, 300, 288, 358, 0], [0, 400, 200, 546, 300, 288, 266, 0]]
+        )
+        self.assertEqual(plan.physical_to_logical.tolist(), [[0, 4, 5, 3, 1, 2, 6, 0]])
+
+        # The swap now beats the primary on both steps, but raises the
+        # first live peak from 1030 to 1070 despite improving the sum and P95.
+        plan = self._plan_static_two_swaps(
+            [[0, 400, 200, 430, 300, 342, 328, 0], [0, 400, 200, 570, 300, 234, 296, 0]]
         )
         self.assertEqual(plan.physical_to_logical.tolist(), [[0, 4, 5, 3, 1, 2, 6, 0]])
 

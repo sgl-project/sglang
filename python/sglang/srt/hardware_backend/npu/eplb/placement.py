@@ -767,8 +767,9 @@ def _score_static_swaps(
     peak = bound.max(1)
     best = peak_gain(observed.peak, peak, observed.total, ranks)
     if primary is not None:
-        # Compare the same conservative peak bounds at every recorded step.
-        if not best:
+        # A burst can hide regressions on smaller steps. Only replace an
+        # admitted plan if the swap also preserves every observed live peak.
+        if not best or np.any(peak > observed.peak):
             return 0.0
         baseline = static_rank_load_bound(
             slots, primary[current].T // local, sources, ranks
