@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -93,6 +93,130 @@ def destroy_mega_moe_buffers() -> None:
             del buffers[key]
 
 
+def can_pack_w4a8_experts(layer, prefix: str) -> bool:
+    """Use one set of expert rows for both fused phases and EPLB on A3."""
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+    from sglang.srt.runtime_context import get_context, process_model_config
+
+    config = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
+    if (
+        config is None
+        or getattr(config, "prefill", None) != "fused_op"
+        or getattr(config, "decode", None) != "fused_op"
+        or not get_context().is_config_namespace_published("model")
+        or getattr(process_model_config().hf_text_config, "model_type", None)
+        != "deepseek_v41"
+        or not is_npu_arch22()
+        or not torch.npu.get_device_name().startswith("Ascend910_93")
+    ):
+        return False
+    weight = getattr(layer, f"{prefix}_weight")
+    scale = getattr(layer, f"{prefix}_weight_scale")
+    bias = getattr(layer, f"{prefix}_scale_bias", None)
+    return (
+        weight.device.type == "npu"
+        and weight.dtype == torch.int8
+        and weight.ndim == 3
+        and weight.numel() > 0
+        and weight.shape[1] % 32 == 0
+        and weight.shape[2] % 16 == 0
+        and scale.shape == (weight.shape[0], 2 * weight.shape[1], 1)
+        and bias is not None
+        and bias.ndim == 3
+        and bias.shape[:2] == scale.shape[:2]
+        and scale.device == bias.device == weight.device
+        and scale.dtype == bias.dtype == torch.float32
+    )
+
+
+def _w4a8_expert_views(stacked: torch.Tensor) -> list[torch.Tensor]:
+    """Give the INT4 provider a zero-offset NZ descriptor for each expert."""
+    import torch_npu
+
+    from sglang.srt.hardware_backend.npu.eplb import _expert_storage_layout
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+    layout = _expert_storage_layout(stacked)
+    if (
+        layout.npu_format != int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
+        or layout.total_experts != stacked.shape[0]
+        or layout.storage_bytes != stacked.nbytes
+    ):
+        raise ValueError("Expected tile-aligned batched NZ storage for W4A8 MegaMoE")
+    _, rows, columns = stacked.shape
+    _, expert_bytes = layout.expert_byte_shape
+    metadata = {
+        "dtype": stacked.dtype,
+        "size": (rows, columns),
+        "stride": (columns, 1),
+        "storage_offset": 0,
+        "npu_format": layout.npu_format,
+    }
+    experts = []
+    for offset in range(0, layout.storage_bytes, expert_bytes):
+        storage = torch_npu._C._construct_storage_from_data_pointer(
+            stacked.data_ptr() + offset, stacked.device, expert_bytes
+        )
+        matrix = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+            metadata, storage
+        )
+        if torch_npu.get_storage_size(matrix) * matrix.element_size() != expert_bytes:
+            raise ValueError("W4A8 MegaMoE expert NZ layout does not match the batch")
+        packed = matrix.view(torch.int32)
+        packed._mega_moe_owner = stacked
+        experts.append(packed)
+    return experts
+
+
+class _W4A8Experts(NamedTuple):
+    weight: torch.Tensor
+    scale: torch.Tensor
+    bias: torch.Tensor
+    operands: tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]
+
+
+def pack_w4a8_experts(layer, prefix: str) -> None:
+    """Make the named parameters own exactly the rows read by captured graphs."""
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+    weight = getattr(layer, f"{prefix}_weight")
+    scale = getattr(layer, f"{prefix}_weight_scale")
+    bias = getattr(layer, f"{prefix}_scale_bias")
+    source = (
+        weight.detach().transpose(1, 2).clone(memory_format=torch.contiguous_format)
+    )
+    stacked = format_cast(source, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
+    words = (
+        scale.detach().transpose(1, 2).contiguous().view(torch.int32).to(torch.int64)
+    )
+    words.bitwise_and_(0xFFFFFFFF).bitwise_or_(1 << 46)
+    compensation = bias.detach().contiguous()
+    name = f"_mega_moe_{prefix}_weights"
+    saved = getattr(layer, name, None)
+    if saved is None:
+        operands = (
+            _w4a8_expert_views(stacked),
+            list(words.flatten(1).view(torch.uint64).unbind(0)),
+            list(compensation.unbind(0)),
+        )
+        saved = _W4A8Experts(stacked, words, compensation, operands)
+        setattr(layer, name, saved)
+    else:
+        sources = (stacked, words, compensation)
+        if not isinstance(saved, _W4A8Experts) or any(
+            dest.shape != src.shape
+            or dest.dtype != src.dtype
+            or dest.device != src.device
+            for dest, src in zip(saved[:3], sources, strict=True)
+        ):
+            raise ValueError(f"Incompatible W4A8 MegaMoE reload for {prefix}")
+        for dest, src in zip(saved[:3], sources, strict=True):
+            dest.copy_(src)
+    weight.data = saved.weight.view(torch.int32)
+    scale.data = saved.scale
+    bias.data = saved.bias
+
+
 def prepare_mega_moe_arch22_weights(
     layer, prefix, weight, *, packed_int4=False
 ) -> bool:
@@ -115,6 +239,10 @@ def prepare_mega_moe_arch22_weights(
     # entire stack to NZ. Each expert needs its own NZ storage descriptor.
     name = f"_mega_moe_{prefix}_weights"
     previous = getattr(layer, name, None)
+    if isinstance(previous, _W4A8Experts):
+        raise ValueError(
+            f"Cannot change the W4A8 MegaMoE layout on reload for {prefix}"
+        )
     experts = []
     for source_expert in weight.unbind(0):
         # A contiguous expert view can still share the full stack's storage.
@@ -147,6 +275,8 @@ def release_mega_moe_stacked_weight(layer, prefix) -> None:
 
 def _arch22_expert_args(layer, prefix, int4, quantized):
     weights = getattr(layer, f"_mega_moe_{prefix}_weights")
+    if isinstance(weights, _W4A8Experts):
+        return weights.operands
     scale = getattr(layer, f"{prefix}_weight_scale", None)
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
