@@ -120,10 +120,11 @@ def find_matched_target(
     targets: Iterable[str],
     fused_mapping: Mapping[str, List[str]] = MappingProxyType({}),
     scheme_key: Optional[Callable[[str], Any]] = None,
-) -> str:
+) -> Optional[str]:
     """
     Helper function to look up which "target" in the compressed-tensors
-    config that a layer corresponds to.
+    config that a layer corresponds to. Returns None when no target matches;
+    such a layer is stored unquantized.
 
     Recall that a compressed-tensors configs has a concept of
     config_groups, where each layer can be quantized with with a different
@@ -136,7 +137,8 @@ def find_matched_target(
     Second, we try to match the module's name with a target
     Third, we try to map the layer_name to a list of fused module names.
         *All* component module names must match in order for a match to be
-        successful. A successful match returns the first component target
+        successful. A successful match returns the first component target.
+        A partial match raises ValueError.
 
     :param layer_name: layer name
     :param module: torch.nn.Module
@@ -161,12 +163,6 @@ def find_matched_target(
             scheme_key=scheme_key,
         )
     )
-
-    if matched_target is None:
-        raise ValueError(
-            f"Unable to find matching target for {layer_name} in the "
-            "compressed-tensors config."
-        )
 
     return matched_target
 
@@ -222,7 +218,7 @@ def _match_fused_layer(
     target_layers. Returns first value in fused_mapping which matches targets
 
     Implements an "all" matching strategy where a fused layer matches iff
-    "all" of its components match
+    "all" of its components match, and raises if only some of them match
 
     :param layer_name: layer name
     :param target_layers: list of targets to match the layer against
@@ -254,8 +250,12 @@ def _match_fused_layer(
         else:
             unfused_matches.append(None)
 
-    if not all(unfused_matches):
+    if not any(unfused_matches):
         return None
+
+    # One fused weight cannot hold a quantized shard next to a bf16 one.
+    if not all(unfused_matches):
+        raise _mixed_shard_schemes_error(fused_mapping[fused], layer_name)
 
     # Exact per-shard targets can give the shards different schemes (FP8 q/k,
     # INT4 v); taking the first one would build v with q's scheme.
