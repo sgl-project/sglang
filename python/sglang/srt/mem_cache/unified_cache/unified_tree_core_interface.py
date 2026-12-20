@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import msgspec
 
@@ -17,6 +17,9 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 # Tree node id -- the node handle used outside the TreeCore. The concrete tree
 # node is a TreeCore-internal type.
 NodeId = int
+PageMetricsObserver = Callable[
+    [Sequence[float], Sequence[float], Sequence[float]], None
+]
 
 
 class BaseEvictionResult(msgspec.Struct):
@@ -215,6 +218,24 @@ class UnifiedTreeCoreInterface(ABC):
     kv_events: KVCacheEventRecorder
 
     # ==== Tree API ====
+
+    def configure_page_metrics(
+        self,
+        sample_rate: float,
+        observe: PageMetricsObserver,
+        *,
+        clock: Callable[[], float] | None = None,
+        draws: list[float] | None = None,
+    ) -> None:
+        """Optional on an empty tree. Zero disables tracking. Report batches of
+        lifetimes, idle times and reuse gaps in seconds by operation return.
+        Tests can supply monotonic seconds and uniform draws in adoption order.
+        """
+
+    def record_page_reuse(self, node_id: NodeId, prefix_len: int) -> None:
+        """Record complete FULL pages consumed by one committed admission.
+        The caller supplies a device path endpoint and absolute token count.
+        """
 
     def take_events(self) -> list:
         """Hand the queued KV placement events to the Controller."""

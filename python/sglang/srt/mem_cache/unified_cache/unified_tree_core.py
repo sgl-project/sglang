@@ -72,6 +72,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     node_component_records,
     windows_stand_alone,
 )
+from sglang.srt.mem_cache.unified_cache.page_metrics import PageMetrics
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -83,6 +84,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     EvictDeviceNextNodeResult,
     InsertStepResult,
     NodeId,
+    PageMetricsObserver,
     RadixCacheWalkResult,
     TreePathNodeInfo,
     UnifiedTreeCoreInterface,
@@ -548,9 +550,32 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             lora_names=params.kv_event_lora_names,
         )
 
+        self.page_metrics: PageMetrics | None = None
         self.reset()
 
     # ==== Tree API ====
+
+    def configure_page_metrics(
+        self,
+        sample_rate: float,
+        observe: PageMetricsObserver,
+        *,
+        clock: Callable[[], float] | None = None,
+        draws: list[float] | None = None,
+    ) -> None:
+        if not 0 <= sample_rate <= 1:
+            raise ValueError("Page metrics sample rate must be in [0, 1]")
+        self.page_metrics = (
+            PageMetrics(self.page_size, sample_rate, observe, clock, draws)
+            if sample_rate
+            else None
+        )
+
+    def record_page_reuse(self, node_id: NodeId, prefix_len: int) -> None:
+        if self.page_metrics is not None:
+            node = self._node_arena.get(node_id)
+            if node is not None:
+                self.page_metrics.reuse(node, prefix_len)
 
     def _session_lru_predicate(self, ct: ComponentType):
         if not self.enable_session_radix_cache or ct is BASE_COMPONENT_TYPE:
@@ -560,6 +585,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
         match result."""
+        if self.page_metrics is not None:
+            self.page_metrics.samples.clear()
         # End suspended walks while their session-cursor sentinels still
         # belong to the old LRUs, clearing any pending internal victim.
         for component in self.components:
@@ -1706,6 +1733,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
+        if self.page_metrics is not None:
+            self.page_metrics.split(child, new_node)
         new_node.parent.children[key.child_key(self.page_size)] = new_node
 
         # Buffer-mode dependencies are tracked by the cache, without an ack here.
@@ -1763,6 +1792,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # on a root path carrying the same base.
         new_node.rotation_base = rotation_base
         new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
+        if self.page_metrics is not None:
+            self.page_metrics.adopt(new_node)
         parent.children[key.child_key(self.page_size)] = new_node
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += self.components_by_type[
             BASE_COMPONENT_TYPE
@@ -1787,6 +1818,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cd = node.component_data[ct]
         assert cd.value is None
         cd.value = fresh_value.clone()
+        if self.page_metrics is not None:
+            self.page_metrics.adopt(node)
         n = self.components_by_type[ct].reclaimable_value_len(node)
         if cd.lock_ref > 0:
             self.component_protected_size_[ct] += n
