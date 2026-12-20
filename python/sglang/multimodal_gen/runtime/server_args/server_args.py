@@ -73,6 +73,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     parse_request_time_limits,
 )
+from sglang.multimodal_gen.runtime.observability.logging import (
+    _sanitize_for_logging,
+    configure_logger,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -90,11 +94,7 @@ from sglang.multimodal_gen.runtime.utils.common import (
     is_port_available,
     normalize_gpu_ids,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
 from sglang.multimodal_gen.runtime.weights.source import (
     is_explicit_weight_file_reference,

@@ -20,6 +20,9 @@ from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints import http_server
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
 from sglang.multimodal_gen.runtime.managers import request_watchdog
 from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     ExecutionReporter,
@@ -30,7 +33,6 @@ from sglang.multimodal_gen.runtime.managers.request_watchdog import (
 )
 from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 
 LIMITS = {"t2va": 20.0, "fl2va": 30.0, "ref2va": 120.0}
 

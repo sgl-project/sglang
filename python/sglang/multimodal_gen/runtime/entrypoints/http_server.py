@@ -54,6 +54,10 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training import (
     rollout_api,
     weights_api,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+    run_zeromq_broker,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
@@ -61,17 +65,13 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
 from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     start_request_watchdog,
 )
+from sglang.multimodal_gen.runtime.observability.logging import (
+    globally_suppress_loggers,
+)
 from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
 from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
-from sglang.multimodal_gen.runtime.scheduler_client import (
-    async_scheduler_client,
-    run_zeromq_broker,
-)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    globally_suppress_loggers,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.warmup.server import (
     run_async_client_warmup,
     should_run_synthetic_server_warmup,
