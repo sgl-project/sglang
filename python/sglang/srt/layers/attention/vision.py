@@ -1561,12 +1561,14 @@ def can_measure_vision_backends(
         is_cuda()
         # ViT CUDA graph runners prepare metadata for one named backend
         and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-        # A warmup image may reach only one DP rank or DP scheduler. Never start
-        # a timing sweep on another rank during the first live request.
+        # A warmup image may reach only one DP rank (or, for towers without
+        # per-rank startup warmup, only one DP scheduler). Never start a timing
+        # sweep on another rank during the first live request.
         and not (
             not dp_warms_all_ranks
             and (
-                (dp_sharded and parallel.attn_tp_size > 1) or parallel.num_dp_ranks > 1
+                (dp_sharded and parallel.attn_tp_size > 1)
+                or (always_dp_sharded and parallel.num_dp_ranks > 1)
             )
         )
         and not deterministic

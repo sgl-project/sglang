@@ -327,6 +327,8 @@ def test_kimi_k3_sm103_small_backend_runs_eager_and_uses_fa4_during_graph_captur
     monkeypatch,
 ):
     calls = []
+    capture_queries = 0
+    capturing = False
 
     class RecordingBackend(torch.nn.Module):
         def __init__(self, label: str):
@@ -337,11 +339,17 @@ def test_kimi_k3_sm103_small_backend_runs_eager_and_uses_fa4_during_graph_captur
             calls.append(self.label)
             return q
 
+    def spy_capturing(_x):
+        nonlocal capture_queries
+        capture_queries += 1
+        return capturing
+
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
     monkeypatch.setattr(vision, "get_device_capability", lambda: (10, 3))
     monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
     monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: (10, 3))
     monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: True)
+    monkeypatch.setattr(kimi_k3_vl, "_is_cuda_graph_capturing", spy_capturing)
     monkeypatch.setattr(
         kimi_k3_vl,
         "get_context",
@@ -358,12 +366,9 @@ def test_kimi_k3_sm103_small_backend_runs_eager_and_uses_fa4_during_graph_captur
         lambda **_kw: RecordingBackend("triton_attn"),
     )
 
-    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
-        config = _make_tower_config(num_layers=1)
-        tower = KimiK3VisionTower(config).eval()
-
-    block = tower.encoder.blocks[0]
-    assert block._small_qkv_backend is not None
+    config = _make_tower_config(num_layers=2)
+    tower = KimiK3VisionTower(config).eval()
+    assert all(b._small_qkv_backend is not None for b in tower.encoder.blocks)
 
     x = torch.randn(4, 8)
     grid_thws = torch.tensor([[1, 2, 2]])
@@ -374,26 +379,118 @@ def test_kimi_k3_sm103_small_backend_runs_eager_and_uses_fa4_during_graph_captur
         dtype=x.dtype,
     )
 
-    # Eager small forward (including ViT graph cache misses) uses Triton.
-    block._attention(
-        x,
-        metadata.attention.cu_seqlens,
-        metadata.rope_freqs_cis,
-        metadata.attention,
-        use_fused_rope=False,
-    )
-    assert calls == ["triton_attn"]
+    # With ViT graphs disabled, eager small forward uses Triton with 0 capture queries.
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
+        tower.encoder(x, grid_thws, forward_metadata=metadata)
+    assert calls == ["triton_attn", "triton_attn"]
+    assert capture_queries == 0
 
-    # During CUDA graph capture, switches to FA4 even for small images.
-    monkeypatch.setattr(kimi_k3_vl, "_is_cuda_graph_capturing", lambda _x: True)
-    block._attention(
-        x,
-        metadata.attention.cu_seqlens,
-        metadata.rope_freqs_cis,
-        metadata.attention,
-        use_fused_rope=False,
+    # With ViT graphs enabled, eager small miss queries capture ONCE per encoder forward.
+    calls.clear()
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
+        tower.encoder(x, grid_thws, forward_metadata=metadata)
+        assert calls == ["triton_attn", "triton_attn"]
+        assert capture_queries == 1
+
+        # During CUDA graph capture, switches all layers to FA4 with 1 capture query.
+        calls.clear()
+        capturing = True
+        tower.encoder(x, grid_thws, forward_metadata=metadata)
+        assert calls == ["fa4", "fa4"]
+        assert capture_queries == 2
+
+
+def test_kimi_k3_deterministic_and_unavailable_fa4_and_explicit_override(monkeypatch):
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(kimi_k3_vl, "is_cuda", lambda: True)
+    monkeypatch.setattr(kimi_k3_vl, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: False)
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda _ns: False),
     )
-    assert calls == ["triton_attn", "fa4"]
+
+    # Unavailable FA4 on SM103 falls back to SDPA for large shapes but keeps Triton for small eager images.
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("sdpa", None, True)
+
+    # Deterministic / RL-on-policy inference must pin a single backend (no Triton/FA4 split).
+    monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", lambda: True)
+    det_exec = SimpleNamespace(
+        deterministic=SimpleNamespace(
+            enable_deterministic_inference=True, rl_on_policy_target=None
+        )
+    )
+    monkeypatch.setattr(kimi_k3_vl, "get_exec", lambda: det_exec)
+    monkeypatch.setattr(vision, "get_exec", lambda: det_exec)
+    monkeypatch.setattr(
+        kimi_k3_vl,
+        "get_context",
+        lambda: SimpleNamespace(
+            is_config_namespace_published=lambda ns: ns in ("mm", "exec")
+        ),
+    )
+    monkeypatch.setattr(
+        vision,
+        "get_context",
+        lambda: SimpleNamespace(
+            is_config_namespace_published=lambda ns: ns in ("mm", "exec")
+        ),
+    )
+    monkeypatch.setattr(
+        kimi_k3_vl, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("fa4", None, False)
+
+    mm_auto = SimpleNamespace(mm_attention_backend="auto", mm_enable_dp_encoder=False)
+    monkeypatch.setattr(kimi_k3_vl, "get_mm", lambda: mm_auto)
+    monkeypatch.setattr(vision, "get_mm", lambda: mm_auto)
+    monkeypatch.setattr(
+        vision, "get_parallel", lambda: SimpleNamespace(attn_tp_size=1, num_dp_ranks=1)
+    )
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
+        assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == (
+            "fa4",
+            None,
+            False,
+        )
+
+    # Non-always-sharded towers (e.g. Qwen3-VL with DP=2) are NOT blocked by K3's replica guard.
+    non_det_exec = SimpleNamespace(
+        deterministic=SimpleNamespace(
+            enable_deterministic_inference=False, rl_on_policy_target=None
+        )
+    )
+    monkeypatch.setattr(vision, "get_exec", lambda: non_det_exec)
+    monkeypatch.setattr(
+        vision, "get_parallel", lambda: SimpleNamespace(attn_tp_size=1, num_dp_ranks=2)
+    )
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
+        assert (
+            vision.can_measure_vision_backends(
+                dp_warms_all_ranks=False, always_dp_sharded=False
+            )
+            is True
+        )
+        assert (
+            vision.can_measure_vision_backends(
+                dp_warms_all_ranks=False, always_dp_sharded=True
+            )
+            is False
+        )
+
+    # Explicit backend returns before probing default FA3/FA4 availability.
+    def fail_probe():
+        raise AssertionError("explicit override must not probe default FA3/FA4")
+
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(kimi_k3_vl, "_is_fa3_available", fail_probe)
+    monkeypatch.setattr(kimi_k3_vl, "_is_fa4_available", fail_probe)
+    monkeypatch.setattr(
+        kimi_k3_vl, "get_mm", lambda: SimpleNamespace(mm_attention_backend="sdpa")
+    )
+    assert kimi_k3_vl._resolve_attention_backend(head_dim=72) == ("sdpa", None, False)
 
 
 def test_kimi_k3_rejects_fa3_on_blackwell_with_real_context_and_unknown_backend(

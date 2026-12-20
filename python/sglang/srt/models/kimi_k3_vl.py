@@ -40,7 +40,7 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.layers.attention.vision_auto import VisionAutoAttention
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
-from sglang.srt.runtime_context import get_context, get_mm, get_platform
+from sglang.srt.runtime_context import get_context, get_exec, get_mm, get_platform
 from sglang.srt.utils import (
     get_device_capability,
     is_cuda,
@@ -94,8 +94,22 @@ def _is_fa4_available() -> bool:
     return is_flash_attention_v4_available()
 
 
-def _use_sm103_eager_triton(backend: str) -> bool:
-    return backend == "fa4" and is_cuda() and get_device_capability() == (10, 3)
+def _is_deterministic_or_rl_on_policy() -> bool:
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    deterministic = get_exec().deterministic
+    return (
+        deterministic.enable_deterministic_inference
+        or deterministic.rl_on_policy_target is not None
+    )
+
+
+def _use_sm103_eager_triton() -> bool:
+    return (
+        is_cuda()
+        and get_device_capability() == (10, 3)
+        and not _is_deterministic_or_rl_on_policy()
+    )
 
 
 def _is_cuda_graph_capturing(x: torch.Tensor) -> bool:
@@ -112,13 +126,23 @@ def _resolve_attention_backend(
       ``auto_incumbent`` as its baseline.
     - ``use_sm103_eager_triton`` keeps Triton on small eager SM103 forwards
       (including ViT CUDA-graph eager misses) while FA4 handles large batches
-      and CUDA-graph capture/replay.
+      and CUDA-graph capture/replay, disabled under deterministic/RL-on-policy
+      inference so graph history never changes the kernel.
     """
     override_backend = (
         get_mm().mm_attention_backend
         if get_context().is_config_namespace_published("mm")
         else None
     )
+    if override_backend not in (None, "auto"):
+        if override_backend not in QKV_BACKEND_IMPL:
+            raise ValueError(
+                f"Unsupported Kimi-K3 vision attention backend: {override_backend}"
+            )
+        if override_backend == "fa3" and get_platform().is_blackwell:
+            raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
+        return override_backend, None, False
+
     incumbent = _default_backend(None, head_size=head_dim)
     if incumbent == "fa3" and is_cuda() and not _is_fa3_available():
         incumbent = "sdpa"
@@ -126,23 +150,15 @@ def _resolve_attention_backend(
         incumbent = "sdpa"
 
     if override_backend is None:
-        return incumbent, None, _use_sm103_eager_triton(incumbent)
-    if override_backend == "auto":
-        # K3 always shards images across TP ranks via run_dp_sharded_vision_model_on_items
-        # regardless of --mm-enable-dp-encoder, so gate auto on actual sharding.
-        if can_measure_vision_backends(
-            dp_warms_all_ranks=False,
-            always_dp_sharded=True,
-        ):
-            return "auto", incumbent, False
-        return incumbent, None, _use_sm103_eager_triton(incumbent)
-    if override_backend not in QKV_BACKEND_IMPL:
-        raise ValueError(
-            f"Unsupported Kimi-K3 vision attention backend: {override_backend}"
-        )
-    if override_backend == "fa3" and get_platform().is_blackwell:
-        raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
-    return override_backend, None, False
+        return incumbent, None, _use_sm103_eager_triton()
+    # K3 always shards images across TP ranks via run_dp_sharded_vision_model_on_items
+    # regardless of --mm-enable-dp-encoder, so gate auto on actual sharding.
+    if can_measure_vision_backends(
+        dp_warms_all_ranks=False,
+        always_dp_sharded=True,
+    ):
+        return "auto", incumbent, False
+    return incumbent, None, _use_sm103_eager_triton()
 
 
 def apply_rope(
@@ -494,6 +510,7 @@ class MoonViTEncoderLayer(nn.Module):
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
+        use_small_backend: bool = False,
     ) -> torch.Tensor:
         xqkv = self.wqkv(x)
         qkv_shape = xqkv.size()[:-1] + (
@@ -512,12 +529,7 @@ class MoonViTEncoderLayer(nn.Module):
         if not self._accepts_strided_qkv:
             xv = xv.contiguous()
         backend = self.qkv_backend
-        if (
-            self._small_qkv_backend is not None
-            and not _is_cuda_graph_capturing(x)
-            and forward_metadata.max_seqlen <= _SM103_TRITON_MAX_SEQLEN
-            and x.shape[0] * forward_metadata.max_seqlen < _SM103_FA4_MIN_ATTENTION_WORK
-        ):
+        if use_small_backend and self._small_qkv_backend is not None:
             backend = self._small_qkv_backend
         elif self._measures_backends:
             # reuse the bucket decision resolved by earlier layers in this forward
@@ -540,6 +552,7 @@ class MoonViTEncoderLayer(nn.Module):
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
+        use_small_backend: bool = False,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.norm0(hidden_states)
@@ -549,6 +562,7 @@ class MoonViTEncoderLayer(nn.Module):
             rope_freqs_cis,
             forward_metadata,
             use_fused_rope,
+            use_small_backend=use_small_backend,
         )
         hidden_states = residual + hidden_states
 
@@ -586,8 +600,8 @@ class MoonViT3dEncoder(nn.Module):
         self._use_sm103_eager_triton = use_sm103_eager_triton
         if use_sm103_eager_triton:
             print_info_once(
-                "Using fa4 with SM103 eager Triton fast path for small workloads "
-                "as multimodal attention backend."
+                f"Using {attention_backend} with SM103 eager Triton fast path "
+                "for small workloads as multimodal attention backend."
             )
         else:
             print_info_once(
@@ -722,6 +736,16 @@ class MoonViT3dEncoder(nn.Module):
         attention = forward_metadata.attention
         cu_seqlens = attention.cu_seqlens
         rope_freqs_cis = forward_metadata.rope_freqs_cis
+        use_small_backend = (
+            self._use_sm103_eager_triton
+            and attention.max_seqlen <= _SM103_TRITON_MAX_SEQLEN
+            and hidden_states.shape[0] * attention.max_seqlen
+            < _SM103_FA4_MIN_ATTENTION_WORK
+            and not (
+                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                and _is_cuda_graph_capturing(hidden_states)
+            )
+        )
 
         for block in self.blocks:
             hidden_states = block(
@@ -730,6 +754,7 @@ class MoonViT3dEncoder(nn.Module):
                 rope_freqs_cis,
                 attention,
                 forward_metadata.use_fused_rope,
+                use_small_backend=use_small_backend,
             )
 
         return self.final_layernorm(hidden_states)
