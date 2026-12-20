@@ -445,9 +445,6 @@ pub fn lower_chat(
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
-        // Python merges built-in web tools (or rejects the request) when
-        // `web_search_options` is set; lowering would silently drop it.
-        // An explicit null is Python's default and lowers as before.
         || raw
             .get("web_search_options")
             .is_some_and(|v| !v.is_null())
