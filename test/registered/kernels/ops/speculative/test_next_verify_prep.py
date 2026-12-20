@@ -432,7 +432,7 @@ def test_dspark_commit_swa_graph():
     bs, width = 87, 3
     loc = torch.arange(bs * width, device="cuda")
     loc[-1] = -1
-    mapping = torch.arange(loc.numel() + 1, device="cuda", dtype=torch.int32).flip(0)
+    mapping = torch.arange(loc.numel() + 1, device="cuda", dtype=torch.int64).flip(0)
     lens = torch.zeros(bs, device="cuda", dtype=torch.int32)
 
     committed_swa_locations(loc, mapping, lens, width)
@@ -444,7 +444,7 @@ def test_dspark_commit_swa_graph():
         lens.fill_(length)
         graph.replay()
         committed = torch.arange(width, device="cuda") < lens[:, None]
-        expected = torch.where(committed.flatten(), mapping[loc], -1)
+        expected = torch.where(committed.flatten(), mapping[loc], -1).int()
         torch.testing.assert_close(out, expected)
 
 
