@@ -462,10 +462,12 @@ def _selector_walk_kernel(
             exponentials = tl.exp(scaled - tl.max(scaled, axis=0))
             probabilities = exponentials / tl.sum(exponentials, axis=0)
             uniform = tl.load(uniforms_ptr + row * slots + slot)
-            index = tl.sum(
-                tl.where(uniform >= tl.cumsum(probabilities, axis=0), 1, 0), axis=0
-            )
-            index = tl.minimum(index, top_k - 1)
+            # A rounded CDF can end below one, even with trailing zero mass.
+            positive = probabilities > 0.0
+            hit = positive & (tl.cumsum(probabilities, axis=0) > uniform)
+            first = tl.min(tl.where(hit, offsets, top_k), axis=0)
+            last = tl.max(tl.where(positive, offsets, 0), axis=0)
+            index = tl.where(first < top_k, first, last)
         tl.store(q_ptr + base + offsets, probabilities)
         tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
         previous = index
