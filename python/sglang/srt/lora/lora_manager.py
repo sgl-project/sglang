@@ -34,7 +34,11 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    DSV41_ATTN_LORA_NAMES,
+    LoRAConfig,
+    get_normalized_target_modules,
+)
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
@@ -776,16 +780,32 @@ class LoRAManager:
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
         )
+        if self.target_modules & DSV41_ATTN_LORA_NAMES:
+            # Mega consumes packed projections and CP reorders the token rows.
+            if (
+                self.lora_backend.name != "triton_v2"
+                or get_parallel().attn_cp_size > 1
+                or get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 attention LoRA requires --lora-backend triton_v2 "
+                    "without CP or flashmla_mega. Use --dsv4-attn-backend flashmla."
+                )
+            if "self_attn.wo_a" in self.target_modules and getattr(
+                self.base_model, "wo_a_fp8", False
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 wo_a LoRA requires a BF16 base projection"
+                )
         self.lora_backend.validate_lora_targets(
             base_model=self.base_model,
             target_modules=self.target_modules,
         )
         self._validate_replicated_q_targets(self.target_modules)
 
-        if self._experts_shared_outer_override is not None:
-            self.experts_shared_outer_loras = self._experts_shared_outer_override
-        else:
-            self.experts_shared_outer_loras = self._detect_shared_outer_loras()
+        self.experts_shared_outer_loras = self._check_shared_outer_loras(
+            self.loras.values(), self._experts_shared_outer_override
+        )
         if self.experts_shared_outer_loras:
             logger.info(
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
@@ -817,41 +837,69 @@ class LoRAManager:
                         f"Failed to load LoRA adapter {lora_ref.lora_name}: {result.error_message}"
                     )
 
-    def _detect_shared_outer_loras(self) -> bool:
-        """Auto-detect shared outer LoRA format from loaded adapter weights.
+    def _check_shared_outer_loras(
+        self, adapters: Iterable[LoRAAdapter], shared_outer: Optional[bool]
+    ) -> bool:
+        """Validate routed factors and infer or check the shared-outer layout."""
+        targets = self.target_modules & {"gate_up_proj", "down_proj"}
+        if not targets:
+            return bool(shared_outer)
 
-        MoE adapters with shared outer experts store 3D tensors where
-        dim[0]=1 indicates weights shared across all experts, while
-        dim[0]=num_experts indicates per-expert weights.
-        Returns True if gate_up lora_A has expert_dim=1 (shared).
-
-        All loaded adapters that expose a 3D gate_up lora_A must agree;
-        mixed formats raise RuntimeError.
-        """
-        shared_outer: Optional[bool] = None
-        for adapter_id, adapter in self.loras.items():
+        num_experts = LoRAMemoryPool.get_num_routed_experts(self.base_model)
+        for adapter in adapters:
             for layer in adapter.layers:
                 for name, weight in layer.weights.items():
-                    if "gate_up_proj" not in name or "lora_A" not in name:
-                        continue
-                    if weight.dim() == 3:
-                        is_shared = weight.shape[0] == 1
-                    elif re.search(r"(?:shared_)?experts\.\d+\.", name):
-                        # Per-expert adapters keep numbered 2D expert weights;
-                        # they must count against the layout agreement too.
-                        is_shared = False
-                    else:
-                        continue
-                    if shared_outer is None:
-                        shared_outer = is_shared
-                    elif shared_outer != is_shared:
-                        raise RuntimeError(
-                            "Mixed shared-outer LoRA formats detected across "
-                            f"loaded adapters (conflict in adapter '{adapter_id}'). "
-                            "All MoE adapters must either all use shared outer "
-                            "experts (expert_dim=1) or all use per-expert weights."
+                    # Sparse IDs are global. Check them before EP filters nonlocal IDs.
+                    numbered = re.search(r"experts\.(-?\d+)\.([^.]+)\.", name)
+                    if numbered and ".experts." in name and numbered[2] in targets:
+                        eid = int(numbered[1])
+                        if eid < 0 or (num_experts and eid >= num_experts):
+                            raise ValueError(
+                                f"Routed LoRA weight {name!r} in adapter {adapter.uid!r} "
+                                f"has invalid expert ID {eid} (num_experts={num_experts})."
+                            )
+
+                    # Only unnumbered routed keys pack the global expert axis.
+                    packed = any(f".experts.{target}." in name for target in targets)
+                    if packed and weight.dim() != 3:
+                        raise ValueError(
+                            f"Unnumbered routed LoRA weight {name!r} in adapter "
+                            f"{adapter.uid!r} requires a 3D tensor with an expert dimension."
                         )
-        return bool(shared_outer) if shared_outer is not None else False
+
+                    is_outer = ("gate_up_proj" in name and "lora_A" in name) or (
+                        "down_proj" in name and "lora_B" in name
+                    )
+                    if packed and num_experts:
+                        count = weight.shape[0]
+                        if count != num_experts and not (is_outer and count == 1):
+                            expected = (
+                                f"1 or {num_experts}" if is_outer else num_experts
+                            )
+                            raise ValueError(
+                                f"Routed LoRA weight {name!r} in adapter {adapter.uid!r} "
+                                f"has expert dimension {count}, expected {expected}."
+                            )
+
+                    # Only the complete target pair enables the MoE wrapper.
+                    if len(targets) != 2 or not is_outer:
+                        continue
+                    if numbered:
+                        # Even a single numbered factor belongs to its named expert.
+                        is_shared = False
+                    elif weight.dim() == 3:
+                        is_shared = weight.shape[0] == 1
+                    else:
+                        continue  # Dense factors, including 2D shared_experts.
+                    if shared_outer is not None and shared_outer != is_shared:
+                        raise RuntimeError(
+                            f"Incompatible shared-outer LoRA layout for adapter "
+                            f"{adapter.uid!r}, weight {name!r}. All MoE adapters "
+                            "must agree on --experts-shared-outer-loras "
+                            f"(expected {shared_outer}, got {is_shared})."
+                        )
+                    shared_outer = is_shared
+        return bool(shared_outer)
 
     def init_lora_shapes(
         self,
@@ -870,7 +918,9 @@ class LoRAManager:
             )
             target_modules = self.target_modules
         elif target_modules:
-            self.target_modules = get_normalized_target_modules(target_modules)
+            self.target_modules = get_normalized_target_modules(
+                target_modules, self.base_hf_config
+            )
         else:
             self.target_modules = set()
 
@@ -914,7 +964,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules
+                config.target_modules, self.base_hf_config
             )
 
             if target_modules is not None:
@@ -985,14 +1035,7 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights()
-
-        warn_if_adapter_targets_embeddings(
-            lora_name=lora_ref.lora_name,
-            embedding_layer_names=lora_adapter.embedding_layers.keys(),
-            speculative_algorithm=self.speculative_algorithm,
-        )
-
-        self.loras[lora_ref.lora_id] = lora_adapter
+        self._register_lora_weights(lora_ref, lora_adapter)
 
     def load_lora_weights_from_tensors(
         self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
@@ -1009,7 +1052,15 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
+        self._register_lora_weights(lora_ref, lora_adapter)
 
+    def _register_lora_weights(self, lora_ref: LoRARef, lora_adapter: LoRAAdapter):
+        # Config alone cannot distinguish shared from per-expert outer factors.
+        pool = getattr(self, "memory_pool", None)
+        if pool is not None:
+            self._check_shared_outer_loras(
+                [lora_adapter], pool.experts_shared_outer_loras
+            )
         warn_if_adapter_targets_embeddings(
             lora_name=lora_ref.lora_name,
             embedding_layer_names=lora_adapter.embedding_layers.keys(),

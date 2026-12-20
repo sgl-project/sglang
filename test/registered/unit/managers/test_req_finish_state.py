@@ -87,14 +87,33 @@ class TestReqFinishMethods(CustomTestCase):
             routed_experts_start_len=-1,
         )
         req.logprob_start_len = 2
-        req.token_indices_to_pool = [1, 2]
         with patch("sglang.srt.managers.req.get_parallel") as parallel:
             parallel().tp_rank = 0
             req.set_finish_with_abort("rejected at intake")
         self.assertEqual(list(req.origin_input_ids), [0])
         self.assertEqual(req.logprob_start_len, -1)
         self.assertEqual(req.routed_experts_start_len, 0)
+
+    def test_abort_drops_the_positions_and_layout_of_the_prompt_it_replaced(self):
+        # The one-token forward would index its hidden states with the positions,
+        # and a packed decision read's layout no longer sums to the prompt.
+        req = Req(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=[1, 2, 3],
+            sampling_params=SamplingParams(),
+            return_logprob=True,
+            token_indices_to_pool=[1, 2],
+            multi_item_delimiter_indices=[2],
+            decision_layout=[1, 1, 1],
+        )
+        with patch("sglang.srt.managers.req.get_parallel") as parallel:
+            parallel().tp_rank = 0
+            req.set_finish_with_abort("rejected at intake")
+        self.assertEqual(list(req.origin_input_ids), [0])
         self.assertIsNone(req.token_indices_to_pool)
+        self.assertIsNone(req.multi_item_delimiter_indices)
+        self.assertIsNone(req.decision_layout)
 
 
 if __name__ == "__main__":
