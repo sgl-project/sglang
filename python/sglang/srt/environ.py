@@ -1463,6 +1463,13 @@ class Envs:
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
+    # Enable native Ascend 950 MXFP8 activation-quant fusions (norm/SwiGLU/gate).
+    SGLANG_NPU_ENABLE_MXFP8_FUSION = EnvBool(True)
+    # Ascend 950 online MXFP8 LM-head projection: "off" | "draft" | "all".
+    # Defaults to "off" so unrelated BF16 models avoid extra quantized weight
+    # memory (~1.03 B/param, e.g. ~528 MiB for a [131072, 4096] head) and
+    # numerical perturbation unless explicitly opted in.
+    SGLANG_NPU_ARCH35_MXFP8_LM_HEAD = EnvStr("off")
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).

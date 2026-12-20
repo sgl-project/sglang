@@ -89,8 +89,36 @@ from sglang.srt.utils.device import get_compiler_backend
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_tl_dflash_grouped_conv = None
+_tl_dflash_conv_finish_add_rmsnorm = None
+_tl_draft_split_qkv_qknorm_rope = None
+_tl_draft_split_qkv_qknorm_rope_kvcache = None
+_tl_draft_kv_knorm_rope_store = None
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+
+    try:
+        from sglang.srt.hardware_backend.npu.modules.muse_glimmer_tilelang import (
+            fused_dflash_conv_finish_add_rmsnorm as _tl_dflash_conv_finish_add_rmsnorm,
+            fused_draft_kv_knorm_rope_store as _tl_draft_kv_knorm_rope_store,
+            fused_draft_split_qkv_qknorm_rope as _tl_draft_split_qkv_qknorm_rope,
+            fused_draft_split_qkv_qknorm_rope_kvcache as _tl_draft_split_qkv_qknorm_rope_kvcache,
+            is_tilelang_available as _tl_dflash_available,
+            tilelang_dflash_grouped_conv as _tl_dflash_grouped_conv,
+        )
+
+        if not _tl_dflash_available():
+            _tl_dflash_grouped_conv = None
+            _tl_dflash_conv_finish_add_rmsnorm = None
+            _tl_draft_split_qkv_qknorm_rope = None
+            _tl_draft_split_qkv_qknorm_rope_kvcache = None
+            _tl_draft_kv_knorm_rope_store = None
+    except Exception:
+        _tl_dflash_grouped_conv = None
+        _tl_dflash_conv_finish_add_rmsnorm = None
+        _tl_draft_split_qkv_qknorm_rope = None
+        _tl_draft_split_qkv_qknorm_rope_kvcache = None
+        _tl_draft_kv_knorm_rope_store = None
 _is_gfx95 = is_hip() and is_gfx95_supported()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
@@ -364,6 +392,28 @@ class DFlashAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
             return q, k, v
 
+        if (
+            _tl_draft_split_qkv_qknorm_rope is not None
+            and getattr(self.q_norm, "bias", None) is None
+            and getattr(self.k_norm, "bias", None) is None
+            and hasattr(self.rotary_emb, "cos_sin_cache")
+            and getattr(self.rotary_emb, "rotary_dim", None) == self.head_dim
+            and getattr(self.rotary_emb, "is_neox_style", False)
+        ):
+            tl_qkv = _tl_draft_split_qkv_qknorm_rope(
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+            )
+            if tl_qkv is not None:
+                return tl_qkv
+
         if self.attn.layer_id == 0:
             self.rotary_emb.get_cos_sin_with_position(positions)
         q, k, v = split_qkv_rmsnorm_rope(
@@ -388,6 +438,85 @@ class DFlashAttention(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         if _is_npu:
+            fm = getattr(forward_batch, "forward_mode", None)
+            attn_backend = get_attn_backend() if fm is not None else None
+            pool = getattr(attn_backend, "token_to_kv_pool", None)
+            if (
+                fm is not None
+                and self.save_kv_cache
+                and _tl_draft_split_qkv_qknorm_rope_kvcache is not None
+                and self.v_scale is None
+                and not self.use_gemma_norm
+                and (fm.is_decode() or fm.is_target_verify())
+                and not fm.is_idle()
+                and pool is not None
+                and not getattr(pool, "is_quantized_kv_cache", False)
+                and not getattr(pool, "is_modelslim_mxfp8", False)
+                and forward_batch.out_cache_loc is not None
+                and not getattr(attn_backend, "use_mla", False)
+                and not getattr(attn_backend, "use_quant_flash_attn", False)
+                and getattr(self.q_norm, "bias", None) is None
+                and getattr(self.k_norm, "bias", None) is None
+                and hasattr(self.rotary_emb, "cos_sin_cache")
+                and getattr(self.rotary_emb, "rotary_dim", None) == self.head_dim
+                and getattr(self.rotary_emb, "is_neox_style", False)
+            ):
+                layers_mapping = getattr(pool, "layers_mapping", None)
+                if (
+                    layers_mapping is not None
+                    and layers_mapping[self.attn.layer_id][1]
+                ):
+                    kv_loc = attn_backend.forward_metadata.swa_out_cache_loc
+                else:
+                    kv_loc = forward_batch.out_cache_loc
+                if kv_loc is not None:
+                    k_cache, v_cache = pool.get_kv_buffer(self.attn.layer_id)
+                    if (
+                        k_cache is not None
+                        and v_cache is not None
+                        and k_cache.dtype == torch.bfloat16
+                        and v_cache.dtype == torch.bfloat16
+                        and k_cache.is_contiguous()
+                        and v_cache.is_contiguous()
+                    ):
+                        qkv, _ = self.qkv_proj(hidden_states)
+                        q_fused = _tl_draft_split_qkv_qknorm_rope_kvcache(
+                            qkv,
+                            positions,
+                            self.rotary_emb.cos_sin_cache,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            k_cache,
+                            v_cache,
+                            kv_loc,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            self.q_norm.variance_epsilon,
+                        )
+                        if q_fused is not None:
+                            if self.attention_sink_bias is None:
+                                attn_output = self.attn(
+                                    q_fused,
+                                    None,
+                                    None,
+                                    forward_batch,
+                                    save_kv_cache=False,
+                                )
+                            else:
+                                attn_output = self.attn(
+                                    q_fused,
+                                    None,
+                                    None,
+                                    forward_batch,
+                                    sinks=self.attention_sink_bias,
+                                    save_kv_cache=False,
+                                )
+                            attn_output = self.apply_attention_output(
+                                attn_output, hidden_states
+                            )
+                            output, _ = self.o_proj(attn_output)
+                            return output
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
@@ -565,6 +694,34 @@ class DFlashAttention(nn.Module):
                 self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
             )
             kv = F.linear(hidden_states, weight, bias)
+            k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+        elif (
+            _is_npu
+            and getattr(self.qkv_proj, "quant_method", None).__class__.__name__
+            == "NPUMXFP8LinearMethod"
+            and self.qkv_proj.bias is None
+            and hasattr(self.qkv_proj, "weight_scale_inv")
+        ):
+            # Ascend 950 MXFP8 column-slice fast path: weight [K, Q+2KV] and
+            # weight_scale_inv [K//64, Q+2KV, 2] are transpose views, so slicing
+            # [:, q_size:] preserves stride-1 K-reduction and skips computing Q.
+            from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                _npu_w8a8_mxfp8_quant_matmul,
+            )
+
+            kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
+            orig_dtype = hidden_states.dtype
+            x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+            qx, xs = npu_quant_ops.dynamic_mx_quant(x_2d, dst_type=torch.float8_e4m3fn)
+            kv = _npu_w8a8_mxfp8_quant_matmul(
+                qx,
+                self.qkv_proj.weight[:, kv_slice],
+                self.qkv_proj.weight_scale_inv[:, kv_slice, :],
+                xs,
+                output_dtype=orig_dtype,
+            ).reshape(*hidden_states.shape[:-1], 2 * self.kv_size)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
         else:
             # Fallback: compute full QKV and discard Q (keeps compatibility with quantized weights).
@@ -823,12 +980,39 @@ class DFlashMLP(nn.Module):
             and isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
             and tuple(self.gate_up_proj.weight.shape) in _GFX950_HIPBLASLT_WEIGHTS
         )
+        self._enable_npu_swiglu_mx_quant: Optional[bool] = None
+
+    def _can_run_npu_swiglu_mx_quant(self, gate_up: torch.Tensor) -> bool:
+        if not _is_npu:
+            return False
+        if self._enable_npu_swiglu_mx_quant is None:
+            self._enable_npu_swiglu_mx_quant = (
+                isinstance(self.act_fn, SiluAndMul)
+                and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()
+                and hasattr(getattr(torch.ops, "npu", None), "npu_swiglu_mx_quant")
+                and getattr(self.down_proj, "quant_method", None).__class__.__name__
+                == "NPUMXFP8LinearMethod"
+            )
+        return (
+            self._enable_npu_swiglu_mx_quant
+            and gate_up.ndim == 2
+            and gate_up.dtype == torch.bfloat16
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
             gate_up = F.linear(x, self.gate_up_proj.weight)
         else:
             gate_up, _ = self.gate_up_proj(x)
+        if self._can_run_npu_swiglu_mx_quant(gate_up):
+            qx, xs = torch.ops.npu.npu_swiglu_mx_quant(
+                gate_up,
+                activate_dim=-1,
+                activate_left=True,
+                dst_type=torch.float8_e4m3fn,
+            )
+            x, _ = self.down_proj((qx, xs))
+            return x
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -872,7 +1056,13 @@ class DFlashGroupedConv(nn.Module):
     """
 
     def __init__(
-        self, hidden_size: int, block_size: int, taps: int, group_size: int
+        self,
+        hidden_size: int,
+        block_size: int,
+        taps: int,
+        group_size: int,
+        quant_config=None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if hidden_size % group_size:
@@ -889,8 +1079,17 @@ class DFlashGroupedConv(nn.Module):
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base_kernel)
+        conv_quant = (
+            quant_config
+            if (_is_npu and getattr(quant_config, "use_mxfp8", False))
+            else None
+        )
         self.kernel_projection = ReplicatedLinear(
-            hidden_size, 2 * self.taps * self.num_groups, bias=False
+            hidden_size,
+            2 * self.taps * self.num_groups,
+            bias=False,
+            quant_config=conv_quant,
+            prefix=f"{prefix}.kernel_projection" if prefix else "",
         )
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
@@ -916,8 +1115,8 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
-        # NVIDIA only: the Triton kernel is not validated on ROCm.
-        if _is_cuda and hidden_states.is_cuda and hidden_states.dim() == 2:
+        # NVIDIA and Ascend NPU: Triton grouped conv replaces ~10 eager vector ops/call.
+        if (_is_cuda or _is_npu) and hidden_states.is_cuda and hidden_states.dim() == 2:
             return dflash_grouped_conv(
                 hidden_states=hidden_states,
                 delta=delta,
@@ -956,7 +1155,26 @@ class DFlashGroupedConv(nn.Module):
                 taps=self.taps,
                 num_groups=self.num_groups,
             )
-        coefficients = self.kernel_projection(hidden_states)[0].reshape(
+        proj = self.kernel_projection(hidden_states)[0]
+        if (
+            _is_npu
+            and _tl_dflash_grouped_conv is not None
+            and hidden_states.dim() == 2
+            and self.taps == 2
+        ):
+            coef_all = proj.reshape(hidden_states.shape[0], 4, self.num_groups)
+            out = _tl_dflash_grouped_conv(
+                hidden_states,
+                coef_all,
+                self.base_kernel[0],
+                0,
+                self.block_size,
+                self.group_size,
+                self.taps,
+            )
+            if out is not None:
+                return out, coef_all
+        coefficients = proj.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -965,6 +1183,26 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
+        if (
+            _is_npu
+            and _tl_dflash_grouped_conv is not None
+            and hidden_states.dim() == 2
+            and self.taps == 2
+            and coefficients.dim() == 3
+            and coefficients.shape[1] == 4
+        ):
+            out = _tl_dflash_grouped_conv(
+                hidden_states,
+                coefficients,
+                self.base_kernel[1],
+                1,
+                self.block_size,
+                self.group_size,
+                self.taps,
+            )
+            if out is not None:
+                return out
+            coefficients = coefficients[:, 2:, :]
         return self._convolve(hidden_states, coefficients, side=1)
 
     def finish_add_norm(
@@ -975,6 +1213,28 @@ class DFlashGroupedConv(nn.Module):
         norm: RMSNorm,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """``norm(finish(hidden_states, coefficients), residual)``, in one kernel on the fused path."""
+        if (
+            _is_npu
+            and _tl_dflash_conv_finish_add_rmsnorm is not None
+            and _is_plain_rmsnorm(norm)
+            and hidden_states.dim() == 2
+            and self.taps == 2
+            and coefficients.dim() == 3
+            and coefficients.shape[1] == 4
+        ):
+            tl_res = _tl_dflash_conv_finish_add_rmsnorm(
+                hidden_states,
+                coefficients,
+                self.base_kernel[1],
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                self.block_size,
+                self.group_size,
+                self.taps,
+            )
+            if tl_res is not None:
+                return tl_res
         if self._fused_applies(hidden_states) and _is_plain_rmsnorm(norm):
             return conv_finish_add_rmsnorm(
                 hidden_states,
@@ -1092,7 +1352,9 @@ class DFlashDecoderLayer(nn.Module):
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
+        if self.mlp_conv.fused or (
+            _is_npu and _tl_dflash_conv_finish_add_rmsnorm is not None
+        ):
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
@@ -1369,7 +1631,7 @@ class DFlashDraftModel(nn.Module):
                 rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
             )
 
-        def grouped_conv():
+        def grouped_conv(conv_prefix: str = ""):
             if not draft_config.conv_kernel_size:
                 return None
             return DFlashGroupedConv(
@@ -1377,6 +1639,8 @@ class DFlashDraftModel(nn.Module):
                 self.block_size,
                 draft_config.conv_kernel_size,
                 draft_config.conv_group_size,
+                quant_config=quant_config if self.quantizable else None,
+                prefix=conv_prefix,
             )
 
         self.layers = nn.ModuleList(
@@ -1385,8 +1649,12 @@ class DFlashDraftModel(nn.Module):
                     config=config,
                     layer_id=i,
                     attention_cls=attention_cls,
-                    attention_conv=grouped_conv(),
-                    mlp_conv=grouped_conv(),
+                    attention_conv=grouped_conv(
+                        f"{prefix}.layers.{i}.attn_conv" if prefix else f"layers.{i}.attn_conv"
+                    ),
+                    mlp_conv=grouped_conv(
+                        f"{prefix}.layers.{i}.mlp_conv" if prefix else f"layers.{i}.mlp_conv"
+                    ),
                     quant_config=quant_config,
                     prefix=(
                         (f"{prefix}.layers.{i}" if prefix else f"layers.{i}")
@@ -1542,6 +1810,188 @@ class DFlashDraftModel(nn.Module):
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return ctx_hidden
+
+    def _build_npu_stacked_kv_mxfp8_parts(self):
+        if (
+            not _is_npu
+            or _tl_draft_kv_knorm_rope_store is None
+            or type(self).prepare_context_hidden_for_kv
+            is not DFlashDraftModel.prepare_context_hidden_for_kv
+            or not self.layers
+        ):
+            return None
+        w_parts = []
+        ws_parts = []
+        kv_size0 = None
+        for layer in self.layers:
+            attn = layer.self_attn
+            if (
+                not isinstance(attn, DFlashAttention)
+                or getattr(attn.qkv_proj, "quant_method", None).__class__.__name__
+                != "NPUMXFP8LinearMethod"
+                or attn.qkv_proj.bias is not None
+                or not hasattr(attn.qkv_proj, "weight_scale_inv")
+                or attn.v_scale is not None
+                or attn.use_gemma_norm
+                or getattr(attn.k_norm, "bias", None) is not None
+                or not hasattr(attn.rotary_emb, "cos_sin_cache")
+                or getattr(attn.rotary_emb, "rotary_dim", None) != attn.head_dim
+                or not getattr(attn.rotary_emb, "is_neox_style", False)
+            ):
+                return None
+            if kv_size0 is None:
+                kv_size0 = int(attn.kv_size)
+            elif int(attn.kv_size) != kv_size0:
+                return None
+            kv_sl = slice(attn.q_size, attn.q_size + 2 * attn.kv_size)
+            w_parts.append(attn.qkv_proj.weight.detach()[:, kv_sl].transpose(0, 1))
+            ws_parts.append(
+                attn.qkv_proj.weight_scale_inv.detach()[:, kv_sl, :].transpose(0, 1)
+            )
+        # Allocate outside inference_mode so derived caches are ordinary tensors
+        # that can be refreshed in-place under torch.no_grad() after weight updates.
+        with torch.inference_mode(False), torch.no_grad():
+            w_parts_norm = [
+                p.clone() if p.is_inference() else p for p in w_parts
+            ]
+            ws_parts_norm = [
+                p.clone() if p.is_inference() else p for p in ws_parts
+            ]
+            w_cat = torch.cat(w_parts_norm, dim=0).contiguous().transpose(0, 1)
+            ws_cat = torch.cat(ws_parts_norm, dim=0).contiguous().transpose(0, 1)
+        return w_cat, ws_cat, kv_size0
+
+    def _get_npu_stacked_kv_mxfp8(self):
+        """Lazily pack all draft layers' MXFP8 KV slices into one GEMM weight."""
+        cached = getattr(self, "_npu_stacked_kv_mxfp8_cache", None)
+        if cached is not None:
+            return cached
+        built = self._build_npu_stacked_kv_mxfp8_parts()
+        if built is None:
+            self._npu_stacked_kv_mxfp8_cache = False
+            return False
+        self._npu_stacked_kv_mxfp8_cache = built
+        return self._npu_stacked_kv_mxfp8_cache
+
+    def refresh_npu_derived_weights(self) -> None:
+        """Refresh capture-stable derived NPU MXFP8 weights after reload/updates."""
+        if not _is_npu:
+            return
+        cached = getattr(self, "_npu_stacked_kv_mxfp8_cache", None)
+        if isinstance(cached, tuple):
+            built = self._build_npu_stacked_kv_mxfp8_parts()
+            if built is None:
+                self._npu_stacked_kv_mxfp8_cache = None
+            else:
+                w_cat, ws_cat, kv_size0 = built
+                old_w, old_ws, old_kv = cached
+                if (
+                    old_kv == kv_size0
+                    and not old_w.is_inference()
+                    and not old_ws.is_inference()
+                    and old_w.shape == w_cat.shape
+                    and old_w.dtype == w_cat.dtype
+                    and old_w.device == w_cat.device
+                    and old_ws.shape == ws_cat.shape
+                    and old_ws.dtype == ws_cat.dtype
+                    and old_ws.device == ws_cat.device
+                ):
+                    with torch.inference_mode(False), torch.no_grad():
+                        old_w.copy_(w_cat)
+                        old_ws.copy_(ws_cat)
+                else:
+                    self._npu_stacked_kv_mxfp8_cache = built
+        elif cached is False:
+            self._npu_stacked_kv_mxfp8_cache = None
+        for head_attr in ("lm_head", "own_lm_head"):
+            head = getattr(self, head_attr, None)
+            if head is not None:
+                from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                    refresh_npu_mxfp8_weight_cache,
+                )
+
+                refresh_npu_mxfp8_weight_cache(getattr(head, "weight", None))
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.refresh_npu_derived_weights()
+        if hasattr(self, "refresh_hot_vocab"):
+            self.refresh_hot_vocab()
+
+    def write_target_hidden_kv_npu_fused(
+        self,
+        *,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+        pool,
+        commit_lens: Optional[torch.Tensor] = None,
+        block_size: int = 0,
+    ) -> bool:
+        """Single-quant, single-GEMM, fused TileLang K-norm+RoPE+KV-store across all draft layers."""
+        packed = self._get_npu_stacked_kv_mxfp8()
+        if not packed or ctx_hidden.dtype != torch.bfloat16:
+            return False
+        if getattr(pool, "is_modelslim_mxfp8", False) or not hasattr(
+            pool, "get_key_buffer"
+        ):
+            return False
+        k_bufs = []
+        v_bufs = []
+        for layer in self.layers:
+            attn = layer.self_attn.attn
+            # BF16 KV caches store BF16 directly without applying FP8 k_scale/v_scale
+            # (matches NPUMHATokenToKVPool.set_kv_buffer: scaling runs only on dtype cast).
+            k_buf = pool.get_key_buffer(attn.layer_id)
+            v_buf = pool.get_value_buffer(attn.layer_id)
+            if (
+                k_buf is None
+                or v_buf is None
+                or k_buf.dtype != torch.bfloat16
+                or v_buf.dtype != torch.bfloat16
+                or not k_buf.is_contiguous()
+                or not v_buf.is_contiguous()
+            ):
+                return False
+            k_bufs.append(k_buf)
+            v_bufs.append(v_buf)
+        w_cat, ws_cat, kv_size = packed
+        from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            _npu_w8a8_mxfp8_quant_matmul,
+        )
+
+        x_2d = ctx_hidden.reshape(-1, ctx_hidden.shape[-1])
+        qx, xs = npu_quant_ops.dynamic_mx_quant(x_2d, dst_type=torch.float8_e4m3fn)
+        kv_all = _npu_w8a8_mxfp8_quant_matmul(
+            qx, w_cat, ws_cat, xs, output_dtype=torch.bfloat16
+        )
+        for idx, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            ok = _tl_draft_kv_knorm_rope_store(
+                kv_all,
+                idx * 2 * kv_size,
+                positions,
+                attn.rotary_emb.cos_sin_cache,
+                attn.k_norm.weight,
+                k_bufs[idx],
+                v_bufs[idx],
+                cache_loc,
+                attn.num_kv_heads,
+                attn.head_dim,
+                attn.k_norm.variance_epsilon,
+                commit_lens=commit_lens,
+                block_size=block_size,
+            )
+            if not ok:
+                return False
+        if not getattr(self, "_logged_npu_fused_kv_inject", False):
+            self._logged_npu_fused_kv_inject = True
+            logger.info(
+                "DFLASH NPU fused %d-layer MXFP8 KV inject active (single quant + stacked GEMM + TileLang store)",
+                len(self.layers),
+            )
+        return True
 
     @property
     def target_hidden_width(self) -> int:
@@ -1880,6 +2330,7 @@ class DFlashDraftModel(nn.Module):
                 layer.self_attn.absorb_kv_b_proj()
         if self.corrector is not None:
             self.corrector.refresh_derived_weights()
+        self.refresh_npu_derived_weights()
         self._own_lm_head_loaded = True
 
 

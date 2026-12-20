@@ -1,5 +1,6 @@
 import logging
-from typing import TYPE_CHECKING, List, Optional, Tuple
+import weakref
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -296,14 +297,15 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if isinstance(x, tuple):
-            # MLAProlog supplies a [tokens, hidden] quantized query norm.
+            # Pre-quantized MXFP8 activation from fused norm/swiglu/gate+mx_quant or MLAProlog.
             qx, input_scale = x
             input_shape = qx.shape
             if input_scale.dtype == torch.uint8:
                 input_scale = input_scale.view(_get_float8_e8m0fnu_dtype())
-            input_scale = input_scale.reshape(
-                qx.shape[0], qx.shape[1] // (2 * MXFP8_BLOCK_SIZE), 2
-            ).contiguous()
+            if not (input_scale.ndim == 3 and input_scale.is_contiguous()):
+                input_scale = input_scale.reshape(
+                    qx.shape[0], qx.shape[1] // (2 * MXFP8_BLOCK_SIZE), 2
+                ).contiguous()
             original_dtype = torch.bfloat16
         else:
             original_dtype = x.dtype
@@ -335,6 +337,50 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         )
 
         # Restore original shape (replace last dim with output features)
+        output_shape = list(input_shape[:-1]) + [output.shape[-1]]
+        return output.reshape(output_shape)
+
+    def apply_with_weight(
+        self,
+        x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Apply MXFP8 linear using an externally managed packed weight/scale."""
+        if isinstance(x, tuple):
+            qx, input_scale = x
+            input_shape = qx.shape
+            if input_scale.dtype == torch.uint8:
+                input_scale = input_scale.view(_get_float8_e8m0fnu_dtype())
+            if not (input_scale.ndim == 3 and input_scale.is_contiguous()):
+                input_scale = input_scale.reshape(
+                    qx.shape[0], qx.shape[1] // (2 * MXFP8_BLOCK_SIZE), 2
+                ).contiguous()
+            original_dtype = torch.bfloat16
+        else:
+            original_dtype = x.dtype
+            if original_dtype not in (torch.float16, torch.bfloat16):
+                x = x.to(torch.bfloat16)
+                original_dtype = torch.bfloat16
+            input_shape = x.shape
+            x_2d = x.reshape(-1, x.shape[-1])
+            qx, input_scale = npu_quant_ops.dynamic_mx_quant(
+                x_2d, dst_type=torch.float8_e4m3fn
+            )
+        quant_bias = (
+            bias.to(torch.float32)
+            if bias is not None and bias.dtype != torch.float32
+            else bias
+        )
+        output = _npu_w8a8_mxfp8_quant_matmul(
+            qx,
+            weight,
+            weight_scale_inv,
+            input_scale,
+            output_dtype=original_dtype,
+            bias=quant_bias,
+        )
         output_shape = list(input_shape[:-1]) + [output.shape[-1]]
         return output.reshape(output_shape)
 
@@ -386,6 +432,210 @@ def npu_w8a8_mxfp8_linear(
     )
 
     return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])
+
+
+_NPU_ARCH35_MXFP8_WEIGHT_CACHE: Dict[int, tuple] = {}
+
+
+def _is_valid_online_mxfp8_weight(w: Optional[torch.Tensor]) -> bool:
+    return (
+        w is not None
+        and w.is_floating_point()
+        and w.ndim == 2
+        and w.dtype in (torch.bfloat16, torch.float16)
+        and w.shape[1] % (2 * MXFP8_BLOCK_SIZE) == 0
+    )
+
+
+def _tensor_version_token(t: torch.Tensor) -> Optional[int]:
+    """Return tensor version counter, or None for inference-mode tensors."""
+    if t.is_inference():
+        return None
+    return t._version
+
+
+def _get_or_quantize_mxfp8_weight(
+    w: torch.Tensor, *, allow_create: bool = True
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    key = w.data_ptr()
+    w_ver = _tensor_version_token(w)
+    entry = _NPU_ARCH35_MXFP8_WEIGHT_CACHE.get(key)
+    if entry is not None:
+        w_live = entry[0]()
+        if w_live is not None:
+            w_live_ver = _tensor_version_token(w_live)
+            if w_live is w and entry[7] == w_ver:
+                return entry[1], entry[2]
+            if (
+                w_live.data_ptr() == key
+                and entry[3] == w.shape
+                and entry[4] == w.stride()
+                and entry[5] == w.dtype
+                and entry[6] == w.device
+                and entry[7] == w_live_ver
+                and entry[7] == w_ver
+            ):
+                return entry[1], entry[2]
+    if not allow_create or torch.get_device_module().is_current_stream_capturing():
+        return None
+    # Allocate cached quantized weights outside inference_mode so they are
+    # ordinary tensors that can be refreshed in-place under torch.no_grad().
+    with torch.inference_mode(False), torch.no_grad():
+        w_src = w.detach()
+        if w_src.is_inference():
+            w_src = w_src.clone()
+        w_in = (
+            w_src
+            if w_src.dtype in (torch.bfloat16, torch.float16)
+            else w_src.to(torch.bfloat16)
+        )
+        qw, w_scale = npu_quant_ops.dynamic_mx_quant(
+            w_in, dst_type=torch.float8_e4m3fn
+        )
+        # Keep non-contiguous transpose views (stride-1 reduction along K).
+        w_q_t, w_scale_t = qw.transpose(0, 1), w_scale.transpose(0, 1)
+    w_ref = weakref.ref(w)
+    _NPU_ARCH35_MXFP8_WEIGHT_CACHE[key] = (
+        w_ref,
+        w_q_t,
+        w_scale_t,
+        w.shape,
+        w.stride(),
+        w.dtype,
+        w.device,
+        w_ver,
+    )
+
+    def _evict(_k=key, _ref=w_ref):
+        cur = _NPU_ARCH35_MXFP8_WEIGHT_CACHE.get(_k)
+        if cur is not None and cur[0] is _ref:
+            _NPU_ARCH35_MXFP8_WEIGHT_CACHE.pop(_k, None)
+
+    weakref.finalize(w, _evict)
+    return w_q_t, w_scale_t
+
+
+def refresh_npu_mxfp8_weight_cache(
+    weight: Optional[torch.Tensor] = None,
+) -> None:
+    """Re-quantize cached online MXFP8 weights after in-place weight updates.
+
+    Copies into the existing quantized buffers when shapes/dtypes match so
+    captured NPUGraphs retain valid addresses without recapture.
+    """
+    keys = (
+        [weight.data_ptr()]
+        if weight is not None
+        else list(_NPU_ARCH35_MXFP8_WEIGHT_CACHE.keys())
+    )
+    with torch.inference_mode(False), torch.no_grad():
+        for key in keys:
+            entry = _NPU_ARCH35_MXFP8_WEIGHT_CACHE.get(key)
+            if entry is None:
+                continue
+            w_ref, old_q_t, old_scale_t = entry[0], entry[1], entry[2]
+            w_live = weight if weight is not None else w_ref()
+            if w_live is None:
+                _NPU_ARCH35_MXFP8_WEIGHT_CACHE.pop(key, None)
+                continue
+            if not _is_valid_online_mxfp8_weight(w_live):
+                _NPU_ARCH35_MXFP8_WEIGHT_CACHE.pop(key, None)
+                continue
+            w_src = w_live.detach()
+            if w_src.is_inference():
+                w_src = w_src.clone()
+            w_in = (
+                w_src
+                if w_src.dtype in (torch.bfloat16, torch.float16)
+                else w_src.to(torch.bfloat16)
+            )
+            qw, w_scale = npu_quant_ops.dynamic_mx_quant(
+                w_in, dst_type=torch.float8_e4m3fn
+            )
+            new_q_t, new_scale_t = qw.transpose(0, 1), w_scale.transpose(0, 1)
+            if (
+                not old_q_t.is_inference()
+                and not old_scale_t.is_inference()
+                and old_q_t.shape == new_q_t.shape
+                and old_q_t.dtype == new_q_t.dtype
+                and old_q_t.device == new_q_t.device
+                and old_scale_t.shape == new_scale_t.shape
+                and old_scale_t.dtype == new_scale_t.dtype
+                and old_scale_t.device == new_scale_t.device
+            ):
+                old_q_t.copy_(new_q_t)
+                old_scale_t.copy_(new_scale_t)
+                q_dst, s_dst = old_q_t, old_scale_t
+            else:
+                q_dst, s_dst = new_q_t, new_scale_t
+            _NPU_ARCH35_MXFP8_WEIGHT_CACHE[key] = (
+                weakref.ref(w_live),
+                q_dst,
+                s_dst,
+                w_live.shape,
+                w_live.stride(),
+                w_live.dtype,
+                w_live.device,
+                _tensor_version_token(w_live),
+            )
+
+
+def npu_arch35_online_mxfp8_matmul(
+    x: torch.Tensor,
+    weight_holder: Optional[torch.nn.Module] = None,
+    *,
+    weight: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Online BF16/FP16 -> MXFP8 matmul on Ascend 950 without mutating weight."""
+    w = weight if weight is not None else weight_holder.weight
+    pair = _get_or_quantize_mxfp8_weight(w, allow_create=True)
+    if pair is None:
+        return F.linear(x.to(w.dtype), w, bias)
+    w_q_t, w_scale_t = pair
+    orig_shape, orig_dtype = x.shape, x.dtype
+    x_2d = x.reshape(-1, orig_shape[-1])
+    if x_2d.dtype not in (torch.float16, torch.bfloat16):
+        x_2d = x_2d.to(torch.bfloat16)
+    qx, x_scale = npu_quant_ops.dynamic_mx_quant(x_2d, dst_type=torch.float8_e4m3fn)
+    out_dtype = (
+        orig_dtype if orig_dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
+    )
+    out = _npu_w8a8_mxfp8_quant_matmul(
+        qx,
+        w_q_t,
+        w_scale_t,
+        x_scale,
+        output_dtype=out_dtype,
+        bias=bias.to(torch.float32) if bias is not None else None,
+    )
+    return out.reshape(*orig_shape[:-1], out.shape[-1])
+
+
+def npu_arch35_mxfp8_lm_head_enabled(*, is_draft: bool) -> bool:
+    mode = envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.get().strip().lower()
+    return mode in ("draft", "all", "1", "true") if is_draft else mode == "all"
+
+
+def npu_arch35_maybe_project_mxfp8_lm_head(
+    hidden_states: torch.Tensor,
+    lm_head: torch.nn.Module,
+    *,
+    is_draft: bool = True,
+) -> Optional[torch.Tensor]:
+    """Ascend 950 online MXFP8 LM-head projection for LogitsProcessor and DFlash."""
+    if not is_npu() or hidden_states.shape[0] <= 0:
+        return None
+    if not npu_arch35_mxfp8_lm_head_enabled(is_draft=is_draft):
+        return None
+    weight = getattr(lm_head, "weight", None)
+    if not _is_valid_online_mxfp8_weight(weight):
+        return None
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return None
+    return npu_arch35_online_mxfp8_matmul(hidden_states, lm_head)
 
 
 class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
