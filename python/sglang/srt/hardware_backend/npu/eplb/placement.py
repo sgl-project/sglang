@@ -763,28 +763,30 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
         if counts.max() > logical.shape[2]:
             continue
         movable = (counts[row] == 1).reshape(-1, local)
+        order = load[layer].argsort()
+        pairs = len(order) // 2
+        light, heavy = order[:pairs], order[::-1][:pairs]
+        gap = load[layer, heavy] - load[layer, light]
+        # Each rank belongs to at most one pair. Minimize the remaining
+        # gap for every pair together, excluding experts with replicas.
+        weight = mass[layer].reshape(num_ranks, local)
+        high = 2 * weight[heavy] - gap[:, None]
+        low = 2 * weight[light]
+        error = np.abs(high[:, :, None] - low[:, None, :])
+        error[~movable[heavy]] = np.iinfo(error.dtype).max
+        error.swapaxes(1, 2)[~movable[light]] = np.iinfo(error.dtype).max
+        # Row-major argmin preserves the heavy-then-light slot tie break.
+        hi, lo = np.divmod(error.reshape(pairs, local * local).argmin(1), local)
+        keep = error[np.arange(pairs), hi, lo] < gap
+        if not keep.any():
+            continue
+        a = heavy[keep] * local + hi[keep]
+        b = light[keep] * local + lo[keep]
         target = row.copy()
-        ranks = load[layer].argsort()
-        pairs = len(ranks) // 2
-        for light, heavy in zip(ranks[:pairs], ranks[::-1][:pairs], strict=True):
-            gap = load[layer, heavy] - load[layer, light]
-            if not gap:
-                break
-            high = heavy * local + np.flatnonzero(movable[heavy])
-            low = light * local + np.flatnonzero(movable[light])
-            if not (len(high) and len(low)):
-                continue
-            # The best swap transfers half the load gap. Reject ties.
-            delta = mass[layer, high, None] - mass[layer, low]
-            error = np.abs(gap - 2 * delta)
-            i, j = np.unravel_index(error.argmin(), error.shape)
-            if error[i, j] < gap:
-                a, b = high[i], low[j]
-                target[a], target[b] = row[b], row[a]
-        if not np.array_equal(target, row):
-            inverse = np.full_like(logical[layer], -1)
-            fill_replica_slots(inverse, target, counts)
-            retries.append((layer, target, inverse))
+        target[a], target[b] = row[b], row[a]
+        inverse = np.full_like(logical[layer], -1)
+        fill_replica_slots(inverse, target, counts)
+        retries.append((layer, target, inverse))
     return retries, set(extra), dense
 
 

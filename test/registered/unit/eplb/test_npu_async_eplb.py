@@ -417,6 +417,28 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 num_logical_experts=7,
             )
 
+    def test_static_swaps_skip_replicas_and_break_ties_in_slot_order(self):
+        # The lightest rank has only replicas. The middle rank is unpaired.
+        # In the remaining pair, both 7 - 3 and 5 - 1 close the gap of 8.
+        current = torch.tensor([[0, 0, 1, 2, 3, 4, 5, 6, 7, 8]])
+        sources = torch.tensor([[[0, 0, 1, 3, 4, 4, 7, 5, 16, 4]]])
+        inverse = torch.full((1, 9, 2), -1)
+        retries, _, _ = placement._try_static_swaps(
+            [0],
+            {},
+            current.numpy(),
+            sources.numpy(),
+            2,
+            current.numpy(),
+            inverse.numpy(),
+        )
+        [(layer, target, slots)] = retries
+        self.assertEqual(layer, 0)
+        self.assertEqual(target.tolist(), [0, 0, 1, 5, 3, 4, 2, 6, 7, 8])
+        self.assertEqual(slots[0].tolist(), [0, 1])
+        self.assertEqual(slots[2].tolist(), [6, -1])
+        self.assertEqual(slots[5].tolist(), [3, -1])
+
     def test_static_swap_can_displace_a_denser_layer(self):
         # The solver moves four rows per layer. Only layer 0 improves.
         # Each rejected layer can instead save 100 with a single pair.
