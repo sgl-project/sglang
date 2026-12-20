@@ -6901,7 +6901,11 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
             is_embedding=True,
             attention_backend="flashinfer",
         )
-        self.assertEqual(resolution_result(args, "attention_backend"), "triton")
+        self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
+        self.assertEqual(
+            resolution_result(args, "prefill_attention_backend"), "triton"
+        )
+        self.assertIsNone(resolution_result(args, "decode_attention_backend"))
 
         split_args = self._resolve_bert_args(
             hidden_size=384,
@@ -6918,6 +6922,23 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
             resolution_result(split_args, "decode_attention_backend"),
             "triton",
         )
+
+    def test_explicit_prefill_override_keeps_decode_backend(self):
+        # Phi-3-mini style: head_dim=96 (unsupported by FlashInfer FA2 prefill).
+        # --attention-backend flashinfer --prefill-attention-backend triton already
+        # avoids FlashInfer prefill, so decode must remain flashinfer.
+        args = self._resolve_bert_args(
+            hidden_size=1152,
+            num_attention_heads=12,
+            is_embedding=False,
+            attention_backend="flashinfer",
+            prefill_attention_backend="triton",
+        )
+        self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
+        self.assertEqual(
+            resolution_result(args, "prefill_attention_backend"), "triton"
+        )
+        self.assertIsNone(resolution_result(args, "decode_attention_backend"))
 
 
 if __name__ == "__main__":

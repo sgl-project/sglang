@@ -1060,7 +1060,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 construct = lambda: self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     attention_backend=global_backend,
                     prefill_attention_backend=prefill,
@@ -1108,7 +1108,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     attention_backend=backend,
                 )
@@ -1118,7 +1118,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             args = self._construct(
                 "NemotronLabsDiffusionModel",
                 "nemotron_labs_diffusion",
-                config_extra={"head_dim": 16},
+                config_extra={"head_dim": 64, "v_head_dim": 64},
                 dllm_algorithm="NemotronFastDiffuser",
             )
             self.assertEqual(self._resolved(args, "attention_backend"), "flashinfer")
@@ -1163,7 +1163,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 build = lambda: self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     attention_backend="fa4",
                     base_gpu_id=base_gpu_id,
@@ -1199,7 +1199,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 build_singleton = lambda: self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     attention_backend="fa4",
                 )
@@ -1260,7 +1260,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 ray_args = self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     attention_backend="fa4",
                     use_ray=True,
@@ -1339,7 +1339,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 cpu_ray_args = self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     attention_backend=req_backend,
                     prefill_attention_backend=req_prefill,
@@ -1387,7 +1387,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 self._construct(
                     "NemotronLabsDiffusionModel",
                     "nemotron_labs_diffusion",
-                    config_extra={"head_dim": 16},
+                    config_extra={"head_dim": 64, "v_head_dim": 64},
                     dllm_algorithm="NemotronFastDiffuser",
                     device="cuda",
                     use_ray=bad_driver["use_ray"],
@@ -1422,8 +1422,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     {
                         "architectures": ["NemotronLabsDiffusionModel"],
                         "model_type": "nemotron_labs_diffusion",
-                        "head_dim": 16,
-                        "hidden_size": 32,
+                        "head_dim": 64,
+                        "hidden_size": 128,
                         "num_attention_heads": 2,
                         "num_hidden_layers": 1,
                         "vocab_size": 128,
