@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import torch
 
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_hip, is_xpu
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 
 
-if _is_cuda or _is_hip:
+if _is_cuda or _is_hip or _is_xpu:
 
     def _scale_head_gate_graph_fake_impl(
         weights_raw: torch.Tensor,

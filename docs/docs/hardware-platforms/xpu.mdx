@@ -402,6 +402,59 @@ via `--cuda-graph-backend-prefill` or `--cuda-graph-config`.
 | Two-batch overlap (`--enable-two-batch-overlap`) | Not yet supported |
 | Decode breakable graph (`--cuda-graph-backend-decode breakable`) | Not yet supported |
 
+## Prefill Context Parallel (PCP) on Intel XPU [Experimental]
+
+`--enable-prefill-cp --cp-strategy zigzag --attn-cp-size N` splits each prefill
+across N ranks on XPU for dense GQA/MHA models with `--attention-backend intel_xpu`:
+
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --device xpu \
+    --attention-backend intel_xpu --tp-size 2 --attn-cp-size 2 \
+    --enable-prefill-cp --cp-strategy zigzag
+```
+
+Each rank all-gathers the chunk's K/V into its pool and attends its two zigzag
+segments against the full cache. The server refuses other MLA models, other CP
+strategies, other attention backends and decode context parallelism (`--dcp-size`).
+Sliding-window, local, cross and bidirectional attention fail at the first prefill.
+Models whose attention layers split KV heads by the full TP size instead of
+attention TP (Llama) cannot run `--attn-cp-size > 1`; use a model that splits by
+attention TP, such as Qwen3.
+
+DSA models (GLM-5.x, DeepSeek-V3.2) take `--cp-strategy interleave` instead, with
+the default `intel_xpu` DSA prefill and decode backends:
+
+```bash
+python -m sglang.launch_server --model-path <dsa-model> --device xpu \
+    --tp-size 2 --attn-cp-size 2 --enable-prefill-cp --cp-strategy interleave
+```
+
+Each rank holds every second token of the chunk, all-gathers the K/V and index
+keys, and attends each of its queries through that query's own top-k keys. The
+server refuses DSA models with another CP strategy, another DSA backend, or
+`--dcp-size` above 1.
+
+XPU graphs stay opt-in under prefill CP:
+
+| Graph | With prefill CP |
+| --- | --- |
+| `--cuda-graph-backend-decode full` | Supported. Decode does not split tokens across CP ranks. |
+| `--cuda-graph-backend-prefill breakable` | Supported when `--attn-cp-size` equals `--tp-size`; under interleave CP, for the GLM-5.x DSA architectures. Graph segments replay on CP-local rows; CP attention (and the DSA indexer) runs eagerly between them. Batches the CP split does not cover run eagerly. |
+| `--cuda-graph-backend-prefill full` | Refused at startup: the CP split and K/V all-gather are planned per batch on the host. |
+
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --device xpu \
+    --attention-backend intel_xpu --tp-size 2 --attn-cp-size 2 \
+    --enable-prefill-cp --cp-strategy zigzag \
+    --cuda-graph-backend-decode full --cuda-graph-backend-prefill breakable
+```
+
+XPU graphs with `--tp-size` above 1 need a oneCCL build that records collectives
+into an `XPUGraph`. oneCCL 2022.1.1, which `torch==2.14.0+xpu` installs, omits them
+without an error: output turns to a repeated token after the first, and the log
+shows `ext_oneapi_get_graph() can only be called on recording queues`. oneCCL 2022.1.2
+records them.
+
 ## Decode Context Parallel (DCP) on Intel XPU [Experimental]
 
 DCP shards the KV cache across the ranks of a TP group by token position. It grows

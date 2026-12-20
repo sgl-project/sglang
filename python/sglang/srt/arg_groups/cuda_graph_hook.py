@@ -23,6 +23,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
     with_phase,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -109,9 +110,13 @@ def apply_prefill_cp_cuda_graph_default(server_args: Any):
     cfg = resolving_view(server_args)
     # Preserve explicit graph choices, but enable supported CP paths even if
     # an earlier default disabled capture before CP/backend resolution.
-    if (Phase.PREFILL, "backend") not in getattr(
-        server_args, "_cuda_graph_config_locked", set()
-    ) and supports_prefill_cp_bcg(server_args):
+    # XPU prefill graphs stay opt-in, as they are without CP.
+    if (
+        (Phase.PREFILL, "backend")
+        not in getattr(server_args, "_cuda_graph_config_locked", set())
+        and not get_platform().is_xpu
+        and supports_prefill_cp_bcg(server_args)
+    ):
         declare_resolution(
             server_args,
             "apply_prefill_cp_cuda_graph_default",

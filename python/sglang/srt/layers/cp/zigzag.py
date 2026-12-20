@@ -395,24 +395,35 @@ class ZigzagCPStrategy(ContextParallelStrategy):
     def gather_hidden_states(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        gathered = self._all_gather_reorganized(x, forward_batch)
-        chunks = torch.split(
-            gathered, forward_batch.attn_cp_metadata.reverse_split_len, dim=0
-        )
-        return torch.cat(
-            [chunks[i] for i in forward_batch.attn_cp_metadata.cp_reverse_index], dim=0
+        return self._to_logical_order(
+            self._all_gather_reorganized(x, forward_batch), forward_batch
         )
 
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        gathered = self._all_gather_reorganized(x, forward_batch)
-        chunks = torch.split(
-            gathered, forward_batch.attn_cp_metadata.reverse_split_len, dim=0
+        return self._to_logical_order(
+            self._all_gather_reorganized(x, forward_batch), forward_batch
         )
-        return torch.cat(
-            [chunks[i] for i in forward_batch.attn_cp_metadata.cp_reverse_index], dim=0
+
+    def all_gather_rank_major(self, x: torch.Tensor, forward_batch) -> torch.Tensor:
+        """All-gather the rank-local rows without reordering them: rank r's rows
+        start at row r * max(per-rank rows), followed by its padding rows."""
+        return self._all_gather_padded(x, forward_batch)
+
+    def rank_major_write_loc(
+        self, forward_batch, loc: torch.Tensor, *, pad_slot: int
+    ) -> torch.Tensor:
+        """The KV slot of every row all_gather_rank_major returns, so the gathered
+        chunk can be stored without reordering it; padding rows get pad_slot."""
+        max_len = max(self._per_rank_tokens(forward_batch))
+        rows = torch.arange(max_len * self.cp_size, device=loc.device)
+        logical_rows = self._to_logical_order(
+            self._drop_rank_padding(rows, forward_batch), forward_batch
         )
+        write_loc = torch.full_like(rows, pad_slot, dtype=loc.dtype)
+        write_loc[logical_rows] = loc[: logical_rows.shape[0]]
+        return write_loc
 
     def local_q_indices(self, num_tokens: int, forward_batch) -> Any:
         meta = forward_batch.attn_cp_metadata
@@ -538,9 +549,35 @@ class ZigzagCPStrategy(ContextParallelStrategy):
             latent_full[..., kv_lora_rank:],
         )
 
-    def _all_gather_reorganized(self, x: torch.Tensor, forward_batch):
+    @staticmethod
+    def _per_rank_tokens(forward_batch) -> List[int]:
         meta = forward_batch.attn_cp_metadata
-        per_rank_token = meta.per_rank_logical_token or meta.per_rank_actual_token
+        return meta.per_rank_logical_token or meta.per_rank_actual_token
+
+    def _to_logical_order(self, x: torch.Tensor, forward_batch) -> torch.Tensor:
+        meta = forward_batch.attn_cp_metadata
+        chunks = torch.split(x, meta.reverse_split_len, dim=0)
+        return torch.cat([chunks[i] for i in meta.cp_reverse_index], dim=0)
+
+    def _all_gather_reorganized(self, x: torch.Tensor, forward_batch):
+        return self._drop_rank_padding(
+            self._all_gather_padded(x, forward_batch), forward_batch
+        )
+
+    def _drop_rank_padding(self, gathered: torch.Tensor, forward_batch):
+        per_rank_token = self._per_rank_tokens(forward_batch)
+        chunks = torch.split(gathered, [max(per_rank_token)] * self.cp_size, dim=0)
+        return torch.cat(
+            [
+                chunks[rank][:per_rank_len]
+                for rank, per_rank_len in enumerate(per_rank_token)
+            ],
+            dim=0,
+        )
+
+    def _all_gather_padded(self, x: torch.Tensor, forward_batch) -> torch.Tensor:
+        meta = forward_batch.attn_cp_metadata
+        per_rank_token = self._per_rank_tokens(forward_batch)
         max_len = max(per_rank_token)
         if per_rank_token == meta.per_rank_actual_token:
             local_len = x.shape[0]
@@ -567,12 +604,4 @@ class ZigzagCPStrategy(ContextParallelStrategy):
                 dtype=x.dtype,
             )
         group.all_gather_into_tensor(gathered, x)
-
-        chunks = torch.split(gathered, [max_len] * self.cp_size, dim=0)
-        return torch.cat(
-            [
-                chunks[rank][:per_rank_len]
-                for rank, per_rank_len in enumerate(per_rank_token)
-            ],
-            dim=0,
-        )
+        return gathered

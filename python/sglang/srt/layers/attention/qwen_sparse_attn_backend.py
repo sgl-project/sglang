@@ -150,6 +150,11 @@ def _extend_token_to_batch_idx(
     )
 
 
+def _runs_triton_kernels(tensor: torch.Tensor) -> bool:
+    """CUDA and XPU run the Triton sparse kernels; others take the torch reference."""
+    return tensor.is_cuda or tensor.is_xpu
+
+
 @lru_cache(maxsize=1)
 def _resolve_trtllm_sparse_decode():
     """FlashInfer paged decode for the post-gather sparse attention;
@@ -1033,7 +1038,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._cp_kv_pending is not None:
             # Left by a forward that failed before its attention: join it
             # before this stream issues further collectives on the CP group.
-            torch.cuda.current_stream().wait_stream(get_stream("qsa_cp_kv"))
+            torch.get_device_module().current_stream().wait_stream(
+                get_stream("qsa_cp_kv")
+            )
             self._cp_kv_pending = None
         sharded_extend = self._kv_shard_pool is not None and prepare_kv_shard_forward(
             pool=self._kv_shard_pool,
@@ -1856,7 +1863,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, layer, forward_batch, topk_indices
             )
             return self._pad_extend_output(output, num_output_rows)
-        if _is_npu or not q.is_cuda:
+        if _is_npu or not _runs_triton_kernels(q):
             metadata = self._resolve_metadata(forward_batch)
             if layout is not None:
                 padded_rows = sum(layout.attention_splits)
@@ -2081,8 +2088,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         directions around the gathered K/V's reads replace record_stream."""
         assert self._cp_kv_pending is None, "unjoined QSA CP K/V prefetch"
         stream = get_stream("qsa_cp_kv")
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        stream.wait_stream(torch.get_device_module().current_stream())
+        with torch.get_device_module().stream(stream):
             k_full, v_full = _gather_cp_kv(layer, k, v, forward_batch)
         self._cp_kv_pending = (layer.layer_id, k_full, v_full)
 
@@ -2118,7 +2125,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         num_output_rows = q.shape[0]
         pending, self._cp_kv_pending = self._cp_kv_pending, None
         if pending is not None:
-            torch.cuda.current_stream().wait_stream(get_stream("qsa_cp_kv"))
+            torch.get_device_module().current_stream().wait_stream(
+                get_stream("qsa_cp_kv")
+            )
             layer_id, k_full, v_full = pending
             assert layer_id == layer.layer_id, "unjoined QSA CP K/V prefetch"
         else:
@@ -2143,7 +2152,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if self._kv_shard_pool is None
             else metadata.kv_shard_slot_table
         )
-        if any(prefix_lens) and save_kv_cache and q.is_cuda:
+        if any(prefix_lens) and save_kv_cache and _runs_triton_kernels(q):
             # Every selected token, prefix or new, is in the pool now (the
             # gathered new K/V was just written), so read it in place instead of
             # packing each request's whole context per layer.
@@ -2161,7 +2170,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             if pending is not None:
                 # Keep the prefetched K/V alive through the cache write above.
-                get_stream("qsa_cp_kv").wait_stream(torch.cuda.current_stream())
+                get_stream("qsa_cp_kv").wait_stream(
+                    torch.get_device_module().current_stream()
+                )
             return self._pad_extend_output(output, num_output_rows)
         if any(prefix_lens):
             # The all-gather contains only new tokens. Prefix K/V is already
@@ -2212,7 +2223,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if pending is not None:
             # The gathered K/V live in the side stream's pool; order their
             # release there (unmap, cudaFreeAsync) after this stream's reads.
-            get_stream("qsa_cp_kv").wait_stream(torch.cuda.current_stream())
+            get_stream("qsa_cp_kv").wait_stream(
+                torch.get_device_module().current_stream()
+            )
         return self._pad_extend_output(output, num_output_rows)
 
     @staticmethod
@@ -2601,7 +2614,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer, v_buffer, kv_scales = fp4_kv
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
-        if _is_npu or not q.is_cuda:
+        if _is_npu or not _runs_triton_kernels(q):
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:
                 attention = _npu_sparse_attention
@@ -2767,7 +2780,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if is_hip():
+        # ROCm has no FA2 and XPU's FA2 is untested here; both take the Triton decode.
+        if is_hip() or q.is_xpu:
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)

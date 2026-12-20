@@ -11,10 +11,12 @@ from sglang.srt.arg_groups.cp_tp_group_sharing_hook import (
     resolve_cp_tp_group_sharing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
     resolving_view,
+    use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
     _data_parallelism_defaults,
@@ -26,6 +28,7 @@ from sglang.srt.arg_groups.overrides import (
     should_report_expert_balancedness,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
+from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
@@ -72,6 +75,90 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
     return {}
 
 
+def _validate_xpu_dsa_prefill_cp(cfg: Any) -> None:
+    """DSA picks its keys per query, so XPU runs it with interleave CP through
+    the intel_xpu DSA kernels."""
+    if cfg.cp_strategy != "interleave":
+        raise ValueError(
+            "DSA prefill CP on XPU supports --cp-strategy interleave only; "
+            f"got {cfg.cp_strategy!r}."
+        )
+    # None resolves to intel_xpu on XPU later in the pipeline.
+    for flag, backend in (
+        ("dsa-prefill-backend", cfg.dsa_prefill_backend),
+        ("dsa-decode-backend", cfg.dsa_decode_backend),
+    ):
+        if backend not in (None, "intel_xpu"):
+            raise ValueError(
+                f"DSA prefill CP on XPU requires --{flag} intel_xpu; got {backend!r}."
+            )
+    if cfg.dcp_size > 1:
+        raise ValueError(
+            "Prefill CP on XPU cannot be combined with decode context parallelism."
+        )
+
+
+def _validate_xpu_prefill_cp(server_args: Any, cfg: Any) -> None:
+    """intel_xpu implements zigzag CP for dense attention and interleave CP for
+    DSA, and the QSA backend implements CP for Qwen4-Exp; any other combination
+    would ignore the CP split and compute wrong attention."""
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+    hf_config = model_config_of(server_args).hf_config
+    if is_deepseek_dsa(hf_config):
+        _validate_xpu_dsa_prefill_cp(cfg)
+        return
+    if is_qwen_qsa(hf_config):
+        # QSA serves the full-attention layers whatever --attention-backend
+        # says; CP-TP group sharing fixes the strategy and the CP width.
+        if cfg.dcp_size > 1:
+            raise ValueError(
+                "Prefill CP on XPU cannot be combined with decode context parallelism."
+            )
+        return
+    prefill_backend, _ = attention_backends_of(resolved_view(server_args))
+    if prefill_backend != "intel_xpu":
+        raise ValueError(
+            "Prefill CP on XPU requires the intel_xpu prefill attention backend; "
+            f"got {prefill_backend!r}."
+        )
+    if cfg.cp_strategy != "zigzag":
+        raise ValueError(
+            f"Prefill CP on XPU supports --cp-strategy zigzag only; got {cfg.cp_strategy!r}."
+        )
+    if use_mla_backend(server_args):
+        raise ValueError("Prefill CP on XPU does not support MLA models yet.")
+    if cfg.dcp_size > 1:
+        raise ValueError(
+            "Prefill CP on XPU cannot be combined with decode context parallelism."
+        )
+
+
+def _validate_xpu_prefill_cp_graph(server_args: Any, cfg: Any) -> None:
+    """A prefill graph captured without CP rows would replay unsharded inputs,
+    so XPU admits prefill graphs under CP only through the CP BCG."""
+    from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
+
+    graph = cfg.cuda_graph_config
+    if graph is None:
+        return
+    backend = graph.prefill.backend
+    if backend == Backend.FULL:
+        raise ValueError(
+            "Prefill CP on XPU does not support --cuda-graph-backend-prefill full: "
+            "the CP split and K/V all-gather are planned per batch on the host. "
+            "Use breakable or disabled."
+        )
+    if backend == Backend.BREAKABLE and not supports_prefill_cp_bcg(server_args):
+        raise ValueError(
+            "Breakable prefill graph with prefill CP on XPU needs --attn-cp-size "
+            f"equal to --tp-size (got attn_cp_size="
+            f"{resolved_view(server_args).attn_cp_size}, tp_size={cfg.tp_size}) "
+            "and, under interleave CP, a model the interleave CP BCG supports; "
+            "otherwise use --cuda-graph-backend-prefill disabled."
+        )
+
+
 def handle_context_parallelism(server_args: Any):
     # Through the registry, not a bare call: an out-of-tree replacement of
     # `validate_prefill_cp_platform` registered at its own (earlier) pipeline
@@ -101,6 +188,8 @@ def handle_context_parallelism(server_args: Any):
                 "Prefill CP on HIP is only supported for "
                 f"DeepseekV4ForCausalLM, got {model_arch!r}."
             )
+        if cfg.enable_prefill_cp and get_platform().is_xpu:
+            _validate_xpu_prefill_cp(server_args, cfg)
         if (
             cfg.enable_prefill_cp
             and model_arch == "DeepseekV32ForCausalLM"
@@ -200,6 +289,8 @@ def handle_context_parallelism(server_args: Any):
         cp_strategy=cfg.cp_strategy,
         cp_kv_layout=cfg.cp_kv_layout,
     )
+    if cfg.enable_prefill_cp and view.attn_cp_size > 1 and get_platform().is_xpu:
+        _validate_xpu_prefill_cp_graph(server_args, cfg)
     if cfg.enable_unified_memory and is_cp_sharded_padded():
         raise ValueError(
             f"--cp-kv-layout {cfg.cp_kv_layout} keeps each rank's KV sharded "

@@ -2707,7 +2707,7 @@ class TestContextParallelServerArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "--cp-strategy"):
             handle_context_parallelism(server_args)
 
-    @override_platform(is_hip=False, is_npu=False)
+    @override_platform(is_hip=False, is_npu=False, is_xpu=False)
     def test_deepseek_v32_prefill_cp_rejects_zigzag(self):
         server_args = self._new_cp_args(
             model_path="deepseek-ai/DeepSeek-V3.2",
@@ -2722,6 +2722,68 @@ class TestContextParallelServerArgs(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "DeepSeek V3.2.*interleave"):
             handle_context_parallelism(server_args)
+
+    @override_platform(is_hip=False, is_npu=False, is_xpu=True)
+    def test_xpu_prefill_cp_is_validated_on_the_launch_path(self):
+        """intel_xpu only implements zigzag CP; the launch path must refuse other
+        strategies instead of computing attention that ignores the CP split."""
+        server_args = self._new_cp_args(
+            model_path="Qwen/Qwen3-8B",
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            attn_cp_size=2,
+            tp_size=2,
+            device="xpu",
+            attention_backend="intel_xpu",
+        )
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
+            hf_text_config=SimpleNamespace(model_type="qwen3"),
+            is_multimodal=False,
+        )
+        with self.assertRaisesRegex(ValueError, "zigzag only"):
+            handle_context_parallelism(server_args)
+
+    @override_platform(is_hip=False, is_npu=False, is_xpu=True)
+    def test_xpu_prefill_cp_admits_only_the_cp_breakable_prefill_graph(self):
+        """A prefill graph captured without CP rows replays unsharded inputs, so
+        XPU must refuse full prefill graphs and breakable ones the CP BCG cannot
+        run, and must not switch a prefill graph on by default."""
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            apply_prefill_cp_cuda_graph_default,
+        )
+
+        # (tp_size, prefill backend, expected error or None)
+        cases = (
+            (2, Backend.FULL, "does not support --cuda-graph-backend-prefill full"),
+            (4, Backend.BREAKABLE, "equal to --tp-size"),
+            (2, Backend.BREAKABLE, None),
+            (2, Backend.DISABLED, None),
+        )
+        for tp_size, backend, error in cases:
+            with self.subTest(tp_size=tp_size, backend=backend):
+                server_args = self._new_cp_args(
+                    enable_prefill_cp=True,
+                    cp_strategy="zigzag",
+                    attn_cp_size=2,
+                    tp_size=tp_size,
+                    device="xpu",
+                    attention_backend="intel_xpu",
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend=backend)
+                    ),
+                )
+                if error is not None:
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_context_parallelism(server_args)
+                    continue
+                handle_context_parallelism(server_args)
+                server_args._cuda_graph_config_locked = set()
+                apply_prefill_cp_cuda_graph_default(server_args)
+                self.assertEqual(
+                    resolution_result(server_args, "cuda_graph_config").prefill.backend,
+                    backend,
+                )
 
     def test_sharded_padded_cp_kv_layout_refuses_unified_memory(self):
         for unified in (False, True):
@@ -5670,6 +5732,93 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
                 with self.assertRaisesRegex(ValueError, error):
                     validate_kv_shard_attention_backend(args, view)
+
+    def test_xpu_prefill_cp_admits_only_dense_zigzag_on_intel_xpu(self):
+        """Other CP combinations would ignore the CP split on XPU and compute
+        wrong attention, so they must be refused at startup."""
+        from sglang.srt.arg_groups.parallel_hook import _validate_xpu_prefill_cp
+
+        # (prefill backend, is_mla, cp strategy, dcp size, expected error or None)
+        cases = (
+            ("intel_xpu", False, "zigzag", 1, None),
+            ("triton", False, "zigzag", 1, "requires the intel_xpu prefill"),
+            ("intel_xpu", False, "interleave", 1, "zigzag only"),
+            ("intel_xpu", True, "zigzag", 1, "does not support MLA"),
+            ("intel_xpu", False, "zigzag", 2, "decode context parallelism"),
+        )
+        for backend, is_mla, strategy, dcp_size, error in cases:
+            with self.subTest(backend=backend, mla=is_mla, s=strategy, dcp=dcp_size):
+                args = self._args(attention_backend=backend, device="xpu")
+                args._model_config.attention_arch = (
+                    AttentionArch.MLA if is_mla else AttentionArch.MHA
+                )
+                view = SimpleNamespace(cp_strategy=strategy, dcp_size=dcp_size)
+                if error is None:
+                    _validate_xpu_prefill_cp(args, view)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        _validate_xpu_prefill_cp(args, view)
+
+    def test_xpu_dsa_prefill_cp_admits_only_interleave_on_intel_xpu_dsa(self):
+        """DSA runs prefill CP on XPU with interleave through the intel_xpu DSA
+        kernels; other combinations must be refused at startup."""
+        from sglang.srt.arg_groups.parallel_hook import _validate_xpu_prefill_cp
+
+        # (cp strategy, DSA prefill backend, DSA decode backend, dcp, error)
+        cases = (
+            ("interleave", None, None, 1, None),
+            ("interleave", "intel_xpu", "intel_xpu", 1, None),
+            ("zigzag", None, None, 1, "interleave only"),
+            ("interleave", "trtllm", None, 1, "--dsa-prefill-backend intel_xpu"),
+            ("interleave", None, "trtllm", 1, "--dsa-decode-backend intel_xpu"),
+            ("interleave", None, None, 2, "decode context parallelism"),
+        )
+        for strategy, prefill, decode, dcp_size, error in cases:
+            with self.subTest(s=strategy, p=prefill, d=decode, dcp=dcp_size):
+                # The DSA model runs the dsa attention backend, never intel_xpu.
+                args = self._args(attention_backend="dsa", device="xpu")
+                args._model_config.attention_arch = AttentionArch.MLA
+                args._model_config.hf_config = SimpleNamespace(
+                    architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+                )
+                view = SimpleNamespace(
+                    cp_strategy=strategy,
+                    dsa_prefill_backend=prefill,
+                    dsa_decode_backend=decode,
+                    dcp_size=dcp_size,
+                )
+                if error is None:
+                    _validate_xpu_prefill_cp(args, view)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        _validate_xpu_prefill_cp(args, view)
+
+    def test_xpu_prefill_cp_admits_qsa_whatever_the_attention_backend(self):
+        """QSA serves Qwen4-Exp's full-attention layers whatever
+        --attention-backend resolves to, so XPU must not refuse its prefill CP
+        for not being intel_xpu; DCP stays refused."""
+        from sglang.srt.arg_groups.parallel_hook import _validate_xpu_prefill_cp
+
+        for backend, dcp_size, error in (
+            ("triton", 1, None),
+            ("intel_xpu", 1, None),
+            ("triton", 2, "decode context parallelism"),
+        ):
+            with self.subTest(backend=backend, dcp=dcp_size):
+                args = self._args(attention_backend=backend, device="xpu")
+                args._model_config.hf_config = SimpleNamespace(
+                    indexer_n_heads=4,
+                    indexer_kv_heads=1,
+                    indexer_head_dim=128,
+                    indexer_budget=2048,
+                    indexer_compress_ratio=4,
+                )
+                view = SimpleNamespace(cp_strategy="zigzag", dcp_size=dcp_size)
+                if error is None:
+                    _validate_xpu_prefill_cp(args, view)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        _validate_xpu_prefill_cp(args, view)
 
     def test_hisparse_allocator_is_rejected(self):
         args = self._args(enable_hisparse=True)
