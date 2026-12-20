@@ -530,27 +530,41 @@ def get_max_seq_length(regex_str: str):
 
 MAX_LEN = 2**30
 
+# Python 3.11+ opcodes for atomic groups and possessive quantifiers. Admission
+# accepts both, so the window bound must account for them when they exist.
+_ATOMIC_GROUP = getattr(sre_parse, "ATOMIC_GROUP", None)
+_POSSESSIVE_REPEAT = getattr(sre_parse, "POSSESSIVE_REPEAT", None)
+
 
 def _max_length_from_subpattern(subpattern: sre_parse.SubPattern):
     total = 0
     for token, value in subpattern:
         if token in {
             sre_parse.LITERAL,  # `value` is any one character
+            sre_parse.NOT_LITERAL,  # `[^a]`: any one character other than `value`
             sre_parse.IN,  # Any character within `value`
             sre_parse.ANY,  # "."
         }:
             total += 1
-        elif token == sre_parse.SUBPATTERN:
+        elif token in {sre_parse.SUBPATTERN, _ATOMIC_GROUP}:
             # EG: (a\d+) ->
             # [(SUBPATTERN,
             #   (1, 0, 0, [(LITERAL, 97),
             #              (MAX_REPEAT, (1, MAXREPEAT, [(IN, [(CATEGORY, CATEGORY_DIGIT)])]))]))]
-            _, _, _, inner_subpattern = value
+            # An atomic group (?>...) has the same maximum width as its body;
+            # its value is the body subpattern directly.
+            inner_subpattern = value[-1] if token == sre_parse.SUBPATTERN else value
             total += _max_length_from_subpattern(inner_subpattern)
         elif token == sre_parse.BRANCH:
             _, branches = value
             total += max(_max_length_from_subpattern(branch) for branch in branches)
-        elif token in {sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT}:
+        elif token in {
+            sre_parse.MAX_REPEAT,
+            sre_parse.MIN_REPEAT,
+            _POSSESSIVE_REPEAT,
+        }:
+            # Possessive quantifiers (a++ / a{2,3}+) use the same
+            # (min, max, body) tuple as greedy and lazy repeats.
             _, max_num_repeat, inner_subpattern = value
             if max_num_repeat == sre_parse.MAXREPEAT:
                 total += MAX_LEN

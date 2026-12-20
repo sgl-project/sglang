@@ -667,6 +667,8 @@ class TestSamplingParamsNormalize(CustomTestCase):
             (r"[.!?]\s*$", MAX_LEN + 1),
             (r"and|or", 3),
             (r"\d+", MAX_LEN),
+            (r"[^a]", 1),
+            (r"[^a]{3}", 3),
             (r"colou?r", 6),
             (r"(?i)[a-z]+", MAX_LEN),
             (r"(?:a|b)+", MAX_LEN),
@@ -680,7 +682,7 @@ class TestSamplingParamsNormalize(CustomTestCase):
             ("", 0),
         ]
         if sys.version_info >= (3, 11):
-            cases.extend(((r"(?>END)", MAX_LEN), (r"a++b", MAX_LEN + 1)))
+            cases.extend(((r"(?>END)", 3), (r"a{2,3}+", 3), (r"a++b", MAX_LEN + 1)))
         for pattern, bound in cases:
             with self.subTest(pattern=pattern):
                 sp = SamplingParams(stop_regex=pattern)
@@ -858,6 +860,50 @@ class TestRegexMaxLength(CustomTestCase):
         """Test that lookahead (?=a) hits the unhandled-token fallback (MAX_LEN)."""
         result = get_max_seq_length("(?=a)b")
         self.assertGreaterEqual(result, MAX_LEN)
+
+    def test_admitted_constructs_keep_finite_windows(self):
+        """Accepted bounded tokens must not turn stop checks into full-history scans."""
+        cases = [(r"[^a]", "b"), (r"a[^b]c", "axc"), (r"[^a]{3}", "xyz")]
+        if sys.version_info >= (3, 11):
+            cases.extend(
+                (
+                    (r"(?>STOP)", "STOP"),
+                    (r"x(?>a|bc){2}y", "xbcbcy"),
+                    (r"(?>x(?>ab|c))d", "xabd"),
+                    (r"a{2,4}+b", "aaaab"),
+                    (r"(?:ab|c){2}+d", "ababd"),
+                    (r"a?+b", "ab"),
+                    (r"(?>a{2,3}){2}", "aaaaaa"),
+                )
+            )
+        for pattern, longest in cases:
+            with self.subTest(pattern=pattern):
+                self.assertIsNotNone(re.fullmatch(pattern, longest))
+                self.assertEqual(get_max_seq_length(pattern), len(longest))
+
+    def test_unbounded_and_unanalyzed_context_stay_conservative(self):
+        """Finite handling must not clip unbounded bodies or zero-width assertions."""
+        patterns = [r"[^a]+"]
+        if sys.version_info >= (3, 11):
+            patterns.extend((r"(?>a*)b", r"a++b", r"a*+b", r"(?>a(?=b))b"))
+        for pattern in patterns:
+            with self.subTest(pattern=pattern):
+                self.assertGreaterEqual(get_max_seq_length(pattern), MAX_LEN)
+
+    def test_finite_window_survives_normalization_and_msgpack_round_trip(self):
+        """The request sent to the scheduler must carry the finite scan window."""
+        patterns = [r"[^x]", r"a{2,6}Z"]
+        if sys.version_info >= (3, 11):
+            patterns.append(r"(?>STOP)")
+        sp = SamplingParams(stop_regex=patterns)
+        sp.normalize(tokenizer=object())
+        self.assertEqual(sp.stop_regex_strs, patterns)
+        self.assertEqual(sp.stop_regex_max_len, 7)
+        rebuilt = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(sp), type=SamplingParams
+        )
+        self.assertEqual(rebuilt.stop_regex_strs, patterns)
+        self.assertEqual(rebuilt.stop_regex_max_len, 7)
 
 
 class TestForSample(CustomTestCase):
