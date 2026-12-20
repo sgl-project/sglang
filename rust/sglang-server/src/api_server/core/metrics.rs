@@ -20,7 +20,7 @@
 //!   `tokenizer` and `mm` (the worker pools'), `scheduler` (the scheduler's
 //!   request ring);
 //! * `sglang:frontend_queue_full_total` (counter, `stage`): generations failed
-//!   as overloaded (503, or a 503 error item in a stream or batch) because a
+//!   as overloaded (503 by default; 429 for `mm` with `SGLANG_MM_QUEUE_FULL_SHED`) because a
 //!   stage queue was full: `tokenizer`, `mm` or `scheduler` (intake waits for
 //!   room instead); and, as `mm_family`, those MM family admission turned
 //!   away above the MM queue's high-water mark (429, or a 429 error item);
@@ -878,6 +878,10 @@ impl RequestMetrics {
             Some(ResponseItem::Error(Error::QueueFull(stage))) => {
                 self.terminal = true;
                 self.metrics.queue_full(*stage).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmOffloadFull)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::Mm).inc(1);
             }
             Some(ResponseItem::Error(Error::MmFamilyShed)) => {
                 self.terminal = true;
@@ -1790,6 +1794,9 @@ mod tests {
         let mut call = metrics.start_request(&request(true, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::MmFamilyShed)));
         assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(1.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmOffloadFull)));
+        assert_eq!(refused(), [Some(0.0), Some(2.0), Some(0.0), Some(1.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

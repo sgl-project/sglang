@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
     all_reduce_flags,
     defers_decode_allocation,
     is_aborted,
@@ -207,6 +208,9 @@ class SchedulerPPMixin:
     _pp_layout_launch_seq: int = 0
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
+    # Copy PP prefill EAGLE draft rows to host (`init_pp_loop_state`).
+    _pp_prefill_draft_async_d2h: bool = False
+    disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -1082,6 +1086,14 @@ class SchedulerPPMixin:
             and get_disagg().disaggregation_mode == "prefill"
             and get_parallel().pp_size > 1
             and str(self.device).startswith("cuda")
+        )
+        self._pp_prefill_draft_async_d2h = (
+            self._pp_prefill_result_async_d2h
+            and self.spec_algorithm.is_eagle()
+            and not (
+                isinstance(self.disagg_metadata_buffers, MetadataBuffers)
+                and self.disagg_metadata_buffers.on_device
+            )
         )
 
         self.send_req_work = []
@@ -2230,7 +2242,11 @@ class SchedulerPPMixin:
                 )
                 if self._pp_prefill_result_async_d2h:
                     # Before the result event, so its synchronize covers the copies.
-                    copy_pp_prefill_result_to_host(batch_result)
+                    copy_pp_prefill_result_to_host(
+                        batch_result,
+                        copy_draft=self._pp_prefill_draft_async_d2h
+                        and any(req is not target.chunked_req for req in target.reqs),
+                    )
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None

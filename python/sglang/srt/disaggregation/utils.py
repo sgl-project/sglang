@@ -831,6 +831,18 @@ def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> b
         raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
 
 
+def metadata_buffer_device(custom_mem_pool=None) -> str:
+    if is_npu():
+        # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
+        return "npu"
+    if custom_mem_pool:
+        # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
+        return "cpu"
+    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+        return "cuda"
+    return "cpu"
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
@@ -877,18 +889,10 @@ class MetadataBuffers:
                 f"{customized_info_capacity_env.name} must be non-negative "
                 f"(got {customized_info_capacity})"
             )
-        bootstrap_room_dtype = torch.uint64
-        device = "cpu"
-        if is_npu():
-            # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
-            device = "npu"
-            # TODO: Fix me when npu backend supports torch.uint64
-            bootstrap_room_dtype = torch.int64
-        elif self.custom_mem_pool:
-            # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
-            device = "cpu"
-        elif envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
-            device = "cuda"
+        device = metadata_buffer_device(self.custom_mem_pool)
+        self.on_device: bool = device != "cpu"
+        # TODO: Fix me when npu backend supports torch.uint64
+        bootstrap_room_dtype = torch.int64 if device == "npu" else torch.uint64
         with (
             torch.cuda.use_mem_pool(self.custom_mem_pool)
             if self.custom_mem_pool
@@ -1588,6 +1592,25 @@ def compute_mamba_state_slice_byte_blocks(
     return blocks
 
 
+def first_kv_item_len(kv_item_lens: Sequence[int]) -> int:
+    """The first non-elided (non-zero) item length, or 0 when there is none."""
+    return next((item_len for item_len in kv_item_lens if item_len > 0), 0)
+
+
+def allows_dst_elision(
+    state_type: Optional[StateType],
+    *,
+    is_mla_backend: bool,
+    is_hybrid_mla_backend: bool,
+) -> bool:
+    """Whether a 0-length decode entry is elided; None (main KV list): MLA pools only."""
+    if state_type is None:
+        return is_mla_backend or is_hybrid_mla_backend
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    return state_type == StateType.DSA
+
+
 def is_elided_entry(
     src_len: int,
     dst_lens: Optional[Sequence[int]],
@@ -1595,7 +1618,8 @@ def is_elided_entry(
     *,
     allow_dst_elision: bool = True,
 ) -> bool:
-    """True when either peer elided this entry (a 0-row DSA index-K buffer).
+    """True when either peer elided this entry: a 0-row DSA index-K buffer or a
+    shared-KV consumer's 0-row latent buffer.
 
     Nothing moves for it, and the elided side never registered the buffer.
     allow_dst_elision=False restricts the skip to a zero-length source.
