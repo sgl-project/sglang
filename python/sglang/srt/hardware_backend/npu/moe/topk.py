@@ -10,6 +10,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     topk_ids_logical_to_physical_and_record,
 )
 from sglang.srt.hardware_backend.npu.moe.eplb import map_and_record
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -158,16 +159,16 @@ def _map_and_record_routes(
     ):
         counts = recorder.get_current_pass_count_buffer()
         if counts is not None:
-            # Each tile scans the routes. Bound the scan and keep the
-            # existing histogram for larger tables or long prefill chunks.
+            # Each counter tile scans all IDs. On Ascend 950 the shared
+            # histogram wins once there are two 256-ID blocks of work.
+            num_ids = topk_ids.numel()
             dispatch = info.partial_logical_to_rank_dispatch_physical_map
-            if (
-                dispatch is not None
-                and counts.numel() <= 512
-                and topk_ids.numel() <= 32768
-            ):
+            fits_tiles = (
+                dispatch is not None and counts.numel() <= 512 and num_ids <= 32768
+            )
+            if fits_tiles and (num_ids < 512 or not is_ascend_950()):
                 return map_and_record(topk_ids, dispatch, counts, num_token_non_padded)
-            if topk_ids.numel() >= 1024:
+            if fits_tiles or num_ids >= 1024:
                 return topk_ids_logical_to_physical_and_record(
                     topk_ids, info, counts, num_token_non_padded
                 )
