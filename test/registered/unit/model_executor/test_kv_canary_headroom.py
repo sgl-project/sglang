@@ -104,6 +104,7 @@ class TestCanaryHeadroom(CustomTestCase):
                         canary_manager=m,
                         token_to_kv_pool=p,
                         kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
+                        req_to_token_pool=SimpleNamespace(),
                     )
                     for m, p in zip(drafts, draft_pools)
                 ),

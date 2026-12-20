@@ -1772,12 +1772,12 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
             set_global_server_args(prev_args)
 
     def test_warmup_resolution_aligns_to_the_patch_grid(self):
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             build_warmup_reqs,
         )
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Ideogram4SamplingParams(),
         ):
             reqs = build_warmup_reqs(
