@@ -33,6 +33,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         env_dtype=None,
         hf_config=None,
         kimi=False,
+        capability=(10, 0),
         **fields,
     ):
         server_args = ServerArgs(model_path="dummy", **fields)
@@ -40,9 +41,13 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         if checkpoint_dtype is not None:
             hf_config.mamba_ssm_dtype = checkpoint_dtype
         with ExitStack() as stack:
-            stack.enter_context(override_platform(is_cuda=True, is_sm100=True))
             stack.enter_context(
-                patch.object(torch.cuda, "get_device_capability", return_value=(10, 0))
+                override_platform(is_cuda=True, is_sm100=(capability[0] == 10))
+            )
+            stack.enter_context(
+                patch.object(
+                    torch.cuda, "get_device_capability", return_value=capability
+                )
             )
             stack.enter_context(patch.object(torch.version, "cuda", "13.0"))
             stack.enter_context(
@@ -209,6 +214,98 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         self.assertEqual(
             resolution_result(server_args, "linear_attn_decode_backend"), "flashinfer"
         )
+
+    def test_cutedsl_deterministic_fp32_tracking_rejected_on_sm100(self):
+        for strategy in ("extra_buffer", "extra_buffer_lazy"):
+            for name, dtype_kwargs in (
+                ("default float32", {}),
+                ("explicit float32", {"mamba_ssm_dtype": "float32"}),
+                (
+                    "flag overrides bf16 checkpoint",
+                    {"checkpoint_dtype": "bfloat16", "mamba_ssm_dtype": "float32"},
+                ),
+            ):
+                for backend_kwargs in (
+                    {"linear_attn_prefill_backend": "cutedsl"},
+                    {"linear_attn_backend": "cutedsl"},
+                ):
+                    with self.subTest(
+                        strategy=strategy, name=name, backend=backend_kwargs
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "enable-deterministic-inference.*float32",
+                        ):
+                            self._handle(
+                                enable_deterministic_inference=True,
+                                mamba_radix_cache_strategy=strategy,
+                                **dtype_kwargs,
+                                **backend_kwargs,
+                            )
+
+    def test_cutedsl_deterministic_allowed_when_tracking_or_fp32_absent(self):
+        cases = (
+            (
+                "bf16 ssm state",
+                {
+                    "enable_deterministic_inference": True,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "mamba_ssm_dtype": "bfloat16",
+                    "linear_attn_prefill_backend": "cutedsl",
+                },
+            ),
+            (
+                "no_buffer strategy",
+                {
+                    "enable_deterministic_inference": True,
+                    "mamba_radix_cache_strategy": "no_buffer",
+                    "mamba_ssm_dtype": "float32",
+                    "linear_attn_prefill_backend": "cutedsl",
+                },
+            ),
+            (
+                "radix cache disabled",
+                {
+                    "enable_deterministic_inference": True,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "disable_radix_cache": True,
+                    "mamba_ssm_dtype": "float32",
+                    "linear_attn_prefill_backend": "cutedsl",
+                },
+            ),
+            (
+                "non-deterministic",
+                {
+                    "enable_deterministic_inference": False,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "mamba_ssm_dtype": "float32",
+                    "linear_attn_prefill_backend": "cutedsl",
+                },
+            ),
+            (
+                "sm90 falls back to triton prefill",
+                {
+                    "capability": (9, 0),
+                    "enable_deterministic_inference": True,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "mamba_ssm_dtype": "float32",
+                    "linear_attn_prefill_backend": "cutedsl",
+                },
+            ),
+            (
+                "kda model unaffected",
+                {
+                    "hf_config": KimiLinearConfig(),
+                    "enable_deterministic_inference": True,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "mamba_ssm_dtype": "float32",
+                    "linear_attn_prefill_backend": "cutedsl",
+                },
+            ),
+        )
+        for name, kwargs in cases:
+            with self.subTest(name=name):
+                self._handle(**kwargs)
 
 
 if __name__ == "__main__":
