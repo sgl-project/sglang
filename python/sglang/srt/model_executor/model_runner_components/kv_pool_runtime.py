@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from typing import TYPE_CHECKING, Optional
@@ -7,10 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.srt.arg_groups.overrides import (
-    caller_supplied,
-    post_capture_kv_sizing_plan,
-)
+from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
@@ -32,6 +30,7 @@ from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -65,7 +64,7 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
-    return post_capture_kv_sizing_plan(server_args) and current_platform.is_cuda()
+    return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
 
 
 class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
@@ -80,6 +79,22 @@ def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
     if not any(isinstance(module, Indexer) for module in model_runner.model.modules()):
         return 0
     return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
+
+
+def scale_pool_config(config: MemoryPoolConfig, scale: int) -> MemoryPoolConfig:
+    """``config`` with its token counts scaled by ``scale`` (1 returns it as is)."""
+    if scale == 1:
+        return config
+    scaled = {
+        name: getattr(config, name) * scale
+        for name in (
+            "max_total_num_tokens",
+            "full_max_total_num_tokens",
+            "swa_max_total_num_tokens",
+        )
+        if getattr(config, name) is not None
+    }
+    return dataclasses.replace(config, **scaled)
 
 
 def compute_post_capture_kv_resize(
@@ -99,19 +114,11 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    if caller_supplied(model_runner.server_args, "mem_fraction_static"):
-        headroom_gb = model_runner.pre_model_load_memory * (
-            1 - model_runner.mem_fraction_static
-        )
-        headroom_source = "--mem-fraction-static"
-    else:
-        # The free reading above empties the cache first, so the replays' blocks
-        # are back in it; keep their size plus a fixed margin for the rest.
-        headroom_gb = (
-            model_runner.post_capture_transient_bytes / (1 << 30)
-            + POST_CAPTURE_FIXED_MARGIN_GB
-        )
-        headroom_source = "measured transient + fixed margin"
+    # The free reading empties the cache first; keep the replay growth plus margin.
+    headroom_gb = (
+        model_runner.post_capture_transient_bytes / (1 << 30)
+        + POST_CAPTURE_FIXED_MARGIN_GB
+    )
     base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
     decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
@@ -177,10 +184,10 @@ def compute_post_capture_kv_resize(
             model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
         )
     logger.info(
-        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from %s)",
+        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from measured "
+        "transient + fixed margin)",
         headroom_gb,
         base_headroom_gb,
-        headroom_source,
     )
     if not allocator_expandable_segments():
         logger.info(
@@ -222,11 +229,13 @@ def compute_post_capture_kv_resize(
         owner_id = id(draft_pool.backing_owner)
         if owner_id not in owners:
             owners.add(owner_id)
-            draft_pools.append(draft_pool)
+            draft_pools.append(
+                (draft_pool, runner.kv_cache_configurator.loc_space_scale)
+            )
     budget_bytes = (
         int(max(0.0, free_gb - headroom_gb - mm_reservation_gb) * (1 << 30))
         + pool.post_capture_backed_bytes
-        + sum(draft_pool.post_capture_backed_bytes for draft_pool in draft_pools)
+        + sum(draft_pool.post_capture_backed_bytes for draft_pool, _ in draft_pools)
         - canary_workspace_bytes
         - indexer_logits_bytes
     )
@@ -234,8 +243,10 @@ def compute_post_capture_kv_resize(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
     )
     pool.finalize_backing(config)
-    for draft_pool in draft_pools:
-        draft_pool.finalize_backing(config)
+    for draft_pool, loc_scale in draft_pools:
+        # A draft spanning the DCP-widened id space holds loc_scale rows per
+        # target row (KVCacheConfigurator._derive_pool_sizes).
+        draft_pool.finalize_backing(scale_pool_config(config, loc_scale))
     model_runner.token_to_kv_pool_allocator.resize(config)
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     if canary_workspace_bytes:
@@ -284,7 +295,7 @@ def compute_post_capture_kv_resize(
         pool.post_capture_backed_bytes / (1 << 30),
         get_available_gpu_memory(model_runner.device, model_runner.gpu_id),
     )
-    for draft_pool in draft_pools:
+    for draft_pool, _ in draft_pools:
         logger.info(
             "Post-capture KV sizing: draft KV cache allocated. dtype: %s, "
             "#tokens: %d, KV size: %.2f GB",
