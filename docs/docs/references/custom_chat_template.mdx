@@ -35,6 +35,8 @@ You can load the JSON format, which is defined by `conversation.py`.
 }
 ```
 
+For `ADD_COLON_TWO`, set both `sep` and `sep2`. For example, `"sep": " "` adds a space after each user message and `"sep2": "</s>"` adds `</s>` after each completed assistant message.
+
 ```bash Command
 python -m sglang.launch_server \
   --model-path meta-llama/Llama-2-7b-chat-hf \
