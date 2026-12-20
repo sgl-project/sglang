@@ -1,16 +1,27 @@
 """Unit tests for the speculative algorithm plugin registry."""
 
 import inspect
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
 
-from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.overrides import (
+    max_speculative_num_draft_tokens,
+    resolution_result,
+)
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
 from sglang.srt.runtime_context import get_context
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.adaptive_spec_params import (
+    AdaptiveSpeculativeParams,
+    adaptive_unsupported_reason,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import (
     _REGISTRY,
@@ -186,6 +197,88 @@ class TestDecodeRadixCacheOptIn(_RegistryIsolated):
             if algo.supports_decode_radix_cache()
         }
         self.assertEqual(allowed, {"DFLASH", "DSPARK", "EAGLE", "EAGLE3"})
+
+
+class TestAdaptiveOptIn(_RegistryIsolated):
+    def setUp(self):
+        super().setUp()
+
+        class AdaptiveAlgo(CustomSpecAlgo):
+            def supports_adaptive(self):
+                return True
+
+        @SpeculativeAlgorithm.register(
+            "MY_ADAPTIVE", supports_overlap=True, spec_class=AdaptiveAlgo
+        )
+        def _factory(server_args):
+            return MagicMock
+
+        config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tiers.json"
+        config.write_text(
+            json.dumps(
+                {"1": {"candidate_steps": [127]}, "2": {"candidate_steps": [16]}}
+            )
+        )
+        self.args = ServerArgs(
+            model_path="dummy",
+            speculative_algorithm="MY_ADAPTIVE",
+            speculative_adaptive=True,
+            speculative_adaptive_config=str(config),
+            speculative_num_steps=16,
+            speculative_num_draft_tokens=17,
+        )
+
+    def test_adaptive_plugin_reserves_widest_tier(self):
+        handle_speculative_decoding(self.args)
+        self.assertEqual(
+            resolution_result(self.args, "speculative_num_draft_tokens"), 17
+        )
+        self.assertEqual(max_speculative_num_draft_tokens(self.args), 128)
+
+    def test_adaptive_plugin_uses_per_batch_widths(self):
+        handle_speculative_decoding(self.args)
+        self.assertTrue(resolution_result(self.args, "speculative_adaptive"))
+        policy = AdaptiveSpeculativeParams(
+            initial_steps=resolution_result(self.args, "speculative_num_steps"),
+            cfg_path=self.args.speculative_adaptive_config,
+        )
+        self.assertEqual(
+            [policy.get_steps_for_batch(bs) + 1 for bs in (1, 2, 8)], [128, 17, 17]
+        )
+
+    def test_plugin_capacity_never_shrinks_below_startup_width(self):
+        self.args.speculative_num_draft_tokens = 160
+        self.assertEqual(max_speculative_num_draft_tokens(self.args), 160)
+
+    def test_plugin_is_static_by_default(self):
+        @SpeculativeAlgorithm.register("MY_STATIC", supports_overlap=True)
+        def _factory(server_args):
+            return MagicMock
+
+        self.args.speculative_algorithm = "MY_STATIC"
+        handle_speculative_decoding(self.args)
+        self.assertFalse(resolution_result(self.args, "speculative_adaptive"))
+        self.assertEqual(max_speculative_num_draft_tokens(self.args), 17)
+
+    def test_disabled_adaptive_does_not_read_config(self):
+        self.args.speculative_adaptive = False
+        self.args.speculative_adaptive_config = "missing.json"
+        self.assertEqual(max_speculative_num_draft_tokens(self.args), 17)
+
+    def test_plugin_still_obeys_adaptive_guards(self):
+        self.args.enable_two_batch_overlap = True
+        self.assertIn(
+            "enable_two_batch_overlap", adaptive_unsupported_reason(self.args)
+        )
+
+    def test_invalid_startup_step_is_rejected(self):
+        self.args.speculative_num_steps = 3
+        with self.assertRaisesRegex(ValueError, "candidate_steps"):
+            handle_speculative_decoding(self.args)
+
+    def test_builtin_support_is_unchanged(self):
+        for algo in SpeculativeAlgorithm:
+            self.assertEqual(algo.supports_adaptive(), algo.name in ("EAGLE", "EAGLE3"))
 
 
 class TestConformanceGuard(_RegistryIsolated):

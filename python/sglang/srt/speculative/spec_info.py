@@ -190,6 +190,9 @@ class SpeculativeAlgorithm(Enum):
             SpeculativeAlgorithm.EAGLE3,
         )
 
+    def supports_adaptive(self) -> bool:
+        return self in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3)
+
     def supports_ragged_verify(self) -> bool:
         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
         (per-request verify lengths); gates the token-bucket-keyed verify
@@ -340,15 +343,10 @@ class SpeculativeAlgorithm(Enum):
             return cfg.speculative_num_draft_tokens
 
         from sglang.srt.speculative.adaptive_spec_params import (
-            resolve_candidate_steps_from_config,
+            max_adaptive_draft_tokens,
         )
 
-        candidate_steps = resolve_candidate_steps_from_config(
-            cfg_path=cfg.speculative_adaptive_config,
-        )
-        # Adaptive spec requires topk=1 today, so each runtime state needs
-        # steps + 1 draft-token slots. Revisit this if topk>1 is supported.
-        return max(candidate_steps) + 1
+        return max_adaptive_draft_tokens(cfg.speculative_adaptive_config)
 
     def get_num_tokens_per_req_for_target_verify(
         self, num_draft_tokens: int, is_draft_worker: bool

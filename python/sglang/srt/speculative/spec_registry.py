@@ -114,6 +114,11 @@ class CustomSpecAlgo:
         # Opt in once the draft's KV is known to stay inside the target pool.
         return False
 
+    def supports_adaptive(self) -> bool:
+        """Opt in only if the worker implements AdaptiveSpecWorker and
+        switches runtime states for the active batch size."""
+        return False
+
     def supports_ragged_verify(self) -> bool:
         return False
 
@@ -199,13 +204,23 @@ class CustomSpecAlgo:
     ) -> Optional[int]:
         """Return the largest draft-token width this algorithm may use.
 
-        The default covers static algorithms and adaptive algorithms whose
-        runtime states never exceed their startup width. Overrides must not
-        return less than ``server_args.speculative_num_draft_tokens``.
+        Adaptive workers reserve the widest configured tier. Overrides must
+        not return less than ``server_args.speculative_num_draft_tokens``.
         """
-        from sglang.srt.arg_groups.model_override_base import resolving_view
+        cfg = resolving_view(server_args)
+        width = cfg.speculative_num_draft_tokens
+        if (
+            width is None
+            or not self.supports_adaptive()
+            or not cfg.speculative_adaptive
+        ):
+            return width
 
-        return resolving_view(server_args).speculative_num_draft_tokens
+        from sglang.srt.speculative.adaptive_spec_params import (
+            max_adaptive_draft_tokens,
+        )
+
+        return max(width, max_adaptive_draft_tokens(cfg.speculative_adaptive_config))
 
     def create_worker(self, server_args: ServerArgs) -> Type:
 
