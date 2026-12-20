@@ -17,6 +17,7 @@ import logging
 import re
 from json.encoder import encode_basestring
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from urllib.parse import unquote
 
 from xgrammar import StructuralTag
 from xgrammar.structural_tag import (
@@ -47,7 +48,8 @@ logger = logging.getLogger(__name__)
 def _lookup_json_pointer(root: Any, ref: str) -> Any:
     """Resolve a local JSON pointer such as "#/$defs/X" against root."""
     node = root
-    for part in ref[1:].split("/")[1:]:
+    # Decode the URI fragment before applying JSON Pointer escapes (RFC 6901).
+    for part in unquote(ref[1:]).split("/")[1:]:
         part = part.replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict):
             node = node.get(part)

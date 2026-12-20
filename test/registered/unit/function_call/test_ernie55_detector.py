@@ -26,6 +26,28 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestErnie5_5ToolCallParser(CustomTestCase):
+    def test_percent_encoded_parameter_ref(self):
+        parameters = {
+            "type": "object",
+            "$defs": {"item count/limit": {"type": "integer"}},
+            "properties": {"n": {"$ref": "#/$defs/item%20count~1limit"}},
+        }
+        tools = [
+            Tool(type="function", function=Function(name="f", parameters=parameters))
+        ]
+        text = _block(_invoke("f", _param("n", "42")))
+        _, calls = FunctionCallParser(tools, "ernie55").parse_non_stream(text)
+        with self.subTest(mode="non-streaming"):
+            self.assertEqual(json.loads(calls[0].parameters), {"n": 42})
+
+        parser = FunctionCallParser(tools, "ernie55")
+        fragments = []
+        for chunk in _chunks(text, 1):
+            _, calls = parser.parse_stream_chunk(chunk)
+            fragments.extend(call.parameters for call in calls)
+        with self.subTest(mode="streaming"):
+            self.assertEqual(json.loads("".join(fragments)), {"n": 42})
+
     def test_value_is_parsed_per_schema_type(self):
         for ptype, raw, expected in (
             (["string", "null"], "sglang", "sglang"),
