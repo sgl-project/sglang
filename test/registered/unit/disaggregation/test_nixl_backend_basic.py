@@ -260,26 +260,26 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
 
+def _transfer_info(room, agent, *, port=5555, kv_index=2, required=1):
+    return TransferInfo(
+        room=room,
+        endpoint="127.0.0.1",
+        dst_port=port,
+        agent_name=agent,
+        dst_kv_indices=np.array([kv_index], dtype=np.int32),
+        dst_aux_index=0,
+        required_dst_info_num=required,
+        dst_state_indices=[],
+    )
+
+
 class TestNixlTransferWorker(CustomTestCase):
     def _make_manager(self, room):
         mgr = object.__new__(NixlKVManager)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.request_status = {room: KVPoll.WaitingForInput}
-        mgr.transfer_infos = {
-            room: {
-                "agent": TransferInfo(
-                    room=room,
-                    endpoint="127.0.0.1",
-                    dst_port=5555,
-                    agent_name="agent",
-                    dst_kv_indices=np.array([2], dtype=np.int32),
-                    dst_aux_index=0,
-                    required_dst_info_num=1,
-                    dst_state_indices=[],
-                )
-            }
-        }
+        mgr.transfer_infos = {room: {"agent": _transfer_info(room, "agent")}}
         mgr.decode_kv_args_table = {
             "agent": SimpleNamespace(
                 layout_error=None,
@@ -666,15 +666,8 @@ class TestNixlTransferWorker(CustomTestCase):
         agents = ("agent0a", "agent0b", "agent1")
         dcp_ranks = (0, 0, 1)
         mgr.transfer_infos[room] = {
-            agent: TransferInfo(
-                room=room,
-                endpoint="127.0.0.1",
-                dst_port=5555 + i,
-                agent_name=agent,
-                dst_kv_indices=np.array([2 + i], dtype=np.int32),
-                dst_aux_index=0,
-                required_dst_info_num=len(agents),
-                dst_state_indices=[],
+            agent: _transfer_info(
+                room, agent, port=5555 + i, kv_index=2 + i, required=len(agents)
             )
             for i, agent in enumerate(agents)
         }
@@ -1317,6 +1310,14 @@ class ReloadFakeAgent:
 
 
 class TestNixlInvalidatedPeerReload(CustomTestCase):
+    def _assert_reloaded_kv_transfer(self, mgr):
+        (handle,) = mgr.send_kvcache(
+            "dropped",
+            np.array([1], dtype=np.int32),
+            np.array([2], dtype=np.int32),
+        )
+        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
+
     def _make_manager(self, peers):
         mgr = object.__new__(NixlKVManager)
         mgr.customized_info_enabled = False
@@ -1384,16 +1385,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
             mgr.request_status[room] = KVPoll.WaitingForInput
             mgr.req_to_decode_prefix_len[room] = 0
             mgr.transfer_infos[room] = {
-                name: TransferInfo(
-                    room=room,
-                    endpoint="127.0.0.1",
-                    dst_port=5555 + i,
-                    agent_name=name,
-                    dst_kv_indices=np.array([2], dtype=np.int32),
-                    dst_aux_index=0,
-                    required_dst_info_num=len(peers),
-                    dst_state_indices=[],
-                )
+                name: _transfer_info(room, name, port=5555 + i, required=len(peers))
                 for i, name in enumerate(peers)
             }
         mgr.enable_staging = False
@@ -1468,12 +1460,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
                 mgr._reload_invalidated_peers(dict.fromkeys(["dropped"]))
             self.assertEqual(self.agent.check_remote_metadata("dropped"), reloaded, now)
 
-        (handle,) = mgr.send_kvcache(
-            "dropped",
-            np.array([1], dtype=np.int32),
-            np.array([2], dtype=np.int32),
-        )
-        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
+        self._assert_reloaded_kv_transfer(mgr)
 
     def test_failed_load_keeps_the_dlists_for_a_later_reload(self):
         """Sends to the peer stay on the prepared path once a later reload succeeds."""
@@ -1490,12 +1477,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
 
         mgr.transport.reload(remote)
 
-        (handle,) = mgr.send_kvcache(
-            "dropped",
-            np.array([1], dtype=np.int32),
-            np.array([2], dtype=np.int32),
-        )
-        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
+        self._assert_reloaded_kv_transfer(mgr)
 
     def test_state_dlist_failing_to_rebuild_leaves_kv_on_the_peer(self):
         """A reload whose state dlist cannot be rebuilt must keep the peer loaded
@@ -1525,12 +1507,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
 
         self.assertTrue(self.agent.check_remote_metadata("dropped"))
         self.assertNotIn("dropped", mgr._prepared_state_plans)
-        (handle,) = mgr.send_kvcache(
-            "dropped",
-            np.array([1], dtype=np.int32),
-            np.array([2], dtype=np.int32),
-        )
-        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
+        self._assert_reloaded_kv_transfer(mgr)
 
 
 class TestNixlUnifiedMemory(CustomTestCase):
