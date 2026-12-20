@@ -10434,3 +10434,62 @@ fn with_components_refuses_drivers_out_of_slot_order() {
     let _ =
         UnifiedTreeCore::<Vec<i64>>::with_components(params, vec![swa, Arc::new(FullComponent)]);
 }
+
+#[test]
+fn page_metrics_count_complete_pages_across_a_split_and_drain_once() {
+    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 2,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    tc.configure_page_metrics(1.0);
+    let key = vec![1, 2, 3, 4, 5, 6];
+    tc.insert(&insert_params(&key, &key));
+    let leaf = tc.match_prefix(&match_params(&key)).last_device_node_id;
+    tc.record_page_reuse(leaf, 5);
+    assert_eq!(tc.take_page_metrics(), Default::default());
+
+    let prefix = tc
+        .match_prefix(&match_params(&vec![1, 2]))
+        .last_device_node_id;
+    let leaf = tc.match_prefix(&match_params(&key)).last_device_node_id;
+    tc.record_page_reuse(leaf, 6);
+    let (life, idle, gaps) = tc.take_page_metrics();
+    assert!(life.is_empty() && idle.is_empty());
+    assert_eq!(gaps.len(), 2);
+    assert!(gaps.iter().all(|x| x.is_finite() && *x >= 0.0));
+
+    for (id, pages) in [(leaf, 2), (prefix, 1)] {
+        tc.evict_device_leaf(id, false).unwrap();
+        let (life, idle, gaps) = tc.take_page_metrics();
+        assert_eq!((life.len(), idle.len(), gaps.len()), (pages, pages, 0));
+        assert!(life.iter().chain(&idle).all(|x| x.is_finite() && *x >= 0.0));
+        assert!(idle.iter().sum::<f64>() <= life.iter().sum::<f64>());
+        assert_eq!(tc.take_page_metrics(), Default::default());
+    }
+}
+
+#[test]
+fn page_metrics_reset_forgets_reuse_history_but_keeps_sampling_rate() {
+    for rate in [0.0, 1.0] {
+        let mut tc = core();
+        tc.configure_page_metrics(rate);
+        let key = vec![1, 2];
+        for round in 0..2 {
+            tc.insert(&insert_params(&key, &key));
+            let id = tc.match_prefix(&match_params(&key)).last_device_node_id;
+            tc.record_page_reuse(id, 2);
+            if round == 0 {
+                tc.reset();
+                assert_eq!(tc.take_page_metrics(), Default::default());
+            } else {
+                tc.evict_device_leaf(id, false).unwrap();
+                let (life, idle, gaps) = tc.take_page_metrics();
+                let pages = if rate == 0.0 { 0 } else { 2 };
+                assert_eq!((life.len(), idle.len(), gaps.len()), (pages, pages, 0));
+            }
+        }
+    }
+}
