@@ -845,6 +845,22 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
 
 
 class TestDcpVectorizedDescriptors(CustomTestCase):
+    def test_contiguous_units_reject_negative_indices(self):
+        for dtype in (np.int32, np.int64):
+            valid = np.array([2, 3, 4], dtype=dtype)
+            # A later run starts below zero even though the first run is valid.
+            invalid = np.array([0, 1, -1], dtype=dtype)
+            with (
+                self.subTest(dtype=dtype, side="src"),
+                self.assertRaises(OverflowError),
+            ):
+                contiguous_units(invalid, valid)
+            with (
+                self.subTest(dtype=dtype, side="dst"),
+                self.assertRaises(OverflowError),
+            ):
+                contiguous_units(valid, invalid)
+
     def test_units_match_python_groups_on_random_layouts(self):
         rng = np.random.default_rng(7)
         for n in (0, 1, 2, 63, 64, 65, 1000):
