@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.arg_utils import (
     Arg,
     Derived,
 )
+from sglang.srt.arg_groups.argparse_actions import DeprecatedStoreTrueAction
 from sglang.srt.arg_groups.choices import (
     CP_KV_LAYOUT_CHOICES,
     CP_STRATEGY_CHOICES,
@@ -244,14 +245,29 @@ class Parallel(msgspec.Struct):
     ] = False
     enable_shared_experts_attn_tp: A[
         bool,
-        "Shard shared expert weights across the attention TP group when using an expert-parallel all-to-all backend.",
+        Arg(
+            help="Deprecated. Use --shared-experts-tp-size instead.",
+            action=DeprecatedStoreTrueAction,
+            action_kwargs={"new_flag": "--shared-experts-tp-size <attention TP size>"},
+        ),
     ] = False
     shared_experts_tp_size: A[
         Optional[int],
-        "Shared-expert TP size for Kimi-K3 with an expert-parallel all-to-all "
-        "backend. Must divide attention TP size, or attention TP x CP size "
-        "with interleave prefill CP; never crosses attention DP replicas. Overrides "
-        "--enable-shared-experts-attn-tp when set; 1 replicates the weights.",
+        Arg(
+            help="Shared-expert TP size for Kimi-K3 with an expert-parallel "
+            "all-to-all backend, and for Ergo. Must divide attention TP size, or "
+            "attention TP x CP size with interleave prefill CP; never crosses "
+            "attention DP replicas. Ergo accepts 1 or the attention TP size. "
+            "1 replicates the weights.",
+            resolvable=True,
+        ),
+    ] = None
+    shared_experts_dwdp_size: A[
+        Optional[int],
+        "DWDP group size for the Kimi-K3 shared experts without attention DP: each "
+        "rank keeps 1/N and gathers a layer over NVLink before it runs. PD prefill "
+        "only, with an expert-parallel all-to-all backend and replicated shared "
+        "experts (--shared-experts-tp-size 1); N consecutive TP ranks form a group.",
     ] = None
     enable_dense_mlp_attn_tp: A[
         bool,

@@ -37,9 +37,19 @@ class Mm(msgspec.Struct):
     mm_attention_backend: A[
         Optional[str],
         Arg(
-            help="Set multimodal attention backend.",
+            help="Set multimodal attention backend. `auto` (CUDA) times the platform "
+            "default against the other kernels this GPU runs in a vision model's "
+            "first forward, normally the startup warmup, on representative image, "
+            "video and window layouts, and per shape bucket switches only to a kernel "
+            "at least 5% faster back to back and no slower on the GPU, also at the "
+            "bucket's extremes. A bucket first met later runs the default until the "
+            "next start; decisions are kept in SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR. "
+            "Multi-rank DP encoders keep the platform default. "
+            "`fa2` is PyTorch's bundled FlashAttention-2.",
             choices=[
+                "auto",
                 "sdpa",
+                "fa2",
                 "fa3",
                 "fa4",
                 "triton_attn",
@@ -97,6 +107,17 @@ class Mm(msgspec.Struct):
         "Number of threads for multimodal data loading and decoding. 0 selects "
         "the model-specific default. SGLANG_IO_WORKERS remains supported as an "
         "environment override when this argument is 0.",
+    ] = 0
+    mm_decode_slots: A[
+        int,
+        "Maximum number of requests whose decoded media may be held at once, "
+        "whether decoding or waiting for the multimodal processor. A higher "
+        "value overlaps decoding with processing at the cost of up to one more "
+        "decoded set in memory per slot. 0 selects the default: the processor "
+        "worker count, plus one when the processor's GPU temporaries are freed "
+        "between calls (2 with the CPU feature transport, 1 with CUDA IPC). "
+        "Applies to video requests of the Qwen-VL processors, Intern-S1-Pro "
+        "included; not used with --enable-token-space-processor.",
     ] = 0
     allowed_media_domains: A[
         List[str],
@@ -183,6 +204,16 @@ class Mm(msgspec.Struct):
         Literal["auto", "torchvision", "pil"],
         "Image processor backend. 'auto' lets Transformers select the best "
         "available backend.",
+    ] = "auto"
+    mm_preprocessing_device: A[
+        Literal["auto", "cpu", "cuda"],
+        "Device for fast visual (image and video) preprocessing, which runs in "
+        "the tokenizer process. 'auto' preserves platform defaults. 'cpu' runs "
+        "shared HF preprocessing and JPEG and video decode on CPU without "
+        "changing the image processor backend. 'cuda' selects the serving GPU "
+        "and cannot be combined with --rl-on-policy-target. Model-specific "
+        "video placement still takes precedence. Custom processors and GPU "
+        "feature transports may still use CUDA; this is not a VRAM limit.",
     ] = "auto"
     mm_global_cache_backend: A[
         str,
