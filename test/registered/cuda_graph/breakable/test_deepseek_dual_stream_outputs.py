@@ -64,6 +64,25 @@ class TestDualStreamOutputs(CustomTestCase):
         if torch.version.cuda is None or not torch.cuda.is_available():
             raise unittest.SkipTest("CUDA required")
 
+    def _check_skip_shared(self, operand, value):
+        for breakable in (False, True):
+            with (
+                self.subTest(breakable=breakable),
+                patch.object(deepseek_v2, "get_is_capture_mode", return_value=True),
+                patch.object(
+                    deepseek_v2, "is_in_breakable_cuda_graph", return_value=breakable
+                ),
+                patch.object(operand, "forward_normal", create=True) as normal,
+                patch.object(
+                    operand, "forward_normal_dual_stream", side_effect=AssertionError
+                ),
+            ):
+                deepseek_v2.DeepseekV2MoE.forward(
+                    operand, value, skip_shared_experts=True, leave_output_sum=True
+                )
+                normal.assert_called_once()
+                self.assertTrue(normal.call_args.kwargs["skip_shared_experts"])
+
     def test_dispatch_compile_and_replay_preserve_separate_replicated_shared(self):
         for replicated in (False, True):
             with self.subTest(replicated=replicated):
@@ -100,6 +119,7 @@ class TestDualStreamOutputs(CustomTestCase):
                     self.assertIsInstance(selected, deepseek_v2.MergedMoEOutput)
                     self.assertEqual(operand.calls, 1)
                     if replicated:
+                        self._check_skip_shared(operand, value)
                         torch.testing.assert_close(
                             selected.routed, torch.sin(value) * 0.25
                         )
