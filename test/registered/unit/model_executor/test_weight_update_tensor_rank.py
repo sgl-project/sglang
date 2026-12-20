@@ -134,6 +134,9 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         selector="all",
         load_format="direct",
         flush_cache=None,
+        session=True,
+        pipeline_busy=False,
+        receive_only_error=None,
     ):
         """``draft=None`` is a PP stage that does not host the draft runner."""
         with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
@@ -150,14 +153,15 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                 ),
                 memory_saver_adapter=None,
                 flush_cache=flush_cache or (lambda **kwargs: True),
-                is_fully_idle=lambda **kwargs: True,
+                is_fully_idle=lambda **kwargs: not pipeline_busy,
                 scheduler=SimpleNamespace(
                     pause_state=SimpleNamespace(paused=False),
                     record_weight_version_change=lambda new_version: None,
                     wait_for_launched_forward=lambda: None,
                 ),
             )
-        manager._session = _WeightUpdateSession(selector=selector)
+        if session:
+            manager._session = _WeightUpdateSession(selector=selector)
         request = SimpleNamespace(
             serialized_named_tensors=[b""],
             load_format=load_format,
@@ -165,11 +169,14 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             weight_version=None,
             flush_cache=flush_cache is not None,
             torch_empty_cache=flush_cache is not None,
+            receive_only_error=receive_only_error,
         )
         with (
             get_parallel().override(
                 tp_rank=1,
-                pp_size=1,
+                pp_size=2
+                if pipeline_busy or (draft is None and selector == "draft")
+                else 1,
                 pp_rank=0,
                 tp_size=2,
                 attn_tp_size=2,
@@ -210,18 +217,38 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         self.assertTrue(torch.equal(target_model.weight.detach(), per_rank[1]))
         self.assertTrue(torch.equal(draft_model.weight.detach(), per_rank[1]))
 
-    def test_a_stage_hosting_no_selected_runner_opens_no_ipc_tensor(self):
-        """A draft-only update reaches PP stages whose GPUs cannot open the handles."""
+    def test_a_stage_hosting_no_selected_runner_releases_its_ipc_reference(self):
+        """Skipping a draft-less stage must still consume its producer
+        reference and invalidate cache entries produced by the old draft."""
         payload = LocalSerializedTensor(values=[b"rank0", b"rank1"])
-        with patch.object(LocalSerializedTensor, "get", autospec=True) as get:
+        rebuilt, cache = [], ["old-prefix"]
+        target = torch.nn.Linear(2, 2, bias=False)
+        old_weights = target.weight.detach().clone()
+
+        def rebuild(self, rank):
+            tensor = torch.zeros(2, 2)
+            rebuilt.append(weakref.ref(tensor))
+            return tensor
+
+        def flush(**kwargs):
+            cache.clear()
+            return True
+
+        with patch.object(
+            LocalSerializedTensor, "get", autospec=True, side_effect=rebuild
+        ) as get:
             output = self._update(
                 [("weight", payload)],
-                _cpu_runner(torch.nn.Linear(2, 2, bias=False)),
+                _cpu_runner(target),
                 None,
                 selector="draft",
+                flush_cache=flush,
             )
         self.assertTrue(output.success, output.message)
-        get.assert_not_called()
+        get.assert_called_once_with(payload, 1)
+        self.assertEqual(cache, [])
+        self.assertIsNone(rebuilt[0]())
+        torch.testing.assert_close(target.weight, old_weights)
 
     def test_rebuilt_tensors_are_released_before_the_cache_flush(self):
         """torch_empty_cache returns no block a rebuilt tensor still occupies."""
@@ -247,6 +274,41 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             )
         self.assertTrue(output.success, output.message)
         self.assertEqual(alive_at_flush, [False])
+
+    def test_local_refusals_consume_the_owned_payload_without_loading(self):
+        """Refusing a tensor update cannot leave its producer reference
+        outstanding, whether the session is absent or the pipeline is busy."""
+        for session, busy, error in (
+            (False, False, None),
+            (True, True, None),
+            (True, False, "frontend refusal"),
+        ):
+            with self.subTest(session=session, busy=busy, error=error):
+                rebuilt = []
+                model = torch.nn.Linear(2, 2, bias=False)
+                old_weights = model.weight.detach().clone()
+                payload = LocalSerializedTensor(values=[b"rank0", b"rank1"])
+
+                def rebuild(self, rank):
+                    tensor = torch.zeros(2, 2)
+                    rebuilt.append(weakref.ref(tensor))
+                    return tensor
+
+                with patch.object(
+                    LocalSerializedTensor, "get", autospec=True, side_effect=rebuild
+                ) as get:
+                    output = self._update(
+                        [("weight", payload)],
+                        _cpu_runner(model),
+                        None,
+                        session=session,
+                        pipeline_busy=busy,
+                        receive_only_error=error,
+                    )
+                self.assertFalse(output.success)
+                get.assert_called_once_with(payload, 1)
+                self.assertIsNone(rebuilt[0]())
+                torch.testing.assert_close(model.weight, old_weights)
 
     def test_a_loader_that_adjusts_a_tensor_leaves_it_intact_for_the_next_runner(self):
         """Gemma serves 1 + the checkpoint norm weight; the draft must not get 2 +."""

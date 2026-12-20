@@ -22,7 +22,12 @@ from typing import (
 
 import torch
 
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.load_config import (
+    _DEFAULT_LOAD_GROUP,
+    LoadConfig,
+    LoadFormat,
+    LoadGroup,
+)
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -34,7 +39,7 @@ from sglang.srt.model_loader.loader import (
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
-    get_pp_stage_load_group,
+    get_online_weight_load_group,
     prepare_instanttensor_load,
 )
 from sglang.srt.platforms import current_platform
@@ -258,6 +263,7 @@ class WeightUpdater:
         load_format: str,
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
+        load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
         on_load_start: Optional[Callable[[], None]] = None,
         prepared: Optional[PreparedWeightLoad] = None,
     ) -> tuple[bool, str]:
@@ -278,7 +284,11 @@ class WeightUpdater:
                 prepared
                 if prepared is not None
                 else self.prepare_weights_from_disk(
-                    model_path, load_format, load_group=get_pp_stage_load_group()
+                    model_path,
+                    load_format,
+                    load_group=get_online_weight_load_group()
+                    if load_group is _DEFAULT_LOAD_GROUP
+                    else load_group,
                 )
             )
         except Exception as error:
