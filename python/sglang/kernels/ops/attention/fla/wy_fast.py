@@ -111,6 +111,8 @@ def recompute_w_u_fwd(
     A: torch.Tensor,
     cu_seqlens: Optional[torch.LongTensor],
     chunk_indices: torch.LongTensor | None = None,
+    *,
+    sm120_wide_tiles: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
@@ -119,11 +121,10 @@ def recompute_w_u_fwd(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BK = 64
-    BV = 64
+    BK = BV = 128 if sm120_wide_tiles else 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    head_major = use_gfx115_kernels()
+    head_major = sm120_wide_tiles or use_gfx115_kernels()
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](
         HEAD_MAJOR=head_major,
         k=k,
@@ -145,7 +146,7 @@ def recompute_w_u_fwd(
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
         num_warps=4,
-        num_stages=3,
+        num_stages=1 if sm120_wide_tiles else 3,
     )
     return w, u
 
