@@ -152,10 +152,12 @@ def make_video_server(monkeypatch, tmp_path):
             transformer_load_utils,
         ):
             monkeypatch.setattr(module, "current_platform", platform)
-        if platform_cls is SimulatedROCm:
-            monkeypatch.setattr(
-                attn_selector, "get_attn_backend", lambda *a, **kw: object()
-            )
+        # Simulated-platform tests should never hit the host platform's
+        # attention backend registry (e.g. ROCm rejects HYBRID_WINDOW_ATTN_H3
+        # when testing _SimulatedBlackwell).
+        monkeypatch.setattr(
+            attn_selector, "get_attn_backend", lambda *a, **kw: object()
+        )
         return ServerArgs(
             model_path=str(tmp_path / "not-a-model-no-weights"),
             pipeline_config=MiniMaxH3PipelineConfig() if config is None else config,
@@ -723,7 +725,7 @@ def _sp2_distributed_worker(
             with pytest.raises(KeyError, match="final_layer.adaln_proj.linear.bias"):
                 retry_cache.build(plans, embed=_embed_bf16)
         else:
-            with pytest.raises(RuntimeError, match="peer SP rank failed"):
+            with pytest.raises(RuntimeError, match="peer rank failed"):
                 retry_cache.build(plans, embed=_embed_bf16)
         assert len(retry_cache._free_slots) == retry_cache.max_plans
         assert retry_cache._slots == {}
@@ -981,3 +983,381 @@ def test_video_warmup_prewarms_full_serving_schedule_in_one_pass(tmp_path):
     assert forward_calls == 50
     assert cache.rebuilds == 1
     assert cache.stats.gpu_hit_plans == 50
+
+
+def test_disk_weight_update_rejects_quantized_adaln_checkpoint_before_mutating(
+    tmp_path,
+):
+    """/update_weights_from_disk must run full header validation (not just the
+    block-0 probe) so an INT8 non-block-0 adaln_proj checkpoint is rejected
+    before mutating model weights, weight_files, or cached AdaLN plans."""
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        WeightsUpdater,
+    )
+
+    orig_dir = tmp_path / "orig"
+    (orig_dir / "transformer").mkdir(parents=True)
+    orig_weights = orig_dir / "transformer" / "model.safetensors"
+    _write_bf16_weights(orig_weights)
+
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(orig_weights)],
+        max_plans=2,
+        max_plan_width=1,
+        host_cache_bytes=16 * _PAGE_BYTES,
+    )
+    cache.load(torch.device("cpu"))
+    model = _cache_mode_model(cache)
+    model.register_parameter("probe", nn.Parameter(torch.zeros(2)))
+
+    plan_a = torch.tensor([0.25])
+    cache.build([plan_a], embed=_embed_bf16)
+    before_a = cache.block_params[int(cache.lookup(plan_a)), :1].clone()
+
+    # Build a checkpoint whose block-0 adaln_proj is valid BF16 (passing a
+    # naive block-0 probe) while block-1 adaln_proj is INT8 quantized.
+    bad_dir = tmp_path / "bad_int8"
+    (bad_dir / "transformer").mkdir(parents=True)
+    bad_tensors: dict[str, torch.Tensor] = {"probe": torch.ones(2)}
+    for layer in range(_ARCH.num_layers):
+        prefix = f"blocks.{layer}.adaln_proj.linear"
+        dtype = torch.int8 if layer == 1 else torch.bfloat16
+        bad_tensors[f"{prefix}.weight"] = torch.zeros(
+            _BLOCK_WIDTH, _ARCH.time_embed_dim, dtype=dtype
+        )
+        bad_tensors[f"{prefix}.bias"] = torch.zeros(_BLOCK_WIDTH, dtype=torch.bfloat16)
+    bad_tensors["final_layer.adaln_proj.linear.weight"] = torch.zeros(
+        _FINAL_WIDTH, _ARCH.time_embed_dim, dtype=torch.bfloat16
+    )
+    bad_tensors["final_layer.adaln_proj.linear.bias"] = torch.zeros(
+        _FINAL_WIDTH, dtype=torch.bfloat16
+    )
+    save_file(bad_tensors, bad_dir / "transformer" / "model.safetensors")
+
+    pipeline = SimpleNamespace(modules={"transformer": model}, model_path=str(orig_dir))
+    updater = WeightsUpdater(pipeline)
+
+    ok, message = updater.update_weights_from_disk(str(bad_dir))
+    assert not ok
+    assert "unsupported dtype" in message
+    assert "blocks.1.adaln_proj.linear.weight" in message
+    # Live weights, pipeline path, rebuild source, and cached plans stay intact.
+    assert torch.equal(model.probe, torch.zeros(2))
+    assert pipeline.model_path == str(orig_dir)
+    assert cache.weight_files == [str(orig_weights)]
+    assert torch.equal(cache.block_params[int(cache.lookup(plan_a)), :1], before_a)
+
+
+def test_attention_only_lora_switches_preserve_adaln_tiers_while_time_embedder_invalidates(
+    tmp_path,
+):
+    """Alternating two attention-only request LoRAs must keep both GPU and host
+    AdaLN tiers warm, whereas applying or removing a time_embedder LoRA must
+    invalidate both tiers."""
+    from sglang.multimodal_gen.runtime.layers.linear import ColumnParallelLinear
+    from sglang.multimodal_gen.runtime.layers.lora.linear import (
+        ColumnParallelLinearWithLoRA,
+    )
+
+    weight_path = tmp_path / "model.safetensors"
+    _write_bf16_weights(weight_path)
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(weight_path)],
+        max_plans=2,
+        max_plan_width=1,
+        host_cache_bytes=16 * _PAGE_BYTES,
+    )
+    cache.load(torch.device("cpu"))
+    model = _cache_mode_model(cache)
+
+    class _LoRATimeEmbedder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            base = ColumnParallelLinear(
+                1,
+                _ARCH.time_embed_dim,
+                bias=False,
+                gather_output=False,
+                params_dtype=torch.float32,
+            )
+            with torch.no_grad():
+                base.weight.copy_(
+                    torch.arange(
+                        1, _ARCH.time_embed_dim + 1, dtype=torch.float32
+                    ).unsqueeze(1)
+                    * 0.25
+                )
+            self.proj_in = ColumnParallelLinearWithLoRA(base)
+            self.proj_in.disable_lora = True
+
+        def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
+            out, _ = self.proj_in(timesteps[:, None])
+            return out
+
+    model.time_embedder = _LoRATimeEmbedder()
+    attn_base = ColumnParallelLinear(
+        4, 4, bias=False, gather_output=False, params_dtype=torch.float32
+    )
+    model.attn_proj = ColumnParallelLinearWithLoRA(attn_base)
+    model.attn_proj.disable_lora = True
+
+    plan_a, plan_b = torch.tensor([0.25]), torch.tensor([0.5])
+    plan_c, plan_d = torch.tensor([0.75]), torch.tensor([0.9])
+
+    # Warm [a, b] on GPU, then push [a, b] into host tier with [c, d].
+    slots_ab = model.prepare_adaln_plans([plan_a, plan_b])
+    base_a = cache.block_params[int(slots_ab[0]), :1].clone()
+    base_b = cache.block_params[int(slots_ab[1]), :1].clone()
+    assert cache.rebuilds == 1
+
+    model.prepare_adaln_plans([plan_c, plan_d])
+    assert cache.rebuilds == 2
+
+    def _switch_attn_lora(scale: float) -> None:
+        # Mirror LoRAPipeline._switch_lora_layers: global epoch bumps, attn
+        # gets new dynamic LoRA weights, time_embedder remains disabled/cleared.
+        invalidate_conditioning_caches([model])
+        model.attn_proj.set_lora_weights(
+            torch.full((2, 4), scale),
+            torch.full((4, 2), scale),
+            lora_path=f"attn_{scale}",
+            strength=1.0,
+            merge_weights=False,
+            clear_existing=True,
+        )
+        model.time_embedder.proj_in.clear_lora_weights()
+        model.time_embedder.proj_in.disable_lora = True
+
+    # Alternating two attention-only LoRAs must keep GPU ([c, d]) and host
+    # ([a, b]) tiers intact with ZERO checkpoint rebuilds.
+    _switch_attn_lora(0.5)
+    model.prepare_adaln_plans([plan_c, plan_d])
+    assert cache.rebuilds == 2
+
+    _switch_attn_lora(1.5)
+    slots_host = model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 2
+    assert cache.stats.host_hit_plans == 2
+    assert torch.equal(cache.block_params[int(slots_host[0]), :1], base_a)
+    assert torch.equal(cache.block_params[int(slots_host[1]), :1], base_b)
+
+    # Switching to a dynamic LoRA targeting time_embedder invalidates both tiers.
+    invalidate_conditioning_caches([model])
+    model.time_embedder.proj_in.lora_rank = 1
+    model.time_embedder.proj_in.lora_alpha = 1
+    model.time_embedder.proj_in.set_lora_weights(
+        torch.ones((1, 1)),
+        torch.full((_ARCH.time_embed_dim, 1), 2.0),
+        lora_path="time_lora",
+        strength=1.0,
+        merge_weights=False,
+        clear_existing=True,
+    )
+    host_hits_before = cache.stats.host_hit_plans
+    slots_time = model.prepare_adaln_plans([plan_c, plan_d])
+    assert cache.rebuilds == 3
+    assert cache.stats.host_hit_plans == host_hits_before
+    # [a, b] was also dropped from the host tier and recomputes with the LoRA.
+    slots_time_ab = model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 4
+    assert cache.stats.host_hit_plans == host_hits_before
+    assert not torch.equal(cache.block_params[int(slots_time_ab[0]), :1], base_a)
+    assert not torch.equal(cache.block_params[int(slots_time_ab[1]), :1], base_b)
+    _ = slots_time
+
+    # Switching AWAY from the time_embedder LoRA back to an attention-only LoRA
+    # MUST invalidate both tiers and restore exact pre-LoRA AdaLN outputs.
+    _switch_attn_lora(0.5)
+    slots_restored = model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 5
+    assert cache.stats.host_hit_plans == host_hits_before
+    assert torch.equal(cache.block_params[int(slots_restored[0]), :1], base_a)
+    assert torch.equal(cache.block_params[int(slots_restored[1]), :1], base_b)
+
+    # Merged then unmerged time_embedder LoRA must also invalidate both times.
+    invalidate_conditioning_caches([model])
+    model.time_embedder.proj_in.lora_rank = 1
+    model.time_embedder.proj_in.lora_alpha = 1
+    model.time_embedder.proj_in.set_lora_weights(
+        torch.ones((1, 1)),
+        torch.full((_ARCH.time_embed_dim, 1), 2.0),
+        lora_path="time_lora_merged",
+        strength=1.0,
+        merge_weights=True,
+        clear_existing=True,
+    )
+    slots_merged = model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 6
+    assert not torch.equal(cache.block_params[int(slots_merged[0]), :1], base_a)
+
+    invalidate_conditioning_caches([model])
+    model.time_embedder.proj_in.unmerge_lora_weights()
+    model.time_embedder.proj_in.disable_lora = True
+    slots_unmerged = model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 7
+    assert torch.equal(cache.block_params[int(slots_unmerged[0]), :1], base_a)
+    assert torch.equal(cache.block_params[int(slots_unmerged[1]), :1], base_b)
+
+
+def _tp2_sp2_distributed_worker(
+    rank: int,
+    init_method: str,
+    fp32_path_str: str,
+    ref_tensors_path_str: str,
+) -> None:
+    with patch.object(group_coordinator, "current_platform", CpuPlatform()):
+        parallel_state.init_distributed_environment(
+            world_size=4,
+            rank=rank,
+            local_rank=0,
+            distributed_init_method=init_method,
+            backend="gloo",
+            timeout=30,
+        )
+        parallel_state.initialize_model_parallel(
+            tensor_parallel_degree=2,
+            sequence_parallel_degree=2,
+            ulysses_degree=2,
+            backend="gloo",
+        )
+    try:
+        plans = [torch.tensor([0.125, 0.5]), torch.tensor([0.75, 0.999])]
+        refs = torch.load(ref_tensors_path_str, weights_only=True)
+        tp_rank = parallel_state.get_tp_rank()
+        sp_rank = parallel_state.get_sp_parallel_rank()
+
+        cache = MiniMaxH3AdalnCache(
+            _ARCH,
+            weight_files=[fp32_path_str],
+            max_plans=4,
+            max_plan_width=2,
+            precision="match",
+        )
+        cache.load(torch.device("cpu"))
+
+        # 1. Inject an OOM on ONE rank only (sp=0, tp=0) when casting its FP32
+        # shard to BF16. Its TP peer (sp=0, tp=1) must NOT enter
+        # tensor_model_parallel_all_gather, SP peers must NOT enter broadcasts,
+        # and every rank must abort cleanly with _free_slots restored.
+        gather_calls = 0
+        real_all_gather = minimax_h3_adaln_cache.tensor_model_parallel_all_gather
+
+        def _counting_all_gather(tensor):
+            nonlocal gather_calls
+            gather_calls += 1
+            return real_all_gather(tensor)
+
+        real_safe_open = minimax_h3_adaln_cache.safe_open
+
+        class _FailingSlice:
+            def __init__(self, inner, fail: bool):
+                self._inner = inner
+                self._fail = fail
+
+            def __getitem__(self, item):
+                tensor = self._inner[item]
+                if self._fail:
+                    raise RuntimeError("injected FP32 shard cast OOM")
+                return tensor
+
+        class _FaultInjectingHandle:
+            def __init__(self, inner, fail_on_read: bool):
+                self._inner = inner
+                self._fail_on_read = fail_on_read
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def keys(self):
+                return self._inner.keys()
+
+            def get_slice(self, name: str):
+                return _FailingSlice(
+                    self._inner.get_slice(name),
+                    fail=self._fail_on_read
+                    and name == "blocks.0.adaln_proj.linear.weight",
+                )
+
+        with (
+            patch.object(
+                minimax_h3_adaln_cache,
+                "tensor_model_parallel_all_gather",
+                side_effect=_counting_all_gather,
+            ),
+            patch.object(
+                minimax_h3_adaln_cache,
+                "safe_open",
+                side_effect=lambda f, framework="pt", device="cpu": (
+                    _FaultInjectingHandle(
+                        real_safe_open(f, framework=framework, device=device),
+                        fail_on_read=(sp_rank == 0 and tp_rank == 0),
+                    )
+                ),
+            ),
+        ):
+            if sp_rank == 0 and tp_rank == 0:
+                with pytest.raises(RuntimeError, match="injected FP32 shard cast OOM"):
+                    cache.build(plans, embed=_embed_bf16)
+            else:
+                with pytest.raises(RuntimeError, match="peer rank failed"):
+                    cache.build(plans, embed=_embed_bf16)
+
+        assert gather_calls == 0
+        assert len(cache._free_slots) == cache.max_plans
+        assert cache._slots == {}
+
+        # 2. Happy path under TP=2, SP=2: retry succeeds with bit-exact parity
+        # against the single-rank reference.
+        cache.build(plans, embed=_embed_bf16)
+        slots = cache.resolve_slots(plans)
+        assert torch.equal(cache.block_params[slots], refs["block_fp32"])
+        assert torch.equal(cache.final_params[slots], refs["final_fp32"])
+    finally:
+        parallel_state.destroy_model_parallel()
+        parallel_state.destroy_distributed_environment()
+
+
+def test_tp2_sp2_distributed_sharding_and_tp_peer_failure_before_gather(tmp_path):
+    """Real four-process Gloo regression (TP=2, SP=2): a local shard cast/read
+    failure on one rank must abort its TP peer before any TP all-gather starts,
+    restore free slots across all 4 ranks, and allow a bit-exact retry."""
+    fp32_path = tmp_path / "fp32.safetensors"
+    _write_online_weights(fp32_path, scale=1.25)
+    plans = [torch.tensor([0.125, 0.5]), torch.tensor([0.75, 0.999])]
+
+    ref = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(fp32_path)],
+        max_plans=4,
+        max_plan_width=2,
+        precision="match",
+    )
+    ref.load(torch.device("cpu"))
+    ref.build(plans, embed=_embed_bf16)
+    ref_slots = ref.resolve_slots(plans)
+
+    ref_path = tmp_path / "refs_tp2_sp2.pt"
+    torch.save(
+        {
+            "block_fp32": ref.block_params[ref_slots].clone(),
+            "final_fp32": ref.final_params[ref_slots].clone(),
+        },
+        ref_path,
+    )
+
+    mp.spawn(
+        _tp2_sp2_distributed_worker,
+        args=(
+            f"file://{tmp_path / 'rendezvous_tp2_sp2'}",
+            str(fp32_path),
+            str(ref_path),
+        ),
+        nprocs=4,
+        join=True,
+    )

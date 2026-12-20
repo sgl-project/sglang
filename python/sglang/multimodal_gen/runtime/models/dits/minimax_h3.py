@@ -7,6 +7,7 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
 import os
@@ -145,7 +146,9 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     _plan_key as _adaln_plan_key,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    any_active_parallel_rank_flag,
     native_adaln_weight_files,
+    validate_native_adaln_weights,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
@@ -770,6 +773,97 @@ def _apply_rope(
     cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
     sin = torch.cat((sin_half, sin_half), dim=-1).unsqueeze(1)
     return _apply_rope_cos_sin(x, cos, sin)
+
+
+def _tensor_value_signature(tensor: torch.Tensor | None) -> tuple | None:
+    """Compact bit-exact digest of a tensor for scoping AdaLN invalidation."""
+    if tensor is None:
+        return None
+    if isinstance(tensor, DTensor):
+        tensor = tensor.to_local()
+    shape = tuple(tensor.shape)
+    dtype = tensor.dtype
+    if tensor.device.type == "meta":
+        return (shape, dtype, "meta")
+    flat = tensor.detach().contiguous().reshape(-1)
+    if flat.numel() == 0:
+        return (shape, dtype, b"")
+    raw = flat.view(torch.uint8)
+    nbytes = raw.numel()
+    cols = 1024
+    if nbytes <= cols * 4:
+        return (
+            shape,
+            dtype,
+            hashlib.blake2b(raw.cpu().numpy().tobytes(), digest_size=16).digest(),
+        )
+    # Fold 4-byte raw bit words into bounded row/col int64 reductions on-device
+    # (~64 KB scratch for the ~31 MB time_embedder) instead of copying whole
+    # parameter tensors to host.
+    n_words = nbytes // 4
+    words = raw[: n_words * 4].view(torch.int32)
+    n_full = (n_words // cols) * cols
+    mat = words[:n_full].reshape(-1, cols)
+    h = hashlib.blake2b(digest_size=16)
+    for vec in (
+        mat.sum(dim=1, dtype=torch.int64),
+        mat.sum(dim=0, dtype=torch.int64),
+        mat[:, 1::2].sum(dim=1, dtype=torch.int64),
+    ):
+        h.update(vec.cpu().numpy().tobytes())
+    tail = raw[n_full * 4 :]
+    if tail.numel() > 0:
+        h.update(tail.cpu().numpy().tobytes())
+    return (shape, dtype, h.digest())
+
+
+def _time_embedder_signature(module: nn.Module | None) -> tuple | None:
+    """Snapshot base weights and active LoRA state of ``time_embedder``.
+
+    Attention-only LoRA switches bump the global conditioning epoch without
+    touching ``time_embedder``; comparing this signature keeps both AdaLN
+    cache tiers warm across those switches while invalidating on any
+    ``time_embedder`` weight mutation or LoRA apply/change/remove.
+    """
+    if module is None:
+        return None
+    from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+
+    params = tuple(
+        (
+            name.replace(".base_layer.", "."),
+            _tensor_value_signature(param),
+        )
+        for name, param in module.named_parameters()
+        if not name.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
+    )
+    lora_entries = []
+    for name, submod in module.named_modules():
+        if not isinstance(submod, BaseLayerWithLoRA):
+            continue
+        if submod.disable_lora:
+            continue
+        active = []
+        for entry in submod._active_lora_list():
+            lora_a, lora_b, lora_path, strength, rank, alpha, offset = entry
+            # When merged, only an unmerged output offset still adds to
+            # forward; the merged base weight change is captured in ``params``.
+            if submod.merged and offset is None:
+                continue
+            active.append(
+                (
+                    lora_path,
+                    float(strength),
+                    rank,
+                    alpha,
+                    None if submod.merged else _tensor_value_signature(lora_a),
+                    None if submod.merged else _tensor_value_signature(lora_b),
+                    _tensor_value_signature(offset),
+                )
+            )
+        if active:
+            lora_entries.append((name, tuple(active)))
+    return (params, tuple(lora_entries))
 
 
 class MiniMaxH3TimeEmbedder(nn.Module):
@@ -2717,14 +2811,21 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         if cache is None:
             return None
         if cache.weight_files is not None:
-            # Runtime LoRAs on time_embedder (or weight mutations) advance the
-            # conditioning epoch; drop both GPU and host tiers so plans are
-            # recomputed from the current time_embedder weights.
+            # Runtime LoRAs or weight mutations advance the global conditioning
+            # epoch. Only drop both AdaLN tiers when time_embedder's effective
+            # weights or active LoRA state actually changed so alternating
+            # attention-only request LoRAs keep GPU and host tiers warm.
             epoch = conditioning_weights_epoch()
             last_epoch = self.__dict__.get("_adaln_conditioning_epoch")
-            if last_epoch is not None and last_epoch != epoch:
-                cache.invalidate()
-            self.__dict__["_adaln_conditioning_epoch"] = epoch
+            if last_epoch is None or last_epoch != epoch:
+                sig = _time_embedder_signature(getattr(self, "time_embedder", None))
+                last_sig = self.__dict__.get("_adaln_time_embedder_sig")
+                if last_epoch is not None:
+                    local_changed = sig is None or last_sig is None or sig != last_sig
+                    if any_active_parallel_rank_flag(local_changed):
+                        cache.invalidate()
+                self.__dict__["_adaln_conditioning_epoch"] = epoch
+                self.__dict__["_adaln_time_embedder_sig"] = sig
         # Keying costs one D2H sync per plan; compute the keys once and share
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
@@ -2771,9 +2872,12 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "adaln_proj tensors have no resident modules to land in); "
                 "use update_weights_from_disk instead"
             )
-        if not (
-            os.path.isdir(weights_path) and native_adaln_weight_files(weights_path)
-        ):
+        files = (
+            native_adaln_weight_files(weights_path)
+            if os.path.isdir(weights_path)
+            else []
+        )
+        if not files:
             # The rebuild streams native tensor names; a Diffusers-layout or
             # quantized export would defer a KeyError to the next request.
             raise ValueError(
@@ -2781,6 +2885,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 f"AdaLN rebuild at {weights_path!r} (no native adaln_proj "
                 "safetensors there), and rebuilding from the original "
                 "checkpoint would serve stale conditioning"
+            )
+        adaln_err = validate_native_adaln_weights(
+            files,
+            num_layers=cache.num_layers,
+            hidden_size=cache.hidden_size,
+            time_embed_dim=cache.time_embed_dim,
+        )
+        if adaln_err is not None:
+            raise ValueError(
+                "MiniMax H3 --minimax-h3-adaln-online cannot retarget its "
+                f"AdaLN rebuild at {weights_path!r} ({adaln_err}), and "
+                "rebuilding from the original checkpoint would serve stale "
+                "conditioning"
             )
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
@@ -2799,6 +2916,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         cache.weight_files = native_adaln_weight_files(weights_path)
         cache.invalidate()
         self.__dict__["_adaln_conditioning_epoch"] = conditioning_weights_epoch()
+        self.__dict__["_adaln_time_embedder_sig"] = _time_embedder_signature(
+            getattr(self, "time_embedder", None)
+        )
 
     def _adaln_memo_params(
         self, adaln_input: torch.Tensor, timestep_bits: tuple[int, ...] | None

@@ -458,11 +458,13 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 cls_name != model_cls.__name__
             )
 
-        adaln_online_auto = (
+        adaln_online_auto = bool(
             isinstance(component_server_args, ServerArgs)
             and component_server_args.minimax_h3_adaln_online_auto
         )
-        use_online_adaln = bool(component_server_args.minimax_h3_adaln_online)
+        use_online_adaln = bool(
+            getattr(component_server_args, "minimax_h3_adaln_online", None)
+        )
 
         def _fallback_auto_online_adaln(reason: str) -> None:
             nonlocal use_online_adaln
@@ -505,7 +507,12 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                         dit_config.arch_config.adaln_curve_grid,
                         dit_config.arch_config.time_embed_dim,
                     ) = adaln_curve_shape
-                    if component_server_args.minimax_h3_adaln_cache_path is not None:
+                    if (
+                        getattr(
+                            component_server_args, "minimax_h3_adaln_cache_path", None
+                        )
+                        is not None
+                    ):
                         raise ValueError(
                             "MiniMax-H3 pruned curve checkpoints cannot use a "
                             "separate AdaLN cache or online AdaLN rebuild"
@@ -585,7 +592,9 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         checkpoint_key_filter: Callable[[str], bool] | None = (
             comfy_quant_key_filter if quant_spec.uses_comfy_layer_markers else None
         )
-        adaln_cache_path = component_server_args.minimax_h3_adaln_cache_path
+        adaln_cache_path = getattr(
+            component_server_args, "minimax_h3_adaln_cache_path", None
+        )
         if adaln_cache_path is not None:
             if not is_minimax_h3:
                 raise ValueError(
@@ -604,7 +613,7 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             incompat_reason, explicit_error = _check_minimax_h3_online_adaln_compat(
                 is_minimax_h3=is_minimax_h3,
                 adaln_cache_path=adaln_cache_path,
-                lora_path=component_server_args.lora_path,
+                lora_path=getattr(component_server_args, "lora_path", None),
                 adaln_online_auto=adaln_online_auto,
                 arch_config=dit_config.arch_config,
                 quant_spec=quant_spec,

@@ -28,6 +28,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_sp_parallel_rank,
     get_sp_world_size,
+    get_tp_group,
     get_tp_rank,
     get_world_group,
     model_parallel_is_initialized,
@@ -53,6 +54,7 @@ _FP32_DTYPE = torch.float32
 # source.
 _NATIVE_ADALN_PROBE_KEY = "blocks.0.adaln_proj.linear.weight"
 _NATIVE_ADALN_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32"})
+_NATIVE_ADALN_TORCH_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 # A ref2va request carrying both a visual and an audio reference reaches four
@@ -154,6 +156,51 @@ def _get_sp_shard_context():
     if sp_size <= 1:
         return 1, 0, None
     return sp_size, get_sp_parallel_rank(), get_sp_group()
+
+
+def _get_tp_group_for_coord(tp_size: int):
+    """Return the TP group coordinator when TP coordination applies."""
+    if (
+        tp_size <= 1
+        or not torch.distributed.is_initialized()
+        or not model_parallel_is_initialized()
+    ):
+        return None
+    return get_tp_group()
+
+
+def any_parallel_rank_flag(
+    flag: bool,
+    *,
+    tp_group=None,
+    sp_group=None,
+) -> bool:
+    """OR a boolean across the given TP and SP CPU groups."""
+    if tp_group is None and sp_group is None:
+        return flag
+    probe = torch.tensor([1 if flag else 0], dtype=torch.int32, device="cpu")
+    if tp_group is not None and tp_group.cpu_group is not None:
+        torch.distributed.all_reduce(
+            probe,
+            op=torch.distributed.ReduceOp.MAX,
+            group=tp_group.cpu_group,
+        )
+    if sp_group is not None and sp_group.cpu_group is not None:
+        torch.distributed.all_reduce(
+            probe,
+            op=torch.distributed.ReduceOp.MAX,
+            group=sp_group.cpu_group,
+        )
+    return int(probe.item()) > 0
+
+
+def any_active_parallel_rank_flag(flag: bool) -> bool:
+    """OR a boolean across the currently initialized TP and SP CPU groups."""
+    if not torch.distributed.is_initialized() or not model_parallel_is_initialized():
+        return flag
+    tp_group = _get_tp_group_for_coord(get_tp_world_size())
+    _, _, sp_group = _get_sp_shard_context()
+    return any_parallel_rank_flag(flag, tp_group=tp_group, sp_group=sp_group)
 
 
 @contextmanager
@@ -507,6 +554,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.max_plan_width = max_plan_width
         self.num_layers = arch.num_layers
         self.hidden_size = arch.hidden_size
+        self.time_embed_dim = arch.time_embed_dim
         self.block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * arch.hidden_size
         self.final_width = 2 * arch.hidden_size
         # Plan bit pattern -> slot, tracked on the host in LRU order (oldest
@@ -833,16 +881,26 @@ class MiniMaxH3AdalnCache(nn.Module):
         device: torch.device,
     ) -> None:
         sp_size, sp_rank, sp_group = _get_sp_shard_context()
+        tp_group = _get_tp_group_for_coord(tp_size)
         owned_layers = range(sp_rank, self.num_layers, sp_size)
         owns_final = sp_rank == 0
         # Match the resident parameter dtype (or fp32 in explicit fp32 mode) so
         # native unquantized FP32/FP16 weight overrides do not mismatch the
         # BF16 timestep embedding in F.linear.
         target_dtype = _FP32_DTYPE if self.precision == "fp32" else slots[0][2].dtype
+        total_timesteps = sum(length for _, length, _ in slots)
+        block_shard = self.block_width // tp_size
+        block_start = tp_rank * block_shard
+        final_shard = self.final_width // tp_size
+        final_start = tp_rank * final_shard
 
+        tp_block_buf: torch.Tensor | None = None
+        tp_final_buf: torch.Tensor | None = None
+        layer_buf: torch.Tensor | None = None
+        final_buf: torch.Tensor | None = None
         local_error: BaseException | None = None
-        if owned_layers or owns_final:
-            try:
+        try:
+            if owned_layers or owns_final:
                 with ExitStack() as stack:
                     index = {}
                     move_to = None
@@ -860,78 +918,149 @@ class MiniMaxH3AdalnCache(nn.Module):
                             shard = out_features // tp_size
                             start = tp_rank * shard
                             tensor = index[name].get_slice(name)[start : start + shard]
+                        if tensor.dtype not in _NATIVE_ADALN_TORCH_FLOAT_DTYPES:
+                            raise ValueError(
+                                "MiniMax H3 online AdaLN expected BF16/FP16/FP32 "
+                                f"tensor for {name!r}, got {tensor.dtype}"
+                            )
                         if move_to is not None:
                             tensor = tensor.to(move_to)
                         if tensor.dtype != target_dtype:
                             tensor = tensor.to(target_dtype)
                         return tensor
 
-                    def project(
-                        adaln_input: torch.Tensor, weight, bias
-                    ) -> torch.Tensor:
-                        out = nn.functional.linear(adaln_input, weight, bias)
-                        return (
-                            tensor_model_parallel_all_gather(out)
-                            if tp_size > 1
-                            else out
-                        )
-
+                    # Phase 1: run all local checkpoint reads, dtype casts, and
+                    # sharded GEMMs without entering any collective. When tp_size > 1,
+                    # stage each rank's output shard into its destination slice of
+                    # the slab so TP/SP failure coordination finishes before any TP
+                    # gather or SP broadcast begins.
                     for layer in owned_layers:
                         prefix = f"blocks.{layer}.adaln_proj.linear"
                         weight = read_shard(f"{prefix}.weight", self.block_width)
                         bias = read_shard(f"{prefix}.bias", self.block_width)
                         for slot, length, adaln_input in slots:
-                            self.block_params[slot, :length, layer] = project(
-                                adaln_input, weight, bias
-                            )
+                            out = nn.functional.linear(adaln_input, weight, bias)
+                            if tp_size == 1:
+                                self.block_params[slot, :length, layer] = out
+                            else:
+                                self.block_params[
+                                    slot,
+                                    :length,
+                                    layer,
+                                    block_start : block_start + block_shard,
+                                ] = out
                         del weight, bias
                     if owns_final:
                         prefix = "final_layer.adaln_proj.linear"
                         weight = read_shard(f"{prefix}.weight", self.final_width)
                         bias = read_shard(f"{prefix}.bias", self.final_width)
                         for slot, length, adaln_input in slots:
-                            self.final_params[slot, :length] = project(
-                                adaln_input, weight, bias
-                            )
+                            out = nn.functional.linear(adaln_input, weight, bias)
+                            if tp_size == 1:
+                                self.final_params[slot, :length] = out
+                            else:
+                                self.final_params[
+                                    slot,
+                                    :length,
+                                    final_start : final_start + final_shard,
+                                ] = out
                         del weight, bias
-            except Exception as exc:
-                local_error = exc
 
-        if sp_size <= 1:
-            if local_error is not None:
-                raise local_error
-            return
-        assert sp_group is not None
-        # Coordinate owner-side read/projection errors over the CPU group before
-        # entering the broadcasts so an error on one owner aborts every SP peer
-        # symmetrically instead of stranding peers in a collective.
-        err_flag = torch.tensor(
-            [1 if local_error is not None else 0],
-            dtype=torch.int32,
-            device="cpu",
-        )
-        torch.distributed.all_reduce(
-            err_flag,
-            op=torch.distributed.ReduceOp.MAX,
-            group=sp_group.cpu_group,
-        )
-        if int(err_flag.item()) > 0:
+            # Pre-allocate compact collective scratch buffers before error
+            # coordination so an allocation OOM on one rank aborts all peers
+            # before entering any TP gather or SP broadcast.
+            if tp_size > 1:
+                if owned_layers:
+                    tp_block_buf = torch.empty(
+                        (total_timesteps, block_shard),
+                        dtype=_BF16_DTYPE,
+                        device=device,
+                    )
+                if owns_final:
+                    tp_final_buf = torch.empty(
+                        (total_timesteps, final_shard),
+                        dtype=_BF16_DTYPE,
+                        device=device,
+                    )
+            if sp_size > 1:
+                layer_buf = torch.empty(
+                    (total_timesteps, self.block_width),
+                    dtype=_BF16_DTYPE,
+                    device=device,
+                )
+                final_buf = torch.empty(
+                    (total_timesteps, self.final_width),
+                    dtype=_BF16_DTYPE,
+                    device=device,
+                )
+        except Exception as exc:
+            local_error = exc
+
+        # Phase 2: coordinate local read/cast/projection errors across TP first,
+        # then SP, over CPU groups before starting any TP all-gather or SP
+        # broadcast so a failure on any rank aborts all peers symmetrically.
+        if any_parallel_rank_flag(
+            local_error is not None, tp_group=tp_group, sp_group=sp_group
+        ):
             if local_error is not None:
                 raise local_error
             raise RuntimeError(
-                "MiniMax H3 AdaLN SP rebuild aborted because a peer SP rank "
+                "MiniMax H3 AdaLN rebuild aborted because a peer rank "
                 "failed during checkpoint projection"
             )
-        # Each SP rank read and projected 1/sp_size of the layers in parallel
-        # at exact full-width GEMM shape; broadcast the compact projected
-        # outputs (~180 KiB/layer/timestep) across the SP group using one
-        # bounded scratch buffer (<= max_plans * max_plan_width * block_width).
-        total_timesteps = sum(length for _, length, _ in slots)
-        layer_buf = torch.empty(
-            (total_timesteps, self.block_width),
-            dtype=_BF16_DTYPE,
-            device=device,
-        )
+
+        # Phase 3: gather sharded TP outputs for owned layers across TP peers.
+        if tp_size > 1:
+            if owned_layers:
+                assert tp_block_buf is not None
+                for layer in owned_layers:
+                    offset = 0
+                    for slot, length, _ in slots:
+                        tp_block_buf[offset : offset + length].copy_(
+                            self.block_params[
+                                slot,
+                                :length,
+                                layer,
+                                block_start : block_start + block_shard,
+                            ]
+                        )
+                        offset += length
+                    gathered = tensor_model_parallel_all_gather(tp_block_buf)
+                    offset = 0
+                    for slot, length, _ in slots:
+                        self.block_params[slot, :length, layer].copy_(
+                            gathered[offset : offset + length]
+                        )
+                        offset += length
+                del tp_block_buf
+            if owns_final:
+                assert tp_final_buf is not None
+                offset = 0
+                for slot, length, _ in slots:
+                    tp_final_buf[offset : offset + length].copy_(
+                        self.final_params[
+                            slot,
+                            :length,
+                            final_start : final_start + final_shard,
+                        ]
+                    )
+                    offset += length
+                gathered = tensor_model_parallel_all_gather(tp_final_buf)
+                offset = 0
+                for slot, length, _ in slots:
+                    self.final_params[slot, :length].copy_(
+                        gathered[offset : offset + length]
+                    )
+                    offset += length
+                del tp_final_buf
+
+        if sp_size <= 1:
+            return
+        assert sp_group is not None
+        assert layer_buf is not None and final_buf is not None
+        # Phase 4: each SP rank read and projected 1/sp_size of the layers in
+        # parallel (and gathered full width across TP); broadcast the compact
+        # projected outputs (~180 KiB/layer/timestep) across the SP group.
         for layer in range(self.num_layers):
             owner = layer % sp_size
             if sp_rank == owner:
@@ -951,11 +1080,6 @@ class MiniMaxH3AdalnCache(nn.Module):
                     offset += length
         del layer_buf
 
-        final_buf = torch.empty(
-            (total_timesteps, self.final_width),
-            dtype=_BF16_DTYPE,
-            device=device,
-        )
         if owns_final:
             offset = 0
             for slot, length, _ in slots:
