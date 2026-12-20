@@ -49,6 +49,9 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_attn_backend,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+    MemoryOccupationController,
+)
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
 from sglang.multimodal_gen.runtime.platforms.cuda import CudaPlatformBase
 from sglang.multimodal_gen.runtime.platforms.interface import (
@@ -357,6 +360,47 @@ def test_cuda_resolver_sm100_sm103_and_rejections():
             pytest.raises(ValueError, match="flashinfer-python"),
         ):
             get_attn_backend(128, torch.bfloat16, selected_attention_backend=be)
+
+
+def test_cuda_resolver_checks_current_device_ordinal():
+    selector = "sglang.multimodal_gen.runtime.layers.attention.selector"
+    server_args = ServerArgs.__new__(ServerArgs)
+    server_args.attention_backend = None
+    server_args._explicit_arg_names = set()
+    be = AttentionBackendEnum.FLASHINFER_CUTE_DSL
+    queried: list[int] = []
+
+    class _HeteroCudaPlatform(_FakeCudaPlatform):
+        caps = {0: DeviceCapability(9, 0), 1: DeviceCapability(10, 0)}
+
+        @classmethod
+        def get_device_capability(cls, device_id: int = 0) -> DeviceCapability:
+            queried.append(device_id)
+            return cls.caps[device_id]
+
+    with (
+        patch(f"{selector}.get_global_server_args", return_value=server_args),
+        patch(f"{selector}.get_global_forced_attn_backend", return_value=None),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform",
+            _HeteroCudaPlatform,
+        ),
+        patch("torch.cuda.is_available", return_value=True),
+        patch.dict(sys.modules, _fake_flashinfer_modules()),
+    ):
+        _cached_get_attn_backend.cache_clear()
+        with patch("torch.cuda.current_device", return_value=1):
+            assert (
+                get_attn_backend(128, torch.bfloat16, selected_attention_backend=be)
+                is FlashInferCuteDSLBackend
+            )
+        _cached_get_attn_backend.cache_clear()
+        with (
+            patch("torch.cuda.current_device", return_value=0),
+            pytest.raises(ValueError, match=r"Blackwell compute capability.*9\.0"),
+        ):
+            get_attn_backend(128, torch.bfloat16, selected_attention_backend=be)
+    assert queried == [1, 0]
 
 
 def test_forward_dense_gqa_strided_v_and_plan_caching():
@@ -1057,3 +1101,49 @@ def test_cuda_graph_capture_keeps_cudnn_while_bcg_replay_keeps_flashinfer(monkey
     assert not explicit._should_fallback_to_cudnn(
         q, k, v, sq=4096, skv=4096, num_heads=48, num_kv_heads=48
     )
+
+
+def test_memory_occupation_sleep_clears_and_wake_replans_flashinfer_cache(monkeypatch):
+    torch.manual_seed(3)
+    with patch.dict(sys.modules, _fake_flashinfer_modules()):
+        impl = FlashInferCuteDSLImpl(
+            num_heads=4, head_size=64, causal=False, softmax_scale=64**-0.5
+        )
+        q, k, v = (torch.randn(1, 16, 4, 64, dtype=torch.bfloat16) for _ in range(3))
+        out_before = impl.forward(q, k, v, None)
+        cu = torch.tensor([0, 16], dtype=torch.int32)
+        impl.forward_varlen(q[0], k[0], v[0], cu_seqlens=cu, max_seqlen=16)
+
+        pool = fi_mod._WRAPPER_POOL
+        assert pool._workspaces and pool._planned and pool._dynamic
+        assert fi_mod._indptr_tensor.cache_info().currsize > 0
+        wrappers_before = len(_FakeRaggedWrapper.instances)
+
+        cleared_before_empty_cache: list[bool] = []
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        monkeypatch.setattr(
+            MemoryOccupationController,
+            "_clear_torch_device_cache",
+            staticmethod(
+                lambda: cleared_before_empty_cache.append(
+                    not pool._workspaces
+                    and not pool._planned
+                    and not pool._dynamic
+                    and fi_mod._indptr_tensor.cache_info().currsize == 0
+                )
+            ),
+        )
+        pipeline = SimpleNamespace(
+            modules={"transformer": torch.nn.Linear(4, 4, bias=False)}
+        )
+        ctrl = MemoryOccupationController(pipeline, rank=0, use_fsdp_inference=False)
+        sleep_res = ctrl.release_memory_occupation()
+        assert sleep_res["success"] and sleep_res["sleeping"]
+        assert cleared_before_empty_cache == [True]
+
+        wake_res = ctrl.resume_memory_occupation()
+        assert wake_res["success"] and not wake_res["sleeping"]
+        out_after = impl.forward(q, k, v, None)
+        assert torch.equal(out_after, out_before)
+        assert pool._workspaces and pool._planned
+        assert len(_FakeRaggedWrapper.instances) == wrappers_before + 1

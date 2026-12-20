@@ -569,7 +569,13 @@ class _FlashInferCuteDSLBackendResolver(_CudaAttentionBackendResolver):
 
     @classmethod
     def resolve(cls, platform) -> str:
-        capability = platform.get_device_capability()
+        device_id = 0
+        if torch.cuda.is_available():
+            try:
+                device_id = torch.cuda.current_device()
+            except (RuntimeError, AssertionError):
+                device_id = 0
+        capability = platform.get_device_capability(device_id)
         capability_tuple = (
             (capability.major, capability.minor) if capability is not None else None
         )
