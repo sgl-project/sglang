@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 from .batching import decode_windows, forward_many
 from .processor import (
@@ -60,47 +61,51 @@ _TILE_ASSEMBLE_FUSION = BitExactFusionGate(
 )
 
 
-def _tiles_for_assembly(
+def _shared_tiles_view(
     rows: list[list[torch.Tensor]],
-) -> tuple[torch.Tensor, tuple[int, ...] | None]:
-    """Return ``(backing_tiles, tile_order)`` for ``h3_vae_assemble_tiles``.
+) -> tuple[torch.Tensor, tuple[int, ...] | None] | None:
+    """Return a zero-copy ``(backing_tiles, tile_order)`` view when every tile
+    is a contiguous slice of one shared backing buffer, or ``None`` otherwise.
 
-    Avoids the ~300 MB/window ``torch.stack`` HBM copy whenever all tiles are
-    contiguous views into one shared backing buffer:
-    - 1-GPU batched decode (consecutive row-major slices): zero-copy view,
-      ``tile_order=None``.
-    - Multi-GPU ``all_gather`` decode (owner-interleaved slices of ``gathered``):
-      zero-copy view + ``tile_order`` slot map.
-    - Distinct allocations or non-contiguous tiles: falls back to ``torch.stack``.
+    Covers both 1-GPU batched decode (consecutive row-major slices,
+    ``tile_order=None``) and multi-GPU ``all_gather`` decode (owner-interleaved
+    slices of ``gathered``, including padded ranks, with a ``tile_order`` slot
+    map), avoiding a full-window FP32 ``torch.stack`` allocation.
     """
     flat = [tile for row in rows for tile in row]
     first = flat[0]
     tile_numel = first.numel()
     tile_bytes = tile_numel * first.element_size()
-    if tile_bytes > 0 and all(t.is_contiguous() for t in flat):
-        storage = first.untyped_storage()
-        storage_ptr = storage.data_ptr()
-        if all(t.untyped_storage().data_ptr() == storage_ptr for t in flat):
-            ptrs = [t.data_ptr() for t in flat]
-            min_ptr = min(ptrs)
-            if all((p - min_ptr) % tile_bytes == 0 for p in ptrs):
-                slots = [int((p - min_ptr) // tile_bytes) for p in ptrs]
-                n_slots = max(slots) + 1
-                min_tile = flat[slots.index(0)]
-                end_bytes = (
-                    min_tile.storage_offset() * first.element_size()
-                    + n_slots * tile_bytes
-                )
-                if end_bytes <= storage.nbytes():
-                    backing = min_tile.as_strided(
-                        (n_slots, *first.shape),
-                        (tile_numel, *first.stride()),
-                        storage_offset=min_tile.storage_offset(),
-                    )
-                    if slots == list(range(len(flat))):
-                        return backing, None
-                    return backing, tuple(slots)
-    return torch.stack(flat), None
+    if tile_bytes <= 0 or not all(
+        t.shape == first.shape
+        and t.dtype == first.dtype
+        and t.device == first.device
+        and t.is_contiguous()
+        for t in flat
+    ):
+        return None
+    storage = first.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    if not all(t.untyped_storage().data_ptr() == storage_ptr for t in flat):
+        return None
+    ptrs = [t.data_ptr() for t in flat]
+    min_ptr = min(ptrs)
+    if not all((p - min_ptr) % tile_bytes == 0 for p in ptrs):
+        return None
+    slots = [int((p - min_ptr) // tile_bytes) for p in ptrs]
+    n_slots = max(slots) + 1
+    min_tile = flat[slots.index(0)]
+    end_bytes = min_tile.storage_offset() * first.element_size() + n_slots * tile_bytes
+    if end_bytes > storage.nbytes():
+        return None
+    backing = min_tile.as_strided(
+        (n_slots, *first.shape),
+        (tile_numel, *first.stride()),
+        storage_offset=min_tile.storage_offset(),
+    )
+    if slots == list(range(len(flat))):
+        return backing, None
+    return backing, tuple(slots)
 
 
 def _output_kernel_candidate(
@@ -371,7 +376,33 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         return 1, 1
 
     def _assemble_tiles(self, rows, y_overlap, x_overlap):
+        if _TILE_ASSEMBLE_FUSION.disabled:
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
         first = rows[0][0]
+        if not (
+            first.is_cuda
+            and first.dtype == torch.float32
+            and not torch.is_grad_enabled()
+            and all(
+                tile.shape == first.shape
+                and tile.dtype == first.dtype
+                and tile.device == first.device
+                for row in rows
+                for tile in row
+            )
+        ):
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+        shared = _shared_tiles_view(rows)
+        if shared is None:
+            # Distinct tile allocations (e.g. single-GPU memory mode or exact
+            # quality with decoder_tile_batch=1) would require a full-window
+            # FP32 torch.stack (~588 MiB at 1344x768). Keep CUDA on eager; only
+            # ROCm materializes the stack, and only after the gate accepts.
+            if not current_platform.is_rocm():
+                return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+            tiles, tile_order = None, None
+        else:
+            tiles, tile_order = shared
         base_sig = (
             tuple(first.shape),
             len(rows),
@@ -379,26 +410,27 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             tuple(y_overlap),
             tuple(x_overlap),
         )
-        if not (
-            first.is_cuda
-            and first.dtype == torch.float32
-            and not torch.is_grad_enabled()
-            and all(tile.shape == first.shape for row in rows for tile in row)
-        ):
-            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
-        tiles, tile_order = _tiles_for_assembly(rows)
         sig = (*base_sig, tile_order is not None)
         if not _output_kernel_candidate(first, _TILE_ASSEMBLE_FUSION, sig):
             return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
-        return _TILE_ASSEMBLE_FUSION.run(
-            lambda: h3_vae_assemble_tiles(
-                tiles,
+
+        def run_fused():
+            backing = (
+                tiles
+                if tiles is not None
+                else torch.stack([tile for row in rows for tile in row])
+            )
+            return h3_vae_assemble_tiles(
+                backing,
                 len(rows),
                 len(rows[0]),
                 base_sig[3],
                 base_sig[4],
                 tile_order=tile_order,
-            ),
+            )
+
+        return _TILE_ASSEMBLE_FUSION.run(
+            run_fused,
             lambda: self._assemble_tiles_eager(rows, y_overlap, x_overlap),
             sig=sig,
             logger=logger,

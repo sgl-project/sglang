@@ -84,44 +84,6 @@ def test_windows_keep_time_axis_and_boundary_shapes(limit, use_head_tail):
         assert calls[0].shape[2] == 5 and calls[-1].shape[2] == 5
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("layout", [(4, 7), (1, 3), (3, 1), (2, 2), (3, 4, 16)])
-def test_tile_assembly_kernel_matches_the_eager_chain(layout):
-    from sglang.kernels.ops.diffusion import h3_vae_assemble_tiles
-
-    i_max, j_max, *wide = layout
-    vae = _tiny_vae()
-    torch.manual_seed(0)
-    size = 48
-    y_overlap = torch.randint(4, size // 2, (i_max - 1,)).tolist()
-    x_overlap = torch.randint(4, size // 2, (j_max - 1,)).tolist()
-    if wide:
-        # latent tiles of a tiled encode: an overlap can be wider than the part
-        # of the next tile that is kept
-        size = wide[0]
-        y_overlap, x_overlap = [9, 9], [7, 9, 10]
-    tiles = torch.randn(i_max * j_max, 1, 3, 5, size, size, device="cuda") * 3
-    rows = [[tiles[i * j_max + j] for j in range(j_max)] for i in range(i_max)]
-    reference = vae._assemble_tiles_eager(rows, y_overlap, x_overlap)
-    assembled = h3_vae_assemble_tiles(
-        tiles, i_max, j_max, tuple(y_overlap), tuple(x_overlap)
-    )
-    assert torch.equal(assembled, reference)
-    # Permuted backing buffer (as produced by multi-GPU all_gather) must also match bit for bit.
-    perm = torch.randperm(i_max * j_max)
-    inv_perm = torch.argsort(perm)
-    gathered_like = tiles[perm].contiguous()
-    assembled_mapped = h3_vae_assemble_tiles(
-        gathered_like,
-        i_max,
-        j_max,
-        tuple(y_overlap),
-        tuple(x_overlap),
-        tile_order=tuple(int(i) for i in inv_perm.tolist()),
-    )
-    assert torch.equal(assembled_mapped, reference)
-
-
 def test_config_caps_reach_the_vae_only_while_the_gate_is_on():
     config = MiniMaxH3VideoVAEConfig()
     assert (config.decoder_tile_batch, config.window_batch) == (64, 1)

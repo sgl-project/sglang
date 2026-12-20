@@ -15,6 +15,8 @@ operations (``enable_fp_fusion=False``), as aten rounds them.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton  # type: ignore
 import triton.language as tl  # type: ignore
@@ -97,6 +99,11 @@ def _tile_assemble_kernel(
     tl.store(out_ptr + plane * out_h * out_w + pixel, value, mask=live)
 
 
+_AXIS_TABLE_CACHE_MAXSIZE = 64
+_TILE_MAP_CACHE_MAXSIZE = 64
+
+
+@functools.lru_cache(maxsize=_AXIS_TABLE_CACHE_MAXSIZE)
 def _axis_tables(
     size: int, overlaps: tuple[int, ...], device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -128,8 +135,9 @@ def _axis_tables(
     return torch.cat(index).contiguous(), torch.cat(weight).contiguous()
 
 
-_TABLES: dict[tuple, tuple[torch.Tensor, ...]] = {}
-_TILE_MAPS: dict[tuple, torch.Tensor] = {}
+@functools.lru_cache(maxsize=_TILE_MAP_CACHE_MAXSIZE)
+def _tile_map_tensor(tile_order: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    return torch.tensor(tile_order, dtype=torch.int32, device=device)
 
 
 def h3_vae_assemble_tiles(
@@ -169,22 +177,13 @@ def h3_vae_assemble_tiles(
     ):
         raise RuntimeError("unsupported input for the H3 VAE tile assembly")
     tile_h, tile_w = tiles.shape[-2:]
-    key = (tile_h, tile_w, y_overlap, x_overlap, tiles.device)
-    tables = _TABLES.get(key)
-    if tables is None:
-        tables = (
-            *_axis_tables(tile_h, y_overlap, tiles.device),
-            *_axis_tables(tile_w, x_overlap, tiles.device),
-        )
-        _TABLES[key] = tables
-    y_index, y_weight, x_index, x_weight = tables
-    tile_map = y_index  # dummy pointer unused when HAS_TILE_MAP=False
-    if tile_order is not None:
-        map_key = (tile_order, tiles.device)
-        tile_map = _TILE_MAPS.get(map_key)
-        if tile_map is None:
-            tile_map = torch.tensor(tile_order, dtype=torch.int32, device=tiles.device)
-            _TILE_MAPS[map_key] = tile_map
+    y_index, y_weight = _axis_tables(tile_h, y_overlap, tiles.device)
+    x_index, x_weight = _axis_tables(tile_w, x_overlap, tiles.device)
+    tile_map = (
+        _tile_map_tensor(tile_order, tiles.device)
+        if tile_order is not None
+        else y_index
+    )
     out_h, out_w = y_index.shape[0], x_index.shape[0]
     lead = tiles.shape[1:-2]
     planes = 1
