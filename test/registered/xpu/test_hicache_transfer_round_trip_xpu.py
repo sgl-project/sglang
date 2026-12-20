@@ -6,17 +6,19 @@ bytes, which the e2e tests cannot check since they compare greedy continuations.
 Kernel pairs covered (see pool_host/mha.py and pool_host/mla.py,
 load_to_device_per_layer / backup_from_device_all_layer):
 
-    io_backend  mem_layout          load kernel                         backup kernel
-    ----------  ------------------  ----------------------------------  ----------------------------------
-    kernel      layer_first         transfer_kv_per_layer               transfer_kv_all_layer
-    kernel      page_first          transfer_kv_per_layer_pf_lf         transfer_kv_all_layer_lf_pf
-    kernel      page_head           transfer_kv_per_layer_ph_lf         transfer_kv_all_layer_lf_ph
-    direct      layer_first         transfer_kv_direct                  transfer_kv_direct
-    direct      page_first_direct   transfer_kv_per_layer_direct_pf_lf  transfer_kv_all_layer_direct_lf_pf
-    kernel      layer_first (MLA)   transfer_kv_per_layer_mla           transfer_kv_all_layer_mla
-    kernel      page_first (MLA)    transfer_kv_per_layer_mla_pf_lf     transfer_kv_all_layer_mla_lf_pf
-    kernel      page_first (Mamba)  transfer_kv_mamba_pf_lf             transfer_kv_mamba_lf_pf
-    direct      page_first_direct   transfer_kv_per_layer_direct_pf_lf  transfer_kv_all_layer_direct_lf_pf
+    io_backend  mem_layout          load kernel                                backup kernel
+    ----------  ------------------  -----------------------------------------  -----------------------------------------
+    kernel      layer_first         transfer_kv_per_layer                      transfer_kv_all_layer
+    kernel      page_first          transfer_kv_per_layer_pf_lf                transfer_kv_all_layer_lf_pf
+    kernel      page_head           transfer_kv_per_layer_ph_lf                transfer_kv_all_layer_lf_ph
+    kernel      page_unified        transfer_kv_per_layer_page_unified_lf      transfer_kv_all_layer_lf_page_unified
+    direct      layer_first         transfer_kv_direct                         transfer_kv_direct
+    direct      page_first_direct   transfer_kv_per_layer_direct_pf_lf         transfer_kv_all_layer_direct_lf_pf
+    kernel      layer_first (MLA)   transfer_kv_per_layer_mla                  transfer_kv_all_layer_mla
+    kernel      page_first (MLA)    transfer_kv_per_layer_mla_pf_lf            transfer_kv_all_layer_mla_lf_pf
+    kernel      page_unified (MLA)  transfer_kv_per_layer_mla_page_unified_lf  transfer_kv_all_layer_mla_lf_page_unified
+    kernel      page_first (Mamba)  transfer_kv_mamba_pf_lf                    transfer_kv_mamba_lf_pf
+    direct      page_first_direct   transfer_kv_per_layer_direct_pf_lf         transfer_kv_all_layer_direct_lf_pf
                 (Mamba)
 """
 
@@ -194,6 +196,9 @@ class TestHiCacheTransferRoundTripXpu(CustomTestCase):
     def test_mha_kernel_page_head(self):
         self._mha_round_trip("kernel", "page_head")
 
+    def test_mha_kernel_page_unified(self):
+        self._mha_round_trip("kernel", "page_unified")
+
     def test_mha_direct_layer_first(self):
         self._mha_round_trip("direct", "layer_first")
 
@@ -205,6 +210,9 @@ class TestHiCacheTransferRoundTripXpu(CustomTestCase):
 
     def test_mla_kernel_page_first(self):
         self._mla_round_trip("kernel", "page_first")
+
+    def test_mla_kernel_page_unified(self):
+        self._mla_round_trip("kernel", "page_unified")
 
     def test_mamba_kernel_page_first(self):
         self._mamba_round_trip("kernel", "page_first")
