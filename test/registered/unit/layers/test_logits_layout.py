@@ -305,6 +305,64 @@ class TestLogitsLayout(CustomTestCase):
         scores = torch.cat(out.input_token_ids_logprobs_val)
         torch.testing.assert_close(scores, expected.float(), rtol=1e-5, atol=1e-5)
 
+    def test_sharded_position_scores_keep_chunk_boundaries_and_empty_requests(self):
+        labels = [0, 41, 0]
+        anchors = [[0, 2, 3, 7], [], [1], [2, 2, 5]]
+        hidden = torch.randn(32, 47, generator=torch.Generator().manual_seed(12))
+        group = SimpleNamespace(world_size=3)
+        with published_topology():
+            processor = LogitsProcessor(SimpleNamespace(vocab_size=47))
+            processor.do_tensor_parallel_all_gather = True
+            processor.input_logprob_processor.enable_fast_input_logprobs = True
+            processor.input_logprob_processor.enable_logprobs_chunk = True
+            processor.input_logprob_processor.logprobs_chunk_size = 3
+            head = mock.Mock(spec=VocabParallelEmbedding)
+            head.tp_group = group
+            head.num_embeddings_per_partition = 16
+            head.org_vocab_size = head.num_embeddings = 47
+            meta = LogitsMetadata(
+                forward_mode=ForwardMode.EXTEND,
+                extend_seq_lens_cpu=[8] * 4,
+                extend_token_ids_logprob=True,
+                token_ids_logprobs=[labels] * 4,
+            )
+            with (
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.get_parallel",
+                    return_value=SimpleNamespace(tp_group=group),
+                ),
+                mock.patch.object(
+                    processor,
+                    "_get_logits",
+                    side_effect=AssertionError("full vocab gather"),
+                ),
+                mock.patch.object(
+                    processor,
+                    "_get_sharded_scores",
+                    side_effect=lambda states, *_: states.log_softmax(-1)[:, labels],
+                ) as score,
+            ):
+                output = processor.compute_logprobs_at_positions(
+                    None,
+                    hidden,
+                    head,
+                    meta,
+                    [torch.tensor(a, dtype=torch.long) for a in anchors],
+                )
+            self.assertEqual([len(c.args[0]) for c in score.call_args_list], [3, 3, 2])
+            self.assertEqual(output.input_token_logprobs.shape, (8,))
+            for i, positions in enumerate(anchors):
+                self.assertEqual(
+                    output.input_token_ids_logprobs_idx[i], [labels] * len(positions)
+                )
+                if positions:
+                    expected = hidden[i * 8 :][positions].log_softmax(-1)[:, labels]
+                    torch.testing.assert_close(
+                        output.input_token_ids_logprobs_val[i], expected
+                    )
+                else:
+                    self.assertEqual(output.input_token_ids_logprobs_val[i], [])
+
 
 if __name__ == "__main__":
     unittest.main()
