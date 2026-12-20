@@ -23,6 +23,7 @@ import re
 import weakref
 from array import array
 from concurrent.futures import Future
+from enum import Enum, auto
 from functools import cached_property
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
@@ -88,7 +89,6 @@ from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
     WeightVersionSpans,
-    truncate_weight_version_events,
 )
 
 if TYPE_CHECKING:
@@ -104,6 +104,12 @@ logger = logging.getLogger(__name__)
 # Consecutive refused host load-backs, with no device state to fall back on,
 # before a queued request matches from root and recomputes its prefix.
 LOAD_BACK_REFUSAL_LIMIT = 3
+
+
+class RetractionAction(Enum):
+    KEEP_OUTPUT = auto()
+    RESTART_GENERATION = auto()
+    ABORT = auto()
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)
@@ -139,6 +145,14 @@ class ReqLogprob:
         None
     )
     output_token_ids_logprobs_idx: Optional[list] = None
+
+    def reset_output(self) -> None:
+        self.output_token_logprobs_val = []
+        self.output_token_logprobs_idx = []
+        self.output_top_logprobs_val = []
+        self.output_top_logprobs_idx = []
+        self.output_token_ids_logprobs_val = []
+        self.output_token_ids_logprobs_idx = []
 
     @property
     def scores_input_token_ids(self) -> bool:
@@ -395,11 +409,6 @@ class Req(ReqDllmMixin):
             if origin_input_ids_unpadded
             else self.origin_input_ids
         )  # Before image padding
-        # Each decode stage's output ids. Append-only by contract:
-        # refresh_fill_ids infers how many output tokens are already in
-        # full_untruncated_fill_ids from lengths alone, so in-place rewrites
-        # that preserve length would silently corrupt fill_ids.
-        self.output_ids = array("q")
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
         # extend_end, never mutates this array's length.
@@ -450,21 +459,6 @@ class Req(ReqDllmMixin):
             initial_reasoning_state
         )
 
-        # Single-source reasoning phase boundary shared by reasoning accounting
-        # and stop-string exemption.
-        self._is_reasoning_over = (
-            initial_reasoning_state == InitialReasoningState.CLOSED
-        )
-        self._reasoning_end_idx: Optional[int] = 0 if self._is_reasoning_over else None
-        self.reasoning_tokens = 0
-        self._think_end_matcher: Optional[TokenSequenceMatcher] = None
-        self._think_end_match_len = 0
-        self._think_implicit_end_matchers: Optional[
-            Tuple[Tuple[TokenSequenceMatcher, bool], ...]
-        ] = None
-        self._think_implicit_end_match_lens: Optional[List[int]] = None
-        self._think_start_match_len = 0
-
         # The request clips its limits in place; the incoming params stay as
         # received, since pipeline stages relay them onward.
         sampling_params = copy.copy(sampling_params)
@@ -483,8 +477,6 @@ class Req(ReqDllmMixin):
         # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
-        # Running page count of DeepseekOCRNoRepeatNGramLogitProcessor's page guard.
-        self.page_guard_state: Optional[PageGuardState] = None
         # Unlimited-OCR v2 split-document window state; None for other requests.
         self.uocr_doc: Optional[UocrReqState] = None
         self.return_hidden_states = return_hidden_states
@@ -525,10 +517,6 @@ class Req(ReqDllmMixin):
         # Check finish
         self.tokenizer = None
         self.finished_reason: Optional[BaseFinishReason] = None
-        # finished position (in output_ids), used when checking stop conditions with speculative decoding
-        self.finished_len = None
-        # With ignore_eos: the finished_len its first stop token would have set. Reported, never trimmed.
-        self.ignored_stop_token_len: Optional[int] = None
         # Whether this request has finished output
         self.finished_output = None
         # Set by exit_ledger (CI only).
@@ -630,7 +618,6 @@ class Req(ReqDllmMixin):
         # Indicates if the req has ever been retracted.
         self.retracted_stain = False
 
-        self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
 
         # Incremental streamining
@@ -664,24 +651,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val: Optional[List[float]] = None
         self.temp_input_token_ids_logprobs_idx: Optional[List[int]] = None
 
-        if return_logprob:
-            # shape: (bs, 1)
-            self.logprob.output_token_logprobs_val = []
-            self.logprob.output_token_logprobs_idx = []
-            # shape: (bs, k)
-            self.logprob.output_top_logprobs_val = []
-            self.logprob.output_top_logprobs_idx = []
-            # Can contain either lists or GPU tensors (delayed copy optimization for prefill-only scoring)
-            self.logprob.output_token_ids_logprobs_val = []
-            self.logprob.output_token_ids_logprobs_idx = []
-        self.sampling_mask_rows: Optional[SamplingMaskRows] = (
-            SamplingMaskRows() if return_sampling_mask else None
-        )
-        self.hidden_states: List[List[float]] = []
-        self.hidden_states_tensor = None  # Note: use tensor instead of list to transfer hidden_states when PD + MTP
-        self.output_topk_p = None
-        self.output_topk_index = None
-        self.output_dsa_topk_indices = None
+        self._init_generation()
 
         # capture routed experts
         self.return_routed_experts = return_routed_experts
@@ -694,9 +664,6 @@ class Req(ReqDllmMixin):
         self.indexer_topk: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
         )
-        # Customized info
-        self.customized_info: Optional[Dict[str, List[Any]]] = None
-
         # Embedding (return values)
         self.embedding = None
 
@@ -705,6 +672,7 @@ class Req(ReqDllmMixin):
         self.grammar: Optional[Union[BaseGrammarObject, Future[BaseGrammarObject]]] = (
             None
         )
+        self._initial_grammar: Optional[BaseGrammarObject] = None
         self.grammar_wait_ct = 0
 
         # The number of cached tokens that were already cached in the KV cache
@@ -879,11 +847,15 @@ class Req(ReqDllmMixin):
             and self.bidir_prefix_len < 0
         )
 
-    @property
-    def resumable_by_reprefill(self) -> bool:
-        """input_embeds cover only the prompt, so a re-prefill restarts the
-        generation; that is invisible until output has been sent."""
-        return self.input_embeds is None or self.send_token_offset == 0
+    def reprefill_action(self) -> RetractionAction:
+        # Only prompt tokens have embedding rows for replay.
+        if self.input_embeds is None:
+            return RetractionAction.KEEP_OUTPUT
+        if self.send_token_offset or self.send_output_token_logprobs_offset:
+            return RetractionAction.ABORT
+        if self.output_ids:
+            return RetractionAction.RESTART_GENERATION
+        return RetractionAction.KEEP_OUTPUT
 
     @property
     def is_beam_leader(self) -> bool:
@@ -1173,6 +1145,18 @@ class Req(ReqDllmMixin):
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
+    def _save_grammar_for_retry(self) -> None:
+        if self._initial_grammar is not None or not isinstance(
+            self.grammar, BaseGrammarObject
+        ):
+            return
+        if self.pending_bootstrap or (
+            self.input_embeds is not None
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            # Some matchers can only roll back a bounded number of tokens.
+            self._initial_grammar = self.grammar.copy()
+
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
@@ -1180,6 +1164,8 @@ class Req(ReqDllmMixin):
         *,
         defer_cow_slot: bool = False,
     ):
+        self._save_grammar_for_retry()
+
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
         else:
@@ -1608,7 +1594,70 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
-    def reset_for_retract(self):
+    def _init_generation(self) -> None:
+        # refresh_fill_ids relies on append-only output within a generation.
+        self.output_ids = array("q")
+        # A speculative step may have accepted tokens past the stop position.
+        self.finished_len = None
+        # With ignore_eos the first stop is reported without trimming the output.
+        self.ignored_stop_token_len: Optional[int] = None
+        self.weight_version_events: List[WeightVersionEvent] = []
+
+        # Reasoning counts and stop-string matching share this boundary.
+        self._is_reasoning_over = (
+            self.initial_reasoning_state == InitialReasoningState.CLOSED
+        )
+        self._reasoning_end_idx: Optional[int] = 0 if self._is_reasoning_over else None
+        self.reasoning_tokens = 0
+        self._think_end_matcher: Optional[TokenSequenceMatcher] = None
+        self._think_end_match_len = 0
+        self._think_implicit_end_matchers: Optional[
+            Tuple[Tuple[TokenSequenceMatcher, bool], ...]
+        ] = None
+        self._think_implicit_end_match_lens: Optional[List[int]] = None
+        self._think_start_match_len = 0
+
+        # DeepseekOCRNoRepeatNGramLogitProcessor counts markers in the generated prefix.
+        self.page_guard_state: Optional[PageGuardState] = None
+
+        if self.return_logprob:
+            self.logprob.reset_output()
+        self.sampling_mask_rows: Optional[SamplingMaskRows] = (
+            SamplingMaskRows() if self.return_sampling_mask else None
+        )
+        self.hidden_states: List[List[float]] = []
+        self.hidden_states_tensor = None  # PD transfers MTP hidden states as a tensor.
+        self.output_topk_p = None
+        self.output_topk_index = None
+        self.output_dsa_topk_indices = None
+        self.customized_info: Optional[Dict[str, List[Any]]] = None
+
+    def try_restore_grammar(self) -> bool:
+        """Restore the matcher before releasing KV or discarding output history."""
+        saved = self._initial_grammar
+        if saved is None:
+            return True
+        live = self.grammar
+        assert isinstance(live, BaseGrammarObject)
+        if live is saved or not live.copy_is_independent:
+            # Only the live wrapper knows which tokens reached the inner matcher.
+            try:
+                if self.output_ids:
+                    live.rollback(len(self.output_ids))
+                saved = live.restore_after_rollback(saved)
+            except Exception:
+                logger.exception("Cannot roll back grammar for request %s", self.rid)
+                return False
+        self.grammar = saved
+        self._initial_grammar = None
+        return True
+
+    def discard_unsent_output(self) -> None:
+        assert self.send_token_offset == self.send_output_token_logprobs_offset == 0
+        assert self._initial_grammar is None
+        self._init_generation()
+
+    def reset_for_retract(self) -> None:
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
@@ -1644,18 +1693,7 @@ class Req(ReqDllmMixin):
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False
 
-        # When using input_embeds, we cannot easily mix the original input embeddings
-        # with the newly generated output token IDs during re-prefill of retracted request.
-        # output_ids will have no use, but will lead to wrong size cache indexes.
-        # Therefore, we discard the generated output_ids and restart prefill and generation
-        # to ensure shape consistency in KV cache.
-        if self.input_embeds is not None:
-            self.output_ids = array("q")
-            self.ignored_stop_token_len = None
-            self.weight_version_events = truncate_weight_version_events(
-                self.weight_version_events, num_kept_tokens=self.send_token_offset
-            )
-        # Reads output_ids, which input_embeds discards above.
+        # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()
 
     def _mamba_pool_needing_backup(self, req_to_token_pool, allocator):
