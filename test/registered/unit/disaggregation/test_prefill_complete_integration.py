@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
+from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
@@ -146,6 +147,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
+        mgr.is_mla_backend = False
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.enable_room_queue_sharding = False
@@ -324,6 +326,42 @@ class TestAllocationIntegration(CustomTestCase):
                 )
                 for receiver in (first, late):
                     self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_handshake_ends_at_a_destination_from_transfer_info(self):
+        """Decode's transfer info moves the room to WaitingForInput without
+        update_status; that destination must still end the handshake sample."""
+        now = [0.0]
+        with patch(
+            "sglang.srt.disaggregation.common.bootstrap.time.monotonic",
+            side_effect=lambda: now[0],
+        ):
+            sender = self.sender()
+            self.receiver()
+            self.flush()
+            now[0] = 10.0
+            sender.signal_decode_readiness()
+            self.flush()
+            now[0] = 10.75
+            self.prefill._on_transfer(
+                TransferInfo(
+                    room=1,
+                    endpoint="decode",
+                    dst_port=2,
+                    mooncake_session_id="decode-session",
+                    dst_kv_indices=np.array([0], dtype=np.int32),
+                    dst_aux_index=0,
+                    dst_state_indices=[],
+                    required_dst_info_num=1,
+                    is_dummy=False,
+                )
+            )
+        self.assertEqual(self.prefill.check_status(1), KVPoll.WaitingForInput)
+        self.assertEqual(
+            sender.decode_handshake(),
+            DecodeHandshake(
+                endpoints=(("decode", 2),), seconds=0.75, registered_at=0.0
+            ),
+        )
 
     def test_shared_receive_wrapper_preserves_native_abort_and_metadata(self):
         sender = self.sender()
