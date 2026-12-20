@@ -28,6 +28,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "validate_uocr_document_config",
         "validate_training_free_loop",
         "validate_sampling_mask_max_tokens",
+        "validate_metrics_server_port",
         "handle_aux_hidden_state_capture",
         "validate_prefill_cp_platform",
         "handle_hardware_runtime_validation",

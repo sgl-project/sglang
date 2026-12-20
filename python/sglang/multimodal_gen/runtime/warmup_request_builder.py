@@ -79,6 +79,9 @@ def get_model_sampling_defaults(server_args: ServerArgs) -> SamplingParams:
         backend=server_args.backend,
         model_id=server_args.model_id,
         revision=getattr(server_args, "revision", None),
+        transformer_path=(getattr(server_args, "component_paths", None) or {}).get(
+            "transformer"
+        ),
     )
     return _apply_warmup_sampling_overrides(server_args, defaults)
 
@@ -744,6 +747,7 @@ def build_warmup_reqs(
                 # their values for residency planning instead of discarding
                 # the measurements after paying that cost.
                 req.metrics.suppress_stage_breakdown = False
+                req.metrics.auto_residency_calibration = True
             if is_probe:
                 req.extra["auto_residency_full_shape_probe"] = True
             warmup_reqs.append(req)
