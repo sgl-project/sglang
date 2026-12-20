@@ -4,11 +4,8 @@
 //! Bounded ingress for Router lifecycle requests and passive routing observations.
 
 use crate::{
-    models::SessionIdentity,
-    protocol::MAX_SCOPE_TOKENS,
-    runtime::Actor,
-    session_index::{IndexError, RequestIdentity},
-    OrchestrationConfig,
+    models::SessionIdentity, protocol::MAX_SCOPE_TOKENS, runtime::Actor,
+    session_index::RequestIdentity, OrchestrationConfig,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
@@ -24,7 +21,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 /// Router admission errors. The text is diagnostic and never selects the wire code.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "code", content = "reason", rename_all = "snake_case")]
 pub enum ControlError {
     InvalidPayload(String),
@@ -33,16 +30,6 @@ pub enum ControlError {
     Rejected(String),
     #[serde(rename = "unknown")]
     Unavailable(&'static str),
-}
-
-impl From<IndexError> for ControlError {
-    fn from(error: IndexError) -> Self {
-        match error {
-            IndexError::Capacity(_) => Self::Capacity(error.to_string()),
-            IndexError::Conflict => Self::Conflict(error.to_string()),
-            _ => Self::Rejected(error.to_string()),
-        }
-    }
 }
 
 impl From<&str> for ControlError {

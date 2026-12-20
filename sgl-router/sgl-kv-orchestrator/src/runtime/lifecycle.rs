@@ -31,8 +31,7 @@ impl Actor {
         {
             return Err("stale route".into());
         }
-        self.index
-            .associate_for_worker(association, Some(&domain.pool))?;
+        self.index.associate(association, &domain.pool)?;
         self.last_seen.insert(task.clone(), at);
         if self
             .transport
@@ -82,7 +81,7 @@ impl Actor {
                 session_revision: context.revision,
                 branch_id: context.branch_id,
                 branch_revision: context.branch_revision,
-                request: Some(request.clone()),
+                request: request.clone(),
                 compatibility: domain.compatibility(salt),
                 tokens,
                 original_end: original_end as u64,
@@ -266,7 +265,7 @@ impl Actor {
                     Association {
                         session: task.clone(),
                         session_revision: revision,
-                        request: Some(request.request_id()?),
+                        request: request.request_id()?,
                         branch_id: request.branch_id.ok_or("branch_id required")?,
                         branch_revision: request
                             .branch_revision

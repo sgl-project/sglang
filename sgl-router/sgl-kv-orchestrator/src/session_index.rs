@@ -3,38 +3,17 @@
 
 //! Latest page-aligned prefixes for active tasks.
 
+#[cfg(test)]
+mod tests;
+
 use crate::{
-    models::{Compatibility, PrefixTarget, SessionIdentity},
-    protocol::{validate_compatibility, validate_prefix, Selector, MAX_INTEGER, MAX_SCOPE_TOKENS},
+    models::{Compatibility, Prefix, SessionIdentity},
+    protocol::{validate_compatibility, Selector, MAX_INTEGER},
+    ControlError,
 };
-use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IndexError {
-    InvalidIdentity,
-    InvalidPrefix,
-    Conflict,
-    StaleRevision,
-    UnknownSession,
-    UnknownParent,
-    UnknownBranch,
-    UnknownRequest,
-    UnsupportedSelector,
-    Capacity(&'static str),
-}
-
-impl std::fmt::Display for IndexError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownSession => formatter.write_str("task_started required"),
-            Self::UnknownBranch => formatter.write_str("unknown branch"),
-            Self::UnknownRequest => formatter.write_str("unknown request"),
-            Self::Capacity(scope) => write!(formatter, "{scope} capacity"),
-            other => write!(formatter, "{other:?}"),
-        }
-    }
-}
+type Result<T> = std::result::Result<T, ControlError>;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,30 +34,8 @@ pub struct RequestIdentity {
     pub incarnation: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Material {
-    branch: String,
-    prefix: Arc<PrefixTarget>,
-    original_end: u64,
-}
-
-impl Material {
-    fn bytes(&self) -> usize {
-        self.prefix.bytes()
-    }
-
-    fn freed_bytes(self) -> usize {
-        // A branch and its request can share the same token allocation.
-        if Arc::strong_count(&self.prefix) == 1 {
-            self.bytes()
-        } else {
-            0
-        }
-    }
-}
-
 struct Branch {
-    material: Material,
+    prefix: Arc<Prefix>,
     revision: u64,
 }
 
@@ -87,15 +44,9 @@ pub struct Association {
     pub session_revision: u64,
     pub branch_id: String,
     pub branch_revision: u64,
-    pub request: Option<RequestIdentity>,
+    pub request: RequestIdentity,
     pub compatibility: Compatibility,
     pub tokens: Vec<u32>,
-    pub original_end: u64,
-}
-
-pub struct ResolvedPrefix {
-    pub target: PrefixTarget,
-    pub branch: Option<String>,
     pub original_end: u64,
 }
 
@@ -112,31 +63,13 @@ struct Session {
     start_revision: u64,
     parent: Option<SessionIdentity>,
     branches: BTreeMap<String, Branch>,
-    requests: BTreeMap<RequestIdentity, Material>,
+    requests: BTreeMap<RequestIdentity, Arc<Prefix>>,
 }
 
 pub struct SessionIndex {
     limits: SessionLimits,
     sessions: BTreeMap<SessionIdentity, Session>,
     usage: IndexUsage,
-}
-
-/// Mirror storage_namespace_seed(None, salt) and get_storage_hash_str.
-/// Each page inherits all 32 digest bytes, never the truncated KV event ID.
-pub(crate) fn storage_pages(tokens: &[u32], page: usize, salt: Option<&str>) -> Vec<String> {
-    use sha2::{Digest, Sha256};
-    let prior = salt.filter(|value| !value.is_empty()).map(|salt| {
-        Sha256::new()
-            .chain_update(b"sglang-cache-namespace-v1\x00\x01")
-            .chain_update((salt.len() as u64).to_le_bytes())
-            .chain_update(salt.as_bytes())
-            .finalize()
-            .into()
-    });
-    sgl_kv_indexer::hash::page_digests(tokens, page, prior)
-        .take(tokens.len() / page)
-        .map(|hash| format!("{:x}", sha2::digest::Output::<Sha256>::from(hash)))
-        .collect()
 }
 
 impl SessionIndex {
@@ -152,22 +85,18 @@ impl SessionIndex {
         self.usage
     }
 
-    fn check_id(&self, id: &str) -> Result<(), IndexError> {
+    fn check_id(&self, id: &str) -> Result<()> {
         if id.is_empty() || id.len() > self.limits.max_identifier_bytes {
-            return Err(IndexError::InvalidIdentity);
+            return Err("InvalidIdentity".into());
         }
         Ok(())
     }
 
-    fn check_compatibility(&self, compatibility: &Compatibility) -> Result<(), IndexError> {
-        validate_compatibility(compatibility).map_err(|_| IndexError::InvalidPrefix)?;
-        for id in [
-            &compatibility.namespace,
-            &compatibility.layout_id,
-            &compatibility.hash_scheme,
-        ]
-        .into_iter()
-        .chain(&compatibility.components)
+    fn check_compatibility(&self, compatibility: &Compatibility) -> Result<()> {
+        validate_compatibility(compatibility)?;
+        for id in [&compatibility.namespace, &compatibility.layout_id]
+            .into_iter()
+            .chain(&compatibility.components)
         {
             self.check_id(id)?;
         }
@@ -176,10 +105,10 @@ impl SessionIndex {
             .as_ref()
             .is_some_and(|salt| salt.len() > self.limits.max_identifier_bytes)
         {
-            return Err(IndexError::InvalidIdentity);
+            return Err("InvalidIdentity".into());
         }
         if compatibility.components.len() > self.limits.max_components {
-            return Err(IndexError::Capacity("components"));
+            return Err(ControlError::Capacity("components capacity".into()));
         }
         Ok(())
     }
@@ -189,7 +118,7 @@ impl SessionIndex {
         id: SessionIdentity,
         parent: Option<SessionIdentity>,
         revision: u64,
-    ) -> Result<(), IndexError> {
+    ) -> Result<()> {
         for field in [&id.caller_id, &id.session_id, &id.incarnation] {
             self.check_id(field)?;
         }
@@ -197,26 +126,26 @@ impl SessionIndex {
             return if session.parent == parent && session.start_revision == revision {
                 Ok(())
             } else {
-                Err(IndexError::Conflict)
+                Err(ControlError::Conflict("Conflict".into()))
             };
         }
         if revision >= MAX_INTEGER {
-            return Err(IndexError::StaleRevision);
+            return Err("StaleRevision".into());
         }
         if self
             .sessions
             .keys()
             .any(|session| session.caller_id == id.caller_id && session.session_id == id.session_id)
         {
-            return Err(IndexError::Conflict);
+            return Err(ControlError::Conflict("Conflict".into()));
         }
         if parent.as_ref().is_some_and(|parent| {
             parent.caller_id != id.caller_id || !self.sessions.contains_key(parent)
         }) {
-            return Err(IndexError::UnknownParent);
+            return Err("UnknownParent".into());
         }
         if self.usage.sessions >= self.limits.max_sessions {
-            return Err(IndexError::Capacity("sessions"));
+            return Err(ControlError::Capacity("sessions capacity".into()));
         }
         self.sessions.insert(
             id,
@@ -236,134 +165,94 @@ impl SessionIndex {
         self.sessions.get(task).map(|session| session.revision)
     }
 
-    pub fn advance_revision(
-        &mut self,
-        task: &SessionIdentity,
-        revision: u64,
-    ) -> Result<(), IndexError> {
-        let session = self
-            .sessions
-            .get_mut(task)
-            .ok_or(IndexError::UnknownSession)?;
+    fn advance(&mut self, task: &SessionIdentity, revision: u64) -> Result<&mut Session> {
+        let session = self.sessions.get_mut(task).ok_or("task_started required")?;
         if revision <= session.revision || revision >= MAX_INTEGER {
-            return Err(IndexError::StaleRevision);
+            return Err("StaleRevision".into());
         }
         session.revision = revision;
-        Ok(())
+        Ok(session)
     }
 
-    pub fn associate(&mut self, association: Association) -> Result<(), IndexError> {
-        self.associate_for_worker(association, None)
+    pub fn advance_revision(&mut self, task: &SessionIdentity, revision: u64) -> Result<()> {
+        self.advance(task, revision).map(drop)
     }
 
-    pub(crate) fn associate_for_worker(
-        &mut self,
-        mut association: Association,
-        namespace: Option<&str>,
-    ) -> Result<(), IndexError> {
-        self.check_id(&association.branch_id)?;
-        if let Some(request) = &association.request {
-            self.check_id(&request.request_id)?;
-            self.check_id(&request.incarnation)?;
-        }
-        self.check_compatibility(&association.compatibility)?;
-        let page = association.compatibility.page_size as usize;
-        let end = association.tokens.len().min(MAX_SCOPE_TOKENS) / page * page;
-        if end == 0 || association.original_end < association.tokens.len() as u64 {
-            return Err(IndexError::InvalidPrefix);
-        }
-        association.tokens.truncate(end);
-        association.compatibility.components.sort();
+    pub fn associate(&mut self, association: Association, pool: &str) -> Result<()> {
+        let Association {
+            session: task,
+            session_revision,
+            branch_id,
+            branch_revision,
+            request,
+            compatibility,
+            tokens,
+            original_end,
+        } = association;
+        self.check_id(&branch_id)?;
+        self.check_id(&request.request_id)?;
+        self.check_id(&request.incarnation)?;
+        self.check_compatibility(&compatibility)?;
         let session = self
             .sessions
-            .get_mut(&association.session)
-            .ok_or(IndexError::UnknownSession)?;
-        let branch = session.branches.get(&association.branch_id);
-        let request = association
-            .request
-            .as_ref()
-            .and_then(|id| session.requests.get(id));
-        let mut prefix = PrefixTarget {
-            kind: "prefix".into(),
-            compatibility: association.compatibility,
-            start_token: 0,
-            end_token: end as u64,
-            token_ids: None,
-            page_hashes: None,
-            key_namespace: None,
-        };
-        // Very small pages can make a digest list larger than the original input.
-        if namespace.is_some() && page >= 16 {
-            let salt = prefix.compatibility.cache_salt.as_deref();
-            prefix.compatibility.hash_scheme = crate::protocol::PAGE_HASH_SCHEME.into();
-            prefix.page_hashes = Some(storage_pages(&association.tokens, page, salt));
-        } else {
-            prefix.token_ids = Some(association.tokens.into_boxed_slice().into_vec());
-        }
-        prefix.key_namespace = namespace.map(str::to_owned);
-        let material = Material {
-            branch: association.branch_id.clone(),
-            prefix: Arc::new(prefix),
-            original_end: association.original_end,
-        };
-        if association.session_revision == session.revision
-            && branch.is_some_and(|branch| {
-                branch.revision == association.branch_revision && branch.material == material
+            .get_mut(&task)
+            .ok_or("task_started required")?;
+        let branch = session.branches.get(&branch_id);
+        let previous = session.requests.get(&request);
+        let prefix = Arc::new(Prefix::observed(
+            branch_id.clone(),
+            pool,
+            compatibility,
+            &tokens,
+            original_end,
+        )?);
+        if session_revision == session.revision
+            && branch.is_some_and(|current| {
+                current.revision == branch_revision && current.prefix == prefix
             })
-            && (association.request.is_none() || request == Some(&material))
+            && previous == Some(&prefix)
         {
             return Ok(());
         }
-        if association.session_revision <= session.revision
-            || association.session_revision >= MAX_INTEGER
-            || association.branch_revision > MAX_INTEGER
-            || branch.is_some_and(|branch| association.branch_revision <= branch.revision)
+        if session_revision <= session.revision
+            || session_revision >= MAX_INTEGER
+            || branch_revision > MAX_INTEGER
+            || branch.is_some_and(|current| branch_revision <= current.revision)
         {
-            return Err(IndexError::StaleRevision);
+            return Err("StaleRevision".into());
         }
-        let new_branch = usize::from(branch.is_none());
-        let new_request = usize::from(association.request.is_some() && request.is_none());
-        if self.usage.branches + new_branch > self.limits.max_branches {
-            return Err(IndexError::Capacity("branches"));
+        if branch.is_none() && self.usage.branches >= self.limits.max_branches {
+            return Err(ControlError::Capacity("branches capacity".into()));
         }
-        if self.usage.requests + new_request > self.limits.max_requests {
-            return Err(IndexError::Capacity("requests"));
+        if previous.is_none() && self.usage.requests >= self.limits.max_requests {
+            return Err(ControlError::Capacity("requests capacity".into()));
         }
-        let branch_material = branch.map(|branch| &branch.material);
-        let reclaimed = match (branch_material, request) {
-            (Some(branch), Some(request)) if Arc::ptr_eq(&branch.prefix, &request.prefix) => {
-                if Arc::strong_count(&branch.prefix) == 2 {
-                    branch.bytes()
-                } else {
-                    0
-                }
-            }
-            (branch, request) => branch
+        // Only a branch and its request own a snapshot. Jobs keep the inner
+        // page array, so admission never depends on outstanding deliveries.
+        let reclaimed = match (branch.map(|current| &current.prefix), previous) {
+            (Some(latest), Some(frozen)) if Arc::ptr_eq(latest, frozen) => latest.bytes(),
+            (latest, frozen) => latest
                 .into_iter()
-                .chain(request)
-                .filter(|material| Arc::strong_count(&material.prefix) == 1)
-                .map(Material::bytes)
+                .chain(frozen)
+                .filter(|entry| Arc::strong_count(entry) == 1)
+                .map(|entry| entry.bytes())
                 .sum(),
         };
-        let bytes = (self.usage.token_material_bytes - reclaimed)
-            .checked_add(material.bytes())
+        self.usage.token_material_bytes = (self.usage.token_material_bytes - reclaimed)
+            .checked_add(prefix.bytes())
             .filter(|bytes| *bytes <= self.limits.max_token_material_bytes)
-            .ok_or(IndexError::Capacity("token material"))?;
-
-        session.revision = association.session_revision;
+            .ok_or_else(|| ControlError::Capacity("token material capacity".into()))?;
+        self.usage.branches += usize::from(branch.is_none());
+        self.usage.requests += usize::from(previous.is_none());
+        session.revision = session_revision;
         session.branches.insert(
-            association.branch_id,
+            branch_id,
             Branch {
-                material: material.clone(),
-                revision: association.branch_revision,
+                prefix: prefix.clone(),
+                revision: branch_revision,
             },
         );
-        if let Some(id) = association.request {
-            session.requests.insert(id, material);
-        }
-        self.usage.branches += new_branch;
-        self.usage.requests += new_request;
-        self.usage.token_material_bytes = bytes;
+        session.requests.insert(request, prefix);
         Ok(())
     }
 
@@ -372,19 +261,14 @@ impl SessionIndex {
         task: &SessionIdentity,
         request: &RequestIdentity,
         revision: u64,
-    ) -> Result<(), IndexError> {
+    ) -> Result<()> {
         self.check_id(&request.request_id)?;
         self.check_id(&request.incarnation)?;
-        self.advance_revision(task, revision)?;
-        if let Some(material) = self
-            .sessions
-            .get_mut(task)
-            .expect("active task")
-            .requests
-            .remove(request)
-        {
+        if let Some(prefix) = self.advance(task, revision)?.requests.remove(request) {
             self.usage.requests -= 1;
-            self.usage.token_material_bytes -= material.freed_bytes();
+            if let Some(released) = Arc::into_inner(prefix) {
+                self.usage.token_material_bytes -= released.bytes();
+            }
         }
         Ok(())
     }
@@ -394,89 +278,62 @@ impl SessionIndex {
         task: &SessionIdentity,
         revision: u64,
         cascade: bool,
-    ) -> Result<Vec<SessionIdentity>, IndexError> {
-        let current = self
-            .session_revision(task)
-            .ok_or(IndexError::UnknownSession)?;
+    ) -> Result<Vec<SessionIdentity>> {
+        let current = self.session_revision(task).ok_or("task_started required")?;
         if revision <= current || revision > MAX_INTEGER {
-            return Err(IndexError::StaleRevision);
+            return Err("StaleRevision".into());
         }
-        let mut ended = vec![task.clone()];
-        let mut next = 0;
-        while let Some(id) = ended.get(next) {
-            let session = self.sessions.remove(id).expect("active task");
+        let mut ended = Vec::new();
+        let mut pending = vec![task.clone()];
+        while let Some(id) = pending.pop() {
+            let session = self.sessions.remove(&id).ok_or("task_started required")?;
             self.usage.sessions -= 1;
             self.usage.branches -= session.branches.len();
             self.usage.requests -= session.requests.len();
-            for material in session
-                .branches
-                .into_values()
-                .map(|branch| branch.material)
+            let latest = session.branches.into_values().map(|branch| branch.prefix);
+            for prefix in latest
                 .chain(session.requests.into_values())
+                .filter_map(Arc::into_inner)
             {
-                self.usage.token_material_bytes -= material.freed_bytes();
+                self.usage.token_material_bytes -= prefix.bytes();
             }
-            let children = self
-                .sessions
-                .iter_mut()
-                .filter_map(|(child, session)| {
-                    if session.parent.as_ref() == Some(id) {
-                        session.parent = None;
-                        return cascade.then(|| child.clone());
+            for (child, active) in &mut self.sessions {
+                if active.parent.as_ref() == Some(&id) {
+                    active.parent = None;
+                    if cascade {
+                        pending.push(child.clone());
                     }
-                    None
-                })
-                .collect::<Vec<_>>();
-            ended.extend(children);
-            next += 1;
+                }
+            }
+            ended.push(id);
         }
         Ok(ended)
     }
 
-    pub fn resolve(
-        &self,
+    pub fn select<'a>(
+        &'a self,
         task: &SessionIdentity,
-        selector: &Value,
-    ) -> Result<Vec<ResolvedPrefix>, IndexError> {
-        let decoded = if selector.is_null()
-            || selector.as_object().is_some_and(|fields| fields.is_empty())
-        {
-            Selector::Session
-        } else {
-            serde_json::from_value(selector.clone()).map_err(|_| IndexError::UnsupportedSelector)?
-        };
-        self.select(task, &decoded)
-    }
-
-    pub(crate) fn select(
-        &self,
-        task: &SessionIdentity,
-        selector: &Selector,
-    ) -> Result<Vec<ResolvedPrefix>, IndexError> {
-        let session = self.sessions.get(task).ok_or(IndexError::UnknownSession)?;
-        let scope = |material: &Material, branch| ResolvedPrefix {
-            target: material.prefix.as_ref().clone(),
-            branch,
-            original_end: material.original_end,
-        };
-        match selector {
-            Selector::Session => Ok(session
-                .branches
-                .iter()
-                .map(|(id, branch)| scope(&branch.material, Some(id.clone())))
-                .collect()),
+        selector: &'a Selector,
+    ) -> Result<Vec<Option<&'a Prefix>>> {
+        let session = self.sessions.get(task).ok_or("task_started required")?;
+        let prefix = match selector {
+            Selector::StoredSession => return Ok(vec![None]),
+            Selector::Session => {
+                return Ok(session
+                    .branches
+                    .values()
+                    .map(|branch| Some(branch.prefix.as_ref()))
+                    .collect())
+            }
             Selector::Branch {
                 branch_id,
                 revision,
             } => {
-                let branch = session
-                    .branches
-                    .get(branch_id)
-                    .ok_or(IndexError::UnknownBranch)?;
-                if revision.is_some_and(|rev| rev != branch.revision) {
-                    return Err(IndexError::StaleRevision);
+                let branch = session.branches.get(branch_id).ok_or("unknown branch")?;
+                if revision.is_some_and(|expected| expected != branch.revision) {
+                    return Err("StaleRevision".into());
                 }
-                Ok(vec![scope(&branch.material, Some(branch_id.clone()))])
+                &branch.prefix
             }
             Selector::Request {
                 request_id,
@@ -486,54 +343,13 @@ impl SessionIndex {
                     request_id: request_id.clone(),
                     incarnation: request_incarnation.clone(),
                 };
-                let material = session
-                    .requests
-                    .get(&request)
-                    .ok_or(IndexError::UnknownRequest)?;
-                Ok(vec![scope(material, Some(material.branch.clone()))])
+                session.requests.get(&request).ok_or("unknown request")?
             }
-            Selector::Prefix { fields } => {
-                let mut target = PrefixTarget {
-                    kind: "prefix".into(),
-                    compatibility: fields.compatibility.clone(),
-                    start_token: fields.start_token,
-                    end_token: fields.end_token,
-                    page_hashes: fields.page_hashes.clone(),
-                    token_ids: fields.token_ids.clone(),
-                    key_namespace: None,
-                };
-                validate_prefix(&target).map_err(|_| IndexError::InvalidPrefix)?;
-                self.check_compatibility(&target.compatibility)?;
-                target.compatibility.components.sort();
-                Ok(vec![ResolvedPrefix {
-                    original_end: target.end_token,
-                    target,
-                    branch: None,
-                }])
+            Selector::Prefix(prefix) => {
+                self.check_compatibility(&prefix.layout)?;
+                prefix
             }
-            Selector::StoredSession => Err(IndexError::UnsupportedSelector),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn storage_pages_match_engine_namespace_and_skip_partial_pages() {
-        let tokens: Vec<_> = (0..33).collect();
-        let pages = storage_pages(&tokens, 16, Some("demo"));
-        assert_eq!(
-            serde_json::to_value(pages).unwrap(),
-            serde_json::json!([
-                "9a819ca6708eb9259833a3d634221cd1499249c9ef74705853fbedff92687ce0",
-                "0853ce975b6eecab9efb4604a2c014a5e2a38f3c953dc933549159bcf6fa2b64"
-            ])
-        );
-        assert_eq!(
-            storage_pages(&tokens, 16, Some("")),
-            storage_pages(&tokens, 16, None)
-        );
+        };
+        Ok(vec![Some(prefix)])
     }
 }

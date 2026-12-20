@@ -168,30 +168,17 @@ impl Actor {
             automatic: end.is_some(),
             ..Intent::default()
         };
-        let targets = if stored {
-            vec![None]
-        } else {
-            self.index
-                .select(task, target)?
-                .into_iter()
-                .map(Some)
-                .collect()
-        };
         let timeout = request
             .timeout_ms
             .or(request.ttl_ms)
             .unwrap_or(self.config.operation_ttl_ms)
             .min(self.config.operation_ttl_ms);
         let mut candidates = self.candidate_workers(task, request.worker_url.as_deref(), stored)?;
-        for scope in targets {
-            let branch = scope.as_ref().and_then(|prefix| prefix.branch.clone());
-            if let Some(prefix) = &scope {
-                let page = prefix.target.compatibility.page_size;
-                let controlled_end = prefix
-                    .target
-                    .end_token
-                    .min(end.map_or(u64::MAX, |limit| limit as u64 / page * page));
-                if controlled_end == 0 {
+        for scope in self.index.select(task, target)? {
+            let branch = scope.and_then(|prefix| prefix.branch.clone());
+            let pages = if let Some(prefix) = scope {
+                let (pages, controlled_end) = prefix.pages(end);
+                if pages.is_empty() {
                     continue;
                 }
                 intent.scopes.push(Scope {
@@ -200,17 +187,15 @@ impl Actor {
                     controlled_end,
                     end_token: controlled_end,
                 });
-            }
-            let selected =
-                self.select_receiver(task, request, scope.as_ref(), action, &mut candidates)?;
+                pages
+            } else {
+                Arc::default()
+            };
+            let selected = self.select_receiver(task, request, scope, action, &mut candidates)?;
             let Some((worker, domain)) = selected else {
                 intent.gaps.push("no healthy compatible receiver");
                 continue;
             };
-            let pages = scope.map_or_else(Vec::new, |scope| policy::pages(scope.target, end));
-            if !stored && pages.is_empty() {
-                continue;
-            }
             if intent
                 .jobs
                 .iter()
@@ -254,7 +239,7 @@ impl Actor {
         &self,
         task: &SessionIdentity,
         request: &Request,
-        scope: Option<&crate::session_index::ResolvedPrefix>,
+        scope: Option<&Prefix>,
         action: Hint,
         candidates: &mut [String],
     ) -> Result<Option<(String, Domain)>> {
@@ -271,15 +256,12 @@ impl Actor {
         if let Some((url, _, _)) = route {
             candidates.sort_by_key(|worker| worker != url);
         }
-        if scope.is_some_and(|scope| {
-            scope.target.page_hashes.is_some() && scope.target.key_namespace.is_none()
-        }) && request.worker_url.is_none()
-        {
+        if scope.is_some_and(Prefix::explicit_hashes) && request.worker_url.is_none() {
             return Err("worker_url required for explicit hashes".into());
         }
         Ok(candidates.iter().find_map(|worker| {
             let domain = self.domain(worker).ok()?;
-            if scope.is_some_and(|scope| !domain.accepts(&scope.target))
+            if scope.is_some_and(|scope| !scope.compatible(&domain))
                 || route.is_some_and(|(_, prior, _)| prior != &domain)
                 || self
                     .transport
@@ -355,13 +337,16 @@ impl Actor {
             return Err(ControlError::Capacity("operation capacity".into()));
         }
         let mut claims = BTreeSet::new();
+        let mut allocations = BTreeSet::new();
         let mut bytes = 0;
         for ((owner, _), op) in self.operations.iter().chain([(key, &intent)]) {
             for job in &op.jobs {
                 if let Some(claim) = job.claim.as_ref().filter(|_| job.live()) {
                     claims.insert((owner, &job.domain, &job.pages, &claim.id));
                 }
-                bytes += job.pages.len() * 64;
+                if allocations.insert(Arc::as_ptr(&job.pages)) {
+                    bytes += size_of_val(&*job.pages);
+                }
             }
         }
         if claims.len() > self.config.limits.max_claims

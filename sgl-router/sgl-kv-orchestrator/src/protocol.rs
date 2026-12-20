@@ -3,16 +3,25 @@
 
 //! Router API and storage hint protocol.
 
-use crate::models::{Compatibility, PrefixTarget};
+use crate::{
+    models::{Compatibility, PageHash, Prefix},
+    ControlError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-pub const PAGE_HASH_SCHEME: &str = "sglang.storage.sha256.u32le.v1";
-pub const HASH_SCHEME: &str = "sglang.sha256.u32le.i64.v1";
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 pub(crate) const MAX_TIME_MS: u64 = 86_400_000;
 pub(crate) const MAX_TTL_SECONDS: f64 = 31_536_000.0;
 pub(crate) const MAX_SCOPE_TOKENS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) enum HashScheme {
+    #[serde(rename = "sglang.sha256.u32le.i64.v1")]
+    Tokens,
+    #[serde(rename = "sglang.storage.sha256.u32le.v1")]
+    StoragePages,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,21 +65,14 @@ pub(crate) enum PinMode {
     Release,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    InvalidPayload,
-    Unsupported,
-}
-
 fn valid_text(text: &str) -> bool {
     (1..=256).contains(&text.chars().count())
 }
 
-pub(crate) fn validate_compatibility(layout: &Compatibility) -> Result<(), Error> {
+pub(crate) fn validate_compatibility(layout: &Compatibility) -> Result<(), ControlError> {
     let components = &layout.components;
     if !valid_text(&layout.namespace)
         || !valid_text(&layout.layout_id)
-        || !matches!(layout.hash_scheme.as_str(), HASH_SCHEME | PAGE_HASH_SCHEME)
         || layout
             .cache_salt
             .as_ref()
@@ -80,38 +82,7 @@ pub(crate) fn validate_compatibility(layout: &Compatibility) -> Result<(), Error
         || components.iter().any(|name| !valid_text(name))
         || components.iter().collect::<HashSet<_>>().len() != components.len()
     {
-        return Err(Error::InvalidPayload);
-    }
-    Ok(())
-}
-
-fn valid_page_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-pub(crate) fn validate_prefix(prefix: &PrefixTarget) -> Result<(), Error> {
-    validate_compatibility(&prefix.compatibility)?;
-    let page = prefix.compatibility.page_size;
-    if prefix.kind != "prefix"
-        || prefix.start_token != 0
-        || prefix.token_ids.is_some() == prefix.page_hashes.is_some()
-        || prefix.page_hashes.is_some() != (prefix.compatibility.hash_scheme == PAGE_HASH_SCHEME)
-        || prefix.page_hashes.as_ref().is_some_and(|hashes| {
-            hashes.len() as u64 != prefix.end_token / page
-                || hashes.iter().any(|hash| !valid_page_hash(hash))
-        })
-        || prefix.start_token >= prefix.end_token
-        || prefix.end_token > MAX_SCOPE_TOKENS as u64
-        || !prefix.end_token.is_multiple_of(page)
-        || prefix
-            .token_ids
-            .as_ref()
-            .is_some_and(|ids| ids.len() as u64 != prefix.end_token)
-    {
-        return Err(Error::InvalidPayload);
+        return Err("InvalidPrefix".into());
     }
     Ok(())
 }
@@ -183,7 +154,7 @@ fn optional_target<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Selector {
     #[default]
@@ -197,19 +168,16 @@ pub(crate) enum Selector {
         request_id: String,
         request_incarnation: String,
     },
-    Prefix {
-        #[serde(flatten)]
-        fields: PrefixFields,
-    },
+    Prefix(Prefix),
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize)]
 pub(crate) struct PrefixFields {
     pub compatibility: Compatibility,
     pub start_token: u64,
     pub end_token: u64,
     pub token_ids: Option<Vec<u32>>,
-    pub page_hashes: Option<Vec<String>>,
+    pub page_hashes: Option<Vec<PageHash>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -266,20 +234,8 @@ impl Domain {
             page_size: self.page_size,
             components: self.windows.keys().cloned().collect(),
             cache_salt: salt,
-            hash_scheme: HASH_SCHEME.into(),
+            hash_scheme: HashScheme::Tokens,
         }
-    }
-
-    pub fn accepts(&self, prefix: &PrefixTarget) -> bool {
-        let mut expected = self.compatibility(prefix.compatibility.cache_salt.clone());
-        expected
-            .hash_scheme
-            .clone_from(&prefix.compatibility.hash_scheme);
-        prefix.compatibility == expected
-            && prefix
-                .key_namespace
-                .as_ref()
-                .is_none_or(|pool| pool == &self.pool)
     }
 }
 
@@ -349,7 +305,7 @@ pub(crate) struct Delivery<'a> {
     pub action: Hint,
     pub deadline_ms: u64,
     pub max_objects: usize,
-    pub pages: &'a [String],
+    pub pages: &'a [PageHash],
     /// Per-component deadlines aligned with the component's page range.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub deadlines: BTreeMap<String, Vec<u64>>,

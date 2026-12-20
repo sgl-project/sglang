@@ -9,7 +9,7 @@ mod lifecycle;
 
 use crate::{
     ingress::{ControlError, Message, Route},
-    models::SessionIdentity,
+    models::{PageHash, Prefix, SessionIdentity},
     policy,
     protocol::*,
     session_index::{Association, RequestIdentity, SessionIndex},
@@ -92,7 +92,7 @@ struct Job {
     worker: String,
     domain: Domain,
     branch: Option<String>,
-    pages: Vec<String>,
+    pages: Arc<[PageHash]>,
     action: Hint,
     claim: Option<Claim>,
     deadline: Instant,
@@ -118,7 +118,7 @@ impl Job {
             worker,
             domain,
             branch: None,
-            pages: vec![],
+            pages: Arc::default(),
             action,
             claim: None,
             deadline: now + ttl,
