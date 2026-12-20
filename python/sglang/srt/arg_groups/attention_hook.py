@@ -245,26 +245,7 @@ def handle_attention_backend_compatibility(server_args: Any):
             )
 
     if "cudnn" in (prefill_backend, decode_backend):
-        platform = get_platform()
-        if not platform.is_cuda:
-            raise ValueError(
-                "The cudnn attention backend requires an NVIDIA CUDA GPU (SM80+)."
-            )
-        sm = platform.device_sm
-        if sm and sm < 80:
-            raise ValueError(
-                "The cudnn attention backend requires an NVIDIA GPU with compute "
-                f"capability SM80 or later, got SM{sm}."
-            )
-        if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
-            raise ValueError(
-                "The cudnn attention backend only supports float16 or bfloat16 "
-                f"KV cache, got --kv-cache-dtype={cfg.kv_cache_dtype!r}."
-            )
-        if cfg.speculative_algorithm is not None:
-            raise ValueError(
-                "The cudnn attention backend does not support speculative decoding yet."
-            )
+        _validate_cudnn_attention_args(cfg, prefill_backend)
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
@@ -283,6 +264,40 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
+
+
+def _validate_cudnn_attention_args(cfg: Any, prefill_backend: str | None) -> None:
+    """Validate ServerArgs invariants when cuDNN is selected for attention."""
+    platform = get_platform()
+    if not platform.is_cuda:
+        raise ValueError(
+            "The cudnn attention backend requires an NVIDIA CUDA GPU (SM80+)."
+        )
+    sm = platform.device_sm
+    if sm and sm < 80:
+        raise ValueError(
+            "The cudnn attention backend requires an NVIDIA GPU with compute "
+            f"capability SM80 or later, got SM{sm}."
+        )
+    if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        raise ValueError(
+            "The cudnn attention backend only supports float16 or bfloat16 "
+            f"KV cache, got --kv-cache-dtype={cfg.kv_cache_dtype!r}."
+        )
+    if cfg.speculative_algorithm is not None:
+        raise ValueError(
+            "The cudnn attention backend does not support speculative decoding yet."
+        )
+    if (
+        prefill_backend == "cudnn"
+        and cfg.cuda_graph_config is not None
+        and cfg.cuda_graph_config.prefill.backend == Backend.FULL
+    ):
+        raise ValueError(
+            "The cudnn attention backend does not support full prefill CUDA "
+            "graphs (--cuda-graph-backend-prefill full). Use "
+            "--cuda-graph-backend-prefill breakable or disabled instead."
+        )
 
 
 def ssm_state_dtype(server_args: Any) -> str:

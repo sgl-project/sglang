@@ -11,6 +11,7 @@ maybe_stub_sgl_kernel()
 
 import torch
 
+from sglang.srt.arg_groups.attention_hook import _validate_cudnn_attention_args
 from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
 from sglang.srt.arg_groups.overrides import (
     _hybrid_swa_memory_backend_disable,
@@ -21,6 +22,12 @@ from sglang.srt.layers.attention import cudnn_backend
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.attention.cudnn_backend import CudnnAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    default_cuda_graph_config,
+    with_phase,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -149,6 +156,58 @@ class TestCudnnAttnBackendUnit(CustomTestCase):
                 _hybrid_swa_memory_backend_disable(swa_view),
                 {"disable_hybrid_swa_memory": True},
             )
+
+    def test_validate_cudnn_attention_args(self):
+        base_cg = default_cuda_graph_config()
+        full_prefill_cg = with_phase(base_cg, Phase.PREFILL, backend=Backend.FULL)
+        breakable_prefill_cg = with_phase(
+            base_cg, Phase.PREFILL, backend=Backend.BREAKABLE
+        )
+        disabled_prefill_cg = with_phase(
+            base_cg, Phase.PREFILL, backend=Backend.DISABLED
+        )
+
+        def _cfg(**overrides):
+            defaults = dict(
+                kv_cache_dtype="auto",
+                speculative_algorithm=None,
+                cuda_graph_config=breakable_prefill_cg,
+            )
+            defaults.update(overrides)
+            return SimpleNamespace(**defaults)
+
+        hopper = SimpleNamespace(is_cuda=True, device_sm=90)
+        with mock.patch(
+            "sglang.srt.arg_groups.attention_hook.get_platform", return_value=hopper
+        ):
+            # Allowed configurations: breakable/disabled prefill graphs, or full
+            # prefill graphs when cuDNN is decode-only (prefill uses another backend).
+            _validate_cudnn_attention_args(_cfg(), "cudnn")
+            _validate_cudnn_attention_args(
+                _cfg(cuda_graph_config=disabled_prefill_cg), "cudnn"
+            )
+            _validate_cudnn_attention_args(
+                _cfg(cuda_graph_config=full_prefill_cg), "flashinfer"
+            )
+
+            # Rejected: full prefill CUDA graphs with cuDNN prefill.
+            with self.assertRaisesRegex(ValueError, "full prefill CUDA graphs"):
+                _validate_cudnn_attention_args(
+                    _cfg(cuda_graph_config=full_prefill_cg), "cudnn"
+                )
+            with self.assertRaisesRegex(ValueError, "float16 or bfloat16"):
+                _validate_cudnn_attention_args(_cfg(kv_cache_dtype="fp8_e4m3"), "cudnn")
+            with self.assertRaisesRegex(ValueError, "speculative decoding"):
+                _validate_cudnn_attention_args(
+                    _cfg(speculative_algorithm="EAGLE"), "cudnn"
+                )
+
+        with mock.patch(
+            "sglang.srt.arg_groups.attention_hook.get_platform",
+            return_value=SimpleNamespace(is_cuda=True, device_sm=75),
+        ):
+            with self.assertRaisesRegex(ValueError, "SM80"):
+                _validate_cudnn_attention_args(_cfg(), "cudnn")
 
     def test_constructor_fail_fast_guards(self):
         runner = _make_runner()
