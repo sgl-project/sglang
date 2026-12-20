@@ -48,6 +48,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Collection,
     Dict,
     List,
     Mapping,
@@ -75,7 +76,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_budget import (
+    DecodeProjection,
+    DecodingRequest,
+    RunningRelease,
+)
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -358,7 +363,12 @@ class PrefillAdder:
         # scheduler aborts them instead of requeueing them.
         self.preempt_aborted: List[Req] = []
         # The running requests a release check credits (`_as_if_released`).
-        self._leaving: Sequence[Req] = ()
+        self._leaving: Collection[Req] = ()
+        # What the running decodes of `_leaving` add to `_decode_bound`, when
+        # the caller keeps it up to date; None: read the running batch again.
+        self._leaving_decode_tokens: Optional[float] = None
+        # Admission leaves the decode projection out, which only adds limits.
+        self._skip_decode_projection = False
         # The request preemption released memory for: admitted in this pass
         # even when its host hit does not load back (`add_one_req`).
         self._preempted_for: Optional[Req] = None
@@ -575,7 +585,9 @@ class PrefillAdder:
                 ),
             )
 
-        if not (self._exact_length(req) and self.memory_budget.projects_decodes):
+        if self._skip_decode_projection or not (
+            self._exact_length(req) and self.memory_budget.projects_decodes
+        ):
             return check(None)
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
@@ -1221,14 +1233,17 @@ class PrefillAdder:
         )
 
     def _decode_bound(self, req: Req) -> DecodeProjection:
-        running_tokens = self._running_decode_tokens
-        if running_tokens is None or self._leaving:
-            running = self._running_reqs()
-            running_tokens = self._exact_tokens(running) + self._estimated_tokens(
-                running, running=True
+        if self._leaving_decode_tokens is not None:
+            running_tokens = self._all_running_decode_tokens() - (
+                self._leaving_decode_tokens
             )
-            if not self._leaving:
-                self._running_decode_tokens = running_tokens
+        else:
+            running_tokens = self._running_decode_tokens
+            if running_tokens is None or self._leaving:
+                running = self._running_reqs()
+                running_tokens = self._decode_tokens_of(running)
+                if not self._leaving:
+                    self._running_decode_tokens = running_tokens
         admitted = [*self.counted_reqs, req]
         return DecodeProjection.at_once(
             running_tokens
@@ -1238,6 +1253,19 @@ class PrefillAdder:
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
         )
+
+    def _decode_tokens_of(self, running: List[Req]) -> float:
+        return self._exact_tokens(running) + self._estimated_tokens(
+            running, running=True
+        )
+
+    def _all_running_decode_tokens(self) -> float:
+        """What the running batch decodes, none of it leaving."""
+        if self._running_decode_tokens is None:
+            self._running_decode_tokens = self._decode_tokens_of(
+                self._running_reqs(leaving=())
+            )
+        return self._running_decode_tokens
 
     def _paged_input(self, req: Req) -> int:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
@@ -1264,15 +1292,14 @@ class PrefillAdder:
             )
         return self.ceil_paged_tokens(tokens)
 
-    def _running_reqs(self) -> List[Req]:
+    def _running_reqs(self, *, leaving: Optional[Collection[Req]] = None) -> List[Req]:
         # A finished request still in the batch has freed its KV (see
         # `preempt_to_schedule`).
         if self.running_batch is None:
             return []
+        leaving = self._leaving if leaving is None else leaving
         return [
-            r
-            for r in self.running_batch.reqs
-            if not r.finished() and r not in self._leaving
+            r for r in self.running_batch.reqs if not r.finished() and r not in leaving
         ]
 
     def _exact_length(self, req: Req) -> bool:
@@ -1950,18 +1977,30 @@ class PrefillAdder:
             self._defer_staged(req, plan)
 
     @contextmanager
-    def _as_if_released(self, leaving: Sequence[Req]):
+    def _as_if_released(
+        self,
+        leaving: Collection[Req],
+        *,
+        release: Optional[RunningRelease] = None,
+        leaving_decode_tokens: Optional[float] = None,
+    ):
         """Answer admission questions as if the running ``leaving`` requests
         had been released: the budget gives back what releasing them frees
         (`ChainPrefillBudget.released_by`), and the decode projection leaves
-        their decodes out."""
+        their decodes out. A caller that grows ``leaving`` one request at a
+        time passes the ``release`` and ``leaving_decode_tokens`` it has
+        totalled, so that no check reads ``leaving`` again."""
         budget = self.memory_budget
-        with budget.crediting_release(budget.released_by(leaving)):
-            self._leaving = set(leaving)
+        if release is None:
+            release = budget.released_by(leaving)
+        with budget.crediting_release(release):
+            self._leaving = leaving if isinstance(leaving, set) else set(leaving)
+            self._leaving_decode_tokens = leaving_decode_tokens
             try:
                 yield
             finally:
                 self._leaving = ()
+                self._leaving_decode_tokens = None
 
     def _preemption_candidates(self, req: Req) -> List[Req]:
         """The running requests ``req`` outranks, the first to preempt first."""
@@ -2086,33 +2125,94 @@ class PrefillAdder:
         """The fewest leading ``candidates``, at least ``min_victims``, that,
         given back, let admission take ``req``; empty when all of them do not."""
 
-        plans = {}
-
-        def admits_after_releasing(count: int) -> bool:
-            with self._as_if_released(candidates[:count]):
-                plans[count] = self._plans_with_or_without_load(
-                    req,
-                    has_chunked_req=has_chunked_req,
-                    truncation_align_size=truncation_align_size,
-                )
-            return plans[count] is not None
-
+        plan_args = dict(
+            has_chunked_req=has_chunked_req,
+            truncation_align_size=truncation_align_size,
+        )
         counts = range(max(min_victims, 1), len(candidates) + 1)
-        if (
-            self._exact_length(req) and self.memory_budget.projects_decodes
-        ) or self._tile_budget_applies():
+        if self._tile_budget_applies():
+            # A larger chunk can exceed the tile budget, so releasing more can
+            # admit less.
+            found = self._first_admitting_release(
+                req, candidates, counts, plan_args, incremental=False
+            )
+        elif self._exact_length(req) and self.memory_budget.projects_decodes:
             # Releasing more can admit less: a decode that stays is credited
-            # with the KV it frees on finishing, and a larger chunk can exceed
-            # the tile budget.
-            count = next(filter(admits_after_releasing, counts), None)
+            # with the KV it frees on finishing. The capacity checks without
+            # the decode projection only gain from a release, and the
+            # projection only adds to them: releasing every candidate bounds
+            # the search from above.
+            found = (
+                self._first_admitting_release(
+                    req, candidates, counts, plan_args, incremental=True
+                )
+                if self._admits_with_all_released(req, candidates, plan_args)
+                else None
+            )
         else:
             # Releasing more frees more, so search for the first count that admits.
+            plans = {}
+
+            def admits_after_releasing(count: int) -> bool:
+                with self._as_if_released(candidates[:count]):
+                    plans[count] = self._plans_with_or_without_load(req, **plan_args)
+                return plans[count] is not None
+
             index = bisect.bisect_left(counts, True, key=admits_after_releasing)
-            count = counts[index] if index < len(counts) else None
-        if count is None:
+            found = None
+            if index < len(counts):
+                found = counts[index], plans[counts[index]]
+        if found is None:
             return []
-        self._approved_plan, self._approved_recompute_plan = plans[count]
+        count, (self._approved_plan, self._approved_recompute_plan) = found
         return candidates[:count]
+
+    def _admits_with_all_released(
+        self, req: Req, candidates: List[Req], plan_args: dict
+    ) -> bool:
+        """Whether admission, with every candidate released and the decode
+        projection left out, takes ``req``: no smaller release does when not."""
+        self._skip_decode_projection = True
+        try:
+            with self._as_if_released(candidates):
+                return self._plans_with_or_without_load(req, **plan_args) is not None
+        finally:
+            self._skip_decode_projection = False
+
+    def _first_admitting_release(
+        self,
+        req: Req,
+        candidates: List[Req],
+        counts: range,
+        plan_args: dict,
+        *,
+        incremental: bool,
+    ) -> Optional[Tuple[int, tuple]]:
+        """The first of ``counts`` leading candidates whose release admits
+        ``req``, with its plans. With ``incremental``, each trial adds the one
+        candidate it releases to the totals of the last, instead of totalling
+        the release and the decodes that leave again."""
+        leaving: set = set()
+        release = RunningRelease()
+        leaving_tokens = 0.0
+        for i, candidate in enumerate(candidates[: counts.stop - 1], start=1):
+            if incremental:
+                leaving.add(candidate)
+                release = release + self.memory_budget.released_by([candidate])
+                leaving_tokens += self._decode_tokens_of([candidate])
+            if i not in counts:
+                continue
+            if incremental:
+                trial = self._as_if_released(
+                    leaving, release=release, leaving_decode_tokens=leaving_tokens
+                )
+            else:
+                trial = self._as_if_released(candidates[:i])
+            with trial:
+                plans = self._plans_with_or_without_load(req, **plan_args)
+            if plans is not None:
+                return i, plans
+        return None
 
     def _plans_with_or_without_load(self, req: Req, **plan_args) -> Optional[tuple]:
         """Admission's plan for ``req`` and the recompute `add_one_req` falls

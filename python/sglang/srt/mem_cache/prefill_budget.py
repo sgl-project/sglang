@@ -105,6 +105,17 @@ class RunningRelease(msgspec.Struct, frozen=True):
     state_slots: int = 0
     request_rows: int = 0
 
+    def __add__(self, other: "RunningRelease") -> "RunningRelease":
+        window_tokens = dict(self.window_tokens)
+        for name, tokens in other.window_tokens.items():
+            window_tokens[name] = window_tokens.get(name, 0) + tokens
+        return RunningRelease(
+            tokens=self.tokens + other.tokens,
+            window_tokens=window_tokens,
+            state_slots=self.state_slots + other.state_slots,
+            request_rows=self.request_rows + other.request_rows,
+        )
+
 
 class DecodingRequest(NamedTuple):
     # Tokens it still decodes, exactly. One at or below zero (done, or not

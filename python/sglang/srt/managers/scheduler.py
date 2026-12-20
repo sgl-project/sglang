@@ -4609,7 +4609,7 @@ class Scheduler(
         start a prefetch that takes device memory, and what the victims gave
         back is promised to that batch."""
         for req in adder.preempt_list:
-            self._add_request_to_queue(req)
+            self._add_request_to_queue(req, is_retracted=True)
         # 503: nothing resumes the request (no KV backup, no recompute).
         if adder.preempt_aborted and self.metrics_reporter.enable_metrics:
             self.metrics_reporter.metrics_collector.increment_retraction_aborts(

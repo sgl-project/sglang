@@ -1065,6 +1065,37 @@ class TestPrefillAdder(CustomTestCase):
         self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
         self.assertEqual(adder.preempt_list, [running[0]])
 
+    def test_ignore_eos_search_ruled_out_when_releasing_all_does_not_fit(self):
+        """A request that no release makes room for costs one check, however
+        many ignore-EOS victims run: the capacity checks without the decode
+        projection already fail with every victim released, so no smaller set
+        is tried."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        running = [
+            self.create_mock_req(f"low{i}", priority=0, max_new_tokens=16)
+            for i in range(32)
+        ]
+        for r in running:
+            r.origin_input_ids = list(range(4))
+            r.sampling_params.ignore_eos = True
+        self.mock_tree_cache.disable = True
+        adder, running_batch = self._shared_preemption_adder(
+            running, total_bytes=16384, windows=False
+        )
+        adder.rem_chunk_tokens = None
+        new_req = self.create_shared_req("huge")
+        new_req.priority = 5
+        new_req.sampling_params.ignore_eos = True
+        new_req.origin_input_ids = list(range(12))
+        new_req.full_untruncated_fill_ids = list(range(100_000))
+        plan_admission = adder._plan_admission
+        adder._plan_admission = MagicMock(side_effect=plan_admission)
+
+        self.assertFalse(adder.preempt_to_schedule(new_req, running_batch.retirer))
+
+        self.assertEqual(adder._plan_admission.call_count, 1)
+        running_batch.retirer.retract.assert_not_called()
+
     def test_preemption_stops_at_the_prefill_request_limit(self):
         """A batch at its request limit admits no one more, so no running
         request is evicted for the next candidate."""
@@ -1465,6 +1496,32 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(list(s.waiting_queue), [victim])
         ((pages, slot),) = prefetched
         self.assertTrue(pages is None or slot is None)
+
+    def test_a_requeued_victim_starts_its_storage_retries_over(self):
+        """A preempted request requeues like a retracted one: the HiCache retry
+        budget and staged plan of its first admission are not carried over, or
+        a victim that spent the budget skips the retry its new match needs."""
+        victim = Req("victim", "", array("q", range(4)), SamplingParams())
+        victim.storage_prefetch_retry_attempts = 3
+        victim.storage_prefetch_last_match_len = 128
+        victim.staged_prefetch_plan = object()
+        s = Scheduler.__new__(Scheduler)
+        empty_request_lists(s)
+        s._flush_linker_ingress_batch = MagicMock()
+        s._uses_pp_linker_boundary = lambda: False
+        s.invariant_checker = MagicMock()
+        s._set_or_validate_priority = lambda queued: True
+        s._abort_on_queued_limit = lambda queued: False
+        s._prefetch_kvcache = MagicMock()
+        s.processed_tokens_counter = 0
+        s.metrics_reporter = SimpleNamespace(enable_metrics=False)
+
+        s.requeue_preempted(SimpleNamespace(preempt_list=[victim], preempt_aborted=[]))
+
+        self.assertEqual(victim.storage_prefetch_retry_attempts, 0)
+        self.assertIsNone(victim.storage_prefetch_last_match_len)
+        self.assertIsNone(victim.staged_prefetch_plan)
+        self.assertEqual(list(s.waiting_queue), [victim])
 
     def test_preemption_releases_the_rows_the_batch_is_short_of(self):
         """With the batch full, releasing one request for memory is not enough
