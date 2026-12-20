@@ -513,6 +513,9 @@ class Req(ReqDllmMixin):
         self.finished_reason: Optional[BaseFinishReason] = None
         # finished position (in output_ids), used when checking stop conditions with speculative decoding
         self.finished_len = None
+        # The last (tail ids, text) `tail_str` decoded; the finish check and the
+        # output streamer's stop-prefix check decode the same tail in one step.
+        self._stop_tail_cache: Optional[Tuple[List[int], str]] = None
         # With ignore_eos: the finished_len its first stop token would have set. Reported, never trimmed.
         self.ignored_stop_token_len: Optional[int] = None
         # Whether this request has finished output
@@ -1295,7 +1298,13 @@ class Req(ReqDllmMixin):
             return ""
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+        tail_ids = self.output_ids[-tail_len:]
+        cached = self._stop_tail_cache
+        if cached is not None and cached[0] == tail_ids:
+            return cached[1]
+        tail_str = self.tokenizer.decode(tail_ids)
+        self._stop_tail_cache = (tail_ids, tail_str)
+        return tail_str
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
