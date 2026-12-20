@@ -44,7 +44,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
         or platform.is_hip
     ):
         raise ValueError(
-            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
+            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 / MXFP4 experts) "
             "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
@@ -90,7 +90,12 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    sm90_mxfp4 = (
+        get_platform().is_sm90
+        and model_config.is_fp4_experts
+        and not envs.SGLANG_DSV4_FP4_DEQUANT.get()
+    )
+    if sm90_mxfp4 or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -99,6 +104,7 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
             server_args,
             model_arch,
             has_state_cache=mambaish_config(model_config) is not None,
+            sm90_mxfp4=sm90_mxfp4,
         )
 
 
@@ -406,6 +412,7 @@ def validate_mega_moe_token_budget(
     model_label: str,
     *,
     has_state_cache: bool,
+    sm90_mxfp4: bool = False,
 ) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -419,8 +426,12 @@ def validate_mega_moe_token_budget(
     if cfg.disaggregation_mode != "prefill" and not _decode_bypasses_mega_moe(
         cfg, model_label
     ):
+        # DeepseekV4ForCausalLM can fall back to non-mega MoE on eager decode
+        # unless its experts are repacked (e.g. SM90 MXFP4); every other
+        # no-fallback model runs eager decode through MegaMoE too.
+        eager_no_fallback = sm90_mxfp4 or model_label != "DeepseekV4ForCausalLM"
         request_cap = cfg.max_running_requests
-        if request_cap is None:
+        if eager_no_fallback and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         request_cap = _effective_request_cap(
             cfg, request_cap, has_state_cache=has_state_cache
@@ -431,8 +442,9 @@ def validate_mega_moe_token_budget(
             effective_request_cap=request_cap,
             tokens_per_request=tokens_per_request,
         )
-        eager_requests = _requests_per_rank(cfg, request_cap)
-        decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
+        if eager_no_fallback and request_cap is not None:
+            eager_requests = _requests_per_rank(cfg, request_cap)
+            decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
         if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(
                 cfg, decode_tokens, tokens_per_request=tokens_per_request
