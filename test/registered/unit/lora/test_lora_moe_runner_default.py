@@ -157,6 +157,39 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                             lora_paths=[down, gate],
                         )
 
+    def test_wildcard_uses_preloaded_expert_weights(self):
+        """A shared-only wildcard also matches the synthetic packed down projection.
+        Selecting a routed runner for that adapter would reject DeepEP at startup.
+        """
+        import torch
+        from safetensors.torch import save_file
+
+        config = PretrainedConfig(
+            num_hidden_layers=2, n_routed_experts=8, n_shared_experts=1
+        )
+        pattern = r".*\.mlp\.([^.]+\.down_proj|shared_experts\.(gate|up)_proj)"
+        prefix = "base_model.model.model.layers.1.mlp."
+        with tempfile.TemporaryDirectory() as directory:
+            for parent, runner in (
+                ("shared_experts", None),
+                ("experts", "lora_marlin"),
+            ):
+                with self.subTest(parent=parent):
+                    adapter = _adapter(directory, parent, pattern)
+                    down_shape = (8, 2, 4) if parent == "experts" else (2, 4)
+                    gate_key = f"{prefix}shared_experts.gate_proj.lora_A.weight"
+                    down_key = f"{prefix}{parent}.down_proj.lora_A.weight"
+                    save_file(
+                        {gate_key: torch.ones(2, 4), down_key: torch.ones(down_shape)},
+                        str(Path(adapter) / "adapter_model.safetensors"),
+                    )
+                    self.assert_runner(
+                        runner,
+                        quantization="fp8",
+                        hf_text_config=config,
+                        lora_paths=[adapter],
+                    )
+
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(
             num_hidden_layers=2, num_experts=8, moe_layer_freq=None

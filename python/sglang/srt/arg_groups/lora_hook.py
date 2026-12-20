@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -252,7 +253,33 @@ def _expert_module_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _matching_expert_names(pattern: str, model_config: Any) -> Iterator[str]:
+def _preload_may_have_routed_weights(path: str) -> bool:
+    """Inspect PEFT headers only. Keep config-based routing if unavailable."""
+    from huggingface_hub import parse_safetensors_file_metadata, try_to_load_from_cache
+
+    from sglang.srt.model_loader.weight_utils import inspect_safetensors_tensor_names
+
+    filename = "adapter_model.safetensors"
+    if os.path.isdir(path):
+        keys = inspect_safetensors_tensor_names(path, local_files_only=True)
+    else:
+        try:
+            cached = try_to_load_from_cache(path, filename)
+            if isinstance(cached, str):
+                keys = inspect_safetensors_tensor_names(
+                    os.path.dirname(cached), local_files_only=True
+                )
+            else:
+                keys = parse_safetensors_file_metadata(path, filename).tensors
+        except Exception:
+            logger.debug(
+                "Unable to inspect LoRA tensor names for %s", path, exc_info=True
+            )
+            return True
+    return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
+
+
+def _matching_expert_names(pattern: str, model_config: Any, path: str) -> Iterator[str]:
     regex = re.compile(pattern)
     # Multimodal wrappers nest the text model under `language_model.`.
     prefixes = (
@@ -260,9 +287,18 @@ def _matching_expert_names(pattern: str, model_config: Any) -> Iterator[str]:
         if model_config.hf_config is model_config.hf_text_config
         else ("", "language_model.")
     )
+    routed = None
     for name in _expert_module_names(model_config):
-        if any(regex.fullmatch(prefix + name) for prefix in prefixes):
-            yield name
+        if not any(regex.fullmatch(prefix + name) for prefix in prefixes):
+            continue
+        # A wildcard can match a synthetic experts.down_proj even when
+        # the checkpoint contains only shared experts.
+        if ".experts." in name:
+            if routed is None:
+                routed = _preload_may_have_routed_weights(path)
+            if not routed:
+                continue
+        yield name
 
 
 def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
@@ -277,7 +313,7 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
             if is_regex:
                 if target in ("all", "all-linear"):
                     return True
-                target = _matching_expert_names(target, model_config)
+                target = _matching_expert_names(target, model_config, path)
             for name in target:
                 parts = name.rsplit(".", 2)
                 parent = parts[-2] if len(parts) > 1 else ""
