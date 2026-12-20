@@ -30,7 +30,14 @@ def _sample(sampler, logits, info, positions, *, return_logprob=False):
 
 class TestMLUSampler(CustomTestCase):
     def test_seeded_sampler_uses_token_ids_in_mixed_batches(self):
-        row = torch.tensor([[0.2, -1, 0.1, 0.5, -0.3, 0, 0.4, 0.3]], device="mlu")
+        distinct = torch.tensor([[0.2, -1, 0.1, 0.5, -0.3, 0, 0.4, 0.3]], device="mlu")
+        all_ids = range(distinct.shape[1])
+        # Token 7 ties with the last token at the top-2 cutoff. It must stay
+        # in the mask and win the seeded draw regardless of the other request.
+        tied = torch.full((1, 151936), -torch.inf, device="mlu")
+        tied[0, 3] = 0.5
+        tied[0, [7, -1]] = 0.3
+        tied_support = [3, 7, tied.shape[1] - 1]
         with (
             get_context().override_server_args(
                 device="mlu",
@@ -41,11 +48,14 @@ class TestMLUSampler(CustomTestCase):
             patch("sglang.srt.layers.sampler.get_parallel"),
         ):
             sampler = Sampler()
-            for ks, ps, peer_support in (
-                ([TOP_K_ALL], [1.0], []),
-                ([TOP_K_ALL, 2], [1.0, 1.0], [3, 6]),
-                ([4, 2], [0.9, 1.0], [3, 6]),
-                ([TOP_K_ALL, TOP_K_ALL], [1.0, 0.5], [3, 6, 7]),
+            for row, ks, ps, supports in (
+                (distinct, [TOP_K_ALL], [1.0], [all_ids]),
+                (distinct, [TOP_K_ALL, 2], [1.0, 1.0], [all_ids, [3, 6]]),
+                (distinct, [4, 2], [0.9, 1.0], [[3, 6, 7, 0], [3, 6]]),
+                (distinct, [TOP_K_ALL, TOP_K_ALL], [1.0, 0.5], [all_ids, [3, 6, 7]]),
+                (tied, [2], [1.0], [[3, 7]]),
+                (tied, [2, 3], [1.0, 1.0], [[3, 7], tied_support]),
+                (tied, [2, TOP_K_ALL], [1.0, 1.0], [[3, 7], tied_support]),
             ):
                 bs = len(ks)
                 seeds = torch.full((bs,), 42, dtype=torch.int64, device="mlu")
@@ -72,7 +82,7 @@ class TestMLUSampler(CustomTestCase):
                             len(mask_rows), device="mlu"
                         )
                     ids, out = _sample(sampler, row.repeat(bs, 1), info, positions)
-                    self.assertEqual(ids[0].item(), 7)
+                    self.assertEqual(ids[0].item(), 7, f"top_ks={ks}")
                     if not mask_rows:
                         self.assertIsNone(out.sampling_mask_output)
                         ids_without_mask = ids
@@ -82,10 +92,7 @@ class TestMLUSampler(CustomTestCase):
                     self.assertEqual(len(mask.lengths), len(mask_rows))
                     for i, batch_row in enumerate(mask_rows):
                         kept = mask.token_ids[i, : mask.lengths[i].item()].long()
-                        support = [3, 6, 7, 0] if ks[0] == 4 else range(row.shape[1])
-                        self.assertCountEqual(
-                            kept.tolist(), support if batch_row == 0 else peer_support
-                        )
+                        self.assertCountEqual(kept.tolist(), supports[batch_row])
                         logprobs = row[0, kept].log_softmax(0)
                         torch.testing.assert_close(
                             mask.support_logprobs[i, : len(kept)], logprobs
