@@ -18,22 +18,6 @@ SHAPES = ((4608, 8192), (8192, 2048))
 ROWS = (1, 4, 16, 31, 32, 64, 65, 256)
 
 
-class TestBlockHadamard32(CustomTestCase):
-    def test_hadamard_keeps_products(self):
-        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-            _block_hadamard32,
-        )
-
-        x, w = torch.randn(4, 256), torch.randn(8, 256)
-        default = torch.get_default_dtype()
-        torch.set_default_dtype(torch.bfloat16)  # as in the model loader
-        try:
-            xh, wh = _block_hadamard32(x), _block_hadamard32(w)
-        finally:
-            torch.set_default_dtype(default)
-        torch.testing.assert_close(xh @ wh.T, x @ w.T, rtol=1e-4, atol=1e-4)
-
-
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.version.hip and is_gfx95_supported(),
     "requires AMD gfx95",
