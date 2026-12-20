@@ -93,10 +93,10 @@ class TestFlux3ImageVAE(unittest.TestCase):
         self.assertFalse(vae.decoder.mid.attn_1.fast_path_gate.enabled)
 
     def test_group_norm_silu_fusion_is_off_at_exact(self):
-        """The fused GroupNorm+SiLU kernel is not bit-identical to the eager
-        chain, so encode and decode launch it only while the VAE's fast-path
-        gate is on; with the gate off (quality="exact") they run the eager
-        chain."""
+        """The fused GroupNorm+SiLU kernel and the folded upsample are not
+        bit-identical to the eager chain, so encode and decode launch them only
+        while the VAE's fast-path gate is on; with the gate off
+        (quality="exact") they run the eager chain."""
         device = "cuda" if torch.cuda.is_available() else "cpu"
         torch.manual_seed(0)
         vae = AutoEncoder(
@@ -109,6 +109,10 @@ class TestFlux3ImageVAE(unittest.TestCase):
 
         def eager(x, norm, act):
             return act(norm(x))
+
+        def eager_upsample(module, x):
+            x = torch.nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
+            return module.conv(x)
 
         with torch.inference_mode():
             with mock.patch.object(
@@ -127,9 +131,64 @@ class TestFlux3ImageVAE(unittest.TestCase):
                 mock.patch.object(
                     flux3_image_vae, "apply_group_norm_silu", side_effect=eager
                 ),
+                mock.patch.object(flux3_image_vae.Upsample, "forward", eager_upsample),
             ):
                 reference = vae.decode(vae.encode(image))
         self.assertTrue(torch.equal(exact, reference))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_upsample_fold_fast_path_is_gated_and_follows_weights(self):
+        torch.manual_seed(0)
+        vae = (
+            AutoEncoder(
+                AutoEncoderParams(
+                    resolution=32, ch=32, ch_mult=[1, 2], num_res_blocks=1, z_channels=4
+                )
+            )
+            .to("cuda", torch.bfloat16)
+            .eval()
+        )
+        upsample = next(m for m in vae.decoder.modules() if isinstance(m, Upsample))
+        self.assertIsNotNone(upsample.fast_path_gate)
+        x = torch.randn(
+            1, upsample.conv.in_channels, 8, 8, device="cuda", dtype=torch.bfloat16
+        )
+
+        with torch.inference_mode():
+            exact = upsample(x)
+            self.assertIsNone(upsample._sgl_folded)
+            with use_vae_fast_path(vae, True):
+                fast = upsample(x)
+                self.assertIsNotNone(upsample._sgl_folded)
+                rel = (
+                    fast.float() - exact.float()
+                ).abs().max() / exact.float().abs().max()
+                self.assertLess(float(rel), 2e-2)
+
+                # The folded kernel must follow in-place weight updates.
+                with torch.no_grad():
+                    upsample.conv.weight.add_(0.05)
+                with use_vae_fast_path(vae, False):
+                    updated_exact = upsample(x)
+                updated_fast = upsample(x)
+                rel = (
+                    updated_fast.float() - updated_exact.float()
+                ).abs().max() / updated_exact.float().abs().max()
+                self.assertLess(float(rel), 2e-2)
+                self.assertFalse(torch.equal(updated_fast, fast))
+
+                # A hook on the original conv forces the eager module path.
+                with use_vae_fast_path(vae, False):
+                    hooked_exact = upsample(x)
+                called = []
+                handle = upsample.conv.register_forward_hook(
+                    lambda module, args, output: called.append(1)
+                )
+                try:
+                    self.assertTrue(torch.equal(upsample(x), hooked_exact))
+                finally:
+                    handle.remove()
+                self.assertEqual(len(called), 1)
 
     def test_height_sharded_decode_is_opt_in(self):
         """A decode-parallel group alone keeps the serial decoder (vae_sp false)."""

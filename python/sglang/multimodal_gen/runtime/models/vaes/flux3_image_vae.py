@@ -8,7 +8,9 @@ to packed latents ``(B, 4*z_channels, H/16, W/16)``, ``decode`` inverts it.
 
 Every ``GroupNorm -> swish`` chain can run SGLang's fused GroupNorm+SiLU kernel
 (:func:`apply_group_norm_silu`): bit-close, not bit-exact, to the eager chain,
-since the kernel reduces in fp32. It therefore runs only while the VAE's
+since the kernel reduces in fp32. Each ``Upsample`` can also fold its
+nearest-2x interpolate and 3x3 conv into one ``ConvTranspose2d(k4, s2, p1)``,
+which differs at rounding level. Both run only while the VAE's
 :class:`VaeFastPathGate` is enabled, which the stage does for every quality
 tier but ``exact``. The added ``nn.SiLU`` modules carry no parameters, so the
 checkpoint still loads 1:1.
@@ -38,6 +40,9 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     split_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import has_decode_parallel_world
+from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
+    fold_upsample2x_conv2d_weight,
+)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
@@ -185,8 +190,42 @@ class Upsample(nn.Module):
         self.conv = nn.Conv2d(
             in_channels, in_channels, kernel_size=3, stride=1, padding=1
         )
+        self.fast_path_gate: VaeFastPathGate | None = None
+        self._sgl_folded: tuple[tuple, Tensor] | None = None
+
+    def _folded_weight(self) -> Tensor:
+        conv = self.conv
+        weight = conv.weight
+        key = (
+            weight.data_ptr(),
+            weight._version,
+            weight.dtype,
+            weight.device,
+            weight.stride(),
+        )
+        if self._sgl_folded is None or self._sgl_folded[0] != key:
+            self._sgl_folded = (key, fold_upsample2x_conv2d_weight(conv))
+        return self._sgl_folded[1]
 
     def forward(self, x: Tensor):
+        if (
+            self.fast_path_gate is not None
+            and self.fast_path_gate.enabled
+            and type(self.conv) is nn.Conv2d
+            and "forward" not in vars(self.conv)
+            and not self.conv._forward_hooks
+            and not self.conv._forward_pre_hooks
+            and self.conv.weight.dtype == x.dtype
+            and x.is_cuda
+            and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled("cuda")
+            and not torch.compiler.is_compiling()
+        ):
+            # nearest-2x + Conv2d(3x3, p1) == ConvTranspose2d(k4, s2, p1).
+            return nn.functional.conv_transpose2d(
+                x, self._folded_weight(), self.conv.bias, stride=2, padding=1
+            )
         x = nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
         x = self.conv(x)
         return x
@@ -390,7 +429,7 @@ class AutoEncoder(nn.Module):
         )
         gate = VaeFastPathGate()
         for module in self.modules():
-            if isinstance(module, (AttnBlock, ResnetBlock, Encoder, Decoder)):
+            if isinstance(module, (AttnBlock, ResnetBlock, Encoder, Decoder, Upsample)):
                 module.fast_path_gate = gate
         register_vae_fast_path_gate(self, gate)
 
