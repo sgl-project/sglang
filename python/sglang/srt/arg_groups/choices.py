@@ -99,6 +99,7 @@ ATTENTION_BACKEND_CHOICES = [
     "fa3",
     "fa4",
     "flashinfer",
+    "cudnn",
     "llada2_cfg_flashinfer",
     "flashmla",
     "trtllm_mla",

@@ -244,6 +244,28 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
 
+    if "cudnn" in (prefill_backend, decode_backend):
+        platform = get_platform()
+        if not platform.is_cuda:
+            raise ValueError(
+                "The cudnn attention backend requires an NVIDIA CUDA GPU (SM80+)."
+            )
+        sm = platform.device_sm
+        if sm and sm < 80:
+            raise ValueError(
+                "The cudnn attention backend requires an NVIDIA GPU with compute "
+                f"capability SM80 or later, got SM{sm}."
+            )
+        if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+            raise ValueError(
+                "The cudnn attention backend only supports float16 or bfloat16 "
+                f"KV cache, got --kv-cache-dtype={cfg.kv_cache_dtype!r}."
+            )
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "The cudnn attention backend does not support speculative decoding yet."
+            )
+
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
     run_post_process_pass(server_args, _fa4_page_constraint)

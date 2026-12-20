@@ -1576,6 +1576,12 @@ def _mla_backend_page_constraints(view: Any) -> dict:
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
+    if "cudnn" in attention_backends_of(view):
+        if page_size not in [16, 32, 64, 128]:
+            logger.warning(
+                f"cuDNN attention only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
+            )
+            page_size = 64
     if page_size != view.page_size:
         return {"page_size": page_size}
     return {}
@@ -1714,11 +1720,11 @@ def _hybrid_swa_memory_backend_disable(view: Any) -> dict:
     # aiter: with the SWA pool it serves these models through unified_attention,
     # which loses a passkey 32K tokens back on Gemma 3 that triton retrieves;
     # drop it here once unified_attention retrieves it too.
-    # wave, flex_attention: they never translate full-pool slots into SWA ones.
+    # wave, flex_attention, cudnn: they never translate full-pool slots into SWA ones.
     backends = [
         backend
         for backend in attention_backends_of(view)
-        if backend in ("aiter", "wave", "flex_attention")
+        if backend in ("aiter", "wave", "flex_attention", "cudnn")
     ]
     if not backends:
         return {}

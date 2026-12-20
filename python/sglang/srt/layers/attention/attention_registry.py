@@ -422,6 +422,21 @@ def create_trtllm_mha_backend(runner):
     return TRTLLMHAAttnBackend(runner)
 
 
+@register_attention_backend("cudnn")
+def create_cudnn_backend(runner):
+    if runner.use_mla_backend:
+        raise ValueError("cudnn backend can only be used with non-MLA models.")
+    if runner.model_config.is_encoder_decoder:
+        raise ValueError(
+            "Cross attention is not supported in the cudnn attention backend."
+        )
+    if get_spec().speculative_algorithm is not None:
+        raise ValueError("cudnn backend does not support speculative decoding yet.")
+    from sglang.srt.layers.attention.cudnn_backend import CudnnAttnBackend
+
+    return CudnnAttnBackend(runner, init_new_workspace=runner.init_new_workspace)
+
+
 @register_attention_backend("hpc_ops")
 def create_hpc_ops_backend(runner):
     if runner.use_mla_backend:
