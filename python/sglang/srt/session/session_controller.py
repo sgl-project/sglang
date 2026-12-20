@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
+import numpy as np
 import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -32,13 +33,9 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import (
-    is_evictable_model_specific_entry,
-    stamp_mm_item_accounting,
-    tensor_like_nbytes,
-)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    CudaIpcTensorTransportProxy,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -50,126 +47,37 @@ logger = logging.getLogger(__name__)
 # Finished turns a streaming session can still be forked from; arbitrary.
 MAX_FORKABLE_TURNS = 1024
 
-# Per-streaming-session cap on retained multimodal feature bytes after turns
-# commit into session-owned KV. Keeps recent turns forkable while bounding host
-# and pinned memory on long-running streams.
-MAX_STREAMING_SESSION_MM_FEATURE_BYTES = 32 * 1024 * 1024
+# Most recent committed media items kept per streaming session so short
+# interactive sessions remain forkable while long streams stay bounded.
+MAX_RETAINED_STREAMING_SESSION_MM_ITEMS = 4
+
+_EVICTABLE_MODEL_SPECIFIC_KEYS = frozenset(
+    (
+        "patch_pixel_values",
+        "images_crop",
+        "pre_chunked_input_ids",
+        "pixel_values",
+        "pixel_values_videos",
+        "audio_features",
+        "input_features",
+    )
+)
+_EVICTABLE_MODEL_SPECIFIC_MIN_BYTES = 64 * 1024
 
 
-_VIEW_COMPACTION_SLACK_BYTES = 64
+def _is_large_extra_value(value) -> bool:
+    return isinstance(value, CudaIpcTensorTransportProxy) or (
+        isinstance(value, (torch.Tensor, np.ndarray))
+        and int(value.nbytes) >= _EVICTABLE_MODEL_SPECIFIC_MIN_BYTES
+    )
 
 
-def _compact_oversized_mm_views(
-    mm_items,
-    start_idx: int,
-    *,
-    committed_prefix_len: int,
-    only_from_idx: int,
-) -> None:
-    # fast path: skip historical storage scan when no newly eligible item has
-    # a CPU tensor whose backing storage exceeds its own logical size
-    has_candidate = False
-    for idx in range(max(start_idx, only_from_idx), len(mm_items)):
-        item = mm_items[idx]
-        if item.session_mm_released:
-            continue
-        feat = item.feature
-        if (
-            isinstance(feat, torch.Tensor)
-            and feat.is_cpu
-            and feat.untyped_storage().nbytes() - feat.nbytes
-            > _VIEW_COMPACTION_SLACK_BYTES
-        ):
-            has_candidate = True
-            break
-        emb = item.precomputed_embeddings
-        if (
-            isinstance(emb, torch.Tensor)
-            and emb.is_cpu
-            and emb.untyped_storage().nbytes() - emb.nbytes
-            > _VIEW_COMPACTION_SLACK_BYTES
-        ):
-            has_candidate = True
-            break
-    if not has_candidate:
-        return
-
-    # sum logical bytes of every live CPU tensor per underlying storage so we
-    # only detach narrow views that pin bytes belonging to evicted siblings or
-    # other requests (e.g. packed host offloads)
-    storage_live_nbytes: dict = {}
-    feature_candidates = []
-    embedding_candidates = []
-    for idx in range(start_idx, len(mm_items)):
-        item = mm_items[idx]
-        if item.session_mm_released:
-            continue
-        is_eligible = (
-            idx >= only_from_idx
-            and bool(item.offsets)
-            and max(stop for _, stop in item.offsets) < committed_prefix_len
-        )
-        feat = item.feature
-        if isinstance(feat, torch.Tensor) and feat.is_cpu:
-            key = (feat.device, feat.untyped_storage().data_ptr())
-            storage_live_nbytes[key] = storage_live_nbytes.get(key, 0) + feat.nbytes
-            if (
-                is_eligible
-                and feat.untyped_storage().nbytes() - feat.nbytes
-                > _VIEW_COMPACTION_SLACK_BYTES
-            ):
-                feature_candidates.append((item, feat, key))
-        emb = item.precomputed_embeddings
-        if isinstance(emb, torch.Tensor) and emb.is_cpu:
-            key = (emb.device, emb.untyped_storage().data_ptr())
-            storage_live_nbytes[key] = storage_live_nbytes.get(key, 0) + emb.nbytes
-            if (
-                is_eligible
-                and emb.untyped_storage().nbytes() - emb.nbytes
-                > _VIEW_COMPACTION_SLACK_BYTES
-            ):
-                embedding_candidates.append((item, emb, key))
-
-    for item, feat, key in feature_candidates:
-        if (
-            feat.untyped_storage().nbytes() - storage_live_nbytes[key]
-            <= _VIEW_COMPACTION_SLACK_BYTES
-        ):
-            continue
-        copy_event = item.model_specific_data.pop(CUDA_IPC_FEATURE_COPY_EVENT_KEY, None)
-        if copy_event is not None and not copy_event.query():
-            copy_event.synchronize()
-        item.feature = feat.clone()
-
-    for item, emb, key in embedding_candidates:
-        if (
-            emb.untyped_storage().nbytes() - storage_live_nbytes[key]
-            <= _VIEW_COMPACTION_SLACK_BYTES
-        ):
-            continue
-        item.precomputed_embeddings = emb.clone()
-
-
-def _ensure_mm_items_accounted(mm_items, start_idx: int) -> None:
-    unaccounted = [
-        mm_items[idx]
-        for idx in range(start_idx, len(mm_items))
-        if not mm_items[idx].session_mm_released
-        and mm_items[idx].session_mm_accounted_bytes is None
-    ]
-    if unaccounted:
-        stamp_mm_item_accounting(unaccounted)
-
-
-def _mm_items_retained_bytes(mm_items, start_idx: int) -> int:
-    _ensure_mm_items_accounted(mm_items, start_idx)
-    total = 0
-    for idx in range(start_idx, len(mm_items)):
-        item = mm_items[idx]
-        if item.session_mm_released:
-            continue
-        total += int(item.session_mm_accounted_bytes)
-    return total
+def _is_evictable_extra_payload(key: str, value) -> bool:
+    if key in _EVICTABLE_MODEL_SPECIFIC_KEYS or _is_large_extra_value(value):
+        return True
+    return isinstance(value, (list, tuple)) and any(
+        _is_large_extra_value(v) for v in value
+    )
 
 
 def _release_mm_item_payload(item) -> None:
@@ -177,7 +85,6 @@ def _release_mm_item_payload(item) -> None:
     # namespace hashing and radix keys remain valid on later turns
     if item.identity is None or item.pad_value is None:
         item.set_pad_value()
-    # wait for any async D2H offload into pinned host memory before freeing
     copy_event = item.model_specific_data.pop(CUDA_IPC_FEATURE_COPY_EVENT_KEY, None)
     if copy_event is not None and not copy_event.query():
         copy_event.synchronize()
@@ -187,11 +94,10 @@ def _release_mm_item_payload(item) -> None:
     for key in [
         k
         for k, v in item.model_specific_data.items()
-        if is_evictable_model_specific_entry(k, v)
+        if _is_evictable_extra_payload(k, v)
     ]:
         item.model_specific_data.pop(key, None)
     item.session_mm_released = True
-    item.session_mm_accounted_bytes = 0
 
 
 class Session:
@@ -202,7 +108,7 @@ class Session:
         streaming: bool = False,
         timeout: Optional[float] = None,
         share_history_supported: bool = False,
-        max_retained_mm_feature_bytes: int = MAX_STREAMING_SESSION_MM_FEATURE_BYTES,
+        max_retained_mm_items: int = MAX_RETAINED_STREAMING_SESSION_MM_ITEMS,
         tree_cache: Optional[BasePrefixCache] = None,
         mm_eviction_supported: bool = True,
     ):
@@ -211,7 +117,7 @@ class Session:
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
-        self.max_retained_mm_feature_bytes = max_retained_mm_feature_bytes
+        self.max_retained_mm_items = max_retained_mm_items
         self._tree_cache = tree_cache
         self.mm_eviction_supported = mm_eviction_supported
         self.last_active_time: float = time.monotonic()
@@ -233,9 +139,6 @@ class Session:
         # feature payload was evicted, plus FIFO scan cursor for O(retained) work
         self._released_mm_before_pos: int = 0
         self._next_unreleased_mm_idx: int = 0
-        self._last_checked_mm_len: int = 0
-        self._last_checked_mm_cap: int = max_retained_mm_feature_bytes
-        self._has_uncommitted_mm_items: bool = False
         self._slot_dropped_after_mm_release: bool = False
 
     def is_timed_out(self) -> bool:
@@ -788,12 +691,12 @@ class Session:
         return reusable is not None and reusable < self._released_mm_before_pos
 
     def release_committed_mm_features(self, committed_prefix_len: int) -> int:
-        """Evict committed historical media payloads above this session's byte cap.
+        """Evict committed historical media payloads beyond this session's window.
 
         Only items strictly before ``committed_prefix_len`` (guaranteed to stay
-        in session-owned KV on the next turn) are eligible. Surviving narrow
-        CPU views that pin evicted siblings or cross-request packed buffers are
-        detached into exact-sized copies so retained memory matches the cap.
+        in session-owned KV on the next turn) are eligible. Because eviction
+        depends only on item count and token offsets, every TP rank and PP stage
+        computes the exact same release boundary.
         """
         if (
             not self.streaming
@@ -813,70 +716,29 @@ class Session:
             return 0
 
         mm_items = mm_inputs.mm_items
-        if (
-            len(mm_items) == self._last_checked_mm_len
-            and self.max_retained_mm_feature_bytes == self._last_checked_mm_cap
-            and not self._has_uncommitted_mm_items
-        ):
+        evict_end = len(mm_items) - self.max_retained_mm_items
+        if self._next_unreleased_mm_idx >= evict_end:
             return 0
 
-        prev_checked_mm_len = self._last_checked_mm_len
-        prev_has_uncommitted = self._has_uncommitted_mm_items
         released = 0
+        for idx in range(self._next_unreleased_mm_idx, evict_end):
+            item = mm_items[idx]
+            if item.session_mm_released or not item.offsets:
+                continue
+            item_end = max(stop for _, stop in item.offsets)
+            if item_end >= committed_prefix_len:
+                continue
+            _release_mm_item_payload(item)
+            self._released_mm_before_pos = max(
+                self._released_mm_before_pos, item_end + 1
+            )
+            released += 1
 
-        def _is_released(item) -> bool:
-            return item.session_mm_released
-
-        def _advance_cursor() -> None:
-            while self._next_unreleased_mm_idx < len(mm_items) and _is_released(
-                mm_items[self._next_unreleased_mm_idx]
-            ):
-                self._next_unreleased_mm_idx += 1
-
-        _advance_cursor()
-        live_bytes = _mm_items_retained_bytes(mm_items, self._next_unreleased_mm_idx)
-        if live_bytes > self.max_retained_mm_feature_bytes:
-            for idx in range(self._next_unreleased_mm_idx, len(mm_items)):
-                if live_bytes <= self.max_retained_mm_feature_bytes:
-                    break
-                item = mm_items[idx]
-                if _is_released(item) or not item.offsets:
-                    continue
-                item_end = max(stop for _, stop in item.offsets)
-                if item_end >= committed_prefix_len:
-                    continue
-                item_bytes = int(item.session_mm_accounted_bytes)
-                _release_mm_item_payload(item)
-                self._released_mm_before_pos = max(
-                    self._released_mm_before_pos, item_end + 1
-                )
-                live_bytes = max(0, live_bytes - item_bytes)
-                released += 1
-
-            _advance_cursor()
-
-        # detach surviving CPU narrow views that still pin an evicted sibling
-        # or cross-request packed offload; skip already-inspected items unless
-        # an eviction or newly committed prefix changed storage ownership
-        _compact_oversized_mm_views(
-            mm_items,
-            self._next_unreleased_mm_idx,
-            committed_prefix_len=committed_prefix_len,
-            only_from_idx=(
-                self._next_unreleased_mm_idx
-                if released > 0 or prev_has_uncommitted
-                else prev_checked_mm_len
-            ),
-        )
-
-        self._last_checked_mm_len = len(mm_items)
-        self._last_checked_mm_cap = self.max_retained_mm_feature_bytes
-        self._has_uncommitted_mm_items = any(
-            not _is_released(mm_items[idx])
-            and bool(mm_items[idx].offsets)
-            and max(stop for _, stop in mm_items[idx].offsets) >= committed_prefix_len
-            for idx in range(self._next_unreleased_mm_idx, len(mm_items))
-        )
+        while (
+            self._next_unreleased_mm_idx < len(mm_items)
+            and mm_items[self._next_unreleased_mm_idx].session_mm_released
+        ):
+            self._next_unreleased_mm_idx += 1
 
         if self._released_mm_before_pos > mm_inputs.released_mm_before_pos:
             mm_inputs.released_mm_before_pos = self._released_mm_before_pos
@@ -1027,38 +889,37 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
+    def adjust_mm_offsets(
+        prefix_len: int,
+        image_inputs,
+        padded_prompt: array,
+        *,
+        copy_items: bool = False,
+    ):
         # Padding runs in turn-local coordinates; shift to absolute positions after it.
         if image_inputs.image_offsets:
             image_inputs.image_offsets = [
                 x + prefix_len for x in image_inputs.image_offsets
             ]
-        # copy items before shifting so recv_req.mm_inputs keeps turn-local
-        # offsets when PP stage 0 relays recv_reqs to the next stage
-        adjusted_items = []
-        for mm_item in image_inputs.mm_items:
-            copied = copy.copy(mm_item)
-            copied.model_specific_data = dict(mm_item.model_specific_data)
+        # copy items when called from scheduler ingest so PP stage 0 keeps
+        # turn-local offsets on recv_req.mm_inputs when relaying to stage 1
+        items = image_inputs.mm_items
+        if copy_items:
+            copied_items = []
+            for mm_item in items:
+                copied = copy.copy(mm_item)
+                copied.model_specific_data = dict(mm_item.model_specific_data)
+                copied_items.append(copied)
+            items = image_inputs.mm_items = copied_items
+        for mm_item in items:
             if (
-                copied.is_video()
-                and "pre_chunked_input_ids" in copied.model_specific_data
+                mm_item.is_video()
+                and "pre_chunked_input_ids" in mm_item.model_specific_data
             ):
-                old_bytes = tensor_like_nbytes(
-                    copied.model_specific_data.get("pre_chunked_input_ids"), set()
-                )
                 # EVS indexes this snapshot with the absolute frame offsets below.
-                new_snapshot = padded_prompt[:]
-                copied.set("pre_chunked_input_ids", new_snapshot)
-                if copied.session_mm_accounted_bytes is not None:
-                    new_bytes = tensor_like_nbytes(new_snapshot, set())
-                    copied.session_mm_accounted_bytes = max(
-                        0,
-                        int(copied.session_mm_accounted_bytes) - old_bytes + new_bytes,
-                    )
-            if copied.offsets:
-                copied.offsets = [
+                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
+            if mm_item.offsets:
+                mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)
-                    for start, end in copied.offsets
+                    for start, end in mm_item.offsets
                 ]
-            adjusted_items.append(copied)
-        image_inputs.mm_items = adjusted_items

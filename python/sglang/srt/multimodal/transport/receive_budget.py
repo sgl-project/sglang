@@ -21,7 +21,6 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
-    stamp_mm_item_accounting,
 )
 from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
 from sglang.srt.mem_cache.pool_host.base import (
@@ -64,11 +63,6 @@ class ReceiveFeatureBudget:
         *,
         requires_mm_token_modalities: bool,
     ) -> MultimodalInputs:
-        # stamp arrival byte accounting before rank-local host staging so GPU
-        # and host-staged ranks assign identical packed-storage charges
-        stamp_mm_item_accounting(
-            [item for item in processor_output.mm_items if item.is_valid()]
-        )
         # The items from_processor_output reconstructs at receive time.
         items = [
             item

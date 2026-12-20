@@ -37,7 +37,6 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
-    mm_item_payload_nbytes,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.multimodal.cache.digest import structured_digest
@@ -1923,33 +1922,10 @@ def _strip_mm_features(req):
     if not any(item.hash is not None and item.feature is not None for item in items):
         return req
     # An unhashed item keeps its feature: the next stage hashes it to derive the pad value.
-    # Stamp arrival payload accounting in reverse order (matching
-    # stamp_mm_item_accounting) before stripping so every PP stage agrees on
-    # streaming-session eviction boundaries and fork admission.
-    seen_storages: set = set()
-    item_bytes = [0] * len(items)
-    for idx in range(len(items) - 1, -1, -1):
-        item = items[idx]
-        if item.session_mm_accounted_bytes is not None:
-            item_bytes[idx] = int(item.session_mm_accounted_bytes)
-        else:
-            item_bytes[idx] = mm_item_payload_nbytes(item, seen_storages)
-    stripped_items = []
-    for idx, item in enumerate(items):
-        if item.hash is None:
-            stripped_items.append(item)
-            continue
-        stripped_items.append(
-            msgspec.structs.replace(
-                item,
-                feature=None,
-                session_mm_accounted_bytes=(
-                    item.session_mm_accounted_bytes
-                    if item.session_mm_accounted_bytes is not None
-                    else item_bytes[idx]
-                ),
-            )
-        )
+    stripped_items = [
+        msgspec.structs.replace(item, feature=None) if item.hash is not None else item
+        for item in items
+    ]
     stripped_mm_inputs = msgspec.structs.replace(req.mm_inputs, mm_items=stripped_items)
     return msgspec.structs.replace(req, mm_inputs=stripped_mm_inputs)
 

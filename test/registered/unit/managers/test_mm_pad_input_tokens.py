@@ -50,15 +50,12 @@ class TestMultimodalTokensPadding(CustomTestCase):
             model_specific_data={"pre_chunked_input_ids": [0, 1, 2]},
         )
         prompt = array("q", [42, 43, 0, 1, 2])
-        turn = MultimodalInputs(mm_items=[item])
-        SessionController.adjust_mm_offsets(2, turn, prompt)
-        shifted = turn.mm_items[0]
-        self.assertEqual(shifted.offsets, [(3, 4)])
-        self.assertEqual(shifted.pre_chunked_input_ids, prompt)
-        self.assertIsNot(shifted.pre_chunked_input_ids, prompt)
-        # original item retains turn-local offsets and snapshot for PP relay
-        self.assertEqual(item.offsets, [(1, 2)])
-        self.assertEqual(item.pre_chunked_input_ids, [0, 1, 2])
+        SessionController.adjust_mm_offsets(
+            2, MultimodalInputs(mm_items=[item]), prompt
+        )
+        self.assertEqual(item.offsets, [(3, 4)])
+        self.assertEqual(item.pre_chunked_input_ids, prompt)
+        self.assertIsNot(item.pre_chunked_input_ids, prompt)
 
     def test_offset_branch_drops_images_after_the_cut(self):
         # The second item packs two images; the session rejects cuts inside one.

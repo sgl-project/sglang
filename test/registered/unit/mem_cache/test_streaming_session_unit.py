@@ -444,7 +444,7 @@ def test_streaming_session_releases_committed_mm_respecting_retract_and_page_flo
         capacity_of_str_len=0,
         session_id="session-mm",
         streaming=True,
-        max_retained_mm_feature_bytes=0,
+        max_retained_mm_items=0,
     )
     req = Req(
         rid="r0",
