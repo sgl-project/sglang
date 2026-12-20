@@ -275,3 +275,79 @@ def test_resize_output_falls_back_when_check_fails(monkeypatch):
 def test_resize_output_rejects_wrong_rank():
     with pytest.raises(ValueError, match="decoded"):
         minimax_h3_resize_image_output(torch.zeros(3, 8, 8), 4, 4)
+
+
+@pytest.mark.parametrize(
+    ("env_threads", "available_cpus", "expected_pool_threads"),
+    [
+        ("8", 1, None),
+        ("8", 2, 2),
+        ("8", 4, 4),
+        ("3", 8, 3),
+        ("1", 8, None),
+    ],
+)
+def test_pil_lanczos_resize_respects_available_cpu_quota(
+    monkeypatch, env_threads, available_cpus, expected_pool_threads
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS", env_threads)
+    monkeypatch.setattr(image_canvas, "_available_cpu_count", lambda: available_cpus)
+    pool_requests: list[int] = []
+    created_pools: list[ThreadPoolExecutor] = []
+
+    def spy_pool(threads: int) -> ThreadPoolExecutor:
+        pool_requests.append(threads)
+        pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="test-h3")
+        created_pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(image_canvas, "_resize_pool", spy_pool)
+    try:
+        array = _natural_like(256, 448)
+        got = image_canvas._pil_lanczos_resize(array, 224, 128)
+        np.testing.assert_array_equal(got, _pillow(array, 224, 128))
+        assert pool_requests == (
+            [] if expected_pool_threads is None else [expected_pool_threads]
+        )
+
+        # Non-integral vertical scale always takes the single Pillow call.
+        pool_requests.clear()
+        non_int = _natural_like(320, 512)
+        got_non_int = image_canvas._pil_lanczos_resize(non_int, 300, 200)
+        np.testing.assert_array_equal(got_non_int, _pillow(non_int, 300, 200))
+        assert pool_requests == []
+    finally:
+        for pool in created_pools:
+            pool.shutdown(wait=True)
+
+
+def test_pil_lanczos_resize_respects_cgroup_cpu_quota(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    process = pytest.importorskip("sglang.srt.utils.process")
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS", "8")
+    monkeypatch.setattr(
+        process.os, "sched_getaffinity", lambda _pid: set(range(64)), raising=False
+    )
+    monkeypatch.setattr(process, "_cgroup_cpu_quota", lambda: 2.0)
+
+    pool_requests: list[int] = []
+    created_pools: list[ThreadPoolExecutor] = []
+
+    def spy_pool(threads: int) -> ThreadPoolExecutor:
+        pool_requests.append(threads)
+        pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="test-h3")
+        created_pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(image_canvas, "_resize_pool", spy_pool)
+    try:
+        array = _natural_like(256, 448)
+        got = image_canvas._pil_lanczos_resize(array, 224, 128)
+        np.testing.assert_array_equal(got, _pillow(array, 224, 128))
+        assert pool_requests == [2]
+    finally:
+        for pool in created_pools:
+            pool.shutdown(wait=True)

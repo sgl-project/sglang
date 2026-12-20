@@ -66,6 +66,17 @@ def minimax_h3_image_generation_canvas(
     return _nearest_grid_multiple(width * scale), _nearest_grid_multiple(height * scale)
 
 
+def _available_cpu_count() -> int:
+    try:
+        from sglang.srt.utils import process
+    except ImportError:
+        try:
+            return len(os.sched_getaffinity(0))
+        except AttributeError:
+            return os.cpu_count() or 1
+    return process.available_cpu_count()
+
+
 @functools.lru_cache(maxsize=None)
 def _resize_pool(threads: int) -> ThreadPoolExecutor:
     return ThreadPoolExecutor(max_workers=threads, thread_name_prefix="h3-resize")
@@ -83,7 +94,10 @@ def _pil_lanczos_resize(array: np.ndarray, width: int, height: int) -> np.ndarra
     image = Image.fromarray(array)
     threads = max(
         1,
-        min(envs.SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS, os.cpu_count() or 1),
+        min(
+            envs.SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS,
+            _available_cpu_count(),
+        ),
     )
     if threads == 1 or height < 2 * threads or in_h % height != 0:
         return np.array(image.resize((width, height), Image.Resampling.LANCZOS))

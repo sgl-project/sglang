@@ -516,3 +516,40 @@ def test_video_output_preserves_pinned_encoder(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: "/system/ffmpeg")
     monkeypatch.setattr(x264.imageio_ffmpeg, "get_ffmpeg_exe", lambda: "/pinned/ffmpeg")
     assert x264.resolve_ffmpeg_exe() == "/pinned/ffmpeg"
+
+
+@pytest.mark.parametrize(
+    ("available_cpus", "expected_threads"),
+    [(1, 1), (2, 2), (3, 3), (4, 4), (32, 32), (128, 32)],
+)
+def test_png_thread_count_and_strips_respect_available_cpu_count(
+    monkeypatch, available_cpus, expected_threads
+):
+    monkeypatch.setattr(png_encoder, "_available_cpu_count", lambda: available_cpus)
+    monkeypatch.setattr(png_encoder, "_executor", None)
+
+    assert png_encoder._thread_count() == expected_threads
+    large_frame = np.empty((2048, 2048, 3), dtype=np.uint8)
+    expected_strips = min(
+        expected_threads, large_frame.nbytes // png_encoder._MIN_STRIP_BYTES
+    )
+    assert png_encoder.parallel_png_strip_count(large_frame) == expected_strips
+
+    executor = png_encoder.png_encoder_executor()
+    try:
+        assert executor._max_workers == expected_threads
+    finally:
+        executor.shutdown(wait=True)
+        monkeypatch.setattr(png_encoder, "_executor", None)
+
+
+def test_png_thread_count_respects_cgroup_cpu_quota(monkeypatch):
+    process = pytest.importorskip("sglang.srt.utils.process")
+    monkeypatch.setattr(
+        process.os, "sched_getaffinity", lambda _pid: set(range(64)), raising=False
+    )
+    monkeypatch.setattr(process, "_cgroup_cpu_quota", lambda: 2.0)
+    assert png_encoder._thread_count() == 2
+
+    monkeypatch.setattr(process, "_cgroup_cpu_quota", lambda: 0.5)
+    assert png_encoder._thread_count() == 1

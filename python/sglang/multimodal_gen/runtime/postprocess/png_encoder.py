@@ -92,12 +92,19 @@ def encode_png(frame: np.ndarray, output_compression: int | None) -> bytes:
     return buffer.getvalue()
 
 
-def _thread_count() -> int:
+def _available_cpu_count() -> int:
     try:
-        cpus = len(os.sched_getaffinity(0))
-    except AttributeError:
-        cpus = os.cpu_count() or 1
-    return max(1, min(_MAX_THREADS, cpus))
+        from sglang.srt.utils import process
+    except ImportError:
+        try:
+            return len(os.sched_getaffinity(0))
+        except AttributeError:
+            return os.cpu_count() or 1
+    return process.available_cpu_count()
+
+
+def _thread_count() -> int:
+    return max(1, min(_MAX_THREADS, _available_cpu_count()))
 
 
 def png_encoder_executor() -> Executor:
