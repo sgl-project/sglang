@@ -34,6 +34,11 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
 )
+from sglang.multimodal_gen.runtime.observability.logging import (
+    globally_suppress_loggers,
+    log_batch_completion,
+    log_generation_timer,
+)
 from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
     init_diffusion_tracing,
     trace_req,
@@ -52,14 +57,7 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
     is_unrecoverable_device_error,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    GREEN,
-    RESET,
-    globally_suppress_loggers,
-    init_logger,
-    log_batch_completion,
-    log_generation_timer,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import GREEN, RESET, init_logger
 from sglang.multimodal_gen.runtime.warmup.server import (
     run_sync_client_warmup,
     should_run_explicit_client_warmup,

@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     bootstrap_http_server_process,
     bootstrap_scheduler_process,
 )
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     configure_metrics,
     start_role_metrics_server,
@@ -40,7 +41,7 @@ from sglang.multimodal_gen.runtime.server_args import (
     set_global_server_args,
 )
 from sglang.multimodal_gen.runtime.utils.common import is_port_available
-from sglang.multimodal_gen.runtime.utils.logging_utils import configure_logger, logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import logger
 from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
