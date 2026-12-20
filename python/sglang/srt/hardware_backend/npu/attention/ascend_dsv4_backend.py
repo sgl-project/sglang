@@ -2746,19 +2746,19 @@ class LowRatioCompressAscendBackendMixin:
         if query_tokens is not None:
             n = min(n, query_tokens)
         positions, out_loc = positions[:n], out_loc[:n]
-        fold_rows = getattr(forward_batch, "encoder_swa_compress_rows", None)
+        new_extend_rows = getattr(forward_batch, "encoder_swa_compress_rows", None)
         write_rows = None
-        if fold_rows is not None:
+        if new_extend_rows is not None:
             if ratio == 1:
                 # Ratio 1 is per-row: zeroing the replay rows keeps its row
                 # order and masks the write below.
                 out_loc = torch.zeros_like(out_loc).index_copy_(
-                    0, fold_rows, out_loc[fold_rows]
+                    0, new_extend_rows, out_loc[new_extend_rows]
                 )
             else:
                 write_rows = torch.zeros(n, dtype=torch.bool, device=device)
-                if fold_rows.numel():
-                    write_rows[fold_rows.to(device=device, dtype=torch.int64)] = True
+                if new_extend_rows.numel():
+                    write_rows[new_extend_rows.to(device, torch.int64)] = True
         bs = int(forward_batch.batch_size)
         if ratio == 1:
             # Ratio 1 has no fused compressor: one row per token.

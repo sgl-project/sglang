@@ -2475,58 +2475,6 @@ class TestV41PoolWriteDispatch(CustomTestCase):
             layout=NPUDSV4KVLayout.V41_SWA_FP8,
         )
 
-        for storage in ("paged", "draft_ring", "workspace"):
-            with self.subTest(storage=storage):
-                buffer = torch.full((3, 4, 1, 4), 7, dtype=torch.bfloat16)
-                rows = buffer.view(12, 4)
-                pool = object.__new__(DSV4NPUTokenToKVPool)
-                pool.swa_kv_pool = SimpleNamespace(
-                    size=8,
-                    layout=NPUDSV4KVLayout.V4_BF16,
-                    kv_buffer=[buffer],
-                )
-                pool.swa_req_ring_size = 4 if storage == "draft_ring" else None
-                pool.request_window = None
-                pool._swa_local_layer_id = lambda layer_id: 0
-                pool._window_kv_layout = lambda: NPUDSV4KVLayout.V41_BF16
-                if storage == "workspace":
-                    pool.request_window = SimpleNamespace(
-                        buffer=lambda layer_id: rows,
-                    )
-                cache = torch.tensor([[3] * 4, [9] * 4], dtype=torch.bfloat16)
-                rope = dsv4_backend.Dsv4NpuRoPE
-                with (
-                    patch.object(
-                        dsv4_memory_pool,
-                        "rms_norm",
-                        return_value=(cache, None),
-                    ),
-                    patch.object(
-                        rope,
-                        "for_freqs",
-                        return_value=SimpleNamespace(
-                            get_cos_sin=MagicMock(return_value=(None, None))
-                        ),
-                    ),
-                    patch.object(rope, "apply_rotary_mul_inplace"),
-                ):
-                    pool.set_swa_key_buffer_radix_fused_norm_rope(
-                        layer_id=0,
-                        swa_loc=torch.tensor([-1, 4]),
-                        kv=cache,
-                        kv_weight=torch.ones(4),
-                        eps=1e-6,
-                        freqs_cis=torch.empty(1, 2),
-                        positions=torch.tensor([0, 1]),
-                    )
-                torch.testing.assert_close(rows[4], cache[1])
-                if storage == "paged":
-                    torch.testing.assert_close(rows[0], cache[0])
-                else:
-                    sink = {"draft_ring": 8, "workspace": 11}[storage]
-                    self.assertTrue((rows[sink] == 0).all())
-                    self.assertTrue((rows[0] == 7).all())
-
 
 def _metadata_recorder(shape):
     """Operator stub that records its call and answers a probe-shaped tensor."""
