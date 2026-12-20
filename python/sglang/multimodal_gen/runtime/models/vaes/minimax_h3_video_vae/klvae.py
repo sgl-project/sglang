@@ -61,40 +61,55 @@ _TILE_ASSEMBLE_FUSION = BitExactFusionGate(
 )
 
 
+class _TileStackOOMError(Exception):
+    """Temporary OOM while materializing a fallback tile stack on one call."""
+
+
 def _shared_tiles_view(
-    rows: list[list[torch.Tensor]],
+    tiles: list[torch.Tensor],
 ) -> tuple[torch.Tensor, tuple[int, ...] | None] | None:
     """Return a zero-copy ``(backing_tiles, tile_order)`` view when every tile
     is a contiguous slice of one shared backing buffer, or ``None`` otherwise.
 
+    Callers validate that all ``tiles`` share the same shape, dtype and device.
     Covers both 1-GPU batched decode (consecutive row-major slices,
     ``tile_order=None``) and multi-GPU ``all_gather`` decode (owner-interleaved
     slices of ``gathered``, including padded ranks, with a ``tile_order`` slot
     map), avoiding a full-window FP32 ``torch.stack`` allocation.
     """
-    flat = [tile for row in rows for tile in row]
-    first = flat[0]
+    if not tiles:
+        return None
+    first = tiles[0]
     tile_numel = first.numel()
     tile_bytes = tile_numel * first.element_size()
-    if tile_bytes <= 0 or not all(
-        t.shape == first.shape
-        and t.dtype == first.dtype
-        and t.device == first.device
-        and t.is_contiguous()
-        for t in flat
-    ):
+    if tile_bytes <= 0:
         return None
     storage = first.untyped_storage()
     storage_ptr = storage.data_ptr()
-    if not all(t.untyped_storage().data_ptr() == storage_ptr for t in flat):
-        return None
-    ptrs = [t.data_ptr() for t in flat]
+    ptrs: list[int] = []
+    for tile in tiles:
+        if not tile.is_contiguous() or tile.untyped_storage().data_ptr() != storage_ptr:
+            return None
+        ptrs.append(tile.data_ptr())
     min_ptr = min(ptrs)
-    if not all((p - min_ptr) % tile_bytes == 0 for p in ptrs):
-        return None
-    slots = [int((p - min_ptr) // tile_bytes) for p in ptrs]
-    n_slots = max(slots) + 1
-    min_tile = flat[slots.index(0)]
+    slots: list[int] = []
+    min_index = 0
+    max_slot = 0
+    is_identity = True
+    for idx, ptr in enumerate(ptrs):
+        offset = ptr - min_ptr
+        if offset % tile_bytes != 0:
+            return None
+        slot = offset // tile_bytes
+        if slot == 0:
+            min_index = idx
+        if slot > max_slot:
+            max_slot = slot
+        if slot != idx:
+            is_identity = False
+        slots.append(slot)
+    n_slots = max_slot + 1
+    min_tile = tiles[min_index]
     end_bytes = min_tile.storage_offset() * first.element_size() + n_slots * tile_bytes
     if end_bytes > storage.nbytes():
         return None
@@ -103,9 +118,7 @@ def _shared_tiles_view(
         (tile_numel, *first.stride()),
         storage_offset=min_tile.storage_offset(),
     )
-    if slots == list(range(len(flat))):
-        return backing, None
-    return backing, tuple(slots)
+    return backing, None if is_identity else tuple(slots)
 
 
 def _output_kernel_candidate(
@@ -378,7 +391,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
     def _assemble_tiles(self, rows, y_overlap, x_overlap):
         if _TILE_ASSEMBLE_FUSION.disabled:
             return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
-        first = rows[0][0]
+        flat = [tile for row in rows for tile in row]
+        first = flat[0]
         if not (
             first.is_cuda
             and first.dtype == torch.float32
@@ -387,12 +401,11 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 tile.shape == first.shape
                 and tile.dtype == first.dtype
                 and tile.device == first.device
-                for row in rows
-                for tile in row
+                for tile in flat[1:]
             )
         ):
             return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
-        shared = _shared_tiles_view(rows)
+        shared = _shared_tiles_view(flat)
         if shared is None:
             # Distinct tile allocations (e.g. single-GPU memory mode or exact
             # quality with decoder_tile_batch=1) would require a full-window
@@ -415,11 +428,17 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
 
         def run_fused():
-            backing = (
-                tiles
-                if tiles is not None
-                else torch.stack([tile for row in rows for tile in row])
-            )
+            if tiles is not None:
+                backing = tiles
+            else:
+                try:
+                    backing = torch.stack(flat)
+                except (torch.OutOfMemoryError, MemoryError) as exc:
+                    raise _TileStackOOMError from exc
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower():
+                        raise _TileStackOOMError from exc
+                    raise
             return h3_vae_assemble_tiles(
                 backing,
                 len(rows),
@@ -429,12 +448,16 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 tile_order=tile_order,
             )
 
-        return _TILE_ASSEMBLE_FUSION.run(
-            run_fused,
-            lambda: self._assemble_tiles_eager(rows, y_overlap, x_overlap),
-            sig=sig,
-            logger=logger,
-        )
+        try:
+            return _TILE_ASSEMBLE_FUSION.run(
+                run_fused,
+                lambda: self._assemble_tiles_eager(rows, y_overlap, x_overlap),
+                sig=sig,
+                logger=logger,
+                reraise=(_TileStackOOMError,),
+            )
+        except _TileStackOOMError:
+            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
 
     def _assemble_tiles_eager(self, rows, y_overlap, x_overlap):
         output_height = sum(
