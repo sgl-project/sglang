@@ -90,6 +90,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     compute_local_num_token_non_padded,
     enable_num_token_non_padded,
     get_required_capture_hidden_mode,
+    write_mlp_sync_counts,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -1304,6 +1305,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         return forward_batch, attn_backend, pp_proxy_tensors
 
+    def served_replay_batch(self, bs: int):
+        """The capture batch at ``bs`` carrying the DP metadata a served batch
+        gets from the scheduler's MLP sync, with every DP rank at ``bs``.
+
+        Capture sizes the gathered buffers for the DP capacity; replay
+        (``can_run_graph`` / ``load_batch``) reads the live per-rank request
+        counts instead. Returns (forward_batch, pp_proxy_tensors)."""
+        forward_batch, _, pp_proxy_tensors = self.capture_prepare(bs)
+        if forward_batch.global_num_tokens_cpu is not None:
+            num_ranks = self.num_dp_ranks if self.require_mlp_tp_gather else 1
+            num_tokens = bs * self.captured_req_width
+            forward_batch.original_global_num_tokens_cpu = [bs] * num_ranks
+            forward_batch.global_num_tokens_cpu = [num_tokens] * num_ranks
+            forward_batch.global_num_tokens_for_logprob_cpu = [num_tokens] * num_ranks
+        return forward_batch, pp_proxy_tensors
+
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (
@@ -1677,14 +1694,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _set_dp_real_rows(self, forward_batch: ForwardBatch) -> None:
         # Each DP rank owns one bs-row slot of the gathered MoE input, and its
         # first rows are real. Outside prepare_mlp_sync_batch (which the graph
-        # path skips), global_num_tokens_gpu still holds those per-rank counts.
+        # path skips), global_num_tokens_cpu holds those per-rank counts.
         if self.dp_real_rows is None:
             return
         counts = forward_batch.global_num_tokens_gpu
-        if counts is None or counts.shape != self.dp_real_rows.shape:
+        if counts is not None:
+            if counts.shape != self.dp_real_rows.shape:
+                self.dp_real_rows.fill_(torch.iinfo(torch.int64).max)
+            else:
+                self.dp_real_rows.copy_(counts)
+            return
+        counts_cpu = forward_batch.global_num_tokens_cpu
+        if counts_cpu is None or len(counts_cpu) != self.dp_real_rows.shape[0]:
             self.dp_real_rows.fill_(torch.iinfo(torch.int64).max)
         else:
-            self.dp_real_rows.copy_(counts)
+            write_mlp_sync_counts((self.dp_real_rows,), (counts_cpu,))
 
     def load_batch(
         self,
