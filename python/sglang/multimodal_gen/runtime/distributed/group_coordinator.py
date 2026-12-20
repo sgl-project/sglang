@@ -3,15 +3,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import os
-
-# Copyright 2024 xDiT team.
-# Adapted from
-# https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
-# Copyright 2023 The vLLM team.
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
-import pickle
 import weakref
-from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pkgutil import resolve_name
@@ -24,6 +16,7 @@ from torch.distributed import Backend, ProcessGroup
 from sglang.multimodal_gen.runtime.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
@@ -33,9 +26,16 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
 from sglang.srt.utils import is_gfx1250_supported, is_shm_available
 from sglang.srt.utils.custom_op import register_custom_op
 
+# Copyright 2024 xDiT team.
+# Adapted from
+# https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
+# Copyright 2023 The vLLM team.
+# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
+
 logger = init_logger(__name__)
 
-TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+from sglang.multimodal_gen.runtime.distributed.rank_wire import TensorMetadata
 
 # Diffusion image tokens make the output of a TP row-parallel projection much
 # larger than the token batches typically seen by the SRT custom all-reduce.
@@ -614,15 +614,11 @@ class GroupCoordinator:
             assert src == 0, "Shared memory broadcaster only supports src=0"
             return self.mq_broadcaster.broadcast_object(obj)
         if self.rank_in_group == src:
-            torch.distributed.broadcast_object_list(
-                [obj], src=self.ranks[src], group=self.cpu_group
-            )
+            broadcast_values([obj], src=self.ranks[src], group=self.cpu_group)
             return obj
         else:
             recv = [None]
-            torch.distributed.broadcast_object_list(
-                recv, src=self.ranks[src], group=self.cpu_group
-            )
+            broadcast_values(recv, src=self.ranks[src], group=self.cpu_group)
             return recv[0]
 
     def broadcast_object_list(
@@ -640,9 +636,7 @@ class GroupCoordinator:
         if self.world_size == 1:
             return obj_list
         # Broadcast.
-        torch.distributed.broadcast_object_list(
-            obj_list, src=self.ranks[src], group=self.device_group
-        )
+        broadcast_values(obj_list, src=self.ranks[src], group=self.device_group)
         return obj_list
 
     def send_object(self, obj: Any, dst: int) -> None:
@@ -657,7 +651,7 @@ class GroupCoordinator:
         )
 
         # Serialize object to tensor and get the size as well
-        object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
+        object_tensor = torch.frombuffer(encode_media(obj), dtype=torch.uint8)
 
         size_tensor = torch.tensor(
             [object_tensor.numel()], dtype=torch.long, device="cpu"
@@ -704,7 +698,7 @@ class GroupCoordinator:
             "Received object sender rank does not match the size sender rank."
         )
 
-        obj = pickle.loads(object_tensor.numpy().tobytes())
+        obj = MediaDecoder((TensorMetadata,)).decode(object_tensor.numpy())
 
         return obj
 

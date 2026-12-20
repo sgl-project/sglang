@@ -9,7 +9,6 @@
 # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/utils.py
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import dataclasses
-import pickle
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -21,6 +20,7 @@ import torch.distributed as dist
 from torch.distributed import TCPStore
 
 from sglang.multimodal_gen.runtime import platforms
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
 try:
     from torch.distributed import all_gather_single as _all_gather_single
@@ -111,7 +111,7 @@ class StatelessProcessGroup:
         """Send an object to a destination rank."""
         self.expire_data()
         key = f"send_to/{dst}/{self.send_dst_counter[dst]}"
-        self.store.set(key, pickle.dumps(obj))
+        self.store.set(key, encode_media(obj))
         self.send_dst_counter[dst] += 1
         self.entries.append((key, time.perf_counter()))
 
@@ -128,7 +128,7 @@ class StatelessProcessGroup:
 
     def recv_obj(self, src: int) -> Any:
         """Receive an object from a source rank."""
-        obj = pickle.loads(
+        obj = MediaDecoder().decode(
             self.store.get(f"send_to/{self.rank}/{self.recv_src_counter[src]}")
         )
         self.recv_src_counter[src] += 1
@@ -142,13 +142,13 @@ class StatelessProcessGroup:
         if self.rank == src:
             self.expire_data()
             key = f"broadcast_from/{src}/{self.broadcast_send_counter}"
-            self.store.set(key, pickle.dumps(obj))
+            self.store.set(key, encode_media(obj))
             self.broadcast_send_counter += 1
             self.entries.append((key, time.perf_counter()))
             return obj
         else:
             key = f"broadcast_from/{src}/{self.broadcast_recv_src_counter[src]}"
-            recv_obj = pickle.loads(self.store.get(key))
+            recv_obj = MediaDecoder().decode(self.store.get(key))
             self.broadcast_recv_src_counter[src] += 1
             return recv_obj
 
@@ -216,6 +216,7 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
+    types=None,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
@@ -231,7 +232,11 @@ def broadcast_pyobj(
             tensor_size = torch.tensor([0], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
-            serialized_data = pickle.dumps(data)
+            from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+                encode_rank_data,
+            )
+
+            serialized_data = encode_rank_data(data)
             size = len(serialized_data)
 
             tensor_data = torch.ByteTensor(
@@ -254,7 +259,16 @@ def broadcast_pyobj(
         dist.broadcast(tensor_data, src=src, group=dist_group)
 
         serialized_data = bytes(tensor_data.cpu().numpy())
-        data = pickle.loads(serialized_data)
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+            decode_rank_data,
+        )
+        from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+            local_types,
+        )
+
+        if types is None:
+            types = local_types()
+        data = decode_rank_data(serialized_data, types)
         return data
 
 

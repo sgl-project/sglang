@@ -819,7 +819,9 @@ class WeightsUpdater:
                 # what reaches here only has caches to drop.
                 module.refresh_weight_derived_caches(weights_path=None)
 
-        gc.collect()
+        # This path copies into existing parameters. Collect short-lived
+        # cycles from the update, leaving older generations to automatic GC.
+        gc.collect(0)
         torch.cuda.empty_cache()
         names = ", ".join(updated_modules)
         message = f"Updated {len(updated_modules)} modules from tensor ({names})."

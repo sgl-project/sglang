@@ -56,8 +56,8 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     is_transfer_message,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    RequestUnpickler,
-    request_pickle_globals,
+    decode_single,
+    request_types,
 )
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     attach_cuda_tensors,
@@ -439,9 +439,7 @@ class SchedulerDisaggMixin:
 
             self._disagg_sampling_params_cls = resolve_sampling_params_cls(server_args)
             if self._disagg_role.is_input_encoder:
-                self._request_pickle_globals = request_pickle_globals(
-                    self._disagg_sampling_params_cls
-                )
+                self._request_types = request_types(self._disagg_sampling_params_cls)
             self._disagg_metrics = DisaggMetrics(role=self._disagg_role.value)
             device = torch.device(f"{current_platform.device_type}:{local_rank}")
             self._transfer_stream = torch.get_device_module().Stream(device=device)
@@ -792,6 +790,7 @@ class SchedulerDisaggMixin:
                 data,
                 self.worker.sp_group.rank,
                 self.worker.sp_cpu_group,
+                types=self._local_types,
                 src=self.worker.sp_group.ranks[0],
             )
 
@@ -800,6 +799,7 @@ class SchedulerDisaggMixin:
                 data,
                 self.worker.cfg_group.rank,
                 self.worker.cfg_cpu_group,
+                types=self._local_types,
                 src=self.worker.cfg_group.ranks[0],
             )
 
@@ -808,13 +808,14 @@ class SchedulerDisaggMixin:
                 data,
                 self.worker.tp_group.rank,
                 self.worker.tp_cpu_group,
+                types=self._local_types,
                 src=self.worker.tp_group.ranks[0],
             )
 
         return data
 
     def _broadcast_recv_reqs(self: Scheduler, recv_reqs):
-        """ComfyUI multi-rank recv: pickle the Req skeleton, NCCL the CUDA tensors.
+        """ComfyUI multi-rank recv: encode the Req skeleton, NCCL the CUDA tensors.
 
         The general SP/CFG/TP path stays in ``Scheduler.recv_reqs`` as the
         original whole-list ``broadcast_pyobj``. This helper is only the
@@ -874,7 +875,7 @@ class SchedulerDisaggMixin:
         that paradigm.
 
         Tensor fields travel over NCCL (stays on GPU); scalar fields travel
-        as a small pickled object over the CPU group.
+        as a small MessagePack record over the CPU group.
         """
         if not self._is_multi_rank():
             return req
@@ -1103,7 +1104,7 @@ class SchedulerDisaggMixin:
         Transfer:
         - Transfer control messages (transfer_alloc, transfer_push) are rank-0-only.
         - transfer_ready is broadcast to all ranks for compute.
-        - Encoder receives pickled Req, runs compute, stages output for transfer.
+        - Encoder receives a MessagePack request, runs compute, stages output for transfer.
         - Denoiser/decoder only receive transfer control messages.
 
         Receiver prefetch paths:
@@ -1464,7 +1465,7 @@ class SchedulerDisaggMixin:
             else:
                 req.generator = torch.Generator(device="cpu").manual_seed(int(seed))
         # Rebuild trace_ctx from the propagated __getstate__ dict so this role's
-        # spans nest under the sender's trace (same mechanism SRT uses via pickle).
+        # spans nest under the sender's trace (same mechanism SRT uses via MessagePack).
         if trace_state and trace_state.get("tracing_enable"):
             try:
                 ctx = object.__new__(TraceReqContext)
@@ -1481,7 +1482,7 @@ class SchedulerDisaggMixin:
 
         Mirrors the monolithic path in ``scheduler._handle_generation``: rebuild
         the thread context under the (potentially remote) root_span_context that
-        was propagated in via ``_trace_state`` / pickle, then emit a
+        was propagated in via ``_trace_state`` / MessagePack, then emit a
         ``scheduler_dispatch`` span for this role with ``thread_finish_flag``
         so the thread span closes when compute returns. If tracing is disabled
         (TraceNullContext), everything is a no-op.
@@ -1681,7 +1682,7 @@ class SchedulerDisaggMixin:
         # ranks receive the original bytes, so each must enforce the contract.
         try:
             envelope_id, payload = frames
-            req = RequestUnpickler(payload, self._request_pickle_globals).load_single()
+            req = decode_single(payload, self._request_types)
             if not isinstance(req, Req):
                 raise ValueError("Expected an encoder request")
             request_id = req.request_id

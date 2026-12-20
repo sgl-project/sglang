@@ -3,11 +3,12 @@
 
 import base64
 import copy
-import io
 import json
-import pickle
 from functools import lru_cache
+from types import SimpleNamespace
+from typing import Annotated, Literal
 
+import msgspec
 import torch
 from diffusers.configuration_utils import FrozenDict
 from torch.utils._pytree import (
@@ -23,45 +24,34 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
     str_to_dtype,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    RequestUnpickler,
-    request_pickle_globals,
+    REPLIES,
+    RequestDecoder,
+    RequestEncoder,
+    decode_message,
+    request_types,
 )
-from sglang.multimodal_gen.runtime.observability.perf_logger import (
-    MemorySnapshot,
-    RequestMetrics,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-
-_REPLY_GLOBALS = {
-    (cls.__module__, cls.__qualname__): cls
-    for cls in (OutputBatch, RequestMetrics, MemorySnapshot)
-}
 
 
 def load_reply(data: bytes):
-    """Replies carry results and metrics, never sampling classes or schedulers."""
-    return RequestUnpickler(data, _REPLY_GLOBALS).load()
+    return decode_message(data, REPLIES)
 
 
 @lru_cache
-def _context_globals(sampling_params_cls):
-    # These runtime objects are only part of automatic context transfer.
+def _schedulers():
     from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
         FlowMatchEulerDiscreteScheduler,
+        LTX2FlowMatchScheduler,
     )
     from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
         FlowUniPCMultistepScheduler,
     )
 
-    allowed = request_pickle_globals(sampling_params_cls)
-    for cls in (
-        OutputBatch,
-        FrozenDict,
+    # Scheduler indices are part of the wire format. Append new types only.
+    return (
         FlowMatchEulerDiscreteScheduler,
         FlowUniPCMultistepScheduler,
-    ):
-        allowed[cls.__module__, cls.__qualname__] = cls
-    return allowed
+        LTX2FlowMatchScheduler,
+    )
 
 
 def read_field(req, path):
@@ -115,71 +105,86 @@ def fork_request(req):
     return fork
 
 
-class _ContextPickler(pickle.Pickler):
-    """encode trusted Python state while keeping tensor storage out of control metadata"""
+class _StageContext(msgspec.Struct, forbid_unknown_fields=True):
+    version: Literal[1]
+    value: dict[str, object]
 
-    def __init__(self, stream):
-        super().__init__(stream, protocol=pickle.HIGHEST_PROTOCOL)
+
+class _FieldLayout(msgspec.Struct, forbid_unknown_fields=True):
+    spec: str
+    leaves: list[object]
+    tensors: list[str]
+    empty: dict[str, tuple[list[Annotated[int, msgspec.Meta(ge=0)]], str]]
+
+
+_context_decoder = msgspec.msgpack.Decoder(_StageContext)
+
+
+class _ContextEncoder(RequestEncoder):
+    def __init__(self):
+        super().__init__()
         self.tensors = {}
-        self.tensor_ids = {}
-        self.generators = {}
 
-    def _tensor(self, tensor):
-        identity = id(tensor)
-        if identity not in self.tensor_ids:
-            key = str(len(self.tensors))
-            self.tensor_ids[identity] = key
-            self.tensors[key] = tensor
-        return self.tensor_ids[identity]
+    def pack_buffer(self, obj):
+        key = str(len(self.tensors))
+        rng = isinstance(obj, torch.Generator)
+        self.tensors[key] = obj.get_state() if rng else obj
+        return ["rng_ref" if rng else "tensor_ref", key, obj.device.type]
 
-    def persistent_id(self, value):
-        if isinstance(value, torch.Tensor):
-            return "tensor", self._tensor(value), value.device.type
-        if isinstance(value, torch.Generator):
-            # shared generators retain identity and consumed state, not just their seed
-            identity = id(value)
-            if identity not in self.generators:
-                self.generators[identity] = self._tensor(value.get_state())
-            return "generator", self.generators[identity], value.device.type
-        if isinstance(value, torch.device):
-            return "device", value.type
-        if isinstance(value, torch.nn.Module):
+    def pack_record(self, obj):
+        if type(obj) is FrozenDict:
+            return ["config", self.pack(dict(obj))]
+        if type(obj) is SimpleNamespace:
+            return ["namespace", self.pack(vars(obj))]
+        if type(obj) in _schedulers():
+            return ["schedule", _schedulers().index(type(obj)), self.pack(vars(obj))]
+        if isinstance(obj, torch.nn.Module):
             raise TypeError("Model modules cannot cross a request-context boundary")
-        return None
+        return super().pack_record(obj)
 
 
-class _ContextUnpickler(RequestUnpickler):
-    """restore original CPU semantics and remap CUDA state to the receiving worker"""
-
-    def __init__(self, data, tensors, device, sampling_params_cls):
-        super().__init__(data, _context_globals(sampling_params_cls))
+class _ContextDecoder(RequestDecoder):
+    def __init__(self, tensors, device, sampling_params_cls):
+        super().__init__((*request_types(sampling_params_cls), *REPLIES))
         self.tensors = tensors
         self.device = device
-        self.generators = {}
+        self.used = set()
 
-    def persistent_load(self, reference):
-        kind, *fields = reference
-        if kind == "device":
-            return torch.device(self.device if fields[0] == "cuda" else fields[0])
-        key, device_type = fields
-        tensor = self.tensors[key]
-        if kind == "tensor":
-            if device_type == "cpu" and tensor.device.type != "cpu":
-                tensor = self.tensors[key] = tensor.cpu()
-            return tensor
-        if kind == "generator":
-            if key not in self.generators:
-                device = self.device if device_type == "cuda" else device_type
-                self.generators[key] = torch.Generator(device=device).set_state(
-                    tensor.cpu()
-                )
-            return self.generators[key]
-        raise ValueError(f"Unknown request-context reference: {kind}")
+    def unpack_special(self, tag, args):
+        if tag in ("rng_ref", "tensor_ref"):
+            key, kind = args
+            if type(key) is not str or key not in self.tensors or key in self.used:
+                raise ValueError("Invalid stage tensor reference")
+            if kind not in ("cpu", torch.device(self.device).type):
+                raise ValueError("Invalid stage tensor device")
+            self.used.add(key)
+            tensor = self.tensors[key]
+            if tag == "rng_ref":
+                return torch.Generator(
+                    device=self.device if kind == "cuda" else kind
+                ).set_state(tensor.cpu())
+            return tensor.cpu() if kind == "cpu" else tensor
+        if tag == "config":
+            return FrozenDict(self.unpack(args[0]))
+        if tag == "namespace":
+            return SimpleNamespace(**self.unpack(args[0]))
+        if tag == "schedule":
+            index, state = args
+            if type(index) is not int or not 0 <= index < len(_schedulers()):
+                raise ValueError("Unsupported stage scheduler")
+            cls = _schedulers()[index]
+            obj = object.__new__(cls)
+            values = self.unpack(state)
+            if any(k.startswith("__") or callable(vars(cls).get(k)) for k in values):
+                raise ValueError("Invalid scheduler attribute")
+            vars(obj).update(values)
+            return obj
+        return super().unpack_special(tag, args)
 
 
 def capture_request(req):
     """snapshot request-owned state, excluding worker-local instrumentation/modules"""
-    # tensors, including those nested inside scheduler state, never enter pickle
+    # tensors, including those nested inside scheduler state, travel separately from state
     state = {
         name: value
         for name, value in vars(req).items()
@@ -198,31 +203,32 @@ def capture_request(req):
         state["extra"]["_deployment_result"] = result
     if req.modules:
         raise TypeError("Request modules must remain local to their pipeline worker")
-    stream = io.BytesIO()
-    encoder = _ContextPickler(stream)
+    encoder = _ContextEncoder()
     try:
-        encoder.dump(state)
-    except (TypeError, pickle.PicklingError) as exc:
+        structure = msgspec.msgpack.encode(_StageContext(1, encoder.pack(state)))
+    except TypeError as exc:
         raise TypeError(
             f"Request contains non-transferable runtime state: {exc}"
         ) from exc
     return {
-        "structure": base64.b64encode(stream.getvalue()).decode("ascii"),
+        "structure": base64.b64encode(structure).decode("ascii"),
         "tensors": encoder.tensors,
     }
 
 
 def restore_request(req, context, device, sampling_params_cls=SamplingParams):
-    # The nested structure has its own pickle stream and tensor references.
     data = base64.b64decode(context["structure"], validate=True)
-    state = _ContextUnpickler(
-        data, context["tensors"], device, sampling_params_cls
-    ).load()
-    if not isinstance(state, dict) or state.keys() & {
-        "modules",
-        "trace_ctx",
-        "metrics",
-    }:
+    message = _context_decoder.decode(data)
+    if message.value.keys() & {"modules", "trace_ctx", "metrics"}:
+        raise ValueError("Invalid stage request context")
+    RequestDecoder._check_fields(type(req), message.value)
+    decoder = _ContextDecoder(context["tensors"], device, sampling_params_cls)
+    state = decoder.unpack(message.value)
+    if decoder.used != decoder.tensors.keys():
+        raise ValueError("Unused stage tensor")
+    if not isinstance(state.get("extra"), dict) or type(
+        state.get("sampling_params")
+    ) not in (SamplingParams, sampling_params_cls, type(None)):
         raise ValueError("Invalid stage request context")
     vars(req).update(state)
 
@@ -250,13 +256,56 @@ def pack_fields(values):
 
 
 def unpack_fields(tensors, scalar, device="cpu"):
-    if set(tensors) != set(scalar["tensors"]):
+    layout = msgspec.convert(scalar, type=_FieldLayout)
+    if len(tensors) != len(layout.tensors) or tensors.keys() != set(layout.tensors):
         raise ValueError("Received tensor fields do not match the payload contract")
-    leaves = list(scalar["leaves"])
-    for index, tensor in tensors.items():
-        leaves[int(index)] = tensor
-    for index, (shape, dtype) in scalar["empty"].items():
-        leaves[int(index)] = torch.empty(
-            shape, dtype=str_to_dtype(dtype), device=device
-        )
-    return tree_unflatten(leaves, treespec_loads(scalar["spec"]))
+    leaves = layout.leaves
+    for key in (*tensors, *layout.empty):
+        index = int(key)
+        if (
+            not 0 <= index < len(leaves)
+            or str(index) != key
+            or leaves[index] is not None
+        ):
+            raise ValueError("Invalid stage tensor slot")
+        if key in tensors:
+            if key in layout.empty:
+                raise ValueError("Duplicate stage tensor slot")
+            leaves[index] = tensors[key]
+        else:
+            shape, dtype = layout.empty[key]
+            if 0 not in shape or len(shape) > 64:
+                raise ValueError("Invalid empty tensor shape")
+            leaves[index] = torch.empty(shape, dtype=str_to_dtype(dtype), device=device)
+    return tree_unflatten(leaves, treespec_loads(layout.spec))
+
+
+class _RankEncoder(_ContextEncoder):
+    def pack_buffer(self, obj):
+        if isinstance(obj, torch.Generator):
+            return ["rank_rng", obj.device.type, self.pack(obj.get_state())]
+        return ["rank_tensor", obj.device.type, RequestEncoder.pack_buffer(self, obj)]
+
+
+class _RankDecoder(_ContextDecoder):
+    def __init__(self, types):
+        RequestDecoder.__init__(self, types)
+
+    def unpack_special(self, tag, args):
+        if tag == "rank_tensor":
+            kind, tensor = args
+            return self.unpack(tensor).to(kind)
+        if tag == "rank_rng":
+            kind, state = args
+            return torch.Generator(device=kind).set_state(self.unpack(state))
+        if tag in ("tensor_ref", "rng_ref"):
+            raise ValueError("Rank message references an external tensor")
+        return super().unpack_special(tag, args)
+
+
+def encode_rank_data(data):
+    return _RankEncoder().encode(data)
+
+
+def decode_rank_data(data, types):
+    return _RankDecoder((*types, *REPLIES)).decode(data)

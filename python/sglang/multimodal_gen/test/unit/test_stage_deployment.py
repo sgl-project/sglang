@@ -7,10 +7,12 @@ import json
 import pickle
 import sys
 import threading
+from dataclasses import dataclass
 from graphlib import CycleError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import msgspec
 import pytest
 import torch
 import zmq
@@ -26,6 +28,8 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.coordinator import 
 )
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
     capture_request,
+    decode_rank_data,
+    encode_rank_data,
     load_reply,
     pack_fields,
     restore_request,
@@ -48,7 +52,13 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     TransferTensorBuffer,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    request_pickle_globals,
+    decode_message,
+    encode_message,
+    local_types,
+    request_types,
+)
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    LTX2FlowMatchScheduler,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
@@ -198,6 +208,37 @@ def test_automatic_context_compiles_three_separate_roles():
     assert plan.roles["encoder"].components == {"text_encoder", "tokenizer"}
     assert plan.outputs == {"result.output": "decoder"}
     assert REQUEST_CONTEXT not in plan.roles["decoder"].outputs
+
+
+@pytest.mark.parametrize("fault", ["version", "method", "extra", "tensor"])
+def test_invalid_context_never_mutates_the_receiving_request(fault):
+    source = Req(prompt="source")
+    context = capture_request(source)
+    message = msgspec.msgpack.decode(base64.b64decode(context["structure"]))
+    if fault == "version":
+        message["version"] = 2
+    elif fault == "method":
+        message["value"]["__dict__"] = {}
+    elif fault == "extra":
+        message["value"]["extra"] = 1
+    else:
+        context["tensors"]["extra"] = torch.ones(2)
+    context["structure"] = base64.b64encode(msgspec.msgpack.encode(message))
+    target = Req(prompt="target")
+    with pytest.raises(ValueError):
+        restore_request(target, context, "cpu")
+    assert target.prompt == "target"
+
+
+def test_tensor_slots_cannot_replace_existing_values_or_allocate_nonempty_tensors():
+    tensors, layout = pack_fields(["text", torch.empty(0, 2)])
+    for empty in (
+        {"0": ([0], "float32")},
+        {"1": ([2], "float32")},
+        {"-1": ([0], "float32")},
+    ):
+        with pytest.raises(ValueError):
+            unpack_fields(tensors, {**layout, "empty": empty})
 
 
 def test_request_context_preserves_nested_state_rng_and_aliases():
@@ -449,7 +490,7 @@ def test_coordinator_parallel_join_and_cleanup():
 
         async def peer(name, socket):
             while True:
-                message = pickle.loads(await socket.recv())
+                message = decode_message(await socket.recv(), request_types())
                 method = message["method"]
                 if method == "execute":
                     if require_join and name in ("text", "image"):
@@ -471,7 +512,7 @@ def test_coordinator_parallel_join_and_cleanup():
                 else:
                     live.discard(message["ticket"])
                     reply = {}
-                await socket.send(pickle.dumps(reply))
+                await socket.send(encode_message(reply))
 
         roles = {}
         for stage in specs():
@@ -513,7 +554,11 @@ def test_coordinator_parallel_join_and_cleanup():
             async def control_peer():
                 while True:
                     frames = await control.recv_multipart()
-                    await server._handle(control, frames[:-1], pickle.loads(frames[-1]))
+                    await server._handle(
+                        control,
+                        frames[:-1],
+                        decode_message(frames[-1], request_types()),
+                    )
 
             tasks.append(asyncio.create_task(control_peer()))
             descriptor = await rpc(
@@ -603,7 +648,7 @@ def test_client_failure_cancels_outstanding_rpc(monkeypatch, error):
             first = True
             while True:
                 frames = await socket.recv_multipart()
-                message = pickle.loads(frames[-1])
+                message = decode_message(frames[-1], request_types())
                 if message["method"] == "encode":
                     if not first:
                         continue
@@ -611,7 +656,7 @@ def test_client_failure_cancels_outstanding_rpc(monkeypatch, error):
                     reply = {"error": error}
                 else:
                     reply = {}
-                await socket.send_multipart([*frames[:-1], pickle.dumps(reply)])
+                await socket.send_multipart([*frames[:-1], encode_message(reply)])
 
         task = asyncio.create_task(peer())
         try:
@@ -746,6 +791,7 @@ def test_receive_waits_for_copy_before_freeing_slot(monkeypatch, cancel):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+@dataclass
 class _UnknownMetadata:
     pass
 
@@ -754,12 +800,12 @@ class _UnknownMetadata:
 def test_stage_router_rejects_unknown_types_and_keeps_serving(coordinator):
     async def run():
         socket = AsyncMock()
-        allowed = request_pickle_globals(WanT2V_1_3B_SamplingParams)
+        allowed = request_types(WanT2V_1_3B_SamplingParams)
 
         async def decode(message):
             return await transport.decode_request(
                 socket,
-                [b"peer", b"", pickle.dumps(message)],
+                [b"peer", b"", encode_message(message)],
                 allowed,
                 coordinator=coordinator,
             )
@@ -782,11 +828,32 @@ def test_stage_router_rejects_unknown_types_and_keeps_serving(coordinator):
 def test_stage_rpc_rejects_unregistered_reply_and_closes_socket():
     socket = Mock()
     socket.send = AsyncMock()
-    socket.recv = AsyncMock(return_value=pickle.dumps({"values": _UnknownMetadata()}))
+    socket.recv = AsyncMock(return_value=encode_message({"values": _UnknownMetadata()}))
     context = SimpleNamespace(socket=lambda _: socket)
-    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
+    with pytest.raises(ValueError):
         asyncio.run(rpc(context, "tcp://127.0.0.1:1234", {"method": "ping"}, 5))
     socket.close.assert_called_once()
+
+
+def test_rank_broadcast_preserves_ltx_scheduler():
+    req = Req(prompt="ltx")
+    req.scheduler = LTX2FlowMatchScheduler()
+    req.scheduler.set_timesteps(sigmas=[1.0, 0.5], device="cpu")
+
+    (received,) = decode_rank_data(
+        encode_rank_data([req]), local_types(type(req.sampling_params))
+    )
+    assert type(received.scheduler) is LTX2FlowMatchScheduler
+    torch.testing.assert_close(received.scheduler.sigmas, req.scheduler.sigmas)
+    received.scheduler.set_timesteps(sigmas=[0.4, 0.2], device="cpu")
+    torch.testing.assert_close(received.scheduler.sigmas, torch.tensor([0.4, 0.2, 0.0]))
+
+    class UnregisteredScheduler(LTX2FlowMatchScheduler):
+        pass
+
+    req.scheduler = UnregisteredScheduler()
+    with pytest.raises(TypeError, match="Unsupported media field"):
+        encode_rank_data([req])
 
 
 def test_nested_stage_context_has_separate_contract():
@@ -800,13 +867,13 @@ def test_nested_stage_context_has_separate_contract():
     torch.testing.assert_close(restored.scheduler.sigmas, req.scheduler.sigmas)
     result = restored.extra["_deployment_result"]
     torch.testing.assert_close(
-        load_reply(pickle.dumps(result)).output[0], torch.ones(2)
+        load_reply(encode_message(result)).output[0], torch.ones(2)
     )
-    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
+    with pytest.raises(ValueError):
         load_reply(pickle.dumps(req.scheduler))
 
     req.extra["unregistered"] = _UnknownMetadata()
-    with pytest.raises(RuntimeError, match="Blocked unsafe global"):
+    with pytest.raises(ValueError):
         restore_request(
             restored, capture_request(req), "cpu", WanT2V_1_3B_SamplingParams
         )

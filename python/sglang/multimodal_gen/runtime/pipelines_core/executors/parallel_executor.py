@@ -4,6 +4,7 @@ from typing import Any, Callable, List
 
 import torch
 
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import local_types
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
@@ -90,6 +91,8 @@ class ParallelExecutor(PipelineExecutor):
         group = get_world_group()
 
         use_nvtx = self._should_use_stage_nvtx(batch, server_args)
+        # Keep the input requests for cancellation and the broadcast schema.
+        # A terminal stage can replace the batch with an OutputBatch on rank 0.
         requests = batch if isinstance(batch, list) else [batch]
 
         with self._component_residency_request(stages, batch, server_args):
@@ -133,6 +136,7 @@ class ParallelExecutor(PipelineExecutor):
                         broadcasted_list = broadcast_pyobj(
                             obj_list,
                             rank=get_world_rank(),
+                            types=local_types(type(requests[0].sampling_params)),
                             dist_group=cfg_group.cpu_group,
                             src=cfg_group.ranks[0],
                         )
@@ -190,17 +194,19 @@ class ParallelExecutor(PipelineExecutor):
                             )
                             obj_list = [True, batch]
                         except Exception as e:
-                            obj_list = [False, e]
+                            obj_list = [False, str(e)]
 
                     # Send batch to other ranks
                     broadcasted_list = broadcast_pyobj(
-                        obj_list, rank=rank, dist_group=group.cpu_group, src=0
+                        obj_list,
+                        rank=rank,
+                        dist_group=group.cpu_group,
+                        src=0,
+                        types=local_types(type(requests[0].sampling_params)),
                     )
                     success, broadcasted_batch = broadcasted_list
 
                     if not success:
-                        if isinstance(broadcasted_batch, BaseException):
-                            raise RuntimeError("Error on rank 0") from broadcasted_batch
                         raise RuntimeError(f"Error on rank 0: {broadcasted_batch}")
 
                     if rank != 0:
