@@ -56,6 +56,8 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
     FINISHED_MATCHED_REGEX,
     BaseFinishReason,
+    InitialReasoningState,
+    InitialReasoningStateType,
     MultimodalDataItem,
     MultimodalInputs,
     ReturnHiddenStatesMode,
@@ -350,6 +352,7 @@ class Req(ReqDllmMixin):
         session: Optional[Session] = None,
         custom_logit_processor: Optional[str] = None,
         require_reasoning: bool = False,
+        initial_reasoning_state: Optional[InitialReasoningStateType] = None,
         return_hidden_states: ReturnHiddenStatesMode = False,
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
@@ -443,12 +446,23 @@ class Req(ReqDllmMixin):
 
         # Require reasoning for the request
         self.require_reasoning = require_reasoning
+        self.initial_reasoning_state: Optional[InitialReasoningStateType] = (
+            initial_reasoning_state
+        )
 
-        # State indicating whether the reasoning phase has finished (only meaningful when require_reasoning is True)
-        self._is_reasoning_over = False
+        # Single-source reasoning phase boundary shared by reasoning accounting
+        # and stop-string exemption.
+        self._is_reasoning_over = (
+            initial_reasoning_state == InitialReasoningState.CLOSED
+        )
+        self._reasoning_end_idx: Optional[int] = 0 if self._is_reasoning_over else None
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
+        self._think_implicit_end_matchers: Optional[
+            Tuple[Tuple[TokenSequenceMatcher, bool], ...]
+        ] = None
+        self._think_implicit_end_match_lens: Optional[List[int]] = None
         self._think_start_match_len = 0
 
         # The request clips its limits in place; the incoming params stay as
@@ -1275,16 +1289,40 @@ class Req(ReqDllmMixin):
         self.detokenize_header_sent = True
         return due
 
+    def mark_reasoning_over(self, end_idx: int) -> None:
+        self._is_reasoning_over = True
+        self._reasoning_end_idx = max(end_idx, 0)
+
+    def _stop_search_start_idx(self) -> Optional[int]:
+        if not self.sampling_params.ignore_stop_in_reasoning:
+            return 0
+        if self._is_reasoning_over:
+            return self._reasoning_end_idx or 0
+        if self.initial_reasoning_state == InitialReasoningState.CLOSED:
+            return 0
+        if (
+            self.initial_reasoning_state is None
+            and not self.require_reasoning
+            and self._think_start_match_len == 0
+            and self.reasoning_tokens == 0
+        ):
+            return 0
+        return None
+
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
+        start_idx = self._stop_search_start_idx()
+        if start_idx is None:
+            return 0
+        avail = len(self.output_ids) - start_idx
+        if avail <= 0:
+            return 0
         max_len_tail_str = max(
             self.sampling_params.stop_str_max_len + 1,
             self.sampling_params.stop_regex_max_len + 1,
         )
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        return min(
-            max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
-        )
+        return min(max_len_tail_str + max(new_accepted_len - 1, 0), avail)
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1295,6 +1333,8 @@ class Req(ReqDllmMixin):
             return ""
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len <= 0:
+            return ""
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
@@ -1351,22 +1391,31 @@ class Req(ReqDllmMixin):
 
         return False
 
-    def _locate_str_stop_finished_len(
+    def _locate_str_stop_match(
         self,
         new_accepted_len: int,
         *,
+        tail_str: str,
         stop_str: Optional[str] = None,
         stop_regex: Optional[str] = None,
         full_window_matched: bool = True,
-    ) -> Optional[int]:
-        """Map a matched stop string/regex to output_ids length (stop included)."""
+    ) -> Optional[Tuple[int, str, int]]:
+        """Map a matched stop string/regex to (finished_len, matched_text, trim_suffix_len)."""
 
-        def matched(text: str) -> bool:
+        def find_match(text: str) -> Optional[Tuple[str, int]]:
             if stop_str is not None:
-                return stop_str in text
-            return re.search(stop_regex, text) is not None
+                pos = text.find(stop_str)
+                if pos == -1:
+                    return None
+                return stop_str, len(text) - (pos + len(stop_str))
+            match = re.search(stop_regex, text)
+            if match is None:
+                return None
+            return match.group(0), len(text) - match.end()
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len <= 0:
+            return None
         start = len(self.output_ids) - tail_len
         token_window = self.output_ids[start:]
 
@@ -1374,13 +1423,19 @@ class Req(ReqDllmMixin):
         for token_count in range(
             max(1, len(token_window) - new_accepted_len + 1), len(token_window)
         ):
-            if matched(self.tokenizer.decode(token_window[:token_count])):
-                return start + token_count
+            hit = find_match(self.tokenizer.decode(token_window[:token_count]))
+            if hit is not None:
+                matched_text, suffix_len = hit
+                return start + token_count, matched_text, suffix_len
 
         if not full_window_matched:
             return None
         # The full tail window is already known to match by the caller.
-        return len(self.output_ids)
+        hit = find_match(tail_str)
+        if hit is None:
+            return None
+        matched_text, suffix_len = hit
+        return len(self.output_ids), matched_text, suffix_len
 
     def _check_str_based_finish(self, new_accepted_len: int = 1):
         if (
@@ -1388,16 +1443,23 @@ class Req(ReqDllmMixin):
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
             tail_str = self.tail_str(new_accepted_len)
+            if not tail_str:
+                return False
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
-                        self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
-                        self.finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_str=stop_str
+                        match = self._locate_str_stop_match(
+                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
                         )
-                        return True
+                        if match is not None:
+                            finished_len, _, suffix_len = match
+                            self.finished_reason = FINISH_MATCHED_STR(
+                                matched=stop_str, trim_suffix_len=suffix_len
+                            )
+                            self.finished_len = finished_len
+                            return True
 
             # Check stop regex
             if len(self.sampling_params.stop_regex_strs) > 0:
@@ -1424,22 +1486,28 @@ class Req(ReqDllmMixin):
                         )
                         break
                     if matched:
-                        finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_regex=stop_regex_str
+                        match = self._locate_str_stop_match(
+                            new_accepted_len,
+                            tail_str=tail_str,
+                            stop_regex=stop_regex_str,
                         )
                     elif new_accepted_len > 1:
                         # An end-anchored pattern can match after a token
                         # accepted mid-step but not after the last one.
-                        finished_len = self._locate_str_stop_finished_len(
+                        match = self._locate_str_stop_match(
                             new_accepted_len,
+                            tail_str=tail_str,
                             stop_regex=stop_regex_str,
                             full_window_matched=False,
                         )
                     else:
-                        finished_len = None
-                    if finished_len is not None:
+                        match = None
+                    if match is not None:
+                        finished_len, matched_text, suffix_len = match
                         self.finished_reason = FINISHED_MATCHED_REGEX(
-                            matched=stop_regex_str
+                            matched=stop_regex_str,
+                            matched_text=matched_text,
+                            trim_suffix_len=suffix_len,
                         )
                         self.finished_len = finished_len
                         return True
@@ -1769,7 +1837,11 @@ class Req(ReqDllmMixin):
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
     def update_reasoning_tokens(
-        self, token_id, think_end_ids, think_end_lookahead_id=None
+        self,
+        token_id,
+        think_end_ids,
+        think_end_lookahead_id=None,
+        think_implicit_end_ids=None,
     ):
         if self._is_reasoning_over:
             return
@@ -1778,28 +1850,85 @@ class Req(ReqDllmMixin):
             token_id = [token_id]
 
         if self._think_end_matcher is None:
+            if not think_end_ids:
+                self.mark_reasoning_over(0)
+                return
             self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
+        if think_implicit_end_ids and self._think_implicit_end_matchers is None:
+            raw_specs = (
+                [(think_implicit_end_ids, False)]
+                if isinstance(think_implicit_end_ids[0], int)
+                else [
+                    spec
+                    if isinstance(spec, tuple)
+                    and len(spec) == 2
+                    and isinstance(spec[1], bool)
+                    else (spec, False)
+                    for spec in think_implicit_end_ids
+                ]
+            )
+            matchers = tuple(
+                (TokenSequenceMatcher(seq), skip_in_stop)
+                for seq, skip_in_stop in raw_specs
+                if seq
+                and not (
+                    think_end_lookahead_id is not None
+                    and seq == [think_end_lookahead_id]
+                )
+            )
+            self._think_implicit_end_matchers = matchers
+            self._think_implicit_end_match_lens = [0] * len(matchers)
 
         matched = self._think_end_match_len
+        implicit_matchers = self._think_implicit_end_matchers
+        implicit_lens = self._think_implicit_end_match_lens
+        base_tokens = self.reasoning_tokens
         for position, token in enumerate(token_id):
             if token == think_end_lookahead_id:
-                self.reasoning_tokens += position
-                self._is_reasoning_over = True
+                end_idx = base_tokens + position
+                self.reasoning_tokens = end_idx
+                self.mark_reasoning_over(end_idx)
                 return
             matched = self._think_end_matcher.advance(matched, token)
             if matched == len(self._think_end_matcher):
-                self.reasoning_tokens += position + 1
-                self._is_reasoning_over = True
+                end_idx = base_tokens + position + 1
+                self.reasoning_tokens = end_idx
+                self.mark_reasoning_over(end_idx)
                 return
+            if implicit_matchers:
+                for idx, (matcher, skip_in_stop) in enumerate(implicit_matchers):
+                    m_len = matcher.advance(implicit_lens[idx], token)
+                    implicit_lens[idx] = m_len
+                    if m_len == len(matcher):
+                        before_marker = max(
+                            0, base_tokens + position + 1 - len(matcher)
+                        )
+                        self.reasoning_tokens = before_marker
+                        stop_start = (
+                            base_tokens + position + 1
+                            if skip_in_stop
+                            else before_marker
+                        )
+                        self.mark_reasoning_over(stop_start)
+                        return
 
         self._think_end_match_len = matched
-        self.reasoning_tokens += len(token_id)
+        self.reasoning_tokens = base_tokens + len(token_id)
 
     def update_self_opened_reasoning_tokens(
-        self, token_id, think_start_ids, think_end_ids
+        self,
+        token_id,
+        think_start_ids,
+        think_end_ids,
+        think_end_lookahead_id=None,
+        think_implicit_end_ids=None,
     ):
         """Count reasoning the model opens itself; an output not opening with the start tag has none."""
         if self._is_reasoning_over:
+            return
+
+        if not think_start_ids:
+            self.mark_reasoning_over(0)
             return
 
         if not isinstance(token_id, list):
@@ -1810,14 +1939,19 @@ class Req(ReqDllmMixin):
             if consumed == len(token_id):
                 return
             if token_id[consumed] != think_start_ids[self._think_start_match_len]:
-                self._is_reasoning_over = True
+                self.mark_reasoning_over(0)
                 return
             self._think_start_match_len += 1
             consumed += 1
             if self._think_start_match_len == len(think_start_ids):
                 self.reasoning_tokens += len(think_start_ids)
 
-        self.update_reasoning_tokens(token_id[consumed:], think_end_ids)
+        self.update_reasoning_tokens(
+            token_id[consumed:],
+            think_end_ids,
+            think_end_lookahead_id=think_end_lookahead_id,
+            think_implicit_end_ids=think_implicit_end_ids,
+        )
 
     def __repr__(self):
         return (
