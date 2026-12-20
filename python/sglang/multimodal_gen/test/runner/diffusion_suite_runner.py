@@ -227,6 +227,7 @@ def _run_standalone_file(
     target_dir: Path,
     extra_filter: str | None = None,
     failure_summary: list[str] | None = None,
+    continue_on_error: bool = False,
 ) -> tuple[int, list[str], dict[str, str], dict]:
     if standalone_rel == _UPDATE_WEIGHTS_FROM_DISK_TEST_FILE:
         _maybe_pin_update_weights_model_pair([standalone_rel])
@@ -242,7 +243,9 @@ def _run_standalone_file(
     if standalone_rel.partition("::")[0] in FILE_SUITES.get("component-accuracy", ()):
         # The distributed reference comparisons must run on both ranks.
         exit_code = run_component_accuracy_files(
-            [standalone_file], filter_expr=extra_filter
+            files=[standalone_file],
+            filter_expr=extra_filter,
+            continue_on_error=continue_on_error,
         )
     else:
         nodes = TWO_GPU_UNIT_NODES.get(standalone_rel) if suite == "2-gpu" else None
@@ -252,9 +255,10 @@ def _run_standalone_file(
             else [standalone_file]
         )
         exit_code, _, _ = run_pytest(
-            targets,
+            files=targets,
             filter_expr=extra_filter,
             junit_xml_path=junit_xml_path,
+            exitfirst=not continue_on_error,
             failure_summary=failure_summary,
         )
     measured_full_test_time_s = round(time.perf_counter() - start_time, 1)
@@ -382,6 +386,8 @@ def run_component_accuracy_files(files, filter_expr=None, continue_on_error=Fals
         else:
             cmd = [sys.executable, "-m", "pytest", "-s", "-v"]
 
+        if not continue_on_error:
+            cmd.append("-x")
         if filter_expr:
             cmd.extend(["-k", filter_expr])
         cmd.append(file_path)
@@ -439,14 +445,14 @@ def _resolve_suite_files(
     return suite_files_abs
 
 
-def _run_b200_servers(test_file: str) -> int:
+def _run_b200_servers(test_file: str, *, exitfirst: bool) -> int:
     """Run two independent pytest sessions inside the existing four-GPU job."""
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
     case_ids = [case.id for case in ONE_GPU_B200_CASES]
     if len(case_ids) < 2 or any(
         case.server_args.num_gpus != 1 for case in ONE_GPU_B200_CASES
     ):
-        return run_pytest([test_file])[0]
+        return run_pytest(files=[test_file], exitfirst=exitfirst)[0]
 
     # reverse one lane so the two H3 cases at the tail load at opposite ends
     groups = (case_ids[1::2], list(reversed(case_ids[::2])))
@@ -473,7 +479,10 @@ def _run_b200_servers(test_file: str) -> int:
                 for case_id in group
             ]
             code, _, results = run_pytest(
-                nodes, junit_xml_path=f"{directory}/junit.xml", env=env
+                files=nodes,
+                junit_xml_path=f"{directory}/junit.xml",
+                exitfirst=exitfirst,
+                env=env,
             )
             if code:
                 return code
@@ -524,12 +533,14 @@ def _run_file_suite(args, target_dir: Path) -> int:
         and os.environ.get("SGLANG_GEN_GT") != "1"
         and torch.cuda.device_count() >= 2
     ):
-        return _run_b200_servers(my_files[0])
+        return _run_b200_servers(
+            test_file=my_files[0], exitfirst=not args.continue_on_error
+        )
 
     exit_code, _, _ = run_pytest(
-        my_files,
+        files=my_files,
         filter_expr=args.filter,
-        junit_xml_path=None,
+        exitfirst=not args.continue_on_error,
     )
     return exit_code
 
@@ -620,27 +631,27 @@ def _run_partition_assignment(
             target_dir / f"junit_results_{args.suite}_{args.partition_id}.xml"
         )
         exit_code, new_executed_cases, new_case_results = run_pytest(
-            suite_files,
+            files=suite_files,
             filter_expr=filter_expr,
             junit_xml_path=junit_xml_path,
+            exitfirst=not args.continue_on_error,
             failure_summary=failure_summary,
         )
         _merge_execution_results(
             executed_cases, case_results, new_executed_cases, new_case_results
         )
-        # A failing case must not swallow this shard's standalone files: they
-        # are separate pytest runs, and they only share a shard because the
-        # shard count is fixed. --continue-on-error still decides whether a
-        # failing standalone file stops the ones queued behind it.
-        if exit_code != 0 and overall_exit_code == 0:
-            overall_exit_code = exit_code
+        overall_exit_code = exit_code
 
-    if assignment.standalone_files:
-        standalone_estimate = sum(
-            get_standalone_file_est_time(args.suite, standalone_file)[0]
-            for standalone_file in assignment.standalone_files
-        )
-        total_est_time += standalone_estimate
+    standalone_estimate = sum(
+        get_standalone_file_est_time(suite=args.suite, standalone_file=standalone_file)[
+            0
+        ]
+        for standalone_file in assignment.standalone_files
+    )
+    total_est_time += standalone_estimate
+    if assignment.standalone_files and (
+        overall_exit_code == 0 or args.continue_on_error
+    ):
         print(
             f"Running {len(assignment.standalone_files)} standalone file(s) with estimated total "
             f"{standalone_estimate:.1f}s:"
@@ -661,11 +672,12 @@ def _run_partition_assignment(
         for standalone_file in assignment.standalone_files:
             exit_code, new_executed_cases, new_case_results, measurement = (
                 _run_standalone_file(
-                    args.suite,
-                    standalone_file,
-                    target_dir,
+                    suite=args.suite,
+                    standalone_rel=standalone_file,
+                    target_dir=target_dir,
                     extra_filter=args.filter,
                     failure_summary=failure_summary,
+                    continue_on_error=args.continue_on_error,
                 )
             )
             if measurement["used_fallback_estimate"]:

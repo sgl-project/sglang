@@ -133,10 +133,11 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
     monkeypatch.setitem(run_suite.FILE_SUITES, "unit", files)
     executed = []
 
-    def run_files(assigned, filter_expr, junit_xml_path):
-        assert assigned
+    def run_files(files, filter_expr, exitfirst):
+        assert files
         assert filter_expr == "not ltx2_vae_channels_last"
-        executed.extend(assigned)
+        assert exitfirst
+        executed.extend(files)
         return 1, [], {}
 
     monkeypatch.setattr(run_suite, "run_pytest", run_files)
@@ -146,6 +147,7 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
             partition_id=partition_id,
             total_partitions=total_partitions,
             filter="not ltx2_vae_channels_last",
+            continue_on_error=False,
         )
         result = run_suite._run_file_suite(args, tmp_path)
         assert result == (1 if partition_id < len(files) else 0)
@@ -175,7 +177,8 @@ def test_b200_servers_share_runner_without_sharing_state(
     calls = {}
     barrier = threading.Barrier(2, timeout=10)
 
-    def record(files, junit_xml_path, env):
+    def record(files, junit_xml_path, exitfirst, env):
+        assert exitfirst
         device = env["CUDA_VISIBLE_DEVICES"]
         ids = [node.split("[")[1].rstrip("]") for node in files]
         calls[device] = (ids, env, junit_xml_path)
@@ -187,7 +190,11 @@ def test_b200_servers_share_runner_without_sharing_state(
 
     monkeypatch.setattr(run_suite, "run_pytest", record)
     args = SimpleNamespace(
-        suite="1-gpu-b200", partition_id=0, total_partitions=1, filter=None
+        suite="1-gpu-b200",
+        partition_id=0,
+        total_partitions=1,
+        filter=None,
+        continue_on_error=False,
     )
     target = Path(__file__).resolve().parents[1] / "server"
     assert run_suite._run_file_suite(args, target) == int(failure is not None)
@@ -232,6 +239,7 @@ def test_sharded_component_accuracy_launches_all_ranks(monkeypatch, num_gpus):
         "pytest",
         "-s",
         "-v",
+        "-x",
         str(target_dir / rel),
     ]
 
@@ -276,44 +284,6 @@ def test_two_gpu_qwen_graph_runs_only_parallel_variants(monkeypatch):
     ]
 
 
-def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_path):
-    """Standalone files used to own a shard, so cases could not block them."""
-    standalone_rel = "../single_test_file/test_disagg_server.py"
-    executed_standalone = []
-
-    def fake_run_standalone_file(
-        suite, rel, target_dir, extra_filter=None, failure_summary=None
-    ):
-        executed_standalone.append(rel)
-        key = f"standalone:{rel}"
-        return 0, [key], {key: "pass"}, {"used_fallback_estimate": False}
-
-    monkeypatch.setattr(
-        run_suite, "run_pytest", lambda *a, **k: (1, ["a_case"], {"a_case": "fail"})
-    )
-    monkeypatch.setattr(run_suite, "_run_standalone_file", fake_run_standalone_file)
-    monkeypatch.setattr(
-        run_suite, "_get_parametrized_files_for_case_ids", lambda *a, **k: ["a_file.py"]
-    )
-    monkeypatch.setattr(run_suite, "write_execution_report", lambda **kwargs: "")
-
-    args = SimpleNamespace(
-        suite="2-gpu",
-        partition_id=0,
-        total_partitions=2,
-        filter=None,
-        continue_on_error=False,
-    )
-    exit_code = run_suite._run_partition_assignment(
-        args,
-        tmp_path,
-        PartitionAssignment(case_ids=["a_case"], standalone_files=[standalone_rel]),
-    )
-
-    assert executed_standalone == [standalone_rel]
-    assert exit_code == 1
-
-
 @pytest.fixture
 def log_partition(monkeypatch, tmp_path):
     monkeypatch.delenv("DIFFUSION_RETRY_DIR", raising=False)
@@ -323,7 +293,9 @@ def log_partition(monkeypatch, tmp_path):
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() - 1))
     monkeypatch.setattr(run_suite, "get_case_est_time", lambda case: 1)
     monkeypatch.setattr(
-        run_suite, "get_standalone_file_est_time", lambda suite, file: (1, False)
+        run_suite,
+        "get_standalone_file_est_time",
+        lambda suite, standalone_file: (1, False),
     )
     monkeypatch.setattr(
         run_suite,
@@ -334,7 +306,7 @@ def log_partition(monkeypatch, tmp_path):
         run_suite, "__file__", str(tmp_path / "runner" / "diffusion_suite_runner.py")
     )
 
-    def run(case_source, standalone_source):
+    def run(case_source, standalone_source, *, continue_on_error=False):
         (tmp_path / "test_generation.py").write_text(textwrap.dedent(case_source))
         (tmp_path / "test_standalone.py").write_text(textwrap.dedent(standalone_source))
         args = SimpleNamespace(
@@ -342,7 +314,7 @@ def log_partition(monkeypatch, tmp_path):
             partition_id=0,
             total_partitions=1,
             filter=None,
-            continue_on_error=False,
+            continue_on_error=continue_on_error,
         )
         return run_suite._run_partition_assignment(
             args,
@@ -369,6 +341,7 @@ def test_failure_reasons_follow_successful_standalone_output(log_partition, capf
         def test_standalone():
             print('STANDALONE_FINISHED')
         """,
+        continue_on_error=True,
     )
     output = capfd.readouterr().out
     assert code == 1

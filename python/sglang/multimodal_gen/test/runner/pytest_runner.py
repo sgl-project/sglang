@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -7,10 +8,15 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Sequence
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Sequence
 
 import tabulate
+
+if TYPE_CHECKING:
+    import pytest
 
 _MAX_JOB_RETRIES = 3
 _RETRY_LOCK = threading.Lock()
@@ -162,7 +168,7 @@ def _estimate_failed_test_time(xml_path: str | None, attempt_time: float) -> flo
 
 def _extract_collection_line(full_output: str) -> str | None:
     for line in full_output.splitlines():
-        stripped = line.strip()
+        stripped = line.strip().removeprefix("collecting ... ")
         if stripped.startswith("collected "):
             return stripped
     return None
@@ -321,6 +327,207 @@ def _remaining_retries(path: Path | None) -> int:
     return max(0, int(path.read_text().strip()))
 
 
+class _PytestProgress:
+    def __init__(self, path: Path):
+        self.path = path
+        self.started: set[str] = set()
+        self.failed: set[str] = set()
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self.started.add(report.nodeid)
+        if report.failed:
+            self.failed.add(report.nodeid)
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        # NOTE: Use pytest node IDs so skips and non-parametrized items count as visited.
+        selected = {
+            item.nodeid: f"{item.path}::{item.nodeid.partition('::')[2]}"
+            for item in session.items
+        }
+        self.path.write_text(
+            json.dumps(
+                {
+                    "rootdir": str(session.config.rootpath),
+                    "failed": [
+                        selected[node] for node in selected if node in self.failed
+                    ],
+                    "pending": [
+                        selected[node] for node in selected if node not in self.started
+                    ],
+                }
+            )
+        )
+
+
+def _pytest_attempt_command(argv: list[str], progress_path: Path | None) -> list[str]:
+    if progress_path is None:
+        return [sys.executable, "-m", "pytest", *argv]
+    progress_path.unlink(missing_ok=True)
+    # NOTE: Keep the cwd on sys.path as python -m pytest does.
+    return [
+        sys.executable,
+        "-c",
+        "import runpy, sys; runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+        str(Path(__file__).resolve()),
+        str(progress_path),
+        "-o",
+        f"cache_dir={progress_path.parent / 'cache'}",
+        *argv,
+    ]
+
+
+def _reserve_retry(
+    *,
+    retry_file: Path | None,
+    retries_left: int,
+    deadline: float | None,
+    junit_xml_path: str | None,
+    attempt_time: float,
+) -> bool:
+    if not retries_left:
+        print(f"Job retry limit reached ({_MAX_JOB_RETRIES} retries)")
+        return False
+
+    if deadline is not None:
+        remaining = deadline - time.time()
+        estimate = _estimate_failed_test_time(
+            xml_path=junit_xml_path, attempt_time=attempt_time
+        )
+        # NOTE: Leave headroom for pytest startup and timing variation.
+        required = estimate * 1.1 + 30
+        if remaining < required:
+            print(
+                f"Retry budget exhausted: {remaining:.1f}s remaining, "
+                f"next failed-item retry needs approximately {required:.1f}s. "
+                "Preserving the failing result instead of starting another attempt.",
+                flush=True,
+            )
+            return False
+
+    if retry_file is not None:
+        # NOTE: B200 lanes share a process; separate CI invocations share the file.
+        with _RETRY_LOCK:
+            remaining = _remaining_retries(retry_file)
+            if not remaining:
+                print("Job retry limit reached by another worker.")
+                return False
+            retry_file.parent.mkdir(parents=True, exist_ok=True)
+            retry_file.write_text(str(remaining - 1))
+    return True
+
+
+def _attempt_report(*, attempt: int, mode: str, returncode: int, output: str) -> dict:
+    failed = returncode not in (0, 5)
+    return {
+        "attempt": attempt,
+        "mode": mode,
+        "returncode": returncode,
+        "retryable": failed and _is_retryable_failure(output),
+        "collection_line": _extract_collection_line(output),
+        "failure_tail": _extract_failure_tail(output) if failed else [],
+    }
+
+
+def _run_pytest_attempts(
+    *,
+    options: list[str],
+    files: Sequence[str],
+    junit_xml_path: str | None,
+    failure_summary: list[str] | None,
+    env: dict[str, str] | None,
+    progress_path: Path | None,
+) -> tuple[int, list[str], dict[str, str]]:
+    executed_cases: set[str] = set()
+    case_results: dict[str, str] = {}
+    retry_file = _retry_budget_file()
+    with _RETRY_LOCK:
+        retries_left = _remaining_retries(retry_file)
+    deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")
+    retry_deadline = float(deadline) if deadline else None
+
+    targets = files
+    pending = []
+    rootdir_options = []
+    retry_options = []
+    mode = "initial pass"
+    is_retry = False
+    attempt_reports = []
+    while True:
+        attempt = len(attempt_reports) + 1
+        cmd = _pytest_attempt_command(
+            argv=[*options, *rootdir_options, *retry_options, *targets],
+            progress_path=progress_path,
+        )
+        if progress_path and junit_xml_path:
+            Path(junit_xml_path).unlink(missing_ok=True)
+        print(f"Starting pytest attempt {attempt}: {mode} for {len(targets)} target(s)")
+        attempt_start = time.monotonic()
+        returncode, output = _run_pytest_attempt(cmd=cmd, env=env)
+        if returncode == 5 and progress_path and mode != "initial pass":
+            output += (
+                "\nPytest did not collect the requested retry or continuation items."
+            )
+            print(output.splitlines()[-1], flush=True)
+            returncode = 1
+        attempt_reports.append(
+            _attempt_report(
+                attempt=attempt, mode=mode, returncode=returncode, output=output
+            )
+        )
+        if junit_xml_path:
+            executed_cases.update(parse_junit_xml_for_executed_cases(junit_xml_path))
+            case_results.update(parse_junit_xml_for_case_results(junit_xml_path))
+
+        if returncode == 0 and is_retry:
+            print(f"Recovered retryable failures on attempt {attempt}.")
+            if pending:
+                targets, pending = pending, []
+                mode, is_retry, retry_options = "resume remaining items", False, []
+                continue
+
+        if not attempt_reports[-1]["retryable"] or not _reserve_retry(
+            retry_file=retry_file,
+            retries_left=retries_left,
+            deadline=retry_deadline,
+            junit_xml_path=junit_xml_path,
+            attempt_time=time.monotonic() - attempt_start,
+        ):
+            break
+
+        retries_left -= 1
+        if progress_path is None:
+            retry_options = ["--last-failed"]
+        else:
+            progress = (
+                json.loads(progress_path.read_text()) if progress_path.exists() else {}
+            )
+            if failed := progress.get("failed"):
+                pending = progress["pending"] + pending
+                targets = failed
+                rootdir_options = [f"--rootdir={progress['rootdir']}"]
+                retry_options = ["--last-failed", "--last-failed-no-failures=none"]
+            else:
+                # NOTE: A collection error or crash can leave no reliable failed node.
+                retry_options = []
+        is_retry = True
+        mode = "retry failed items" if retry_options else "retry interrupted selection"
+        print(f"Retryable failure detected on attempt {attempt}. Next mode: {mode}.")
+
+    if returncode == 5:
+        print(
+            "No tests collected (exit code 5). This is expected when filters "
+            "deselect all tests in a partition. Treating as success."
+        )
+    _print_attempt_tail_summary(
+        attempt_reports=attempt_reports, assigned_count=len(files)
+    )
+    if failure_summary is not None and returncode not in (0, 5):
+        failure_summary.extend(
+            _read_failure_reasons(junit_xml_path) or attempt_reports[-1]["failure_tail"]
+        )
+    return (0 if returncode == 5 else returncode, list(executed_cases), case_results)
+
+
 def run_pytest(
     files: Sequence[str],
     filter_expr: str | None = None,
@@ -333,126 +540,29 @@ def run_pytest(
         print("No files to run.")
         return (0, [], {})
 
-    all_executed_cases: set[str] = set()
-    all_case_results: dict[str, str] = {}
-
-    base_cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "-s",
-        "-v",
-        "--tb=short",
-        "--no-header",
-    ]
+    options = ["-s", "-v", "--tb=short", "--no-header"]
     if exitfirst:
-        base_cmd.append("-x")
+        options.append("-x")
     if junit_xml_path:
-        base_cmd.extend(["--junit-xml", junit_xml_path])
+        options.extend(["--junit-xml", junit_xml_path])
     if filter_expr:
-        base_cmd.extend(["-k", filter_expr])
+        options.extend(["-k", filter_expr])
 
-    # separate docker exec calls share the job's budget on disk
-    # concurrent B200 workers reserve retries under the same process lock
-    retry_file = _retry_budget_file()
-    with _RETRY_LOCK:
-        max_retries = _remaining_retries(retry_file)
-    retry_deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")
-    retry_deadline = float(retry_deadline) if retry_deadline else None
-    attempt_reports = []
-    for i in range(max_retries + 1):
-        is_retry = i > 0
-        cmd = list(base_cmd)
-        if is_retry:
-            if retry_file is not None:
-                with _RETRY_LOCK:
-                    remaining = _remaining_retries(retry_file)
-                    if not remaining:
-                        print("Job retry limit reached by another worker.")
-                        break
-                    retry_file.parent.mkdir(parents=True, exist_ok=True)
-                    retry_file.write_text(str(remaining - 1))
-            cmd.append("--last-failed")
-        cmd.extend(files)
-
-        mode = "retry failed items" if is_retry else "initial pass"
-        print(
-            f"Starting pytest attempt {i + 1}/{max_retries + 1}: {mode} "
-            f"for {len(files)} assigned item(s)"
-        )
-
-        attempt_start = time.monotonic()
-        returncode, full_output = _run_pytest_attempt(cmd, env)
-        attempt_time = time.monotonic() - attempt_start
-        retryable = returncode not in (0, 5) and _is_retryable_failure(full_output)
-        attempt_reports.append(
-            {
-                "attempt": i + 1,
-                "mode": mode,
-                "returncode": returncode,
-                "retryable": retryable,
-                "collection_line": _extract_collection_line(full_output),
-                "failure_tail": (
-                    _extract_failure_tail(full_output)
-                    if returncode not in (0, 5)
-                    else []
-                ),
-            }
-        )
-
-        if junit_xml_path:
-            all_executed_cases.update(
-                parse_junit_xml_for_executed_cases(junit_xml_path)
+    with ExitStack() as stack:
+        progress_path = None
+        if exitfirst:
+            directory = stack.enter_context(
+                TemporaryDirectory(prefix="diffusion-pytest-")
             )
-            all_case_results.update(parse_junit_xml_for_case_results(junit_xml_path))
-
-        if returncode == 0:
-            if is_retry:
-                print(f"Recovered retryable failures on attempt {i + 1}.")
-            break
-        if returncode == 5:
-            print(
-                "No tests collected (exit code 5). This is expected when filters "
-                "deselect all tests in a partition. Treating as success."
-            )
-            break
-
-        if not retryable:
-            break
-
-        if i == max_retries:
-            print(f"Job retry limit reached ({_MAX_JOB_RETRIES} retries)")
-            break
-
-        if retry_deadline is not None:
-            remaining = retry_deadline - time.time()
-            retry_estimate = _estimate_failed_test_time(junit_xml_path, attempt_time)
-            # leave headroom for pytest startup and variation in the failed cases
-            required = retry_estimate * 1.1 + 30
-            if remaining < required:
-                print(
-                    f"Retry budget exhausted: {remaining:.1f}s remaining, "
-                    f"next failed-item retry needs approximately {required:.1f}s. "
-                    "Preserving the failing result instead of starting another attempt.",
-                    flush=True,
-                )
-                break
-
-        print(
-            f"Retryable failure detected on attempt {i + 1}. "
-            "Retrying only previously failed items."
+            progress_path = Path(directory) / "progress.json"
+        return _run_pytest_attempts(
+            options=options,
+            files=files,
+            junit_xml_path=junit_xml_path,
+            failure_summary=failure_summary,
+            env=env,
+            progress_path=progress_path,
         )
-
-    _print_attempt_tail_summary(attempt_reports, len(files))
-    if failure_summary is not None and returncode not in (0, 5):
-        failure_summary.extend(
-            _read_failure_reasons(junit_xml_path) or attempt_reports[-1]["failure_tail"]
-        )
-    return (
-        0 if returncode == 5 else returncode,
-        list(all_executed_cases),
-        all_case_results,
-    )
 
 
 def partition_items_by_index(
@@ -461,3 +571,12 @@ def partition_items_by_index(
     return [
         item for i, item in enumerate(items) if i % total_partitions == partition_id
     ]
+
+
+if __name__ == "__main__":
+    import pytest
+
+    _, progress_file, *pytest_args = sys.argv
+    sys.exit(
+        pytest.main(args=pytest_args, plugins=[_PytestProgress(Path(progress_file))])
+    )

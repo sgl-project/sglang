@@ -577,6 +577,40 @@ class TestDiffusionMetricsRouting(unittest.TestCase):
 
 
 class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
+    def test_partitioned_diffusion_suite_honors_caller_policy(self):
+        pr_jobs = _workflow("pr-test.yml")["jobs"]
+        caller = pr_jobs["call-multimodal-gen-tests"]["with"]["continue_on_error"]
+        steps = _workflow("_diffusion-pr-test-stage.yml")["jobs"]["run"]["steps"]
+        suite_step = next(step for step in steps if step.get("id") == "suite")
+        policy = suite_step["env"]["DIFFUSION_CONTINUE_ON_ERROR"]
+
+        for mode, inherited, label, expected in (
+            ("normal PR", "false", None, "false"),
+            ("scheduled or forced full run", "true", None, "true"),
+            ("bypass-fail-fast", "false", "bypass-fail-fast", "true"),
+            ("highest-priority", "false", "highest-priority", "true"),
+        ):
+            with self.subTest(mode=mode):
+                inputs = {
+                    "needs.check-changes.outputs.continue_on_error": inherited,
+                    "contains(github.event.pull_request.labels.*.name, 'bypass-fail-fast')": label
+                    == "bypass-fail-fast",
+                    "contains(github.event.pull_request.labels.*.name, 'highest-priority')": label
+                    == "highest-priority",
+                }
+                self.assertEqual(
+                    _eval_gha_expr(
+                        policy,
+                        {
+                            "inputs.partition_plan": '{"partition_count":2}',
+                            "fromJson(inputs.caller_inputs).continue_on_error": _eval_gha_expr(
+                                caller, inputs
+                            ),
+                        },
+                    ),
+                    expected,
+                )
+
     def test_srt_smoke_probe_uses_runner_prefetch_and_independent_execution(self):
         mm_jobs = _workflow("pr-test-multimodal-gen.yml")["jobs"]
         unit_with = mm_jobs["multimodal-gen-unit-test"]["with"]

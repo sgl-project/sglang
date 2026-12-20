@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from sglang.test.nightly_bench_utils import BenchmarkResult
+from sglang.test.nightly_bench_utils import BenchmarkResult, safe_itl_ms
 from sglang.test.nightly_utils import NightlyBenchmarkRunner
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, ModelLaunchSettings
 
@@ -227,24 +227,32 @@ def run_performance_test(
                     print(f"✓ FTL {measured:.2f} s <= baseline {baseline_ftl_s:.2f} s")
 
             if baseline_itl_ms is not None:
-                measured = (
-                    1000
-                    * largest_batch_result.batch_size
-                    / largest_batch_result.output_throughput
+                measured = safe_itl_ms(
+                    batch_size=largest_batch_result.batch_size,
+                    output_throughput=largest_batch_result.output_throughput,
                 )
-                if measured > baseline_itl_ms:
+                itl_error = None
+                if measured is None:
+                    itl_error = (
+                        "ITL unavailable: "
+                        f"output_throughput={largest_batch_result.output_throughput} tok/s "
+                        f"(batch_size={largest_batch_result.batch_size})"
+                    )
+                elif measured > baseline_itl_ms:
                     itl_error = (
                         f"ITL {measured:.2f} ms > baseline {baseline_itl_ms:.2f} ms "
                         f"(batch_size={largest_batch_result.batch_size})"
                     )
+                else:
+                    print(
+                        f"✓ ITL {measured:.2f} ms <= baseline {baseline_itl_ms:.2f} ms"
+                    )
+
+                if itl_error is not None:
                     print(f"✗ {itl_error}")
                     passed = False
                     error_msg = (
                         itl_error if error_msg is None else f"{error_msg}; {itl_error}"
-                    )
-                else:
-                    print(
-                        f"✓ ITL {measured:.2f} ms <= baseline {baseline_itl_ms:.2f} ms"
                     )
 
             return PerformanceTestResult(

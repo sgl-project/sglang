@@ -45,22 +45,39 @@ def _paths(inputs: Iterable[str]) -> List[str]:
     return out
 
 
-def load_records(inputs: Iterable[str]) -> List[Dict[str, Any]]:
-    """Records of the supported schema (`ok` and `skip`); others are dropped."""
+def load_records(
+    inputs: Iterable[str], *, strict: bool = False
+) -> List[Dict[str, Any]]:
+    """Load supported records, warning on malformed lines unless strict is set."""
     records = []
     for path in _paths(inputs):
-        with open(path, encoding="utf-8") as f:
-            for line in f:
+        with open(file=path, mode="rb") as f:
+            for line_number, line in enumerate(f, start=1):
                 if not line.strip():
                     continue
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line.decode("utf-8"))
+                    if not isinstance(rec, dict):
+                        raise ValueError("expected a benchmark record object")
+                except ValueError as exc:
+                    if strict:
+                        raise
+                    print(f"warning: {path}:{line_number}: {exc}", file=sys.stderr)
+                    continue
                 if rec.get("schema_version") == RECORD_SCHEMA_VERSION:
                     records.append(rec)
     return records
 
 
-def _ok(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [r for r in records if r["status"] == "ok"]
+def _is_valid_p50_us(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
+def _is_valid_ok_record(rec: Dict[str, Any]) -> bool:
+    if rec["status"] != "ok":
+        return False
+    metrics = rec.get("metrics")
+    return isinstance(metrics, dict) and _is_valid_p50_us(metrics.get("p50_us"))
 
 
 def _key(rec: Dict[str, Any]) -> Key:
@@ -71,17 +88,27 @@ def _run_of(rec: Dict[str, Any]) -> str:
     return rec["run"]["id"] or rec["run"]["process"]
 
 
-def build(records: List[Dict[str, Any]], *, window: int) -> Dict[str, Any]:
-    """Median p50 and MAD of each case over its latest `window` runs."""
+def _dedup_latest_per_run(
+    records: Iterable[Dict[str, Any]],
+) -> Dict[Key, Dict[str, Dict[str, Any]]]:
     by_key: Dict[Key, Dict[str, Dict[str, Any]]] = {}
-    for rec in _ok(records):
+    for rec in records:
+        if not _is_valid_ok_record(rec):
+            continue
         runs = by_key.setdefault(_key(rec), {})
         run = _run_of(rec)
-        # A retried case appears twice in one run; keep the later measurement.
+        # NOTE: Retried cases can span artifacts, so use timestamps over file order.
         if run not in runs or rec["timestamp"] > runs[run]["timestamp"]:
             runs[run] = rec
+    return by_key
+
+
+def build(records: List[Dict[str, Any]], *, window: int) -> Dict[str, Any]:
+    """Median p50 and MAD of each case over its latest `window` runs."""
+    if window < 1:
+        raise ValueError("window must be >= 1")
     cases = []
-    for (case_id, gpu), runs in sorted(by_key.items()):
+    for (case_id, gpu), runs in sorted(_dedup_latest_per_run(records).items()):
         latest = sorted(runs.values(), key=lambda r: r["timestamp"])[-window:]
         p50s = [r["metrics"]["p50_us"] for r in latest]
         median = statistics.median(p50s)
@@ -113,13 +140,16 @@ def compare(
 ) -> List[Dict[str, Any]]:
     """One row per case in both sets. The gate and tolerance come from the
     current record, so a change that edits a benchmark's annotation applies it."""
-    base = {(c["case_id"], c["gpu_name"]): c for c in baseline["cases"]}
-    current: Dict[Key, List[Dict[str, Any]]] = {}
-    for rec in _ok(records):
-        if _key(rec) in base:
-            current.setdefault(_key(rec), []).append(rec)
+    base = {
+        (c["case_id"], c["gpu_name"]): c
+        for c in baseline["cases"]
+        if _is_valid_p50_us(c["p50_us"])
+    }
     rows = []
-    for key, recs in sorted(current.items()):
+    for key, runs in sorted(_dedup_latest_per_run(records).items()):
+        if key not in base:
+            continue
+        recs = runs.values()
         last = max(recs, key=lambda r: r["timestamp"])
         b = base[key]
         cur_us = statistics.median(r["metrics"]["p50_us"] for r in recs)
@@ -221,6 +251,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.cmd == "build":
+        if args.window < 1:
+            p_build.error("--window must be >= 1")
         baseline = build(load_records(args.inputs), window=args.window)
         _write(args.out, json.dumps(baseline, indent=1))
         print(f"baseline: {len(baseline['cases'])} cases -> {args.out}")

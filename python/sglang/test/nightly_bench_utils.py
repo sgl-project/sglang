@@ -1,5 +1,6 @@
 import json
 import os
+from math import inf
 from typing import List, Optional
 
 from pydantic import BaseModel
@@ -9,6 +10,40 @@ from pydantic import BaseModel
 # We should refactor them to reduce the code duplication.
 # 1. Delete the BenchmarkResult use ServerBatchResult directly.
 # 2. Merge all related markdown rendering functions into ServerBatchResult
+
+
+def _raw_itl_ms(batch_size: int, output_throughput: float) -> float:
+    return 1 / (output_throughput / batch_size) * 1000
+
+
+def safe_itl_ms(batch_size: int, output_throughput: float) -> Optional[float]:
+    if batch_size <= 0 or not 0 < output_throughput < inf:
+        return None
+
+    try:
+        itl = _raw_itl_ms(batch_size=batch_size, output_throughput=output_throughput)
+    except ZeroDivisionError:
+        # NOTE: A positive per-request throughput can underflow to zero.
+        return None
+    return itl if 0 < itl < inf else None
+
+
+def safe_cost_per_million(
+    throughput: float, hourly_cost: float, util: float = 1.0
+) -> Optional[float]:
+    if not (0 < throughput < inf and 0 < hourly_cost < inf and 0 < util < inf):
+        return None
+
+    effective_throughput = throughput * util
+    if not 0 < effective_throughput < inf:
+        return None
+
+    cost = 1e6 / effective_throughput / 3600 * hourly_cost
+    return cost if 0 < cost < inf else None
+
+
+def _fmt_metric(value: Optional[float], fmt: str = ".2f") -> str:
+    return format(value, fmt) if value is not None and 0 < value < inf else "n/a"
 
 
 class BenchmarkResult(BaseModel):
@@ -38,21 +73,39 @@ class BenchmarkResult(BaseModel):
     ) -> str:
         """Convert this benchmark result to a markdown table row."""
 
-        itl = 1 / (self.output_throughput / self.batch_size) * 1000
+        itl = safe_itl_ms(
+            batch_size=self.batch_size, output_throughput=self.output_throughput
+        )
+        input_throughput = _fmt_metric(self.input_throughput)
+        output_throughput = _fmt_metric(self.output_throughput)
 
         if not include_latency_breakdown:
-            hourly_cost_per_gpu = 2  # $2/hour for one H100
-            hourly_cost = hourly_cost_per_gpu * 1  # Assuming tp_size = 1 for simplicity
-            input_util = 0.7
-            accept_length = round(self.acc_length, 2) if self.acc_length > 0 else "n/a"
-            input_cost = 1e6 / (self.input_throughput * input_util) / 3600 * hourly_cost
-            output_cost = 1e6 / self.output_throughput / 3600 * hourly_cost
+            hourly_cost = 2  # NOTE: The report assumes one H100 at $2/hour.
+            accept_length = (
+                round(self.acc_length, ndigits=2)
+                if self.acc_length is not None and 0 < self.acc_length < inf
+                else "n/a"
+            )
+            input_cost = safe_cost_per_million(
+                throughput=self.input_throughput, hourly_cost=hourly_cost, util=0.7
+            )
+            output_cost = safe_cost_per_million(
+                throughput=self.output_throughput, hourly_cost=hourly_cost
+            )
 
-            return f"| {self.batch_size} | {self.input_len} | {self.latency:.2f} | {self.input_throughput:.2f} | {self.output_throughput:.2f} | {accept_length} | {itl:.2f} | {input_cost:.2f} | {output_cost:.2f} |\n"
+            return (
+                f"| {self.batch_size} | {self.input_len} | {self.latency:.2f} | "
+                f"{input_throughput} | {output_throughput} | {accept_length} | "
+                f"{_fmt_metric(itl)} | {_fmt_metric(input_cost)} | {_fmt_metric(output_cost)} |\n"
+            )
 
         acc_latency_str = f"{acc_latency:.2f}" if acc_latency is not None else "n/a"
 
-        return f"| {self.batch_size} | {self.input_len} | {self.output_len} | {self.latency:.2f} | {self.last_ttft:.2f} | {itl:.2f} | {self.input_throughput:.2f} | {self.output_throughput:.2f} | {acc_latency_str} |\n"
+        return (
+            f"| {self.batch_size} | {self.input_len} | {self.output_len} | "
+            f"{self.latency:.2f} | {self.last_ttft:.2f} | {_fmt_metric(itl)} | "
+            f"{input_throughput} | {output_throughput} | {acc_latency_str} |\n"
+        )
 
 
 def generate_markdown_report(
@@ -62,6 +115,9 @@ def generate_markdown_report(
     include_latency_breakdown: bool = False,
 ) -> str:
     """Generate a markdown report from a list of BenchmarkResult object from a single run."""
+    if not results:
+        return ""
+
     # Build model header with run_name if it's not "default"
     model_header = results[0].model_path
     if results[0].run_name and results[0].run_name != "default":
@@ -104,8 +160,11 @@ def generate_simple_markdown_report(
 
     Drops the leading result when it is a warmup run, which the caller requests
     by repeating the first batch size. Some suites require the raw ITL
-    calculation to fail on zero throughput instead of reporting zero.
+    calculation to fail on zero throughput.
     """
+    if not results:
+        return ""
+
     model_header = results[0].model_path
     if results[0].run_name and results[0].run_name != "default":
         model_header += f" ({results[0].run_name})"
@@ -125,14 +184,23 @@ def generate_simple_markdown_report(
     )
 
     for result in report_results:
-        itl = (
-            1 / (result.output_throughput / result.batch_size) * 1000
-            if not guard_itl or result.output_throughput > 0
-            else 0
-        )
+        if guard_itl:
+            itl = safe_itl_ms(
+                batch_size=result.batch_size, output_throughput=result.output_throughput
+            )
+            itl_str = _fmt_metric(itl)
+            input_throughput = _fmt_metric(result.input_throughput)
+            output_throughput = _fmt_metric(result.output_throughput)
+        else:
+            itl = _raw_itl_ms(
+                batch_size=result.batch_size, output_throughput=result.output_throughput
+            )
+            itl_str = f"{itl:.2f}"
+            input_throughput = f"{result.input_throughput:.2f}"
+            output_throughput = f"{result.output_throughput:.2f}"
         summary += (
             f"| {result.batch_size} | {result.input_len} | {result.latency:.2f} | "
-            f"{result.input_throughput:.2f} | {result.output_throughput:.2f} | {itl:.2f} |\n"
+            f"{input_throughput} | {output_throughput} | {itl_str} |\n"
         )
 
     return summary

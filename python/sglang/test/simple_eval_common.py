@@ -501,6 +501,11 @@ def map_with_progress(f: callable, xs: List[Any], num_threads: int):
     """
     Apply f to each element of xs, using a ThreadPool, and show progress.
     """
+    if not xs:
+        return []
+    if num_threads < 1:
+        raise ValueError(f"num_threads must be at least 1, got {num_threads}")
+
     if os.getenv("debug"):
         return list(map(f, tqdm(xs, total=len(xs))))
     else:

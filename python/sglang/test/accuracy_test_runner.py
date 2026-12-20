@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
@@ -159,6 +160,18 @@ def _run_simple_eval(
             kill_process_tree(process.pid)
 
 
+def resolve_accuracy_score(metrics: dict) -> float:
+    for key in ("mean_score", "score", "accuracy"):
+        score = metrics.get(key)
+        if score is not None:
+            if not math.isfinite(score):
+                raise ValueError(
+                    f"Accuracy score {key!r} must be finite, got {score!r}"
+                )
+            return score
+    raise ValueError("Missing accuracy score (mean_score, score, or accuracy)")
+
+
 def run_accuracy_test(
     model: ModelLaunchSettings,
     params: AccuracyTestParams,
@@ -193,7 +206,14 @@ def run_accuracy_test(
         skip_server_launch=skip_server_launch,
     )
 
-    if not success:
+    score = None
+    if success:
+        try:
+            score = resolve_accuracy_score(metrics)
+        except ValueError as exc:
+            error = str(exc)
+
+    if score is None:
         print(f"✗ Accuracy test failed for {model.model_path}: {error}")
         return AccuracyTestResult(
             model=model.model_path,
@@ -205,13 +225,6 @@ def run_accuracy_test(
             variant=model.variant,
         )
 
-    # Validate against baseline
-    # Handle different metric key names: "score", "mean_score" (for GPQA with repeat), "accuracy"
-    score = (
-        metrics.get("score")
-        or metrics.get("mean_score")
-        or metrics.get("accuracy", 0.0)
-    )
     passed = score >= params.baseline_accuracy
     latency = metrics.get("latency")
 
