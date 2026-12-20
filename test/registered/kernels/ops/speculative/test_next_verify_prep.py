@@ -428,7 +428,7 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
 def test_dspark_commit_swa_graph():
     from sglang.kernels.ops.speculative.dspark.commit_swa import committed_swa_locations
 
-    # An odd width splits a request across the 256-slot block boundary.
+    # An odd width splits requests across block boundaries.
     bs, width = 87, 3
     loc = torch.arange(bs * width, device="cuda")
     loc[-1] = -1
@@ -442,9 +442,14 @@ def test_dspark_commit_swa_graph():
 
     for length in (width, 1, 0):
         lens.fill_(length)
+        if length < width:
+            # Rejected slots can contain locations outside the mapping.
+            loc.view(bs, width)[:, length:] = mapping.numel() + 1
         graph.replay()
         committed = torch.arange(width, device="cuda") < lens[:, None]
-        expected = torch.where(committed.flatten(), mapping[loc], -1).int()
+        expected = torch.full_like(out, -1)
+        mask = committed.flatten()
+        expected[mask] = mapping[loc[mask]].int()
         torch.testing.assert_close(out, expected)
 
 

@@ -1,4 +1,4 @@
-"""Compare warm DSpark SWA commit latency with and without slot specialization."""
+"""Compare warm DSpark SWA commit latency against the original static kernel."""
 
 import torch
 import triton
@@ -12,14 +12,13 @@ register_cuda_ci(
     est_time=15, stage="base-b-kernel-benchmark", runner_config="1-gpu-b200"
 )
 
-# Odd widths can lose a vector store when the total slot count becomes dynamic.
-# At width 6, batches 42 and 43 straddle the 256-slot block boundary.
+# At width 6, cover both sides of the 128- and 256-slot block boundaries.
 CASES = [(3, 80), (5, 72)] + [
-    (6, bs) for bs in (1, 2, 4, 8, 16, 32, 42, 43, 64, 72, 80, 96, 128, 256)
+    (6, bs) for bs in (1, 2, 4, 8, 16, 21, 22, 32, 42, 43, 64, 72, 80, 96, 128, 256)
 ]
 
 
-# Keep the original constexpr bound as a reference for the cost of a runtime mask.
+# Keep the original constexpr bound and block size as the baseline.
 @triton.jit
 def _static_slots_kernel(
     LOC,
