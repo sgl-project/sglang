@@ -800,7 +800,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             )
 
         self.assertTrue(outcome.admitted)
-        self.assertIs(outcome.verdict, AddReqResult.CONTINUE)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         # Reclaim had to make host room, and the match was pinned meanwhile.
         self.assertTrue(pins_during_host_eviction)
         for full_pin, swa_pin in pins_during_host_eviction:
@@ -845,7 +845,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         )
 
         self.assertTrue(outcome.admitted)
-        self.assertIs(outcome.verdict, AddReqResult.CONTINUE)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         self.assertEqual(len(self.controller.load_queue), 1)
         # The queued load blocks every page move. The batch's own extend and
         # the pending decode tokens still fit.
@@ -918,7 +918,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             req, has_chunked_req=False, truncation_align_size=None
         )
         self.assertTrue(outcome.admitted)
-        self.assertIs(outcome.verdict, AddReqResult.CONTINUE)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         (op,) = self.controller.load_queue
         (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
         owner = self.cache.prefix_device_indices(req)[-len(window.device_indices) :]
@@ -952,7 +952,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             req, has_chunked_req=False, truncation_align_size=None
         )
         self.assertTrue(outcome.admitted)
-        self.assertIs(outcome.verdict, AddReqResult.CONTINUE)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         (op,) = self.controller.load_queue
         (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
         prefix = self.cache.prefix_device_indices(req)
@@ -1012,7 +1012,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             first_req, has_chunked_req=False, truncation_align_size=None
         )
         self.assertTrue(outcome.admitted)
-        self.assertIs(outcome.verdict, AddReqResult.CONTINUE)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         (op,) = self.controller.load_queue
         (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
         self.assertEqual(dict(swa.usage.fixed), {})
@@ -1029,7 +1029,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         )
 
         self.assertTrue(outcome.admitted)
-        self.assertIs(outcome.verdict, AddReqResult.CONTINUE)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         self.assertEqual(len(self.controller.load_queue), 2)
         self.assertFalse(torch.equal(before, self.rows.swa_rows(window.device_indices)))
         self.cache.ready_to_load_host_cache()

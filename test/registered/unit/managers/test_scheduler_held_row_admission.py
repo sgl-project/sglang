@@ -88,7 +88,7 @@ class _Adder(PrefillAdder):
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         self._admit(req)
-        return PrefillOutcome(admitted=True, verdict=AddReqResult.CONTINUE)
+        return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
 
 class _BatchBuilt(Exception):

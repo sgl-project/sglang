@@ -89,7 +89,7 @@ def _add_req(adder, req, *, has_chunked_req=False, truncation_align_size=None):
         req,
         has_chunked_req=has_chunked_req,
         truncation_align_size=truncation_align_size,
-    ).verdict
+    ).scan_verdict
 
 
 class TestPrefillAdder(CustomTestCase):
@@ -851,7 +851,7 @@ class TestPrefillAdder(CustomTestCase):
                     )
                     self.assertTrue(outcome.admitted)
                     self.assertEqual(len(adder.can_run_list), i + 1)
-                    self.assertEqual(outcome.verdict, verdict)
+                    self.assertEqual(outcome.scan_verdict, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
     def test_a_later_admitted_request_is_in_the_next_projection(self):
@@ -1346,7 +1346,7 @@ class TestPrefillAdder(CustomTestCase):
                     expected = AddReqResult.OTHER
                 else:
                     expected = AddReqResult.CONTINUE
-                self.assertIs(outcome.verdict, expected)
+                self.assertIs(outcome.scan_verdict, expected)
 
     def test_swa_partial_host_restore_fails_loudly_before_request_commit(self):
         adder, req = self._build_hicache_restore_admission(
@@ -1636,7 +1636,7 @@ class TestPrefillAdder(CustomTestCase):
                     req, has_chunked_req=False, truncation_align_size=None
                 )
                 self.assertFalse(outcome.admitted)
-                self.assertIs(outcome.verdict, expected)
+                self.assertIs(outcome.scan_verdict, expected)
                 self.assertEqual(adder.can_run_list, [])
                 self.assertIsNone(adder.new_chunked_req)
 

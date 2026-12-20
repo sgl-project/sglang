@@ -5733,19 +5733,19 @@ class Scheduler(
                         if self.enable_lora:
                             running_loras.add(req.lora_id)
 
-                    if outcome.verdict == AddReqResult.NO_TOKEN:
+                    if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                         running_batch.batch_is_full = (
                             adder.batch_is_full_after_rejection(req)
                         )
                         if not outcome.admitted:
                             self.prefill_admission_no_token = True
 
-                if outcome.verdict == AddReqResult.UNSCHEDULABLE:
+                if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
-                if outcome.verdict != AddReqResult.CONTINUE:
+                if outcome.scan_verdict != AddReqResult.CONTINUE:
                     break
 
             for req in unschedulable:

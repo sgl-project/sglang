@@ -105,7 +105,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             batch_is_full_after_rejection=Mock(return_value=True),
             add_one_req=Mock(
                 return_value=PrefillOutcome(
-                    admitted=False, verdict=AddReqResult.NO_TOKEN
+                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
                 )
             ),
         )
@@ -270,7 +270,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             self.assertFalse(first.kv.holds_mamba)
             self.assertIsNone(first.kv.mamba_cow_src_index)
             self.assertEqual(second.kv.mamba_pool_idx.item(), 10)
-            return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
+            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.NO_TOKEN)
 
         self.adder.add_one_req.side_effect = reject
         sched.get_new_batch_prefill(sched.running_batch)
@@ -293,7 +293,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
         def admit_last(req, **kwargs):
             self.adder.can_run_list.append(req)
-            return PrefillOutcome(admitted=True, verdict=AddReqResult.NO_TOKEN)
+            return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.NO_TOKEN)
 
         # Stop at the handoff to batch construction.
         class Admitted(Exception):
@@ -330,7 +330,9 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 def reject(req, **kwargs):
                     self.assertFalse(req.kv.holds_mamba)
                     self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)
-                    return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
+                    return PrefillOutcome(
+                        admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                    )
 
                 self.adder.add_one_req.side_effect = reject
                 sched.get_new_batch_prefill(sched.running_batch)
@@ -345,7 +347,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
         def replace_record(req, **kwargs):
             req.kv = replacement
-            return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
+            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.NO_TOKEN)
 
         self.adder.memory_budget.has_state_slots = True
         self.adder.add_one_req.side_effect = replace_record

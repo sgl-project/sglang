@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 class PrefixMatchMode(Enum):
     PROBE = auto()  # Refresh the hit without staging a working copy.
     PREFILL = auto()
-    DEFERRED = auto()  # Stage the copy, bind its destination with the row.
+    PREFILL_DEFERRED_SLOT = auto()  # Stage the copy, bind its destination with the row.
 
     def match(
         self,
@@ -39,7 +39,7 @@ class PrefixMatchMode(Enum):
             tree_cache,
             token_ids,
             cow_mamba=self is not PrefixMatchMode.PROBE and tree_cache.supports_mamba(),
-            defer_cow_slot=self is PrefixMatchMode.DEFERRED,
+            defer_cow_slot=self is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
             max_prefix_len=max_prefix_len,
         )
         # Starting a new round also resets hints a ranking probe can leave intact.
@@ -61,14 +61,16 @@ class PrefillMatcher:
     ):
         self._cache = tree_cache
         self._allocator = allocator
-        self._slots = allocator.state_slots
+        self._state_slots = allocator.state_slots
         # Admission prices a deferred destination before taking it.
         self._mode = (
-            PrefixMatchMode.DEFERRED
+            PrefixMatchMode.PREFILL_DEFERRED_SLOT
             if budget.has_state_slots or shares_memory(allocator)
             else PrefixMatchMode.PREFILL
         )
-        self._group = self._slots if self._mode is PrefixMatchMode.PREFILL else None
+        self._group = (
+            self._state_slots if self._mode is PrefixMatchMode.PREFILL else None
+        )
         self._queue_size = queue_size
 
     def __enter__(self) -> PrefillMatcher:
@@ -83,8 +85,8 @@ class PrefillMatcher:
     @contextmanager
     def match(self, req: Req) -> Iterator[Callable[[], None]]:
         """Keep the match on admission. All other exits release its provisional state."""
-        before = req.kv if self._slots is not None else None
-        had_slot = before is not None and before.holds_mamba
+        previous_kv = req.kv if self._state_slots is not None else None
+        had_state_slot = previous_kv is not None and previous_kv.holds_mamba
         retained = False
 
         def keep_match() -> None:
@@ -95,10 +97,10 @@ class PrefillMatcher:
             req.init_next_round_input(self._cache, match_mode=self._mode)
             yield keep_match
         finally:
-            if not retained and before is not None:
-                self._discard(req, before, had_slot)
+            if not retained and previous_kv is not None:
+                self._discard(req, previous_kv, had_state_slot)
 
-    def _discard(self, req: Req, kv: ReqKvInfo, had_slot: bool) -> None:
+    def _discard(self, req: Req, kv: ReqKvInfo, had_state_slot: bool) -> None:
         if req.kv is not kv:
             return
         # On retry the request may already hold the session's record at entry.
@@ -107,7 +109,7 @@ class PrefillMatcher:
             return
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
-        if kv.holds_mamba and not had_slot:
+        if kv.holds_mamba and not had_state_slot:
             kv_storage_of(
                 self._cache.req_to_token_pool, self._allocator
             ).release_state_slot(req)

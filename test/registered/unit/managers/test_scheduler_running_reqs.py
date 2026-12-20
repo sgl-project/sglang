@@ -206,7 +206,9 @@ class TestRunningReqsHooks(CustomTestCase):
                 return True
 
             def add_one_req(self, req, **_):
-                return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
+                return PrefillOutcome(
+                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                )
 
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = True

@@ -339,7 +339,7 @@ class LLaDAImageTextEncoderRunner:
                 raise RuntimeError(
                     "Insufficient prefill capacity for LLaDA-Image conditioning"
                 )
-            if result.verdict != AddReqResult.CONTINUE:
+            if result.scan_verdict != AddReqResult.CONTINUE:
                 break
 
         if len(adder.can_run_list) != len(reqs):
