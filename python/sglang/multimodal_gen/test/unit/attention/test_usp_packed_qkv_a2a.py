@@ -4,8 +4,10 @@ unpacked path. The collective is emulated in-process with exact
 r-th chunk); the pack kernel and unpack views run unmodified on the
 accelerator."""
 
+import contextlib
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -15,6 +17,20 @@ from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
 
 _USP = "sglang.multimodal_gen.runtime.layers.usp"
+
+
+@contextlib.contextmanager
+def _emulated_ulysses_a2a(a2a_fn, world: int):
+    """Run USP input exchanges through an in-process collective without SP init."""
+    with (
+        patch(f"{_USP}._usp_all_to_all_single", a2a_fn),
+        patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+        patch(f"{_USP}.get_sp_group", return_value=SimpleNamespace(ulysses_group=None)),
+        patch(f"{_USP}.flashinfer_ulysses.exchange", return_value=None),
+        patch(f"{_USP}.flashinfer_ulysses.exchange_qkv", return_value=None),
+        patch(f"{_USP}._ipc_ready_group", return_value=None),
+    ):
+        yield
 
 
 @unittest.skipIf(
@@ -100,8 +116,7 @@ class TestA2AStagingBuffer(CustomTestCase):
             )
             with (
                 torch.no_grad(),
-                patch(f"{_USP}._usp_all_to_all_single", staging_a2a),
-                patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+                _emulated_ulysses_a2a(staging_a2a, world),
             ):
                 k_out = usp_mod._usp_input_all_to_all(k, head_dim=head_dim)
                 k_before = k_out.clone()
@@ -178,10 +193,7 @@ class TestPackedQKVInputA2A(CustomTestCase):
                 return torch.empty_like(x)
             return recvs.pop(0).reshape(x.shape)
 
-        with (
-            patch(f"{_USP}._usp_all_to_all_single", fake_a2a),
-            patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
-        ):
+        with _emulated_ulysses_a2a(fake_a2a, world):
             for r in range(world):
                 fn(r)
             recvs = [
@@ -240,8 +252,7 @@ class TestPackedQKVInputA2A(CustomTestCase):
 
         with (
             torch.no_grad(),
-            patch(f"{_USP}._usp_all_to_all_single", counting_a2a),
-            patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            _emulated_ulysses_a2a(counting_a2a, world),
         ):
             self.assertTrue(usp_mod._can_use_packed_qkv_a2a_4d(*shard, world))
             usp_mod._usp_input_all_to_all_qkv(*shard)
