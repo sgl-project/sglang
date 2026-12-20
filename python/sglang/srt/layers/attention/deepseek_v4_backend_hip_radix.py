@@ -118,6 +118,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -2511,6 +2514,8 @@ class DeepseekV4HipRadixBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         self.forward_metadata = tail_metadata
         window = self.token_to_kv_pool.request_window
         if window is not None:
