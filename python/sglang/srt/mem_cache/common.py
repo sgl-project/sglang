@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 import numpy as np
 import torch
@@ -14,7 +14,10 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_indices,
 )
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    PageInterleavePoolAllocator,
+    page_interleave_shard_size,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     EvictParams,
@@ -57,6 +60,8 @@ class RetractionBackup(NamedTuple):
     mamba_cpu: Any = None
     # Finish events of the copies still filling the host slots.
     copy_events: tuple = ()
+    # Request-owned snapshots: the existing CPU discard path drops these too.
+    draft_cpu_tensors: tuple[Any, ...] = ()
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
@@ -93,9 +98,12 @@ def free_kv_row_segments(
     *,
     window_evicted_seqlen: int,
     window_dead_lo: int = 0,
+    rotation_base: Optional[int] = None,
 ) -> None:
     """Free ascending disjoint ``(kv_indices, start_pos)`` segments of one
-    request's kv row; ``[window_dead_lo, window_evicted_seqlen)`` goes back full-side only."""
+    request's kv row; ``[window_dead_lo, window_evicted_seqlen)`` goes back full-side only.
+    ``rotation_base``: the row's rotation base under logical-page KV sharding
+    (see ``PageInterleavePoolAllocator.free_segment``)."""
     dead_lo, dead_hi = window_dead_lo, max(window_evicted_seqlen, window_dead_lo)
     swa_dead: list[tuple[torch.Tensor, int]] = []
     swa_alive: list[tuple[torch.Tensor, int]] = []
@@ -129,7 +137,12 @@ def free_kv_row_segments(
     if swa_alive:
         if is_cp_sharded_padded():
             swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
-        allocator.free_segments(swa_alive)
+        if rotation_base is not None and isinstance(
+            allocator, PageInterleavePoolAllocator
+        ):
+            allocator.free_segments(swa_alive, rotation_base=rotation_base)
+        else:
+            allocator.free_segments(swa_alive)
 
 
 def _req_radix_key(
@@ -339,6 +352,20 @@ def retraction_needs_rebootstrap(
     ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
 
 
+def decode_retraction_strategy(
+    allocator: BaseTokenToKVPoolAllocator, backend: str
+) -> Literal["abort", "rebootstrap", "snapshot"]:
+    """Select the pool's backup path before checking individual requests."""
+    state = allocator.state
+    if backend == "none" or (state is not None and not state.backs_up_state):
+        return "abort"
+    if retraction_needs_rebootstrap(allocator):
+        return "rebootstrap"
+    if backend not in ("cpu_tensor", "host_pool"):
+        raise ValueError(f"Unknown retraction backup backend: {backend}")
+    return "snapshot"
+
+
 def backup_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
@@ -348,21 +375,22 @@ def backup_kv_cache(
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
-    state = token_to_kv_pool_allocator.state
-    if backend == "none" or (state is not None and not state.backs_up_state):
+    strategy = decode_retraction_strategy(
+        allocator=token_to_kv_pool_allocator, backend=backend
+    )
+    if strategy == "abort":
         return False
-    if retraction_needs_rebootstrap(token_to_kv_pool_allocator):
+    if strategy == "rebootstrap":
         if not req.resumable_by_rebootstrap:
             return False
         # Drain the in-flight forward before its slots can receive recomputed KV.
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
+    assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
-    if backend != "host_pool":
-        raise ValueError(f"Unknown retraction backup backend: {backend}")
     if req.seqlen <= 1:
         return True
 
@@ -459,6 +487,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if trims_inflight_sampled_tail(tree_cache):
+        owned_kv_len = drop_inflight_sampled_tail(req, owned_kv_len)
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -469,8 +499,20 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
+    if req.kv_rotation_base is not None and req.last_node is not None:
+        # The frees below type the row's pages by this base, so it must still
+        # be the base of the chain the row sits on (host-only check).
+        node_base = tree_cache.rotation_base_of(req.last_node)
+        assert node_base is None or node_base == req.kv_rotation_base, (
+            f"req.kv_rotation_base ({req.kv_rotation_base}) out of sync with "
+            f"req.last_node rotation base ({node_base})"
+        )
     # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    tree_cache.free_kv_row(
+        req.kv,
+        [(req.kv.cache_protected_len, owned_kv_len)],
+        rotation_base=req.kv_rotation_base,
+    )
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(
@@ -482,6 +524,32 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
     ).release_row(req)
     req.kv.mark_kv_released()
+
+
+def drop_inflight_sampled_tail(req: Req, kv_len: int) -> int:
+    """Under the overlap scheduler, a request that stops on its last sampled
+    token still runs one more decode row, which forwards that token; so does a
+    length finish in a loop that does not skip a finishing decode (PD decode).
+    Without overlap its KV is never computed and the next turn prefills it.
+    Leave it out of what the request keeps, so later turns read the same KV
+    under either scheduler. Spec decoding commits whole
+    verified runs and keeps its own. Callers check trims_inflight_sampled_tail."""
+    if (
+        not req.finished_len
+        or req.finished_len != len(req.output_ids)
+        or kv_len != len(req.origin_input_ids) + req.finished_len
+        or get_spec().speculative_algorithm is not None
+    ):
+        return kv_len
+    return kv_len - 1
+
+
+def trims_inflight_sampled_tail(tree_cache: BasePrefixCache) -> bool:
+    """Whether release may leave out (and free) the slot the in-flight decode row
+    still writes. Not for mamba trees, whose recurrent state cannot give back one
+    token, nor for caches whose loads into a freed slot are not ordered behind
+    the forward stream."""
+    return not tree_cache.supports_mamba() and tree_cache.fences_loads_behind_forward
 
 
 def _release_overallocated_kv_indices(
@@ -500,10 +568,18 @@ def _release_overallocated_kv_indices(
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
     ):
         # A stop landing before the last committed token does the same, via
-        # effective_kv_committed_len().
-        assert start_p == end_p or (
-            req.finished_len is not None
-            and len(req.origin_input_ids) + req.finished_len < req.kv.kv_committed_len
+        # effective_kv_committed_len(), and so does a finish whose last token the
+        # overlap scheduler's next decode row forwarded (drop_inflight_sampled_tail
+        # then starts the free one token early).
+        finished_end = (
+            None
+            if req.finished_len is None
+            else len(req.origin_input_ids) + req.finished_len
+        )
+        assert (
+            start_p == end_p
+            or (finished_end is not None and finished_end < req.kv.kv_committed_len)
+            or (finished_end == req.kv.kv_committed_len and start_p == finished_end - 1)
         ), (
             f"Unexpected overallocated KV cache, {req.kv.kv_committed_len=}, {req.kv.kv_allocated_len=}"
         )
@@ -518,7 +594,9 @@ def _release_overallocated_kv_indices(
     if start_p < end_p:
         # start_p is aligned to the allocator's page above, so it never shares a
         # page with the tail free_kv_row in this group.
-        tree_cache.free_kv_row(req.kv, [(start_p, end_p)])
+        tree_cache.free_kv_row(
+            req.kv, [(start_p, end_p)], rotation_base=req.kv_rotation_base
+        )
 
 
 def available_and_evictable_str(tree_cache: BasePrefixCache) -> str:

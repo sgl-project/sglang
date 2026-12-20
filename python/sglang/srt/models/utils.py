@@ -14,23 +14,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
 from sglang.srt.runtime_context import get_spec
-from sglang.srt.utils import (
-    is_cuda,
-    is_hip,
-    is_npu,
-)
-
-if TYPE_CHECKING:
-    pass
-
-_is_cuda = is_cuda()
-_is_hip = is_hip()
+from sglang.srt.utils import is_npu
 
 
 def keeps_no_quant_config(hf_config, quant_config) -> None:
@@ -46,6 +35,25 @@ def npu_draft_quant_config(hf_config, quant_config):
     if is_npu() and get_spec().speculative_draft_model_quantization is None:
         return None
     return quant_config
+
+
+def configure_eagle3_capture(model, layer_ids: list[int] | None) -> None:
+    model.capture_aux_hidden_states = True
+    if layer_ids is None:
+        num_layers = model.config.num_hidden_layers
+        model.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
+    else:
+        # SGLang captures before layer i. A checkpoint asking for the output
+        # of layer k therefore needs the input of layer k + 1.
+        model.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+
+def configure_dflash_capture(model, layer_ids: list[int]) -> None:
+    if layer_ids is None:
+        raise ValueError("DFLASH requires explicit layer_ids for aux hidden capture.")
+
+    model.capture_aux_hidden_states = True
+    model.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:
@@ -76,39 +84,92 @@ def compute_cu_seqlens_from_grid_numpy(grid_thw: torch.Tensor) -> torch.Tensor:
     return cu_seqlens
 
 
-class RotaryPosMixin:
-    @staticmethod
-    @lru_cache(maxsize=1024)
-    def rot_pos_ids(h: int, w: int, spatial_merge_size: int) -> torch.Tensor:
-        if isinstance(h, torch.Tensor):
-            h = int(h.item())
-        if isinstance(w, torch.Tensor):
-            w = int(w.item())
-        if isinstance(spatial_merge_size, torch.Tensor):
-            spatial_merge_size = int(spatial_merge_size.item())
-        hpos_ids = np.broadcast_to(np.arange(h).reshape(h, 1), (h, w))
-        h_div = h // spatial_merge_size
-        w_div = w // spatial_merge_size
-        hpos_ids = hpos_ids.reshape(
-            h_div,
-            spatial_merge_size,
-            w_div,
-            spatial_merge_size,
-        )
-        hpos_ids = hpos_ids.transpose(0, 2, 1, 3)
-        hpos_ids = hpos_ids.flatten()
+@lru_cache(maxsize=1024)
+def merge_block_positions(h: int, w: int, spatial_merge_size: int) -> torch.Tensor:
+    hpos_ids = np.broadcast_to(np.arange(h).reshape(h, 1), (h, w))
+    h_div = h // spatial_merge_size
+    w_div = w // spatial_merge_size
+    hpos_ids = hpos_ids.reshape(
+        h_div,
+        spatial_merge_size,
+        w_div,
+        spatial_merge_size,
+    )
+    hpos_ids = hpos_ids.transpose(0, 2, 1, 3)
+    hpos_ids = hpos_ids.flatten()
 
-        wpos_ids = np.broadcast_to(np.arange(w).reshape(1, w), (h, w))
-        wpos_ids = wpos_ids.reshape(
-            h_div,
-            spatial_merge_size,
-            w_div,
-            spatial_merge_size,
-        )
-        wpos_ids = wpos_ids.transpose(0, 2, 1, 3)
-        wpos_ids = wpos_ids.flatten()
+    wpos_ids = np.broadcast_to(np.arange(w).reshape(1, w), (h, w))
+    wpos_ids = wpos_ids.reshape(
+        h_div,
+        spatial_merge_size,
+        w_div,
+        spatial_merge_size,
+    )
+    wpos_ids = wpos_ids.transpose(0, 2, 1, 3)
+    wpos_ids = wpos_ids.flatten()
 
-        return torch.from_numpy(np.stack([hpos_ids, wpos_ids], axis=-1))
+    return torch.from_numpy(np.stack([hpos_ids, wpos_ids], axis=-1))
+
+
+def vision_position_ids(
+    grid_thw: torch.Tensor | list[list[int]], spatial_merge_size: int
+) -> torch.Tensor:
+    """(h, w) rotary position of every patch, on the CPU.
+
+    Patches are ordered as the vision towers pack them: merge blocks
+    contiguous, and each frame of a video repeats its image's positions.
+    """
+    if isinstance(grid_thw, torch.Tensor):
+        grid_thw = grid_thw.tolist()
+    pos_ids = []
+    for t, h, w in grid_thw:
+        base = merge_block_positions(h, w, spatial_merge_size)
+        pos_ids.append(base if t == 1 else base.repeat(t, 1))
+    return torch.cat(pos_ids, dim=0)
+
+
+def vision_window_index(
+    grid_thw: torch.Tensor | list[list[int]],
+    spatial_merge_size: int,
+    window_size: int,
+    patch_size: int,
+) -> tuple[torch.Tensor, list[int]]:
+    """Window attention order of the patches, on the CPU.
+
+    Returns the permutation of merge blocks that makes each window's blocks
+    contiguous, and the window boundaries in patches (``cu_seqlens``) without
+    empty windows.
+    """
+    if isinstance(grid_thw, torch.Tensor):
+        grid_thw = grid_thw.tolist()
+    merger_window = window_size // spatial_merge_size // patch_size
+    merge_unit = spatial_merge_size**2
+    window_index, cu_window_seqlens, offset = [], [0], 0
+    for t, h, w in grid_thw:
+        h, w = h // spatial_merge_size, w // spatial_merge_size
+        pad_h = merger_window - h % merger_window
+        pad_w = merger_window - w % merger_window
+        index = torch.arange(t * h * w).reshape(t, h, w)
+        index = torch.nn.functional.pad(index, (0, pad_w, 0, pad_h), value=-100)
+        index = index.reshape(
+            t,
+            (h + pad_h) // merger_window,
+            merger_window,
+            (w + pad_w) // merger_window,
+            merger_window,
+        )
+        index = index.permute(0, 1, 3, 2, 4).reshape(
+            t, -1, merger_window, merger_window
+        )
+        seqlens = (index != -100).sum([2, 3]).reshape(-1)
+        index = index.reshape(-1)
+        window_index.append(index[index != -100] + offset)
+        start = cu_window_seqlens[-1]
+        for stop in (seqlens.cumsum(0) * merge_unit + start).tolist():
+            if stop != cu_window_seqlens[-1]:
+                cu_window_seqlens.append(stop)
+        offset += t * h * w
+    return torch.cat(window_index), cu_window_seqlens
 
 
 def is_non_idle_and_non_empty(forward_mode, hidden_states):

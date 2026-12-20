@@ -37,6 +37,8 @@ from sglang.srt.models.minimax_m3 import (
     MiniMaxM3SparseForCausalLM,
     build_minimax_fused_qkv_index,
     get_spec_layer_idx_from_weight_name,
+    minimax_m3_expert_quantization_disable_reason,
+    minimax_m3_stacked_params_mapping,
 )
 from sglang.srt.models.minimax_vl_common import (
     CLIPVisionConfig,
@@ -91,6 +93,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
+        self.language_model_only = config.language_model_only
 
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
@@ -110,19 +113,21 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         assert text_hidden_size is not None, "text_hidden_size is required"
         projector_hidden_size = getattr(config, "projector_hidden_size", None)
 
-        # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
-        # compatible with MXFP8 kernel alignment requirements (128).
-        self.vision_tower = MiniMaxVLVisionModel(
-            config=vision_config,
-            text_hidden_size=text_hidden_size,
-            projector_hidden_size=projector_hidden_size,
-            quant_config=None,
-            prefix=add_prefix("vision_tower", prefix),
-            multimodal_projector_bias=getattr(
-                config, "multimodal_projector_bias", True
-            ),
-            patch_merge_bias=getattr(config, "patch_merge_bias", True),
-        )
+        self.vision_tower = None
+        if not self.language_model_only:
+            # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
+            # compatible with MXFP8 kernel alignment requirements (128).
+            self.vision_tower = MiniMaxVLVisionModel(
+                config=vision_config,
+                text_hidden_size=text_hidden_size,
+                projector_hidden_size=projector_hidden_size,
+                quant_config=None,
+                prefix=add_prefix("vision_tower", prefix),
+                multimodal_projector_bias=getattr(
+                    config, "multimodal_projector_bias", True
+                ),
+                patch_merge_bias=getattr(config, "patch_merge_bias", True),
+            )
 
         self.encoder_processor = None
         if config.encoder_only:
@@ -153,8 +158,12 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             self.lm_head = PPMissingLayer()
 
         _, text_rope_scaling = get_rope_config(text_config)
+        # ModelConfig keeps model_is_mrope off under --language-model-only, so no
+        # mrope positions reach the forward batch.
         self.is_mrope_enabled = (
-            text_rope_scaling is not None and "mrope_section" in text_rope_scaling
+            not self.language_model_only
+            and text_rope_scaling is not None
+            and "mrope_section" in text_rope_scaling
         )
 
         self.logits_processor = LogitsProcessor(text_config)
@@ -168,22 +177,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         the loader before any layer is built; the experts live on the text
         config."""
         text_config = getattr(hf_config, "text_config", hf_config)
-        if not getattr(text_config, "n_shared_experts", None):
-            return "No shared experts are defined in the config."
-        if quant_config is not None and quant_config.get_name() in (
-            "modelopt_mixed",
-            "minimax_m3_nvfp4",
-        ):
-            return (
-                "Shared and routed experts may use different quantization formats "
-                "in mixed-precision checkpoints."
-            )
-        if quant_config is not None and not quant_config.can_fuse_shared_expert():
-            return (
-                "Quantization keeps shared experts at a higher precision than the "
-                "routed experts, so they cannot be fused into the quantized "
-                "routed-expert path."
-            )
+        reason = minimax_m3_expert_quantization_disable_reason(
+            text_config, quant_config
+        )
+        if reason is not None:
+            return reason
         if not (_is_cuda or _is_hip):
             return "Shared experts fusion currently requires CUDA or ROCm devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
@@ -339,25 +337,9 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        # ``.qkv_proj`` (with the leading dot) prevents matching e.g.
-        # ``index_q_proj`` in the sparse-attention branch.
-        llm_stacked_params_mapping = [
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
-
-        if (
-            getattr(self.config.text_config, "sparse_attention_config", None)
-            is not None
-        ):
-            llm_stacked_params_mapping += [
-                (".index_qkv_proj", ".index_q_proj", "q"),
-                (".index_qkv_proj", ".index_k_proj", "k"),
-                (".index_qkv_proj", ".index_v_proj", "v"),
-            ]
+        llm_stacked_params_mapping = minimax_m3_stacked_params_mapping(
+            self.config.text_config
+        )
 
         num_experts = getattr(self.config.text_config, "num_local_experts", 0)
         expert_params_mapping = (
@@ -389,6 +371,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                     llm_stacked_params_mapping,
                     expert_params_mapping,
                 )
+                continue
+
+            if self.language_model_only:
+                # No tower to fill, and the qkv shards would otherwise be held in
+                # host memory until the merge below.
                 continue
 
             load_vision_weight(

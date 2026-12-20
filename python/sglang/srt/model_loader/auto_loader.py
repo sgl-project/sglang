@@ -15,9 +15,8 @@
 
 This module provides:
 - StackedParamsDispatch: reusable stacked-parameter routing (qkv_proj, gate_up_proj).
-- ExpertParamsDispatch: MoE expert_id + w1/w2/w3 shard routing.
 - filter_pp_weights: generator that drops out-of-range PP layers.
-- RemapRegistry: architecture-specific name remap registration.
+- register_weight_remap / get_weight_remap: architecture-specific name remap registration.
 - WeightsMapper and AutoWeightsLoader: weight name remapping and module-tree loading.
 
 Load / post-load split (PR1 protocol, see #31051):
@@ -50,6 +49,7 @@ __all__ = [
     "STANDARD_QKV_MAPPING",
     "STANDARD_GATE_UP_MAPPING",
     "STANDARD_STACKED_MAPPING",
+    "VL_STACKED_MAPPING",
     "LLAMA_STACKED_MAPPING",
     "filter_pp_weights",
     "register_weight_remap",
@@ -374,6 +374,17 @@ STANDARD_STACKED_MAPPING = StackedParamsDispatch(
         ("qkv_proj", "v_proj", "v"),
         ("gate_up_proj", "gate_proj", 0),
         ("gate_up_proj", "up_proj", 1),
+    )
+)
+
+# Vision-language loaders match dotted attention names and check up before gate.
+VL_STACKED_MAPPING = StackedParamsDispatch(
+    mappings=(
+        (".qkv_proj", ".q_proj", "q"),
+        (".qkv_proj", ".k_proj", "k"),
+        (".qkv_proj", ".v_proj", "v"),
+        ("gate_up_proj", "up_proj", 1),
+        ("gate_up_proj", "gate_proj", 0),
     )
 )
 
