@@ -910,7 +910,11 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 patch.object(exchange.dist, "all_to_all_single") as transfer,
             ):
                 plan = exchange._plan_exchange([rank], [target], peers, rank, 3, 1)
-                rows = exchange.stage_all_to_all([weight], [buffer], plan, None)
+                on_submitted = Mock()
+                rows = exchange.stage_all_to_all(
+                    [weight], [buffer], plan, None, on_submitted=on_submitted
+                )
+            on_submitted.assert_called_once_with()
             transfer.assert_called_once()
             recv, send, rx, tx = transfer.call_args.args
             self.assertEqual(rx, tx)
@@ -933,9 +937,17 @@ class TestAsyncEplbTransport(unittest.TestCase):
         weights = [torch.arange(8).view(8, 1) + offset for offset in (0, 16)]
         buffers = [torch.full_like(w, -1) for w in weights]
 
+        events = []
+
         def transfer(recv, send, rx, tx, *, group, async_op):
             self.assertTrue(async_op)
-            return SimpleNamespace(wait=lambda: recv.copy_(send + 8))
+            events.append("enqueue")
+
+            def finish():
+                events.append("wait")
+                recv.copy_(send + 8)
+
+            return SimpleNamespace(wait=finish)
 
         # CPU-only builds have no pinned allocator.
         tensor = torch.tensor
@@ -948,9 +960,42 @@ class TestAsyncEplbTransport(unittest.TestCase):
             patch.object(exchange.dist, "all_to_all_single", transfer),
         ):
             plan = exchange._plan_exchange(old[:8], new[:8], peers, 0, 2, 8)
-            exchange.stage_all_to_all(weights, buffers, plan, None)
+            exchange.stage_all_to_all(
+                weights,
+                buffers,
+                plan,
+                None,
+                on_submitted=lambda: events.append("ready"),
+            )
+        # The owner may dispatch after the last enqueue. The worker must
+        # still wait for the last round of every field before returning.
+        self.assertEqual(events.count("enqueue"), len(weights) * len(plan.rounds))
+        self.assertEqual(events.count("ready"), 1)
+        self.assertEqual(events[-4:], ["enqueue", "ready", "wait", "wait"])
         for weight, buffer in zip(weights, buffers, strict=True):
             self.assertTrue(torch.equal(buffer, weight + 8))
+
+    def test_routing_error_still_waits_for_enqueued_fields(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+
+        peers = transport._make_comm_rank_lookup([0, 1], [1, 0], 1)
+        plan = exchange._plan_exchange([0], [1], peers, 0, 2, 1)
+        weights = [torch.ones(1, 4) for _ in range(2)]
+        buffers = [torch.empty_like(w) for w in weights]
+        work = [Mock(), Mock()]
+        with (
+            patch.object(exchange.dist, "all_to_all_single", side_effect=work),
+            self.assertRaisesRegex(RuntimeError, "routing copy"),
+        ):
+            exchange.stage_all_to_all(
+                weights,
+                buffers,
+                plan,
+                None,
+                on_submitted=Mock(side_effect=RuntimeError("routing copy")),
+            )
+        for handle in work:
+            handle.wait.assert_called_once_with()
 
     def test_exchange_rejects_insufficient_staging_capacity(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange

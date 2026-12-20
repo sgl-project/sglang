@@ -87,6 +87,12 @@ class _RoutingTensors(NamedTuple):
             )
         )
 
+    def copy_from(self, host: _RoutingTensors) -> None:
+        for destination, source in zip(self, host, strict=True):
+            if destination is not None:
+                assert source is not None
+                destination.copy_(source, non_blocking=True)
+
     def row_at(self, row: int) -> _RoutingTensors:
         return _RoutingTensors(
             *(table[row] if table is not None else None for table in self)
@@ -391,25 +397,34 @@ class NpuEplbRuntime:
         if layer != step:
             raise RuntimeError("EPLB staging steps must follow the prepared order")
         layer = step % self.metadata.num_layers
+
         # Keep the Work handles alive through stream completion.
         work_handles: list[dist.Work] = []
         with self.device_module.stream(self._migration_stream):
             self._migration_stream.wait_event(self._owner_ready)
-            for destination, source in zip(routing.device_rows, host_rows, strict=True):
-                if destination is not None:
-                    assert source is not None
-                    destination.copy_(source, non_blocking=True)
             plan = routing.next_weights or self._plan_weights(
                 self.metadata.physical_to_logical_map_cpu[layer],
                 host_rows.physical_to_logical,
             )
-            write_weights = self._stage_weights(layer, plan, work_handles)
-            if submitted is not None:
-                submitted.set_result(None)
-            writeback = _make_layer_writeback(
-                self.metadata, layer, host_rows, routing.device_rows, write_weights
-            )
             try:
+                if isinstance(plan, ExchangePlan):
+                    write_weights = self._stage_exchange(
+                        self.weights[layer],
+                        plan,
+                        routing.device_rows,
+                        host_rows,
+                        submitted,
+                    )
+                else:
+                    routing.device_rows.copy_from(host_rows)
+                    write_weights = self._stage_p2p(
+                        self.weights[layer], plan, work_handles
+                    )
+                    if submitted is not None:
+                        submitted.set_result(None)
+                writeback = _make_layer_writeback(
+                    self.metadata, layer, host_rows, routing.device_rows, write_weights
+                )
                 if self.use_all_to_all and routing.host_rows:
                     # Hide CPU planning under the current transfer. Only stage
                     # device data after the next owner event, as before.
@@ -460,24 +475,36 @@ class NpuEplbRuntime:
             )
         return _P2PPlan(old, new, comm_ranks)
 
-    def _stage_weights(
-        self, layer: int, plan: ExchangePlan | _P2PPlan, work_handles: list[dist.Work]
+    def _stage_exchange(
+        self,
+        weights,
+        plan: ExchangePlan,
+        device_rows: _RoutingTensors,
+        host_rows: _RoutingTensors,
+        submitted: Future[None] | None,
     ) -> WeightWriteback:
-        weights = self.weights[layer]
-        if isinstance(plan, ExchangePlan):
-            rows = stage_all_to_all(
-                weights, self._weight_staging, plan, self.migration_group
-            )
-            return _make_weight_writeback(weights, self._weight_staging, rows)
-        if plan.old == plan.new:
+        def on_submitted():
+            # Dispatch only needs local HCCL enqueue order. Publishing still
+            # waits for stream completion and the all-rank readiness vote.
+            if submitted is not None:
+                submitted.set_result(None)
+            device_rows.copy_from(host_rows)
+
+        rows = stage_all_to_all(
+            weights,
+            self._weight_staging,
+            plan,
+            self.migration_group,
+            on_submitted=on_submitted,
+        )
+        return _make_weight_writeback(weights, self._weight_staging, rows)
+
+    def _stage_p2p(self, weights, plan: _P2PPlan, work_handles) -> WeightWriteback:
+        """Pack narrow fields and submit matching batches through the shared updater."""
+        old_layout, new_layout, comm_ranks = plan
+        if old_layout == new_layout:
             # A replica-order update only publishes the staged routing rows.
             return lambda: None
-        return self._stage_p2p(
-            weights, plan.old, plan.new, plan.comm_ranks, work_handles
-        )
-
-    def _stage_p2p(self, weights, old_layout, new_layout, comm_ranks, work_handles):
-        """Pack narrow fields and submit matching batches through the shared updater."""
         staging = self._weight_staging
         writeback_rows = []
         send_fields, receive_buffers = weights, staging

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from itertools import chain
 from typing import NamedTuple
 
@@ -188,7 +189,9 @@ def warm_up_all_to_all(send, recv, world_size, group):
             torch_npu.npu_scatter_nd_update_(source, picks[:, None], target)
 
 
-def stage_all_to_all(weights, buffers, plan: ExchangePlan, group):
+def stage_all_to_all(
+    weights, buffers, plan: ExchangePlan, group, *, on_submitted: Callable[[], None]
+):
     rounds, indices, local_start, rows = plan
     # A one-row rotation can run entirely on views, including on idle ranks.
     # Only multi-row sends and resident copies need a device gather index.
@@ -225,10 +228,15 @@ def stage_all_to_all(weights, buffers, plan: ExchangePlan, group):
                 group=group,
                 async_op=True,
             )
+    # All ranks have the same round order. Once the last field is enqueued
+    # locally, overlap routing H2D with the outstanding transfers.
+    try:
+        on_submitted()
+    finally:
+        for work in pending:
+            if work is not None:
+                work.wait()
     # Resident copies and writeback may now consume the full staging area.
-    for work in pending:
-        if work is not None:
-            work.wait()
     if has_local_copies:
         offset = rounds[-1].recv_rows.stop if rounds else 0
         local = picks[local_start:]
