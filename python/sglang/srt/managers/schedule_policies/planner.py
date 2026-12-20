@@ -6,8 +6,6 @@ import os
 import random
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
-import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
@@ -34,14 +32,9 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
-from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    InsertParams,
-    MatchPrefixParams,
-    zero_match_result,
-)
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
@@ -216,8 +209,6 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
-
-        self._in_batch_prefix_tree = RadixCache.create_simulated()
 
     def calc_priority(
         self,
@@ -421,8 +412,7 @@ class SchedulePlanner:
         waiting_queue: List[Req],
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
-        temporary_deprioritized: Set[int] = set()
-        # The waiting tree matches raw tokens, but the serving cache reuses whole pages.
+        # Only whole pages can be reused by the serving cache.
         min_defer_prefix_len = ceil_align(
             IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD, self.tree_cache.page_size
         )
@@ -439,34 +429,23 @@ class SchedulePlanner:
             ):
                 candidates.append((r, prefix_ids[:min_defer_prefix_len]))
 
-        if len(candidates) < 2:
-            return temporary_deprioritized
-
-        self._in_batch_prefix_tree.reset()
+        if min_defer_prefix_len <= 0:
+            return {r.rid for r, _ in candidates}
+        if len(candidates) < 2 or envs.SGLANG_RADIX_FORCE_MISS.get():
+            return set()
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
+        temporary_deprioritized: Set[int] = set()
+        seen_in_batch_prefixes: Set[tuple] = set()
         for r, key_ids in candidates:
-            key = RadixKey.from_req(r, key_ids)
-            match_result = self._in_batch_prefix_tree.match_prefix(
-                MatchPrefixParams(key=key)
-            )
-            if envs.SGLANG_RADIX_FORCE_MISS.get():
-                match_result = zero_match_result(
-                    self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
-                )
-            if match_result.device_prefix_len >= min_defer_prefix_len:
+            in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
+            if in_batch_key in seen_in_batch_prefixes:
                 temporary_deprioritized.add(r.rid)
             else:
-                # Insert with a dummy value; only the keys are matched.
-                self._in_batch_prefix_tree.insert(
-                    InsertParams(
-                        key=key,
-                        value=torch.empty(len(key_ids), dtype=torch.bool),
-                    )
-                )
+                seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
