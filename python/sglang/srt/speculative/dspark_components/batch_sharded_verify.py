@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -63,7 +64,7 @@ def exchange_draft_logits(
         local = local.contiguous()
     received = torch.empty_like(local)
     group.all_to_all_single(received, local)
-    n = min(rows_per_rank, bs - group.rank_in_group * rows_per_rank)
+    n = max(0, min(rows_per_rank, bs - group.rank_in_group * rows_per_rank))
     received = received.view(world, rows_per_rank, gamma, width)[:, :n]
     return received.permute(1, 2, 0, 3).reshape(n * gamma, world * width)
 
@@ -100,8 +101,17 @@ def supports_batch_sharded_verify(
     facts = sampling_info.facts
     if (
         # At 24 x 3 rows, the saved normalization work only just pays
-        # for the extra collectives on MI355X. Leave small batches alone.
-        not (bs >= 13 or (bs in (4, 8, 12) and gamma in (3, 7)))
+        # for the extra collectives on MI355X. Leave small batches alone
+        # unless TP4 AKR owner logits (M31_V23_OWNER_LOGITS_BS1) is active.
+        not (
+            bs >= 13
+            or (bs in (4, 8, 12) and gamma in (3, 7))
+            or (
+                1 <= bs <= 12
+                and gamma in (3, 7)
+                and os.getenv("M31_V23_OWNER_LOGITS_BS1", "1") != "0"
+            )
+        )
         or gamma not in (3, 7)
         or not facts.need_top_p
         or facts.need_top_k
@@ -148,7 +158,7 @@ def accept_batch_sharded(
     group = draft_block.vocab_shard.gather.group
     bs = candidates.shape[0]
     rows = (bs + group.world_size - 1) // group.world_size
-    start = group.rank_in_group * rows
+    start = min(group.rank_in_group * rows, bs)
     stop = min(start + rows, bs)
     owned = slice(start, stop)
     stride = gamma + 1

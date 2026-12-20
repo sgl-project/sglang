@@ -11,7 +11,7 @@ import torch
 WORLD = 4
 VOCAB = 200064
 WIDTH = 50016
-MIN_BS = 4
+MIN_BS = 1 if os.getenv("M31_V23_OWNER_LOGITS_BS1", "1") != "0" else 4
 MAX_BS = 128
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,8 @@ _LOCAL_SEEDS_I64: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 def _supported_bs(bs: int, max_bs: int = MAX_BS) -> bool:
+    if MIN_BS == 1:
+        return 1 <= bs <= max_bs
     return _DRAFT_MARKOV_REAL_MIN_BS <= bs <= max_bs or bs in (4, 8, 12)
 
 
@@ -103,7 +105,7 @@ def owner_span(bs: int, rank: int) -> tuple[int, int, int]:
     if not _supported_bs(bs) or not 0 <= rank < WORLD:
         raise ValueError(f"Outside TP4 owner logits range: bs={bs}, rank={rank}")
     m = (bs + WORLD - 1) // WORLD
-    start = m * rank
+    start = min(bs, m * rank)
     return m, start, min(bs, start + m)
 
 
@@ -730,26 +732,31 @@ def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, i
     if _draft_markov_owned_ready(bs):
         logits = _DM_OWNED_CACHE[:local_bs].view(local_bs * gamma, VOCAB)
     else:
-        draft_dst = graph.draft[: local_bs * gamma] if (graph is not None and local_bs > 0) else None
+        draft_dst = graph.draft[: local_bs * gamma] if graph is not None else None
         logits = exchange_draft_logits(group, draft.corrected_logits, bs, gamma, cap, out=draft_dst)
     if os.getenv("M31_V19_LOCAL_COINS", "1") != "0":
-        accept_local = torch.rand((local_bs, gamma), dtype=torch.float32, device=logits.device)
-        final_local = torch.rand((local_bs,), dtype=torch.float32, device=logits.device)
+        if local_bs > 0:
+            accept_local = torch.rand((local_bs, gamma), dtype=torch.float32, device=logits.device)
+            final_local = torch.rand((local_bs,), dtype=torch.float32, device=logits.device)
     else:
         accept_all, final_all = verifier._accept_coins(group, bs, gamma, logits.device)
         accept_local = accept_all[owned]
         final_local = final_all[owned]
-    lengths, bonus = graph.replay(
-        bs=bs,
-        candidates=ids[owned],
-        target_logits=target,
-        draft_logits=logits,
-        draft_temperatures=draft.temperatures[owned],
-        temperatures=info.temperatures[owned],
-        top_ps=info.top_ps[owned],
-        accept=accept_local,
-        final=final_local,
-    )
+    if local_bs > 0:
+        lengths, bonus = graph.replay(
+            bs=bs,
+            candidates=ids[owned],
+            target_logits=target,
+            draft_logits=logits,
+            draft_temperatures=draft.temperatures[owned],
+            temperatures=info.temperatures[owned],
+            top_ps=info.top_ps[owned],
+            accept=accept_local,
+            final=final_local,
+        )
+    else:
+        lengths = torch.empty((0,), dtype=torch.int32, device=logits.device)
+        bonus = torch.empty((0,), dtype=torch.int64, device=logits.device)
     if not gather:
         return lengths, bonus, None
     return _gather_decisions_akr(group, bs, cap, lengths, bonus)
@@ -961,7 +968,7 @@ def finalize(worker, *, bs, ids, target, draft, info, prefix_lens, draft_tokens)
     group = draft.vocab_shard.gather.group
     _g = executor._local_graph
     _, _lbs, _ = owner_slice_and_count(bs, group.rank_in_group)
-    _tdst = _g.target[: _lbs * stride] if (_g is not None and _lbs > 0) else None
+    _tdst = _g.target[: _lbs * stride] if _g is not None else None
     current = owned_target(group, target, bs, stride, out=_tdst)
     forced = worker._simulated_num_correct_drafts
     use_owned_sim = forced is not None and os.getenv("M31_V6_OWNED_SIM_BONUS", "1") != "0"

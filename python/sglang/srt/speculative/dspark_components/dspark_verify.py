@@ -223,7 +223,8 @@ class TargetVerifyExecutor:
         from sglang.srt.speculative.dflash_utils import preallocate_akr_top_p_workspace
         max_bs = min(128, max(64, int(os.getenv("M31_VERIFY_MAX_BS", "128"))))
         preallocate_akr_top_p_workspace(((max_bs + 3) // 4) * (self.gamma + 1), device)
-        graph = LocalVerifyGraphs(device, _check_draft_probs, gamma=self.gamma, min_bs=4, max_bs=max_bs)
+        min_bs = 1 if os.getenv("M31_V23_OWNER_LOGITS_BS1", "1") != "0" else 4
+        graph = LocalVerifyGraphs(device, _check_draft_probs, gamma=self.gamma, min_bs=min_bs, max_bs=max_bs)
         graph.capture()
         self._local_graph = graph
         logger.info(

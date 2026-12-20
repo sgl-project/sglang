@@ -1624,9 +1624,9 @@ class LogitsProcessor(nn.Module):
             _m = hidden_states.shape[0]
             _st = self._m31_owner_stride
             _bs = _m // _st
-            if _m == _bs * _st and (13 <= _bs <= 128 or _bs in (4, 8, 12)):
-                from sglang.srt.speculative.dspark_components import m31_owner_logits
+            from sglang.srt.speculative.dspark_components import m31_owner_logits
 
+            if _m == _bs * _st and m31_owner_logits._supported_bs(_bs):
                 logits = m31_owner_logits.publish_target_lm_head(hidden_states, lm_head, _st)
         if logits is None:
             if keeps_lm_head_dtype:
