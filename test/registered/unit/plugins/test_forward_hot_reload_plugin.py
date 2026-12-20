@@ -28,7 +28,12 @@ from sglang.test.test_utils import CustomTestCase, fork_ranks, maybe_stub_sgl_ke
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.io_struct import RpcReqInput, RpcReqOutput  # noqa: E402
+from sglang.srt.managers.io_struct import (  # noqa: E402
+    RpcReqInput,
+    RpcReqOutput,
+    msgpack_decode,
+    msgpack_encode,
+)
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
@@ -142,8 +147,11 @@ def _candidate(directory: str) -> dict:
 
 
 def _rpc(scheduler, method: str, **parameters) -> RpcReqOutput:
-    """Deliver an RPC to one scheduler, as Engine.collective_rpc does to each."""
-    request = RpcReqInput(method=method, parameters=parameters)
+    """Deliver an RPC to one scheduler, as Engine.collective_rpc does to each,
+    through the MessagePack IPC that multimodal models use."""
+    request = msgpack_decode(
+        msgpack_encode(RpcReqInput(method=method, parameters=parameters))
+    )
     return Scheduler.handle_rpc_request(scheduler, request)
 
 
@@ -193,7 +201,7 @@ def _recapture_shapes(rank: int, directory: str) -> None:
             f"{PLUGIN_PACKAGE}.forward_hot_reload._graph_config", return_value=config
         ),
     ):
-        out = _rpc(scheduler, "plugin_set_recapture_shapes", decode_bs=[2])
+        out = _rpc(scheduler, "plugin_set_recapture_shapes", decode_bs=json.dumps([2]))
         assert out.success, out.message
         assert graph.replay() == 6
         assert config.decode.bs == [1, 2]
@@ -220,6 +228,30 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         Scheduler.handle_rpc_request, recaptures the original forward and leaves
         the configured batch sizes as they were."""
         self._run_on_two_ranks(_recapture_shapes)
+
+    def test_control_calls_cross_the_messagepack_ipc(self):
+        """A multimodal model carries RPCs over MessagePack, which takes only
+        scalar parameters: every control call the plugin sends decodes as sent."""
+        sent = []
+
+        class Engine:
+            def collective_rpc(self, method, **parameters):
+                sent.append(RpcReqInput(method=method, parameters=parameters))
+                (Path(parameters["status_dir"]) / "rank-0.json").write_text("{}")
+
+        with TemporaryDirectory() as directory, _plugin_loaded():
+            import sglang_forward_hot_reload as plugin
+
+            path = Path(directory) / "candidate.py"
+            path.write_text(CANDIDATE)
+            plugin.hot_reload_forward(Engine(), str(path), prefill_graphs=True)
+            plugin.restore_forward(Engine())
+            plugin.set_recapture_shapes(
+                Engine(), decode_bs=[8, 1], prefill_tokens=[256]
+            )
+        self.assertEqual(len(sent), 3)
+        for request in sent:
+            self.assertEqual(msgpack_decode(msgpack_encode(request)), request)
 
     def test_prefill_recapture_calls_the_model_runner_of_this_tree(self):
         """The prefill recapture calls ModelRunner and release_decode_cuda_graph by

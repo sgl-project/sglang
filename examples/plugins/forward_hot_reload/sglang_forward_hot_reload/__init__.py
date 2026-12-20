@@ -179,8 +179,12 @@ def set_recapture_shapes(
     return _call(
         engine,
         "plugin_set_recapture_shapes",
-        decode_bs=None if decode_bs is None else [int(size) for size in decode_bs],
-        prefill_tokens=(
-            None if prefill_tokens is None else [int(n) for n in prefill_tokens]
-        ),
+        decode_bs=_sizes_parameter(decode_bs),
+        prefill_tokens=_sizes_parameter(prefill_tokens),
     )
+
+
+def _sizes_parameter(sizes) -> str | None:
+    # RpcReqInput.parameters holds only scalars: the MessagePack IPC that
+    # multimodal models use rejects a list there.
+    return None if sizes is None else json.dumps([int(size) for size in sizes])

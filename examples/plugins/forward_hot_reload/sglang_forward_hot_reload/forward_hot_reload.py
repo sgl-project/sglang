@@ -692,6 +692,13 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
     )
 
 
+def _sizes(sizes):
+    """Sorted unique sizes from a list, or from the JSON list an RPC carries."""
+    if isinstance(sizes, str):
+        sizes = json.loads(sizes)
+    return None if sizes is None else sorted({int(size) for size in sizes})
+
+
 def _some_of(*, name, sizes, launch):
     if sizes is not None and (not sizes or not set(sizes) <= set(launch)):
         raise ValueError(f"{name} {sizes} must be some of the launch sizes {launch}")
@@ -709,10 +716,8 @@ def set_recapture_shapes(
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
     prefill_graphs = _has_prefill_graph(runner)
-    if decode_bs is not None:
-        decode_bs = sorted({int(size) for size in decode_bs})
-    if prefill_tokens is not None:
-        prefill_tokens = sorted({int(count) for count in prefill_tokens})
+    decode_bs = _sizes(decode_bs)
+    prefill_tokens = _sizes(prefill_tokens)
 
     def preflight():
         active = _preflight(scheduler, runner, slot, prefill_graphs=prefill_graphs)
