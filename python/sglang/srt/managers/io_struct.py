@@ -59,6 +59,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
 from sglang.srt.managers.req_types import (
+    InitialReasoningStateType,
     MultimodalProcessorOutput,
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
@@ -81,6 +82,7 @@ from sglang.srt.utils.field_validators import (
 )
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder
 from sglang.srt.utils.msgpack_utils import (
+    _MSGPACK_EXT_MM_INPUTS_ERROR,
     dec_hook,
     decode_object_values,
     enc_hook,
@@ -393,6 +395,9 @@ class GenerateReqInput:
     background: bool = False
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
+    # Single-source initial reasoning state computed at serving ingress
+    # ("closed" | "open" | "self_opened"); None falls back to require_reasoning.
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
@@ -1247,6 +1252,7 @@ class GenerateReqInput:
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
+            initial_reasoning_state=self.initial_reasoning_state,
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
@@ -1281,7 +1287,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # The input embeds
     input_embeds: Optional[List[List[float]]]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     token_type_ids: Optional[List[int]]
     # The sampling parameters
     sampling_params: SamplingParams
@@ -1407,6 +1413,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
     def encode_ipc_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -1783,7 +1790,7 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     # The input token ids
     input_ids: Optional[array]  # array[int]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     # The token type ids
     token_type_ids: Optional[List[int]]
     # Dummy sampling params for compatibility
@@ -1898,6 +1905,7 @@ class RequestOutputStats(
     video_tokens: int
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
+    spec_target_only_ct: int = 0
 
 
 def flat_top_logprobs_layout(
@@ -3140,10 +3148,11 @@ def encode_time_stats(stats):
     else:
         raise TypeError(f"Unsupported request timing type: {type(stats)}")
     state = stats.encode_json()
-    # trace IDs can exceed MessagePack's 64-bit integer range
-    return RequestTiming(
-        source, state["disagg_mode"], MediaEncoder().pack(state["trace_ctx"])
-    )
+    trace_ctx = state["trace_ctx"]
+    # only active traces can have IDs wider than MessagePack's 64-bit integers
+    if trace_ctx["tracing_enable"]:
+        trace_ctx = MediaEncoder().pack(trace_ctx)
+    return RequestTiming(source, state["disagg_mode"], trace_ctx)
 
 
 def decode_time_stats(stats):
@@ -3155,7 +3164,11 @@ def decode_time_stats(stats):
         {
             "disagg_mode": stats.disagg_mode,
             "enable_metrics": False,
-            "trace_ctx": MediaDecoder().unpack(stats.trace_ctx),
+            "trace_ctx": (
+                MediaDecoder().unpack(stats.trace_ctx)
+                if stats.trace_ctx.get("tracing_enable")
+                else stats.trace_ctx
+            ),
         }
     )
     return obj
@@ -3174,19 +3187,45 @@ def decode_customized_info(info):
 
 
 def encode_object_fields(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
     """Encode the object-typed values in obj that msgpack would not round-trip."""
     if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
+        return obj
+    if isinstance(obj, MMInputsProcessError):
+        return msgspec.msgpack.Ext(
+            _MSGPACK_EXT_MM_INPUTS_ERROR, msgspec.msgpack.encode(obj.message)
+        )
+    if isinstance(obj, msgspec.msgpack.Ext):
         return obj
     return obj.map_object_fields(encode_object_values)
 
 
 def decode_object_fields(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
     """Inverse of encode_object_fields."""
     if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
+        return obj
+    if isinstance(obj, msgspec.msgpack.Ext):
+        if obj.code != _MSGPACK_EXT_MM_INPUTS_ERROR:
+            raise ValueError("Unknown multimodal input extension")
+        return MMInputsProcessError(msgspec.msgpack.decode(obj.data, type=str))
+    if isinstance(obj, MMInputsProcessError):
         return obj
     return obj.map_object_fields(decode_object_values)
 
@@ -3202,6 +3241,7 @@ ControlReply = Union[
 ]
 _struct_types = (*_request_types, WorkerPortHandshake)
 _primitive_types = (int, float, bool, bytes)
+_ipc_top_level_types = (msgspec.Struct, *_primitive_types)
 _all_types = _struct_types + _primitive_types
 
 _msgpack_encoder = msgspec.msgpack.Encoder(enc_hook=enc_hook)
@@ -3226,7 +3266,7 @@ def hook_custom_types(*new_types: Type):
 
 
 def _validate_message(obj: Any) -> Any:
-    if not isinstance(obj, (msgspec.Struct, *_primitive_types)):
+    if not isinstance(obj, _ipc_top_level_types):
         raise TypeError(
             f"Cannot serialize object of type {type(obj)} over msgpack IPC. "
             "Add a precise msgspec-compatible type."
@@ -3282,17 +3322,27 @@ class RequestBatchWire:
         if isinstance(
             req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
         ):
-            return msgspec.structs.replace(
-                req, batch=[RequestBatchWire._wire_copy(x) for x in req.batch]
-            )
+            batch = [RequestBatchWire._wire_copy(x) for x in req.batch]
+            if all(new is old for new, old in zip(batch, req.batch)):
+                return req
+            return msgspec.structs.replace(req, batch=batch)
         if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
             # Rust may supply native fields. PP relays may already have unpacked them.
-            req = msgspec.structs.replace(req)
-            req.mm_inputs = encode_object_fields(req.mm_inputs)
-            req.positional_embed_overrides = encode_object_fields(
-                req.positional_embed_overrides
+            mm_inputs = encode_object_fields(req.mm_inputs)
+            pos_overrides = encode_object_fields(req.positional_embed_overrides)
+            time_stats = encode_time_stats(req.time_stats)
+            if (
+                mm_inputs is req.mm_inputs
+                and pos_overrides is req.positional_embed_overrides
+                and time_stats is req.time_stats
+            ):
+                return req
+            return msgspec.structs.replace(
+                req,
+                mm_inputs=mm_inputs,
+                positional_embed_overrides=pos_overrides,
+                time_stats=time_stats,
             )
-            req.time_stats = encode_time_stats(req.time_stats)
         return req
 
     @staticmethod
@@ -3306,5 +3356,17 @@ class RequestBatchWire:
         return _msgpack_batch_decoder.decode(data)
 
 
-def request_batch_wire():
-    return RequestBatchWire if uses_multimodal_ipc() else pickle
+class PreparedRequestBatchWire:
+    """Fast path for requests already encoded by TokenizerManager or a prior wire hop."""
+
+    @staticmethod
+    def dumps(reqs):
+        return _msgpack_encoder.encode([_validate_message(req) for req in reqs])
+
+    loads = staticmethod(RequestBatchWire.loads)
+
+
+def request_batch_wire(*, prepared: bool = False):
+    if not uses_multimodal_ipc():
+        return pickle
+    return PreparedRequestBatchWire if prepared else RequestBatchWire

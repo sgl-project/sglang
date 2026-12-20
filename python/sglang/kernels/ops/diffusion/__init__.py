@@ -285,6 +285,7 @@ _EXPORTS: dict[str, str] = {
     "cat_pad_channels_last_3d": "layout.wan_causal_cache_triton",
     "dup_up3d_add": "layout.wan_causal_cache_triton",
     "conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
+    "add_projection_bias": "modulate.conv_bias_epilogue_triton",
     "can_use_conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
@@ -393,30 +394,13 @@ for _symbol in (
     "rmsnorm_indexed_scale_bitexact",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
-_register(
-    "rmsnorm_cast_before_weight_bitexact",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    op="rmsnorm_cast_before_weight",
-)
-_register(
-    "rmsnorm_cast_before_weight_scale_bitexact",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    op="rmsnorm_cast_before_weight_scale",
-)
-_register(
-    "rmsnorm_cast_before_weight_modulate_bitexact",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    op="rmsnorm_cast_before_weight_modulate",
-)
-_register(
-    "rmsnorm_cast_before_weight_rope_bitexact",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    op="rmsnorm_cast_before_weight_rope",
-)
+for _op in (
+    "rmsnorm_cast_before_weight",
+    "rmsnorm_cast_before_weight_scale",
+    "rmsnorm_cast_before_weight_modulate",
+    "rmsnorm_cast_before_weight_rope",
+):
+    _register(f"{_op}_bitexact", KernelBackend.TRITON, spec.CUDA_ONLY, op=_op)
 for _symbol in (
     "apply_group_norm_silu",
     "group_norm_silu_4d",
@@ -508,24 +492,12 @@ _register("rmsnorm_tanh_residual", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("modulate_scale_shift", KernelBackend.JIT, spec.CUDA_ONLY)
 _register("residual_gate_add", KernelBackend.KDA, spec.CUDA_ONLY)
 _register("residual_gate_add2", KernelBackend.JIT, spec.CUDA_ONLY)
-_register(
-    "flux3_clustered_fp8_linear",
-    KernelBackend.FLASHINFER,
-    spec.CUDA_SM10X,
-    op="flux3_fp8_linear",
-)
-_register(
-    "flux3_fused_mlp_up",
-    KernelBackend.FLASHINFER,
-    spec.CUDA_SM10X,
-    op="flux3_fp8_linear_swiglu",
-)
-_register(
-    "flux3_clustered_fp8_qkv_qknorm_rope",
-    KernelBackend.FLASHINFER,
-    spec.CUDA_SM10X,
-    op="flux3_fp8_qkv_qknorm_rope",
-)
+for _op, _symbol in (
+    ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),
+    ("flux3_fp8_linear_swiglu", "flux3_fused_mlp_up"),
+    ("flux3_fp8_qkv_qknorm_rope", "flux3_clustered_fp8_qkv_qknorm_rope"),
+):
+    _register(_symbol, KernelBackend.FLASHINFER, spec.CUDA_SM10X, op=_op)
 for _symbol in (
     "flux3_nvfp4_linear",
     "flux3_nvfp4_linear_swiglu",
@@ -557,24 +529,12 @@ _register(
 )
 _register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
-_register(
-    "fused_layernorm_modulate_fp8_quant_raw",
-    KernelBackend.KDA,
-    spec.CUDA_ONLY,
-    op="flux2_layernorm_modulate_fp8_quant",
-)
-_register(
-    "try_fused_flux2_qkv_epilogue",
-    KernelBackend.KDA,
-    spec.CUDA_ONLY,
-    op="flux2_qkv_epilogue",
-)
-_register(
-    "try_flux2_token_cat_fp8",
-    KernelBackend.KDA,
-    spec.CUDA_ONLY,
-    op="flux2_token_cat_fp8",
-)
+for _op, _symbol in (
+    ("flux2_layernorm_modulate_fp8_quant", "fused_layernorm_modulate_fp8_quant_raw"),
+    ("flux2_qkv_epilogue", "try_fused_flux2_qkv_epilogue"),
+    ("flux2_token_cat_fp8", "try_flux2_token_cat_fp8"),
+):
+    _register(_symbol, KernelBackend.KDA, spec.CUDA_ONLY, op=_op)
 _register(
     "try_fused_qwen_qkv_epilogue",
     KernelBackend.JIT,
@@ -612,24 +572,12 @@ _register(
     op="rope_rotate_half",
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON, spec.CUDA_ONLY)
-_register(
-    "fused_interleaved_rope_fp64",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    op="interleaved_rope_fp64",
-)
-_register(
-    "fused_relu_interleaved_rope_fp64",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    op="relu_interleaved_rope_fp64",
-)
-_register(
-    "fused_inplace_helios_qk_rope",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    op="helios_qk_rope",
-)
+for _op, _symbol in (
+    ("interleaved_rope_fp64", "fused_interleaved_rope_fp64"),
+    ("relu_interleaved_rope_fp64", "fused_relu_interleaved_rope_fp64"),
+    ("helios_qk_rope", "fused_inplace_helios_qk_rope"),
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_ONLY, op=_op)
 _register("fused_complex_rope", KernelBackend.TRITON, spec.CUDA_ONLY, op="complex_rope")
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("joint_qkv_cat", KernelBackend.TRITON, spec.CUDA_ONLY)
@@ -692,19 +640,13 @@ _register(
     op="pack_qkv_destination_major",
 )
 _register("copy_head_groups", KernelBackend.TRITON, spec.CUDA_ONLY)
-_register("fused_pack_qkv", KernelBackend.TRITON, spec.CUDA_ONLY, op="varlen_pack_qkv")
-_register(
-    "fused_pack_segmented_qkv",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    op="varlen_pack_segmented_qkv",
-)
-_register(
-    "fused_scatter_to_padded",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    op="varlen_scatter_to_padded",
-)
+for _op, _symbol in (
+    ("varlen_pack_qkv", "fused_pack_qkv"),
+    ("varlen_pack_segmented_qkv", "fused_pack_segmented_qkv"),
+    ("varlen_scatter_to_padded", "fused_scatter_to_padded"),
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY, op=_op)
+del _op
 _register(
     "fused_causal_conv3d_cat_pad_cuda",
     KernelBackend.KDA,
@@ -721,6 +663,7 @@ for _symbol in (
     "cat_pad_channels_last_3d",
     "dup_up3d_add",
     "conv_bias_epilogue",
+    "add_projection_bias",
     "nearest_upsample_nhwc",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)

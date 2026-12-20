@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import pickle
 import secrets
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -27,6 +28,8 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     FlushCacheReqInput,
     MMInputsProcessError,
+    PreparedRequestBatchWire,
+    RequestBatchWire,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     num_input_tokens,
@@ -109,6 +112,21 @@ class SchedulerRequestReceiver:
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    use_multimodal_ipc: bool = field(default_factory=lambda: uses_multimodal_ipc())
+    batch_wire: Any = field(init=False)
+    _broadcast_wire: dict[str, Any] = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.use_multimodal_ipc:
+            wire = (
+                RequestBatchWire if self.rust_server_mode else PreparedRequestBatchWire
+            )
+            broadcast_wire = {"codec": wire}
+        else:
+            wire = pickle
+            broadcast_wire = {}
+        object.__setattr__(self, "batch_wire", wire)
+        object.__setattr__(self, "_broadcast_wire", broadcast_wire)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -165,7 +183,7 @@ class SchedulerRequestReceiver:
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
-        if get_parallel().pp_rank == 0 or uses_multimodal_ipc():
+        if get_parallel().pp_rank == 0 or self.use_multimodal_ipc:
             self.unwrap_pickle_wrapper(recv_reqs)
 
         return self._apply_mm_receiver(recv_reqs)
@@ -207,7 +225,7 @@ class SchedulerRequestReceiver:
                     get_parallel().world_group.cpu_group,
                     (get_parallel().pp_rank - 1) * get_parallel().tp_size + dp_offset,
                     get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
-                    codec=request_batch_wire(),
+                    codec=self.batch_wire,
                 )
             else:
                 recv_reqs = None
@@ -232,8 +250,8 @@ class SchedulerRequestReceiver:
         rank 0 and would overwrite every DP group's aborts but the first.
         """
         local_reqs = local_reqs or []
-        wire = {"codec": request_batch_wire()} if uses_multimodal_ipc() else {}
         if get_parallel().attn_dp_enabled:
+            wire = self._broadcast_wire
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
                 work_reqs, control_reqs = self._split_work_and_control_reqs(recv_reqs)
                 work_reqs.extend(local_reqs)
@@ -272,7 +290,10 @@ class SchedulerRequestReceiver:
                 )
                 if exchange is not None:
                     recv_reqs = _broadcast_via_exchange(
-                        recv_reqs, exchange=exchange, tp_group=tp_group
+                        recv_reqs,
+                        exchange=exchange,
+                        tp_group=tp_group,
+                        codec=self.batch_wire,
                     )
                 else:
                     recv_reqs = broadcast_pyobj(
@@ -280,7 +301,7 @@ class SchedulerRequestReceiver:
                         tp_group.rank,
                         tp_group.cpu_group,
                         src=tp_group.ranks[0],
-                        **wire,
+                        **self._broadcast_wire,
                     )
         return recv_reqs
 
@@ -419,12 +440,13 @@ def _draw_filler_seeds(recv_reqs: List) -> None:
 
 
 def _broadcast_via_exchange(
-    recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group
+    recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group, codec=None
 ) -> List:
     """Same result as broadcast_pyobj for a request list; the size travels through
     shared memory and only a non-empty payload goes over the cpu group."""
+    wire = codec if codec is not None else request_batch_wire()
     is_src = tp_group.rank == tp_group.ranks[0]
-    payload = request_batch_wire().dumps(recv_reqs) if is_src and recv_reqs else b""
+    payload = wire.dumps(recv_reqs) if is_src and recv_reqs else b""
     size = exchange.allgather([len(payload)])[0][0]
     if size == 0:
         return recv_reqs if is_src else []
@@ -436,7 +458,7 @@ def _broadcast_via_exchange(
         return recv_reqs
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return request_batch_wire().loads(data.numpy())
+    return wire.loads(data.numpy())
 
 
 def _drop_tokenized_input_text(recv_reqs: List) -> None:

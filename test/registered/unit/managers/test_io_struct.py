@@ -196,8 +196,8 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             decoded.decode_ipc_fields()
         return decoded
 
-    def _round_trip_mm_inputs(self, mm_inputs):
-        decoded = self._round_trip(
+    def _round_trip_generate(self, mm_inputs):
+        return self._round_trip(
             TokenizedGenerateReqInput(
                 input_text="",
                 input_ids=array("q", [1, 2]),
@@ -212,7 +212,9 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 stream=False,
             )
         )
-        return decoded.mm_inputs
+
+    def _round_trip_mm_inputs(self, mm_inputs):
+        return self._round_trip_generate(mm_inputs).mm_inputs
 
     def test_wire_for_split_encoder_roles(self):
         from sglang.srt.runtime_context import get_context
@@ -312,22 +314,152 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         finally:
             ctx.term()
 
-    def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=self._make_mm_inputs(),
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
+    def test_prepared_batch_wire_skips_reencoding_and_preserves_immutability(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import get_context
+
+        req = TokenizedEmbeddingReqInput(
+            input_text="",
+            input_ids=array("q", [1, 2]),
+            mm_inputs=self._make_mm_inputs(),
+            token_type_ids=[0, 0],
+            sampling_params=SamplingParams(),
+            time_stats=APIServerReqTimeStats(),
         )
+        req.mm_inputs.mm_items[0].model_specific_data["grid"] = [(2, 3, 4)]
+
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+        ):
+            # Native / unpacked inputs use RequestBatchWire without mutating caller.
+            native_raw = io_struct.request_batch_wire().dumps([req])
+            self.assertIsInstance(req.time_stats, APIServerReqTimeStats)
+            self.assertEqual(
+                req.mm_inputs.mm_items[0].model_specific_data["grid"], [(2, 3, 4)]
+            )
+            (native_out,) = io_struct.request_batch_wire().loads(native_raw)
+            native_out.decode_ipc_fields()
+            self.assertIsInstance(native_out.time_stats, APIServerReqTimeStats)
+            self.assertEqual(
+                native_out.mm_inputs.mm_items[0].model_specific_data["grid"],
+                [(2, 3, 4)],
+            )
+
+            # Already-encoded Python ingress uses PreparedRequestBatchWire with zero
+            # redundant struct copies or media-field walks.
+            req.encode_ipc_fields()
+            wire = io_struct.request_batch_wire(prepared=True)
+            self.assertIs(wire, io_struct.PreparedRequestBatchWire)
+            with (
+                patch.object(
+                    io_struct, "encode_object_fields", side_effect=AssertionError
+                ),
+                patch.object(msgspec.structs, "replace", side_effect=AssertionError),
+            ):
+                prepared_raw = wire.dumps([req])
+            (prepared_out,) = wire.loads(prepared_raw)
+            prepared_out.decode_ipc_fields()
+            self.assertIsInstance(prepared_out.time_stats, APIServerReqTimeStats)
+            self.assertEqual(
+                prepared_out.mm_inputs.mm_items[0].model_specific_data["grid"],
+                [(2, 3, 4)],
+            )
+
+    def test_request_receiver_resolves_wire_codec_once_at_init(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.scheduler_components import request_receiver as rr
+        from sglang.srt.runtime_context import get_context
+
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(
+                rr, "uses_multimodal_ipc", wraps=rr.uses_multimodal_ipc
+            ) as mock_uses,
+            patch.object(rr, "request_batch_wire", side_effect=AssertionError),
+        ):
+            py_receiver = rr.SchedulerRequestReceiver(
+                recv_from_tokenizer=None,
+                recv_skipper=None,
+                input_blocker=None,
+                mm_receiver=None,
+                model_config=SimpleNamespace(is_multimodal=True),
+                max_recv_per_poll=-1,
+                request_retirer=None,
+                get_last_batch=lambda: None,
+                rust_server_mode=False,
+            )
+            rust_receiver = rr.SchedulerRequestReceiver(
+                recv_from_tokenizer=None,
+                recv_skipper=None,
+                input_blocker=None,
+                mm_receiver=None,
+                model_config=SimpleNamespace(is_multimodal=True),
+                max_recv_per_poll=-1,
+                request_retirer=None,
+                get_last_batch=lambda: None,
+                rust_server_mode=True,
+            )
+            self.assertEqual(mock_uses.call_count, 2)
+            self.assertIs(py_receiver.batch_wire, io_struct.PreparedRequestBatchWire)
+            self.assertIs(rust_receiver.batch_wire, io_struct.RequestBatchWire)
+
+            # TP=1 poll must not re-query uses_multimodal_ipc or broadcast.
+            tp1 = SimpleNamespace(attn_dp_enabled=False, tp_size=1, pp_rank=0)
+            with patch.object(rr, "get_parallel", return_value=tp1):
+                self.assertEqual(py_receiver._broadcast_reqs_across_ranks([]), [])
+            self.assertEqual(mock_uses.call_count, 2)
+
+            # TP=2 broadcast and SHM exchange reuse the pre-resolved codec.
+            tp2 = SimpleNamespace(
+                attn_dp_enabled=False,
+                tp_size=2,
+                pp_rank=0,
+                tp_group=SimpleNamespace(rank=0, ranks=[0, 1], cpu_group=object()),
+            )
+            seen_codecs = []
+            with (
+                patch.object(rr, "get_parallel", return_value=tp2),
+                patch.object(rr, "get_shm_exchange", return_value=None),
+                patch.object(
+                    rr,
+                    "broadcast_pyobj",
+                    side_effect=lambda reqs, *a, codec=None, **kw: (
+                        seen_codecs.append(codec) or reqs
+                    ),
+                ),
+            ):
+                py_receiver._broadcast_reqs_across_ranks([])
+                rust_receiver._broadcast_reqs_across_ranks([])
+            self.assertEqual(
+                seen_codecs,
+                [io_struct.PreparedRequestBatchWire, io_struct.RequestBatchWire],
+            )
+            seen_codecs.clear()
+            with (
+                patch.object(rr, "get_parallel", return_value=tp2),
+                patch.object(rr, "get_shm_exchange", return_value=object()),
+                patch.object(
+                    rr,
+                    "_broadcast_via_exchange",
+                    side_effect=lambda reqs, *, exchange, tp_group, codec=None: (
+                        seen_codecs.append(codec) or reqs
+                    ),
+                ),
+            ):
+                py_receiver._broadcast_reqs_across_ranks([])
+            self.assertEqual(seen_codecs, [io_struct.PreparedRequestBatchWire])
+            self.assertEqual(mock_uses.call_count, 2)
+
+    def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
+        decoded = self._round_trip_generate(self._make_mm_inputs())
 
         self.assertIsInstance(decoded.mm_inputs, MultimodalProcessorOutput)
         item = decoded.mm_inputs.mm_items[0]
@@ -420,21 +552,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_generate_mm_inputs_round_trip_preserves_cuda_tensor_device(self):
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=self._make_mm_inputs(device="cuda:0"),
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(self._make_mm_inputs(device="cuda:0"))
 
         item = decoded.mm_inputs.mm_items[0]
         self.assertEqual(item.feature.device.type, "cuda")
@@ -508,21 +626,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "pre_chunked_input_ids": [1, 2, 3],
             }
         )
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=mm_inputs,
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(mm_inputs)
 
         decoded_item = decoded.mm_inputs.mm_items[0]
         self.assertEqual(decoded_item.thw_grids, [(2, 3, 4)])
@@ -536,6 +640,41 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             bytes(ext.data).hex(),
             "0000000d939102a5696e743136a363707501000200",
         )
+
+    def test_array_ext_wire_format_and_stats_fast_path(self):
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.utils.msgpack_utils import _pack_buffer_ext
+
+        arr = array("q", [1, 42, -7])
+        fast_ext = enc_hook(arr)
+        legacy_ext = _pack_buffer_ext(1, "q", memoryview(arr).cast("B"))
+        self.assertEqual(fast_ext, legacy_ext)
+        self.assertEqual(ext_hook(1, memoryview(fast_ext.data)), arr)
+
+        with patch.object(io_struct, "uses_multimodal_ipc", return_value=True):
+            stats = APIServerReqTimeStats(created_time=12.5, first_token_time=13.25)
+            with patch.object(io_struct, "MediaEncoder", side_effect=AssertionError):
+                timing = io_struct.encode_time_stats(stats)
+            self.assertEqual(timing.source, "api")
+            restored = io_struct.decode_time_stats(timing)
+            self.assertIsInstance(restored, APIServerReqTimeStats)
+            self.assertEqual(restored.encode_json(), stats.encode_json())
+
+            state = stats.encode_json()
+            state["trace_ctx"] = {
+                "tracing_enable": True,
+                "last_span_context": {"trace_id": 2**100, "span_id": 7},
+            }
+            with patch.object(stats, "encode_json", return_value=state):
+                timing = io_struct.encode_time_stats(stats)
+            decoder = msgspec.msgpack.Decoder(io_struct.RequestTiming)
+            decoded = decoder.decode(msgspec.msgpack.encode(timing))
+            with patch.object(APIServerReqTimeStats, "decode_json") as restore:
+                io_struct.decode_time_stats(decoded)
+            restore.assert_called_once_with(state)
+
+            with self.assertRaises(msgspec.ValidationError):
+                decoder.decode(msgspec.msgpack.encode(["unknown", None, {}]))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_empty_cpu_tensor_restore_ignores_default_device(self):

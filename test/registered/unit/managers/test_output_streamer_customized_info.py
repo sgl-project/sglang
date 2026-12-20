@@ -325,7 +325,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(steps, [{"probe": [[200, 201]]}, {"probe": [[202]]}])
 
-    def test_additional_customized_info_uses_the_existing_payload(self):
+    def _request_info_streamer(self):
         class Streamer(SchedulerOutputStreamer):
             has_additional_customized_info = True
 
@@ -348,6 +348,10 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
+        return outputs, streamer
+
+    def test_additional_customized_info_uses_the_existing_payload(self):
+        outputs, streamer = self._request_info_streamer()
 
         streamer._stream_output_generation([_FakeReq("r0", [], finished=True)], False)
 
@@ -358,28 +362,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         )
 
     def test_additional_customized_info_only_indexes_emitted_requests(self):
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-            def build_additional_customized_info(self, reqs):
-                return {"request_info": [[req.rid] for req in reqs]}
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                stream_interval=1,
-                enable_request_time_stats_logging=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
+        outputs, streamer = self._request_info_streamer()
         quiet = _FakeReq("quiet", [10, 11])
         quiet.stream = True
         quiet.sampling_params.stream_interval = 2
@@ -395,28 +378,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         )
 
     def test_additional_customized_info_handles_suppressed_request_last(self):
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-            def build_additional_customized_info(self, reqs):
-                return {"request_info": [[req.rid] for req in reqs]}
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                stream_interval=1,
-                enable_request_time_stats_logging=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
+        outputs, streamer = self._request_info_streamer()
         terminal = _FakeReq("terminal", [20], finished=True)
         quiet = _FakeReq("quiet", [10, 11])
         quiet.stream = True
