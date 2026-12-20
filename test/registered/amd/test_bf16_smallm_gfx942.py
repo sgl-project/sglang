@@ -39,6 +39,8 @@ class TestBf16SmallMGfx942(CustomTestCase):
 
     def test_bit_identical_to_default(self):
         for (n, k), table in B.SHAPES.items():
+            if (n, k) in B.REORDERED:
+                continue
             w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
             for m in range(1, len(table) + 2):
                 for kind in ("randn", "range"):
@@ -50,6 +52,32 @@ class TestBf16SmallMGfx942(CustomTestCase):
                     self.assertTrue(
                         torch.equal(out, F.linear(x, w)), f"{n=} {k=} {m=} {kind}"
                     )
+
+    def test_reordered_error_not_larger(self):
+        on = mock.patch.object(
+            B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=True
+        )
+        for n, k in B.REORDERED:
+            table = B.SHAPES[(n, k)]
+            w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+            self.assertIsNone(B.try_bf16_smallm_linear(_x(1, k, "randn"), w))
+            for m in range(1, len(table) + 2):
+                for kind in ("randn", "range"):
+                    x = _x(m, k, kind)
+                    with on:
+                        out = B.try_bf16_smallm_linear(x, w)
+                    if m > len(table):
+                        self.assertIsNone(out, f"{n=} {k=} {m=}")
+                        continue
+                    exact = x.double() @ w.double().t()
+                    ref = F.linear(x, w)
+                    for err in (
+                        lambda y: (y.double() - exact).norm() / exact.norm(),
+                        lambda y: (y.double() - exact).abs().mean(),
+                    ):
+                        self.assertLessEqual(
+                            err(out), err(ref) * 1.001, f"{n=} {k=} {m=} {kind}"
+                        )
 
     def test_layer_takes_kernel(self):
         layer = _layer((torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16())

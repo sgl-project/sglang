@@ -1,4 +1,4 @@
-"""gfx942 BF16 GEMM for decode-sized M, bit-identical to F.linear."""
+"""gfx942 BF16 GEMM for decode-sized M; bit-identical to F.linear except REORDERED."""
 
 import ctypes
 import logging
@@ -11,16 +11,20 @@ from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
 KERNELS = {
-    "a": ("bf16_gfx942_n4096_k2048_a.co", "glm_oproj_gfx942_a"),
-    "b": ("bf16_gfx942_n4096_k2048_b.co", "glm_oproj_gfx942_b"),
-    "c": ("bf16_gfx942_n4096_k2048_c.co", "glm_oproj_gfx942_c"),
-    "d": ("bf16_gfx942_n4096_k2048_d.co", "glm_oproj_gfx942_d"),
+    "a": ("bf16_gfx942_n4096_k2048_a.co", "glm_oproj_gfx942_a", 512, 512),
+    "b": ("bf16_gfx942_n4096_k2048_b.co", "glm_oproj_gfx942_b", 512, 512),
+    "c": ("bf16_gfx942_n4096_k2048_c.co", "glm_oproj_gfx942_c", 512, 512),
+    "d": ("bf16_gfx942_n4096_k2048_d.co", "glm_oproj_gfx942_d", 512, 512),
+    "e": ("bf16_gfx942_n6416_k4096_a.co", "glm_kda_inproj_gfx942_a", 3208, 64),
+    "f": ("bf16_gfx942_n6416_k4096_b.co", "glm_kda_inproj_gfx942_b", 6416, 128),
+    "g": ("bf16_gfx942_n6416_k4096_c.co", "glm_kda_inproj_gfx942_c", 3208, 128),
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
     (4096, 2048): "aabcbddcdddddddd",
+    (6416, 4096): "efgg",
 }
-_GRID, _BLOCK = 512, 512
+REORDERED = {(6416, 4096)}
 _fns = {}
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,10 @@ def try_bf16_smallm_linear(x, weight):
     if not (
         table is not None
         and envs.SGLANG_ROCM_BF16_SMALLM_GFX942.get()
+        and (
+            (N, K) not in REORDERED
+            or envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED.get()
+        )
         and 1 <= M <= len(table)
         and K == weight.shape[1]
         and x.dtype == torch.bfloat16
@@ -68,7 +76,7 @@ def try_bf16_smallm_linear(x, weight):
             ):
                 _fns[key] = False
                 return None
-            co, name = KERNELS[key[1]]
+            co, name = KERNELS[key[1]][:2]
             mod = ctypes.c_void_p()
             with torch.cuda.device(x.device):
                 check_hip(
@@ -85,5 +93,6 @@ def try_bf16_smallm_linear(x, weight):
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     args = Args(x.data_ptr(), weight.data_ptr(), out.data_ptr(), M)
     stream = torch.cuda.current_stream(x.device).cuda_stream
-    fn.launch(_GRID, args, stream, block=_BLOCK)
+    grid, block = KERNELS[key[1]][2:]
+    fn.launch(grid, args, stream, block=block)
     return out
