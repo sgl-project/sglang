@@ -1352,6 +1352,28 @@ def get_parallel() -> ParallelContext:
     return _PARALLEL
 
 
+def uses_multimodal_ipc() -> bool:
+    """Select the same request protocol on every process in an MM deployment."""
+    args = _CONTEXT._server_args
+    if args is None:
+        return False
+    config = getattr(args, "_model_config", None)
+    if config is not None and getattr(config, "is_multimodal", False) is True:
+        return True
+    # A split encoder can serve a language rank with no local vision tower.
+    # The standalone --language-model-only mode rejects multimodal input.
+    disagg = (_CONTEXT._config_bags or {}).get("disagg")
+    if disagg is not None and (disagg.encoder_only or disagg.language_only):
+        return True
+    # Instance connectors skip local hf_config resolution at publish time, so
+    # pin every process to MessagePack instead of risking a late mismatch.
+    model = (_CONTEXT._config_bags or {}).get("model")
+    model_path = (
+        model.model_path if model is not None else getattr(args, "model_path", None)
+    )
+    return isinstance(model_path, str) and model_path.startswith("instance://")
+
+
 def get_server_args() -> ServerArgs:
     return _CONTEXT.server_args
 
