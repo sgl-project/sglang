@@ -82,7 +82,11 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    window_retirement,
+    windows_retire_by_forward,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
@@ -977,7 +981,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         _pin = is_pin_memory_available(self.device)
         # Stay on pinned CPU; H2D is deferred to forward stream via
         # resolve_forward_inputs.
-        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+        if self.is_dllm() and all(r.dllm_block is not None for r in reqs):
+            # Every row is already on device for resolve_dllm_inputs.
+            pinned_input_ids = None
+        else:
+            pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
         seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
             self.device, non_blocking=True
         )
@@ -1354,13 +1362,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
-            # Track the branching point instead, if it lies within this extend.
-            branch = branch_checkpoint(
-                req.prefix_len,
-                req.mamba_branching_seqlen,
-                mamba_track_seqlen,
-                cache_chunk_size,
-            )
+            # Admission splits at the branch when alignment permits. Otherwise
+            # keep the tail snapshot if no later chunk can take another one.
+            branch = None
+            if (
+                req.mamba_branching_seqlen is not None
+                and len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
+            ):
+                branch = branch_checkpoint(
+                    req.prefix_len,
+                    req.mamba_branching_seqlen,
+                    mamba_track_seqlen,
+                    cache_chunk_size,
+                )
             if branch is not None:
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
@@ -1552,6 +1566,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         self.is_prefill_only = False
 
+    def decode_to_extend_prefix_lens(
+        self, seq_lens: Optional[List[int]] = None
+    ) -> List[int]:
+        """Each request's prefix once convert_decode_to_extend views it as a
+        1-token extend; the DP vote judges replay on the same view."""
+        if seq_lens is None:
+            seq_lens = self.seq_lens_cpu[: self.batch_size()].tolist()
+        return [seq_len - 1 for seq_len in seq_lens]
+
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as
         prefix, making this a plain extend (prefill) batch. Called after the
@@ -1581,7 +1604,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # As in mix_with_running, read prefix and extend length off the batch.
             req.extend_end = seq_len
 
-        self.prefix_lens = [seq_len - 1 for seq_len in seq_lens]
+        self.prefix_lens = self.decode_to_extend_prefix_lens(seq_lens)
         self.extend_lens = [1] * bs
         self.extend_num_tokens = bs
         self.extend_logprob_start_lens = [0] * bs
@@ -2023,6 +2046,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # original.
         return ScheduleBatch(
             reqs=self.reqs[:],
+            dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
             pp_linker_load=self.pp_linker_load,
@@ -2112,9 +2136,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.tree_cache, "release_swa_prefix_lock"
             )
 
-            eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+            eviction_interval = window_retire_interval()
             window_evict_due, window_interval = self._window_eviction_trigger(
                 eviction_interval
+            )
+            retirement = (
+                window_retirement(
+                    shares_prefixes=self.tree_cache.supports_prefix_sharing()
+                )
+                if self.forward_mode.is_extend()
+                else None
             )
             self.token_to_kv_pool_allocator.free_group_begin()
             for idx, req in enumerate(self.reqs):
@@ -2144,19 +2175,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     and not self.tree_cache.supports_prefix_sharing()
                 ):
                     pre_len = self.prefix_lens[idx]
-                    if get_schedule().launches_before_result:
+                    if retirement.prefill_waits_for_result:
                         # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
                         if req.extend_batch_idx < 2:
                             continue
-                        else:
-                            pre_len = (
-                                pre_len - get_schedule().chunked_prefill_size
-                                if get_schedule().chunked_prefill_size > 0
-                                else pre_len
-                            )
-                            self._evict_swa(req, pre_len)
-                    else:
-                        self._evict_swa(req, pre_len)
+                        pre_len -= retirement.prefill_retire_lag
+                    self._evict_swa(req, pre_len)
                 elif (
                     self.forward_mode.is_extend()
                     and req.kv.holds_kv
@@ -2172,7 +2196,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     # be in flight.
                     pre_len = self.prefix_lens[idx]
                     chunk = get_schedule().chunked_prefill_size
-                    if get_schedule().launches_before_result and chunk > 0:
+                    if retirement.prefill_waits_for_result and chunk > 0:
                         pre_len -= chunk
                     self._evict_swa(req, pre_len)
             self.token_to_kv_pool_allocator.free_group_end()

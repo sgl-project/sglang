@@ -338,6 +338,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         continuing request below the checkpoint grid, nor starve it there."""
         from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
         from sglang.srt.managers.schedule_policies.planner import (
+            ForcedChunkSkip,
             SchedulePlanner,
         )
         from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
@@ -351,6 +352,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         planner = object.__new__(SchedulePlanner)
         planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
+        planner._forced_skip = ForcedChunkSkip(0.0)
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -366,12 +368,12 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            limit = planner.chunked_req_limit(
+            chunk_tokens = planner.next_chunk_tokens(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
-            self.assertEqual(limit, 32)
+            self.assertEqual(chunk_tokens, 32)
             remaining = prompt - prefix
-            limit = adder.grid_continuation_limit(limit, remaining)
+            limit = adder.grid_continuation_limit(chunk_tokens, remaining)
             chunk = adder.floor_chunked_tokens(min(remaining, limit), remaining)
             chunks.append(chunk)
             prefix += chunk
