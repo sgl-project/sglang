@@ -37,6 +37,8 @@ class FakeReq(SimpleNamespace):
     owner_list = None
     media_prefix_identity = EMPTY_MEDIA_PREFIX
     spec_target_only_ct = 0
+    # Legacy fixtures provide only verify counts and the launch width.
+    spec_num_proposed_drafts = None
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None

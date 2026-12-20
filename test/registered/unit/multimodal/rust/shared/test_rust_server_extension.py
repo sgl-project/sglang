@@ -117,7 +117,6 @@ class _StreamedReq(FakeReq):
             self.spec_correct_drafts_histogram,
             self.spec_cap_lens_histogram,
         ) = spec_counters
-        self.spec_num_proposed_drafts = 3 * self.spec_verify_ct
         self.customized_info = None
         self.return_hidden_states = False
         self.return_routed_experts = False
