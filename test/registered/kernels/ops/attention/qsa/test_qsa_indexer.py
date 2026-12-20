@@ -542,6 +542,189 @@ def test_tilelang_mqa_decode_skips_rows_that_fit_topk():
         torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.parametrize("requests", [1, 2, 4, 8, 32])
+def test_tilelang_mqa_decode_grouped_matches_ungrouped(requests):
+    """The 4-row grouped verify kernel must match the ungrouped decode kernel
+    across small and medium batch sizes, shared page prefixes, page/group
+    boundaries, and rows straddling min_scored_len."""
+    from sglang.kernels.ops.attention.fast_topk import fast_topk
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        tilelang_qsa_mqa_decode,
+    )
+
+    if not HAS_TILELANG:
+        pytest.skip("tilelang unavailable")
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("grouped decode kernel requires SM80+")
+    torch.manual_seed(17 + requests)
+    rows_per_request = 4
+    rows = requests * rows_per_request
+    max_pages, page_size, block_topk = 128, 16, 512
+    max_model_len = max_pages * page_size
+    num_pages = 512
+    q = torch.randn(rows, NUM_Q_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    cache = torch.randn(
+        num_pages, page_size, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+    )
+    # Build per-request shared page tables and non-decreasing per-row lengths,
+    # including a request straddling min_scored_len and one crossing page/group edges.
+    req_pages = torch.stack(
+        [torch.randperm(num_pages, device=device)[:max_pages] for _ in range(requests)]
+    ).to(torch.int32)
+    page_table = req_pages.repeat_interleave(rows_per_request, dim=0).contiguous()
+    special_bases = [511, 1022, 62, 1600, 0]
+    lens_list = []
+    for r in range(requests):
+        base = (
+            special_bases[r]
+            if r < len(special_bases)
+            else int(torch.randint(1, max_model_len - 3, (1,)).item())
+        )
+        if base == 0:
+            lens_list.extend([0, 0, 0, 0])
+        else:
+            lens_list.extend([min(base + k, max_model_len) for k in range(4)])
+    lens = torch.tensor(lens_list, dtype=torch.int32, device=device)
+
+    out_ung = tilelang_qsa_mqa_decode(
+        q,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        rows_per_request=1,
+        num_query_heads=NUM_Q_HEADS,
+    )
+    out_grp = tilelang_qsa_mqa_decode(
+        q,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        rows_per_request=rows_per_request,
+        num_query_heads=NUM_Q_HEADS,
+    )
+    finite = torch.isfinite(out_ung)
+    assert torch.equal(finite, torch.isfinite(out_grp))
+    assert torch.equal(out_grp[finite], out_ung[finite])
+
+    out_ung_min = tilelang_qsa_mqa_decode(
+        q,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=1,
+        num_query_heads=NUM_Q_HEADS,
+    )
+    out_grp_min = tilelang_qsa_mqa_decode(
+        q,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=rows_per_request,
+        num_query_heads=NUM_Q_HEADS,
+    )
+    for row in range(rows):
+        length = int(lens[row])
+        if length > block_topk:
+            assert torch.equal(out_grp_min[row, :length], out_ung_min[row, :length])
+    sel_ung = fast_topk(out_ung_min, lens, topk=block_topk)
+    sel_grp = fast_topk(out_grp_min, lens, topk=block_topk)
+    for row in range(rows):
+        if int(lens[row]) <= block_topk:
+            assert torch.equal(sel_grp[row], sel_ung[row])
+    for a, b in zip(
+        _selected_score_multisets(out_ung, sel_ung),
+        _selected_score_multisets(out_ung, sel_grp),
+    ):
+        assert torch.equal(a, b)
+
+
+def test_tilelang_mqa_decode_grouped_cuda_graph():
+    """Grouped decode kernel must be safe under CUDA Graph capture and replay,
+    including padded zero-length requests."""
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        tilelang_qsa_mqa_decode,
+    )
+
+    if not HAS_TILELANG:
+        pytest.skip("tilelang unavailable")
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        pytest.skip("grouped decode kernel requires SM80+")
+    torch.manual_seed(42)
+    requests, rows_per_request = 2, 4
+    rows = requests * rows_per_request
+    max_pages, page_size, block_topk = 128, 16, 512
+    max_model_len = max_pages * page_size
+    cache = torch.randn(
+        256, page_size, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+    )
+    req_pages = torch.stack(
+        [torch.randperm(256, device=device)[:max_pages] for _ in range(requests)]
+    ).to(torch.int32)
+    page_table = req_pages.repeat_interleave(rows_per_request, dim=0).contiguous()
+    q_buf = torch.randn(
+        rows, NUM_Q_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=device
+    )
+    lens_buf = torch.tensor(
+        [700, 701, 702, 703, 1200, 1201, 1202, 1203], dtype=torch.int32, device=device
+    )
+
+    # Warm up JIT before graph capture.
+    tilelang_qsa_mqa_decode(
+        q_buf,
+        cache,
+        page_table,
+        lens_buf,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=rows_per_request,
+        num_query_heads=NUM_Q_HEADS,
+    )
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_buf = tilelang_qsa_mqa_decode(
+            q_buf,
+            cache,
+            page_table,
+            lens_buf,
+            max_model_len,
+            min_scored_len=block_topk,
+            rows_per_request=rows_per_request,
+            num_query_heads=NUM_Q_HEADS,
+        )
+
+    # Replay with new queries and a padded zero-length second request.
+    q_buf.copy_(
+        torch.randn(rows, NUM_Q_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    )
+    lens_buf.copy_(
+        torch.tensor([1534, 1535, 1536, 1537, 0, 0, 0, 0], dtype=torch.int32)
+    )
+    g.replay()
+    ref = tilelang_qsa_mqa_decode(
+        q_buf,
+        cache,
+        page_table,
+        lens_buf,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=1,
+        num_query_heads=NUM_Q_HEADS,
+    )
+    for row in range(4):
+        length = int(lens_buf[row])
+        assert torch.equal(out_buf[row, :length], ref[row, :length])
+
+
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_expand_block_indices_int_inputs(dtype):
     device = torch.device("cuda")
