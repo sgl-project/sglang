@@ -28,6 +28,18 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def _bare_sparse_pool(pool_cls=MiniMaxSparseKVPool, main_dtype=torch.bfloat16):
+    """A MiniMaxSparseKVPool shell with only the attributes the backends read.
+
+    The real constructor allocates GPU memory, so tests share this single
+    constructor-bypass site instead of adding new ones.
+    """
+    pool = object.__new__(pool_cls)
+    pool.page_size = 128
+    pool.main_pool = SimpleNamespace(dtype=main_dtype, head_num=1)
+    return pool
+
+
 class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
     def _runner(self, quantization=None):
         return SimpleNamespace(
@@ -77,9 +89,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             (MiniMaxSparseKVPool, MiniMaxBF16SparseAttnBackend, False),
             (MiniMaxM3Nvfp4KVPool, MiniMaxROCmSparseAttnBackend, True),
         ):
-            pool = object.__new__(pool_cls)
-            pool.page_size = 128
-            pool.main_pool = SimpleNamespace(dtype=torch.bfloat16, head_num=1)
+            pool = _bare_sparse_pool(pool_cls)
             runner = SimpleNamespace(
                 token_to_kv_pool=pool,
                 hisparse_coordinator=None,
@@ -175,9 +185,7 @@ class TestMiniMaxSparseFp8KvMsaWarning(CustomTestCase):
     )
 
     def _make_backend(self, main_dtype, *, msa_fp8_variant=False):
-        pool = object.__new__(MiniMaxSparseKVPool)
-        pool.page_size = 128
-        pool.main_pool = SimpleNamespace(dtype=main_dtype, head_num=1)
+        pool = _bare_sparse_pool(MiniMaxSparseKVPool, main_dtype)
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             hisparse_coordinator=None,
