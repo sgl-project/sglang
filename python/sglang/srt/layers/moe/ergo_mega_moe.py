@@ -361,7 +361,8 @@ def _slice_num_token_non_padded(
     if sharded is False:
         base, offset, base_rows = bound, first, num_tokens
     elif num_tokens % num_ranks != 0 and global_bound is not None:
-        # set_local_num_token_non_padded floors tokens_per_rank; MegaMoE uses ceil.
+        # MegaMoE's ceil chunks differ from tensor_split on uneven widths.
+        # Slice the global count with the MegaMoE offset.
         base, offset, base_rows = global_bound, first, num_tokens
     else:
         base, offset, base_rows = bound, chunk_start, rows_per_rank

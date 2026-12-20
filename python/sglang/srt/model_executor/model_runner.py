@@ -139,8 +139,9 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
+    OffloaderContext,
     create_offloader,
-    get_offloader,
+    finalize_weight_placement,
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
@@ -213,7 +214,6 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
-    dist_barrier_after_load,
     load_kv_cache_scales,
     load_model_with_memory_saver,
     maybe_downgrade_dtype_for_legacy_gpu,
@@ -224,6 +224,8 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
+    sync_after_load,
+    sync_before_load,
 )
 from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     check_quantized_moe_compatibility,
@@ -249,6 +251,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
     DecodeCudaGraphRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
@@ -342,6 +345,38 @@ def _prefill_cuda_graph_allows_context_parallel(
     )
 
 
+def _prefill_cuda_graph_allows_pooled_positions(
+    prefill_runner, forward_batch: ForwardBatch
+) -> bool:
+    """Replay a read at token_indices_to_pool only where the LM head runs on the
+    live batch with every token's hidden state."""
+    if forward_batch.token_indices_to_pool is None:
+        return True
+    parallel = get_parallel()
+    return (
+        # A packed decision read plans its attention per batch, outside the graph.
+        forward_batch.decision_layouts is None
+        and isinstance(prefill_runner, PrefillCudaGraphRunner)
+        and prefill_runner.model_runner.is_generation
+        # The breakable graph runs the head on its static batch, without the positions.
+        and prefill_runner._is_full_backend
+        # A sequence-sharded body returns one rank's share of the hidden states;
+        # tp_size, not the attention TP size, which is 1 under attention DP and CP.
+        and parallel.tp_size == 1
+        # Not validated under pipeline parallelism.
+        and parallel.pp_size == 1
+    )
+
+
+def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
+    return reduced.tolist()
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -389,6 +424,9 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    prefill_cuda_graph_runner: Optional[BaseRunner] = None
+    decode_cuda_graph_runner: Optional[BaseRunner] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -513,6 +551,8 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         self.post_capture_transient_bytes = 0
         self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
+        # Largest captured decode batch size, recorded with the transient.
+        self.post_capture_decode_max_bs: Optional[int] = None
 
         self.init_startup_observability()
 
@@ -572,8 +612,7 @@ class ModelRunner:
         # Set by the scheduler when every KV offload copy waits for forward_stream.
         self.kv_offload_fenced_on_forward_stream = False
 
-        # CPU offload
-        set_offloader(create_offloader())
+        self.init_offloader()
 
         self._weight_checker = WeightChecker(get_model=lambda: self.model)
 
@@ -725,6 +764,18 @@ class ModelRunner:
 
     def init_msprobe(self):
         self.msprobe_debugger = misc_utils.create_msprobe_debugger()
+
+    def init_offloader(self) -> None:
+        self.offloader = create_offloader(
+            OffloaderContext(
+                device=self.device,
+                gpu_id=self.gpu_id,
+                tp_rank=get_parallel().tp_rank,
+                model_config=self.model_config,
+                is_draft_worker=self.is_draft_worker,
+            )
+        )
+        set_offloader(self.offloader)
 
     def init_weight_updater(self):
         self.weight_updater = WeightUpdater(
@@ -908,6 +959,9 @@ class ModelRunner:
             hf_config=self.model_config.hf_config,
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
+            launch_provider=getattr(
+                self.server_args, "_nvidia_megakernel_provider", None
+            ),
         )
         allocate_mega_moe_buffers(self.model)
 
@@ -1272,28 +1326,40 @@ class ModelRunner:
             ),
         )
 
-    def replay_post_capture_shape(self, phase: str) -> None:
+    def replay_post_capture_shape(
+        self, phase: str, *, replay_graph: bool = True
+    ) -> None:
         """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
-        as a served batch."""
+        as a served batch.
+
+        ``replay_graph=False`` replays the prefill chunk eagerly (under DP
+        attention, one rank that cannot replay the prefill graph makes every
+        rank run that step eagerly). Every rank replays a graph probe only when
+        every rank can (MIN over launch ranks), so no rank waits in a
+        collective another skipped."""
         pp_proxy_tensors = None
         if phase == "decode":
             runner = self.decode_cuda_graph_runner
             if not isinstance(runner, DecodeCudaGraphRunner):
                 return
             size = runner.max_bs
-            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+            self.post_capture_decode_max_bs = size
+            forward_batch, pp_proxy_tensors = runner.served_replay_batch(size)
         else:
             runner = self.prefill_cuda_graph_runner
             if not isinstance(runner, PrefillCudaGraphRunner):
                 return
             size = max(runner.capture_num_tokens)
-            forward_batch, _ = runner.capture_prepare(size)
-            # A served text batch carries token ids only. The capture batch points
-            # input_embeds at the runner's static slot (multimodal-classified
-            # models), which the replay fills itself and which marks the batch
-            # as not replayable.
-            forward_batch.input_embeds = None
-        if not runner.can_run_graph(forward_batch):
+            forward_batch = runner.served_replay_batch(size, replay_graph=replay_graph)
+            if not replay_graph:
+                self.forward(forward_batch)
+                return
+        # A rank that skips a probe the others replay would leave them waiting
+        # in its collectives; replay a shape only where every rank can.
+        (can_run,) = _all_ranks(
+            [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
+        )
+        if not can_run:
             # Post-capture sizing assumes every shape replays a graph; this one
             # does not, so the resize keeps the eager activation reserve.
             self.post_capture_unreplayable_shapes.append((phase, size))
@@ -1375,14 +1441,24 @@ class ModelRunner:
             return None
 
         if self.fused_sparse_kv_manager is None:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
-                FusedSparseKVCacheManager,
-            )
+            pool = self.token_to_kv_pool
+            if pool.sparse_kv_budget_plan.uses_fp8_kv:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+                    FP8SparseKVCacheManager,
+                )
 
-            self.fused_sparse_kv_manager = FusedSparseKVCacheManager(
-                self.req_to_token_pool, sparse_topk, index_k_pool=self.token_to_kv_pool
+                manager_type = FP8SparseKVCacheManager
+            else:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                    FusedSparseKVCacheManager,
+                )
+
+                manager_type = FusedSparseKVCacheManager
+            manager = manager_type(
+                self.req_to_token_pool, sparse_topk, index_k_pool=pool
             )
-            self.token_to_kv_pool.pd_host_pool = self.fused_sparse_kv_manager.host_pool
+            pool.pd_host_pool = manager.host_pool
+            self.fused_sparse_kv_manager = manager
         return self.fused_sparse_kv_manager
 
     @_in_model_scope
@@ -1647,6 +1723,7 @@ class ModelRunner:
                 self.model_config, self.load_config, get_parallel().tp_size
             )
 
+        sync_before_load(model_config=self.model_config, load_config=self.load_config)
         maybe_trigger_remote_instance_nccl_send_group(
             tp_rank=get_parallel().tp_rank,
             load_format=draft_load_format,
@@ -1683,16 +1760,21 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
-        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
                 loaded.remote_instance_weight_info
             )
+        # A placement provider may replace the model. Do not retain the old
+        # model through the load result while measuring the final placement.
+        del loaded
 
         if not self.is_draft_worker:
-            get_offloader().post_init()
+            self.model = finalize_weight_placement(
+                offloader=self.offloader, model=self.model
+            )
 
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(
             model=self.model,
@@ -1705,6 +1787,16 @@ class ModelRunner:
             pyt_hooks = PytHooks()
             pyt_hooks.register_hooks(self.model, module_prefix="model")
 
+        with sync_after_load(
+            load_group=self.load_group, deferred=self.startup_weight_load is not None
+        ):
+            self._finish_model_load(
+                tic_total=tic_total, before_avail_memory=before_avail_memory
+            )
+
+    def _finish_model_load(
+        self, *, tic_total: float, before_avail_memory: float
+    ) -> None:
         # Same leaf `configure_kv_cache_dtype` reads: the bag, not the startup
         # record, so the FP8 gate and the pool cannot disagree after an
         # override. (The runner's own stamp is not set yet -- load_model runs
@@ -1763,35 +1855,15 @@ class ModelRunner:
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
-        if self.startup_weight_load is None:
-            dist_barrier_after_load(
-                elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-                tp_rank=get_parallel().tp_rank,
-                is_ep_joiner=get_exec().moe.is_ep_joiner,
-            )
-
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
 
     def finalize_startup_weight_load(self) -> None:
-        """Commit the real weights, then run the post-load barrier.
-
-        The barrier moves here because ``load_model`` returns with sentinel
-        values under overlap, so this is the first point at which "weights are
-        loaded" is true for this rank. It follows the commit and its validation
-        deliberately: a rank that fails to commit must not report readiness. A
-        commit failure is terminal for the process, so peer ranks observe it as
-        a barrier timeout rather than a clean collective abort, which matches
-        the existing startup contract for load failures.
-        """
+        """Report readiness only after replacing and validating the sentinels."""
         assert self.startup_weight_load is not None
-        self.startup_weight_load.finalize()
-        dist_barrier_after_load(
-            elastic_ep_backend=get_exec().moe.elastic_ep_backend,
-            tp_rank=get_parallel().tp_rank,
-            is_ep_joiner=get_exec().moe.is_ep_joiner,
-        )
+        with sync_after_load(load_group=self.load_group):
+            self.startup_weight_load.finalize()
         self.startup_weight_load = None
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
@@ -2460,7 +2532,9 @@ class ModelRunner:
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
-                and forward_batch.token_indices_to_pool is None
+                and _prefill_cuda_graph_allows_pooled_positions(
+                    self.prefill_cuda_graph_runner, forward_batch
+                )
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )
