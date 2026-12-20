@@ -944,6 +944,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
 
         if params_dict is None:
             params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:
             if not is_nextn:
@@ -1000,6 +1001,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 # Track if this is an expert weight to enable early skipping
@@ -1027,6 +1029,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    loaded_params.add(name)
                     break
                 else:
                     if is_expert_weight:
@@ -1083,6 +1086,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                                 param, "weight_loader", default_weight_loader
                             )
                             weight_loader(param, fused_weight)
+                            loaded_params.add(param_name)
                     else:
                         if (
                             "k_scale" in name or "v_scale" in name
@@ -1098,6 +1102,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    loaded_params.add(name)
 
         # DeepseekV2AttentionMLA.forward_* expects post_load_weights() to populate
         # per-layer packed weights like `w_kc`/`w_vc` (used during CUDA graph capture).
@@ -1107,6 +1112,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         # naming schemes may not include "kv_b_proj" in `weight_names`, but `w_kc`/`w_vc`
         # are still required by DeepseekV2AttentionMLA at runtime.
         self.post_load_weights(is_nextn=is_nextn, weight_names=None)
+        return loaded_params
 
 
 EntryClass = [Glm4MoeLiteForCausalLM]

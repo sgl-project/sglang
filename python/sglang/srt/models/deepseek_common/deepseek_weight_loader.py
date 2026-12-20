@@ -189,6 +189,7 @@ def _load_fused_indexer_wk(
     params_dict: Dict[str, torch.Tensor],
     pending: Dict[str, Dict[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
+    loaded_params: Optional[set[str]] = None,
 ) -> bool:
     """Load an indexer wk / weights_proj shard into the fused bf16 wk_weights_proj
     param: wk fills the top head_dim rows (dequantized from block-fp8 if needed),
@@ -217,6 +218,8 @@ def _load_fused_indexer_wk(
         fused_param.data[-rows.shape[0] :].copy_(rows)
     else:
         fused_param.data[: rows.shape[0]].copy_(rows)
+    if loaded_params is not None:
+        loaded_params.add(fused_name)
     return True
 
 
@@ -244,6 +247,7 @@ def _load_fused_expert_tensor(
     name: str,
     loaded_weight: torch.Tensor,
     params_dict: Dict[str, torch.Tensor],
+    loaded_params: Optional[set[str]] = None,
 ) -> bool:
     mappings = (
         (".experts.gate_up_proj_scale", ".experts.w13_weight_scale_inv", "w13"),
@@ -274,6 +278,8 @@ def _load_fused_expert_tensor(
                     shard_id="w2",
                     expert_id=expert_id,
                 )
+        if loaded_params is not None:
+            loaded_params.add(param_name)
         return True
     return False
 
@@ -395,6 +401,7 @@ class DeepseekV2WeightLoaderMixin:
                 n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
             }
             weight_names = []
+            loaded_params: set[str] = set()
 
             num_unused_expert_input_scale = 0
             for name, loaded_weight in weights:
@@ -459,7 +466,9 @@ class DeepseekV2WeightLoaderMixin:
                     if name is None:
                         continue
 
-                if _load_fused_expert_tensor(name, loaded_weight, params_dict):
+                if _load_fused_expert_tensor(
+                    name, loaded_weight, params_dict, loaded_params
+                ):
                     continue
 
                 if "rotary_emb.inv_freq" in name:
@@ -480,6 +489,7 @@ class DeepseekV2WeightLoaderMixin:
                     params_dict,
                     pending_indexer_wk,
                     self.quant_config,
+                    loaded_params,
                 ):
                     continue
 
@@ -510,6 +520,7 @@ class DeepseekV2WeightLoaderMixin:
                         func=weight_loader,
                         func_args=(param, loaded_weight, shard_id),
                     )
+                    loaded_params.add(name)
                     break
                 else:
                     for mapping in expert_params_mapping:
@@ -538,6 +549,7 @@ class DeepseekV2WeightLoaderMixin:
                                 "expert_id": expert_id,
                             },
                         )
+                        loaded_params.add(name)
                         break
                     else:
                         # Skip loading extra bias for GPTQ models.
@@ -612,6 +624,7 @@ class DeepseekV2WeightLoaderMixin:
                                     func=weight_loader,
                                     func_args=(param, fused_weight),
                                 )
+                                loaded_params.add(param_name)
                                 pending_qkv_a_proj.pop(q_a_proj_name)
                                 pending_qkv_a_proj.pop(kv_a_proj_name)
                         else:
@@ -645,6 +658,7 @@ class DeepseekV2WeightLoaderMixin:
                                 func=weight_loader,
                                 func_args=(param, loaded_weight),
                             )
+                            loaded_params.add(name)
 
             if num_unused_expert_input_scale:
                 log_info_on_rank0(
@@ -658,6 +672,7 @@ class DeepseekV2WeightLoaderMixin:
                 future.result()
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        return loaded_params
 
     def _get_pending_weight_halves(self) -> _PendingWeightHalves:
         # The mixin has no __init__ of its own, so the first load creates it.
