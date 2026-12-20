@@ -286,7 +286,7 @@ class TestRowBucketMoeBound(CustomTestCase):
                 runner = RowBucketGraphRunner(row_step=8, max_rows=8, label="test")
                 with (
                     scope,
-                    patch.object(torch.cuda, "mem_get_info", return_value=(1, 2)),
+                    patch.object(runner, "device_module", mem_get_info=lambda: (1, 2)),
                     patch.object(runner, "_record", side_effect=record),
                 ):
                     graph = runner._capture(
@@ -376,7 +376,7 @@ class TestRowBucketMoeBound(CustomTestCase):
                     forward_context(
                         ForwardContext(attn_backend=None), forward_batch=parent
                     ),
-                    patch.object(torch.cuda, "mem_get_info", return_value=(1, 2)),
+                    patch.object(runner, "device_module", mem_get_info=lambda: (1, 2)),
                     patch.object(runner, "_record", side_effect=record),
                     patch(
                         "sglang.srt.model_executor.runner.row_bucket_graph_runner.graph_pool_replay_scope",

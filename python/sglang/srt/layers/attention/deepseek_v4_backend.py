@@ -2056,7 +2056,7 @@ class DeepseekV4AttnBackend(
             )
         tail_lens = async_h2d(tail_lens_cpu, dtype=torch.int32, device=device)
         cp_tail = (
-            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
+            self.late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
             if is_cp_active(forward_batch)
             else None
         )
@@ -2160,8 +2160,8 @@ class DeepseekV4AttnBackend(
             metadata.low_ratio_index_plans = {}
         return metadata
 
-    def _late_layer_tail_cp_layout(
-        self,
+    @staticmethod
+    def late_layer_tail_cp_layout(
         forward_batch: ForwardBatch,
         token_indices: torch.Tensor,
         tail_lens: torch.Tensor,

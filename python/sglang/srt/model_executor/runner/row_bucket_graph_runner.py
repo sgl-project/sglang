@@ -40,6 +40,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel, get_schedule
+from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -112,6 +113,7 @@ class _Graph:
 
 class RowBucketGraphRunner:
     def __init__(self, *, row_step: int, max_rows: int, label: str) -> None:
+        self.device_module = get_device_module()
         self.row_step = row_step
         self.max_rows = max_rows - max_rows % row_step
         self.label = label
@@ -264,7 +266,7 @@ class RowBucketGraphRunner:
         output_key: tuple = (),
     ) -> _Graph:
         start = time.perf_counter()
-        free_before = torch.cuda.mem_get_info()[0]
+        free_before = self.device_module.mem_get_info()[0]
         inputs = [buf[:rows] for buf in static]
         # The layers read the step's batch; the copy's count tensor is the graph's.
         # Host-side row counts read during capture cover the whole bucket.
@@ -345,17 +347,18 @@ class RowBucketGraphRunner:
         *,
         output_key: tuple,
     ) -> _Graph:
-        pool = get_or_create_global_graph_memory_pool(torch.cuda)
+        device_module = self.device_module
+        pool = get_or_create_global_graph_memory_pool(device_module)
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
             # Captured mid-step: return the step's free cache before the warmups'
             # scratch lands on top of it.
-            torch.cuda.empty_cache()
+            device_module.empty_cache()
             # The warmups run eagerly; their KV writes repeat the replay's.
             for _ in range(2):
-                torch.cuda.synchronize()
+                device_module.synchronize()
                 tp_group.barrier()
                 warmup_outputs = body()
             shared = self._outputs.get(output_key)
@@ -371,7 +374,7 @@ class RowBucketGraphRunner:
             del warmup_outputs
             # The warmups' scratch stays cached on the capture stream, which no eager
             # step reuses; release it before this graph grows the pool on top of it.
-            torch.cuda.empty_cache()
+            device_module.empty_cache()
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(
@@ -383,8 +386,8 @@ class RowBucketGraphRunner:
                 ),
             ):
                 outputs = _write_shared(body(), self._outputs[output_key])
-        torch.cuda.current_stream().wait_stream(ctx.stream)
-        torch.cuda.synchronize()
+        device_module.current_stream().wait_stream(ctx.stream)
+        device_module.synchronize()
         recorded = _Graph(
             graph,
             num_token_non_padded,
@@ -392,7 +395,7 @@ class RowBucketGraphRunner:
             (capture_batch, get_attn_backend().forward_metadata),
         )
         seconds = time.perf_counter() - start
-        used = free_before - torch.cuda.mem_get_info()[0]
+        used = free_before - device_module.mem_get_info()[0]
         self.capture_seconds += seconds
         self.capture_bytes += used
         if get_parallel().tp_rank == 0:

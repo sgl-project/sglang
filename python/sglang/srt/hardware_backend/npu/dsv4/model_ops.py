@@ -1,5 +1,7 @@
 """Model-side Ascend implementations used by DeepSeek V4 target and draft."""
 
+from contextlib import contextmanager, nullcontext
+
 import torch
 
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_mhc as mhc
@@ -9,6 +11,7 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 __all__ = [
     "mhc",
     "rope",
+    "get_decoder_tail_graph_config",
     "uses_stage_local_draft_weights",
     "stage_local_draft_weight_mapper",
     "needs_fp8_byte_gather",
@@ -16,6 +19,42 @@ __all__ = [
     "supports_engram_host_uva",
     "make_engram_offload_backend",
 ]
+
+
+@contextmanager
+def _allgather_tail_graph_scope():
+    from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+    from sglang.srt.runtime_context import get_forward
+
+    # The outer batch describes unpadded prefill rows, including empty ranks.
+    # Let Ascend AllGather use the fixed local bucket size on every rank.
+    with (
+        get_forward().scoped(forward_batch=None),
+        prefill_graph_scope(full_graph=False),
+    ):
+        yield
+
+
+def get_decoder_tail_graph_config(max_rows: int, row_step: int):
+    """Return the bucket limit and scope factory for static MoE communication."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
+    from sglang.srt.runtime_context import get_flags, get_parallel, get_schedule
+
+    if get_flags().capture.enable_torch_compile:
+        return None
+    backend = get_moe_a2a_backend()
+    if backend.is_none():
+        return (max_rows, nullcontext) if get_parallel().attn_dp_size == 1 else None
+    if backend.is_ascend_ops() and get_moe_ascend_ops_config().prefill == "allgather":
+        # AllGather pads every rank to the largest bucket, including idle ranks.
+        # Default to two SWA windows and never capture unreachable request counts.
+        if not envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.is_set():
+            max_rows = min(max_rows, 2 * row_step)
+        if limit := get_schedule().prefill_max_requests:
+            max_rows = min(max_rows, limit * row_step)
+        return max_rows, _allgather_tail_graph_scope
+    return None
 
 
 def uses_stage_local_draft_weights() -> bool:

@@ -269,6 +269,10 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
             "DeepSeekV4 zigzag CP requires the NPU backend; CUDA/HIP backends "
             "reindex with interleave order."
         )
+    if cfg.cp_strategy == "zigzag" and (
+        cfg.enable_encoder_swa_bounded_replay or cfg.enable_decoder_swa_bounded_replay
+    ):
+        raise ValueError("DeepSeek-V4.1 SWA bounded replay requires interleave CP")
     if get_platform().is_hip:
         prefill_backend, decode_backend = attention_backends_of(
             resolved_view(server_args)
@@ -396,7 +400,15 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
                 and get_platform().is_hip,
             ),
-            ("context parallelism", cfg.attn_cp_size > 1),
+            (
+                "context parallelism",
+                cfg.attn_cp_size > 1
+                and not (
+                    cfg.enable_prefill_cp
+                    and cfg.cp_strategy == "interleave"
+                    and current_platform.supports_encoder_swa_bounded_replay()
+                ),
+            ),
             # ROCm replays hits in a forward of their own, which only the hitting
             # attention-DP ranks would enter; CUDA folds them into the extend.
             ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),

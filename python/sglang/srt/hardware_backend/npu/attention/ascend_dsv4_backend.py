@@ -43,12 +43,19 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
+    DeepseekV4AttnBackend,
     LateLayerTail,
     _tail_rows,
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
+from sglang.srt.layers.dp_attention import (
+    get_local_dp_buffer_len,
+    set_local_dp_buffer_len,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -1370,6 +1377,7 @@ class LowRatioCompressAscendBackendMixin:
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
     low_ratio_prefill_graph = False
+    defer_tail_kv_store = True
     # Set by write_tail_source_kv; forward_low_ratio_sources skips the
     # compressor for this layer inside the tail.
     tail_source_kv_layer_id: Optional[int] = None
@@ -1438,10 +1446,16 @@ class LowRatioCompressAscendBackendMixin:
         ratio = layer.compress_ratio
         compressor = layer.compressor
         fm = self.forward_metadata
+        full_cu_q = getattr(fm, "dsv41_cp_full_cu_q", None)
         if ratio == 1:
             # No gate and no pairing for ratio 1.
             kv, _ = compressor.project(x)
+            if full_cu_q is not None:
+                kv = cp_gather_full_sequence_states(kv, forward_batch)
         else:
+            # C2 pairs adjacent global tokens, which can belong to different ranks.
+            if full_cu_q is not None:
+                x = cp_gather_full_sequence_states(x, forward_batch)
             # NPU needs the two separate projections below; fail here rather
             # than with an AttributeError deep inside the forward.
             assert not compressor.use_fused_gate, (
@@ -1463,7 +1477,9 @@ class LowRatioCompressAscendBackendMixin:
                 seqused=fm.seqused,
                 start_pos=fm.start_pos,
                 cmp_ratio=ratio,
-                cu_seqlens=fm.actual_seq_lengths_q_pa,
+                cu_seqlens=full_cu_q
+                if full_cu_q is not None
+                else fm.actual_seq_lengths_q_pa,
                 state_cache=state_pool.state_cache_3d,
                 state_block_table=fm.dsv4_cycle_state_block_table,
             )
@@ -1512,8 +1528,6 @@ class LowRatioCompressAscendBackendMixin:
         q_lora,
         pos,
         forward_batch,
-        *,
-        rows_per_request=None,  # NOTE: only used under CP (unsupported here)
     ) -> None:
         """Store the indexer K from ``latent`` and score it with QLI.
 
@@ -1872,6 +1886,8 @@ class LowRatioCompressAscendBackendMixin:
         the prefix length), so it reads ``seq_lens_cpu_int``, which the seq
         refresh writes on both the eager path and graph replay.
         """
+        if getattr(self.forward_metadata, "dsv41_cp_full_cu_q", None) is not None:
+            return self.forward_metadata.actual_seq_lengths_kv.to(torch.int64)
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is None or not mode.is_target_verify():
             return forward_batch.seq_lens.to(torch.int64)
@@ -2349,6 +2365,8 @@ class LowRatioCompressAscendBackendMixin:
 
     def _dsv41_query_row_count(self, forward_batch) -> int | None:
         """Operator query rows; None keeps the full input, including padding."""
+        if getattr(self.forward_metadata, "dsv41_cp_full_cu_q", None) is not None:
+            return self.forward_metadata.actual_seq_lengths_kv.numel()
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is None:
             return None
@@ -2372,6 +2390,8 @@ class LowRatioCompressAscendBackendMixin:
 
     def _dsv41_a3_kv_lengths(self, forward_batch, *, metadata=None):
         fm = self.forward_metadata if metadata is None else metadata
+        if getattr(fm, "dsv41_cp_full_cu_q", None) is not None:
+            return fm.actual_seq_lengths_kv
         mode = getattr(forward_batch, "forward_mode", None)
         # DSpark keeps committed lengths on the device batch during verification.
         # The backend normalizes actual_seq_lengths_kv to include all query rows;
@@ -2400,7 +2420,9 @@ class LowRatioCompressAscendBackendMixin:
         # Window positions are relative to the staged span; the compressed
         # side still addresses the full sequence.
         layout = getattr(fm, "request_window_layout", None)
-        ori_lens = layout.kv_lens if layout is not None else seq_lens
+        ori_lens = getattr(fm, "dsv41_cp_ori_lens", None)
+        if ori_lens is None:
+            ori_lens = layout.kv_lens if layout is not None else seq_lens
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_ori_kv=ori_lens,
@@ -2473,11 +2495,13 @@ class LowRatioCompressAscendBackendMixin:
             # the retained ring suffix and can exclude live prefill queries.
             layout = getattr(fm, "request_window_layout", None)
             live = (
-                layout.workspace_write_loc[: attention_q.shape[0]]
-                != self.request_window.workspace.shape[0] - 1
+                layout.workspace_write_loc != self.request_window.workspace.shape[0] - 1
                 if layout is not None
-                else forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                >= self.page_size
+                else forward_batch.out_cache_loc.reshape(-1) >= self.page_size
+            )
+            cp_rows = getattr(fm, "dsv41_cp_rows", None)
+            live = (
+                live[cp_rows] if cp_rows is not None else live[: attention_q.shape[0]]
             )
             attn_out = attn_out.masked_fill(~live[:, None, None], 0)
             if attn_out.shape[0] < q.shape[0]:
@@ -3696,6 +3720,55 @@ class DeepseekV4AscendAttnBackend(
         lengths = (context_lens + block_size).repeat_interleave(block_size)
         return indices, torch.where(row_valid, lengths, 0)
 
+    def _localize_dsv41_cp_queries(self, fm, forward_batch, rows, positions):
+        """Keep cache writes in request order and schedule one causal query per local row."""
+        full_cu_q = fm.actual_seq_lengths_q_pa
+        fm.dsv41_cp_full_cu_q = full_cu_q
+        request = torch.searchsorted(full_cu_q[1:], rows.to(torch.int32), right=True)
+        count = rows.numel()
+        cu_q = torch.arange(count + 1, dtype=torch.int32, device=rows.device)
+        fm.actual_seq_lengths_q_pa = cu_q
+        fm.actual_seq_lengths_q = cu_q[1:]
+        fm.actual_seq_lengths_kv = positions.to(torch.int32) + 1
+        fm.swa_page_table = fm.swa_page_table.index_select(0, request)
+        ratios = self._dsv41_low_ratios()
+        cmp_table = fm.block_tables.index_select(0, request)
+        for ratio in ratios:
+            setattr(fm, f"c{ratio}_page_table", cmp_table)
+            name = f"c{ratio}_index_page_table"
+            setattr(fm, name, getattr(fm, name).index_select(0, request))
+
+        if not is_npu_arch35():
+            fm.dsv41_cp_rows = rows
+            layout = getattr(fm, "request_window_layout", None)
+            if layout is not None:
+                remaining = full_cu_q[request + 1] - rows.to(torch.int32) - 1
+                fm.dsv41_cp_ori_lens = layout.kv_lens[request] - remaining
+            for ratio in (0, *ratios):
+                key = "win_metadata" if ratio == 0 else f"c{ratio}a_metadata"
+                fm.kernel_metadata[key] = self._dsv41_smla_schedule(
+                    forward_batch, ratio, count, fm
+                )
+            return
+
+        fm.dsv41_win_sparse_indices = fm.dsv41_win_sparse_indices.index_select(0, rows)
+        fm.dsv41_win_topk_length = fm.dsv41_win_topk_length.index_select(0, rows)
+        cmp_lengths = {}
+        for ratio in ratios:
+            name = f"dsv41_cmp_topk_length_c{ratio}"
+            cmp_lengths[ratio] = getattr(fm, name).index_select(0, rows)
+            setattr(fm, name, cmp_lengths[ratio])
+        fm.kernel_metadata = self._dsv41_attention_dispatch_metadata(
+            cu_seqlens_q=cu_q,
+            win_lengths=fm.dsv41_win_topk_length,
+            cmp_lengths_by_ratio=cmp_lengths,
+        ) | self._dsv41_index_dispatch_metadata(
+            cu_seqlens_q=cu_q,
+            kv_lens=fm.actual_seq_lengths_kv,
+            positions=positions,
+            batch_size=count,
+        )
+
     def prepare_dsv4_cp_metadata(self, forward_batch: ForwardBatch) -> None:
         if getattr(forward_batch, "dsv4_cp_metadata_prepared", False):
             return
@@ -3727,6 +3800,24 @@ class DeepseekV4AscendAttnBackend(
             )
             local_idx = local_idx[local_idx < shard_bound]
         local_positions = global_positions.index_select(0, local_idx)
+        if getattr(self, "_dsv4_has_low_ratio", False) and (
+            self.enable_encoder_swa_bounded_replay
+            or self.enable_decoder_swa_bounded_replay
+        ):
+            self._localize_dsv41_cp_queries(
+                fm, forward_batch, local_idx, local_positions
+            )
+            if self.tail_forward_metadata is not None:
+                tail = self.tail_forward_metadata.late_layer_tail
+                count = tail.token_indices.numel()
+                self._localize_dsv41_cp_queries(
+                    self.tail_forward_metadata,
+                    forward_batch,
+                    tail.cp_metadata.local_index[:count],
+                    tail.positions[:count],
+                )
+            forward_batch.dsv4_cp_metadata_prepared = True
+            return
         # Sharded model inputs are padded to per_rank_actual_token; pad rows get
         # position 0 so per-token metadata matches the sharded q length.
         from sglang.srt.layers.cp.padding import pad_local_rows
@@ -5090,13 +5181,25 @@ class DeepseekV4AscendAttnBackend(
             if self.token_to_kv_pool.full_to_swa_index_mapping is not None
             else out_cache_loc
         )
+        cp_tail = None
+        if isinstance(
+            getattr(forward_batch, "attn_cp_metadata", None),
+            InterleaveContextParallelMetadata,
+        ):
+            cp_tail = DeepseekV4AttnBackend.late_layer_tail_cp_layout(
+                forward_batch, token_indices, tail_view.extend_seq_lens
+            )
         tail_metadata.late_layer_tail = LateLayerTail(
-            token_indices=token_indices,
-            positions=positions,
+            token_indices=cp_tail["local_token_indices"] if cp_tail else token_indices,
+            positions=cp_tail["local_positions"] if cp_tail else positions,
             extend_seq_lens=tail_view.extend_seq_lens,
             extend_seq_lens_cpu=tail_lens_cpu,
             swa_out_cache_loc=swa_out_cache_loc,
-            contiguous_start=contiguous_start,
+            contiguous_start=None if cp_tail else contiguous_start,
+            cp_metadata=cp_tail["cp_metadata"] if cp_tail else None,
+            pad_rows=cp_tail["pad_rows"] if cp_tail else 0,
+            local_lens_cpu=cp_tail["local_lens_cpu"] if cp_tail else None,
+            global_token_indices=token_indices if cp_tail else None,
         )
         tail_metadata.full_out_cache_loc = out_cache_loc
         return tail_metadata
@@ -5167,10 +5270,16 @@ class DeepseekV4AscendAttnBackend(
         assert tail_metadata.full_out_cache_loc is not None, (
             "the NPU tail metadata needs the tail rows' full-pool write locations"
         )
+        saved_cp = None
+        if getattr(tail, "cp_metadata", None) is not None:
+            saved_cp = forward_batch.attn_cp_metadata, get_local_dp_buffer_len()
+            forward_batch.attn_cp_metadata = tail.cp_metadata
+            set_local_dp_buffer_len(sum(tail.cp_metadata.per_rank_actual_token))
         saved = (
             self.forward_metadata,
             forward_batch.positions,
             forward_batch.out_cache_loc,
+            saved_cp,
         )
         forward_batch.positions = tail.positions
         forward_batch.out_cache_loc = tail_metadata.full_out_cache_loc
@@ -5184,7 +5293,11 @@ class DeepseekV4AscendAttnBackend(
             self.forward_metadata,
             forward_batch.positions,
             forward_batch.out_cache_loc,
+            saved_cp,
         ) = saved
+        if saved_cp is not None:
+            forward_batch.attn_cp_metadata, buffer_len = saved_cp
+            set_local_dp_buffer_len(buffer_len)
         self.tail_source_kv_layer_id = None
         # The restored full metadata carries its own window layout.
         self._activate_request_window()

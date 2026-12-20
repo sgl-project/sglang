@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
@@ -63,6 +63,7 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     exit_late_layer_dp,
 )
 from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -167,8 +168,10 @@ class DecoderReplayTail:
         layer_ids: range,
         row_step: int,
         max_rows: int,
+        graph_scope: Callable[[], AbstractContextManager] = nullcontext,
     ) -> None:
         self.moe_a2a_backend = get_moe_a2a_backend()
+        self._graph_scope = graph_scope
         self._model = model
         self._layer_ids = layer_ids
         self._layers = None
@@ -185,20 +188,30 @@ class DecoderReplayTail:
         max_rows = envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
         if not (
             model.tail_writes_source_kv
-            # HIP's late-layer DP re-layout is not wired through the tail graphs.
-            and (_is_cuda or (_is_hip and get_parallel().attn_dp_size == 1))
             and max_rows > 0
             # Borrowed graph-pool storage forbids capturing mid-serving.
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
         ):
             return None
+        if _is_hip and get_parallel().attn_dp_size != 1:
+            return None
         from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
+
+        graph_scope = nullcontext
+        if not (_is_cuda or _is_hip):
+            ops = current_platform.get_dsv4_model_ops()
+            get_config = getattr(ops, "get_decoder_tail_graph_config", None)
+            config = get_config(max_rows, SWA_WINDOW) if get_config else None
+            if config is None:
+                return None
+            max_rows, graph_scope = config
 
         return cls(
             model=model,
             layer_ids=range(model.late_layer_start, model.end_layer),
             row_step=SWA_WINDOW,
             max_rows=max_rows,
+            graph_scope=graph_scope,
         )
 
     @staticmethod
@@ -625,6 +638,7 @@ class DecoderReplayTail:
                 mha_companion_layers=layers.mha_companion_layers,
             ),
             enable_breakable_cuda_graph(),
+            self._graph_scope(),
             _replay_tail_scope(),
         ):
             yield
@@ -640,8 +654,8 @@ class DecoderReplayTail:
         capture_dspark: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
         """The graphs' body; mirrors the model loop past the tail switch."""
-        if _is_hip:
-            return self._layer_stack_hip(
+        if not _is_cuda:
+            return self._layer_stack_mhc(
                 state,
                 positions=positions,
                 input_ids=input_ids,
@@ -692,7 +706,7 @@ class DecoderReplayTail:
         state = state.materialized(model.layers[self._layer_ids[-1]].hc_cfg)
         return state.residual, state.pre, aux
 
-    def _layer_stack_hip(
+    def _layer_stack_mhc(
         self,
         state: HcState,
         *,
@@ -702,8 +716,7 @@ class DecoderReplayTail:
         forward_batch: ForwardBatch,
         capture_dspark: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
-        """The HIP model loop past the tail switch: the fused mHC boundary keeps a
-        layer's FFN post pending for the next one, never past the last layer."""
+        """Run the explicit mHC state loop, including HIP's optional fused boundary."""
         from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
         from sglang.srt.models.deepseek_v4_platform_stage import (
             forward_layer_fused_boundary,
@@ -723,7 +736,7 @@ class DecoderReplayTail:
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
             with ctx:
-                if layer.hc_boundary_fused:
+                if _is_hip and layer.hc_boundary_fused:
                     state = forward_layer_fused_boundary(
                         model,
                         i,

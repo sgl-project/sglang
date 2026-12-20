@@ -673,13 +673,13 @@ class TestCompact1d(CustomTestCase):
 
 class TestWindowIndices(CustomTestCase):
     @staticmethod
-    def _request_window(dtype):
+    def _request_window(dtype, *, capacity=16, workspace_rows=128):
         spec = NPURequestWindowSpec.create(
             num_slots=4,
             layers=1,
             page_size=4,
-            capacity=16,
-            workspace_rows=128,
+            capacity=capacity,
+            workspace_rows=workspace_rows,
             row_dim=4,
             row_dtype=dtype,
         )
@@ -3631,6 +3631,422 @@ class TestV41DispatchMetadata(unittest.TestCase):
             indices[:, 0, :].tolist(),
             [[0, -1, -1, -1], [0, 1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
         )
+
+
+class TestV41BoundedReplayCP(CustomTestCase):
+    def test_interleave_opt_in_keeps_other_platforms_and_graphs_gated(self):
+        from sglang.srt.arg_groups import deepseek_v4_hook as hook
+        from sglang.srt.platforms.npu import NPUSRTPlatform
+
+        config = SimpleNamespace(
+            enable_encoder_swa_bounded_replay=True,
+            enable_decoder_swa_bounded_replay=True,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            attn_cp_size=4,
+            tp_size=4,
+            pp_size=1,
+            attn_dp_size=1,
+            ep_join_mode=None,
+            dsv4_attn_backend="ascend",
+            enable_lora=False,
+            enable_unified_memory=False,
+            speculative_algorithm=None,
+            disaggregation_mode="null",
+            enable_mixed_chunk=False,
+            enable_session_radix_cache=False,
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=hook.Backend.DISABLED)
+            ),
+        )
+        model = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+        with (
+            patch.object(hook, "resolving_view", return_value=config),
+            patch.object(hook, "model_config_of", return_value=model),
+            patch.object(hook, "current_platform", NPUSRTPlatform()),
+            patch.object(
+                hook,
+                "get_platform",
+                return_value=SimpleNamespace(is_cuda=False, is_hip=False),
+            ) as platform,
+        ):
+            hook.validate_deepseek_v41_features(config)
+            config.cuda_graph_config.prefill.backend = hook.Backend.BREAKABLE
+            with self.assertRaisesRegex(
+                ValueError, "prefill CP with the prefill CUDA graph"
+            ):
+                hook.validate_deepseek_v41_features(config)
+            config.cuda_graph_config.prefill.backend = hook.Backend.DISABLED
+            platform.return_value.is_cuda = True
+            with (
+                patch.object(
+                    hook.current_platform,
+                    "supports_encoder_swa_bounded_replay",
+                    return_value=False,
+                ),
+                self.assertRaisesRegex(ValueError, "context parallelism"),
+            ):
+                hook.validate_deepseek_v41_features(config)
+
+    def _prepare(self, strategy, dtype):
+        from sglang.srt.model_executor.forward_mode import (
+            CaptureHiddenMode,
+            ForwardMode,
+        )
+
+        backend = _low_ratio_backend()
+        backend.enable_decoder_swa_bounded_replay = True
+        backend.enable_encoder_swa_bounded_replay = True
+        backend.token_to_kv_pool.full_to_swa_index_mapping = None
+        backend.request_window = TestWindowIndices._request_window(
+            dtype, capacity=128, workspace_rows=1024
+        )
+        backend.request_window_controller = NPURequestWindowController(
+            window=backend.request_window,
+            page_size=4,
+            sliding_window=128,
+            device=torch.device("cpu"),
+            graph_tokens_per_req=1,
+        )
+        lengths = [131, 131, 3]
+        rows = torch.arange(sum(lengths))
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_logprob=False,
+            input_ids=rows,
+            positions=torch.cat(
+                [torch.arange(128, 259), torch.arange(131), torch.arange(3)]
+            ),
+            out_cache_loc=rows + 128,
+            req_pool_indices_cpu=torch.tensor([1, 2, 3]),
+            batch_size=len(lengths),
+            extend_seq_lens_cpu=lengths,
+            seq_lens_cpu=[259, 131, 3],
+            seq_lens=torch.tensor([259, 131, 3], dtype=torch.int32),
+            encoder_swa_row_floor=torch.where(rows < 131, 128, 0),
+            encoder_swa_compress_rows=rows[128:],
+            attn_cp_metadata=strategy.build_metadata(len(rows), None, lengths),
+        )
+
+        def build(view, *, win_floor=None):
+            tables = torch.arange(9, dtype=torch.int32).view(3, 3)
+            metadata = SimpleNamespace(block_tables=tables)
+            backend.forward_metadata = metadata
+            counts = torch.tensor([0, *view.extend_seq_lens_cpu])
+            metadata.actual_seq_lengths_q_pa = counts.cumsum(0).int()
+            metadata.actual_seq_lengths_q_pa_cpu = metadata.actual_seq_lengths_q_pa
+            backend.request_window_controller.init_forward(metadata, view)
+            metadata.kernel_metadata = backend._compute_kernel_metadata(view)
+            backend._build_low_ratio_compress_metadata(view)
+            return metadata
+
+        backend._build_npu_forward_metadata = build
+        backend.init_forward_metadata(batch)
+        with patch.object(dsv4_backend, "get_cp_strategy", return_value=strategy):
+            backend.prepare_dsv4_cp_metadata(batch)
+        return backend, batch
+
+    def test_folded_hit_and_uneven_tail_restore_global_order(self):
+        from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+        from sglang.srt.runtime_context import get_parallel
+
+        strategy = InterleaveCPStrategy(4)
+        expected = torch.cat([torch.arange(3, 131), torch.arange(134, 265)])
+        for arch35, dtype in ((True, torch.uint8), (False, torch.bfloat16)):
+            shards = []
+            for rank in range(4):
+                with (
+                    self.subTest(arch35=arch35, rank=rank),
+                    get_parallel().override(attn_cp_size=4, attn_cp_rank=rank),
+                    patch.object(dsv4_backend, "is_npu_arch35", return_value=arch35),
+                    patch.object(dsv4_backend, "_dsv41_a3_ops"),
+                ):
+                    backend, batch = self._prepare(strategy, dtype)
+                    full = backend.forward_metadata
+                    original_cp = batch.attn_cp_metadata
+                    original_positions = batch.positions
+                    self.assertEqual(
+                        full.dsv41_cp_full_cu_q.tolist(), [0, 131, 262, 265]
+                    )
+                    self.assertTrue(torch.all(full.c1_loc[:128] == -1))
+                    torch.testing.assert_close(
+                        backend._dsv41_qli_kv_lens(batch),
+                        original_positions[rank::4] + 1,
+                    )
+                    saved = backend.enter_late_layer_tail(batch)
+                    try:
+                        metadata = backend.forward_metadata
+                        tail = metadata.late_layer_tail
+                        local = expected[expected % 4 == rank]
+                        shards.append(tail.rows(batch.input_ids[rank::4]))
+                        torch.testing.assert_close(tail.global_token_indices, expected)
+                        torch.testing.assert_close(batch.out_cache_loc, expected + 128)
+                        torch.testing.assert_close(shards[-1][: len(local)], local)
+                        torch.testing.assert_close(
+                            batch.positions[: len(local)], original_positions[local]
+                        )
+                        self.assertIs(batch.attn_cp_metadata, tail.cp_metadata)
+                        self.assertEqual(
+                            backend._dsv41_query_row_count(batch), len(local)
+                        )
+                        self.assertEqual(
+                            metadata.c2_index_page_table.shape[0], len(local)
+                        )
+                        self.assertTrue(torch.all(metadata.c1_loc[:125] == -1))
+                        self.assertEqual(
+                            backend.get_swa_out_cache_loc(batch).numel(), len(expected)
+                        )
+                        visible = torch.cat(
+                            [torch.arange(1, 129)] * 2 + [torch.arange(1, 4)]
+                        )
+                        lengths = (
+                            metadata.dsv41_win_topk_length.flatten()
+                            if arch35
+                            else metadata.dsv41_cp_ori_lens
+                        )
+                        torch.testing.assert_close(
+                            lengths.long(), visible[expected % 4 == rank]
+                        )
+                    finally:
+                        backend.exit_late_layer_tail(saved, batch)
+                    self.assertIs(batch.attn_cp_metadata, original_cp)
+                    self.assertIs(batch.positions, original_positions)
+                    self.assertIs(backend.forward_metadata, full)
+                    self.assertIs(
+                        backend.request_window.layout, full.request_window_layout
+                    )
+            torch.testing.assert_close(
+                torch.cat(shards)[tail.cp_metadata.gather_index], expected
+            )
+
+    def test_compressor_gathers_c1_after_projection_and_c2_before_pairing(self):
+        backend = _low_ratio_backend()
+        backend.token_to_kv_pool = MagicMock()
+        full = torch.arange(12.0).view(6, 2)
+        local = full[::2]
+        metadata = backend.forward_metadata
+        metadata.dsv41_cp_full_cu_q = torch.tensor([0, 4, 6])
+        metadata.start_pos = metadata.seqused = (
+            metadata.dsv4_cycle_state_block_table
+        ) = None
+        layer = MagicMock(layer_id=0, freqs_cis=torch.zeros(6, 1))
+        layer.compressor.use_fused_gate = False
+        layer.compressor.project.return_value = (local + 10, None)
+        with (
+            patch.object(
+                dsv4_backend,
+                "cp_gather_full_sequence_states",
+                side_effect=[full + 10, full],
+            ) as gather,
+            patch.object(DS41, "compressor", return_value=full[1::2]) as compress,
+            patch.object(
+                dsv4_backend.npu_norm_ops,
+                "rms_norm",
+                side_effect=lambda values, *args: (values,),
+            ),
+            patch("sglang.srt.hardware_backend.npu.dsv4.dsv4_rope.Dsv4NpuRoPE") as rope,
+        ):
+            rope.for_freqs.return_value.get_cos_sin.return_value = (None, None)
+            for ratio in (1, 2):
+                layer.compress_ratio = ratio
+                slots = torch.arange(len(full) // ratio)
+                setattr(metadata, f"c{ratio}_loc", slots)
+                setattr(metadata, f"positions_cmp_padding_c{ratio}", slots * ratio)
+                latent = backend._low_ratio_compress(layer, local, None, None)
+                torch.testing.assert_close(
+                    latent, full + 10 if ratio == 1 else full[1::2]
+                )
+            torch.testing.assert_close(gather.call_args_list[0].args[0], local + 10)
+            torch.testing.assert_close(gather.call_args_list[1].args[0], local)
+            torch.testing.assert_close(compress.call_args.kwargs["x"], full)
+            self.assertIs(
+                compress.call_args.kwargs["cu_seqlens"], metadata.dsv41_cp_full_cu_q
+            )
+
+
+class TestV41DecoderTailGraph(CustomTestCase):
+    def test_graph_requires_static_moe_transport(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import model_ops
+        from sglang.srt.layers import moe
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            is_in_prefill_graph_scope,
+        )
+        from sglang.srt.models import deepseek_v4_replay_tail as replay
+        from sglang.srt.runtime_context import get_flags, get_parallel
+
+        model = SimpleNamespace(
+            tail_writes_source_kv=True, late_layer_start=1, end_layer=3
+        )
+        for backend, prefill, dp_size, compile_enabled, expected in (
+            ("none", None, 1, False, True),
+            ("none", None, 2, False, False),
+            ("ascend_ops", "allgather", 8, False, True),
+            ("ascend_ops", "allgather", 8, True, False),
+            ("ascend_ops", "alltoallv", 8, False, False),
+            ("deepep", None, 8, False, False),
+        ):
+            with (
+                self.subTest(
+                    backend=backend,
+                    prefill=prefill,
+                    dp=dp_size,
+                    compile=compile_enabled,
+                ),
+                patch.object(replay, "_is_cuda", False),
+                patch.object(replay, "_is_hip", False),
+                patch.object(
+                    replay.current_platform,
+                    "get_dsv4_model_ops",
+                    return_value=model_ops,
+                ),
+                patch.object(
+                    moe, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)
+                ),
+                patch.object(
+                    moe,
+                    "get_moe_ascend_ops_config",
+                    return_value=SimpleNamespace(prefill=prefill),
+                ),
+                get_parallel().override(attn_dp_size=dp_size),
+                patch(
+                    "sglang.srt.runtime_context.get_schedule",
+                    return_value=SimpleNamespace(prefill_max_requests=2),
+                ),
+                envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.override(2048),
+                get_flags().capture.override(enable_torch_compile=compile_enabled),
+            ):
+                tail = replay.DecoderReplayTail.maybe_create(model)
+                self.assertEqual(tail is not None, expected)
+                if tail is not None:
+                    self.assertEqual(
+                        tail.runner.max_rows, 256 if backend == "ascend_ops" else 2048
+                    )
+                    with tail._graph_scope():
+                        self.assertEqual(
+                            is_in_prefill_graph_scope(), backend == "ascend_ops"
+                        )
+                    self.assertFalse(is_in_prefill_graph_scope())
+
+    def test_idle_rank_allgather_uses_bucket_not_outer_prefill(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import model_ops
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+            AscendOpsDispatcher,
+        )
+        from sglang.srt.runtime_context import get_forward
+
+        outer = SimpleNamespace(global_num_tokens_padded_cpu=[256, 0])
+        dispatcher = AscendOpsDispatcher.__new__(AscendOpsDispatcher)
+        with (
+            get_forward().scoped(forward_batch=outer),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(torch.distributed, "get_rank", return_value=1),
+            patch.object(dispatcher, "_allgather_row_sizes") as exchange,
+        ):
+            with model_ops._allgather_tail_graph_scope():
+                for rows in (256, 128):
+                    self.assertEqual(
+                        dispatcher._resolve_allgather_row_sizes(rows, None, "cpu"),
+                        [rows, rows],
+                    )
+            exchange.assert_not_called()
+            self.assertIs(get_forward().forward_batch, outer)
+
+    def test_graph_attention_writes_only_current_tail_slots(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models import deepseek_v4 as model
+        from sglang.srt.models import deepseek_v4_replay_tail as replay
+
+        backend = _low_ratio_backend()
+        backend.use_captured_forward_metadata_for_breakable_cuda_graph = False
+        backend.request_window = None
+        backend.request_window_controller = None
+        backend.token_to_kv_pool = MagicMock()
+        backend._forward_low_ratio_attention = lambda query, *args: query
+        layer = model.MQALayer.__new__(model.MQALayer)
+        torch.nn.Module.__init__(layer)
+        layer.layer_id = 0
+        layer.attn_mqa = SimpleNamespace(layer_id=0, v_head_dim=2)
+        layer.is_dsv41 = True
+        layer.use_mega_attention = layer.use_fused_qk_norm_rope = False
+        layer.fuse_wqa_wkv = layer.q_head_norm = False
+        layer.alt_streams = layer.indexer = layer.compressor = None
+        layer.n_local_heads = 1
+        layer.head_dim = layer.qk_nope_head_dim = 2
+        layer.compress_ratio = 0
+        layer.q_norm = layer.kv_norm = torch.nn.Identity()
+        layer.wq_a = layer.wq_b = lambda rows: (rows, None)
+        layer.wkv = lambda rows: (rows + 10, None)
+        layer._get_npu_rope_position_cache = lambda *args, **kwargs: (None, None)
+        layer._kernel_num_heads = lambda *args: 1
+        layer._local_attn_sink = lambda *args: torch.zeros(1)
+        layer._project_wo_a = layer._project_wo_b = lambda rows, *args, **kwargs: rows
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        recorder = MagicMock()
+        recorder.retain_for_replay.side_effect = lambda value: value
+        rows = torch.arange(8.0).reshape(4, 2)
+        with (
+            patch.object(model, "_is_npu", True),
+            patch.object(model, "is_cp_active", return_value=False),
+            patch.object(model, "get_attn_backend", return_value=backend),
+            patch.object(
+                model,
+                "get_token_to_kv_pool",
+                return_value=SimpleNamespace(uniform_fp8=False),
+            ),
+            patch.object(
+                model,
+                "get_attn_tp_context",
+                return_value=SimpleNamespace(input_scattered=False),
+            ),
+            patch.object(model, "Dsv4NpuRoPE"),
+            patch.object(
+                model,
+                "bcg_deepseek_v4_attention_with_output",
+                replay.eager_on_graph(
+                    model.deepseek_v4_attention_with_output.__wrapped__
+                ),
+            ),
+            replay.enable_breakable_cuda_graph(),
+            replay._replay_tail_scope(),
+        ):
+            backend.forward_metadata = SimpleNamespace()
+            with replay.bcg_module.use_breakable_capture_recorder(recorder):
+                output = layer(rows, torch.arange(4), batch)
+            store = backend.token_to_kv_pool.set_swa_buffer
+            store.assert_not_called()
+            recorder.register_eager_call.assert_called_once()
+            replay_attention = recorder.register_eager_call.call_args.args[0]
+            for slots in ([11, 13, 14], [42], []):
+                count = len(slots)
+                loc = torch.tensor(slots, dtype=torch.int64)
+                backend.forward_metadata = SimpleNamespace(
+                    late_layer_tail=SimpleNamespace(swa_out_cache_loc=loc)
+                )
+                live = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    global_num_token_non_padded_cpu=count,
+                    out_cache_loc=loc,
+                )
+                with replay.set_tc_piecewise_forward_context(
+                    live, [layer.attn_mqa], None, [], []
+                ):
+                    replay_attention()
+                if count:
+                    self.assertIs(store.call_args.kwargs["loc"], loc)
+                    torch.testing.assert_close(
+                        store.call_args.kwargs["cache"], rows[:count] + 10
+                    )
+                else:
+                    store.assert_not_called()
+                torch.testing.assert_close(
+                    output[count:], torch.zeros_like(output[count:])
+                )
+                store.reset_mock()
 
 
 class TestV41PrefillCapability(unittest.TestCase):

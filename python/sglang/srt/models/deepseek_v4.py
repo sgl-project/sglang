@@ -2570,19 +2570,19 @@ class MQALayer(MqaAttentionBase):
                 sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
             )
-            kv_for_cache = kv
             if use_cp:
-                kv_for_cache = cp_gather_full_sequence_states(
+                kv = cp_gather_full_sequence_states(
                     kv.contiguous(),
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
-            kv = None
+            if not in_replay_tail_graph():
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv,
+                    forward_batch=forward_batch,
+                )
+                kv = None
             if q_out is not None:
                 q_out.copy_(q)
         else:
@@ -2781,6 +2781,10 @@ class MQALayer(MqaAttentionBase):
                 defer_all_reduce=defer_all_reduce,
             )
 
+        # A tail graph writes live SWA slots at the attention break, not during capture.
+        defer_tail_store = in_replay_tail_graph() and getattr(
+            attn_backend, "defer_tail_kv_store", False
+        )
         enable_multi_stream = (
             envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and self.alt_streams is not None
@@ -2791,6 +2795,7 @@ class MQALayer(MqaAttentionBase):
             )
             and not is_cp_active(forward_batch)
             and not (_is_hip and self.compressor is None)
+            and not defer_tail_store
             and self.compress_ratio not in (1, 2)
         ) or (
             _is_npu
@@ -3042,7 +3047,7 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             attn_q = q_padded if q_padded is not None else q
-            save_kv_cache = False
+            save_kv_cache = defer_tail_store and kv is not None
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
@@ -3790,9 +3795,8 @@ def _gather_late_layer_ids(
 def _needs_cp_tail_scatter(
     tail: Optional[LateLayerTail], forward_batch: ForwardBatch
 ) -> bool:
-    """CUDA prefill CP with a replay tail: the CP gather reads this rank's full
-    layout, so the tail rows go back even when DSpark captures."""
-    return _is_cuda and tail is not None and is_cp_active(forward_batch)
+    """A full-shard CP gather needs finite padding outside the live tail."""
+    return tail is not None and is_cp_active(forward_batch)
 
 
 def _scatter_tail_rows(
