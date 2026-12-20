@@ -31,6 +31,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
+from sglang.multimodal_gen.runtime.models.vaes.seamless import (
+    SEAMLESS_PAD_CELLS,
+    current_vae_seamless,
+    seamless_crop,
+    seamless_pad,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -908,6 +914,20 @@ class ImageVAEEncodingStage(PipelineStage):
             )
         ]
 
+    def supports_vae_seamless(self, server_args: ServerArgs) -> bool:
+        # the wrap pad and crop live in this forward
+        return type(self).forward is ImageVAEEncodingStage.forward
+
+    @staticmethod
+    def _spatial_compression(server_args: ServerArgs) -> int:
+        arch_config = server_args.pipeline_config.vae_config.arch_config
+        return int(arch_config.spatial_compression_ratio)
+
+    @staticmethod
+    def _check_seamless_encode(server_args: ServerArgs) -> None:
+        if server_args.num_gpus > 1:
+            raise ValueError("vae_seamless is not supported with multi-GPU VAE encode")
+
     def _use_fast_encode(self, batch: Req) -> bool:
         return getattr(self.vae, "supports_fast_encode", False) and quality_allows(
             batch.quality, "high"
@@ -993,6 +1013,15 @@ class ImageVAEEncodingStage(PipelineStage):
                     video_condition = server_args.pipeline_config.preprocess_vae_encode(
                         video_condition, self.vae
                     )
+                    seamless = current_vae_seamless()
+                    if any(seamless):
+                        self._check_seamless_encode(server_args)
+                        unpadded_size = video_condition.shape[-2:]
+                        video_condition = seamless_pad(
+                            video_condition,
+                            seamless,
+                            SEAMLESS_PAD_CELLS * self._spatial_compression(server_args),
+                        )
                     with (
                         temporary_module_dtype(
                             self.vae, vae_dtype, enabled=should_cast_vae
@@ -1019,6 +1048,18 @@ class ImageVAEEncodingStage(PipelineStage):
                 latent_condition = self.retrieve_latents(
                     latent_dist, generator, sample_mode=sample_mode
                 )
+                if any(seamless):
+                    latent_condition = seamless_crop(
+                        latent_condition, seamless, SEAMLESS_PAD_CELLS
+                    )
+                    ratio = self._spatial_compression(server_args)
+                    if tuple(latent_condition.shape[-2:]) != tuple(
+                        size // ratio for size in unpadded_size
+                    ):
+                        raise ValueError(
+                            f"{type(self.vae).__name__} does not encode at "
+                            f"1/{ratio} scale, so vae_seamless cannot crop its latent"
+                        )
                 latent_condition = server_args.pipeline_config.postprocess_vae_encode(
                     latent_condition, self.vae
                 )

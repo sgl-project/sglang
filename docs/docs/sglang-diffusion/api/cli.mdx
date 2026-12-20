@@ -804,6 +804,59 @@ Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
 `taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light
 decoder refuses `--light-decoder-path` at startup.
 
+## Seamless VAE edges
+
+A texture that tiles should still tile after it has been through the VAE. By
+default it does not: the VAE pads its convolutions with zeros, so the pixels
+near one edge never see the content across the opposite edge, and the output
+shows a seam when it is repeated. `vae_seamless` makes the VAE treat the image
+as periodic.
+
+```bash
+curl -sS -X POST http://127.0.0.1:30000/v1/images/edits \
+  -F "image=@texture.png" -F "prompt=..." -F "vae_seamless=xy"
+```
+
+- `vae_seamless` is a request field: `"x"` wraps the left and right edges
+  around, `"y"` the top and bottom ones, `"xy"` both. It is off unless set.
+  `sglang generate` takes `--vae-seamless`.
+- It applies to both directions of the VAE. An encode extends the input by 18
+  latent cells' worth of pixels (144 px for an 8x VAE) on each seamless edge,
+  taken from the opposite edge, and crops 18 cells from the latent. A decode
+  extends the latent by 18 cells and crops the same extent in pixels. The
+  VAE's zero padding then only reaches the ring that is cropped. This is
+  ComfyUI's Seamless Tiling (VAE) node.
+- It is not `--vae-tiling`. `--vae-tiling` splits one decode into overlapping
+  tiles to bound its memory, and has nothing to do with whether the image
+  repeats. The two combine: the image's outer edges are wrapped first, then
+  the extended image is decoded in tiles.
+- It only makes the VAE periodic. The diffusion model still sees the image
+  with hard edges; ComfyUI's Seamless Tiling (model) node has no equivalent.
+- It works in the shared image-VAE encode and decode stages on one GPU. A
+  stage that replaces those shared methods, a multi-GPU VAE encode or decode,
+  a light decoder (`vae_decoder: "light"`) and streamed frame output reject
+  the request instead of returning an image with a seam. LTX-2 audio-video,
+  MiniMax H3 and SANA streaming call their VAE directly and do not check the
+  option.
+
+Measured on one H100 with the Comfy Tatami basecolor and normal LoRAs on a
+1024x1024 texture that tiles. The seam ratio is the pixel step across the
+wrap line divided by the mean step across all other lines, after rolling the output
+by half its size; the input texture scores 0.58.
+
+| | Seam ratio, basecolor | Seam ratio, normal | Time per map | Peak GPU memory |
+| --- | --- | --- | --- | --- |
+| off | 1.64 | 1.10 | 0.29 s | 53.7 GB |
+| `vae_seamless=xy` | 0.27 | 0.23 | 0.33 s | 57.2 GB |
+| off, `--vae-tiling` | 1.63 | 1.10 | 0.37 s | 50.1 GB |
+| `vae_seamless=xy`, `--vae-tiling` | 0.30 | 0.24 | 0.43 s | 50.1 GB |
+| ComfyUI, Seamless Tiling (VAE) only | 0.28 | 0.23 | | |
+
+At 2048x2048 the option takes a map from 1.22 s to 1.33 s and raises the
+peak from 68.7 GB to 78.7 GB, close to the 80 GB of the GPU. With
+`--vae-tiling` it takes 1.45 s to 1.67 s and the peak stays at 51.7 GB, so
+large seamless images are better decoded with `--vae-tiling`.
+
 ## Component Path Overrides
 
 Override individual pipeline components such as `vae`, `transformer`, or `text_encoder` with `--<component>-path`.
