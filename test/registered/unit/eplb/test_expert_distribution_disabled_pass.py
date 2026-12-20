@@ -1,4 +1,4 @@
-"""Draft forwards must not occupy the target expert-distribution window (#48603)."""
+"""Exercise the recorder while disabled, active, and capturing a graph."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -7,15 +7,20 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.eplb import expert_distribution
 from sglang.srt.eplb.expert_distribution import (
+    _ExpertDistributionRecorderNoop,
     _ExpertDistributionRecorderReal,
     _SelectExpertsSinglePassGatherer,
 )
+from sglang.srt.layers.moe import hash_topk
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.srt.utils import Withable
 from sglang.test.test_utils import CustomTestCase
 
@@ -129,6 +134,90 @@ class TestDisabledForwardPass(CustomTestCase):
             self.assertIsNone(recorder.get_current_pass_count_buffer())
             self.assertTrue(recorder._record_current_pass)
         self.assertIsNotNone(recorder.get_current_pass_count_buffer())
+
+    def test_noop_recorder_does_not_construct_padding_mask(self):
+        recorder = _ExpertDistributionRecorderNoop()
+        ids = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32)
+        count = torch.tensor(1, dtype=torch.int32)
+        with patch.object(torch, "arange") as arange:
+            recorder.on_select_experts(topk_ids=ids, num_token_non_padded=count)
+        arange.assert_not_called()
+
+    def test_inactive_recorder_does_not_construct_padding_mask(self):
+        recorder = self._make_recorder()
+        recorder._recording = False
+        ids = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32)
+        count = torch.tensor(1, dtype=torch.int32)
+        device = SimpleNamespace(is_current_stream_capturing=lambda: False)
+        with (
+            patch.object(
+                expert_distribution,
+                "megamoe_prefill_only_recorder_enabled",
+                return_value=False,
+            ),
+            patch.object(torch, "get_device_module", return_value=device),
+            patch.object(torch, "arange") as arange,
+        ):
+            recorder.on_select_experts(topk_ids=ids, num_token_non_padded=count)
+        arange.assert_not_called()
+        recorder._single_pass_gatherers["primary"].on_select_experts.assert_not_called()
+
+    def test_padded_ids_are_recorded_during_capture_before_recording_starts(self):
+        recorder = self._make_recorder()
+        recorder._recording = False
+        gatherer = recorder._single_pass_gatherers["primary"]
+        ids = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32)
+        count = torch.tensor(1, dtype=torch.int32)
+        device = SimpleNamespace(is_current_stream_capturing=lambda: True)
+        with (
+            patch.object(
+                expert_distribution,
+                "megamoe_prefill_only_recorder_enabled",
+                return_value=False,
+            ),
+            patch.object(torch, "get_device_module", return_value=device),
+        ):
+            recorder.on_select_experts(topk_ids=ids, num_token_non_padded=count)
+
+        gatherer.on_select_experts.assert_called_once()
+        recorded = gatherer.on_select_experts.call_args.kwargs
+        self.assertEqual(recorded["layer_idx"], 0)
+        self.assertEqual(recorded["topk_ids"].tolist(), [[2, 3], [-1, -1]])
+        self.assertEqual(ids.tolist(), [[2, 3], [0, 1]])
+
+
+class TestNpuHashTopKRecorder(CustomTestCase):
+    def test_hash_topk_forwards_padding_to_recorder(self):
+        recorder = Mock()
+        count = torch.tensor(1, dtype=torch.int32)
+        with (
+            get_context().override_server_args(),
+            get_model().override(shared_experts=SharedExpertsConfig()),
+            patch.object(hash_topk, "_is_npu", True),
+            hash_topk.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
+            patch.object(
+                hash_topk,
+                "get_global_expert_distribution_recorder",
+                return_value=recorder,
+            ),
+        ):
+            router = hash_topk.HashTopK(
+                topk=2, num_experts=4, vocab_size=2, layer_id=0, is_draft=False
+            )
+            router.tid2eid.copy_(torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
+            output = router(
+                hidden_states=torch.empty(2, 4),
+                router_logits=torch.ones(2, 4),
+                input_ids=torch.tensor([0, 1]),
+                num_token_non_padded=count,
+            )
+
+        recorder.on_select_experts.assert_called_once()
+        recorded = recorder.on_select_experts.call_args.kwargs
+        self.assertIs(recorded.get("num_token_non_padded"), count)
+        self.assertEqual(recorded["topk_ids"].tolist(), [[0, 1], [2, 3]])
+        self.assertEqual(output.topk_ids.tolist(), [[0, 1], [2, 3]])
+        self.assertEqual(output.topk_weights.tolist(), [[0.5, 0.5], [0.0, 0.0]])
 
 
 if __name__ == "__main__":
