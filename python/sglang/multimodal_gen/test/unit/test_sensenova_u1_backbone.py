@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_fm_mod
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
     Qwen3ForCausalLM,
+    _generation_projection,
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3_moe import (
     Qwen3MoeForCausalLM,
@@ -148,6 +149,31 @@ def test_prefix_graph_replays_current_inputs_and_owns_its_cache():
     torch.testing.assert_close(saved, prefill(first, None), rtol=0, atol=0)
     model.model.release_cuda_graphs()
     assert not runner.prefix.entries
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+@torch.inference_mode()
+@pytest.mark.parametrize("width", [64, 128])
+def test_cfg_projection_keeps_branch_order_and_hooks(width):
+    from unittest.mock import patch
+
+    layer = torch.nn.Linear(128, width, bias=False, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(2, 37, 128, device="cuda", dtype=torch.bfloat16)
+    expected = torch.cat([layer(branch) for branch in x.chunk(2)])
+    with patch.object(torch, "cat", side_effect=AssertionError("unexpected cat")):
+        actual = _generation_projection(layer, x, True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with layer.register_forward_hook(lambda module, args, out: out.neg()):
+        actual = _generation_projection(layer, x, True)
+    torch.testing.assert_close(actual, -expected, rtol=0, atol=0)
+    biased = torch.nn.Linear(128, width, device="cuda", dtype=torch.bfloat16)
+    expected = torch.cat([biased(branch) for branch in x.chunk(2)])
+    torch.testing.assert_close(
+        _generation_projection(biased, x, True), expected, rtol=0, atol=0
+    )
 
 
 @torch.inference_mode()
