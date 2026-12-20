@@ -228,7 +228,7 @@ def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
     )
 
 
-def _expert_module_names(model_config: Any) -> Iterator[str]:
+def _mlp_projection_names(model_config: Any) -> Iterator[str]:
     text_config = model_config.hf_text_config
     num_experts = _routed_expert_count(model_config)
     mlp = (
@@ -243,6 +243,8 @@ def _expert_module_names(model_config: Any) -> Iterator[str]:
         shared = "shared_expert"
     for layer in range(text_config.num_hidden_layers):
         if not _is_routed_moe_layer(text_config, layer):
+            for proj in MOE_LORA_PROJECTIONS:
+                yield f"model.layers.{layer}.mlp.{proj}"
             continue
         base = f"model.layers.{layer}.{mlp}.experts"
         for proj in MOE_LORA_PROJECTIONS:
@@ -279,7 +281,7 @@ def _preload_may_have_routed_weights(path: str) -> bool:
     return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
 
 
-def _matching_expert_names(pattern: str, model_config: Any, path: str) -> Iterator[str]:
+def _matching_mlp_projection_names(pattern: str, model_config: Any) -> Iterator[str]:
     regex = re.compile(pattern)
     # Multimodal wrappers nest the text model under `language_model.`.
     prefixes = (
@@ -287,47 +289,44 @@ def _matching_expert_names(pattern: str, model_config: Any, path: str) -> Iterat
         if model_config.hf_config is model_config.hf_text_config
         else ("", "language_model.")
     )
-    routed = None
-    for name in _expert_module_names(model_config):
-        if not any(regex.fullmatch(prefix + name) for prefix in prefixes):
-            continue
-        # A wildcard can match a synthetic experts.down_proj even when
-        # the checkpoint contains only shared experts.
-        if ".experts." in name:
-            if routed is None:
-                routed = _preload_may_have_routed_weights(path)
-            if not routed:
-                continue
-        yield name
+    for name in _mlp_projection_names(model_config):
+        if any(regex.fullmatch(prefix + name) for prefix in prefixes):
+            yield name
 
 
 def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
     if cfg.lora_target_modules:
         names = get_normalized_target_modules(cfg.lora_target_modules)
     else:
+        # The manager pairs projections across preloads.
+        # Dense and shared projections can complete a pair but cannot select a runner.
         targets = set()
-        shared = set()
+        has_routed = False
         for path in _adapter_paths(cfg.lora_paths):
             target = load_adapter_config(path).get("target_modules") or []
             is_regex = isinstance(target, str)
             if is_regex:
                 if target in ("all", "all-linear"):
                     return True
-                target = _matching_expert_names(target, model_config, path)
+                target = _matching_mlp_projection_names(target, model_config)
+            routed = None
             for name in target:
                 parts = name.rsplit(".", 2)
                 parent = parts[-2] if len(parts) > 1 else ""
-                if parent in ("shared_experts", "shared_expert"):
-                    shared.add(parts[-1])
-                elif is_regex and parent.isdigit():
-                    return True
-                else:
-                    targets.add(parts[-1] if is_regex else name)
-        # Normalization drops the shared qualifier. Shared projections can
-        # complete a routed pair, but cannot select a routed runner alone.
+                targets.add(parts[-1] if is_regex else name)
+                if parent in ("shared_experts", "shared_expert", "mlp"):
+                    continue
+                if parts[-1] not in MOE_LORA_PROJECTIONS:
+                    continue
+                if routed is None:
+                    routed = _preload_may_have_routed_weights(path)
+                if routed:
+                    if is_regex and parent.isdigit():
+                        return True
+                    has_routed = True
         names = get_normalized_target_modules(targets)
-        if names & {"gate_up_proj", "down_proj"}:
-            names |= get_normalized_target_modules(shared)
+        if not has_routed and "all" not in names:
+            return False
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 

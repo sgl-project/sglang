@@ -190,6 +190,52 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                         lora_paths=[adapter],
                     )
 
+    def test_dense_gate_completes_packed_expert_pair(self):
+        """Dropping the dense projection leaves triton_v2 on an incompatible runner."""
+        import torch
+        from safetensors.torch import save_file
+
+        config = PretrainedConfig(
+            num_hidden_layers=2,
+            first_k_dense_replace=1,
+            n_routed_experts=8,
+            n_shared_experts=1,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+
+            def preload(label, target, key, shape):
+                path = _adapter(directory, label, target)
+                name = f"base_model.model.model.layers.{key}.lora_A.weight"
+                save_file(
+                    {name: torch.ones(shape)},
+                    str(Path(path) / "adapter_model.safetensors"),
+                )
+                return path
+
+            down = preload(
+                "down", ["experts.down_proj"], "1.mlp.experts.down_proj", (8, 2, 4)
+            )
+            shared = preload(
+                "shared", ["down_proj"], "1.mlp.shared_experts.down_proj", (2, 4)
+            )
+            for label, pattern in (
+                ("optional", r".*\.mlp\.(?:experts\.)?(gate|up)_proj"),
+                ("dense", r".*\.mlp\.(gate|up)_proj"),
+            ):
+                gate = preload(label, pattern, "0.mlp.gate_proj", (2, 4))
+                for paths, runner in (
+                    ([gate, down], "lora_marlin"),
+                    ([down, gate], "lora_marlin"),
+                    ([gate, shared], None),
+                ):
+                    with self.subTest(pattern=pattern, paths=paths):
+                        self.assert_runner(
+                            runner,
+                            quantization="fp8",
+                            hf_text_config=config,
+                            lora_paths=paths,
+                        )
+
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(
             num_hidden_layers=2, num_experts=8, moe_layer_freq=None
