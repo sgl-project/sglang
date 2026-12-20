@@ -2,7 +2,7 @@
 //!
 //! The library resolves model files, loads and applies chat templates,
 //! tokenizes rendered prompts, and parses generated output into chat events using
-//! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
+//! `dynamo-renderer`, `dynamo-tokenizers`, and Dynamo's parsers. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
 #[cfg(any(feature = "parser", feature = "openai"))]

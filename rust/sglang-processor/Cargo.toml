@@ -9,7 +9,7 @@ publish = false
 [features]
 default = ["mm", "parser", "render", "tokenizer"]
 mm = ["dep:dynamo-multimodal"]
-parser = ["dep:dynamo-parsers", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
+parser = ["dep:dynamo-parsers", "dep:dynamo-parsers-v2", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
 render = [
     "dep:anyhow",
     "dep:dynamo-protocols",
@@ -26,7 +26,6 @@ openai = ["dep:regex", "dep:uuid", "dep:sglang-api-types"]
 
 [dependencies]
 sglang-api-types = { version = "0.2.0", path = "../sglang-api-types", optional = true }
-async-stream = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 # Prompt parity: SGLang serializes tool schemas in their request order, and
@@ -42,7 +41,9 @@ deepseek-recipe-encoding = { package = "sgl-deepseek-recipe-encoding", version =
 # DeepSeek prompt ids as recipe encodes them; the version is recipe's.
 tokenizers = { version = "=1.0.0", default-features = false, features = ["regex"], optional = true }
 dynamo-multimodal = { version = "=0.2.27", default-features = false, features = ["audio-decode", "video-decode"], optional = true }
+# V1 still owns standalone reasoning, guided JSON and legacy tool formats.
 dynamo-parsers = { version = "=13.1.1", optional = true }
+dynamo-parsers-v2 = { version = "=0.11.5", default-features = false, optional = true }
 dynamo-protocols = { version = "12.0.0", optional = true }
 dynamo-renderer = { version = "12.0.2", optional = true }
 # The result type of Dynamo's formatter trait.
@@ -53,7 +54,7 @@ uuid = { workspace = true, optional = true }
 minijinja = { version = "2.24.0", features = ["unstable_machinery"], optional = true }
 
 # Keep this paired with the server until Dynamo exposes a smaller tokenizer API.
-dynamo-tokenizers = { version = "5.0.0", optional = true }
+dynamo-tokenizers = { version = "5.0.0", default-features = false, features = ["fastokens", "baseten"], optional = true }
 fastokens = { version = "0.3.6", optional = true }
 
 [dev-dependencies]
