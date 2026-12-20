@@ -2625,6 +2625,9 @@ class OpenAIServingChat(OpenAIServingBase):
             processed_messages.require_reasoning
             and self._continues_open_reasoning(request),
         )
+        sampling_params = self._resolve_speculative_sampling_defaults(
+            request, sampling_params
+        )
 
         # Handle single vs multiple requests
         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
@@ -2735,6 +2738,16 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         return adapted_request, request
 
+    def _tool_call_stripped_excludes(self) -> tuple[str, str] | None:
+        # The reasoning parser owns think tokens in free text. Hunyuan excludes
+        # them inside tool arguments, where they must remain forbidden.
+        if self._reasoning_detector is None or self.tool_call_parser == "hunyuan":
+            return None
+        return (
+            self._reasoning_detector.think_start_token,
+            self._reasoning_detector.think_end_token,
+        )
+
     def _tool_call_constraint(
         self,
         request: ChatCompletionRequest,
@@ -2745,16 +2758,31 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> ToolCallConstraint | None:
         """The tool-call constraint, serialized and cached across requests;
         response-template parsers build theirs per request."""
-        template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
-        # The reasoning parser owns think tokens, so free text may hold them; template
-        # tags exclude their own closers, which can be think literals (Beam's <|end|>).
-        stripped_excludes = (
-            None
-            if self._reasoning_detector is None or template_parser
-            else (
-                self._reasoning_detector.think_start_token,
-                self._reasoning_detector.think_end_token,
+        # Check before cache lookup: the client grammar is not part of the tag key.
+        if (
+            request.tool_choice == "auto"
+            and parser.detector.requires_native_tool_constraint
+            and (
+                not request.parallel_tool_calls or parser.constrains_auto_tool_choice()
             )
+            and (
+                not allow_auto_structural_tag
+                or request.regex
+                or request.ebnf
+                or (
+                    request.response_format is not None
+                    and request.response_format.type != "text"
+                )
+            )
+        ):
+            raise ValueError(
+                "Automatic tool choice with strict tools or parallel_tool_calls=False "
+                "requires XGrammar without another output constraint."
+            )
+        template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
+        # Template tags can use think literals as their own closers.
+        stripped_excludes = (
+            None if template_parser else self._tool_call_stripped_excludes()
         )
         full_assistant_constraint = parser.uses_full_assistant_constraint()
         key = None
@@ -3190,18 +3218,13 @@ class OpenAIServingChat(OpenAIServingBase):
             any_whitespace=not serving.constrained_json_disable_any_whitespace,
             max_whitespace_cnt=serving.constrained_json_max_whitespace_cnt,
         )
+        stripped_excludes = self._tool_call_stripped_excludes()
         if (
             constraint is not None
             and constraint[0] == "structural_tag"
-            and self._reasoning_detector is not None
+            and stripped_excludes is not None
         ):
-            strip_structural_tag_excludes(
-                constraint[1],
-                (
-                    self._reasoning_detector.think_start_token,
-                    self._reasoning_detector.think_end_token,
-                ),
-            )
+            strip_structural_tag_excludes(constraint[1], stripped_excludes)
         return constraint
 
     def _process_messages(
@@ -3282,6 +3305,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
+                if self.tool_call_parser == "hunyuan" and self.reasoning_parser is None:
+                    # Both tool-only and answer-or-tools grammars must close an open span.
+                    xgrammar_reasoning = self._prompt_ends_with(
+                        result.prompt_ids, parser.detector.think_start_token
+                    )
                 if answer_json_schema is not None and request.tool_choice == "auto":
                     answer_parser: Optional[FunctionCallParser] = parser
                     if (
@@ -3559,6 +3587,16 @@ class OpenAIServingChat(OpenAIServingBase):
         request._drops_unlisted_tool_calls = True
         return prompt
 
+    def _string_content_media_placeholders(
+        self, content_format: Optional[str], is_multimodal: bool
+    ) -> Optional[Dict[str, str]]:
+        if content_format != "string" or not is_multimodal:
+            return None
+        mm_processor = self.tokenizer_manager.mm_processor
+        if mm_processor is None:
+            return None
+        return mm_processor.string_content_media_placeholders
+
     def _apply_jinja_template(
         self,
         request: ChatCompletionRequest,
@@ -3691,6 +3729,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages = self._canonicalize_tool_message_order(
                     messages, sort_text_runs=sort_text_runs
                 )
+            media_placeholders = self._string_content_media_placeholders(
+                template_content_format, is_multimodal
+            )
             for msg_dict in copy.deepcopy(messages):
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
@@ -3703,6 +3744,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     video_data,
                     audio_data,
                     modalities,
+                    media_placeholders=media_placeholders,
                 )
 
                 if not self.is_gigachat4:
@@ -5367,6 +5409,17 @@ class OpenAIServingChat(OpenAIServingBase):
         return (request.chat_template_kwargs or {}).get(
             "thinking", envs.SGLANG_DEFAULT_THINKING.get()
         )
+
+    def _prompt_ends_with(self, prompt_ids: str | list[int], token: str) -> bool:
+        if isinstance(prompt_ids, str):
+            tail = prompt_ids
+        elif prompt_ids and self.tokenizer_manager.tokenizer is not None:
+            tail = self.tokenizer_manager.tokenizer.decode(
+                prompt_ids[-4:], skip_special_tokens=False
+            )
+        else:
+            return False
+        return tail.rstrip().endswith(token)
 
     def _get_reasoning_from_request(self, request: ChatCompletionRequest) -> bool:
         """Determine whether reasoning mode should be enabled for this request.
