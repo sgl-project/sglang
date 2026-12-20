@@ -51,6 +51,7 @@ from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
 )
 from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
     apply_rms_weight_bf16,
+    rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_modulate_bitexact,
     rmsnorm_cast_before_weight_rope_bitexact,
     rmsnorm_cast_before_weight_scale_bitexact,
@@ -238,6 +239,10 @@ WRAPPERS = {
     "apply_rms_weight_bf16": lambda: (
         apply_rms_weight_bf16,
         (_fp32(1, 128, 3072), _fp32(1, 128, 1), _bf16(3072)),
+    ),
+    "rmsnorm_cast_before_weight_bitexact": lambda: (
+        rmsnorm_cast_before_weight_bitexact,
+        (_bf16(1, 256, 3840), _bf16(3840), EPS),
     ),
     "rmsnorm_cast_before_weight_modulate_bitexact": lambda: (
         rmsnorm_cast_before_weight_modulate_bitexact,
