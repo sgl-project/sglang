@@ -130,7 +130,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           DIFFUSION_KERNEL_ONLY: ${{ inputs.diffusion_kernel_only }}
           KERNEL_BENCH: ${{ matrix.kernel_bench && 'true' || 'false' }}
-          KERNEL_BENCH_RUN_KIND: ${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'schedule' && 'main' || 'manual' }}
+          KERNEL_BENCH_RUN_KIND: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && 'pr' || github.event_name == 'schedule' && 'main' || 'manual' }}
         run: |
           if [ "$KERNEL_BENCH" = "true" ]; then
             export SGLANG_JIT_BENCHMARK_OUTPUT="$GITHUB_WORKSPACE/kernel-bench-out"
@@ -170,7 +170,7 @@ jobs:
   # every step is continue-on-error, so it never turns the required checks red.
   kernel-bench-compare:
     needs: jit-kernel-test
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
