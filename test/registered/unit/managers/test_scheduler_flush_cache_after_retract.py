@@ -114,6 +114,35 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         self.assertFalse(scheduler.flush_cache())
         scheduler.tree_cache.reset.assert_not_called()
 
+    def test_flush_refuses_dllm_block_between_overlap_steps(self):
+        scheduler = self._new_scheduler()
+        scheduler.pause_state.resume()
+        scheduler.dllm_config = MagicMock()
+        # A drain tick can leave both last_batch and inflight_steps empty
+        # while a block still needs its final KV refresh.
+        scheduler.dllm_manager.waiting_queue = [
+            _make_req(is_retracted=False, holds_kv=True)
+        ]
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            self.assertFalse(scheduler.flush_cache(empty_cache=False))
+            scheduler.tree_cache.reset.assert_not_called()
+            scheduler.dllm_manager.waiting_queue.clear()
+            self.assertTrue(scheduler.flush_cache(empty_cache=False))
+
+    def test_paused_flush_ignores_only_dllm_requests_without_kv(self):
+        scheduler = self._new_scheduler()
+        scheduler.dllm_config = MagicMock()
+        scheduler.dllm_manager.waiting_queue = [
+            _make_req(is_retracted=False),
+            _make_req(is_retracted=False, holds_kv=True),
+        ]
+        self.assertFalse(scheduler.flush_cache(empty_cache=False))
+        scheduler.tree_cache.reset.assert_not_called()
+
+        scheduler.dllm_manager.waiting_queue.pop()
+        self.assertFalse(scheduler.is_fully_idle())
+        self.assertTrue(scheduler.flush_cache(empty_cache=False))
+
     def test_flush_cache_drops_cached_mm_embeddings(self):
         """Encoder outputs cached before a weight update must not survive the flush."""
         cache = MultiModalStaticCache(max_size=1 << 20)

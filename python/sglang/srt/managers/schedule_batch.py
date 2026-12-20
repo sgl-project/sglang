@@ -981,7 +981,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         _pin = is_pin_memory_available(self.device)
         # Stay on pinned CPU; H2D is deferred to forward stream via
         # resolve_forward_inputs.
-        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+        if self.is_dllm() and all(r.dllm_block is not None for r in reqs):
+            # Every row is already on device for resolve_dllm_inputs.
+            pinned_input_ids = None
+        else:
+            pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
         seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
             self.device, non_blocking=True
         )
@@ -1533,6 +1537,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         self.is_prefill_only = False
 
+    def decode_to_extend_prefix_lens(
+        self, seq_lens: Optional[List[int]] = None
+    ) -> List[int]:
+        """Each request's prefix once convert_decode_to_extend views it as a
+        1-token extend; the DP vote judges replay on the same view."""
+        if seq_lens is None:
+            seq_lens = self.seq_lens_cpu[: self.batch_size()].tolist()
+        return [seq_len - 1 for seq_len in seq_lens]
+
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as
         prefix, making this a plain extend (prefill) batch. Called after the
@@ -1562,7 +1575,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # As in mix_with_running, read prefix and extend length off the batch.
             req.extend_end = seq_len
 
-        self.prefix_lens = [seq_len - 1 for seq_len in seq_lens]
+        self.prefix_lens = self.decode_to_extend_prefix_lens(seq_lens)
         self.extend_lens = [1] * bs
         self.extend_num_tokens = bs
         self.extend_logprob_start_lens = [0] * bs
@@ -2004,6 +2017,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # original.
         return ScheduleBatch(
             reqs=self.reqs[:],
+            dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
             pp_linker_load=self.pp_linker_load,

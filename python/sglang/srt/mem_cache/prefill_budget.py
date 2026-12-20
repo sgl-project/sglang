@@ -995,6 +995,10 @@ class ChainPrefillBudget(PrefillBudget):
             self._one_state = False
             self._held_evictable = None
 
+    def admits(self, demand: KVDemand) -> bool:
+        # A pending hold could mask a negative candidate after addition.
+        return self._admits(demand.checked(self.allocator.window_pool_names()))
+
     def _admits(self, demand: KVDemand, **kwargs) -> bool:
         return self._fits(
             demand.full_tokens,
@@ -1410,6 +1414,14 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
+        for name in window_tokens:
+            if name not in self.window_offsets:
+                raise KeyError(name)
+        self.total_offset = max(self.total_offset, full_tokens)
+        for name, tokens in window_tokens.items():
+            self.window_offsets[name] = max(self.window_offsets[name], tokens)
 
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit to each window what the running requests ``reqs`` may still
