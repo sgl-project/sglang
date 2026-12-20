@@ -249,16 +249,27 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             from sgl_kernel import fused_experts, is_xe3_arch
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+            from sglang.srt.models.deepseek_common import dsv41_xpu
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
+            # fused_experts skips the -1 ids of other EP ranks' experts; mapping
+            # them to expert 0 makes that expert run every dropped row.
+            if not dsv41_xpu.enabled():
+                topk_weights, topk_ids = route_dropped_experts_to_local(
+                    topk_weights=topk_weights, topk_ids=topk_ids
+                )
             gate_up = layer.w13_weight_packed
             down = layer.w2_weight_packed
             if is_xe3_arch():
                 gate_up = gate_up.view(torch.int8)
                 down = down.view(torch.int8)
+            # MXFP4 rows quantized ahead of the experts (XPU prefill-CP MoE):
+            # hidden_states then only carries the shape and dtype.
+            prequant = (
+                {"a_mxfp4": dispatch_output.hidden_states_pre_quant}
+                if dispatch_output.hidden_states_pre_quant is not None
+                else {}
+            )
             return StandardCombineInput(
                 hidden_states=fused_experts(
                     dispatch_output.hidden_states,
@@ -273,6 +284,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                     # fuse_routed_scaling_factor_in_topk: topk_weights already carry it.
                     routed_scaling_factor=None,
                     swiglu_limit=self.moe_runner_config.swiglu_limit,
+                    **prequant,
                 )
             )
 

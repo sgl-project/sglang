@@ -63,6 +63,7 @@ from sglang.srt.models.deepseek_v4 import (
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
     _fused_wo_a_arch_supported,
+    _is_mxfp_checkpoint,
     hc_head_torch,
     make_hc_head_params,
 )
@@ -84,13 +85,14 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils import is_gfx1250_supported, is_npu
+from sglang.srt.utils import is_gfx1250_supported, is_npu, is_xpu
 
 logger = logging.getLogger(__name__)
 
 _PAD_NUM_HEADS = 64
 
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 _model_ops = current_platform.get_dsv4_model_ops()
 _is_gfx1250_supported = is_gfx1250_supported()
 
@@ -466,7 +468,9 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         vocab_gather = make_vocab_gather(
             shard_group,
             local_width=per_partition,
+            # The NVLink gather needs CUDA multicast memory.
             prefer_nvlink=self._is_dsv41
+            and not _is_xpu
             and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
         )
         if shard_group.rank == 0:
@@ -1087,7 +1091,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        weights = _dequant_fp8_wo_a_streaming(
+            weights, mxfp_checkpoint=_is_mxfp_checkpoint(self.config)
+        )
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -1144,6 +1150,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     if weight_name not in mapped:
                         continue
                     candidate = mapped.replace(weight_name, param_name)
+                    # The split-expert compressed-tensors MoE scheme keeps the
+                    # checkpoint's `weight_packed` name (w13_weight_packed).
+                    if candidate not in params_dict:
+                        candidate = f"{candidate}_packed"
                     if candidate not in params_dict:
                         continue
                     param = params_dict[candidate]

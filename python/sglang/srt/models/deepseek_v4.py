@@ -5545,7 +5545,7 @@ class DeepseekV4ForCausalLM(
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
-            stream = torch.cuda.current_stream()
+            stream = torch.get_device_module().current_stream()
             hidden_states = cp_gather_after_forward(
                 hidden_states, forward_batch, stream
             )

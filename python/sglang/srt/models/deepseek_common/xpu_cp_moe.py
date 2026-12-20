@@ -30,11 +30,10 @@ def xpu_cp_prequant_moe_enabled(moe) -> bool:
     """Static half of the gate: DeepSeek-V4.1 XPU CP, parallel layout and MoE shape."""
     if not (dsv41_xpu.cp_enabled() and dsv41_xpu.moe_mxfp4_input_enabled()):
         return False
-    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     parallel = get_parallel()
     return (
-        isinstance(moe.experts.quant_method, Mxfp4MoEMethod)
+        _experts_take_mxfp4_rows(moe.experts)
         and parallel.attn_cp_size > 1
         and parallel.attn_cp_size == parallel.tp_size
         and get_moe_a2a_backend().is_none()
@@ -43,6 +42,22 @@ def xpu_cp_prequant_moe_enabled(moe) -> bool:
         and not moe.is_hash
         and moe.gate.e_score_correction_bias_vl is None
         and moe.config.hidden_size % _MXFP4_GROUP == 0
+    )
+
+
+def _experts_take_mxfp4_rows(experts) -> bool:
+    """The experts' XPU apply hands pre-quantized MXFP4 rows to fused_experts."""
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsFusedMoEMethod,
+    )
+    from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a16_mxfp4_moe import (
+        CompressedTensorsW4A16Mxfp4MoE,
+    )
+
+    # Exact type: the W4A4 subclass runs a kernel without that input.
+    return (
+        isinstance(experts.quant_method, CompressedTensorsFusedMoEMethod)
+        and type(experts.scheme) is CompressedTensorsW4A16Mxfp4MoE
     )
 
 
