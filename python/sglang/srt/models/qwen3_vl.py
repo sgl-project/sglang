@@ -479,7 +479,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
             ]
         )
 
-        self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
+        self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.graph_runners = graph_runners_dict[self.device.type](self)
 
     @property
@@ -953,7 +953,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
             )
 
             # element-per-token width on THIS ATTENTION TP rank
-            attn_tp_size = 1 if self.use_data_parallel else self.tp_size
+            attn_tp_size = 1 if self.use_data_parallel else get_parallel().attn_tp_size
             elem_per_token = self.hidden_size // attn_tp_size
 
             # (3*(B_padded+1),) packed element indptrs
