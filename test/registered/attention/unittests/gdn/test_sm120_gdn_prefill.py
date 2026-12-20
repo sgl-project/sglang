@@ -80,6 +80,31 @@ class TestFusedGDNPrefill(CustomTestCase):
         "SM120 required",
     )
     @torch.inference_mode()
+    def test_chunk_major(self):
+        from sglang.kernels.ops.attention.fla.chunk_fwd import (
+            chunk_gated_delta_rule_fwd_intra,
+        )
+        from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum
+
+        # An odd number of chunks exercises the middle tile during reversal.
+        (_, k, v, g, beta), _, _, _ = self._inputs(4160)
+        g = chunk_local_cumsum(g, chunk_size=64)
+        w, u, _ = chunk_gated_delta_rule_fwd_intra(k, v, g, beta)
+        packed_w, packed_u, _ = chunk_gated_delta_rule_fwd_intra(
+            k, v, g, beta, sm120_chunk_major=True
+        )
+        for packed, expected in ((packed_w, w), (packed_u, u)):
+            self.assertEqual(packed.shape, (1, 65, 48, 64, 128))
+            actual = packed.transpose(2, 3).reshape_as(expected)
+            self.assertTrue(
+                torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+            )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "SM120 required",
+    )
+    @torch.inference_mode()
     def test_equal(self):
         from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
             TritonGDNKernel,
@@ -91,6 +116,7 @@ class TestFusedGDNPrefill(CustomTestCase):
             (1088, 2, 2, True, 0, True),
             (2048, 0, -1, False, 4),
             (4096, 0, 1, True, 0.1),
+            (4160, 2, 2, True, 0.01),
             (8192, 2, 2, False, 0.01, True),
             (16384, 0, 3, False, 0.2),
         ):

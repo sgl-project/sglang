@@ -13,7 +13,21 @@ from sglang.kernels.ops.attention.fla.op import exp, safe_exp
 
 
 @triton.jit(do_not_specialize=["N"])
-def _update_output(q, k, w, u, g, initial, ids, out, scale, pitch, N, BV: tl.constexpr):
+def _update_output(
+    q,
+    k,
+    w,
+    u,
+    g,
+    initial,
+    ids,
+    out,
+    scale,
+    pitch,
+    N,
+    BV: tl.constexpr,
+    CHUNK_MAJOR: tl.constexpr,
+):
     # A CTA owns 32 value columns of one head for the entire sequence.
     # H stays in FP32 across chunks. Only the MMA inputs round to BF16.
     head = tl.program_id(0)
@@ -27,8 +41,14 @@ def _update_output(q, k, w, u, g, initial, ids, out, scale, pitch, N, BV: tl.con
     for t in tl.range(0, N):
         row = t * 64 + i
         pq = (row[:, None] * 16 + head // 3) * 128 + kk[None, :]
-        pw = (row[:, None] * 48 + head) * 128 + kk[None, :]
-        pu = (row[:, None] * 48 + head) * 128 + j[None, :]
+        if CHUNK_MAJOR:
+            # W and U are private [chunk, head, 64, 128] tiles.
+            tile = ((t * 48 + head) * 64 + i[:, None]) * 128
+        else:
+            tile = (row[:, None] * 48 + head) * 128
+        pw = tile + kk[None, :]
+        pu = tile + j[None, :]
+        po = (row[:, None] * 48 + head) * 128 + j[None, :]
         q0 = tl.load(q + pq)
         q1 = tl.load(q + pq + 64)
         k0 = tl.load(k + pq)
@@ -53,7 +73,7 @@ def _update_output(q, k, w, u, g, initial, ids, out, scale, pitch, N, BV: tl.con
         z = prev * exp(gate)[:, None]
         # Match the SM120 unfused kernel's multiply-add rounding.
         y = tl.fma(z, tl.full((64, BV), scale, tl.float32), val * scale)
-        tl.store(out + pu, y.to(tl.bfloat16))
+        tl.store(out + po, y.to(tl.bfloat16))
         new = (delta * safe_exp(end - gate)[:, None]).to(tl.bfloat16)
         # Do not pass the old state as an MMA accumulator.
         h0 = h0 * exp(end) + tl.trans(tl.dot(tl.trans(k0), new))
@@ -72,7 +92,11 @@ def fused_gdn_prefill(q, k, v, g, beta, state, ids) -> torch.Tensor:
     # Avoid building a variable-length chunk table for a single full sequence.
     g = chunk_local_cumsum(g.contiguous(), chunk_size=64)
     nt = t // 64
-    w, u, _ = chunk_gated_delta_rule_fwd_intra(k, v, g, beta, sm120_wide_tiles=True)
+    # The packed layout helps long prompts but adds overhead on short ones.
+    chunk_major = t >= 4096
+    w, u, _ = chunk_gated_delta_rule_fwd_intra(
+        k, v, g, beta, sm120_wide_tiles=True, sm120_chunk_major=chunk_major
+    )
     o = torch.empty_like(v)
     _update_output[(48, 4)](
         q,
@@ -87,6 +111,7 @@ def fused_gdn_prefill(q, k, v, g, beta, state, ids) -> torch.Tensor:
         state.stride(0),
         nt,
         32,
+        CHUNK_MAJOR=chunk_major,
         num_warps=4,
         num_stages=2,
     )

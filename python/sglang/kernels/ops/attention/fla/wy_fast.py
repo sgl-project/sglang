@@ -41,6 +41,7 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
+    CHUNK_MAJOR: tl.constexpr = False,
 ):
     # HEAD_MAJOR: heads vary fastest across the grid, so the programs running at once read
     # the same token rows ([T, H, D] puts each head's row of a chunk 4 KB apart)
@@ -48,6 +49,9 @@ def recompute_w_u_fwd_kernel(
         i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     else:
         i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if CHUNK_MAJOR:
+        # Finish with chunk zero, the first tile the recurrent kernel reads.
+        i_t = tl.num_programs(1) - 1 - i_t
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -70,6 +74,9 @@ def recompute_w_u_fwd_kernel(
     o_A = tl.arange(0, BT)
     m_t = o_t < T
     m_A = m_t[:, None] & (o_A[None, :] < BT)
+    if CHUNK_MAJOR:
+        # One contiguous [BT, D] tile per (batch, chunk, head).
+        dst = ((bos + i_t * BT) * H + i_h * BT) + tl.arange(0, BT)
     p_beta = beta + bos * H + i_h + o_t * H
     p_g = g + (bos * H + i_h) + o_t * H
     p_A = A + (bos * H + i_h) * BT + o_t[:, None] * (H * BT) + o_A[None, :]
@@ -81,7 +88,10 @@ def recompute_w_u_fwd_kernel(
         o_v = i_v * BV + tl.arange(0, BV)
         m_v = m_t[:, None] & (o_v[None, :] < V)
         p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-        p_u = u + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        if CHUNK_MAJOR:
+            p_u = u + dst[:, None] * V + o_v[None, :]
+        else:
+            p_u = u + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
         b_u = tl.dot(b_A, b_vb, allow_tf32=False)
@@ -96,7 +106,10 @@ def recompute_w_u_fwd_kernel(
             + o_t[:, None] * (Hg * K)
             + o_k[None, :]
         )
-        p_w = w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+        if CHUNK_MAJOR:
+            p_w = w + dst[:, None] * K + o_k[None, :]
+        else:
+            p_w = w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
         b_k = tl.load(p_k, mask=m_k, other=0.0)
         b_kb = (b_k * b_beta[:, None] * b_g[:, None]).to(b_k.dtype)
         b_w = tl.dot(b_A, b_kb)
@@ -113,6 +126,7 @@ def recompute_w_u_fwd(
     chunk_indices: torch.LongTensor | None = None,
     *,
     sm120_wide_tiles: bool = False,
+    sm120_chunk_major: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
@@ -121,12 +135,20 @@ def recompute_w_u_fwd(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BK = BV = 128 if sm120_wide_tiles else 64
-    u = torch.empty_like(v)
-    w = k.new_empty(B, T, H, K)
-    head_major = sm120_wide_tiles or use_gfx115_kernels()
+    wide = sm120_wide_tiles or sm120_chunk_major
+    BK = BV = 128 if wide else 64
+    if sm120_chunk_major:
+        if cu_seqlens is not None or T % BT:
+            raise ValueError("Chunk-major W/U require a fixed number of full chunks")
+        u = v.new_empty(B, NT, H, BT, V)
+        w = k.new_empty(B, NT, H, BT, K)
+    else:
+        u = torch.empty_like(v)
+        w = k.new_empty(B, T, H, K)
+    head_major = wide or use_gfx115_kernels()
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](
         HEAD_MAJOR=head_major,
+        CHUNK_MAJOR=sm120_chunk_major,
         k=k,
         v=v,
         beta=beta,
@@ -146,7 +168,7 @@ def recompute_w_u_fwd(
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
         num_warps=4,
-        num_stages=1 if sm120_wide_tiles else 3,
+        num_stages=1 if wide else 3,
     )
     return w, u
 
