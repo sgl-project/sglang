@@ -33,7 +33,7 @@ import itertools
 import logging
 import math
 import re
-from typing import Callable, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Literal, Optional, Sequence
 
 import numpy as np
 import torch
@@ -51,6 +51,9 @@ from sglang.srt.multimodal.transport.host_copy import (
 )
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import flatten_nested_list
+
+if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -591,6 +594,7 @@ def run_dp_sharded_mrope_vision_model(
     pixel_values_dtype: Optional[torch.dtype] = None,
     pass_grid_thw_list: bool = False,
     lb_assignment: Optional[tuple[list[int], list[int], list[int]]] = None,
+    dp_group: Optional["GroupCoordinator"] = None,
 ):
     """Run a vision model with data parallelism (DP) sharding.
     The function will shard the input image tensor on the
@@ -614,6 +618,10 @@ def run_dp_sharded_mrope_vision_model(
             model so graph-aware towers do not materialize it from a CUDA tensor.
         lb_assignment: A ``get_dp_encoder_lb_assignment`` result to run instead
             of balancing the images here.
+        dp_group: Optional process group used to shard images and
+            broadcast/all-gather embeddings. Defaults to
+            ``get_parallel().attn_tp_group`` (with ``attn_tp_size`` and
+            ``attn_tp_rank``) when ``None``.
     Returns:
         torch.Tensor: Output image embeddings
 
@@ -640,7 +648,11 @@ def run_dp_sharded_mrope_vision_model(
             "pixel_values_device and pixel_values_dtype are required with a local loader"
         )
 
-    tp_size = get_parallel().attn_tp_size
+    if dp_group is None:
+        parallel = get_parallel()
+        tp_size = parallel.attn_tp_size
+    else:
+        tp_size = dp_group.world_size
     if tp_size == 1:
         if pixel_values is None:
             pixel_values = load_local_pixel_values(list(range(len(grid_thw_list))))
@@ -674,7 +686,12 @@ def run_dp_sharded_mrope_vision_model(
 
     # GPU_0 tp_rank_local = 0
     # GPU_1 tp_rank_local = 1
-    tp_rank_local = get_parallel().attn_tp_rank
+    if dp_group is None:
+        tp_rank_local = parallel.attn_tp_rank
+        comm_group = parallel.attn_tp_group
+    else:
+        tp_rank_local = dp_group.rank_in_group
+        comm_group = dp_group
 
     # Get load balancing assignment with all metadata
     # image_to_tp_rank = [0, 2, 1, 3]
@@ -810,7 +827,7 @@ def run_dp_sharded_mrope_vision_model(
                 dtype=input_dtype,
                 device=input_device,
             )
-        get_parallel().attn_tp_group.broadcast(out_embeddings, src=owner_local)
+        comm_group.broadcast(out_embeddings, src=owner_local)
         return out_embeddings
 
     # The TP all-gather needs a common first dimension. Allocate that final
@@ -820,9 +837,7 @@ def run_dp_sharded_mrope_vision_model(
     )
 
     # Do all_gather to collect embeddings from all ranks
-    gathered_embeds = get_parallel().attn_tp_group.all_gather(
-        image_embeds_local_padded, dim=0
-    )
+    gathered_embeds = comm_group.all_gather(image_embeds_local_padded, dim=0)
 
     # Remove padding and reconstruct per-rank embeddings
     rank_embeddings = list[torch.Tensor]()
@@ -869,10 +884,17 @@ def run_dp_sharded_vision_model_on_items(
     go there too, so every other rank releases its transport lease right away
     instead of when the request finishes.
     """
-    parallel = get_parallel()
+    dp_group = kwargs.get("dp_group")
+    if dp_group is None:
+        parallel = get_parallel()
+        dp_size = parallel.attn_tp_size
+        dp_rank = parallel.attn_tp_rank
+    else:
+        dp_size = dp_group.world_size
+        dp_rank = dp_group.rank_in_group
     # Deferred VMM items are excluded from packing, so each skipped feature
     # has its own lease, just like a deferred IPC feature.
-    if parallel.attn_tp_size == 1 or get_mm().mm_feature_transport not in (
+    if dp_size == 1 or get_mm().mm_feature_transport not in (
         "cuda_ipc",
         "cuda_vmm",
     ):
@@ -891,15 +913,13 @@ def run_dp_sharded_vision_model_on_items(
         )
     lb_assignment = get_dp_encoder_lb_assignment(
         [math.prod(grid) for grid in grid_thw_list],
-        parallel.attn_tp_size,
+        dp_size,
         pinned_ranks,
     )
     embeddings = run_dp_sharded_mrope_vision_model(
         vision_model, None, grid_thw_list, lb_assignment=lb_assignment, **kwargs
     )
-    _pin_items_to_their_encoder_rank(
-        items, to_pin, lb_assignment, local_rank=parallel.attn_tp_rank
-    )
+    _pin_items_to_their_encoder_rank(items, to_pin, lb_assignment, local_rank=dp_rank)
     return embeddings
 
 
