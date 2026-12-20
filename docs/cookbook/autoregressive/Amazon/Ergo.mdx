@@ -75,7 +75,7 @@ Use the Playground to explore additional controls on top of the active Deploymen
 - **MoE Backend** — switch between `DeepEP v2 (DeepGEMM)`, `MegaMoE (Fused)`, `All-Reduce EP (DeepGEMM)` (`--moe-a2a-backend none`), `All-Reduce EP (FlashInfer MXFP4)` on Blackwell, and `All-Reduce EP (Auto / Prims-TS MXFP4)` on Vera Rubin.
 - **DSpark Proposed Draft Tokens** — shown when **DSpark** is active; adjust `--speculative-dspark-block-size` (checkpoint default `8`, `3` on 2× DGX Station, or `7 / 6 / 4` to match Pareto operating points).
 - **Prefill-Decode Interval** — tune `--prefill-decode-interval` (paired with `--prefill-decode-interval-min-bs 8`) to trade interactivity for throughput.
-- **Tool Schema Enforcement** — toggle `SGLANG_TOOL_STRICT_LEVEL=1` to enable structural-tag tool grammar across all tools while enforcing parameter schemas on tools that set `strict: true`.
+- **Tool Schema Enforcement** — toggle `SGLANG_TOOL_STRICT_LEVEL=1`. Ergo tool calls take the structural-tag tool grammar at every level, including the default `0`, and parameter schemas are enforced on tools that set `strict: true`; level `2` enforces them on all tools.
 - **Memory, Concurrency, and Scheduling** — tune `--max-running-requests` (auto by KV capacity standalone, `48` default under DSpark), `--mem-fraction-static`, `--disable-prefill-cuda-graph`, `--deepep-v2-mode` (`direct` vs `hybrid`), `--tokenizer-worker-num`, adaptive prefill delayer, and `--hicache-write-policy` (when HiCache L2 is active).
 
 import { Playground } from "/src/snippets/_playground.jsx";
@@ -468,7 +468,8 @@ print("content:", msg.content)
 
 Tool calls are framed by CONTROL token IDs and parsed automatically into `message.tool_calls` with `finish_reason: "tool_calls"` — leave `--tool-call-parser` unset.
 
-- **Schema-constrained tool grammar (`SGLANG_TOOL_STRICT_LEVEL=1`):** Set `SGLANG_TOOL_STRICT_LEVEL=1` (or enable **Tool Schema Enforcement → Function strict (Level 1)** in the Playground) to enable xgrammar structural-tag constraints on tool calls while respecting each tool definition's `strict: true` setting for full JSON-schema parameter enforcement.
+- **Tool-call grammar:** With the default `xgrammar` backend, a request that carries tools (with `tool_choice` other than `"none"` and no other output constraint such as `response_format`, `regex`, or `ebnf`) is decoded under a structural tag that holds every call to `{"name": <declared tool>, "arguments": <JSON object>}` between the CONTROL token IDs. This applies at every `SGLANG_TOOL_STRICT_LEVEL`, including the default `0`; level `1` (**Tool Schema Enforcement → Function strict (Level 1)** in the Playground) builds the same grammar.
+- **Argument schemas:** The grammar enforces a tool's JSON schema on its arguments when the tool sets `strict: true`. Set `SGLANG_TOOL_STRICT_LEVEL=2` to enforce the schema of every tool. Without the schema, argument keys and values are free JSON, so the grammar rejects a key with a broken closing quote only when the call ends; with the schema it rejects the key where it breaks.
 - **Multi-turn history:** Append the full assistant message (preserving `reasoning_content`, `content`, and `tool_calls`) followed by `role: "tool"` messages carrying matching `tool_call_id` values.
 
 <Accordion title="Tool calling example (Python)">
