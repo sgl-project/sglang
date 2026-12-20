@@ -54,6 +54,7 @@ class TestFdfoOverlap(CustomTestCase):
         self.scheduler.dllm_config = self.config
         self.scheduler.model_config = SimpleNamespace(context_len=64)
         self.scheduler.metrics_reporter = Mock(num_generated_tokens=0)
+        self.scheduler.batch_result_processor = Mock()
         self.scheduler.token_to_kv_pool_allocator = Mock()
         self.scheduler.output_streamer = Mock()
         self.scheduler.request_retirer = Mock()
