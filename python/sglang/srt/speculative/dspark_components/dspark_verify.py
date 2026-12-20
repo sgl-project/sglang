@@ -797,10 +797,10 @@ class DsparkVerifyEpilogue:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
         if not self.folds_static_commit:
             return
-        gated_commit_lens = (
-            torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
-            * self.inject_gate_buf
-        )
+        # Write the minimum directly to int32 to avoid a separate cast on replay.
+        gated_commit_lens = torch.empty_like(accept_lens)
+        torch.minimum(accept_lens, self.verify_lens_buf[:bs], out=gated_commit_lens)
+        gated_commit_lens.mul_(self.inject_gate_buf)
         if self._draft_folds_static_commit:
             with draft_model_scope():
                 self.commit_ctx.draft_model.store_verify_commit(
