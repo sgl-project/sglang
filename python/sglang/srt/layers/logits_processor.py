@@ -109,6 +109,22 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_tl_scale_softcap_to_fp32 = None
+_tl_bf16_argmax = None
+if _is_npu:
+    try:
+        from sglang.srt.hardware_backend.npu.modules.muse_glimmer_tilelang import (
+            fused_bf16_argmax as _tl_bf16_argmax,
+            fused_scale_softcap_to_fp32 as _tl_scale_softcap_to_fp32,
+            is_tilelang_available as _tl_logits_available,
+        )
+
+        if not _tl_logits_available():
+            _tl_scale_softcap_to_fp32 = None
+            _tl_bf16_argmax = None
+    except Exception:
+        _tl_scale_softcap_to_fp32 = None
+        _tl_bf16_argmax = None
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
 if _use_aiter_lm_head:
@@ -1596,6 +1612,41 @@ class LogitsProcessor(nn.Module):
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
 
+        if self._can_npu_defer_verify_bf16(logits, logits_metadata):
+            return logits
+
+        if (
+            _is_npu
+            and _tl_scale_softcap_to_fp32 is not None
+            and self.final_logit_softcapping
+            and not self.do_tensor_parallel_all_gather
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not keeps_lm_head_dtype
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and logits.shape[1] >= self.vocab_size
+            and self.vocab_size % 64 == 0
+        ):
+            out_buf = (
+                logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+            )
+            if out_buf is not None and (
+                tuple(out_buf.shape) != (logits.shape[0], self.vocab_size)
+                or out_buf.dtype != torch.float32
+                or not out_buf.is_contiguous()
+            ):
+                out_buf = None
+            tl_logits = _tl_scale_softcap_to_fp32(
+                logits,
+                self.vocab_size,
+                self.logit_scale,
+                self.final_logit_softcapping,
+                out=out_buf,
+            )
+            if tl_logits is not None:
+                return self._mask_invalid_vocab_columns(tl_logits)
+
         apply_logit_scale(logits, self.logit_scale)
 
         if self._can_gather_softcap_fused(
@@ -1725,10 +1776,61 @@ class LogitsProcessor(nn.Module):
             )
         )
 
+    def _can_npu_defer_verify_bf16(
+        self,
+        logits: torch.Tensor,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        return (
+            _is_npu
+            and _tl_bf16_argmax is not None
+            and _tl_scale_softcap_to_fp32 is not None
+            and self.defer_verify_gather
+            and logits_metadata.forward_mode.is_target_verify()
+            and not self.do_tensor_parallel_all_gather
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and bool(self.final_logit_softcapping)
+            and (self.logit_scale is None or self.logit_scale > 0)
+            and (
+                self.valid_vocab_size is None
+                or self.valid_vocab_size == self.vocab_size
+            )
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and logits.shape[1] >= self.vocab_size
+            and self.vocab_size % 64 == 0
+        )
+
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+        if not self.defer_verify_gather:
+            return False
+        if logits.shape[-1] < self.vocab_size:
+            return True
+        return (
+            _is_npu
+            and not self.do_tensor_parallel_all_gather
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and bool(self.final_logit_softcapping)
+            and logits.dtype == torch.bfloat16
+        )
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            _is_npu
+            and not self.do_tensor_parallel_all_gather
+            and self.final_logit_softcapping
+            and logits.dtype == torch.bfloat16
+            and _tl_scale_softcap_to_fp32 is not None
+        ):
+            tl_logits = _tl_scale_softcap_to_fp32(
+                logits,
+                self.vocab_size,
+                self.logit_scale,
+                self.final_logit_softcapping,
+            )
+            if tl_logits is not None:
+                return self._mask_invalid_vocab_columns(tl_logits)
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         # The undeferred gather; its symmetric buffer is sized by the first eager
@@ -1748,6 +1850,20 @@ class LogitsProcessor(nn.Module):
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
         the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
+        if (
+            _is_npu
+            and not self.do_tensor_parallel_all_gather
+            and logits.dtype == torch.bfloat16
+            and _tl_bf16_argmax is not None
+        ):
+            tl_ids = _tl_bf16_argmax(
+                logits,
+                self.valid_vocab_limit,
+                logit_scale=self.logit_scale,
+                softcap=self.final_logit_softcapping,
+            )
+            if tl_ids is not None:
+                return tl_ids
         group = get_parallel().tp_group
         num_tokens = logits.shape[0]
         local = self.deferred_local_argmax(logits)
@@ -1917,7 +2033,18 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
+                mxfp8_logits = None
+                if _is_npu and embedding_bias is None:
+                    from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                        npu_arch35_maybe_project_mxfp8_lm_head,
+                    )
+
+                    mxfp8_logits = npu_arch35_maybe_project_mxfp8_lm_head(
+                        lhs, lm_head, is_draft=False
+                    )
+                if mxfp8_logits is not None:
+                    logits = mxfp8_logits
+                elif out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
                     logits = torch.matmul(lhs, lm_head.weight.T)

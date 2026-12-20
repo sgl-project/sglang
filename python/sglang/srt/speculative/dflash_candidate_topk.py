@@ -21,9 +21,22 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 _is_gfx95 = is_hip() and is_gfx95_supported()
+_is_npu = is_npu()
+_tl_bf16_topk16 = None
+if _is_npu:
+    try:
+        from sglang.srt.hardware_backend.npu.modules.muse_glimmer_tilelang import (
+            fused_bf16_topk16 as _tl_bf16_topk16,
+            is_tilelang_available as _tl_topk_available,
+        )
+
+        if not _tl_topk_available():
+            _tl_bf16_topk16 = None
+    except Exception:
+        _tl_bf16_topk16 = None
 
 
 def _gfx1250_try_gfx95():
@@ -50,7 +63,12 @@ logger = logging.getLogger(__name__)
 
 
 def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    *,
+    num_org: int,
+    use_quant_head: bool,
+    skip_tail_mask: bool = False,
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
@@ -75,6 +93,18 @@ def _project_candidate_logits(
             and weight.dtype == torch.bfloat16
         ):
             return bf16_gemm_dispatch(h, weight[:num_org], None)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_arch35_maybe_project_mxfp8_lm_head,
+            )
+
+            mxfp8_logits = npu_arch35_maybe_project_mxfp8_lm_head(
+                h, lm_head, is_draft=True
+            )
+            if mxfp8_logits is not None:
+                if not skip_tail_mask and mxfp8_logits.shape[-1] > num_org:
+                    mxfp8_logits[:, num_org:] = float("-inf")
+                return mxfp8_logits
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight cannot be row-sliced to the org vocab, and the radix top-k
     # would copy a crop view, so mask the padded tail out instead.
@@ -197,8 +227,21 @@ def candidate_topk(
                 "--enable-dp-lm-head."
             )
         num_org = int(lm_head.shard_indices.num_org_elements)
+    may_use_tl_topk = (
+        _is_npu
+        and _tl_bf16_topk16 is not None
+        and tp
+        and not with_partition
+        and k == 16
+        and hidden.shape[0] >= 24
+        and num_org % 64 == 0
+    )
     logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+        hidden,
+        lm_head,
+        num_org=num_org,
+        use_quant_head=use_quant_head,
+        skip_tail_mask=may_use_tl_topk,
     )
     if merged_unary_transform is not None and not tp and not with_partition:
         multiplier, softcap = merged_unary_transform
@@ -212,8 +255,16 @@ def candidate_topk(
     if with_partition:
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
-        # The selector's largest single cost: it reads the whole logits tensor.
-        vals, ids = radix_topk(logits, k)
+        tl_res = (
+            _tl_bf16_topk16(logits, k, num_org) if may_use_tl_topk else None
+        )
+        if tl_res is not None:
+            vals, ids = tl_res
+        else:
+            if may_use_tl_topk and logits.shape[-1] > num_org:
+                logits[:, num_org:] = float("-inf")
+            # The selector's largest single cost: it reads the whole logits tensor.
+            vals, ids = radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
