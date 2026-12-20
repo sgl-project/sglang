@@ -44,6 +44,9 @@ class SlotPrefetcher:
                 "breaks), and disable decode / full graphs"
             )
         slot = unit % self.num_slots
+        # Evict any older unconsumed unit occupying the same slot (e.g. after idle-rank skips).
+        for stale in [u for u in self._pending if u % self.num_slots == slot]:
+            del self._pending[stale]
         # Compute has finished reading the slot's previous unit.
         self._stream.wait_event(self._consumed[slot])
         with self._stream_ctx:

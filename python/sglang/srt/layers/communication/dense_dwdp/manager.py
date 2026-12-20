@@ -7,6 +7,7 @@ gathered into a rotating slot by copy-engine peer pulls before it runs.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -83,12 +84,25 @@ def _block_fp8_block_size(proj) -> Optional[Tuple[int, int]]:
         return None
     # Skip if post-load processing would mutate the FP8 weight tensor in place
     # (e.g. ROCm FNUZ normalization or SM100 DeepGEMM UE8M0 requantization of
-    # non-UE8M0 float32 scales).
+    # non-UE8M0 float32 scales when the DeepGEMM runner is active).
     from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 
     if is_fp8_fnuz():
         return None
-    if not getattr(scale, "format_ue8m0", False):
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    linear_fn = getattr(qm, "w8a8_block_fp8_linear", None)
+    use_deepgemm_runner = (
+        getattr(linear_fn, "func", linear_fn)
+        is deepgemm_w8a8_block_fp8_linear_with_fallback
+    )
+    if (
+        use_deepgemm_runner
+        and list(block_size) == [128, 128]
+        and not getattr(scale, "format_ue8m0", False)
+    ):
         from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
 
         if should_deepgemm_weight_requant_ue8m0(
@@ -99,6 +113,82 @@ def _block_fp8_block_size(proj) -> Optional[Tuple[int, int]]:
         ):
             return None
     return (int(block_size[0]), int(block_size[1]))
+
+
+def _rebind_parameter(
+    module: torch.nn.Module,
+    attr: str,
+    new_data: torch.Tensor,
+) -> torch.nn.Parameter:
+    """Rebind ``module.<attr>`` to ``new_data``, preserving Parameter subclasses and metadata."""
+    old = getattr(module, attr)
+    if not old.is_meta:
+        old.data = new_data
+        return old
+    # PyTorch forbids set_data() across meta -> real device; preserve the exact
+    # Parameter subclass (e.g. ModelWeightParameter / BlockQuantScaleParameter).
+    new_param = torch.nn.Parameter.__new__(type(old), new_data, requires_grad=False)
+    new_param.__dict__.update(old.__dict__)
+    setattr(module, attr, new_param)
+    return new_param
+
+
+def _override_weight_loader(param: torch.nn.Parameter, loader: Callable) -> None:
+    """Override ``weight_loader`` on both ``BasevLLMParameter`` subclasses and plain Parameters."""
+    if isinstance(getattr(type(param), "weight_loader", None), property):
+        param._weight_loader = loader
+    else:
+        param.weight_loader = loader
+
+
+def _materialize_meta_param(
+    module: torch.nn.Module,
+    attr: str,
+    device: torch.device,
+    *,
+    init_scale: bool = False,
+) -> None:
+    param = getattr(module, attr)
+    if not param.is_meta:
+        return
+    if init_scale and param.dtype == torch.uint8:
+        data = torch.zeros(param.shape, dtype=param.dtype, device=device)
+    else:
+        data = torch.empty(param.shape, dtype=param.dtype, device=device)
+        if init_scale and param.dtype == torch.float32:
+            data.fill_(torch.finfo(torch.float32).min)
+    _rebind_parameter(module, attr, data)
+
+
+def _materialize_meta_module(
+    module: torch.nn.Module,
+    device: torch.device,
+    *,
+    include_weights: bool,
+) -> None:
+    """Materialize meta buffers and parameters of ``module`` onto ``device``.
+
+    When ``include_weights=False``, ``weight`` parameters stay on ``meta`` until
+    ``DenseDwdp.build()`` binds them to rotating slots (or materializes them if
+    skipped), while per-layer scales (``weight_scale_inv``), biases, and buffers
+    are materialized immediately.
+    """
+    for sub in module.modules():
+        for name, param in list(sub._parameters.items()):
+            if param is None or not param.is_meta:
+                continue
+            if not include_weights and name == "weight":
+                continue
+            _materialize_meta_param(
+                sub,
+                name,
+                device,
+                init_scale=(name == "weight_scale_inv"),
+            )
+        for name, buf in list(sub._buffers.items()):
+            if buf is None or not buf.is_meta:
+                continue
+            sub._buffers[name] = torch.empty(buf.shape, dtype=buf.dtype, device=device)
 
 
 def _is_supported_quant_method(proj) -> bool:
@@ -151,6 +241,9 @@ class DwdpWeights:
     @property
     def is_bound(self) -> bool:
         return self._store is not None
+
+    def has_layer(self, layer_idx: int) -> bool:
+        return layer_idx in self._unit_index
 
     def _proj_blocks(
         self,
@@ -208,6 +301,17 @@ class DwdpWeights:
             raise ValueError(f"DWDP {self.name}: unexpected layer {layer_idx}")
         self._candidates[layer_idx] = (owner, list(projs), on_bind)
 
+    def _materialize_skipped_candidates(
+        self, skipped_indices: Optional[Sequence[int]] = None
+    ) -> None:
+        """Ensure deferred meta weights for any unsharded projection are materialized."""
+        for _owner, projs, _on_bind in self._candidates.values():
+            indices = range(len(projs)) if skipped_indices is None else skipped_indices
+            for idx in indices:
+                proj = projs[idx][2]
+                if isinstance(proj, torch.nn.Module):
+                    _materialize_meta_module(proj, self._device, include_weights=True)
+
     def commit_registered(self) -> None:
         """Bind every registered projection slot eligible across all layers of this family."""
         if not self._candidates:
@@ -219,6 +323,7 @@ class DwdpWeights:
                 self.name,
                 missing[:4],
             )
+            self._materialize_skipped_candidates()
             return
         first_projs = self._candidates[self.layers[0]][1]
         slot_schema = [(label, kind) for label, kind, _ in first_projs]
@@ -230,15 +335,18 @@ class DwdpWeights:
                 "Dense DWDP %s: skipping family (projection layout differs across layers)",
                 self.name,
             )
+            self._materialize_skipped_candidates()
             return
 
         family_dtype: Optional[torch.dtype] = None
         committed_indices: List[int] = []
+        skipped_indices: List[int] = []
         skipped: List[str] = []
         for idx, (label, kind) in enumerate(slot_schema):
             first_proj = first_projs[idx][2]
             if self._proj_blocks(first_proj, kind, dtype=family_dtype) is None:
                 skipped.append(label)
+                skipped_indices.append(idx)
                 continue
             cand_dtype = (
                 first_proj.weight.dtype if family_dtype is None else family_dtype
@@ -254,7 +362,10 @@ class DwdpWeights:
                 committed_indices.append(idx)
             else:
                 skipped.append(label)
+                skipped_indices.append(idx)
 
+        if skipped_indices:
+            self._materialize_skipped_candidates(skipped_indices)
         if skipped:
             logger.info(
                 "Dense DWDP %s: skipping %s (quantized, incompatible shape, or mixed dtype)",
@@ -370,15 +481,7 @@ class DwdpWeights:
                         f"DWDP {self.name}: layer {layer_idx} block-FP8 weight_scale_inv "
                         "must be materialized on the target device (not meta)"
                     )
-            if w.is_meta:
-                slot_w = torch.nn.Parameter(
-                    store.param_view(u, idx), requires_grad=False
-                )
-                slot_w.__dict__.update(w.__dict__)
-                proj.weight = slot_w
-                w = slot_w
-            else:
-                w.data = store.param_view(u, idx)
+            w = _rebind_parameter(proj, "weight", store.param_view(u, idx))
             if kind == "col":
                 in_rank, _ = get_group_rank_size(proj.tp_group)
                 if isinstance(proj, MergedColumnParallelLinear):
@@ -398,7 +501,7 @@ class DwdpWeights:
 
                         return _load
 
-                    w.weight_loader = _make_merged()
+                    _override_weight_loader(w, _make_merged())
                 else:
                     rows = proj.output_size_per_partition
 
@@ -408,7 +511,7 @@ class DwdpWeights:
 
                         return _load
 
-                    w.weight_loader = _make_col()
+                    _override_weight_loader(w, _make_col())
             elif kind == "row":
                 out_rank, _ = get_group_rank_size(proj.tp_group)
                 out_cols = proj.input_size_per_partition
@@ -419,7 +522,7 @@ class DwdpWeights:
 
                     return _load
 
-                w.weight_loader = _make_row()
+                _override_weight_loader(w, _make_row())
             else:
 
                 def _make_rep(i=idx):
@@ -428,7 +531,7 @@ class DwdpWeights:
 
                     return _load
 
-                w.weight_loader = _make_rep()
+                _override_weight_loader(w, _make_rep())
 
     def build(self) -> None:
         if self._store is None:
@@ -442,9 +545,7 @@ class DwdpWeights:
                         f"DWDP {self.name}: layer {self.layers[u]} TP weight "
                         f"{tuple(w.shape)} {w.dtype} vs shard view {tuple(view.shape)}"
                     )
-                shard_w = torch.nn.Parameter(view, requires_grad=False)
-                shard_w.__dict__.update(w.__dict__)
-                proj.weight = shard_w
+                _rebind_parameter(proj, "weight", view)
         self._prefetch = SlotPrefetcher(
             self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
         )
@@ -490,6 +591,11 @@ class DwdpWeights:
         # With an odd layer count the wrap to the first layer lands in this layer's slot.
         if nxt % NUM_SLOTS != k % NUM_SLOTS:
             self._prefetch.issue(nxt)
+
+    def release_running(self) -> None:
+        if self._running is not None:
+            self._prefetch.release(self._running)
+            self._running = None
 
     def on_attn_end(self, layer_idx: int) -> None:
         # Attention-phase families finish reading weights right after attention;
@@ -624,6 +730,22 @@ class DenseDwdp:
     def get_family(self, name: str) -> Optional[DwdpWeights]:
         return self._families_by_name.get(name)
 
+    @contextlib.contextmanager
+    def defer_weights(self, enabled: bool = True):
+        """Construct DWDP-candidate modules on ``meta`` so full weights are not allocated before ``build()``."""
+        if enabled:
+            with torch.device("meta"):
+                yield
+        else:
+            yield
+
+    def materialize_non_weights(self, *modules: Optional[torch.nn.Module]) -> None:
+        """Materialize per-layer scales, biases, and buffers of deferred modules onto target device."""
+        device = self._family_kwargs["device"]
+        for mod in modules:
+            if mod is not None:
+                _materialize_meta_module(mod, device, include_weights=False)
+
     def build(self) -> None:
         self._built = True
         for w in self._families:
@@ -652,8 +774,12 @@ class DenseDwdp:
 
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.
     @eager_on_graph
-    def on_layer_start(self, layer_idx: int) -> None:
+    def on_layer_start(self, layer_idx: int, *, skip_attn: bool = False) -> None:
         for w in self._families:
+            if skip_attn and w._release_after_attn:
+                w.release_running()
+                w.drop_issued()
+                continue
             if w.needs_layer_hook(layer_idx):
                 if self.tp_only:
                     w.drop_issued()
@@ -662,12 +788,22 @@ class DenseDwdp:
     # Releases attention-phase slots and, when wait_issued applies, keeps gather
     # NVLink traffic off the MoE all-to-all.
     @eager_on_graph
-    def on_attn_end(self, layer_idx: int, num_tokens: Optional[int] = None) -> None:
+    def on_attn_end(
+        self,
+        layer_idx: int,
+        num_tokens: Optional[int] = None,
+        *,
+        skip_attn: bool = False,
+    ) -> None:
         for w in self._families:
+            if skip_attn and w._release_after_attn:
+                continue
             if w.needs_layer_hook(layer_idx):
                 w.on_attn_end(layer_idx)
         if num_tokens is None or self.waits_for_issued(num_tokens):
             for w in self._families:
+                if skip_attn and w._release_after_attn:
+                    continue
                 w.wait_issued()
 
     @eager_on_graph

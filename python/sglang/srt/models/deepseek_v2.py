@@ -1025,22 +1025,30 @@ class DeepseekV2MoE(nn.Module):
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
             )
-            self.shared_experts = DeepseekV2MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                reduce_results=False,
-                swiglu_limit=getattr(config, "swiglu_limit", None),
-                enable_silu_fp8_down_fusion=self._ml4_sm100_fast_paths,
-                prefix=add_prefix("shared_experts", prefix),
-                parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
-            )
-            if (
+            dwdp_shared = (
                 dense_dwdp is not None
                 and dense_dwdp.shared is not None
                 and _shared_expert_use_tp1
+                and dense_dwdp.shared.has_layer(layer_id)
+            )
+            with (
+                dense_dwdp.defer_weights(dwdp_shared)
+                if dense_dwdp is not None
+                else nullcontext()
             ):
+                self.shared_experts = DeepseekV2MLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    reduce_results=False,
+                    swiglu_limit=getattr(config, "swiglu_limit", None),
+                    enable_silu_fp8_down_fusion=self._ml4_sm100_fast_paths,
+                    prefix=add_prefix("shared_experts", prefix),
+                    parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
+                )
+            if dwdp_shared:
+                dense_dwdp.materialize_non_weights(self.shared_experts)
                 dense_dwdp.shared.register(
                     layer_id,
                     owner=self.shared_experts,
@@ -2513,6 +2521,11 @@ class DeepseekV2AttentionMLA(
             rope_scaling["rope_type"] = "deepseek_yarn"
 
         # For tensor parallel attention
+        dwdp_mla = (
+            dense_dwdp is not None
+            and dense_dwdp.mla is not None
+            and dense_dwdp.mla.has_layer(layer_id)
+        )
         if self.q_lora_rank is not None:
             self.fused_qkv_a_proj_with_mqa = ReplicatedLinear(
                 self.hidden_size,
@@ -2522,14 +2535,23 @@ class DeepseekV2AttentionMLA(
                 prefix=add_prefix("fused_qkv_a_proj_with_mqa", prefix),
             )
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = ColumnParallelLinear(
-                q_lora_rank,
-                self.num_heads * self.qk_head_dim,
-                bias=False,
-                quant_config=self._get_q_b_proj_quant_config(quant_config),
-                prefix=add_prefix("q_b_proj", prefix),
-                parallel_group="attn_tp",
-            )
+            par = get_parallel()
+            defer_q_b = dwdp_mla and not (par.dcp_enabled and par.dcp_replicate_q_proj)
+            with (
+                dense_dwdp.defer_weights(defer_q_b)
+                if dense_dwdp is not None
+                else nullcontext()
+            ):
+                self.q_b_proj = ColumnParallelLinear(
+                    q_lora_rank,
+                    self.num_heads * self.qk_head_dim,
+                    bias=False,
+                    quant_config=self._get_q_b_proj_quant_config(quant_config),
+                    prefix=add_prefix("q_b_proj", prefix),
+                    parallel_group="attn_tp",
+                )
+            if defer_q_b:
+                dense_dwdp.materialize_non_weights(self.q_b_proj)
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -2604,15 +2626,22 @@ class DeepseekV2AttentionMLA(
             parallel_group="attn_tp",
         )
         # O projection.
-        self.o_proj = RowParallelLinear(
-            self.num_heads * self.v_head_dim,
-            self.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            reduce_results=reduce_results,
-            prefix=add_prefix("o_proj", prefix),
-            parallel_group="attn_tp",
-        )
+        with (
+            dense_dwdp.defer_weights(dwdp_mla)
+            if dense_dwdp is not None
+            else nullcontext()
+        ):
+            self.o_proj = RowParallelLinear(
+                self.num_heads * self.v_head_dim,
+                self.hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                reduce_results=reduce_results,
+                prefix=add_prefix("o_proj", prefix),
+                parallel_group="attn_tp",
+            )
+        if dwdp_mla:
+            dense_dwdp.materialize_non_weights(self.o_proj)
         if self.q_lora_rank is not None:
             configure_cp_decode_attn_tp(
                 self.o_proj, defer_all_reduce=self.defer_cp_decode_attn_tp
@@ -3171,22 +3200,33 @@ class DeepseekV2DecoderLayer(nn.Module):
             )
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
-            self.mlp = DeepseekV2MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=add_prefix("mlp", prefix),
-                parallel_group=mlp_parallel_group,
-                swiglu_limit=getattr(config, "swiglu_limit", None),
-                reduce_results=False,
-                allow_fused_down=False,
-                enable_silu_fp8_down_fusion=self.enable_silu_fp8_down_fusion,
-            )
             dense_mlp_family = (
                 dense_dwdp.get_family("dense_mlp") if dense_dwdp is not None else None
             )
-            if dense_mlp_family is not None and mlp_parallel_group == "replicated":
+            dwdp_dense_mlp = (
+                dense_mlp_family is not None
+                and mlp_parallel_group == "replicated"
+                and dense_mlp_family.has_layer(layer_id)
+            )
+            with (
+                dense_dwdp.defer_weights(dwdp_dense_mlp)
+                if dense_dwdp is not None
+                else nullcontext()
+            ):
+                self.mlp = DeepseekV2MLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    prefix=add_prefix("mlp", prefix),
+                    parallel_group=mlp_parallel_group,
+                    swiglu_limit=getattr(config, "swiglu_limit", None),
+                    reduce_results=False,
+                    allow_fused_down=False,
+                    enable_silu_fp8_down_fusion=self.enable_silu_fp8_down_fusion,
+                )
+            if dwdp_dense_mlp:
+                dense_dwdp.materialize_non_weights(self.mlp)
                 dense_mlp_family.register(
                     layer_id,
                     owner=self.mlp,
@@ -3352,8 +3392,17 @@ class DeepseekV2DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
         dwdp = getattr(self, "_dense_dwdp", None)
+        skip_attn_dwdp = (
+            dwdp is not None
+            and not get_attn_tp_context().input_scattered
+            and positions.shape[0] == 0
+            and (
+                not isinstance(hidden_states_orig, torch.Tensor)
+                or hidden_states_orig.shape[0] == 0
+            )
+        )
         if dwdp is not None:
-            dwdp.on_layer_start(self.layer_id)
+            dwdp.on_layer_start(self.layer_id, skip_attn=skip_attn_dwdp)
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -3389,7 +3438,11 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if dwdp is not None:
-            dwdp.on_attn_end(self.layer_id, num_tokens=positions.shape[0])
+            dwdp.on_attn_end(
+                self.layer_id,
+                num_tokens=positions.shape[0],
+                skip_attn=skip_attn_dwdp,
+            )
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):

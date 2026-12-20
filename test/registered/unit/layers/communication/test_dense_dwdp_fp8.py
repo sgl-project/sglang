@@ -1,3 +1,4 @@
+import functools
 import types
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,14 @@ from sglang.srt.layers.communication.dense_dwdp.manager import (
 )
 from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
+from sglang.srt.layers.parameter import (
+    BlockQuantScaleParameter,
+    ModelWeightParameter,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_utils import (
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -38,6 +46,7 @@ class _FakeFp8Method(Fp8LinearMethod):
         convert_mxfp8_to_block: bool = False,
         use_marlin: bool = False,
         use_npu_block_fp8: bool = False,
+        w8a8_block_fp8_linear=deepgemm_w8a8_block_fp8_linear_with_fallback,
     ):
         self.block_quant = block_quant
         self.weight_block_size = list(weight_block_size) if weight_block_size else None
@@ -46,6 +55,7 @@ class _FakeFp8Method(Fp8LinearMethod):
         self.convert_mxfp8_to_block = convert_mxfp8_to_block
         self.use_marlin = use_marlin
         self.use_npu_block_fp8 = use_npu_block_fp8
+        self.w8a8_block_fp8_linear = w8a8_block_fp8_linear
 
 
 class _FakeUnquantMethod(UnquantizedLinearMethod):
@@ -188,7 +198,8 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 self.assertIsNone(_block_fp8_block_size(bad_proj), msg=str(bad_kwargs))
                 self.assertIsNone(weights._proj_blocks(bad_proj, "col"))
 
-        # Must skip when SM100 DeepGEMM would requantize non-UE8M0 scales in place.
+        # Must skip when SM100 DeepGEMM would requantize non-UE8M0 scales in place,
+        # but allow sharding when the active runner is Triton (not DeepGEMM).
         with (
             patch(
                 "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
@@ -199,15 +210,33 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 return_value=True,
             ),
         ):
-            fp8_non_ue8m0 = _FakeLinear(
+            fp8_non_ue8m0_deepgemm = _FakeLinear(
                 1024,
                 512,
                 dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
+                quant_method=_FakeFp8Method(
+                    w8a8_block_fp8_linear=functools.partial(
+                        deepgemm_w8a8_block_fp8_linear_with_fallback
+                    )
+                ),
                 with_scale=True,
                 scale_ue8m0=False,
             )
-            self.assertIsNone(_block_fp8_block_size(fp8_non_ue8m0))
+            self.assertIsNone(_block_fp8_block_size(fp8_non_ue8m0_deepgemm))
+
+            # --fp8-gemm-backend triton keeps weights in checkpoint layout even on B200.
+            def _fake_triton_linear(*args, **kwargs):
+                return None
+
+            fp8_non_ue8m0_triton = _FakeLinear(
+                1024,
+                512,
+                dtype=torch.float8_e4m3fn,
+                quant_method=_FakeFp8Method(w8a8_block_fp8_linear=_fake_triton_linear),
+                with_scale=True,
+                scale_ue8m0=False,
+            )
+            self.assertEqual(_block_fp8_block_size(fp8_non_ue8m0_triton), (128, 128))
 
             # Already-UE8M0 scales need no in-place weight mutation -> eligible.
             fp8_ue8m0 = _FakeLinear(
@@ -524,6 +553,314 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertFalse(DenseDwdp.saves_memory(4, 2))
         self.assertTrue(DenseDwdp.saves_memory(5, 2))
         self.assertTrue(DenseDwdp.saves_memory(61, 8))
+
+    def test_bind_entries_overrides_readonly_model_weight_parameter_loader(self):
+        def _orig_loader(param, loaded_weight):
+            raise AssertionError("original loader should have been overridden")
+
+        def _make_model_weight_proj(rows, cols, *, merged=False, meta=False):
+            dev = "meta" if meta else "cpu"
+            cls = _FakeMergedColLinear if merged else _FakeLinear
+            args = ([rows // 2, rows // 2], cols) if merged else (rows, cols)
+            proj = cls(
+                *args,
+                dtype=torch.float8_e4m3fn,
+                quant_method=_FakeFp8Method(),
+                with_scale=True,
+            )
+            proj.weight = ModelWeightParameter(
+                data=torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=dev),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=_orig_loader,
+            )
+            proj.weight_scale_inv = BlockQuantScaleParameter(
+                data=torch.ones((rows // 128, cols // 128), dtype=torch.float32),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=_orig_loader,
+            )
+            proj.weight_scale_inv.format_ue8m0 = False
+            return proj
+
+        for use_meta in (False, True):
+            with (
+                self.subTest(use_meta=use_meta),
+                patch(
+                    "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
+                    return_value=(0, 1),
+                ),
+            ):
+                weights = DwdpWeights(
+                    "MLA",
+                    [0],
+                    group=None,
+                    group_rank=0,
+                    group_size=4,
+                    device=torch.device("cpu"),
+                    dummy_load=False,
+                )
+                merged_col = _make_model_weight_proj(
+                    1024, 512, merged=True, meta=use_meta
+                )
+                col_proj = _make_model_weight_proj(512, 512, meta=use_meta)
+                row_proj = _make_model_weight_proj(512, 512, meta=use_meta)
+                rep_proj = _make_model_weight_proj(512, 512, meta=use_meta)
+                owner = nn.Module()
+                weights.register(
+                    0,
+                    owner=owner,
+                    projs=[
+                        ("gate_up", "col", merged_col),
+                        ("q_b", "col", col_proj),
+                        ("o_proj", "row", row_proj),
+                        ("wq_b", "replicated", rep_proj),
+                    ],
+                )
+                weights.commit_registered()
+
+                # Prepare CPU shard storage and verify overridden loaders actually populate it.
+                store = weights._store
+                store.group_rank = 0
+                store._unit_offset = [0]
+                store.shard = torch.zeros(
+                    store.layouts[0].shard_numel, dtype=torch.float8_e4m3fn
+                )
+
+                for proj in (merged_col, col_proj, row_proj, rep_proj):
+                    self.assertIsInstance(proj.weight, ModelWeightParameter)
+                    self.assertFalse(proj.weight.is_meta)
+                    self.assertIsNot(proj.weight.weight_loader, _orig_loader)
+
+                w_half = torch.ones((512, 512), dtype=torch.float8_e4m3fn)
+                merged_col.weight.weight_loader(merged_col.weight, w_half, 0)
+                merged_col.weight.weight_loader(merged_col.weight, w_half, 1)
+                col_proj.weight.weight_loader(col_proj.weight, w_half)
+                row_proj.weight.weight_loader(row_proj.weight, w_half)
+                rep_proj.weight.weight_loader(rep_proj.weight, w_half)
+                store.check_loaded()
+
+    def test_defer_weights_keeps_scales_materialized_and_materializes_skipped_fallbacks(
+        self,
+    ):
+        fake_tp = types.SimpleNamespace(
+            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
+        )
+        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
+
+        with (
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
+                return_value=fake_par,
+            ),
+            patch("torch.distributed.new_group", return_value="fake_group"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
+                return_value=torch.device("cpu"),
+            ),
+            patch(
+                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+                return_value=False,
+            ),
+        ):
+            dwdp = DenseDwdp(
+                group_size=4,
+                mla_layers=[0],
+                shared_expert_layers=[0, 1],
+                dummy_load=True,
+            )
+
+            def _dummy_loader(p, w):
+                pass
+
+            # Construct eligible + ineligible projections on meta (0 weight allocation).
+            with dwdp.defer_weights(True):
+                good_proj = _FakeLinear(
+                    512,
+                    512,
+                    dtype=torch.float8_e4m3fn,
+                    quant_method=_FakeFp8Method(),
+                )
+                good_proj.weight = ModelWeightParameter(
+                    data=torch.empty(
+                        (512, 512), dtype=torch.float8_e4m3fn, device="meta"
+                    ),
+                    input_dim=1,
+                    output_dim=0,
+                    weight_loader=_dummy_loader,
+                )
+                good_proj.weight_scale_inv = BlockQuantScaleParameter(
+                    data=torch.empty((4, 4), dtype=torch.float32, device="meta"),
+                    input_dim=1,
+                    output_dim=0,
+                    weight_loader=_dummy_loader,
+                )
+                good_proj.weight_scale_inv.format_ue8m0 = False
+
+                # Misaligned (384 not divisible by 4 * 128) -> will be skipped at commit time.
+                skipped_proj = _FakeLinear(
+                    384,
+                    384,
+                    dtype=torch.float8_e4m3fn,
+                    quant_method=_FakeFp8Method(),
+                )
+                skipped_proj.weight = ModelWeightParameter(
+                    data=torch.empty(
+                        (384, 384), dtype=torch.float8_e4m3fn, device="meta"
+                    ),
+                    input_dim=1,
+                    output_dim=0,
+                    weight_loader=_dummy_loader,
+                )
+                skipped_proj.weight_scale_inv = BlockQuantScaleParameter(
+                    data=torch.empty((3, 3), dtype=torch.float32, device="meta"),
+                    input_dim=1,
+                    output_dim=0,
+                    weight_loader=_dummy_loader,
+                )
+                skipped_proj.weight_scale_inv.format_ue8m0 = False
+
+                # Family missing layer 1 -> entire shared family will be skipped.
+                incomplete_proj = _FakeLinear(
+                    512,
+                    512,
+                    dtype=torch.float8_e4m3fn,
+                    quant_method=_FakeFp8Method(),
+                )
+                incomplete_proj.weight = ModelWeightParameter(
+                    data=torch.empty(
+                        (512, 512), dtype=torch.float8_e4m3fn, device="meta"
+                    ),
+                    input_dim=1,
+                    output_dim=0,
+                    weight_loader=_dummy_loader,
+                )
+
+            dwdp.materialize_non_weights(good_proj, skipped_proj, incomplete_proj)
+            # Weights stay deferred on meta; scales are materialized with finfo.min sentinel.
+            self.assertTrue(good_proj.weight.is_meta)
+            self.assertTrue(skipped_proj.weight.is_meta)
+            self.assertFalse(good_proj.weight_scale_inv.is_meta)
+            self.assertIsInstance(good_proj.weight_scale_inv, BlockQuantScaleParameter)
+            self.assertEqual(
+                float(good_proj.weight_scale_inv[0, 0]), torch.finfo(torch.float32).min
+            )
+            self.assertFalse(skipped_proj.weight_scale_inv.is_meta)
+
+            dwdp.mla.register(
+                0,
+                owner=nn.Module(),
+                projs=[
+                    ("good", "replicated", good_proj),
+                    ("bad", "replicated", skipped_proj),
+                ],
+            )
+            dwdp.shared.register(
+                0,
+                owner=nn.Module(),
+                projs=[("incomplete", "replicated", incomplete_proj)],
+            )
+            dwdp.mla.commit_registered()
+            dwdp.shared.commit_registered()
+
+            self.assertTrue(dwdp.mla.is_bound)
+            self.assertFalse(dwdp.shared.is_bound)
+            self.assertFalse(good_proj.weight.is_meta)
+            self.assertTrue(getattr(good_proj, "_dwdp_managed_weight", False))
+            # Both individually skipped and family-skipped projections are materialized.
+            self.assertFalse(skipped_proj.weight.is_meta)
+            self.assertIsInstance(skipped_proj.weight, ModelWeightParameter)
+            self.assertFalse(getattr(skipped_proj, "_dwdp_managed_weight", False))
+            self.assertFalse(incomplete_proj.weight.is_meta)
+            self.assertIsInstance(incomplete_proj.weight, ModelWeightParameter)
+
+    def test_idle_dp_rank_skips_mla_gather_and_wait_while_preserving_ffn_sync(self):
+        fake_tp = types.SimpleNamespace(
+            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
+        )
+        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
+
+        class _RecordingPrefetch:
+            def __init__(self):
+                self.waits = []
+                self.issues = []
+                self.releases = []
+                self.wait_issued_calls = 0
+                self.drop_issued_calls = 0
+
+            def wait(self, unit: int) -> None:
+                self.waits.append(unit)
+
+            def issue(self, unit: int) -> None:
+                self.issues.append(unit)
+
+            def release(self, unit: int) -> None:
+                self.releases.append(unit)
+
+            def wait_issued(self) -> None:
+                self.wait_issued_calls += 1
+
+            def drop_issued(self) -> None:
+                self.drop_issued_calls += 1
+
+        with (
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
+                return_value=fake_par,
+            ),
+            patch("torch.distributed.new_group", return_value="fake_group"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
+                return_value=torch.device("cpu"),
+            ),
+        ):
+            dwdp = DenseDwdp(
+                group_size=4,
+                mla_layers=[0, 1],
+                shared_expert_layers=[0, 1],
+                dummy_load=True,
+            )
+
+        mla_pf = _RecordingPrefetch()
+        shared_pf = _RecordingPrefetch()
+        dwdp.mla._prefetch = mla_pf
+        dwdp.shared._prefetch = shared_pf
+
+        # Idle DP forward (0 local tokens): skip MLA gather/wait across all layers,
+        # while shared experts still gather and synchronize before FFN/MoE.
+        for layer_idx in (0, 1):
+            dwdp.on_layer_start(layer_idx, skip_attn=True)
+            dwdp.on_attn_end(layer_idx, num_tokens=0, skip_attn=True)
+
+        self.assertEqual(mla_pf.waits, [])
+        self.assertEqual(mla_pf.issues, [])
+        self.assertEqual(mla_pf.wait_issued_calls, 0)
+        self.assertEqual(shared_pf.waits, [0, 1])
+        self.assertEqual(shared_pf.issues, [1, 0])
+        self.assertEqual(shared_pf.wait_issued_calls, 2)
+
+        # Next active forward: MLA seamlessly resumes gathering from layer 0.
+        dwdp.on_layer_start(0, skip_attn=False)
+        dwdp.on_attn_end(0, num_tokens=4, skip_attn=False)
+        self.assertEqual(mla_pf.waits, [0])
+        self.assertEqual(mla_pf.issues, [1])
+        self.assertEqual(mla_pf.releases, [0])
+        self.assertEqual(mla_pf.wait_issued_calls, 1)
+        self.assertEqual(shared_pf.wait_issued_calls, 3)
 
 
 if __name__ == "__main__":
