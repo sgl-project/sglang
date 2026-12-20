@@ -780,44 +780,6 @@ class MultimodalInputs:
             item.keep_device_embedding = False
             item.clear_embedding_pool_lease()
 
-    def detach_shm_features(self, *, max_token_pos: Optional[int] = None) -> None:
-        """Copy SHM mmap-backed CPU features to heap memory so their FDs release.
-
-        When ``max_token_pos`` is given (chunked prefill), skip items whose
-        placeholder span extends past the current chunk so unencoded future
-        chunks preserve cold SHM staged-H2D tracking.
-        """
-
-        def _is_shm_mmap_backed(tensor: torch.Tensor) -> bool:
-            cur = tensor
-            while cur is not None:
-                if getattr(cur, "_shm_mmap_backed", False):
-                    return True
-                cur = getattr(cur, "_base", None)
-            return False
-
-        for item in self.mm_items:
-            if (
-                max_token_pos is not None
-                and item.offsets
-                and item.offsets[-1][1] >= max_token_pos
-            ):
-                continue
-            feat = item.feature
-            if isinstance(feat, torch.Tensor) and _is_shm_mmap_backed(feat):
-                item.feature = feat.clone()
-            elif isinstance(feat, list) and any(
-                isinstance(t, torch.Tensor) and _is_shm_mmap_backed(t) for t in feat
-            ):
-                item.feature = [
-                    (
-                        t.clone()
-                        if isinstance(t, torch.Tensor) and _is_shm_mmap_backed(t)
-                        else t
-                    )
-                    for t in feat
-                ]
-
     @staticmethod
     def from_processor_output(
         obj: MultimodalProcessorOutput, *, requires_mm_token_modalities: bool = False

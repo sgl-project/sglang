@@ -3820,10 +3820,8 @@ class Scheduler(
             if isinstance(req.finished_reason, FINISH_ABORT):
                 req.release_mm_inputs_on_abort()
             else:
-                # The session outlives the request; its EmbeddingPool slots and
-                # SHM mmap FDs must not.
+                # The session outlives the request; its EmbeddingPool slot must not.
                 mm_inputs.offload_embedding_pool_views()
-                mm_inputs.detach_shm_features()
             return
         # For non-session requests, clear features and mm_inputs
         mm_inputs.release_features()
@@ -3858,7 +3856,15 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
-        batch_ingress = self._can_batch_linker_ingress_request(recv_req)
+        if mm_input_error is None and isinstance(
+            recv_req.mm_inputs, MMInputsProcessError
+        ):
+            mm_input_error = recv_req.mm_inputs.message
+
+        batch_ingress = (
+            mm_input_error is None
+            and self._can_batch_linker_ingress_request(recv_req)
+        )
         if not batch_ingress:
             self._flush_linker_ingress_batch()
         # Route: normal request / session request / session-not-found

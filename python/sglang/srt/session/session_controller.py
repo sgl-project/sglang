@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
+    MMInputsProcessError,
     OpenSessionReqInput,
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
@@ -86,7 +87,7 @@ class Session:
         ):
             return
         req.input_ids = req.input_ids[1:]
-        if req.mm_inputs:
+        if req.mm_inputs and not isinstance(req.mm_inputs, MMInputsProcessError):
             padded = req.mm_inputs.padded_input_ids
             if padded is not None:
                 # A pre-padded turn is another representation of the same tokens.

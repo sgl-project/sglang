@@ -329,7 +329,13 @@ class SchedulerRequestReceiver:
         if not tokenized_reqs:
             return
         shm = has_shm_features(tokenized_reqs)
-        if not shm and self.mm_input_validator is None:
+        if not shm and (
+            self.mm_input_validator is None
+            or not any(
+                isinstance(req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs))
+                for req in tokenized_reqs
+            )
+        ):
             return
 
         # Validation reads broadcast metadata, so every rank reaches the same

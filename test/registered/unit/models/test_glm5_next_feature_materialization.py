@@ -178,42 +178,10 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
                 model.get_image_feature(
                     [_item(bad_a, [1, 2, 2]), _item(good_b, [1, 1, 2])]
                 )
-
-    def test_detach_shm_features_clones_mmap_views_only(self):
-        from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-        from sglang.srt.multimodal.modality import Modality
-
-        base = torch.randn(6, 4)
-        base._shm_mmap_backed = True
-        view_done = base.reshape(3, 8)[:2]
-        view_future = base.reshape(3, 8)[2:3]
-        plain = torch.randn(2, 8)
-        item_done = MultimodalDataItem(
-            feature=view_done, modality=Modality.IMAGE, offsets=[(0, 3)]
-        )
-        item_future = MultimodalDataItem(
-            feature=view_future, modality=Modality.IMAGE, offsets=[(10, 15)]
-        )
-        item_plain = MultimodalDataItem(feature=plain, modality=Modality.IMAGE)
-        mm_inputs = MultimodalInputs(mm_items=[item_done, item_future, item_plain])
-
-        # Chunk 1 ending at token 8 detaches completed items but keeps future chunks.
-        mm_inputs.detach_shm_features(max_token_pos=8)
-
-        self.assertIsNot(item_done.feature, view_done)
-        self.assertNotEqual(item_done.feature.data_ptr(), view_done.data_ptr())
-        self.assertIsNone(item_done.feature._base)
-        self.assertFalse(getattr(item_done.feature, "_shm_mmap_backed", False))
-        self.assertTrue(torch.equal(item_done.feature, view_done))
-        self.assertIs(item_future.feature, view_future)
-        self.assertIs(item_plain.feature, plain)
-        self.assertEqual(item_plain.feature.data_ptr(), plain.data_ptr())
-
-        # Final chunk / turn completion detaches remaining future items.
-        mm_inputs.detach_shm_features(max_token_pos=16)
-        self.assertIsNot(item_future.feature, view_future)
-        self.assertIsNone(item_future.feature._base)
-        self.assertTrue(torch.equal(item_future.feature, view_future))
+            with self.assertRaisesRegex(ValueError, "expected integer torch.Tensor"):
+                model.get_image_feature([_item(good_a, [1.5, 2.0, 2.0])])
+            with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
+                model.get_image_feature([_item(good_a, [-1, -2, 2])])
 
     def test_mm_input_validator_rejects_mismatched_rows_before_forward(self):
         from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
@@ -297,9 +265,258 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
                 ),
                 "Non-positive dimension",
             ),
+            (
+                "float_grid",
+                MultimodalDataItem(
+                    feature=torch.randn(4, 6),
+                    modality=Modality.IMAGE,
+                    model_specific_data={
+                        "image_grid_thw": torch.tensor([[1.5, 2.0, 2.0]])
+                    },
+                ),
+                "expected integer torch.Tensor",
+            ),
+            (
+                "bool_grid",
+                MultimodalDataItem(
+                    feature=torch.randn(1, 6),
+                    modality=Modality.IMAGE,
+                    model_specific_data={
+                        "image_grid_thw": torch.tensor([[True, True, True]])
+                    },
+                ),
+                "expected integer torch.Tensor",
+            ),
+            (
+                "complex_grid",
+                MultimodalDataItem(
+                    feature=torch.randn(4, 6),
+                    modality=Modality.IMAGE,
+                    model_specific_data={
+                        "image_grid_thw": torch.tensor(
+                            [[1 + 0j, 2 + 0j, 2 + 0j]], dtype=torch.complex64
+                        )
+                    },
+                ),
+                "expected integer torch.Tensor",
+            ),
+            (
+                "negative_dim_grid",
+                MultimodalDataItem(
+                    feature=torch.randn(4, 6),
+                    modality=Modality.IMAGE,
+                    model_specific_data={"image_grid_thw": torch.tensor([[-1, -2, 2]])},
+                ),
+                "Non-positive dimension",
+            ),
         ):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, pattern):
                 validator(MultimodalInputs(mm_items=[item]))
+
+    def test_non_dp_paths_skip_unit_span_metadata(self):
+        visual = _RecordingVisual()
+        model = self._model(visual, use_data_parallel=False)
+        img = torch.randn(4, 6)
+        vid_single = torch.randn(4, 6)
+        vid_multi = torch.randn(8, 6)
+        grid_single = torch.tensor([[1, 2, 2]])
+
+        with patch.object(
+            Glm5NextForConditionalGeneration,
+            "_build_item_unit_spans",
+            side_effect=AssertionError("non-DP path must not build unit spans"),
+        ):
+            model.get_image_feature([_item(img, [1, 2, 2])])
+            self.assertEqual(visual.grid_thw.tolist(), [[1, 2, 2]])
+
+            single_vid_item = SimpleNamespace(
+                feature=vid_single, video_grid_thw=grid_single
+            )
+            model.get_video_feature([single_vid_item])
+            self.assertIs(visual.grid_thw, grid_single)
+
+            model.get_video_feature([_item(vid_multi, [2, 2, 2], video=True)])
+            self.assertEqual(visual.grid_thw.tolist(), [[1, 2, 2], [1, 2, 2]])
+
+            with self.assertRaisesRegex(ValueError, "does not match image_grid_thw"):
+                model.get_image_feature([_item(torch.randn(5, 6), [1, 2, 2])])
+            with self.assertRaisesRegex(ValueError, "expected integer torch.Tensor"):
+                model.get_image_feature([_item(img, [1.5, 2.0, 2.0])])
+            with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
+                model.get_image_feature([_item(img, [-1, -2, 2])])
+
+    @staticmethod
+    def _receiver(mm_input_validator):
+        from sglang.srt.managers.scheduler_components.request_receiver import (
+            SchedulerRequestReceiver,
+        )
+
+        return SchedulerRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            model_config=SimpleNamespace(is_multimodal=True),
+            max_recv_per_poll=-1,
+            request_retirer=None,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+            mm_input_validator=mm_input_validator,
+        )
+
+    def test_finalize_shm_features_returns_early_for_text_only_batch(self):
+        from array import array
+
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        called = []
+        receiver = self._receiver(lambda mm: called.append(mm))
+        text_req = TokenizedGenerateReqInput(
+            rid="text-only",
+            input_text="hello",
+            input_ids=array("q", [1, 2, 3]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=4),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_port=1,
+        )
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.request_receiver.torch.zeros",
+            side_effect=AssertionError("text-only batch must return early"),
+        ):
+            receiver._finalize_shm_features([text_req])
+
+        self.assertEqual(called, [])
+        self.assertIsNone(text_req.mm_inputs)
+
+    def test_session_append_with_bos_rejects_mm_input_process_error(self):
+        from array import array
+        from http import HTTPStatus
+
+        from sglang.srt.managers.io_struct import (
+            MMInputsProcessError,
+            SessionParams,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.managers.req import FINISH_ABORT, Req
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalProcessorOutput,
+        )
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.session.session_controller import Session
+        from sglang.test.test_utils import enter_scope, published_topology
+
+        enter_scope(self, published_topology())
+        hf_cfg = SimpleNamespace(
+            vision_config=SimpleNamespace(
+                in_channels=3, temporal_patch_size=2, patch_size=1
+            )
+        )
+        receiver = self._receiver(
+            Glm5NextForConditionalGeneration.build_mm_input_validator(hf_cfg)
+        )
+
+        bad_item = MultimodalDataItem(
+            feature=torch.randn(4, 8),
+            modality=Modality.IMAGE,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+        )
+        recv_req = TokenizedGenerateReqInput(
+            rid="turn-2",
+            input_text="append",
+            input_ids=array("q", [1, 7, 8]),
+            input_embeds=None,
+            mm_inputs=MultimodalProcessorOutput(mm_items=[bad_item]),
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=4),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=SessionParams(id="sess-1", rid="turn-1"),
+            bootstrap_port=1,
+        )
+        with patch(
+            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+        ):
+            receiver._finalize_shm_features([recv_req])
+        self.assertIsInstance(recv_req.mm_inputs, MMInputsProcessError)
+
+        # Direct _strip_bos_token also ignores MMInputsProcessError without raising.
+        direct_req = TokenizedGenerateReqInput(
+            rid="direct",
+            input_text="append",
+            input_ids=array("q", [1, 7, 8]),
+            input_embeds=None,
+            mm_inputs=recv_req.mm_inputs,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=4),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_port=1,
+        )
+        Session._strip_bos_token(direct_req, SimpleNamespace(bos_token_id=1))
+        self.assertEqual(list(direct_req.input_ids), [7, 8])
+
+        session = Session(capacity_of_str_len=0, session_id="sess-1")
+        prev_req = Req(
+            rid="turn-1",
+            origin_input_text="hi",
+            origin_input_ids=array("q", [1, 2, 3]),
+            sampling_params=SamplingParams(max_new_tokens=4),
+            vocab_size=128,
+        )
+        prev_req.finished_reason = SimpleNamespace()
+        session.turns["turn-1"] = prev_req
+
+        queued = []
+        flushed = []
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.session_controller = {"sess-1": session}
+        scheduler.enable_session_radix_cache = False
+        scheduler.model_config = SimpleNamespace(
+            hf_eos_token_id=None, vocab_size=128, token_id_vocab_size=128
+        )
+        scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        scheduler.kv_events_publisher = SimpleNamespace(
+            enable_kv_cache_events=False, storage_publishes_kv_events=False
+        )
+        scheduler.tokenizer = SimpleNamespace(bos_token_id=1)
+        scheduler.dllm_config = None
+        scheduler._linker_ingress_pending = [object()]
+        scheduler._flush_linker_ingress_batch = lambda: flushed.append(True)
+        scheduler._maybe_namespace_elastic_radix_cache = lambda req: None
+        scheduler.init_req_max_new_tokens = lambda req: None
+        scheduler._add_request_to_queue = queued.append
+
+        with get_parallel().override(tp_rank=0):
+            scheduler.handle_generate_request(recv_req)
+
+        (req,) = queued
+        self.assertIsInstance(req.to_finish, FINISH_ABORT)
+        self.assertEqual(req.to_finish.status_code, HTTPStatus.INTERNAL_SERVER_ERROR)
+        self.assertEqual(req.to_finish.err_type, "InternalServerError")
+        self.assertIn("Failed to prepare multimodal features", req.to_finish.message)
+        # Preserve MMInputsProcessError on recv_req for PP relay and flush linker batch.
+        self.assertIsInstance(recv_req.mm_inputs, MMInputsProcessError)
+        self.assertEqual(flushed, [True])
 
 
 if __name__ == "__main__":

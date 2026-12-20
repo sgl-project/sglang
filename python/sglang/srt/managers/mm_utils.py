@@ -885,15 +885,6 @@ def prepare_mm_inputs(
             # critical GPU memory.
             if mm_inputs_list and input_embeds.is_cuda:
                 offload_mm_features_to_host(mm_inputs_list, input_embeds.device)
-                if (
-                    multimodal_model is not None
-                    and multimodal_model.__class__.__name__
-                    == "Glm5NextForConditionalGeneration"
-                ):
-                    for mm_input, pref, seq in zip(
-                        mm_inputs_list, extend_prefix_lens, extend_seq_lens
-                    ):
-                        mm_input.detach_shm_features(max_token_pos=pref + seq)
             forward_batch.mm_inputs = None
             forward_batch.mm_input_embeds = (
                 input_embeds.clone()
@@ -1541,10 +1532,9 @@ class ShmPointerMMData:
                 nbytes = self.tensor.numel() * self.tensor.element_size()
                 owned = mmap.mmap(self._shm_handle._fd, nbytes, access=mmap.ACCESS_COPY)
                 try:
-                    raw = torch.frombuffer(owned, dtype=self.dtype)
-                    raw._shm_mmap_backed = True
-                    tensor = raw.reshape(self.shape)
-                    tensor._shm_mmap_backed = True
+                    tensor = torch.frombuffer(owned, dtype=self.dtype).reshape(
+                        self.shape
+                    )
                 except BaseException:
                     owned.close()
                     raise

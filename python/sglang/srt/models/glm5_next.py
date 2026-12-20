@@ -2070,9 +2070,14 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     continue
                 shape = _feature_shape(item.feature)
                 grid = getattr(item, grid_attr, None)
-                if not isinstance(grid, torch.Tensor):
+                if (
+                    not isinstance(grid, torch.Tensor)
+                    or grid.is_floating_point()
+                    or grid.is_complex()
+                    or grid.dtype == torch.bool
+                ):
                     raise ValueError(
-                        f"Malformed GLM-5-Next {grid_attr}: expected torch.Tensor"
+                        f"Malformed GLM-5-Next {grid_attr}: expected integer torch.Tensor"
                     )
                 if (
                     len(shape) != 2
@@ -2094,13 +2099,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     )
                 expected_rows = 0
                 for t, h, w in grid.tolist():
-                    t_int, h_int, w_int = int(t), int(h), int(w)
-                    if t_int <= 0 or h_int <= 0 or w_int <= 0:
+                    if t <= 0 or h <= 0 or w <= 0:
                         raise ValueError(
-                            f"Non-positive dimension in {grid_attr}: "
-                            f"{(t_int, h_int, w_int)}"
+                            f"Non-positive dimension in {grid_attr}: {(t, h, w)}"
                         )
-                    expected_rows += t_int * h_int * w_int
+                    expected_rows += t * h * w
                 if shape[0] != expected_rows:
                     raise ValueError(
                         f"Multimodal feature row count ({shape[0]}) does not "
@@ -2129,6 +2132,37 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
 
     @staticmethod
+    def _validate_item_grid_and_feature(
+        item: MultimodalDataItem,
+        grid_attr: str,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        feature = item.feature
+        grid = getattr(item, grid_attr)
+        if not isinstance(feature, torch.Tensor):
+            raise ValueError(
+                f"Malformed GLM-5-Next multimodal feature type: {type(feature).__name__}"
+            )
+        if (
+            not isinstance(grid, torch.Tensor)
+            or grid.is_floating_point()
+            or grid.is_complex()
+            or grid.dtype == torch.bool
+        ):
+            raise ValueError(
+                f"Malformed GLM-5-Next {grid_attr}: expected integer torch.Tensor"
+            )
+        assert feature.dim() == 2, feature.dim()
+        assert grid.dim() == 2, grid.dim()
+        if grid.shape[0] == 0 or grid.shape[1] != 3:
+            raise ValueError(
+                f"Malformed GLM-5-Next {grid_attr}/feature shapes: "
+                f"feature={tuple(feature.shape)}, {grid_attr}={tuple(grid.shape)}"
+            )
+        if not bool((grid > 0).all().item()):
+            raise ValueError(f"Non-positive dimension in {grid_attr}")
+        return feature, grid
+
+    @staticmethod
     def _build_item_unit_spans(
         items: List[MultimodalDataItem],
         grid_attr: str,
@@ -2140,25 +2174,25 @@ class Glm5NextForConditionalGeneration(nn.Module):
         unit_spans: List[Tuple[int, int, int]] = []
         grid_thw_list: List[List[int]] = []
         for item_idx, item in enumerate(items):
-            feature = item.feature
-            grid = getattr(item, grid_attr)
-            assert feature.dim() == 2, feature.dim()
-            assert grid.dim() == 2, grid.dim()
+            feature, grid = (
+                Glm5NextForConditionalGeneration._validate_item_grid_and_feature(
+                    item, grid_attr
+                )
+            )
             features.append(feature)
             local_pos = 0
             for t, h, w in grid.tolist():
-                t_int, h_int, w_int = int(t), int(h), int(w)
                 if flatten_temporal:
-                    frame_patches = h_int * w_int
-                    for _ in range(t_int):
+                    frame_patches = h * w
+                    for _ in range(t):
                         next_pos = local_pos + frame_patches
                         unit_spans.append((item_idx, local_pos, next_pos))
-                        grid_thw_list.append([1, h_int, w_int])
+                        grid_thw_list.append([1, h, w])
                         local_pos = next_pos
                 else:
-                    next_pos = local_pos + t_int * h_int * w_int
+                    next_pos = local_pos + t * h * w
                     unit_spans.append((item_idx, local_pos, next_pos))
-                    grid_thw_list.append([t_int, h_int, w_int])
+                    grid_thw_list.append([t, h, w])
                     local_pos = next_pos
             if feature.shape[0] != local_pos:
                 raise ValueError(
@@ -2203,12 +2237,34 @@ class Glm5NextForConditionalGeneration(nn.Module):
             pixel_values_dtype=self.visual.dtype,
         )
 
+    @staticmethod
+    def _validate_item_row_counts(
+        items: List[MultimodalDataItem],
+        grid_attr: str,
+    ) -> List[torch.Tensor]:
+        features: List[torch.Tensor] = []
+        for item_idx, item in enumerate(items):
+            feature, grid = (
+                Glm5NextForConditionalGeneration._validate_item_grid_and_feature(
+                    item, grid_attr
+                )
+            )
+            expected_rows = int(grid.to(torch.int64).prod(dim=-1).sum().item())
+            if feature.shape[0] != expected_rows:
+                raise ValueError(
+                    f"Multimodal feature row count ({feature.shape[0]}) does not "
+                    f"match {grid_attr} patch count ({expected_rows}) for item {item_idx}"
+                )
+            features.append(feature)
+        return features
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        features, unit_spans, grid_thw_list = self._build_item_unit_spans(
-            items, "image_grid_thw", flatten_temporal=False
-        )
         if self.use_data_parallel:
+            features, unit_spans, grid_thw_list = self._build_item_unit_spans(
+                items, "image_grid_thw", flatten_temporal=False
+            )
             return self._run_dp_vision(features, grid_thw_list, unit_spans)
+        features = self._validate_item_row_counts(items, "image_grid_thw")
         image_grid_thw = concat_or_single(
             [item.image_grid_thw for item in items], dim=0
         )
@@ -2216,19 +2272,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return self.visual(pixel_values, grid_thw=image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        features, unit_spans, flattened_grid_list = self._build_item_unit_spans(
-            items, "video_grid_thw", flatten_temporal=True
-        )
-        video_grid_thw = concat_or_single(
-            [item.video_grid_thw for item in items], dim=0
-        )
-
         if items and getattr(items[0], "dp_decode_sharded", False):
             if len(items) != 1:
                 raise ValueError("DP-sharded video decode requires one video item")
+            features = self._validate_item_row_counts(items, "video_grid_thw")
+            video_grid_thw = items[0].video_grid_thw
             dp_meta = items[0].dp_meta
             height = int(video_grid_thw[0][1])
             width = int(video_grid_thw[0][2])
+            flattened_grid_list = [
+                [1, int(h), int(w)]
+                for t, h, w in video_grid_thw.tolist()
+                for _ in range(int(t))
+            ]
             global_grid = [[1, height, width]] * int(dp_meta["n_units"])
             return run_dp_presharded_mrope_vision_model(
                 self.visual,
@@ -2239,14 +2295,22 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
 
         if self.use_data_parallel:
+            features, unit_spans, flattened_grid_list = self._build_item_unit_spans(
+                items, "video_grid_thw", flatten_temporal=True
+            )
             return self._run_dp_vision(features, flattened_grid_list, unit_spans)
 
+        features = self._validate_item_row_counts(items, "video_grid_thw")
+        video_grid_thw = concat_or_single(
+            [item.video_grid_thw for item in items], dim=0
+        )
         if (video_grid_thw[:, 0] == 1).all():
             flattened_video_grid_thw = video_grid_thw
         else:
-            flattened_video_grid_thw = video_grid_thw.new_tensor(
-                flattened_grid_list
-            ).reshape(-1, 3)
+            flattened_video_grid_thw = video_grid_thw.repeat_interleave(
+                video_grid_thw[:, 0], dim=0
+            )
+            flattened_video_grid_thw[:, 0] = 1
         pixel_values = self._materialize_pixel_values(features)
         return self.visual(pixel_values, grid_thw=flattened_video_grid_thw)
 
