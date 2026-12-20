@@ -167,6 +167,11 @@ class TestAsyncEplbPlanning(unittest.TestCase):
             )
         compute.assert_not_called()
 
+    def test_receive_rows_deduplicate_new_and_resident_replicas(self):
+        live = torch.tensor([[0, 0, 1, 2], [3, 4, 5, 5]]).numpy()
+        target = torch.tensor([[0, 3, 3, 0], [1, 2, 4, 5]]).numpy()
+        self.assertEqual(placement._receive_rows(live, target).tolist(), [1, 2])
+
     def test_charge_the_busiest_receiver_only_for_unique_local_plans(self):
         old = torch.arange(8).repeat(3, 1)
         target = old.clone()
@@ -347,32 +352,51 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 )
             )
 
-    def test_static_match_retains_residents_only_if_gain_is_preserved(self):
+    def _plan_static_two_swaps(self, steps):
         from sglang.srt.eplb import expert_location as el
 
         current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 0]])
         spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek, "static")
 
-        def plan(load):
-            counts = torch.tensor([[[0, load, 150, 60, 100, 100, 0, 0]]])
-            sources = torch.cat((counts, torch.zeros_like(counts)))
-            # The solver swaps both 1/4 and 2/5. Expert 0 has a local replica.
-            target = torch.tensor([[0, 4, 5, 3, 1, 2, 6, 0]])
-            inverse = torch.tensor(
-                [[[0, 7], [4, -1], [5, -1], [3, -1], [1, -1], [2, -1], [6, -1]]]
+        counts = torch.tensor(steps)[:, None]
+        sources = torch.zeros(2, 1, 8, dtype=torch.long)
+        sources[0] = counts.sum(0)
+        # The solver swaps both 1/4 and 2/5. Expert 0 has a local replica.
+        target = torch.tensor([[0, 4, 5, 3, 1, 2, 6, 0]])
+        inverse = torch.tensor(
+            [[[0, 7], [4, -1], [5, -1], [3, -1], [1, -1], [2, -1], [6, -1]]]
+        )
+        with (
+            patch.object(el, "_prefer_same_node_experts", return_value=False),
+            patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+        ):
+            return plan_migration(
+                RecordedWindow(counts, sources),
+                current,
+                spec,
+                2,
+                (0,),
+                num_logical_experts=7,
             )
-            with (
-                patch.object(el, "_prefer_same_node_experts", return_value=False),
-                patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
-            ):
-                return plan_migration(
-                    RecordedWindow(counts, sources),
-                    current,
-                    spec,
-                    2,
-                    (0,),
-                    num_logical_experts=7,
-                )
+
+    def test_static_swap_replaces_costly_plan_only_if_no_step_is_worse(self):
+        # The solver moves four rows to save 12 assignments per step.
+        # Swapping only 1/4 saves 100 and keeps the replica of 0 in place.
+        plan = self._plan_static_two_swaps([[0, 400, 200, 500, 300, 288, 312, 0]])
+        self.assertEqual(plan.physical_to_logical.tolist(), [[0, 4, 2, 3, 1, 5, 6, 0]])
+        self.assertEqual(plan.static_dispatch[0, 1].tolist(), [4, 4])
+        self.assertEqual(plan.logical_to_physical[0, 4].tolist(), [1, -1])
+
+        # Same average loads, but the smaller swap overshoots on the first step.
+        # It improves both the sum and P95, yet the primary peak is lower there.
+        plan = self._plan_static_two_swaps(
+            [[0, 400, 200, 430, 300, 288, 382, 0], [0, 400, 200, 570, 300, 288, 242, 0]]
+        )
+        self.assertEqual(plan.physical_to_logical.tolist(), [[0, 4, 5, 3, 1, 2, 6, 0]])
+
+    def test_static_match_retains_residents_only_if_gain_is_preserved(self):
+        def plan(load):
+            return self._plan_static_two_swaps([[0, load, 150, 60, 100, 100, 0, 0]])
 
         # Exchanging equal loads wastes two transfers.
         result = plan(100)

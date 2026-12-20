@@ -687,20 +687,43 @@ def fill_replica_slots(inverse, row, counts):
     inverse[row[order], offsets] = order
 
 
-def _try_static_swaps(rejected, current, sources, local, physical, logical):
+def _try_static_swaps(rejected, gains, current, sources, local, physical, logical):
     """Retry high-imbalance layers with at most one exchange per rank.
 
     Moving only single-copy experts keeps the replica set intact. The caller
     still has to score the resulting static picks against every recorded step.
     """
-    if not rejected:
+    if not rejected and not gains:
         return []
     mass = sources.numpy().sum(axis=0)
     load = mass.reshape(len(mass), -1, local).sum(axis=2)
-    excess = load.max(axis=1) * load.shape[1] - load.sum(axis=1)
-    budget = _alternate_budget(len(rejected))
+    num_ranks = load.shape[1]
+    totals = load.sum(axis=1)
+    excess = load.max(axis=1) * num_ranks - totals
+
+    # Reconsider an accepted reshuffle only if a one-row swap would move
+    # fewer experts and the original gain falls short of the transfer cost.
+    expensive = []
+    for layer, gain in gains.items():
+        ideal = totals[layer] / num_ranks
+        if _covers_transfer_cost(gain, ideal, local):
+            continue
+        rows = _receive_rows(
+            current[layer].reshape(num_ranks, local),
+            physical[layer].numpy().reshape(num_ranks, local),
+        )
+        if rows.sum() > num_ranks and not _covers_transfer_cost(
+            gain, ideal, rows.max()
+        ):
+            expensive.append(layer)
+
+    def most_skewed(rows):
+        budget = _alternate_budget(len(rows))
+        return sorted(rows, key=excess.__getitem__, reverse=True)[:budget]
+
+    # Append admitted layers last to preserve the seeded picks for rejected ones.
     retries = []
-    for layer in sorted(rejected, key=excess.__getitem__, reverse=True)[:budget]:
+    for layer in most_skewed(rejected) + most_skewed(expensive):
         row = current[layer]
         counts = np.bincount(row, minlength=logical.size(1))
         # Keep the inverse within the width reserved by the primary solver.
@@ -726,14 +749,14 @@ def _try_static_swaps(rejected, current, sources, local, physical, logical):
                 a, b = high[i], low[j]
                 target[a], target[b] = row[b], row[a]
         if not np.array_equal(target, row):
-            physical[layer].copy_(torch.from_numpy(target))
-            fill_replica_slots(logical[layer].fill_(-1).numpy(), target, counts)
-            retries.append(layer)
+            inverse = torch.full_like(logical[layer], -1)
+            fill_replica_slots(inverse.numpy(), target, counts)
+            retries.append((layer, torch.from_numpy(target), inverse))
     return retries
 
 
 def _score_static_swaps(
-    current, target, inverse, picks, slots, sources, observed, local
+    current, target, inverse, picks, slots, sources, observed, local, *, primary=None
 ):
     """Keep the best admissible exchange within the paired swap's row budget."""
     from scipy.optimize import linear_sum_assignment
@@ -741,7 +764,17 @@ def _score_static_swaps(
     ranks = len(current) // local
     destinations = picks[current].T // local
     bound = static_rank_load_bound(slots, destinations, sources, ranks, per_rank=True)
-    best = peak_gain(observed.peak, bound.max(1), observed.total, ranks)
+    peak = bound.max(1)
+    best = peak_gain(observed.peak, peak, observed.total, ranks)
+    if primary is not None:
+        # Compare the same conservative peak bounds at every recorded step.
+        if not best:
+            return 0.0
+        baseline = static_rank_load_bound(
+            slots, primary[current].T // local, sources, ranks
+        )
+        return best if np.all(peak <= baseline) else 0.0
+
     # A full pairing gives every rank a singleton to offer in a rotation.
     changed = np.flatnonzero(current != target)
     if ranks <= 2 or len(changed) != ranks:
@@ -950,6 +983,7 @@ def _admit_dispatch_layers(
 
         retries = _try_static_swaps(
             [i for i in candidate_rows if i not in gains],
+            gains,
             current_layout,
             window.source_totals,
             spec.local_experts,
@@ -957,26 +991,44 @@ def _admit_dispatch_layers(
             logical,
         )
         if retries:
-            static_dispatch[retries] = compute_logical_to_rank_dispatch_physical_map(
-                logical[retries],
+            dispatches = compute_logical_to_rank_dispatch_physical_map(
+                torch.stack([inverse for _, _, inverse in retries]),
                 spec.source_groups,
                 spec.physical_experts,
                 ep_rank=None,
             )
-            for row in retries:
+            for (row, target, inverse), picks in zip(retries, dispatches, strict=True):
                 gain = _score_static_swaps(
                     current_layout[row],
-                    physical[row].numpy(),
-                    logical[row].numpy(),
-                    static_dispatch[row].numpy(),
+                    target.numpy(),
+                    inverse.numpy(),
+                    picks.numpy(),
                     physical_counts[:, row],
                     layer_counts(window.source_totals, row),
                     observed.select(row),
                     spec.local_experts,
+                    primary=static_dispatch[row].numpy() if row in gains else None,
                 )
                 if gain:
+                    physical[row].copy_(target)
+                    logical[row].copy_(inverse)
+                    static_dispatch[row].copy_(picks)
                     gains[row] = gain
     return gains, static_dispatch
+
+
+def _receive_rows(live, target):
+    """Count each incoming expert once per rank, excluding local replicas."""
+    ranks = np.arange(len(live))[:, None]
+    incoming = np.zeros((len(live), live.size), dtype=bool)
+    incoming[ranks, target] = True
+    incoming[ranks, live] = False
+    return incoming.sum(axis=1)
+
+
+def _covers_transfer_cost(gain, ideal, rows):
+    cost = rows + _LAYER_INSTALL_OVERHEAD_ROWS
+    return gain * _LAYER_INSTALL_OVERHEAD_ROWS > MIN_RANK_LOAD_SAVING * ideal * cost
 
 
 def _select_layers_for_migration(
@@ -1005,19 +1057,14 @@ def _select_layers_for_migration(
             )
         if not gain:
             continue
-        peak_receive_rows = max(
-            len(set(dst) - set(src)) for src, dst in zip(live, target, strict=True)
-        )
+        peak_receive_rows = _receive_rows(live, target).max()
         cost = peak_receive_rows + _LAYER_INSTALL_OVERHEAD_ROWS
         if charge_transfers:
             # A single host with one copy per expert has no replica or
             # cross-node locality benefit. Scale the existing admission floor
             # by the same bottleneck cost used to order the transfers.
             ideal = observed.total[:, layer].sum() / len(live)
-            if (
-                gain * _LAYER_INSTALL_OVERHEAD_ROWS
-                <= MIN_RANK_LOAD_SAVING * ideal * cost
-            ):
+            if not _covers_transfer_cost(gain, ideal, peak_receive_rows):
                 continue
         priorities[layer] = gain / cost
 
