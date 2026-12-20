@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.observability.metrics import (
     configure_metrics,
     start_role_metrics_server,
 )
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    init_diffusion_tracing,
+)
 from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.server_args import (
@@ -41,7 +44,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import configure_logger, 
 from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import init_diffusion_tracing
 from sglang.srt.utils.numa_utils import spawn_on_gpu_numa_node
 
 _SCHEDULER_SHUTDOWN_TIMEOUT_MS = 5000
