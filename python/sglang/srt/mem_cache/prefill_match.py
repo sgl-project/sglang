@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from array import array
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
@@ -47,7 +49,7 @@ class PrefixMatchMode(Enum):
 
 
 class PrefillMatcher:
-    """One waiting-queue scan. Only unadmitted attempts need to be discarded."""
+    """Keep provisional resources only for requests admitted during this scan."""
 
     def __init__(
         self,
@@ -67,18 +69,36 @@ class PrefillMatcher:
             else PrefixMatchMode.PREFILL
         )
         self._group = self._slots if self._mode is PrefixMatchMode.PREFILL else None
+        self._queue_size = queue_size
+
+    def __enter__(self) -> PrefillMatcher:
         if self._group is not None:
-            self._group.alloc_group_begin(queue_size)
+            self._group.alloc_group_begin(self._queue_size)
+        return self
 
-    def match(self, req: Req) -> tuple[ReqKvInfo, bool] | None:
-        before = (req.kv, req.kv.holds_mamba) if self._slots is not None else None
-        req.init_next_round_input(self._cache, match_mode=self._mode)
-        return before
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._group is not None:
+            self._group.alloc_group_end()
 
-    def discard(self, req: Req, before: tuple[ReqKvInfo, bool] | None) -> None:
-        if before is None:
-            return
-        kv, had_slot = before
+    @contextmanager
+    def match(self, req: Req) -> Iterator[Callable[[], None]]:
+        """Keep the match on admission. All other exits release its provisional state."""
+        before = req.kv if self._slots is not None else None
+        had_slot = before is not None and before.holds_mamba
+        retained = False
+
+        def keep_match() -> None:
+            nonlocal retained
+            retained = True
+
+        try:
+            req.init_next_round_input(self._cache, match_mode=self._mode)
+            yield keep_match
+        finally:
+            if not retained and before is not None:
+                self._discard(req, before, had_slot)
+
+    def _discard(self, req: Req, kv: ReqKvInfo, had_slot: bool) -> None:
         if req.kv is not kv:
             return
         # On retry the request may already hold the session's record at entry.
@@ -91,10 +111,6 @@ class PrefillMatcher:
             kv_storage_of(
                 self._cache.req_to_token_pool, self._allocator
             ).release_state_slot(req)
-
-    def finish(self) -> None:
-        if self._group is not None:
-            self._group.alloc_group_end()
 
 
 def needs_host_load_back(req: Req) -> bool:

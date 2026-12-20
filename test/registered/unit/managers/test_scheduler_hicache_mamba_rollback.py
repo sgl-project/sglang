@@ -223,6 +223,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         plan = sched.get_new_batch_prefill(sched.running_batch)
 
         self.assertIsNone(plan.batch_to_run)
+        self.adder.add_one_req.assert_not_called()
         self.assertIsNone(req.kv.mamba_pool_idx)
         self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
         self.assertIsNone(req.kv.mamba_cow_src_index)
@@ -236,6 +237,46 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
     def test_rollback_on_staged_prefetch_shrunk(self):
         self._run_admission_defer_case("staged_shrunk")
+
+    def test_interrupted_staging_returns_slot_before_group_closes(self):
+        sched, req, slots, _ = self._build_fixture(trigger="staged_shrunk")
+        allocator = sched.token_to_kv_pool_allocator.state_slots
+        at_close = []
+        allocator.alloc_group_end = lambda: at_close.append(sorted(slots))
+        sched.tree_cache.buffer_pipeline.prepare_staged_prefetch.side_effect = (
+            RuntimeError("staging interrupted")
+        )
+        with self.assertRaisesRegex(RuntimeError, "staging interrupted"):
+            sched.get_new_batch_prefill(sched.running_batch)
+
+        self.assertEqual(at_close, [[10, 11, 12]])
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertFalse(req.kv.holds_mamba)
+
+    def test_skipped_match_releases_capacity_for_next_candidate(self):
+        sched, first, slots, _ = self._build_fixture(trigger="device_hit_loss")
+        second = Req(
+            rid="next",
+            origin_input_text="",
+            origin_input_ids=first.origin_input_ids,
+            sampling_params=SamplingParams(),
+        )
+        sched.waiting_queue.append(second)
+        slots[:] = [10]
+        sched._prefetch_after_device_hit_loss.side_effect = [True, False]
+
+        def reject(req, **kwargs):
+            self.assertIs(req, second)
+            self.assertFalse(first.kv.holds_mamba)
+            self.assertIsNone(first.kv.mamba_cow_src_index)
+            self.assertEqual(second.kv.mamba_pool_idx.item(), 10)
+            return PrefillOutcome(admitted=False, verdict=AddReqResult.NO_TOKEN)
+
+        self.adder.add_one_req.side_effect = reject
+        sched.get_new_batch_prefill(sched.running_batch)
+        self.adder.add_one_req.assert_called_once()
+        self.assertEqual(slots, [10])
+        self.assertFalse(second.kv.holds_mamba)
 
     def test_rejected_hit_then_miss_leaves_no_copy(self):
         sched, req, slots, node = self._build_fixture(trigger="no_token")
