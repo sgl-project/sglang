@@ -70,6 +70,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
     get_memory,
+    get_observability,
     get_parallel,
     get_schedule,
 )
@@ -537,6 +538,8 @@ def build_kv_cache(
         eviction_policy=get_memory().radix_eviction_policy,
         eviction_policy_config=get_memory().radix_eviction_policy_config,
         enable_metrics=enable_metrics,
+        enable_kv_cache_page_metrics=get_observability().enable_kv_cache_page_metrics,
+        kv_cache_page_metrics_sample_rate=get_observability().kv_cache_page_metrics_sample_rate,
         enable_kv_cache_events=enable_kv_cache_events,
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names,

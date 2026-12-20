@@ -20,6 +20,7 @@ import logging
 import os
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
@@ -2820,6 +2821,49 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "eager write-through did not complete before eviction.",
             labelnames=list(labels.keys()) + ["reason", "pool"],
         )
+
+    def enable_page_metrics(self) -> None:
+        """Register and bind the rank labels once for all sampled FULL pages."""
+        from prometheus_client import Histogram as _PromHistogram
+
+        Histogram = self._histogram_cls or _PromHistogram
+        buckets = (0.001, 0.01, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600)
+
+        def histogram(name: str, documentation: str):
+            return Histogram(
+                name=name,
+                documentation=documentation,
+                labelnames=self.labels.keys(),
+                buckets=buckets,
+            ).labels(**self.labels)
+
+        self.page_lifetime_seconds = histogram(
+            "sglang:kv_cache_page_lifetime_seconds",
+            "Seconds from cache adoption of a sampled FULL KV page to device eviction.",
+        )
+        self.page_idle_before_evict_seconds = histogram(
+            "sglang:kv_cache_page_idle_before_evict_seconds",
+            "Seconds from last admitted reuse of a sampled FULL KV page to device "
+            "eviction, measured from adoption if never reused.",
+        )
+        self.page_reuse_gap_seconds = histogram(
+            "sglang:kv_cache_page_reuse_gap_seconds",
+            "Seconds between consecutive admitted reuses of a sampled FULL KV "
+            "page during one device residency.",
+        )
+
+    def observe_page_metrics(
+        self,
+        lifetimes: Sequence[float],
+        idle: Sequence[float],
+        gaps: Sequence[float],
+    ) -> None:
+        for seconds in lifetimes:
+            self.page_lifetime_seconds.observe(seconds)
+        for seconds in idle:
+            self.page_idle_before_evict_seconds.observe(seconds)
+        for seconds in gaps:
+            self.page_reuse_gap_seconds.observe(seconds)
 
     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
