@@ -206,6 +206,11 @@ def _m31_gfx950_fast_defaults(cfg: Any) -> None:
             envs.SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY,
             envs.SGLANG_ROCM_DSPARK_LOCAL_VERIFY_GRAPH,
             envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX,
+            envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE,
+            envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD,
+            envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD,
+            envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS,
+            envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW,
         ):
             _set_default_env(field, True)
 
