@@ -2309,6 +2309,17 @@ class ResponsesRequest(PDRoutingFields):
         request._enable_thinking_from_effort = enable_thinking_from_effort
         return request
 
+    @field_validator("tool_choice")
+    @classmethod
+    def validate_named_tool_choice(cls, choice):
+        if isinstance(choice, dict) and choice.get("type") in ("function", "custom"):
+            name = choice.get("name")
+            if not name and isinstance(choice.get("function"), dict):
+                name = choice["function"].get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Named tool_choice requires a non-empty string name.")
+        return choice
+
     @model_validator(mode="before")
     @classmethod
     def normalize_responses_input(cls, values):

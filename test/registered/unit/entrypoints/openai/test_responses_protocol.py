@@ -41,6 +41,20 @@ class ResponsesRequestTestCase(CustomTestCase):
                 store=False,
             )
 
+    def test_named_tool_choice_requires_name(self):
+        for choice in (
+            {"type": "function"},
+            {"type": "function", "function": "weather"},
+            {"type": "function", "function": {"name": []}},
+            {"type": "custom", "name": " "},
+            {"type": "custom", "name": ["weather"]},
+        ):
+            with (
+                self.subTest(choice=choice),
+                self.assertRaisesRegex(ValueError, "tool_choice"),
+            ):
+                ResponsesRequest(input="hi", tool_choice=choice)
+
 
 class ResponsesSamplingParamsTestCase(CustomTestCase):
     def test_processed_stop_and_tool_constraint_propagate(self):
