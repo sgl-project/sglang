@@ -4,6 +4,7 @@ import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
     make_dense_cases,
@@ -72,27 +73,7 @@ class TestTorchNativeDenseAttentionBackendCorrectness(CustomTestCase):
     # Layout-robustness. See dense/test_triton.py for full rationale.
     # torch_native uses PyTorch SDPA on per-token-loc K/V gathered from
     # the cache, so all non-tidy layouts pass.
-    LAYOUT_ROBUSTNESS_CASES = (
-        DenseAttentionCase(
-            name="layout_extend_two_request_ragged",
-            backend="torch_native",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(8, 16),
-            extend_lens=(8, 16),
-        ),
-        DenseAttentionCase(
-            name="layout_decode_page_boundary",
-            backend="torch_native",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(15, 16, 17),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("torch_native")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:
