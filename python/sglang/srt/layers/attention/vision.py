@@ -2115,8 +2115,8 @@ class VisionAttention(nn.Module):
                 k,
                 cos,
                 sin,
-                use_eager=envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get(),
-                allow_fused=not self._rl_on_policy_target,
+                use_eager=self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get(),
+                allow_fused=not self._rl_on_policy_target and not self.eager_rotary,
                 eager_fn=apply_rotary_pos_emb_native_eager,
             )
             q = q.view(original_q_shape)
@@ -2252,6 +2252,7 @@ class VisionAttention(nn.Module):
                 cos,
                 sin,
                 use_eager=self._rotary_eager,
+                allow_fused=not self.eager_rotary,
             )
 
         if self._caller_owned_backend:

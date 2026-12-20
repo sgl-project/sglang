@@ -53,6 +53,7 @@ from sglang.srt.layers.linear import (
     resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
@@ -171,7 +172,7 @@ def _resolve_qwen3_vision_geometry(
     if use_cache:
         generation_token = (
             vision._pos_embed_load_version,
-            tensor_version_token(vision.pos_embed.weight),
+            tuple(tensor_version_token(p) for p in vision.pos_embed.parameters()),
             tensor_version_token(vision.rotary_pos_emb.cos_sin_cache),
         )
         cache_key = (
@@ -232,6 +233,30 @@ def _prepare_graph_inputs_with_geometry(
     geometry = _resolve_qwen3_vision_geometry(vision, grid_thw, for_graph=True)
     x += geometry.pos_embeds
     return x, geometry
+
+
+def _wrap_param_weight_loader(
+    param: nn.Parameter,
+    on_loaded: Callable[[], None],
+) -> None:
+    """wrap a parameter's weight_loader to run on_loaded after weight loads"""
+    if isinstance(param, BasevLLMParameter):
+        base_weight_loader = param._weight_loader or default_weight_loader
+    else:
+        base_weight_loader = param.__dict__.get("weight_loader")
+        if base_weight_loader is None:
+            base_weight_loader = default_weight_loader
+
+    def _wrapped_weight_loader(p, loaded_weight, *args, **kwargs):
+        try:
+            return base_weight_loader(p, loaded_weight, *args, **kwargs)
+        finally:
+            on_loaded()
+
+    if isinstance(param, BasevLLMParameter):
+        param._weight_loader = _wrapped_weight_loader
+    else:
+        param.weight_loader = _wrapped_weight_loader
 
 
 def _resolve_vision_parallel_group(
@@ -608,23 +633,16 @@ class Qwen3VLMoeVisionModel(nn.Module):
         self._geometry_cache: Optional[BoundedVisionGeometryCache] = None
         if self.pp_group.is_first_rank:
             self._geometry_cache = BoundedVisionGeometryCache()
-            base_weight_loader = self.pos_embed.weight.__dict__.get("weight_loader")
-            if base_weight_loader is None:
-                base_weight_loader = default_weight_loader
-
-            def _pos_embed_weight_loader(param, loaded_weight, *args, **kwargs):
-                try:
-                    return base_weight_loader(param, loaded_weight, *args, **kwargs)
-                finally:
-                    self.clear_geometry_cache()
-
-            self.pos_embed.weight.weight_loader = _pos_embed_weight_loader
+            for param in self.pos_embed.parameters():
+                _wrap_param_weight_loader(param, self.clear_geometry_cache)
         self.graph_runners = graph_runners_dict[self.device.type](self)
 
     def clear_geometry_cache(self) -> None:
         self._pos_embed_load_version += 1
         if self._geometry_cache is not None:
             self._geometry_cache.clear()
+
+    _refresh_after_direct_weight_update = clear_geometry_cache
 
     @property
     def dtype(self) -> torch.dtype:
@@ -1786,12 +1804,6 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             )
         self.capture_aux_hidden_states = True
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
-
-    def post_load_weights(self) -> None:
-        if self.visual is not None:
-            self.visual.clear_geometry_cache()
-
-    _refresh_after_direct_weight_update = post_load_weights
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [

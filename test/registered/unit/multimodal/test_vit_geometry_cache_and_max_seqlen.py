@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
+import importlib.util
 import sys
+import types
 from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,16 +18,21 @@ from sglang.srt.layers.attention.vision import (
     apply_rotary_pos_emb_vision,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.parameter import ModelWeightParameter
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _model_load_weights_direct,
+)
+from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models.qwen2_5_vl import (
     Qwen2_5_VisionRotaryEmbedding,
     Qwen2_5_VisionTransformer,
     _resolve_qwen2_5_vision_geometry,
 )
 from sglang.srt.models.qwen3_vl import (
-    Qwen3VLForConditionalGeneration,
     Qwen3VLMoeVisionModel,
     _resolve_qwen3_vision_geometry,
+    _wrap_param_weight_loader,
 )
 from sglang.srt.multimodal.vision_geometry_cache import (
     BoundedVisionGeometryCache,
@@ -212,9 +221,8 @@ def test_qwen3_vl_geometry_cache_parity_reuse_and_invalidation():
     assert not torch.equal(g3.pos_embeds, g1.pos_embeds)
     assert torch.equal(g3.pos_embeds, orig_pos(grid))
 
-    # post_load_weights / _refresh_after_direct_weight_update must invalidate too
-    parent = SimpleNamespace(visual=stub)
-    Qwen3VLForConditionalGeneration._refresh_after_direct_weight_update(parent)
+    # clear_geometry_cache / _refresh_after_direct_weight_update must invalidate too
+    Qwen3VLMoeVisionModel._refresh_after_direct_weight_update(stub)
     assert len(stub._geometry_cache) == 0
     with torch.no_grad():
         pos_embed.weight.data.add_(2.0)
@@ -329,6 +337,257 @@ def test_apply_rotary_pos_emb_vision_cpu_fallback_parity():
         )
         assert torch.equal(actual_q, expected_q)
         assert torch.equal(actual_k, expected_k)
+
+
+class _Qwen3VisionStub(nn.Module):
+    clear_geometry_cache = Qwen3VLMoeVisionModel.clear_geometry_cache
+    _refresh_after_direct_weight_update = (
+        Qwen3VLMoeVisionModel._refresh_after_direct_weight_update
+    )
+    rot_pos_emb = Qwen3VLMoeVisionModel.rot_pos_emb
+    fast_pos_embed_interpolate_from_list = (
+        Qwen3VLMoeVisionModel.fast_pos_embed_interpolate_from_list
+    )
+    fast_pos_embed_interpolate = Qwen3VLMoeVisionModel.fast_pos_embed_interpolate
+    _get_interpolation_indices = Qwen3VLMoeVisionModel._get_interpolation_indices
+    _calculate_indices_and_weights = (
+        Qwen3VLMoeVisionModel._calculate_indices_and_weights
+    )
+    _get_position_embedding = Qwen3VLMoeVisionModel._get_position_embedding
+    forward_with_npu_graph = Qwen3VLMoeVisionModel.forward_with_npu_graph
+    dtype = Qwen3VLMoeVisionModel.dtype
+    device = Qwen3VLMoeVisionModel.device
+
+    def __init__(
+        self, *, side: int = 16, hidden: int = 16, half_head_dim: int = 8
+    ) -> None:
+        super().__init__()
+        self.align_corners = True
+        self.num_grid_per_side = side
+        self.spatial_merge_size = 2
+        self._pos_embed_load_version = 0
+        self._geometry_cache = BoundedVisionGeometryCache()
+
+        self.pos_embed = nn.Embedding(side * side, hidden)
+        torch.nn.init.normal_(self.pos_embed.weight, std=0.05)
+
+        patch_embed = nn.Module()
+        patch_embed.proj = nn.Linear(hidden, hidden, bias=False)
+        torch.nn.init.eye_(patch_embed.proj.weight)
+        patch_embed.forward = lambda x: patch_embed.proj(x)
+        self.patch_embed = patch_embed
+
+        class _RotaryStub(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "cos_sin_cache",
+                    torch.randn(128, half_head_dim * 2, dtype=torch.float32),
+                )
+
+            def get_cos_sin(self, seqlen: int):
+                return self.cos_sin_cache[:seqlen].chunk(2, dim=-1)
+
+        self.rotary_pos_emb = _RotaryStub()
+        self.blocks = [
+            SimpleNamespace(
+                forward=lambda x, *, output_ws=None: x,
+                attn=SimpleNamespace(
+                    num_attention_heads_per_partition=2,
+                    head_size=8,
+                    qkv_backend_name="ascend_attn",
+                ),
+            )
+        ]
+
+    def _use_vectorized_pos_embed(self, num_images: int) -> bool:
+        return False
+
+
+class _Qwen25VisionStub(nn.Module):
+    clear_geometry_cache = Qwen2_5_VisionTransformer.clear_geometry_cache
+    _refresh_after_direct_weight_update = (
+        Qwen2_5_VisionTransformer._refresh_after_direct_weight_update
+    )
+    rot_pos_emb = Qwen2_5_VisionTransformer.rot_pos_emb
+    dtype = Qwen2_5_VisionTransformer.dtype
+    device = Qwen2_5_VisionTransformer.device
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.spatial_merge_size = 2
+        self.spatial_merge_unit = 4
+        self.window_size = 112
+        self.patch_size = 14
+        self.patch_embed = SimpleNamespace(proj=nn.Linear(4, 4, bias=False))
+        self.rotary_pos_emb = Qwen2_5_VisionRotaryEmbedding(20)
+        self._geometry_cache = BoundedVisionGeometryCache()
+        self.dummy = nn.Parameter(torch.zeros(4), requires_grad=False)
+
+
+def test_npu_graph_runner_aba_replay_preserves_cached_cos_sin(monkeypatch):
+    stub_modules = (
+        {"torch_npu": types.ModuleType("torch_npu")}
+        if importlib.util.find_spec("torch_npu") is None
+        else {}
+    )
+    with patch.dict(sys.modules, stub_modules):
+        npu_runner_mod = importlib.import_module(
+            "sglang.srt.hardware_backend.npu.graph_runner.vit_npu_graph_runner"
+        )
+    ViTNpuGraphRunner = npu_runner_mod.ViTNpuGraphRunner
+
+    torch.manual_seed(0)
+    hidden = 16
+    vision = _Qwen3VisionStub(side=24, hidden=hidden, half_head_dim=8)
+    runner = ViTNpuGraphRunner(vision)
+
+    monkeypatch.setattr(ViTNpuGraphRunner, "_graph_memory_pool", 1)
+    monkeypatch.setattr(npu_runner_mod, "set_graph_pool_id", lambda _pool: None)
+
+    def fake_create_graph(*, graph_key):
+        runner.block_output[graph_key] = torch.empty_like(runner.block_input[graph_key])
+
+        class _FakeGraph:
+            def replay(self_graph):
+                cos, sin = runner.sin_cos_ws[graph_key]
+                runner.block_output[graph_key].copy_(
+                    runner.block_input[graph_key]
+                    + cos.unsqueeze(1)
+                    + 2.0 * sin.unsqueeze(1)
+                )
+
+        runner.block_graphs[graph_key] = _FakeGraph()
+
+    runner._create_graph = fake_create_graph
+    vision.graph_runners = runner
+
+    # A ([1, 16, 24]) and B ([1, 24, 16]) both have 384 tokens and share a graph key
+    grid_a = torch.tensor([[1, 16, 24]], dtype=torch.int32)
+    grid_b = torch.tensor([[1, 24, 16]], dtype=torch.int32)
+    x_a = torch.randn(384, hidden, dtype=torch.float32)
+    x_b = torch.randn(384, hidden, dtype=torch.float32)
+
+    with torch.no_grad():
+        out_a1 = vision.forward_with_npu_graph(x_a, grid_a)
+        geom_a = _resolve_qwen3_vision_geometry(vision, grid_a, for_graph=True)
+        cos_a_ref = geom_a.rotary_pos_emb_cos.clone()
+        sin_a_ref = geom_a.rotary_pos_emb_sin.clone()
+
+        out_b = vision.forward_with_npu_graph(x_b, grid_b)
+        assert len(runner.block_graphs) == 1
+        assert torch.equal(geom_a.rotary_pos_emb_cos, cos_a_ref)
+        assert torch.equal(geom_a.rotary_pos_emb_sin, sin_a_ref)
+
+        out_a2 = vision.forward_with_npu_graph(x_a, grid_a)
+
+    assert torch.equal(out_a2, out_a1)
+    assert not torch.equal(out_a2, out_b)
+
+
+def test_direct_weight_update_and_post_load_invalidate_composed_vision_caches():
+    torch.manual_seed(0)
+    vision = _Qwen3VisionStub(side=8, hidden=16, half_head_dim=8)
+    # composed outer wrapper mirroring Qwen3OmniMoeForConditionalGeneration (thinker.visual)
+    outer = nn.Module()
+    outer.thinker = nn.Module()
+    outer.thinker.visual = vision
+
+    grid = [[1, 4, 4]]
+    with torch.no_grad():
+        g_before = _resolve_qwen3_vision_geometry(vision, grid, for_graph=False)
+    assert len(vision._geometry_cache) == 1
+
+    updated_weight = vision.pos_embed.weight.detach() + 3.5
+    _model_load_weights_direct(
+        outer,
+        [("thinker.visual.pos_embed.weight", updated_weight)],
+    )
+    assert len(vision._geometry_cache) == 0
+
+    with torch.no_grad():
+        g_after = _resolve_qwen3_vision_geometry(vision, grid, for_graph=False)
+    assert not torch.equal(g_after.pos_embeds, g_before.pos_embeds)
+    assert len(vision._geometry_cache) == 1
+
+    # post_load_weights must also clear composed vision caches without an outer hook
+    post_load_weights(outer)
+    assert len(vision._geometry_cache) == 0
+
+    # Qwen2.5-VL composed wrapper must invalidate on direct weight updates too
+    q25_vision = _Qwen25VisionStub()
+    q25_outer = nn.Module()
+    q25_outer.vision = q25_vision
+
+    grid_25 = torch.tensor([[1, 8, 8]], dtype=torch.int32)
+    with torch.no_grad():
+        _resolve_qwen2_5_vision_geometry(
+            q25_vision, grid_25, 64, torch.device("cpu"), torch.float32
+        )
+    assert len(q25_vision._geometry_cache) == 1
+    _model_load_weights_direct(q25_outer, [("vision.dummy", torch.ones(4))])
+    assert len(q25_vision._geometry_cache) == 0
+
+
+def test_wrap_param_weight_loader_handles_model_weight_parameter():
+    # mirrors ModelOptNvFp4EmbeddingMethod: ModelWeightParameter has a read-only
+    # weight_loader property backed by _weight_loader, alongside plain Parameter
+    loader_calls: list[tuple[str, tuple[int, ...]]] = []
+    invalidations = 0
+
+    def custom_loader(param, loaded_weight):
+        loader_calls.append((type(param).__name__, tuple(loaded_weight.shape)))
+        param.data.copy_(loaded_weight)
+
+    def scale2_loader(param, loaded_weight):
+        loader_calls.append(("scale2", tuple(loaded_weight.shape)))
+        param.data.copy_(loaded_weight.reshape(param.shape))
+
+    def on_loaded() -> None:
+        nonlocal invalidations
+        invalidations += 1
+
+    weight = ModelWeightParameter(
+        data=torch.zeros(4, 8, dtype=torch.uint8),
+        input_dim=1,
+        output_dim=0,
+        weight_loader=custom_loader,
+    )
+    weight_scale = ModelWeightParameter(
+        data=torch.zeros(4, 1, dtype=torch.float32),
+        input_dim=1,
+        output_dim=0,
+        weight_loader=custom_loader,
+    )
+    weight_scale_2 = nn.Parameter(
+        torch.ones(1, dtype=torch.float32), requires_grad=False
+    )
+    weight_scale_2.weight_loader = scale2_loader
+    plain_default = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+
+    for p in (weight, weight_scale, weight_scale_2, plain_default):
+        _wrap_param_weight_loader(p, on_loaded)
+
+    new_w = torch.full((4, 8), 7, dtype=torch.uint8)
+    new_s = torch.full((4, 1), 2.5, dtype=torch.float32)
+    new_s2 = torch.tensor([0.5], dtype=torch.float32)
+    new_plain = torch.full((2, 2), 9.0)
+
+    weight.weight_loader(weight, new_w)
+    weight_scale.weight_loader(weight_scale, new_s)
+    weight_scale_2.weight_loader(weight_scale_2, new_s2)
+    plain_default.weight_loader(plain_default, new_plain)
+
+    assert invalidations == 4
+    assert loader_calls == [
+        ("ModelWeightParameter", (4, 8)),
+        ("ModelWeightParameter", (4, 1)),
+        ("scale2", (1,)),
+    ]
+    assert torch.equal(weight.data, new_w)
+    assert torch.equal(weight_scale.data, new_s)
+    assert torch.equal(weight_scale_2.data, new_s2)
+    assert torch.equal(plain_default.data, new_plain)
 
 
 if __name__ == "__main__":

@@ -531,6 +531,12 @@ class Qwen2_5_VisionTransformer(nn.Module):
             self.cuda_graph_runner = ViTCudaGraphRunner(self)
         self._geometry_cache = BoundedVisionGeometryCache()
 
+    def clear_geometry_cache(self) -> None:
+        if self._geometry_cache is not None:
+            self._geometry_cache.clear()
+
+    _refresh_after_direct_weight_update = clear_geometry_cache
+
     @property
     def dtype(self) -> torch.dtype:
         return self.patch_embed.proj.weight.dtype

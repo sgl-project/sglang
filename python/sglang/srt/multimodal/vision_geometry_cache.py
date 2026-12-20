@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import fields, is_dataclass
-from typing import Any, Hashable, Optional
+from typing import Any, Hashable, Optional, Protocol, runtime_checkable
 
 import torch
 
@@ -26,6 +26,18 @@ DEFAULT_VISION_GEOMETRY_CACHE_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_VISION_GEOMETRY_CACHE_MAX_ENTRIES = 16
 # reject oversized one-off grids (e.g. long videos) so hot image layouts stay resident
 DEFAULT_VISION_GEOMETRY_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+
+
+@runtime_checkable
+class VisionGeometryCacheOwner(Protocol):
+    def clear_geometry_cache(self) -> None: ...
+
+
+def clear_vision_geometry_caches(model: torch.nn.Module) -> None:
+    """clear bounded vision geometry caches on model and any composed submodules"""
+    for module in model.modules():
+        if isinstance(module, VisionGeometryCacheOwner):
+            module.clear_geometry_cache()
 
 
 def tensor_version_token(
