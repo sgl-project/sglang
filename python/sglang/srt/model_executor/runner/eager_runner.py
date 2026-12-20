@@ -29,7 +29,6 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
-    cp_gather_last_tokens,
     cp_shard_model_inputs,
     get_cp_strategy,
     is_cp_active,
@@ -51,7 +50,6 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
-from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -420,25 +418,8 @@ class EagerRunner(BaseRunner):
         if getattr(model, "capture_aux_hidden_states", False):
             hidden_states, aux_hidden_states = hidden_states
 
-        stream = torch.get_device_module(self.model_runner.device).current_stream()
-        last_only = None
-        if (
-            dsv41_xpu.cp_enabled()
-            and aux_hidden_states is None
-            and not forward_batch.return_logprob
-            and (
-                forward_batch.capture_hidden_mode is None
-                or not forward_batch.capture_hidden_mode.need_capture()
-            )
-            and forward_batch.spec_info is None
-        ):
-            # The logits step reads only each request's last token here.
-            last_only = cp_gather_last_tokens(hidden_states, forward_batch)
-        hidden_states = (
-            last_only
-            if last_only is not None
-            else cp_gather_after_forward(hidden_states, forward_batch, stream)
-        )
+        stream = torch.cuda.current_stream()
+        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         # DSpark aux tensors ride the same CP token split; gather them the same way.
         if aux_hidden_states is not None:
             if isinstance(aux_hidden_states, torch.Tensor):

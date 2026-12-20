@@ -2465,8 +2465,9 @@ class Envs:
     # (lossy, ~2% relative error).
     SGLANG_OPT_DSV41_XPU_CP_FP8_COMM = EnvBool(True)
     # XPU DeepSeek-V4.1 sparse prefill: the sparse MLA kernel reads the MXFP8 paged
-    # caches directly (dequant inside the kernel) instead of a bf16 workspace. Needs
-    # flash_mla_features().fp8_paged_prefill; not used under prefill CP.
+    # caches directly (dequant inside the kernel) instead of a bf16 workspace; under
+    # prefill CP it reads an MXFP8 copy of the gathered rows. Needs
+    # flash_mla_features().fp8_paged_prefill.
     # Unset: on for DeepSeek-V4.1 on XPU.
     SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL = EnvBool(None)
     # XPU: MXFP8 dense linears on sgl_kernel.mxfp8_linear instead of oneDNN

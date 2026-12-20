@@ -68,7 +68,7 @@ def indexer_tp_shard_enabled() -> bool:
 
 
 def fp8_direct_prefill_enabled() -> bool:
-    return _default_on(envs.SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL) and not _cp_enabled
+    return _default_on(envs.SGLANG_OPT_DSV41_XPU_FP8_DIRECT_PREFILL)
 
 
 def configure(hf_config, enable_prefill_cp: bool) -> None:

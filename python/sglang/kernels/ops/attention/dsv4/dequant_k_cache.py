@@ -199,6 +199,50 @@ def dequantize_k_cache_paged_v41(
     return out
 
 
+def gather_k_cache_rows_v41_fp8(
+    quant_k_cache: torch.Tensor,
+    page_table_1_flattened: torch.Tensor,
+    page_size: int,
+    out: torch.Tensor,
+    layout: Union[KVLayout, str],
+) -> torch.Tensor:
+    """Copy the packed rows of an interleaved V4.1 MXFP8 paged cache (512 e4m3
+    bytes + 16 ue8m0 scales per token, contiguous) for a list of token IDs, as
+    they are: the MXFP8 counterpart of :func:`dequantize_k_cache_paged_v41`.
+
+    ``quant_k_cache`` is (num_pages, bytes_per_page_padded) of any dtype; ``out``
+    is a (num_tokens, 528) uint8 destination with a contiguous last dim, and may
+    be a slice of a larger workspace.
+    """
+    layout = KVLayout.parse(layout)
+    assert layout.is_interleaved and layout.encoding is KVLayout.V41, layout
+    assert quant_k_cache.is_contiguous()
+    assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
+    row_bytes = layout.bytes_per_token
+    num_tokens = page_table_1_flattened.shape[0]
+    assert out.dtype == torch.uint8 and out.shape == (num_tokens, row_bytes)
+    assert out.stride(1) == 1
+    quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
+    bytes_per_page = quant_k_cache_u8.shape[-1]
+    assert bytes_per_page >= page_size * row_bytes
+    if num_tokens == 0:
+        return out
+    tokens_per_program = 4
+    _gather_k_cache_rows_kernel[(triton.cdiv(num_tokens, tokens_per_program),)](
+        out,
+        quant_k_cache_u8.reshape(-1),
+        page_table_1_flattened,
+        num_tokens,
+        out.stride(0),
+        BYTES_PER_PAGE=bytes_per_page,
+        PAGE_SIZE=page_size,
+        ROW_BYTES=row_bytes,
+        BLOCK=triton.next_power_of_2(row_bytes),
+        TOKENS_PER_PROGRAM=tokens_per_program,
+    )
+    return out
+
+
 def gather_dequant_requant_fp8_paged_dsv4(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
@@ -485,6 +529,30 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
         tl.interleave(lo, hi),
         mask=mask,
     )
+
+
+@triton.jit
+def _gather_k_cache_rows_kernel(
+    out_ptr,
+    buf_ptr,
+    token_ids_ptr,
+    num_tokens,
+    out_stride_0,
+    BYTES_PER_PAGE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOKENS_PER_PROGRAM: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < ROW_BYTES
+    for i in tl.static_range(TOKENS_PER_PROGRAM):
+        t = tl.program_id(0) * TOKENS_PER_PROGRAM + i
+        if t < num_tokens:
+            slot = tl.load(token_ids_ptr + t).to(tl.int64)
+            src = (slot // PAGE_SIZE) * BYTES_PER_PAGE + (slot % PAGE_SIZE) * ROW_BYTES
+            row = tl.load(buf_ptr + src + offs, mask=mask)
+            tl.store(out_ptr + t.to(tl.int64) * out_stride_0 + offs, row, mask=mask)
 
 
 @triton.jit

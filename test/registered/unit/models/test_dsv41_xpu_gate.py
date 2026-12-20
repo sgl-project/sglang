@@ -55,8 +55,8 @@ class TestDsv41XpuGate(CustomTestCase):
         self._configure(V41, cp=True)
         self.assertTrue(dsv41_xpu.cp_enabled())
         self.assertTrue(dsv41_xpu.cp_fp8_comm_enabled())
-        # The bf16 workspace path is kept under CP.
-        self.assertFalse(dsv41_xpu.fp8_direct_prefill_enabled())
+        # Under CP the workspace holds MXFP8 rows for the same kernel.
+        self.assertTrue(dsv41_xpu.fp8_direct_prefill_enabled())
         with envs.SGLANG_OPT_DSV41_XPU_CP_FP8_COMM.override(False):
             self.assertFalse(dsv41_xpu.cp_fp8_comm_enabled())
 

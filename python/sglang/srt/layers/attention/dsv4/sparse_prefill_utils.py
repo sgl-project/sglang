@@ -95,15 +95,20 @@ class SparsePrefillKVBuffer:
         self,
         num_tokens: int,
         dtype: torch.dtype = torch.bfloat16,
+        width: int = WORKSPACE_DIM,
     ) -> torch.Tensor:
         self._head_source = None
-        return self._reserve(num_tokens, dtype)
+        return self._reserve(num_tokens, dtype, width)
 
     def get_with_head(
-        self, num_tokens: int, head_source: tuple
+        self,
+        num_tokens: int,
+        head_source: tuple,
+        dtype: torch.dtype = torch.bfloat16,
+        width: int = WORKSPACE_DIM,
     ) -> Tuple[torch.Tensor, bool]:
         """Returns the rows and whether the head already holds ``head_source``."""
-        buffer = self._reserve(num_tokens, torch.bfloat16)
+        buffer = self._reserve(num_tokens, dtype, width)
         head_filled = head_source == self._head_source
         self._head_source = head_source
         return buffer, head_filled
@@ -112,13 +117,17 @@ class SparsePrefillKVBuffer:
         """Per forward: the next forward's tensors may reuse freed addresses."""
         self._head_source = None
 
-    def _reserve(self, num_tokens: int, dtype: torch.dtype) -> torch.Tensor:
+    def _reserve(self, num_tokens: int, dtype: torch.dtype, width: int) -> torch.Tensor:
         assert num_tokens > 0
-        current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
-        current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        buffer = self._buffer
+        if (
+            buffer is None
+            or num_tokens > buffer.shape[0]
+            or dtype != buffer.dtype
+            or width != buffer.shape[-1]
+        ):
             self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
+                (num_tokens, 1, width),
                 dtype=dtype,
                 device=self.device,
             )

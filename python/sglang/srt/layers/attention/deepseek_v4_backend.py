@@ -38,6 +38,7 @@ from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4,
     fp8_dtype,
     gather_dequant_requant_fp8_paged_dsv4,
+    gather_k_cache_rows_v41_fp8,
 )
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_paged_varlen,
@@ -274,6 +275,10 @@ def _create_flashmla_metadata():
 # only for that shape and go stale silently if FlashMLA retunes it.
 _FLASHMLA_SCHED_BLOCK_SIZE_N = 64
 _FLASHMLA_SCHED_FIXED_OVERHEAD = 5
+
+# The XPU paged MXFP8 sparse kernel reads a V41_NEW workspace as 64-row pages.
+_V41_FP8_ROW_BYTES = KVLayout.V41_NEW.bytes_per_token
+_V41_FP8_PAGE_ROWS = 64
 
 
 @functools.lru_cache(maxsize=None)
@@ -4527,14 +4532,41 @@ class DeepseekV4AttnBackend(
 
     def _xpu_fp8_direct_prefill(self, forward_batch: ForwardBatch) -> bool:
         """Sparse prefill on XPU through sgl-kernel-xpu's paged MXFP8 kernel
-        (``flash_mla_with_kvcache(is_prefill=True)``). Prefill CP keeps the bf16
-        workspace: its gathered compressed prefix is shared by layers through it."""
+        (``flash_mla_with_kvcache(is_prefill=True)``). Prefill CP keeps its
+        workspace, whose compressed prefix layers share, as an MXFP8 copy of the
+        gathered rows instead (``_xpu_cp_fp8_prefill``)."""
         if not (
             _is_xpu
             and self.is_dsv41
             and dsv41_xpu.fp8_direct_prefill_enabled()
             and not is_cp_active(forward_batch)
         ):
+            return False
+        from sgl_kernel import flash_mla_features
+
+        return flash_mla_features().fp8_paged_prefill
+
+    def _xpu_cp_fp8_prefill(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        token_to_kv_pool: DeepSeekV4TokenToKVPool,
+        layer_id: int,
+        compress_ratio: int,
+    ) -> bool:
+        """Prefill CP on XPU: the sparse-prefill workspace holds the gathered
+        MXFP8 rows as they are (64-row pages) for the paged MXFP8 kernel."""
+        if not (
+            _is_xpu
+            and self.is_dsv41
+            and is_cp_active(forward_batch)
+            and dsv41_xpu.fp8_direct_prefill_enabled()
+        ):
+            return False
+        layouts = [token_to_kv_pool.get_swa_key_layout()]
+        if compress_ratio != 0:
+            layouts.append(token_to_kv_pool.get_extra_key_layout(layer_id))
+        if any(KVLayout.parse(layout) is not KVLayout.V41_NEW for layout in layouts):
             return False
         from sgl_kernel import flash_mla_features
 
@@ -4975,17 +5007,50 @@ class DeepseekV4AttnBackend(
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
-        # Resolve the workspace + indices for this ratio, then dequant
+        # MXFP8 rows copied as they are (V4.1 under CP on XPU), else dequantized bf16.
+        fp8_rows = (
+            cos_sin_cache is None
+            and not use_cutedsl_h16
+            and self._xpu_cp_fp8_prefill(
+                forward_batch=forward_batch,
+                token_to_kv_pool=token_to_kv_pool,
+                layer_id=layer_id,
+                compress_ratio=compress_ratio,
+            )
+        )
+        ws_kwargs = (
+            dict(dtype=torch.uint8, width=_V41_FP8_ROW_BYTES) if fp8_rows else {}
+        )
+
+        def ws_rows(n: int) -> int:
+            return -(-n // _V41_FP8_PAGE_ROWS) * _V41_FP8_PAGE_ROWS if fp8_rows else n
+
+        def gather_rows(k_cache, token_ids, page_size, out, layout):
+            if fp8_rows:
+                gather_k_cache_rows_v41_fp8(
+                    k_cache,
+                    token_ids,
+                    page_size=page_size,
+                    out=out[:, 0],
+                    layout=layout,
+                )
+            else:
+                dequantize_k_cache_paged_dsv4(
+                    k_cache, token_ids, page_size=page_size, out=out, layout=layout
+                )
+
+        n_swa = cache.swa_token_ids.shape[0]
+        # Resolve the workspace + indices for this ratio, then gather
         # SWA + compressed regions directly into the workspace (no torch.cat).
         compressed_slice = None
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
+            workspace = self.sparse_prefill_kv_buffer.get(ws_rows(n_swa), **ws_kwargs)
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
-            swa_slice = workspace
+            swa_slice = workspace[:n_swa]
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
@@ -5001,22 +5066,23 @@ class DeepseekV4AttnBackend(
             if reuse_compressed:
                 workspace = self.shared_compressed_prefill_workspaces[
                     compress_ratio
-                ].get(n_compressed + cache.swa_token_ids.shape[0])
+                ].get(ws_rows(n_compressed + n_swa), **ws_kwargs)
                 compressed_slice = workspace[:n_compressed]
             else:
                 workspace, compressed_filled = (
                     self.sparse_prefill_kv_buffer.get_with_head(
-                        n_compressed + cache.swa_token_ids.shape[0],
+                        ws_rows(n_compressed + n_swa),
                         head_source=(
                             extra_k_cache.data_ptr(),
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        **ws_kwargs,
                     )
                 )
                 if not compressed_filled:
                     compressed_slice = workspace[:n_compressed]
-            swa_slice = workspace[n_compressed:]
+            swa_slice = workspace[n_compressed : n_compressed + n_swa]
 
         if compressed_slice is not None:
             source_key = None
@@ -5031,23 +5097,43 @@ class DeepseekV4AttnBackend(
                 or layer_id == source_key[0]
                 or gather.dequantized_source != source_key
             ):
-                dequantize_k_cache_paged_dsv4(
+                gather_rows(
                     extra_k_cache,
                     flat_token_ids,
-                    page_size=extra_page_size,
-                    out=compressed_slice,
-                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                    extra_page_size,
+                    compressed_slice,
+                    token_to_kv_pool.get_extra_key_layout(layer_id),
                 )
                 if source_key is not None:
                     gather.dequantized_source = source_key
-        dequantize_k_cache_paged_dsv4(
+        gather_rows(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
             cache.swa_token_ids,
-            page_size=cache.swa_page_size,
-            out=swa_slice,
-            layout=token_to_kv_pool.get_swa_key_layout(),
+            cache.swa_page_size,
+            swa_slice,
+            token_to_kv_pool.get_swa_key_layout(),
         )
         kv = workspace
+
+        if fp8_rows:
+            from sgl_kernel import flash_mla_with_kvcache
+
+            # Every query row is its own batch row; indices are workspace row ids.
+            return flash_mla_with_kvcache(
+                q=q_flat.unsqueeze(1),
+                k_cache=kv.view(fp8_dtype).view(
+                    -1, _V41_FP8_PAGE_ROWS, 1, _V41_FP8_ROW_BYTES
+                ),
+                head_dim_v=self.head_dim_v,
+                block_table=None,
+                cache_seqlens=None,
+                softmax_scale=self.softmax_scale,
+                is_fp8_kvcache=True,
+                indices=combined_indices.unsqueeze(1),
+                topk_length=combined_lens,
+                attn_sink=attn_sink,
+                is_prefill=True,
+            )[0].squeeze(1)
 
         if cos_sin_cache is not None:
             return self._forward_mega_prefill(

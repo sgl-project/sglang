@@ -86,6 +86,7 @@ from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
+    cp_gather_last_tokens,
     cp_materialize_global_token_order,
     is_cp_active,
 )
@@ -5155,6 +5156,36 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
     return quantization_config.get("quant_method") == "quark"
 
 
+def _cp_logits_read_last_tokens_only(forward_batch, *, has_aux: bool) -> bool:
+    """DeepSeek-V4.1 XPU prefill CP whose logits step reads only each request's last token."""
+    from sglang.srt.models.deepseek_common import dsv41_xpu
+
+    return (
+        dsv41_xpu.cp_enabled()
+        and not has_aux
+        and not forward_batch.return_logprob
+        and (
+            forward_batch.capture_hidden_mode is None
+            or not forward_batch.capture_hidden_mode.need_capture()
+        )
+        and forward_batch.spec_info is None
+    )
+
+
+def _cp_gather_last_tokens(hidden_states, forward_batch):
+    """(hidden, pre_hc_head) with only the last token of each request gathered
+    (other rows zero); None when the CP strategy cannot."""
+    hidden, pre_hc_head = hidden_states
+    hidden = cp_gather_last_tokens(hidden, forward_batch)
+    if hidden is None:
+        return None
+    if pre_hc_head is not None:
+        pre_hc_head = cp_gather_last_tokens(pre_hc_head, forward_batch)
+        if pre_hc_head is None:
+            return None
+    return hidden, pre_hc_head
+
+
 def _is_mxfp_checkpoint(config: DeepSeekV4Config) -> bool:
     quant = getattr(config, "quantization_config", None) or {}
     method = quant.get("quant_method")
@@ -5546,8 +5577,15 @@ class DeepseekV4ForCausalLM(
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
             stream = torch.get_device_module().current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
+            last_only = None
+            if tail is None and _cp_logits_read_last_tokens_only(
+                forward_batch, has_aux=aux_hidden_states is not None
+            ):
+                last_only = _cp_gather_last_tokens(hidden_states, forward_batch)
+            hidden_states = (
+                last_only
+                if last_only is not None
+                else cp_gather_after_forward(hidden_states, forward_batch, stream)
             )
             if aux_hidden_states is not None:
                 aux_hidden_states = cp_gather_after_forward(
