@@ -862,6 +862,13 @@ class TpModelWorker(BaseTpWorker):
                     forward_batch,
                     uncommitted_output_ids=uncommitted_output_ids,
                 )
+                if (
+                    isinstance(batch_result.next_token_ids, torch.Tensor)
+                    and batch_result.next_token_ids.ndim == 2
+                ):
+                    batch_result.num_non_draft_tokens_per_req = (
+                        batch_result.next_token_ids.shape[1]
+                    )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU
                 # The size should match the batch size (number of sequences), not total tokens

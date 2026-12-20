@@ -619,6 +619,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     encoder_lens: Optional[torch.Tensor] = None
     encoder_out_cache_loc: Optional[torch.Tensor] = None
 
+    decode_steps: int = 1
+    decode_step_plan: Optional[Tuple[Any, ...]] = None
+
     # === Borrowed from ScheduleBatch: config / flags (by-value) ===
     # For logprob
     return_logprob: bool = False
@@ -1110,7 +1113,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # ScheduleBatch.sampling_info is already swapped to the forward-only
         # copy by Scheduler.run_batch under overlap mode (see save/restore
         # block there). Use it directly.
-        seq_lens_cpu = batch.seq_lens_cpu
+        step0 = (
+            getattr(batch, "decode_step0_snapshot", None)
+            if batch.forward_mode.is_decode()
+            else None
+        )
+        if step0 is not None:
+            seq_lens, seq_lens_cpu, orig_seq_lens, out_cache_loc = step0
+            seq_lens_sum = int(seq_lens_cpu.sum()) if seq_lens_cpu is not None else None
+        else:
+            seq_lens = batch.seq_lens
+            seq_lens_cpu = batch.seq_lens_cpu
+            orig_seq_lens = batch.orig_seq_lens
+            out_cache_loc = batch.out_cache_loc
+            seq_lens_sum = batch.seq_lens_sum
 
         beam = None
         if batch.beam_tail is not None:
@@ -1124,8 +1140,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # (incl. seq_lens_sum) is slated for removal in favor of kv-committed
         # lengths, so this init_new-time backfill onto the ScheduleBatch is
         # tolerated for now despite the init_new-must-not-mutate-SB rule.
-        if batch.seq_lens_sum is None and seq_lens_cpu is not None:
+        if step0 is None and batch.seq_lens_sum is None and seq_lens_cpu is not None:
             batch.seq_lens_sum = int(seq_lens_cpu.sum())
+            seq_lens_sum = batch.seq_lens_sum
 
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
@@ -1161,9 +1178,19 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             batch_size=len(batch.seq_lens),
             input_ids=batch.input_ids,
             req_pool_indices=batch.req_pool_indices,
-            seq_lens=batch.seq_lens,
-            out_cache_loc=batch.out_cache_loc,
-            seq_lens_sum=batch.seq_lens_sum,
+            seq_lens=seq_lens,
+            out_cache_loc=out_cache_loc,
+            seq_lens_sum=seq_lens_sum,
+            decode_steps=(
+                getattr(batch, "decode_steps", 1)
+                if batch.forward_mode.is_decode()
+                else 1
+            ),
+            decode_step_plan=(
+                getattr(batch, "decode_step_plan", None)
+                if batch.forward_mode.is_decode()
+                else None
+            ),
             # MLU mixed request boundary derived from scheduler identity
             mixed_prefill_reqs=(
                 len(batch.reqs) - len(batch.decoding_reqs or ())
@@ -1178,7 +1205,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.forward_mode.is_extend_without_speculative()
                 else None
             ),
-            orig_seq_lens=batch.orig_seq_lens,
+            orig_seq_lens=orig_seq_lens,
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
             engram_staged_rows=batch.engram_staged_rows,
@@ -1349,7 +1376,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # Init position information
         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
             if ret.positions is None and not ret.input_ids_from_graph:
-                ret.positions = clamp_position(batch.seq_lens)
+                ret.positions = clamp_position(ret.seq_lens)
         else:
             if isinstance(extend_seq_lens, list):
                 # Main path: H2D from host lists; populate *_cpu mirrors.

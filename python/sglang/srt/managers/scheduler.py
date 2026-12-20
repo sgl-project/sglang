@@ -6484,7 +6484,12 @@ class Scheduler(
                                 self._record_unified_forward(
                                     batch=batch,
                                     stream=self.forward_stream,
-                                    written_tokens=batch.out_cache_loc,
+                                    written_tokens=(
+                                        batch.written_token_locs
+                                        if getattr(batch, "written_token_locs", None)
+                                        is not None
+                                        else batch.out_cache_loc
+                                    ),
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
@@ -6775,7 +6780,10 @@ class Scheduler(
         if batch_result.next_draft_input is not None:
             payload = RelayPayload.from_draft_input(batch_result.next_draft_input)
         elif batch_result.has_sampled_token_ids:
-            payload = RelayPayload(bonus_tokens=batch_result.next_token_ids)
+            relayed_tokens = batch_result.next_token_ids
+            if isinstance(relayed_tokens, torch.Tensor) and relayed_tokens.ndim == 2:
+                relayed_tokens = relayed_tokens[:, -1]
+            payload = RelayPayload(bonus_tokens=relayed_tokens)
         else:
             return
         if batch.beam_tail is not None:

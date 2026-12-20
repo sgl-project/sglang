@@ -449,6 +449,7 @@ class Req(ReqDllmMixin):
         # The index of the extend / decode batch
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self.inflight_decode_tokens = 1
 
         # For multi-http worker
         self.http_worker_ipc = http_worker_ipc
@@ -1103,8 +1104,11 @@ class Req(ReqDllmMixin):
         return False
 
     def next_output_finishes_by_length(self) -> bool:
-        # Whether committing one more output token reaches max_new_tokens
-        return len(self.output_ids) + 1 >= self.sampling_params.max_new_tokens
+        # Whether committing the in-flight decode block reaches max_new_tokens
+        return (
+            len(self.output_ids) + self.inflight_decode_tokens
+            >= self.sampling_params.max_new_tokens
+        )
 
     @property
     def extend_len(self) -> int:
@@ -1689,6 +1693,7 @@ class Req(ReqDllmMixin):
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        self.inflight_decode_tokens = 1
         # A retracted request may load its published boundary again.
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False

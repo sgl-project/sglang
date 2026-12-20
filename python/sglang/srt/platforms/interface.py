@@ -379,6 +379,17 @@ class SRTPlatform(DeviceMixin):
     # BaseFusedOp integration
     # ------------------------------------------------------------------
 
+    def select_decode_steps(self, batch: Any) -> int:
+        """Return the number of ordinary autoregressive decode steps to fuse in one forward.
+
+        Out-of-tree or compiled graph backends that execute ``K`` dependent
+        ordinary decode steps inside a single forward submission can override
+        this hook to select ``K >= 1`` per batch before KV capacity and slot
+        allocation run. Returning ``1`` (the default) preserves standard
+        single-token decode behavior.
+        """
+        return 1
+
     def get_dispatch_key_name(self) -> str:
         """Return the dispatch key name for BaseFusedOp
         (``sglang.kernels.fused_op``).
