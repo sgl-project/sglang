@@ -88,6 +88,9 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         num_kv_buffers=len(info.dst_kv_mem_descs),
         num_aux_buffers=len(info.dst_aux_mem_descs),
         num_state_buffers=[len(descs) for descs in info.dst_state_mem_descs],
+        aux_item_lens=(
+            None if info.dst_aux_item_lens is None else list(info.dst_aux_item_lens)
+        ),
         state_item_lens=[list(lens) for lens in info.dst_state_item_lens],
         state_dim_per_tensor=[list(dims) for dims in info.dst_state_dim_per_tensor],
         kv_layer_ids=list(info.dst_kv_layer_ids),
@@ -152,6 +155,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_dcp_rank=register.dcp_rank,
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
         dst_kv_layer_ids=list(register.kv_layer_ids),
+        dst_aux_item_lens=(
+            None if register.aux_item_lens is None else list(register.aux_item_lens)
+        ),
     )
 
 
