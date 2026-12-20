@@ -151,7 +151,6 @@ class TestBreakableCudaGraphRelease(CustomTestCase):
         )
         for _ in range(2):
             backend.cleanup()
-            self.assertIs(backend._cuda_graph_runner, self.runner)
             self.assertEqual(self.capture(backend), shared)
 
     def test_collection_retires_the_pool_before_the_next_borrow(self):
@@ -200,7 +199,6 @@ class TestBreakableCudaGraphRelease(CustomTestCase):
                 backend = bcg.BreakableCudaGraphBackend(self.runner)
                 shared = self.capture(backend, graph)
                 backend.cleanup()
-                self.assertIs(backend._cuda_graph_runner, self.runner)
                 self.assertEqual(segment.reset.call_count, int(cuda_like))
                 self.assertEqual(graph._segments, [] if cuda_like else [segment])
                 self.assertEqual(

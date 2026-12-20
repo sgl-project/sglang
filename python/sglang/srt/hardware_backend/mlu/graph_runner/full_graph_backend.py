@@ -243,6 +243,3 @@ class FullMLUGraphBackend(BaseGraphBackend):
         self._outputs.clear()
         self._capture_inputs.clear()
         self._pool = None
-
-    def detach_runner(self) -> None:
-        self._cuda_graph_runner = None

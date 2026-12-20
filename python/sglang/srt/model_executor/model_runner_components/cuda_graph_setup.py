@@ -437,8 +437,11 @@ def release_decode_cuda_graph(
     """Retire a decode runner without relying on cyclic GC."""
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
-        decode_runner.backend.cleanup()
-        decode_runner.backend.detach_runner()
+        backend = decode_runner.backend
+        backend.cleanup()
+        # Break the owning cycle without invalidating saved runners.
+        if getattr(backend, "_cuda_graph_runner", None) is decode_runner:
+            backend._cuda_graph_runner = None
         decode_runner._retired = True
         current_platform.synchronize()
 

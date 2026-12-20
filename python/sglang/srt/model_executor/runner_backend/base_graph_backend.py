@@ -45,9 +45,7 @@ class BaseGraphBackend(ABC):
         one.
       - replay(shape_key, static_forward_batch, **kwargs) — invoke
         the captured artifact.
-      - cleanup() — release captured artifacts and graph pool resources.
-      - detach_runner() — release the backend's owning runner reference
-        during permanent retirement.
+      - cleanup() — release pool and drop captured artifacts.
 
     Notes:
       - The outer capture loop is runner-specific; it lives on the
@@ -116,8 +114,4 @@ class BaseGraphBackend(ABC):
     ) -> Any: ...
 
     @abstractmethod
-    def cleanup(self) -> None:
-        """Release captured artifacts and graph pool resources."""
-
-    def detach_runner(self) -> None:
-        """Release owning references to the runner during permanent retirement."""
+    def cleanup(self) -> None: ...
