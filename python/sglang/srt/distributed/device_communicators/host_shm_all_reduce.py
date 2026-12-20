@@ -66,48 +66,76 @@ class HostShmAllreduce:
             device = torch.device(device)
         self.device = device
 
+        # Phase 0: Agree on JIT compilation / kernel availability across all ranks.
+        hw_max_size = 0
+        jit_ok = True
         try:
             hw_max_size = host_shm_ar_max_size()
         except Exception as e:
             logger.warning("HostShmAllreduce JIT compilation failed: %s", e)
+            jit_ok = False
+        if not self._all_ranks_ok(jit_ok):
             return
 
         self.max_size = (
             min(int(max_size), hw_max_size) if max_size is not None else hw_max_size
         )
 
-        shm_name_list = (
-            [f"/sglang_host_shm_ar_{os.getpid()}_{uuid.uuid4().hex[:8]}"]
-            if self.rank == 0
-            else [None]
-        )
+        # Phase 1: Rank 0 creates & registers SHM, then broadcasts shm_name (or
+        # None on failure) so peer ranks never block on a barrier if rank 0 fails.
+        shm_name: Optional[str] = None
+        if self.rank == 0:
+            candidate = f"/sglang_host_shm_ar_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+            try:
+                with torch.cuda.device(self.device):
+                    self._ptr = host_shm_ar_init(
+                        candidate, self.rank, self.world_size, True
+                    )
+                shm_name = candidate
+            except Exception as e:
+                logger.warning(
+                    "HostShmAllreduce rank 0 init failed, falling back to "
+                    "NCCL/RCCL: %s",
+                    e,
+                )
+                try:
+                    host_shm_ar_unlink(candidate)
+                except Exception:
+                    pass
+                self.close()
+
+        shm_name_list = [shm_name]
         dist.broadcast_object_list(shm_name_list, src=0, group=self.group)
         shm_name = shm_name_list[0]
-        assert isinstance(shm_name, str)
+        if shm_name is None:
+            self.close()
+            return
 
-        try:
-            with torch.cuda.device(self.device):
-                if self.rank == 0:
-                    self._ptr = host_shm_ar_init(
-                        shm_name, self.rank, self.world_size, True
-                    )
-                dist.barrier(group=self.group)
-                if self.rank != 0:
+        # Phase 2: Peer ranks open & register SHM; all ranks vote via all_reduce(MIN),
+        # which doubles as the barrier before rank 0 unlinks /dev/shm.
+        open_ok = True
+        if self.rank != 0:
+            try:
+                with torch.cuda.device(self.device):
                     self._ptr = host_shm_ar_init(
                         shm_name, self.rank, self.world_size, False
                     )
-                dist.barrier(group=self.group)
-                if self.rank == 0:
-                    host_shm_ar_unlink(shm_name)
-        except Exception as e:
-            logger.warning(
-                "HostShmAllreduce init failed, falling back to NCCL/RCCL: %s", e
-            )
-            if self.rank == 0:
-                try:
-                    host_shm_ar_unlink(shm_name)
-                except Exception:
-                    pass
+            except Exception as e:
+                logger.warning(
+                    "HostShmAllreduce rank %d init failed, falling back to "
+                    "NCCL/RCCL: %s",
+                    self.rank,
+                    e,
+                )
+                open_ok = False
+
+        all_open_ok = self._all_ranks_ok(open_ok)
+        if self.rank == 0:
+            try:
+                host_shm_ar_unlink(shm_name)
+            except Exception:
+                pass
+        if not all_open_ok:
             self.close()
             return
 
@@ -127,8 +155,14 @@ class HostShmAllreduce:
                 self.max_size // 1024,
             )
 
+    def _all_ranks_ok(self, local_ok: bool) -> bool:
+        status = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=self.group)
+        return bool(status.item() == 1)
+
     def _run_self_test(self) -> bool:
-        ok = True
+        out_cpu = None
+        local_ok = True
         try:
             with torch.cuda.device(self.device):
                 gen = torch.Generator(device="cpu").manual_seed(1337 + self.rank)
@@ -145,18 +179,19 @@ class HostShmAllreduce:
 
                 out_cpu = out.cpu()
                 if not torch.allclose(out_cpu, ref, atol=2e-2, rtol=2e-2):
-                    ok = False
-                gathered = [torch.empty_like(out_cpu) for _ in range(self.world_size)]
-                dist.all_gather(gathered, out_cpu, group=self.group)
-                if not all(torch.equal(gathered[0], g) for g in gathered[1:]):
-                    ok = False
+                    local_ok = False
         except Exception as e:
             logger.warning("HostShmAllreduce self-test exception: %s", e)
-            ok = False
+            local_ok = False
 
-        status = torch.tensor([1 if ok else 0], dtype=torch.int32)
-        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=self.group)
-        return bool(status.item() == 1)
+        if not self._all_ranks_ok(local_ok):
+            return False
+
+        assert out_cpu is not None
+        gathered = [torch.empty_like(out_cpu) for _ in range(self.world_size)]
+        dist.all_gather(gathered, out_cpu, group=self.group)
+        bitwise_ok = all(torch.equal(gathered[0], g) for g in gathered[1:])
+        return self._all_ranks_ok(bitwise_ok)
 
     def should_host_shm_ar(self, inp: torch.Tensor) -> bool:
         if self.disabled:

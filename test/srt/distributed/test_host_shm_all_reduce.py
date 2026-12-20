@@ -97,3 +97,37 @@ def _worker(rank: int, world_size: int, master_port: int) -> None:
 )
 def test_host_shm_all_reduce_tp2():
     mp.spawn(_worker, args=(2, 29563), nprocs=2, join=True)
+
+
+def _worker_init_failure(rank: int, world_size: int, fail_rank: int, master_port: int) -> None:
+    import sglang.srt.distributed.device_communicators.host_shm_all_reduce as mod
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(master_port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    group = dist.group.WORLD
+
+    orig_init = mod.host_shm_ar_init
+
+    def _failing_init(shm_name, r, ws, create):
+        if r == fail_rank:
+            raise RuntimeError(f"Injected init failure on rank {r}")
+        return orig_init(shm_name, r, ws, create)
+
+    mod.host_shm_ar_init = _failing_init
+    try:
+        comm = HostShmAllreduce(group=group, device=f"cuda:{rank}")
+        assert comm.disabled, f"All ranks must disable cleanly when rank {fail_rank} fails"
+    finally:
+        mod.host_shm_ar_init = orig_init
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not (is_cuda() or is_hip()) or torch.cuda.device_count() < 2,
+    reason="Requires >= 2 CUDA or ROCm GPUs",
+)
+@pytest.mark.parametrize("fail_rank", [0, 1])
+def test_host_shm_all_reduce_init_failure_no_hang(fail_rank: int):
+    mp.spawn(_worker_init_failure, args=(2, fail_rank, 29565 + fail_rank), nprocs=2, join=True)
