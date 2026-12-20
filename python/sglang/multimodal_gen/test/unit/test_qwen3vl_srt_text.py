@@ -620,7 +620,7 @@ def test_live_update_rebuilds_promoted_weight_only_fp8_projections_in_place(
     embeds, position_ids, _, _ = _inputs(config, deepstack_layers=0)
     with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
         before_out = live(
-            inputs_embeds=embeds, position_ids=position_ids
+            inputs_embeds=embeds.clone(), position_ids=position_ids
         ).last_hidden_state.clone()
 
     promoted = {
@@ -639,10 +639,17 @@ def test_live_update_rebuilds_promoted_weight_only_fp8_projections_in_place(
 
     fresh = load(new)
     with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
-        got = live(inputs_embeds=embeds, position_ids=position_ids).last_hidden_state
-        want = fresh(inputs_embeds=embeds, position_ids=position_ids).last_hidden_state
+        got = live(
+            inputs_embeds=embeds.clone(), position_ids=position_ids
+        ).last_hidden_state
+        want = fresh(
+            inputs_embeds=embeds.clone(), position_ids=position_ids
+        ).last_hidden_state
     assert torch.equal(got, want)
     assert not torch.equal(got, before_out)
+    fresh_params = dict(fresh.named_parameters())
+    for name in promoted:
+        assert torch.equal(live_params[name], fresh_params[name]), name
 
 
 @single_rank

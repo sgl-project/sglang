@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
     WeightOnlyFP8MergedColumnParallelLinear,
     WeightOnlyFP8RowParallelLinear,
+    _maybe_promote_fp8_weight,
     dequantize_rowwise_fp8_weight,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
@@ -2513,9 +2514,13 @@ def _verify_promoted_fp8_updates(device: str, *, real_cuda_promotion: bool):
         assert torch.equal(graph_o_out, want_o)
 
 
+class _OffloadableFP8DiTStub(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["layers"]
+
+
 def _tp2_fp8_dit_stub(*, tp_rank: int, num_layers: int = 1):
     tp_group = SimpleNamespace(world_size=2, rank_in_group=tp_rank)
-    dit = torch.nn.Module()
+    dit = _OffloadableFP8DiTStub()
     dit.input_proj = WeightOnlyFP8Linear(
         8, 8, bias=False, compute_dtype=torch.bfloat16, enable_fused_w8a8=False
     )
@@ -2781,6 +2786,258 @@ def test_fp8_scale_only_rejection_is_consistent_across_unpromoted_and_promoted_r
         dit_rank0.layers[0].attention.o.weight_scale,
         next_dit["layers.0.attention.o.weight_scale"],
     )
+
+
+def test_offloaded_fp8_skips_promotion_and_syncs_promoted_live_weights():
+    # streamed parameters marked by LayerwiseOffloadManager must opt out of promotion
+    linear = WeightOnlyFP8Linear(
+        8, 8, bias=False, compute_dtype=torch.bfloat16, enable_fused_w8a8=False
+    )
+    linear.weight._sglang_layerwise_offloaded = True
+    _maybe_promote_fp8_weight(linear, x_dtype=torch.bfloat16)
+    assert linear.weight.dtype == FP8_WEIGHT_DTYPE
+    assert linear._fp8_dequant_decided
+
+    # defense-in-depth: if an offloaded FP8 weight is already promoted on the live
+    # module, a full-width update keeps both CPU buffers and live promoted storage in sync
+    dit = _tp2_fp8_dit_stub(tp_rank=1, num_layers=1)
+    init = _dit_fp8_weights(1, full_width=False)
+    _load_weights_into_module(dit, iter(init.items()))
+    o_proj = dit.layers[0].attention.o
+    cpu_weights = {
+        "layers.0.attention.o.weight": init["layers.0.attention.o.weight"].clone(),
+        "layers.0.attention.o.weight_scale": init[
+            "layers.0.attention.o.weight_scale"
+        ].clone(),
+    }
+    _simulate_fp8_promotion(o_proj)
+    orig_o_param, orig_o_ptr = o_proj.weight, o_proj.weight.data_ptr()
+
+    def update_cpu_weights(weights):
+        updated = set()
+        for name, tensor in weights.items():
+            if name in cpu_weights:
+                assert cpu_weights[name].shape == tensor.shape
+                assert cpu_weights[name].dtype == tensor.dtype
+                cpu_weights[name].copy_(tensor)
+                updated.add(name)
+        return updated
+
+    dit.layerwise_offload_managers = [
+        SimpleNamespace(
+            enabled=True,
+            get_cpu_weight=cpu_weights.get,
+            update_cpu_weights=update_cpu_weights,
+        )
+    ]
+    full_new = _dit_fp8_weights(6, full_width=True)
+    _load_weights_into_module(
+        dit,
+        iter(
+            [
+                (
+                    "layers.0.attention.o.weight",
+                    full_new["layers.0.attention.o.weight"],
+                ),
+                (
+                    "layers.0.attention.o.weight_scale",
+                    full_new["layers.0.attention.o.weight_scale"],
+                ),
+            ]
+        ),
+    )
+    assert o_proj.weight is orig_o_param and o_proj.weight.data_ptr() == orig_o_ptr
+    assert torch.equal(
+        cpu_weights["layers.0.attention.o.weight"],
+        full_new["layers.0.attention.o.weight"][:, 8:],
+    )
+    assert torch.equal(
+        cpu_weights["layers.0.attention.o.weight_scale"],
+        full_new["layers.0.attention.o.weight_scale"],
+    )
+    x = torch.randn(
+        3, 8, generator=torch.Generator().manual_seed(14), dtype=torch.bfloat16
+    )
+    fresh = _tp2_fp8_dit_stub(tp_rank=1, num_layers=1)
+    _load_weights_into_module(fresh, iter(full_new.items()))
+    with torch.no_grad():
+        assert torch.equal(o_proj(x), fresh.layers[0].attention.o(x))
+
+
+@pytest.mark.parametrize("promoted", [False, True])
+def test_ideogram_encoder_full_width_internal_names_update_weight_and_scale(promoted):
+    """Full-width updates using internal parameter keys (qkv_proj.q_proj.*) must
+    resolve both weight and scale rather than duplicating qkv_proj and keeping old scales."""
+    encoder, _ = _tp2_rank1_ideogram_fp8_encoder(
+        offloaded=False, compute_dtype=torch.bfloat16
+    )
+    q_proj = encoder.language_model.layers[0].self_attn.qkv_proj.q_proj
+    init_qw, init_qs, _, _ = _fp8_test_tensors(1, device="cpu")
+    _load_weights_into_module(
+        encoder,
+        iter(
+            [
+                ("language_model.layers.0.self_attn.q_proj.weight", init_qw),
+                ("language_model.layers.0.self_attn.q_proj.weight_scale", init_qs),
+            ]
+        ),
+    )
+    if promoted:
+        _simulate_fp8_promotion(q_proj)
+    orig_param, orig_ptr = q_proj.weight, q_proj.weight.data_ptr()
+
+    pad_qw, pad_qs, _, _ = _fp8_test_tensors(3, device="cpu")
+    new_r1_qw, new_r1_qs, _, _ = _fp8_test_tensors(7, device="cpu")
+    full_qw = torch.cat([pad_qw, new_r1_qw], dim=0)
+    full_qs = torch.cat([pad_qs, new_r1_qs], dim=0)
+    _load_weights_into_module(
+        encoder,
+        iter(
+            [
+                ("language_model.layers.0.self_attn.qkv_proj.q_proj.weight", full_qw),
+                (
+                    "language_model.layers.0.self_attn.qkv_proj.q_proj.weight_scale",
+                    full_qs,
+                ),
+            ]
+        ),
+    )
+    assert q_proj.weight is orig_param and q_proj.weight.data_ptr() == orig_ptr
+    assert torch.equal(q_proj.weight_scale, new_r1_qs)
+    x = torch.randn(
+        3, 8, generator=torch.Generator().manual_seed(15), dtype=torch.bfloat16
+    )
+    expected = F.linear(
+        x, dequantize_rowwise_fp8_weight(new_r1_qw, new_r1_qs, torch.bfloat16)
+    )
+    with torch.no_grad():
+        assert torch.equal(q_proj(x), expected)
+
+
+def test_offloaded_dit_validates_slices_bias_and_streams_single_shards():
+    """Offloaded TP=2 FP8 DiT validates and slices partitioned bias upfront and
+    streams converted shards one parameter at a time into update_cpu_weights."""
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
+    dit = _tp2_fp8_dit_stub(tp_rank=1, num_layers=2)
+    for block in dit.layers:
+        block.adaln_modulation = WeightOnlyFP8ColumnParallelLinear(
+            8,
+            16,
+            bias=True,
+            compute_dtype=torch.bfloat16,
+            gather_output=False,
+            tp_group=tp_group,
+            enable_fused_w8a8=False,
+        )
+    cpu_weights = {
+        name: torch.zeros_like(param.data)
+        for name, param in dit.named_parameters()
+        if name.startswith("layers.")
+    }
+    for name, param in dit.named_parameters():
+        if name in cpu_weights:
+            param.data = torch.empty((1,), dtype=param.dtype)
+
+    batch_sizes: list[int] = []
+
+    def update_cpu_weights(weights):
+        batch_sizes.append(len(weights))
+        updated = set()
+        for name, tensor in weights.items():
+            if name in cpu_weights:
+                assert cpu_weights[name].shape == tensor.shape
+                assert cpu_weights[name].dtype == tensor.dtype
+                cpu_weights[name].copy_(tensor)
+                updated.add(name)
+        return updated
+
+    dit.layerwise_offload_managers = [
+        SimpleNamespace(
+            enabled=True,
+            get_cpu_weight=cpu_weights.get,
+            update_cpu_weights=update_cpu_weights,
+        )
+    ]
+
+    full = _dit_fp8_weights(8, num_layers=2, full_width=True)
+    gen = torch.Generator().manual_seed(18)
+    for idx in range(2):
+        full[f"layers.{idx}.adaln_modulation.weight"] = (
+            torch.randn(16, 8, generator=gen) * 0.5
+        ).to(FP8_WEIGHT_DTYPE)
+        full[f"layers.{idx}.adaln_modulation.weight_scale"] = (
+            torch.rand(16, generator=gen, dtype=torch.float32) + 0.25
+        )
+        full[f"layers.{idx}.adaln_modulation.bias"] = torch.randn(
+            16, generator=gen, dtype=torch.bfloat16
+        )
+
+    # bad full-width bias shape must reject before any manager write happens
+    bad = dict(full)
+    bad["layers.0.adaln_modulation.bias"] = torch.zeros(10, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="Incompatible shape"):
+        _load_weights_into_module(dit, iter(bad.items()))
+    assert batch_sizes == []
+    assert all(torch.equal(v, torch.zeros_like(v)) for v in cpu_weights.values())
+
+    # valid full-width update slices weights, scales, and biases, streaming one at a time
+    _load_weights_into_module(dit, iter(full.items()))
+    assert batch_sizes and all(size == 1 for size in batch_sizes)
+    assert len(batch_sizes) == len(cpu_weights)
+    for idx in range(2):
+        assert torch.equal(
+            cpu_weights[f"layers.{idx}.adaln_modulation.weight"],
+            full[f"layers.{idx}.adaln_modulation.weight"][8:],
+        )
+        assert torch.equal(
+            cpu_weights[f"layers.{idx}.adaln_modulation.weight_scale"],
+            full[f"layers.{idx}.adaln_modulation.weight_scale"][8:],
+        )
+        assert torch.equal(
+            cpu_weights[f"layers.{idx}.adaln_modulation.bias"],
+            full[f"layers.{idx}.adaln_modulation.bias"][8:],
+        )
+
+
+def test_encoder_full_width_non_float_weight_rejected_identically_across_ranks():
+    """Full-width non-floating FP8 weight must reject on both unpromoted (rank 0)
+    and promoted (rank 1) encoder ranks before any mutation."""
+    enc_rank0, _ = _tp2_rank1_ideogram_fp8_encoder(
+        offloaded=False, compute_dtype=torch.bfloat16
+    )
+    enc_rank1, _ = _tp2_rank1_ideogram_fp8_encoder(
+        offloaded=False, compute_dtype=torch.bfloat16
+    )
+    init_qw, init_qs, _, _ = _fp8_test_tensors(1, device="cpu")
+    init = [
+        ("language_model.layers.0.self_attn.q_proj.weight", init_qw),
+        ("language_model.layers.0.self_attn.q_proj.weight_scale", init_qs),
+    ]
+    _load_weights_into_module(enc_rank0, iter(init))
+    _load_weights_into_module(enc_rank1, iter(init))
+    _simulate_fp8_promotion(
+        enc_rank1.language_model.layers[0].self_attn.qkv_proj.q_proj
+    )
+
+    full_int8 = torch.ones(16, 8, dtype=torch.int8)
+    full_scale = torch.ones(16, dtype=torch.float32)
+    for rank_mod in (enc_rank0, enc_rank1):
+        before = {n: p.data.clone() for n, p in rank_mod.named_parameters()}
+        with pytest.raises(ValueError, match="Cannot update .*int8"):
+            _load_weights_into_module(
+                rank_mod,
+                iter(
+                    [
+                        ("language_model.layers.0.self_attn.q_proj.weight", full_int8),
+                        (
+                            "language_model.layers.0.self_attn.q_proj.weight_scale",
+                            full_scale,
+                        ),
+                    ]
+                ),
+            )
+        for n, p in rank_mod.named_parameters():
+            assert torch.equal(p.data, before[n])
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")

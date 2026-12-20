@@ -222,6 +222,20 @@ def _validate_fp8_scale_pairing(
             )
 
 
+def _weight_only_fp8_param_map(
+    fp8_linears: dict[str, torch.nn.Module],
+) -> dict[str, tuple[torch.nn.Module, str]]:
+    """Map every weight-only FP8 linear parameter (weight, scale, bias) to ``(module, kind)``."""
+    param_map: dict[str, tuple[torch.nn.Module, str]] = {}
+    for weight_name, sub in fp8_linears.items():
+        prefix = weight_name[: -len("weight")]
+        param_map[weight_name] = (sub, "weight")
+        param_map[f"{prefix}weight_scale"] = (sub, "weight_scale")
+        if sub.bias is not None:
+            param_map[f"{prefix}bias"] = (sub, "bias")
+    return param_map
+
+
 def _apply_generic_fp8_updates(
     module: torch.nn.Module,
     entries: list[tuple[str, torch.Tensor, Any]],
@@ -236,13 +250,10 @@ def _apply_generic_fp8_updates(
             "layerwise-offloaded modules."
         )
 
-    scale_to_linear = {
-        f"{weight_name[: -len('weight')]}weight_scale": sub
-        for weight_name, sub in fp8_linears.items()
-    }
+    fp8_param_map = _weight_only_fp8_param_map(fp8_linears)
     offloaded_meta: dict[str, tuple[torch.Size, torch.dtype]] = {}
     if offload_managers:
-        for name in (*fp8_linears, *scale_to_linear):
+        for name in set(fp8_param_map) | {n for n, _, _ in entries}:
             for manager in offload_managers:
                 host = manager.get_cpu_weight(name)
                 if host is not None:
@@ -252,40 +263,38 @@ def _apply_generic_fp8_updates(
     promoted_fp8 = {
         weight_name: sub
         for weight_name, sub in fp8_linears.items()
-        if is_promoted_fp8_linear(sub) and weight_name not in offloaded_meta
+        if is_promoted_fp8_linear(sub)
+        and (
+            weight_name not in offloaded_meta
+            or sub.weight.shape == offloaded_meta[weight_name][0]
+        )
     }
 
-    # validate the full batch before mutating any live parameter
+    # validate the full batch before mutating any live parameter or host buffer
     _validate_fp8_scale_pairing(fp8_linears, {n for n, _, _ in entries})
     for name, tensor, shard_id in entries:
-        if name in fp8_linears:
+        if name in fp8_param_map:
             if shard_id is not None:
                 raise ValueError(
                     f"Fused shard updates are not supported for weight-only FP8 "
                     f"parameter {name}"
                 )
+            sub, kind = fp8_param_map[name]
             local_shape = (
                 offloaded_meta[name][0]
                 if name in offloaded_meta
                 else model_params[name].shape
             )
-            validate_loaded_fp8_tensor(
-                fp8_linears[name], "weight", tensor, local_shape=local_shape
-            )
-        elif name in scale_to_linear:
-            if shard_id is not None:
+            validate_loaded_fp8_tensor(sub, kind, tensor, local_shape=local_shape)
+        elif name in offloaded_meta:
+            host_shape, _ = offloaded_meta[name]
+            if not isinstance(tensor, DTensor) and tuple(tensor.shape) != tuple(
+                host_shape
+            ):
                 raise ValueError(
-                    f"Fused shard updates are not supported for weight-only FP8 "
-                    f"parameter {name}"
+                    f"Shape mismatch for {name}: "
+                    f"expected={tuple(host_shape)}, loaded={tuple(tensor.shape)}"
                 )
-            local_shape = (
-                offloaded_meta[name][0]
-                if name in offloaded_meta
-                else model_params[name].shape
-            )
-            validate_loaded_fp8_tensor(
-                scale_to_linear[name], "weight_scale", tensor, local_shape=local_shape
-            )
         elif not offload_managers and name in model_params:
             param = model_params[name]
             if (
@@ -304,34 +313,50 @@ def _apply_generic_fp8_updates(
     for name, tensor, shard_id in entries:
         if name in promoted_fp8:
             promoted_weight_updates[name] = tensor
+            # if a promoted weight also has a host buffer, update the host buffer too
+            if name in offloaded_meta:
+                regular_entries.append((name, tensor, shard_id))
         else:
             regular_entries.append((name, tensor, shard_id))
 
-    # write scales and non-promoted weights first so promoted weights rebuild against final scales
+    # write scales, biases, and host/non-promoted weights first, streaming one
+    # offloaded shard at a time so temporary TP slices are freed immediately
     if offload_managers:
-        weight_dict: dict[str, torch.Tensor] = {}
-        for name, tensor, _ in regular_entries:
+        remaining_entries: list[tuple[str, torch.Tensor, Any]] = []
+        for name, tensor, shard_id in regular_entries:
             if name in offloaded_meta:
                 local_shape, host_dtype = offloaded_meta[name]
-                if name in fp8_linears:
-                    tensor = slice_loaded_fp8_tensor(
-                        fp8_linears[name], "weight", tensor, local_shape
+                local_tensor = tensor
+                if name in fp8_param_map:
+                    sub, kind = fp8_param_map[name]
+                    local_tensor = slice_loaded_fp8_tensor(
+                        sub, kind, tensor, local_shape
                     ).to(host_dtype)
-                elif name in scale_to_linear:
-                    tensor = slice_loaded_fp8_tensor(
-                        scale_to_linear[name], "weight_scale", tensor, local_shape
-                    ).to(host_dtype)
-            weight_dict[name] = tensor
-        offloaded_names: set[str] = set()
-        for manager in offload_managers:
-            offloaded_names.update(manager.update_cpu_weights(weight_dict))
-        remaining = ((n, w) for n, w in weight_dict.items() if n not in offloaded_names)
-        load_weights_into_model(remaining, model_params)
+                updated = False
+                for manager in offload_managers:
+                    if name in (manager.update_cpu_weights({name: local_tensor}) or ()):
+                        updated = True
+                del local_tensor
+                if not updated:
+                    remaining_entries.append((name, tensor, shard_id))
+            else:
+                remaining_entries.append((name, tensor, shard_id))
+        if remaining_entries:
+            load_weights_into_model(remaining_entries, model_params)
     else:
         load_weights_into_model(regular_entries, model_params)
 
     for weight_name, loaded_weight in promoted_weight_updates.items():
-        update_promoted_fp8_weight_in_place(promoted_fp8[weight_name], loaded_weight)
+        sub = promoted_fp8[weight_name]
+        scale_override = None
+        if weight_name in offloaded_meta:
+            scale_name = f"{weight_name[: -len('weight')]}weight_scale"
+            for manager in offload_managers:
+                host_scale = manager.get_cpu_weight(scale_name)
+                if host_scale is not None:
+                    scale_override = host_scale
+                    break
+        update_promoted_fp8_weight_in_place(sub, loaded_weight, scale=scale_override)
 
 
 def _load_weights_into_module(
@@ -424,6 +449,7 @@ def _update_with_module_loader(
     _validate_weight_update_source(module, weights_path=weights_path)
     entries = list(weights_iter)
     fp8_linears = _weight_only_fp8_linears(module)
+    fp8_param_map = _weight_only_fp8_param_map(fp8_linears)
     check = _UpdateTargets(
         module,
         shape_only=True,
@@ -440,11 +466,15 @@ def _update_with_module_loader(
         target = (
             name if name in check or param_name is None else param_name(name, check)
         )
-        if target is not None and target in check.promoted_fp8:
-            validate_loaded_fp8_tensor(check.promoted_fp8[target], "weight", tensor)
-            entries[index] = (target, tensor)
-            promoted_weight_entries[target] = index
-            continue
+        if target is not None and target in fp8_param_map:
+            sub, kind = fp8_param_map[target]
+            validate_loaded_fp8_tensor(
+                sub, kind, tensor, local_shape=check.local_shape(target)
+            )
+            if kind == "weight" and target in check.promoted_fp8:
+                entries[index] = (target, tensor)
+                promoted_weight_entries[target] = index
+                continue
         dtype = (
             None
             if target is None or target in whole_only
@@ -580,6 +610,13 @@ class _UpdateTargets(Mapping):
 
     def names_for_ids(self, param_ids: set[int]) -> set[str]:
         return {name for name, param in self._params.items() if id(param) in param_ids}
+
+    def local_shape(self, name: str) -> torch.Size | None:
+        param = self._params.get(name)
+        if param is None:
+            return None
+        _, host = self._host_value(name, param)
+        return (param if host is None else host).shape
 
     def local_dtype(self, name: str, tensor: torch.Tensor) -> torch.dtype | None:
         """The dtype of the parameter named ``name`` if ``tensor`` has its local

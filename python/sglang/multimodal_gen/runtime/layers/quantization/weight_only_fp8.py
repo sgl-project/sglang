@@ -445,6 +445,11 @@ def _maybe_promote_fp8_weight(module: nn.Module, x_dtype: torch.dtype) -> None:
     if weight.dtype != FP8_WEIGHT_DTYPE:
         module._fp8_dequant_decided = True
         return
+    if getattr(weight, "_sglang_layerwise_offloaded", False):
+        # streamed parameters are owned by LayerwiseOffloadManager; replacing
+        # module.weight would detach them from the manager's cached targets
+        module._fp8_dequant_decided = True
+        return
     if weight.device.type != "cuda":
         return
     if torch.cuda.is_current_stream_capturing():
@@ -628,6 +633,16 @@ def _fp8_partition_spec(
     return None, None, False
 
 
+def _fp8_param_for_kind(module: nn.Module, kind: str) -> nn.Parameter:
+    if kind == "weight":
+        return module.weight
+    if kind == "weight_scale":
+        return module.weight_scale
+    if kind == "bias" and module.bias is not None:
+        return module.bias
+    raise ValueError(f"Unsupported weight-only FP8 parameter kind: {kind!r}")
+
+
 def validate_loaded_fp8_tensor(
     module: nn.Module,
     kind: str,
@@ -635,18 +650,15 @@ def validate_loaded_fp8_tensor(
     local_shape: torch.Size | None = None,
 ) -> None:
     """Validate dtype and local-or-full shape for a weight-only FP8 update without allocating."""
-    if kind not in ("weight", "weight_scale"):
-        raise ValueError(f"Unsupported weight-only FP8 parameter kind: {kind!r}")
-    expected_dtype = FP8_WEIGHT_DTYPE if kind == "weight" else module.weight_scale.dtype
+    param = _fp8_param_for_kind(module, kind)
+    expected_dtype = FP8_WEIGHT_DTYPE if kind == "weight" else param.dtype
     if not loaded_weight.dtype.is_floating_point:
         raise ValueError(
             f"Cannot update {type(module).__name__}.{kind} ({expected_dtype}) "
             f"from a {loaded_weight.dtype} tensor"
         )
     if local_shape is None:
-        local_shape = (
-            module.weight.shape if kind == "weight" else module.weight_scale.shape
-        )
+        local_shape = param.shape
     partition_dim, full_dim_size, allow_scalar = _fp8_partition_spec(module, kind)
     loaded_shape = _normalize_loaded_shape(
         loaded_weight.shape, allow_scalar=allow_scalar
@@ -671,10 +683,9 @@ def slice_loaded_fp8_tensor(
     local_shape: torch.Size | None = None,
 ) -> torch.Tensor:
     """Return the rank-local slice of a weight-only FP8 tensor without double-narrowing."""
+    param = _fp8_param_for_kind(module, kind)
     if local_shape is None:
-        local_shape = (
-            module.weight.shape if kind == "weight" else module.weight_scale.shape
-        )
+        local_shape = param.shape
     if isinstance(module, WeightOnlyFP8MergedColumnParallelLinear):
         return _slice_merged_tensor(
             loaded_weight,
@@ -712,21 +723,24 @@ def slice_loaded_fp8_tensor(
 
 
 def update_promoted_fp8_weight_in_place(
-    module: nn.Module, loaded_weight: torch.Tensor
+    module: nn.Module,
+    loaded_weight: torch.Tensor,
+    *,
+    scale: torch.Tensor | None = None,
 ) -> None:
     """Rebuild a promoted weight-only FP8 linear's compute-dtype weight in place.
 
     Preserves ``module.weight`` and its storage address (keeping captured CUDA
     graphs valid) while bounding temporary memory to a single projection.
-    ``module.weight_scale`` must already hold the target rank-local scales.
+    ``module.weight_scale`` (or ``scale`` when passed) must hold the target
+    rank-local scales.
     """
     local_weight = slice_loaded_fp8_tensor(
         module, "weight", loaded_weight, module.weight.shape
     )
     local_fp8 = local_weight.to(device=module.weight.device, dtype=FP8_WEIGHT_DTYPE)
-    scale = module.weight_scale.data.to(
-        device=module.weight.device, dtype=module.weight.dtype
-    )
+    scale_src = module.weight_scale.data if scale is None else scale
+    scale_cast = scale_src.to(device=module.weight.device, dtype=module.weight.dtype)
     # copy_ + mul_ matches dequantize_rowwise_fp8_weight without allocating a second matrix
     module.weight.data.copy_(local_fp8)
-    module.weight.data.mul_(scale.unsqueeze(1))
+    module.weight.data.mul_(scale_cast.unsqueeze(1))

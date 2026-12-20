@@ -549,6 +549,8 @@ def srt_text_param_name(params: dict, name: str) -> tuple[str, object]:
     A fused srt projection holds q/k/v or gate/up as shards of one parameter;
     a quantized one holds a diffusion layer per checkpoint projection.
     """
+    if name in params:
+        return name, None
     for checkpoint_part, fused_part, shard_id in _STACKED_PARAMS:
         if checkpoint_part in name:
             fused = name.replace(checkpoint_part, fused_part)
@@ -556,8 +558,6 @@ def srt_text_param_name(params: dict, name: str) -> tuple[str, object]:
                 return fused, shard_id
             inner = name.replace(checkpoint_part, fused_part + checkpoint_part[1:])
             return inner, None
-    if name in params:
-        return name, None
     # a quantized row projection: `o_proj.weight` -> `o_proj.o_proj.weight`
     module, _, leaf = name.rpartition(".")
     projection = module.rpartition(".")[2]
