@@ -446,7 +446,7 @@ def repeat_indices_over_layers(
     (K+V ptrs, 2×N entries).
     """
     offsets = np.arange(num_layers, dtype=np.int32) * layer_length
-    return (offsets[:, None] + indices[None, :]).ravel().astype(np.int32)
+    return (offsets[:, None] + indices[None, :]).ravel().astype(np.int32, copy=False)
 
 
 class NixlKVManager(StagingManagerMixin, CommonKVManager):

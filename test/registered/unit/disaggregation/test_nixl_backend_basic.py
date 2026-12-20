@@ -31,6 +31,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     _STATE_LAYOUT,
     NixlKVManager,
     num_kv_slots,
+    repeat_indices_over_layers,
 )
 from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
@@ -1153,6 +1154,18 @@ class TestNixlStaging(CustomTestCase):
 
 
 class TestNixlTransportWrites(CustomTestCase):
+    def test_prepared_indices_are_flat_layer_major_int32(self):
+        for dtype in (np.int32, np.int64):
+            with self.subTest(dtype=dtype):
+                slots = np.array([3, 0, 1, 0], dtype=dtype)[::2]
+                indices = repeat_indices_over_layers(
+                    slots, num_layers=3, layer_length=8
+                )
+                np.testing.assert_array_equal(indices, [3, 1, 11, 9, 19, 17])
+                self.assertEqual(indices.dtype, np.int32)
+                self.assertTrue(indices.flags.c_contiguous)
+                self.assertFalse(np.shares_memory(indices, slots))
+
     def test_failed_registration_is_registered_again_on_retry(self):
         """A registration NIXL rejected must not count as registered: retrying
         it has to call NIXL again rather than return as if it had succeeded."""
