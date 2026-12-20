@@ -48,6 +48,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_fp8_rowwise": "quantization.fp8_rowwise_triton",
     "fp8_rowwise": "quantization.fp8_rowwise_triton",
     "fused_gelu_tanh_cat": "activation.gelu_tanh_cat_jit",
+    "try_gelu_erf_lookup": "activation.gelu_erf_lookup_triton",
     "load_extension_with_recovery": "sglang.srt.utils.cpp_extension_loader",
     # Normalization: RMSNorm / LayerNorm / GroupNorm and their fused epilogues
     "can_defer_flux2_gated_residual": "norm.flux2_gated_resnorm_jit",
@@ -388,6 +389,9 @@ _register("residual_gate_fp32", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("apply_matrix_rope", KernelBackend.TRITON, spec.CUDA_ONLY, op="matrix_rope")
 _register("fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
 _register("fused_gelu_tanh_cat", KernelBackend.JIT, spec.CUDA_ONLY, op="gelu_tanh_cat")
+_register(
+    "try_gelu_erf_lookup", KernelBackend.TRITON, spec.CUDA_ONLY, op="gelu_erf_lookup"
+)
 for _symbol in (
     "apply_rms_weight_bf16",
     "head_rmsnorm_fp32_bitexact",
