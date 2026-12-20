@@ -5,6 +5,9 @@ from unittest.mock import Mock
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     _record_spec_verify,
 )
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.spec_decoding_metrics import populate_spec_info
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -49,3 +52,25 @@ class TestProposalCounts(unittest.TestCase):
         self.assertEqual(meta["spec_accept_rate"], 7 / 8)
         self.assertEqual(meta["spec_target_only_ct"], 1)
         self.assertEqual(meta["spec_accept_length"], 10 / 3)
+
+    def test_interval_weights_each_verify_by_batch_size(self):
+        reporter = SimpleNamespace(
+            spec_num_accept_tokens=0,
+            spec_num_correct_drafts=0,
+            spec_num_proposed_drafts=0,
+            spec_num_forward_ct=0,
+            spec_num_block_accept_tokens=0,
+            spec_num_cap_tokens=0,
+        )
+        for bs, width, accepted in [(2, 2, 1), (1, 8, 6)]:
+            result = GenerationBatchResult(speculative_num_draft_tokens=width)
+            SchedulerMetricsReporter.update_spec_metrics(
+                reporter,
+                bs,
+                num_correct_drafts=accepted,
+                num_accept_tokens=accepted + bs,
+                num_proposed_drafts=bs * result.proposals_per_request,
+            )
+        self.assertEqual(reporter.spec_num_proposed_drafts, 9)
+        self.assertEqual(reporter.spec_num_correct_drafts, 7)
+        self.assertEqual(reporter.spec_num_forward_ct, 3)
