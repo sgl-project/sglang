@@ -1424,6 +1424,82 @@ class TestReleaseReqStatesOnFailure(CustomTestCase):
                 asyncio.run(drive(dispatched))
 
 
+class TestParallelSamplingWarmup(CustomTestCase):
+    def _dispatch(self, length, *, page=64, chunk=64, hybrid=True, **overrides):
+        tm = _make_tm_for_generate(self)
+        tm.disaggregation_mode = DisaggregationMode.NULL
+        tm.mm_processor = None
+        ids = array("q", range(length))
+        tokenized = TokenizedGenerateReqInput(
+            input_text=None,
+            input_ids=ids,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=4),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        for key, value in overrides.items():
+            setattr(tokenized, key, value)
+        tm._tokenize_one_request = AsyncMock(return_value=tokenized)
+        tm._send_one_request = AsyncMock()
+
+        async def wait(req, request=None, **kwargs):
+            yield {"meta_info": {"id": req.rid}}
+
+        tm._wait_one_response = wait
+        obj = GenerateReqInput(
+            input_ids=list(ids), sampling_params={"n": 8, "max_new_tokens": 4}
+        )
+
+        async def drive():
+            return [out async for out in tm.generate_request(obj)]
+
+        with get_context().override_server_args(
+            page_size=page,
+            uses_mamba_radix_cache=hybrid,
+            disable_radix_cache=False,
+            mamba_radix_cache_strategy="extra_buffer",
+            _mamba_cache_chunk_size=chunk,
+        ):
+            asyncio.run(drive())
+
+        warmup, *samples = [
+            call.args[0] for call in tm._send_one_request.await_args_list
+        ]
+        self.assertEqual(warmup.sampling_params.max_new_tokens, 0)
+        self.assertEqual(len(samples), 8)
+        self.assertEqual(ids, array("q", range(length)))
+        for sample in samples:
+            self.assertEqual(sample.input_ids, ids)
+            self.assertEqual(sample.sampling_params.max_new_tokens, 4)
+        return warmup.input_ids
+
+    def test_only_the_warmup_ends_at_the_last_reusable_checkpoint(self):
+        self.assertEqual(self._dispatch(128), array("q", range(64)))
+        self.assertEqual(
+            self._dispatch(256, page=32, chunk=128), array("q", range(128))
+        )
+
+    def test_preserve_short_partial_and_ineligible_prompts(self):
+        for length in (1, 63, 64, 65, 127, 129):
+            with self.subTest(length=length):
+                self.assertEqual(self._dispatch(length), array("q", range(length)))
+        for options in (
+            {"hybrid": False},
+            {"page": 1},
+            {"return_logprob": True},
+            {"token_type_ids": [0] * 128},
+            {"lora_id": "adapter"},
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self._dispatch(128, **options), array("q", range(128)))
+
+
 class TestParallelStreamTaskCleanup(CustomTestCase):
     def test_failing_choice_cancels_and_closes_sibling_waiters(self):
         tm = _make_tokenizer_manager(self)
