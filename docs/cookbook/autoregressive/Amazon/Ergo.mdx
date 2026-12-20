@@ -536,6 +536,104 @@ if choice.message.tool_calls:
 
 </Accordion>
 
+#### Tool-call grammar on the native `/generate` API
+
+`/generate` has no `tools` field, so the server builds no tool-call grammar for it. To constrain tool calls there, pass the grammar as `sampling_params.structural_tag`: an [xgrammar structural tag](/docs/advanced_features/structured_outputs) that names the CONTROL tokens by ID.
+
+- **Token IDs in, token IDs out:** Text that spells a CONTROL token does not encode to its ID, and decoded text omits CONTROL tokens. Send the prompt as `input_ids` and read tool calls from `output_ids`.
+- **The tag starts after the reasoning block:** The tag describes the output after the reasoning block, and the server reads from the prompt whether that block is still open. When the prompt ends inside it (`Assistant<ctrl0><ctrl1>`), the tag starts after `<ctrl2>`; when the prompt ends after `<ctrl2>`, the tag starts at the first output token.
+- **Leave `require_reasoning` unset:** An explicit value overrides what the prompt says. `false` on a prompt that ends inside the block masks `<ctrl2>`, so the block cannot close; `true` on a prompt that ends after it masks `<ctrl3>`.
+
+<Accordion title="Native API tool-call grammar example (Python)">
+
+```python Native API tool-call grammar example
+import json
+
+import requests
+import sentencepiece as spm
+
+# tokenizer.model from the checkpoint directory.
+sp = spm.SentencePieceProcessor(model_file="tokenizer.model")
+REASONING_OPEN, CALL_OPEN, CALL_CLOSE, TURN_END = (
+    sp.piece_to_id(piece) for piece in ("<ctrl1>", "<ctrl3>", "<ctrl4>", "<ctrl100>")
+)
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"location": {"type": "string"}},
+                "required": ["location"],
+            },
+        },
+    }
+]
+
+
+def call_tag(function):
+    # A strict tool takes its own schema; any other tool takes any JSON object.
+    schema = function["parameters"] if function.get("strict") else {"type": "object"}
+    return {
+        "type": "tag",
+        "begin": {"type": "token", "token": CALL_OPEN},
+        "content": {
+            "type": "sequence",
+            "elements": [
+                {
+                    "type": "const_string",
+                    "value": '{"name":' + json.dumps(function["name"]) + ',"arguments":',
+                },
+                {
+                    "type": "json_schema",
+                    "json_schema": schema,
+                    "any_order": True,
+                    "max_whitespace_cnt": 4,
+                },
+                {"type": "const_string", "value": "}"},
+            ],
+        },
+        "end": {"type": "token", "token": CALL_CLOSE},
+    }
+
+
+# Between calls, the output may reopen reasoning, open a call, or end the turn.
+allowed = {REASONING_OPEN, CALL_OPEN, TURN_END, sp.eos_id()}
+special = [i for i in range(sp.vocab_size()) if sp.is_control(i) or i == sp.unk_id()]
+structural_tag = {
+    "type": "structural_tag",
+    "format": {
+        "type": "token_triggered_tags",
+        "trigger_tokens": [CALL_OPEN],
+        "tags": [call_tag(tool["function"]) for tool in tools],
+        "exclude_tokens": [i for i in special if i not in allowed],
+    },
+}
+
+# PROMPT_IDS: the chat prompt as token IDs, for example ending with Assistant<ctrl0><ctrl1>.
+response = requests.post(
+    "http://localhost:30000/generate",
+    json={
+        "input_ids": PROMPT_IDS,
+        "sampling_params": {
+            "max_new_tokens": 1024,
+            "structural_tag": json.dumps(structural_tag),
+        },
+    },
+)
+output_ids = response.json()["output_ids"]
+if CALL_OPEN in output_ids:
+    start = output_ids.index(CALL_OPEN) + 1
+    end = output_ids.index(CALL_CLOSE, start)
+    call = json.loads(sp.decode(output_ids[start:end]))
+    print(call["name"], call["arguments"])
+```
+
+</Accordion>
+
 ### 3.3 HiCache (hierarchical KV caching)
 
 For long-context multi-turn coding sessions, select **HiCache → L1 + L2 (host DRAM)** in Deployment to spill evicted KV pages into pinned host memory (`160 GiB` per GPU rank on Vera Rubin, `120 GiB` on Blackwell by default) instead of recomputing shared prefixes. Adjust `--hicache-size` to fit your node's available host RAM, and change `--hicache-write-policy` (`write_through`, `write_through_selective`, or `write_back`) in the Playground. See the [HiCache documentation](/docs/advanced_features/hicache) for storage-tier (L3) options.
