@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import EnvStr, envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
@@ -2827,7 +2828,26 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         from prometheus_client import Histogram as _PromHistogram
 
         Histogram = self._histogram_cls or _PromHistogram
-        buckets = (0.001, 0.01, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600)
+        buckets = get_histogram_conf_from_env(envs.SGLANG_BUCKET_KV_CACHE_PAGE_DURATION)
+        if buckets is None:
+            buckets = [
+                0.001,
+                0.01,
+                0.1,
+                0.5,
+                1,
+                5,
+                10,
+                30,
+                60,
+                120,
+                300,
+                600,
+                1800,
+                3600,
+                7200,
+                14400,
+            ]
 
         def histogram(name: str, documentation: str):
             return Histogram(
@@ -3262,15 +3282,13 @@ class EncoderMetricsCollector(_StatLoggerDIMixin):
         ).observe(latency_seconds)
 
 
-def get_histogram_conf_from_env(env_var_name: str) -> Optional[List[float]]:
-    """
-    Get the histogram configuration from the environment variable.
-    env value should be like "0.1,0.2,0.5,1,2"
-    """
-    if env_var_name not in os.environ:
-        return None
-    # if the env var is not set or empty, return None
-    env_var_value = os.environ[env_var_name]
+def get_histogram_conf_from_env(env_var_name: EnvStr | str) -> Optional[List[float]]:
+    """Read comma-separated bucket bounds from a setting or a legacy variable name."""
+    env_var_value = (
+        env_var_name.get()
+        if isinstance(env_var_name, EnvStr)
+        else os.environ.get(env_var_name)
+    )
     if not env_var_value:
         return None
     return [float(x) for x in env_var_value.split(",")]

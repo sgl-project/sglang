@@ -177,8 +177,18 @@ state, time in host memory and storage, and allocations outside the cache.
 Lifetime and idle counts cover completed sampled residencies. A frequently
 reused page can contribute many gaps while it is still resident.
 
-The following query estimates the 95th percentile of idle time at eviction
-over ten minutes for each scheduler rank.
+All three histograms use finite bucket bounds from 0.001 seconds to 4 hours,
+including 30 minutes, 1 hour, 2 hours and 4 hours. If a quantile falls in the
+`+Inf` bucket, Prometheus returns the highest finite bound.
+
+To replace the bounds for all three histograms, set
+`SGLANG_BUCKET_KV_CACHE_PAGE_DURATION` to an increasing, comma-separated list
+of seconds, for example `0.1,1,10,60,600,1800,3600,7200,14400,28800`.
+Leaving it unset or empty uses the defaults.
+
+The following query estimates the 95th percentile of idle time for pages
+evicted in the last ten minutes on each scheduler rank. The ten-minute window
+applies to eviction events. A page can have been idle for hours.
 
 ```promql
 histogram_quantile(
@@ -194,7 +204,7 @@ With DP attention, `tp_rank` and `dp_rank` identify attention ranks.
 To combine ranks, sum bucket rates across ranks before computing the quantile
 and keep `le`. Each rank contributes observations for its own shard, so a sum
 of counts across ranks can include multiple observations for the same prefix.
-Keep sampling rates consistent across the instances you aggregate.
+Use the same bucket bounds and sampling rate across the instances you aggregate.
 
 ## Request-level time per output token (TPOT)
 
