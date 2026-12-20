@@ -12,8 +12,8 @@ import msgspec
 from huggingface_hub.utils import validate_repo_id
 from safetensors import safe_open
 
+from sglang.multimodal_gen.runtime.loader.weights.hub import snapshot_download
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.weights.hub import snapshot_download
 
 logger = init_logger(__name__)
 

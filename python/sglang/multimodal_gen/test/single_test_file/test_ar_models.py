@@ -18,7 +18,7 @@ from pathlib import Path
 
 import torch
 
-from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.test.test_utils import (
     DEFAULT_AR_MODEL_NAME_FOR_TEST,
     find_free_port,

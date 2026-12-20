@@ -6,8 +6,8 @@ import requests
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import get_hf_config
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.weights.hub import get_hf_config
 
 logger = logging.getLogger(__name__)
 

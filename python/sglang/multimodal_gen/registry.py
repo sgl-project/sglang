@@ -61,6 +61,10 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     is_sensenova_u1_model,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    load_dict,
+    maybe_download_model_index,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -69,10 +73,6 @@ from sglang.multimodal_gen.runtime.utils.external_model_package import (
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.process import defer_full_gc_for_imports
-from sglang.multimodal_gen.runtime.weights.hub import (
-    load_dict,
-    maybe_download_model_index,
-)
 
 logger = init_logger(__name__)
 

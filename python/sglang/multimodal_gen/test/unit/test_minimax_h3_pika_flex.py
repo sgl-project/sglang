@@ -13,6 +13,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 )
 from sglang.multimodal_gen.configs.sample.minimax_h3 import PikaH3FlexSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
+    is_model_overlay,
+    resolve_model_overlay,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
     MiniMaxH3DenoiseBranch,
     _minimax_h3_renoise_target_rows_,
@@ -26,10 +30,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
     minimax_h3_time_shift_sigmas,
-)
-from sglang.multimodal_gen.runtime.weights.overlay import (
-    is_model_overlay,
-    resolve_model_overlay,
 )
 
 PIKA_KNOTS = (1000, 750, 500, 250, 100, 40)

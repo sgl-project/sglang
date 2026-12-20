@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from filelock import FileLock
 
-from sglang.multimodal_gen.runtime.weights import overlay as model_overlay
-from sglang.multimodal_gen.runtime.weights.overlay import (
+from sglang.multimodal_gen.runtime.loader.weights import overlay as model_overlay
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
     _copytree_link_or_copy,
     get_diffusion_cache_root,
 )

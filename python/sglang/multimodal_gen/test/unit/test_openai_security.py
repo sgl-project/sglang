@@ -1008,7 +1008,7 @@ def test_upscaler_uses_bounded_cache(monkeypatch):
 
 
 def test_rife_uses_bounded_cache(monkeypatch):
-    import sglang.multimodal_gen.runtime.weights.hub as hf
+    import sglang.multimodal_gen.runtime.loader.weights.hub as hf
 
     class FakeModel:
         def __init__(self):

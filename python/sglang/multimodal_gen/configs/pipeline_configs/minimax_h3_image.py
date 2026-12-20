@@ -129,11 +129,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         cached = self.__dict__.get("_release_metadata_cache")
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model_index,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
             MiniMaxH3ReleaseMetadata,
-        )
-        from sglang.multimodal_gen.runtime.weights.hub import (
-            maybe_download_model_index,
         )
 
         metadata = MiniMaxH3ReleaseMetadata.from_model_index(
@@ -160,11 +160,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
         from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
             minimax_h3_image_pdd_grid,
-        )
-        from sglang.multimodal_gen.runtime.weights.hub import (
-            maybe_download_model,
         )
 
         if envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS:

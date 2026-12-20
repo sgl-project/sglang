@@ -39,6 +39,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
 )
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    is_explicit_weight_file_reference,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
@@ -96,9 +99,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
 )
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.weights.source import (
-    is_explicit_weight_file_reference,
-)
 from sglang.srt.environ import envs as srt_envs
 from sglang.srt.environ import validate_env_values
 from sglang.srt.multimodal.media_io import configure_media_url_security

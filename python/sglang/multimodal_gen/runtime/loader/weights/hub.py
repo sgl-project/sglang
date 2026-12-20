@@ -46,16 +46,16 @@ from sglang.multimodal_gen.runtime.loader.quantization import (
 )
 from sglang.multimodal_gen.runtime.loader.utils import _clean_hf_config_inplace
 from sglang.multimodal_gen.runtime.loader.weight_utils import get_lock
-from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.weights.overlay import (
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
     maybe_load_overlay_model_index,
     maybe_resolve_overlay_model_path,
 )
-from sglang.multimodal_gen.runtime.weights.source import (
+from sglang.multimodal_gen.runtime.loader.weights.source import (
     is_metadata_only_component,
     resolve_weight,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import check_gguf_file
 from sglang.utils import is_in_ci

@@ -9,6 +9,10 @@ from typing import Any, cast
 from huggingface_hub import hf_hub_download, snapshot_download
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    maybe_download_model,
+    verify_model_config_and_directory,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -32,10 +36,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.weights.hub import (
-    maybe_download_model,
-    verify_model_config_and_directory,
-)
 
 logger = init_logger(__name__)
 

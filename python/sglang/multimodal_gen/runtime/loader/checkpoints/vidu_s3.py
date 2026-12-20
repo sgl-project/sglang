@@ -111,7 +111,7 @@ def download_vidu_s3_snapshot(
     component_paths: Collection[str],
 ) -> str:
     """Fetch only the files consumed by this variant at the resolved revision."""
-    from sglang.multimodal_gen.runtime.weights.hub import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         maybe_download_model,
     )
 

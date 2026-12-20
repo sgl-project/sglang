@@ -369,7 +369,7 @@ class FrameInterpolator:
         (the default) the weights are downloaded (and cached) automatically
         from ``elfgum/RIFE-4.22.lite`` via ``maybe_download_model()``.
         """
-        from sglang.multimodal_gen.runtime.weights.hub import (
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
             maybe_download_model,
         )
 
