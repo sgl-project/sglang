@@ -197,6 +197,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    mamba_checkpoint_grid,
 )
 from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
@@ -2374,6 +2375,55 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 yield out
 
+    def _align_parallel_sampling_warmup(
+        self, req: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]
+    ) -> None:
+        """Align only the private warmup copy for plain token-ID prompts."""
+        if not isinstance(req, TokenizedGenerateReqInput):
+            return
+        mamba = get_exec().mamba
+        page_size = get_schedule().page_size
+        if (
+            not mamba.uses_mamba_radix_cache
+            or page_size is None
+            or page_size <= 1
+            or not mamba.enable_mamba_extra_buffer
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or get_parallel().dcp_enabled
+            or get_exec().dllm.dllm_algorithm is not None
+        ):
+            return
+
+        # Requests with prompt-relative metadata must keep the full sequence.
+        if (
+            not req.input_ids
+            or req.input_text is not None
+            or req.mm_inputs is not None
+            or req.need_wait_for_mm_inputs
+            or req.input_embeds is not None
+            or req.positional_embed_overrides is not None
+            or req.token_type_ids is not None
+            or req.session_params is not None
+            or req.session_id is not None
+            or req.lora_id is not None
+            or req.kv_hints is not None
+            or req.return_logprob
+            or req.return_hidden_states
+            or req.return_routed_experts
+            or req.return_indexer_topk
+            or req.custom_logit_processor is not None
+            or req.multi_item_delimiter_indices is not None
+            or req.token_indices_to_pool is not None
+        ):
+            return
+
+        # Req._compute_max_prefix_len leaves the last token for logits. At
+        # an exact boundary the final Mamba state is one checkpoint too far
+        # for the samples. A partial tail already tracks the preceding grid.
+        grid = mamba_checkpoint_grid(page_size)
+        if len(req.input_ids) > grid and len(req.input_ids) % grid == 0:
+            req.input_ids = req.input_ids[:-grid]
+
     async def _handle_batch_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2448,6 +2498,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
                 tokenized_obj.sampling_params.max_new_tokens = 0
                 tokenized_obj.stream = False
+                self._align_parallel_sampling_warmup(tokenized_obj)
                 self._init_req_state(tmp_obj)
                 request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
                 await self._send_one_request(tokenized_obj)
