@@ -1,8 +1,13 @@
 import os
 import subprocess
 import sys
+import textwrap
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import psutil
 
 from sglang.srt.utils import process as process_utils
 from sglang.srt.utils.process import kill_process_tree
@@ -143,6 +148,65 @@ class TestKillProcessTree(CustomTestCase):
                     timeout=20,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_pid1_simulated_subprocess_exits_nonzero_and_kills_child(self):
+        """A BaseException handler cannot prevent exit or spare children."""
+        script = textwrap.dedent(
+            """
+            import os
+            import subprocess
+            import sys
+
+            import psutil
+
+            from sglang.srt.utils.process import kill_process_tree
+
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            print(child.pid, flush=True)
+
+            orig_kill = psutil.Process.kill
+            my_pid = os.getpid()
+
+            def pid1_like_kill(self):
+                if self.pid == my_pid:
+                    return None
+                return orig_kill(self)
+
+            psutil.Process.kill = pid1_like_kill
+
+            try:
+                kill_process_tree(my_pid)
+            except BaseException:
+                # os._exit must bypass BaseException / SystemExit handlers.
+                os._exit(99)
+            os._exit(98)
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(process_utils.__file__).resolve().parents[3],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertTrue(result.stdout.strip().isdigit(), result.stderr)
+        child_pid = int(result.stdout)
+        try:
+            child = psutil.Process(child_pid)
+            deadline = time.monotonic() + 5
+            while child.status() != psutil.STATUS_ZOMBIE:
+                if time.monotonic() >= deadline:
+                    child.kill()
+                    self.fail(f"Child {child_pid} survived kill_process_tree")
+                time.sleep(0.05)
+        except psutil.NoSuchProcess:
+            pass
+        self.assertEqual(result.returncode, 1, result.stderr)
 
 
 if __name__ == "__main__":
