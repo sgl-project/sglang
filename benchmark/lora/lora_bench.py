@@ -29,12 +29,12 @@ from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
 from sglang.benchmark.datasets.random import sample_random_requests
-from sglang.benchmark.serving import (
+from sglang.benchmark.server_traffic import get_request
+from sglang.benchmark.traffic_metrics import calculate_metrics
+from sglang.benchmark.traffic_requests import (
     RequestFuncInput,
     RequestFuncOutput,
     _create_bench_client_session,
-    calculate_metrics,
-    get_request,
 )
 from sglang.benchmark.utils import get_tokenizer, remove_prefix
 

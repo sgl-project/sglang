@@ -20,7 +20,7 @@ from sglang.kernels.ops.speculative.cache_locs import (
 from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     RecurrentCommitIO,
     SupportsRecurrentCommit,
 )
@@ -34,7 +34,10 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
-from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+from sglang.srt.layers.attention.linear.utils import (
+    kda_replayssm_verify_commits_in_place,
+    verify_scratch_source_rows,
+)
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -757,7 +760,53 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    return token_ids_from_map(hot_token_id, token_map_path)
+
+
+def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
+    """Token ids of a loaded --speculative-token-map, checked before the int64 cast.
+
+    A cast alone would truncate fractional values (0.9 -> 0) into valid-looking ids.
+    Lists are checked element by element in their own Python types, so a float
+    such as 65535.999 cannot round to a whole number first and a bool cannot pass
+    as 0/1; tensors are checked in their stored dtype. Whole-number floats load.
+    """
+
+    def reject(detail: str):
+        raise ValueError(
+            f"--speculative-token-map {source}: token ids must be integers; {detail}"
+        )
+
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            reject(f"got a {value.dtype} tensor")
+        if value.is_floating_point() and not bool(
+            (torch.isfinite(value) & (value == value.trunc())).all()
+        ):
+            reject(f"the {value.dtype} tensor holds values that are not whole numbers")
+        if value.is_floating_point():
+            _warn_float_token_map(source, str(value.dtype))
+        return value.to(torch.int64)
+    if not isinstance(value, (list, tuple)):
+        reject(f"expected a list or tensor of ids, got {type(value).__name__}")
+    for item in value:
+        whole = (isinstance(item, int) and not isinstance(item, bool)) or (
+            isinstance(item, float) and item.is_integer()
+        )
+        if not whole:
+            reject(f"got {item!r}")
+    if any(isinstance(item, float) for item in value):
+        _warn_float_token_map(source, "float")
+    return torch.tensor([int(item) for item in value], dtype=torch.int64)
+
+
+def _warn_float_token_map(source: str, dtype: str) -> None:
+    logger.warning(
+        "--speculative-token-map %s stores token ids as %s; loading them as "
+        "integers. Check that the file holds token ids, not counts or scores.",
+        source,
+        dtype,
+    )
 
 
 @contextmanager
@@ -1040,8 +1089,27 @@ def commit_mamba_states_after_verify(
 
     mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
     bs = accept_lens.shape[0]
-    src_indices_raw = (
-        batch.req_pool_indices[:bs] if pp_spec_stable_rows_enabled() else None
+    by_request_unit = (
+        mamba_pool is not None and mamba_pool.verify_scratch_by_request_unit
+    )
+    if state_slots is None and by_request_unit:
+        state_slots = model_runner.attn_backend.forward_state_slots(
+            bs, batch.mamba_track_indices
+        )
+    src_indices_raw = verify_scratch_source_rows(
+        by_request_unit=by_request_unit,
+        state_slots=state_slots,
+        request_rows=batch.req_pool_indices,
+        num_requests=bs,
+        request_ids=model_runner.runner_ids.request_ids() if by_request_unit else None,
+    )
+    # PLE side states keep their own static scratch (refused under unified
+    # memory).
+    ple_src_indices_raw = verify_scratch_source_rows(
+        by_request_unit=False,
+        state_slots=state_slots,
+        request_rows=batch.req_pool_indices,
+        num_requests=bs,
     )
     # `accept_lens` already includes the bonus token (drafts + 1 per req).
     if prepared_step_indices is None:
@@ -1083,7 +1151,7 @@ def commit_mamba_states_after_verify(
                 last_correct_step_indices,
                 track,
                 mamba_steps_to_track,
-                src_indices_raw,
+                ple_src_indices_raw,
             )
             return
 
@@ -1096,7 +1164,7 @@ def commit_mamba_states_after_verify(
         )
 
         # Persistent destinations are state slots; a request-scoped ring is
-        # indexed by the rows the forward resolved (`ForwardStateSlots.ring`).
+        # indexed by the request units the forward resolved.
         if state_slots is None:
             state_slots = model_runner.attn_backend.forward_state_slots(
                 bs, batch.mamba_track_indices
@@ -1128,7 +1196,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1161,7 +1229,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1176,8 +1244,10 @@ def commit_mamba_states_after_verify(
         )
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-        assert state_slots.ring is not None, "the GDN ring is indexed per request"
-        replay_indices = state_slots.ring[:bs]
+        assert state_slots.request_units is not None, (
+            "the GDN ring is indexed per request"
+        )
+        replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
         commit_gdn_replayssm_after_verify(
@@ -1202,7 +1272,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1225,8 +1295,10 @@ def commit_mamba_states_after_verify(
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
             # The ring rows the forward resolved, never the live request table.
-            assert state_slots.ring is not None, "request-scoped ring without rows"
-            ring_indices = state_slots.ring[: replay_state_indices.shape[0]]
+            assert state_slots.request_units is not None, (
+                "request-scoped ring without rows"
+            )
+            ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
@@ -1237,6 +1309,9 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            ssm_committed_in_verify=kda_replayssm_verify_commits_in_place(
+                draft_token_num
+            ),
         )
         return
 
@@ -1255,8 +1330,9 @@ def commit_mamba_states_after_verify(
 def relayed_commit_state_slots(
     target_worker: TpModelWorker, batch: ScheduleBatch
 ) -> Optional[ForwardStateSlots]:
-    """The slots a PP stage's relayed verify commit writes, resolved when it runs:
-    the rows still belong to the batch, but a compaction may have moved the slots."""
+    """The slots and request units a PP stage's relayed verify commit uses, resolved
+    when it runs: the rows still belong to the batch, but a compaction may have moved
+    the slots and units."""
     from sglang.srt.layers.attention.mamba.mamba2_metadata import (
         ForwardStateSlots,
     )
@@ -1270,7 +1346,7 @@ def relayed_commit_state_slots(
     return ForwardStateSlots(
         state_ids.ids(req_pool.get_mamba_indices(batch.req_pool_indices)),
         None if track is None else state_ids.ids(track),
-        model_runner.runner_ids.request_ids().ids(batch.req_pool_indices),
+        request_units=model_runner.runner_ids.request_ids().ids(batch.req_pool_indices),
     )
 
 
