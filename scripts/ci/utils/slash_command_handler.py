@@ -22,6 +22,7 @@ import npu_suites as _npu_suites  # noqa: E402
 import partition_rerun_tests as _partition  # noqa: E402
 import rerun_groups as _rerun_groups  # noqa: E402
 import runner_configs as _runner_configs  # noqa: E402
+import update_run_ci_reply as _run_ci_reply  # noqa: E402
 
 # ci_register.py imports nothing from sglang, so it loads without the package.
 sys.path.insert(
@@ -649,32 +650,28 @@ def handle_rerun_failed_ci(gh_repo, pr, comment, user_perms, react_on_success=Tr
 
 def _rerun_workflow_run(run):
     """Re-run one completed run, green ones included. Returns (acted, message)."""
+    link = f"[`{run.name}`]({run.html_url})"
     try:
         if run.conclusion == "success" or skipped_at_gate(run):
             # Nothing ran that rerun_failed_jobs() could target: a green run,
             # or one whose tests the gate skipped (only its finish job failed).
             print(f"  Full rerun of run {run.id} ({run.conclusion})")
-            run.rerun()
+            accepted = run.rerun()
         else:
             try:
                 print(f"  rerun_failed_jobs on {run.id} ({run.conclusion})")
-                run.rerun_failed_jobs()
+                accepted = run.rerun_failed_jobs()
             except Exception as e:
                 print(f"  rerun_failed_jobs rejected ({e}) - full rerun")
-                run.rerun()
+                accepted = run.rerun()
     except Exception as e:
-        return False, f"⛔ Failed to re-run [`{run.name}`]({run.html_url}): {e}"
-    return True, f"🚀 Re-running [`{run.name}`]({run.html_url})."
+        return False, f"⛔ Failed to re-run {link}: {e}"
+    if not accepted:
+        return False, f"⛔ GitHub rejected the re-run of {link}."
+    return True, f"🚀 Requested a re-run of {link}."
 
 
-def _rerun_tier_workflows(
-    gh_repo,
-    pr,
-    workflow_files,
-    *,
-    skip_missing=False,
-    optional_workflows=(),
-):
+def _rerun_tier_workflows(gh_repo, pr, workflow_files, required_workflows):
     """
     Re-run a registered selection's workflows for the current head SHA.
 
@@ -686,8 +683,8 @@ def _rerun_tier_workflows(
     workflows' dispatch inputs carry no `pr_head_sha`, so a fork PR could only
     be dispatched against `main`, testing the wrong tree. Opt-in tiers report
     missing runs. Selection-only entries can skip missing runs because existing
-    workflows may use trigger-level path filters. Combined selections can name
-    those files in optional_workflows while still reporting missing opt-in runs.
+    workflows may use trigger-level path filters. Only required (label-gated)
+    workflows get a result written back into the reply.
 
     Returns (acted, message); acted is True if any workflow was re-run or is
     already in flight.
@@ -705,7 +702,7 @@ def _rerun_tier_workflows(
     for path in workflow_files:
         run = latest_by_file.get(path)
         if run is None:
-            if skip_missing or path in optional_workflows:
+            if path not in required_workflows:
                 continue
             results.append(
                 (
@@ -715,18 +712,22 @@ def _rerun_tier_workflows(
                     "to create one.",
                 )
             )
-        elif run.status != "completed":
-            results.append(
-                (
-                    True,
-                    f"⏳ [`{run.name}`]({run.html_url}) is already "
-                    f"{run.status} for this commit; left it alone.",
-                )
-            )
-        else:
-            results.append(_rerun_workflow_run(run))
+            continue
 
-    if skip_missing and not results:
+        attempt = run.run_attempt
+        if run.status == "completed":
+            acted, message = _rerun_workflow_run(run)
+            attempt += 1
+        else:
+            acted = True
+            message = f"[`{run.name}`]({run.html_url}) was already {run.status}."
+
+        # Pushes start attempt 1, which the completion workflow ignores.
+        if acted and path in required_workflows and attempt > 1:
+            message += f" {_run_ci_reply.pending(run.id, attempt)}"
+        results.append((acted, message))
+
+    if not results:
         return (
             False,
             "No matching workflow runs exist for this commit; nothing was re-run.",
@@ -788,14 +789,14 @@ def handle_run_hardware_ci(gh_repo, pr, comment, user_perms, selected_tiers):
         print(gated_message)
 
     acted, message = _rerun_tier_workflows(
-        gh_repo,
-        pr,
-        workflow_files,
-        skip_missing=not tier_labels,
-        optional_workflows=set(workflow_files) - required_workflows,
+        gh_repo, pr, workflow_files, required_workflows
     )
     _refresh_pr_states(gh_repo, pr)
-    pr.create_issue_comment(message)
+    reply = pr.create_issue_comment(message)
+    if _run_ci_reply.WAITING.search(message):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"reply_id={reply.id}", file=output)
+            print(f"head_sha={pr.head.sha}", file=output)
     comment.create_reaction("+1" if acted else "confused")
     return acted
 

@@ -33,6 +33,9 @@ jobs:
        startsWith(github.event.comment.body, '/tag-') ||
        startsWith(github.event.comment.body, '/rerun-') ||
        startsWith(github.event.comment.body, '/run-'))
+    outputs:
+      reply_id: ${{ steps.handle.outputs.reply_id }}
+      head_sha: ${{ steps.handle.outputs.head_sha }}
     runs-on: ubuntu-latest
 
     steps:
@@ -70,6 +73,7 @@ jobs:
           pip install PyGithub PyYAML
 
       - name: Handle Slash Command
+        id: handle
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_FULL_NAME: ${{ github.repository }}
@@ -80,3 +84,12 @@ jobs:
           COMMENT_ACTION: ${{ github.event.action }}
         run: |
           python scripts/ci/utils/slash_command_handler.py
+
+  # A run may have completed before the handler posted its reply.
+  check-reply:
+    needs: slash_command
+    if: needs.slash_command.outputs.reply_id
+    uses: ./.github/workflows/run-ci-reply.yml
+    with:
+      reply_id: ${{ needs.slash_command.outputs.reply_id }}
+      head_sha: ${{ needs.slash_command.outputs.head_sha }}

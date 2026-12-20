@@ -14,6 +14,9 @@ that output, finish jobs included, so a skipped run shows no passing finish.
 Only `pr-test-finish`, the required check, runs regardless and fails. The
 slash command handler and pr-states.yml find such runs by the gate's
 `Skip tests` step, so that step's name is checked too.
+
+run-ci-reply.yml writes the result of a re-run label-gated tier into the
+command's reply, so its workflow_run list must name every such workflow.
 """
 
 import glob
@@ -25,6 +28,7 @@ import yaml
 
 TIERS_FILE = "scripts/ci/opt_in_ci_tiers.json"
 PR_GATE = "./.github/workflows/pr-gate.yml"
+REPLY_WORKFLOW = ".github/workflows/run-ci-reply.yml"
 # The required check; it fails when the gate skipped the tests.
 REQUIRED_FINISH = "pr-test-finish"
 # The pr-gate.yml step that runs only when the gate skips the caller's tests.
@@ -85,6 +89,7 @@ def main() -> int:
             workflows[path] = yaml.safe_load(f) or {}
 
     errors = []
+    expected_replies = set()
     for name, tier in tiers.items():
         label = tier["label"]
         listed = tier["workflows"]
@@ -108,6 +113,7 @@ def main() -> int:
                         "but the selection has label: null"
                     )
                 continue
+            expected_replies.add(workflows[path]["name"])
             if label not in gate_labels(workflows[path]):
                 errors.append(
                     f"tier `{name}`: {path} does not call pr-gate.yml "
@@ -136,6 +142,14 @@ def main() -> int:
             f"{PR_GATE}: no `{GATE_SKIP_STEP}` step, which the slash command "
             "handler and pr-states.yml look for"
         )
+
+    reply = workflows.get(REPLY_WORKFLOW, {})
+    triggers = reply.get("on", reply.get(True, {}))
+    followed = set(triggers.get("workflow_run", {}).get("workflows", []))
+    for name in sorted(expected_replies - followed):
+        errors.append(f"{REPLY_WORKFLOW}: missing opt-in workflow `{name}`")
+    for name in sorted(followed - expected_replies):
+        errors.append(f"{REPLY_WORKFLOW}: unexpected workflow `{name}`")
 
     for path, workflow in workflows.items():
         for job in jobs_ignoring_opt_in(workflow):
