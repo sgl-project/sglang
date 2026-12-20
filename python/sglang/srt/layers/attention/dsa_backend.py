@@ -5482,6 +5482,9 @@ class DeepseekSparseAttnBackend(
             or not forward_batch.forward_mode.is_extend_without_speculative()
         ):
             return {}
+        total_rows = sum(extend_lens)
+        if total_rows < shard_q_min_rows:
+            return {}
         if self._trtllm_prefill_shard_q and (
             forward_batch.mm_input_embeds is not None
             or forward_batch.contains_image_inputs()
@@ -5496,9 +5499,6 @@ class DeepseekSparseAttnBackend(
             or getattr(forward_batch.spec_info, "dsa_seed_topk_capture", None)
             is not None
         ):
-            return {}
-        total_rows = sum(extend_lens)
-        if total_rows < shard_q_min_rows:
             return {}
         group, rank = self._shard_q_group()
         # The indexer reads the bounds by attention-TP rank and then skips its

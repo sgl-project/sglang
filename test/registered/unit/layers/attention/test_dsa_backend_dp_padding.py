@@ -70,16 +70,33 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     return backend
 
 
+def _shard_q_backend():
+    return _trtllm_backend(
+        None,
+        dsa_index_topk=2048,
+        _trtllm_prefill_shard_q=True,
+        _prims_ts_prefill_shard_q=False,
+        use_mha=False,
+    )
+
+
 class TestDSABackendDPPadding(CustomTestCase):
+    def test_small_prefill_skips_image_scan(self):
+        backend = _shard_q_backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=511,
+            mm_input_embeds=None,
+            contains_image_inputs=lambda: self.fail("unexpected image scan"),
+        )
+        self.assertEqual(
+            DeepseekSparseAttnBackend._prefill_shard_q_bounds(backend, batch, [511]),
+            {},
+        )
+
     def test_idle_graph_skips_shard_q_planning(self):
         """Graph padding can give an idle attention group a full extend batch."""
-        backend = _trtllm_backend(
-            None,
-            dsa_index_topk=2048,
-            _trtllm_prefill_shard_q=True,
-            _prims_ts_prefill_shard_q=False,
-            use_mha=False,
-        )
+        backend = _shard_q_backend()
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             global_num_token_non_padded_cpu=0,
