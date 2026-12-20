@@ -1,13 +1,15 @@
-# Drop-in snippet for SemiAnalysisAI/InferenceX:
+# Drop-in block for SemiAnalysisAI/InferenceX:
 #   inferencex-e2e/configs/amd-master.yaml
 #
-# Replace `<PUBLISHED_IMAGE_TAG>@sha256:<DIGEST>` with the digest produced by:
-#   gh workflow run release-docker-amd-rocm10.yml --ref m3.1-amd-agentX \
-#     -f job_select=publish -f gpu_arch=gfx950-rocm1000 -f push=true
-# or by building `benchmark/minimax_m31_agentx/Dockerfile`.
+# Replace the existing `minimaxm31flash-fp4-mi355x-sglang-agentic-dspark:` block in
+# `inferencex-e2e/configs/amd-master.yaml` with this entry, and substitute the real
+# `@sha256:<64-hex-digest>` from the published Docker image (required by InferenceX
+# schema validation: `^[^\s@]+@sha256:[0-9a-f]{64}$`).
+#
+# See `benchmark/minimax_m31_agentx/inferencex/HANDOFF.md` for full build & PR steps.
 
 minimaxm31flash-fp4-mi355x-sglang-agentic-dspark:
-  image: lmsysorg/sglang-rocm:<PUBLISHED_IMAGE_TAG>@sha256:<DIGEST>
+  image: lmsysorg/sglang-rocm:<PUBLISHED_IMAGE_TAG>@sha256:<64_HEX_DIGEST>
   model: amd/MiniMax-M3.1-Flash-Quark-MXFP4
   model-prefix: minimaxm31flash
   runner: cluster:mi355x-amds

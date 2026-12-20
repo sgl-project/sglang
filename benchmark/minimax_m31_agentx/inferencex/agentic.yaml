@@ -227,6 +227,7 @@ override_tp4_hicache_c104_interactive:
     env:
       CONC: '104'
       KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '960GB'
 
 # Peak-throughput cell:
 #   Verified 1h (3,600s) MI355X (#2002716): 137,361.35 tok/s/GPU @ 13.464 ms p90 ITL
@@ -251,3 +252,4 @@ override_tp4_hicache_c104_peak:
     env:
       CONC: '104'
       KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '960GB'
