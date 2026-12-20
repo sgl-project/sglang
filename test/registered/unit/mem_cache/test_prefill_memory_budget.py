@@ -108,6 +108,7 @@ def _shared_allocator(*, page_size=4, total_bytes=2048, pool_tokens=None, window
 
 def _cache():
     return SimpleNamespace(
+        session=None,
         sliding_window_size=8,
         # The target's window slot retains its own window; a draft window more.
         window_retain_size=lambda name: 8 if name == "window" else 32,
@@ -346,6 +347,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         req.refresh_fill_ids()
 
         cache = SimpleNamespace(
+            session=None,
             sliding_window_size=page_size,
             window_retain_size=lambda component: page_size,
             disable=True,
@@ -1087,39 +1089,28 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
             has_hit=lambda rid: rid == "req-direct",
         )
         budget = PrefillBudget(allocator, cache)
-        adder = object.__new__(PrefillAdder)
-        adder.tree_cache = cache
-        adder.memory_budget = budget
 
         fresh_direct = SimpleNamespace(
             rid="req-direct",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 1
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_direct), 1)
         cache.req_to_token_pool.enable_mamba_extra_buffer = True
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 3
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_direct), 3)
         cache.req_to_token_pool.enable_mamba_extra_buffer = False
         held_direct = SimpleNamespace(
             rid="req-direct",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=True, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(held_direct, include_host_hit=True), 1
-        )
+        self.assertEqual(budget.state_slots_with_load_back(held_direct), 1)
         fresh_hicache = SimpleNamespace(
             rid="req-hicache",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_hicache, include_host_hit=True), 2
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_hicache), 2)
 
 
 if __name__ == "__main__":

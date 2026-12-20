@@ -41,6 +41,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_available_tokens,
     get_cp_sharded_padded_chunk_tokens,
 )
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
@@ -205,12 +206,15 @@ class PrefillBudget:
 
         self.allocator = allocator
         self.tree_cache = tree_cache
+        self._unified_cache = (
+            tree_cache if isinstance(tree_cache, UnifiedRadixCache) else None
+        )
         self._state = allocator.state
         # Fixed pools only need admission-time state-slot accounting when an
         # external linker can pin and defer releasing evicted state slots.
         self.has_state_slots = (
             isinstance(self._state, StateStorage)
-            and isinstance(tree_cache, UnifiedRadixCache)
+            and self._unified_cache is not None
             and tree_cache.has_pinned_device_slots
         )
         self.pending_state_slots = 0
@@ -275,6 +279,46 @@ class PrefillBudget:
         if not self.has_state_slots:
             return 0
         return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
+
+    def state_slots_with_load_back(self, req) -> int:
+        """Price a fresh match. After restore only request_state_slots remain."""
+        slots = self.request_state_slots(req)
+        if not self.has_state_slots or req.mamba_host_hit_length <= 0:
+            return slots
+        cache = self._unified_cache
+        linker = cache.linker if cache is not None else None
+        direct_hit = linker is not None and linker.has_hit(req.rid) is True
+        # A direct linker load can write into the working slot already priced.
+        shared = int(direct_hit and not req.kv.holds_mamba)
+        return slots + max(0, req.mamba_host_hit_length - shared)
+
+    def defer_for_state_slots(self, req) -> None:
+        cache = self._unified_cache
+        if cache is not None and cache.buffer_pipeline is not None:
+            cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+
+    def full_load_back_tokens(self, req) -> int:
+        """Price the actual FULL transfer while the selected match is pinned."""
+        cache = self._unified_cache
+        if (
+            self.load_back_needs_full_tokens
+            and cache is not None
+            and cache.buffer_pipeline is None
+            and not (cache.linker is not None and cache.linker.has_hit(req.rid))
+        ):
+            return cache.full_load_back_tokens(req.best_match_node)
+        return req.host_hit_length
+
+    def credited_window_tokens(self, req, prefix_len: int) -> Optional[Dict[str, int]]:
+        """None credits the whole prefix in every window."""
+        return None
+
+    def prepare_block(self, req) -> None:
+        """Apply any pre-allocation retirement before pricing a staged block."""
+
+    def available_block_tokens(self) -> int:
+        """Fixed-pool rows available to write a block in this pass."""
+        return int(self.remaining_current)
 
     def request_held_state_slots(self, req) -> int:
         return 0
@@ -457,6 +501,9 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+
+    def available_block_tokens(self) -> int:
+        return min(super().available_block_tokens(), int(self.remaining_window_tokens))
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -859,8 +906,38 @@ class ChainPrefillBudget(PrefillBudget):
             ).window_tokens
         )
 
+    def credited_window_tokens(self, req, prefix_len: int) -> Optional[Dict[str, int]]:
+        # A borrowed record that checkpoints into the session only owns the
+        # suffix past each eviction cursor. Its tree lock stays in the session.
+        if not self.windows:
+            return None
+        session = self.tree_cache.session
+        if (
+            session is None
+            or session.borrowed_slot(req) is None
+            or session.checkpoints_into_tree(req)
+        ):
+            return None
+        kv = req.kv
+        dead_lo = kv.window_dead_lo(self.page_size)
+        return {
+            name: max(0, prefix_len - max(dead_lo, kv.get_evicted_seqlen(name)))
+            for name, _ in self.windows
+        }
+
+    def prepare_block(self, req) -> None:
+        if (
+            self.tree_cache.supports_swa()
+            and not self.tree_cache.supports_prefix_sharing()
+        ):
+            # Extend retires these rows before allocating. Price the same holdings.
+            retire_window(req, req.prefix_len, self.tree_cache)
+
     def request_state_slots(self, req) -> int:
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        if not self.has_state_slots:
+            return 0
 
         # A chain is unified memory: its storage is the pool's own.
         return kv_storage_of(None, self.allocator).pending_state_slots(req)
@@ -868,6 +945,8 @@ class ChainPrefillBudget(PrefillBudget):
     def request_held_state_slots(self, req) -> int:
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
+        if not self.has_state_slots:
+            return 0
         return kv_storage_of(None, self.allocator).held_state_slots(req)
 
     def request_rows(self, req) -> int:
