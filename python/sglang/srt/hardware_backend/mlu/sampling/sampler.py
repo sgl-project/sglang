@@ -42,18 +42,14 @@ def prepare_sampling(
     if sampling_info.facts.any_greedy:
         greedy_token_ids = sampler_argmax(logits)
 
-    if enable_deterministic:
+    scaled_logits = (
         logits.div_(sampling_info.temperatures)
-        if return_logprob and logprobs is None:
-            logprobs = batch_invariant_log_softmax(logits)
-
-    probs = sampling_softmax(
-        logits,
-        None if enable_deterministic else sampling_info.temperatures,
-        out=logits,
+        if enable_deterministic
+        else logits / sampling_info.temperatures
     )
     if return_logprob and logprobs is None:
-        logprobs = torch.log(probs)
+        logprobs = batch_invariant_log_softmax(scaled_logits)
+    probs = batch_invariant_softmax(scaled_logits, out=logits)
     if greedy_token_ids is not None:
         probs = greedy_row_probs(probs, sampling_info.top_ks, greedy_token_ids)
     return probs, logprobs

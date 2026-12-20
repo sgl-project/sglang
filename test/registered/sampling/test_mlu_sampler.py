@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
 from sglang.srt.hardware_backend.mlu.sampling.gumbel import multinomial_with_seed
 from sglang.srt.hardware_backend.mlu.sampling.renorm import top_k_top_p_renorm_prob
+from sglang.srt.hardware_backend.mlu.sampling.sampler import prepare_sampling
 from sglang.srt.layers import sampling_renorm
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.sampler import Sampler
@@ -506,10 +507,23 @@ class TestMLUSampler(CustomTestCase):
             graph.replay()
             torch.testing.assert_close(output, expected)
 
+    def test_seeded_logprobs_preserve_low_probability_tokens(self):
+        """Logprobs stay finite even when the sampling probability underflows."""
+        logits = torch.tensor([[0.0, -125.0, -5.0]], device="mlu")
+        info = SamplingBatchInfo(
+            vocab_size=logits.shape[1],
+            device="mlu",
+            temperatures=logits.new_full((1, 1), 0.5),
+            sampling_seeds=torch.tensor([42], device="mlu"),
+        )
+        expected = (logits / info.temperatures).log_softmax(dim=-1)
+        _, logprobs = prepare_sampling(
+            logits, info, enable_deterministic=False, return_logprob=True
+        )
+        torch.testing.assert_close(logprobs, expected)
+
     def test_deterministic_prepare_sampling_is_batch_invariant(self):
         """Deterministic softmax and log_softmax must not drift with batch size."""
-        from sglang.srt.hardware_backend.mlu.sampling.sampler import prepare_sampling
-
         # (vocab=1000, bs=128) drifts in raw F.log_softmax; (vocab=4096, bs=32) drifts in raw torch.softmax.
         for vocab_size, bs in ((1000, 128), (4096, 32)):
             with self.subTest(vocab_size=vocab_size, bs=bs):
