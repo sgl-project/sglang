@@ -175,7 +175,7 @@ def _resolve_model_cls(model_config: ModelConfig):
 
 
 def _skips_vision_tower(model_config: ModelConfig, model_cls) -> bool:
-    if model_cls is None or not getattr(model_cls, "supports_vision_tower_skip", False):
+    if model_cls is None or not getattr(model_cls, "vision_weight_prefixes", ()):
         return False
     architectures = model_config.hf_config.architectures
     if not (

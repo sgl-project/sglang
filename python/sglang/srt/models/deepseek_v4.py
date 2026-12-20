@@ -5067,7 +5067,13 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = (
+        "vision.",
+        "aligner.",
+        "image_start",
+        "image_end",
+        "image_newline",
+    )
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5796,7 +5802,7 @@ class DeepseekV4ForCausalLM(
                     if not is_dsv41:
                         pass
                     elif self.vision is None and name.startswith(
-                        ("vision.", "aligner.", "image_")
+                        DeepseekV4ForCausalLM.vision_weight_prefixes
                     ):
                         skip_group = "vision"
                     elif (

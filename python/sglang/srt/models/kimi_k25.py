@@ -640,7 +640,7 @@ def _fused_moe_text_config(hf_config):
 
 class KimiK25ForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
 
     # Support nvidia/Kimi-K2.5-NVFP4 naming: language_model.layers.*.
     # Ref: HF config.json for nvidia/Kimi-K2.5-NVFP4
@@ -887,7 +887,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     vname = (

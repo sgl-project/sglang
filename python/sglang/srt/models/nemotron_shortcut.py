@@ -817,7 +817,7 @@ class NemotronShortcutModel(nn.Module):
 
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("model.vision_tower.", "model.multi_modal_projector.")
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(
@@ -914,11 +914,8 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         )
 
     def _skip_weight(self, name: str) -> bool:
-        is_vision = name.startswith(
-            ("model.vision_tower.", "model.multi_modal_projector.")
-        )
         return (
-            (is_vision and not self.has_vision)
+            (not self.has_vision and name.startswith(self.vision_weight_prefixes))
             or ".mtp." in name
             # NVFP4 KV-cache global scales; an FP8 KV cache runs at scale 1.
             or name.endswith(".k_scale")

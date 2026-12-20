@@ -1248,7 +1248,6 @@ class MiMoV2Model(nn.Module):
 
 
 class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
-    supports_vision_tower_skip = True
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -1271,9 +1270,14 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
     # Prefixes for weight routing in encoder_only/language_only modes
     _LANGUAGE_WEIGHT_PREFIXES = ("model.", "lm_head.")
     _VISION_WEIGHT_PREFIXES = ("visual.", "vision_model.")
-    # ``audio_`` already covers ``audio_encoder.`` so a single prefix is enough.
-    _AUDIO_WEIGHT_PREFIXES = ("audio_",)
-    _AUDIO_WEIGHT_SUBSTRING = "speech_embeddings"
+    _AUDIO_WEIGHT_PREFIXES = (
+        "audio_",
+        "input_local_transformer.",
+        "speech_embeddings.",
+        "speech_group_downcast.",
+        "projection.",
+    )
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES + _AUDIO_WEIGHT_PREFIXES
 
     def __init__(
         self,
@@ -1554,10 +1558,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
 
         for name, loaded_weight in weights:
             is_vision_weight = name.startswith(self._VISION_WEIGHT_PREFIXES)
-            is_audio_weight = (
-                name.startswith(self._AUDIO_WEIGHT_PREFIXES)
-                or self._AUDIO_WEIGHT_SUBSTRING in name
-            )
+            is_audio_weight = name.startswith(self._AUDIO_WEIGHT_PREFIXES)
 
             if (is_vision_weight or is_audio_weight) and (
                 not self._is_multimodal or self._skip_vision
@@ -1599,7 +1600,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                if self._AUDIO_WEIGHT_SUBSTRING in name:
+                if name.startswith("speech_embeddings."):
                     weight_loader(param, loaded_weight[: param.shape[0], :])
                 else:
                     weight_loader(param, loaded_weight)

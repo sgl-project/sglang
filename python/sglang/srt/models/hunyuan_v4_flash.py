@@ -1611,7 +1611,7 @@ _RENAMED_WEIGHTS = (
 
 
 class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("visual.", "vit.")
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
 
     @classmethod

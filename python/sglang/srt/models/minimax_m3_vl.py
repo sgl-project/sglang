@@ -71,7 +71,11 @@ _device_sm = get_device_sm()
 
 
 class MiniMaxM3SparseForConditionalGeneration(nn.Module):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = (
+        "vision_tower.",
+        "multi_modal_projector.",
+        "patch_merge_mlp.",
+    )
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
     )

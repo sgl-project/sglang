@@ -90,12 +90,12 @@ _OFFSET_NORM_SUFFIXES = (
     "post_ffn_norm.weight",
 )
 
-_VISION_NAME_FRAGMENTS = (
-    "vision_encoder",
-    "vision_tower",
-    "vision_adapter",
-    "vision_projection",
-    "perception_emb_norm",
+_VISION_WEIGHT_PREFIXES = (
+    "vision_encoder.",
+    "vision_tower.",
+    "vision_adapter.",
+    "vision_projection.",
+    "perception_emb_norm.",
 )
 
 # Shared by _vendor_weight_name and hf_to_sglang_mapper;
@@ -900,8 +900,8 @@ class MuseGlimmerForCausalLM(nn.Module):
             # SGLang derives RoPE itself; the checkpoint ships a cached freqs buffer.
             if "rotary_emb.freqs" in name or "rotary_emb.inv_freq" in name:
                 continue
-            if not self.builds_vision_tower and any(
-                fragment in name for fragment in _VISION_NAME_FRAGMENTS
+            if not self.builds_vision_tower and name.removeprefix("model.").startswith(
+                _VISION_WEIGHT_PREFIXES
             ):
                 continue
 
@@ -954,7 +954,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     hf_to_sglang_mapper = _VENDOR_TO_SGLANG
     checkpoint_uses_vendor_names = True
     builds_vision_tower = True
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES
 
     def __init__(
         self,

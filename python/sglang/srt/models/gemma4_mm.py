@@ -120,7 +120,9 @@ class Gemma4MultimodalEmbedder(nn.Module):
 
 
 class Gemma4ForConditionalGeneration(PreTrainedModel):
-    supports_vision_tower_skip = True
+    _VISION_WEIGHT_PREFIXES = ("vision_tower.", "embed_vision.")
+    _AUDIO_WEIGHT_PREFIXES = ("audio_tower.", "embed_audio.")
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES + _AUDIO_WEIGHT_PREFIXES
     config_class = Gemma4Config
     """Gemma4 multimodal model for conditional generation."""
 
@@ -954,18 +956,17 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         loaded_params: Set[str] = set()
 
         for name, loaded_weight in weights:
-            if "embed_vision.embedding." in name or "embed_audio.embedding." in name:
-                continue
-            if self.audio_tower is None and (
-                "audio_tower." in name or "embed_audio." in name
-            ):
-                continue
-            if self.vision_tower is None and (
-                "vision_tower." in name or "embed_vision." in name
-            ):
-                continue
-
             name = re.sub(r"^model\.", "", name)
+            if name.startswith(("embed_vision.embedding.", "embed_audio.embedding.")):
+                continue
+            if self.audio_tower is None and name.startswith(
+                self._AUDIO_WEIGHT_PREFIXES
+            ):
+                continue
+            if self.vision_tower is None and name.startswith(
+                self._VISION_WEIGHT_PREFIXES
+            ):
+                continue
 
             if pp_filter_load_weight(
                 name,
@@ -981,10 +982,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                     "language_model.embed_tokens",
                     "language_model.per_layer_model_projection",
                     "language_model.per_layer_projection_norm",
-                    "vision_tower.",
-                    "embed_vision.",
-                    "audio_tower.",
-                    "embed_audio.",
+                    *self.vision_weight_prefixes,
                 ),
                 last_rank_only_prefixes=("language_model.norm.", "lm_head."),
             ):

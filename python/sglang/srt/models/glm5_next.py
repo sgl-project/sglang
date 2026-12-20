@@ -1676,7 +1676,7 @@ class Glm5NextModel(nn.Module):
 
 class Glm5NextForConditionalGeneration(nn.Module):
     supports_pd_decode_metadata_only_mm_inputs = True
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("visual.",)
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={

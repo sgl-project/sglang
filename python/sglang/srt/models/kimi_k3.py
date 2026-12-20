@@ -4609,7 +4609,7 @@ class KimiK3LinearForCausalLM(nn.Module):
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
 
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
     moe_skips_dp_pad_rows = KimiK3LinearForCausalLM.moe_skips_dp_pad_rows
 
     @staticmethod
@@ -4649,10 +4649,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     )
 
     # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.
-    encoder_only_safetensors_weight_prefixes = (
-        "vision_tower.",
-        "mm_projector.",
-    )
+    encoder_only_safetensors_weight_prefixes = vision_weight_prefixes
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -5129,7 +5126,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     if name not in vision_params:

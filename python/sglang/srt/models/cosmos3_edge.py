@@ -135,7 +135,7 @@ class Cosmos3EdgeVisionProjector(nn.Module):
 
 
 class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("visual.", "projector.")
     # Multimodal serving needs both text and vision subfolders. In
     # --language-model-only mode __init__ narrows this instance attribute to the
     # transformer shards so the vision files are not downloaded or loaded.
@@ -497,14 +497,18 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
         projector_weights = []
 
         for name, loaded_weight in weights:
+            if self._skip_vision and name.removeprefix("model.").startswith(
+                self.vision_weight_prefixes
+            ):
+                continue
             if name.startswith("model.visual."):
-                if not self._skip_vision:
-                    new_name = name.replace("model.visual.", "vision_model.", 1)
-                    visual_weights.append((new_name, loaded_weight))
+                visual_weights.append(
+                    (name.replace("model.visual.", "vision_model.", 1), loaded_weight)
+                )
             elif name.startswith("model.projector."):
-                if not self._skip_vision:
-                    new_name = name.replace("model.projector.", "projector.", 1)
-                    projector_weights.append((new_name, loaded_weight))
+                projector_weights.append(
+                    (name.replace("model.projector.", "projector.", 1), loaded_weight)
+                )
             else:
                 text_weights.append((name, loaded_weight))
 

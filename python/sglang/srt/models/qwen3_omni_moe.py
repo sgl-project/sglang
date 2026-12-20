@@ -446,6 +446,7 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
 
 class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGeneration):
     config: Qwen3OmniMoeThinkerConfig
+    vision_weight_prefixes = ("visual.", "audio_tower.")
 
     def __init__(
         self,
@@ -497,7 +498,12 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = (
+        "thinker.visual.",
+        "thinker.model.visual.",
+        "thinker.audio_tower.",
+        "thinker.model.audio_tower.",
+    )
 
     def __init__(
         self,
@@ -556,9 +562,9 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
-            if (
-                "visual" in name or "audio_tower" in name
-            ) and self.thinker.visual is None:
+            if self.thinker.visual is None and name.startswith(
+                self.vision_weight_prefixes
+            ):
                 continue
             name = name.replace(r"model.language_model.", r"model.")
 

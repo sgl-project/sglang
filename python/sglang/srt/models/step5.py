@@ -74,7 +74,6 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.step3_vl import embed_step3_image_items
 from sglang.srt.models.step3p7 import (
     build_step_vision_modules,
-    is_step3p7_vision_weight,
     step3p7_vision_weight_name,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -943,7 +942,7 @@ class Step5ForCausalLM(nn.Module):
 
 
 class Step5ForConditionalGeneration(nn.Module):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("vision_model.", "vit_large_projector.")
 
     @classmethod
     def get_model_config_for_expert_location(
@@ -1052,7 +1051,9 @@ class Step5ForConditionalGeneration(nn.Module):
 
         def iter_language_weights():
             for name, weight in weights:
-                if not is_step3p7_vision_weight(name):
+                if not name.removeprefix("model.").startswith(
+                    self.vision_weight_prefixes
+                ):
                     yield name, weight
                     continue
                 if self.vision_model is None:

@@ -593,7 +593,7 @@ class Glm4vVisionModel(nn.Module):
 
 
 class Glm4vForConditionalGeneration(nn.Module):
-    supports_vision_tower_skip = True
+    vision_weight_prefixes = ("visual.",)
 
     def __init__(
         self,
