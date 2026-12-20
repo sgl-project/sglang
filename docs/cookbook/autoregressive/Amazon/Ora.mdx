@@ -1,0 +1,966 @@
+---
+title: Amazon Ora
+description: "Deploy Amazon Ora (Real-time Omni Action Model) with SGLang on NVIDIA B200, RTX PRO 6000 Blackwell, RTX 5090, H200, H100, and RTX 4090 using NVFP4, FP8, BF16, DFlash2, StreamingSession selective KV eviction, and FSQ action decoding."
+tag: NEW
+modalities: [text, action]
+use_cases: [robotics]
+capabilities: [vlm, mllm, vla, video-understanding, reasoning]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+Amazon Ora support uses SGLang's native per-row FP8 / ModelOpt NVFP4 loaders, DFlash2 speculative decoding, and selective attention KV eviction for `StreamingSession`. Use a nightly build or source checkout that includes Ora model support. See the [SGLang installation guide](/docs/get-started/install) for host and CUDA prerequisites.
+
+<Tabs>
+
+<Tab title="Docker">
+
+Pull the nightly CUDA image:
+
+```bash Command
+docker pull lmsysorg/sglang-nightly:dev
+```
+
+Run the command panel's **Docker** output directly on the host, or start a shell inside the container and run the **Python** output. See [Install with Docker](/docs/get-started/install#method-3-using-docker) for container runtime setup.
+
+</Tab>
+
+<Tab title="Python (pip / uv)">
+
+Install SGLang from source or a pre-release build that includes Ora support, then run the command panel's **Python** output in that environment:
+
+```bash Command
+pip install --upgrade pip
+pip install uv
+uv pip install --prerelease=allow sglang
+```
+
+</Tab>
+
+</Tabs>
+
+</Accordion>
+
+The selector opens on **B200 · NVFP4 · Low Latency (Single Robot)** (`Amazon-FAR/Ora-NVFP4` on 1× B200). Choose your GPU platform, checkpoint quantization, serving strategy, and optional overlays:
+
+- **Low Latency (Single Robot)** — lowest single-robot action and reasoning latency (6–28 Hz control loop on B200). Enable the **Streaming Session → Streaming + KV Eviction** overlay when running multi-step stateful episodes with selective full-attention KV eviction.
+- **High Throughput (Multi-Robot)** — concurrent multi-robot serving on 1 GPU (4–6+ robots on >= 80 GB GPUs) with `--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer` enabled by default.
+- **Speculative Decoding → DFlash2** — pairs each target checkpoint with its matching block drafter (`Amazon-FAR/Ora-DFlash2-{NVFP4,FP8,BF16}`, `block_size=16`), accelerating both 5-token action chunks and 64-token reasoning turns on B200 and RTX PRO 6000 Blackwell.
+
+A **Verified** badge means that exact platform and command passed live serving, accuracy parity, and latency gates on that hardware (B200 SM 10.0 and RTX PRO 6000 Blackwell SM 12.0). **Not Verified** means the command is an architecture-matched starting point that has not yet been benchmarked on that GPU.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/amazon/ora.jsx";
+
+<Deployment config={config} />
+
+## Playground
+
+Use the Playground to override attention, linear-attention (GDN), vision-attention, feature-transport, DFlash2 draft checkpoint, memory, and context flags on top of the active Deployment recipe and inspect the exact command diff. Any modified command is unverified until tested on your hardware.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model introduction
+
+**Amazon Ora** (Real-time Omni Action Model, `Qwen3_5ForConditionalGeneration`) is an open-weights multimodal vision-language-action (VLA) model from Amazon Frontier AI & Robotics (FAR), fine-tuned from `Qwen/Qwen3.5-9B` and released under Apache 2.0. Ora unifies real-time 6 Hz bimanual robot control and on-demand visual reasoning inside a single hybrid autoregressive backbone.
+
+The text decoder stacks 32 layers: 24 Gated DeltaNet (`linear_attention`) recurrent layers maintaining fixed-size FP32 state alongside 8 full-attention GQA layers (every 4th layer). During closed-loop episodes, Ora selectively evicts transient `(observation, action)` pairs from the 8 full-attention KV caches while retaining system prompts, user instructions, and `<think>` reasoning turns in full attention and folding every step monotonically into the 24 Gated DeltaNet states. Each 6 Hz step decodes either a 5-token discrete action chunk (decoded by a bundled frozen 12.63M-parameter FSQ transformer decoder into 5 × 20-D continuous targets at 30 Hz) or a `<think>` reasoning turn with inline 2D bounding-box groundings.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "72%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Attribute</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Specification</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Developer &amp; license</td>
+      <td style={{padding: "10px 12px"}}>Amazon FAR (with UC Berkeley &amp; CMU collaborators) · Apache 2.0</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Backbone architecture</td>
+      <td style={{padding: "10px 12px"}}><code>Qwen3_5ForConditionalGeneration</code> (fine-tuned from <code>Qwen/Qwen3.5-9B</code>); 32 layers = 24 Gated DeltaNet (<code>linear_attention</code>, FP32 state) + 8 full-attention layers (indices 3, 7, 11, 15, 19, 23, 27, 31)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Full attention &amp; M-RoPE</td>
+      <td style={{padding: "10px 12px"}}>GQA 4:1 (16 query heads, 4 KV heads, head dim 256, QK-norm, output gate); 262,144 native positions (1M+ episode tokens via contiguous gapped M-RoPE reuse, <code>mrope_section=[11, 11, 10]</code>)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Vision encoder</td>
+      <td style={{padding: "10px 12px"}}>27-block BF16 ViT (hidden 1,152, intermediate 4,304, 16 heads, <code>patch_size=16</code>, <code>spatial_merge_size=2</code>, 32 px stride); kept in BF16 across all three policy checkpoints</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Vocabulary &amp; action tokens</td>
+      <td style={{padding: "10px 12px"}}>252,175 tokens: base Qwen3.5 (<code>0..248076</code>; <code>&lt;|im_end|&gt;=248046</code>, <code>&lt;think&gt;=248068</code>, <code>&lt;/think&gt;=248069</code>) + 4,096 action tokens <code>&lt;|action_0..4095|&gt;</code> (<code>248077..252172</code>) + <code>&lt;|robot_task_done|&gt;=252173</code> + <code>&lt;|action_mask|&gt;=252174</code></td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Frozen action decoder</td>
+      <td style={{padding: "10px 12px"}}>Bundled <code>action_tokenizer.pt</code> (101.1 MB, 12.63M decoder params, <code>GroupedFSQ</code> 8⁴=4,096 codebook); decodes 5 discrete tokens into <code>(5, 20)</code> bimanual 30 Hz targets (166.7 ms replanning budget at 6 Hz)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Speculative drafter</td>
+      <td style={{padding: "10px 12px"}}><code>DFlash2DraftModel</code> (6 Qwen3-style layers, <code>block_size=16</code>, taps 8 target layers <code>[1,5,9,13,17,21,25,29]</code>, rank-256 top-16 candidate selector); tracks selective KV eviction automatically</td>
+    </tr>
+  </tbody>
+</table>
+
+### Official checkpoints
+
+All six official checkpoints live in the [Amazon-FAR Ora collection](https://huggingface.co/collections/Amazon-FAR/ora). Every policy repository bundles `action_tokenizer.pt`, `action_config.json`, `norm_stats.json`, `ora_config.json`, and `chat_template.jinja`.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "17%"}} />
+    <col style={{width: "29%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "42%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Role &amp; precision</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Repository</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Weight size</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Format &amp; target GPUs</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Policy · NVFP4</td>
+      <td style={{padding: "10px 12px"}}><a href="https://huggingface.co/Amazon-FAR/Ora-NVFP4"><code>Amazon-FAR/Ora-NVFP4</code></a></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>9.85 GB</td>
+      <td style={{padding: "10px 12px"}}>ModelOpt <code>NVFP4_AWQ</code> (group=16) decoder MLPs + per-row FP8 attn/GDN + BF16 ViT/embed/head. Blackwell (B200, RTX PRO 6000, RTX 5090).</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Policy · FP8</td>
+      <td style={{padding: "10px 12px"}}><a href="https://huggingface.co/Amazon-FAR/Ora-FP8"><code>Amazon-FAR/Ora-FP8</code></a></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>12.01 GB</td>
+      <td style={{padding: "10px 12px"}}>Per-output-row FP8 E4M3 + 1.61M sparse <code>w8a8</code> tie-rounding corrections + BF16 ViT/embed/head. Blackwell, Hopper (H200/H100), and Ada (RTX 4090).</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Policy · BF16</td>
+      <td style={{padding: "10px 12px"}}><a href="https://huggingface.co/Amazon-FAR/Ora-BF16"><code>Amazon-FAR/Ora-BF16</code></a></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>18.88 GB</td>
+      <td style={{padding: "10px 12px"}}>Unquantized BF16 reference weights + FP32 GDN parameters. B200, RTX PRO 6000, H200, H100.</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>DFlash2 · NVFP4</td>
+      <td style={{padding: "10px 12px"}}><a href="https://huggingface.co/Amazon-FAR/Ora-DFlash2-NVFP4"><code>Amazon-FAR/Ora-DFlash2-NVFP4</code></a></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1.31 GB</td>
+      <td style={{padding: "10px 12px"}}>Prepacked NVFP4 draft MLPs (12 fused) + per-row FP8 projections. Pairs with <code>Ora-NVFP4</code> on Blackwell.</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>DFlash2 · FP8</td>
+      <td style={{padding: "10px 12px"}}><a href="https://huggingface.co/Amazon-FAR/Ora-DFlash2-FP8"><code>Amazon-FAR/Ora-DFlash2-FP8</code></a></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1.66 GB</td>
+      <td style={{padding: "10px 12px"}}>Per-row FP8 E4M3 + <code>w8a8</code> tie corrections. Pairs with <code>Ora-FP8</code> or <code>Ora-NVFP4</code> (lower draft KL).</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>DFlash2 · BF16</td>
+      <td style={{padding: "10px 12px"}}><a href="https://huggingface.co/Amazon-FAR/Ora-DFlash2-BF16"><code>Amazon-FAR/Ora-DFlash2-BF16</code></a></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>2.95 GB</td>
+      <td style={{padding: "10px 12px"}}>Unquantized BF16 drafter; preserves target <code>embed_tokens[248077]</code> bit-exact (lossless greedy parity).</td>
+    </tr>
+  </tbody>
+</table>
+
+**Resources:** [Hugging Face Collection](https://huggingface.co/collections/Amazon-FAR/ora) · [GitHub (`amazon-far/Ora`)](https://github.com/amazon-far/Ora) · [Project Page](https://ora-omni.github.io/) · [Interactive Demo Space](https://huggingface.co/spaces/Amazon-FAR/Ora).
+
+## 2. Configuration tips
+
+### Hardware and precision matrix
+
+All six target GPUs run single-GPU (`TP=1`). Choose the checkpoint precision and backend stack that match your GPU architecture and VRAM budget:
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "18%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "24%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>GPU</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Arch / VRAM</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Checkpoints</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Key backends</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Workload</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Status</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>NVIDIA B200</td>
+      <td style={{padding: "10px 12px"}}>SM 10.0 · 192 GB</td>
+      <td style={{padding: "10px 12px"}}><strong>NVFP4</strong>, FP8, BF16 + DFlash2</td>
+      <td style={{padding: "10px 12px"}}><code>trtllm_mha</code>, <code>cutedsl</code> GDN, <code>fa4</code> ViT</td>
+      <td style={{padding: "10px 12px"}}>Single-robot 27.8 Hz; 6 concurrent robots at 6.41 Hz</td>
+      <td style={{padding: "10px 12px"}}>Verified</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>RTX PRO 6000 Blackwell</td>
+      <td style={{padding: "10px 12px"}}>SM 12.0 · 96 GB</td>
+      <td style={{padding: "10px 12px"}}><strong>NVFP4</strong>, FP8, BF16 + DFlash2</td>
+      <td style={{padding: "10px 12px"}}><code>flashinfer</code> attn, <code>triton</code> GDN, <code>fa4</code> ViT, <code>cuda_vmm</code>, <code>flashinfer_cutedsl</code> FP4</td>
+      <td style={{padding: "10px 12px"}}>Single-robot 78.1 ms (12.8 Hz); 2 concurrent 6 Hz robots</td>
+      <td style={{padding: "10px 12px"}}>Verified</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>RTX 5090</td>
+      <td style={{padding: "10px 12px"}}>SM 12.0 · 32 GB</td>
+      <td style={{padding: "10px 12px"}}><strong>NVFP4</strong>, FP8 + DFlash2</td>
+      <td style={{padding: "10px 12px"}}><code>flashinfer</code> attn, <code>triton</code> GDN, <code>fa4</code> ViT, <code>cuda_vmm</code>, <code>flashinfer_cutedsl</code> FP4</td>
+      <td style={{padding: "10px 12px"}}>Single-robot (65K ctx, <code>MRR=4</code>)</td>
+      <td style={{padding: "10px 12px"}}>Not Verified</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>NVIDIA H200</td>
+      <td style={{padding: "10px 12px"}}>SM 9.0 · 141 GB</td>
+      <td style={{padding: "10px 12px"}}><strong>FP8</strong>, BF16 + DFlash2</td>
+      <td style={{padding: "10px 12px"}}><code>fa3</code> attn/ViT, <code>flashinfer</code> GDN prefill</td>
+      <td style={{padding: "10px 12px"}}>Single- &amp; multi-robot serving</td>
+      <td style={{padding: "10px 12px"}}>Not Verified</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>NVIDIA H100</td>
+      <td style={{padding: "10px 12px"}}>SM 9.0 · 80 GB</td>
+      <td style={{padding: "10px 12px"}}><strong>FP8</strong>, BF16 + DFlash2</td>
+      <td style={{padding: "10px 12px"}}><code>fa3</code> attn/ViT, <code>flashinfer</code> GDN prefill</td>
+      <td style={{padding: "10px 12px"}}>Single- &amp; multi-robot serving</td>
+      <td style={{padding: "10px 12px"}}>Not Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>RTX 4090</td>
+      <td style={{padding: "10px 12px"}}>SM 8.9 · 24 GB</td>
+      <td style={{padding: "10px 12px"}}><strong>FP8</strong> (target only)</td>
+      <td style={{padding: "10px 12px"}}><code>flashinfer</code> attn, <code>triton</code> GDN, <code>auto</code> ViT</td>
+      <td style={{padding: "10px 12px"}}>Single-robot (32K ctx, <code>MRR=4</code>)</td>
+      <td style={{padding: "10px 12px"}}>Not Verified</td>
+    </tr>
+  </tbody>
+</table>
+
+<Note>
+**Workstation and consumer VRAM envelopes (32 GB RTX 5090 and 24 GB RTX 4090):** Measured SM120 peak VRAM at 131K context on RTX PRO 6000 Blackwell is **20.4–21.3 GB** (`18.99–19.85 GiB`) for standalone `Ora-NVFP4` and **27.6 GB** (`25.73 GiB`) with `Ora-DFlash2-NVFP4` (**22.4–23.3 GB** / **29.5 GB** for `Ora-FP8` standalone / with `Ora-DFlash2-FP8`), confirming comfortable headroom inside a 32 GB RTX 5090 (especially at `--context-length 65536`). On a 24 GB RTX 4090, `Amazon-FAR/Ora-BF16` weights occupy 18.88 GB on disk and peak near 19.9 GiB even under serial loading; use `Amazon-FAR/Ora-FP8` (12.01 GB) without DFlash2.
+</Note>
+
+### Checkpoint auto-detection and quantization formats
+
+Omit `--quantization` and `--speculative-draft-model-quantization` for all six official checkpoints. SGLang reads `ora_precision` and `hf_quant_config.json` automatically:
+
+- **`Ora-FP8`:** Expands per-output-row E4M3 weights together with 1,613,978 sparse `w8a8` tie-rounding corrections into SGLang's fused per-channel FP8 kernels, recovering exact row-scaled FP8 numerics (`0.0286` mean KL vs `Ora-BF16`).
+- **`Ora-NVFP4`:** Runs NVIDIA ModelOpt `NVFP4_AWQ` (group=16, W4A4) on all 32 decoder MLPs while dispatching attention and GDN projections through SGLang's CUDA-graph-safe per-row FP8 linear method (`0.0844` mean KL vs `Ora-BF16`). Vision encoder, embeddings, `lm_head`, `conv1d`, and norms remain BF16/FP32.
+- **`Ora-DFlash2-{BF16,FP8,NVFP4}`:** Draft precision resolves independently from the target checkpoint, so you can pair `Ora-NVFP4` with either `Ora-DFlash2-NVFP4` (lowest latency: 36.03 ms action / 42.13 ms reasoning decode on B200) or `Ora-DFlash2-FP8` (36.22 ms action / 43.22 ms reasoning decode, lower draft KL). `block_size=16` is loaded from each drafter's `config.json`.
+
+### Low latency vs. multi-robot high throughput
+
+- **Vision and multimodal pipeline:** Every recipe sets `SGLANG_VIT_ENABLE_CUDA_GRAPH=1`, `SGLANG_VLM_CACHE_SIZE_MB=0`, `--mm-preprocessing-device cuda`, `--mm-feature-transport cuda_ipc` (or `cuda_vmm` on SM120), and `--mm-preprocess-cache-size-mb 0`. Disabling VLM/preprocess hash caching avoids hashing three camera images per step when every 6 Hz observation is unique.
+- **SM120 Blackwell tuning (`--fp4-gemm-backend flashinfer_cutedsl` and `--mm-attention-backend fa4`):** On SM120 (RTX PRO 6000 Blackwell and RTX 5090), `--fp4-gemm-backend auto` defaults to `flashinfer_cutlass`; setting `--fp4-gemm-backend flashinfer_cutedsl` explicitly dispatches FlashInfer's native SM120 CuTe-DSL NVFP4 kernels (`-1.19 ms` on RTX PRO 6000, `85.03 → 83.84 ms`). `--mm-attention-backend fa4` runs `FlashAttentionForwardSm120` natively inside the ViT CUDA graph.
+- **Streaming eviction flags (`--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer`):** Required for `open_session(..., streaming=True, attention_eviction=True)`. Pin `--mamba-radix-cache-strategy extra_buffer` explicitly when pairing streaming eviction with `--attention-backend trtllm_mha`, because the default `no_buffer` strategy rejects `trtllm_mha`. High Throughput enables these three flags by default; Low Latency leaves overlap scheduling on for stateless single-turn latency and exposes them via the **Streaming Session** overlay.
+- **DFlash2 on 5-token action turns:** On SGLang's native DFlash2 v2 runner, enabling DFlash2 speeds up both 64-token reasoning turns (`3.4×–3.7×` faster decode) and 5-token action turns (`-3.6 ms` to `-4.6 ms` on B200 across BF16, FP8, and NVFP4), removing the `+36–40 ms` action-turn penalty from older stacks.
+
+### Camera presets and per-step workload shape
+
+Ora always consumes 3 RGB cameras (`base_0_rgb`, `left_wrist_0_rgb`, `right_wrist_0_rgb`, JPEG quality 85) plus a 20-D binned proprioception string (`State: 000 128 ... 255;`, ~83 tokens):
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "15%"}} />
+    <col style={{width: "26%"}} />
+    <col style={{width: "23%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "18%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Preset</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Input resolutions (H×W)</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Smart-resized (stride 32)</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Visual tokens / step</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Visual M-RoPE span</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>real</code> (YAM)</td>
+      <td style={{padding: "10px 12px"}}>Top <code>540×960</code>, L/R wrists <code>360×640</code></td>
+      <td style={{padding: "10px 12px"}}><code>544×960</code>, <code>2× 352×640</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>950 (510 + 220 + 220)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>70 (30 + 20 + 20)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>abc-sim</code></td>
+      <td style={{padding: "10px 12px"}}><code>3× 450×600</code></td>
+      <td style={{padding: "10px 12px"}}><code>3× 448×608</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>798 (266 × 3)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>57 (19 × 3)</td>
+    </tr>
+  </tbody>
+</table>
+
+Total prefill per 6 Hz step is ~1,069 tokens in `real` (~900–950 in `abc-sim`). The first generated token routes each turn: `<|action_0..4095|>` (`248077..252172`) produces a 5-token action chunk for future 30 Hz timesteps `[t+5, t+10)`, `<think>` (`248068`) produces a concise reasoning turn terminated by `<|im_end|>` (`248046`), and `<|robot_task_done|>` (`252173`) ends the episode.
+
+## 3. Advanced usage
+
+### 3.1 StreamingSession, selective attention KV eviction, and gapped M-RoPE
+
+Closed-loop robot episodes run for minutes and exceed 1M cumulative tokens, well past Qwen3.5's 262,144-token positional window if every frame stayed in full attention. Launch the server with `--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer` (included in **High Throughput (Multi-Robot)** and in the **Streaming Session → Streaming + KV Eviction** overlay on **Low Latency**), then open an eviction-enabled streaming session:
+
+- **`attention_eviction=True` (requires `streaming=True`):** Separates full-attention KV retention from Gated DeltaNet recurrent history. Truncating full-attention KV back to `evict_attention_to` frees KV slots for the 8 full-attention layers while keeping all 24 GDN states intact (`retained_recurrent_state=True`).
+- **Deferred generation-time eviction (`evict_attention_keep_first_token_ids=[248068]`):** Pass `evict_attention_to=preserved_len` and `evict_attention_keep_first_token_ids=[248068]` (`<think>`) directly on the generation request. If the first sampled token is `<think>`, SGLang retains the observation and reasoning turn in full-attention KV and advances `preserved_len`. Otherwise (an action turn), SGLang evicts the turn's full-attention KV back to `preserved_len` in place on commit, avoiding a separate prefill-only flush request.
+- **Contiguous gapped M-RoPE (`mrope_positions`):** Supply exact 3-axis `[T, H, W]` M-RoPE positions for every appended token starting at `preserved_mrope_end`. Evicted transient turns reuse `[preserved_mrope_end, preserved_mrope_end + span)` on the next step with no RoPE gaps.
+- **Explicit turn-stop control (`stop_token_ids_only=True`):** Set `stop_token_ids=[248046]` (`<|im_end|>`) with `stop_token_ids_only=True` and `ignore_eos=False` so generation stops strictly on `<|im_end|>` rather than `config.json`'s `eos_token_id` (`248044`).
+
+For local single-host robotics controllers that want to avoid HTTP and base64 encoding overhead, `sglang.Engine.open_session(capacity_of_str_len=200000, streaming=True, attention_eviction=True)` exposes the exact same `session_params` contract in-process and accepts raw JPEG bytes or `PIL.Image` objects directly.
+
+<Accordion title="Closed-loop streaming session with selective KV eviction (Python)">
+
+```python Example
+import base64
+from pathlib import Path
+import requests
+
+BASE_URL = "http://localhost:30000"
+THINK_TOKEN_ID = 248068       # <think>
+IM_END_TOKEN_ID = 248046      # <|im_end|>
+ACTION_TOKEN_OFFSET = 248077  # <|action_0|> .. <|action_4095|> = 248077..252172
+TASK_DONE_TOKEN_ID = 252173   # <|robot_task_done|>
+
+
+def encode_image_b64(path: str) -> str:
+    return base64.b64encode(Path(path).read_bytes()).decode("ascii")
+
+
+def open_eviction_session() -> str:
+    resp = requests.post(
+        f"{BASE_URL}/open_session",
+        json={
+            "capacity_of_str_len": 200000,
+            "streaming": True,
+            "attention_eviction": True,
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    return resp.json()["session_id"]
+
+
+def run_step(
+    session_id: str,
+    input_ids: list[int],
+    mrope_positions: list[list[int]],
+    image_data: list[str],
+    preserved_len: int,
+    max_new_tokens: int,
+) -> dict:
+    payload = {
+        "input_ids": input_ids,
+        "image_data": image_data,
+        "return_hidden_states": False,
+        "session_params": {
+            "id": session_id,
+            "evict_attention_to": preserved_len,
+            "evict_attention_keep_first_token_ids": [THINK_TOKEN_ID],
+            "mrope_positions": mrope_positions,
+        },
+        "sampling_params": {
+            "max_new_tokens": max_new_tokens,
+            "stop_token_ids": [IM_END_TOKEN_ID],
+            "stop_token_ids_only": True,
+            "ignore_eos": False,
+        },
+    }
+    resp = requests.post(f"{BASE_URL}/generate", json=payload, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def close_session(session_id: str) -> None:
+    resp = requests.post(
+        f"{BASE_URL}/close_session",
+        json={"session_id": session_id},
+        timeout=30,
+    )
+    resp.raise_for_status()
+
+
+# Example control loop sketch (populate step_input_ids and step_mrope_positions
+# from Ora's prompt + gapped M-RoPE builder in amazon-far/Ora):
+sid = open_eviction_session()
+preserved_len = 0
+try:
+    # Step 0: persistent system + task instruction turn (evict_attention_to=None)
+    # Subsequent 6 Hz steps pass evict_attention_to=preserved_len and
+    # evict_attention_keep_first_token_ids=[THINK_TOKEN_ID].
+    step_images = [
+        encode_image_b64("base_0_rgb.jpg"),
+        encode_image_b64("left_wrist_0_rgb.jpg"),
+        encode_image_b64("right_wrist_0_rgb.jpg"),
+    ]
+    # Replace with tokenized turn IDs and 3xL gapped M-RoPE positions
+    step_input_ids = [151644, 872, 198]
+    step_mrope_positions = [[0, 1, 2], [0, 1, 2], [0, 1, 2]]
+
+    out = run_step(
+        session_id=sid,
+        input_ids=step_input_ids,
+        mrope_positions=step_mrope_positions,
+        image_data=step_images,
+        preserved_len=preserved_len,
+        max_new_tokens=5,
+    )
+    meta = out["meta_info"]
+    output_ids = meta["output_ids"]
+    first_tok = output_ids[0]
+    if first_tok == THINK_TOKEN_ID:
+        # Turn was kept in full-attention KV; advance preserved_len to resident length.
+        preserved_len = meta["prompt_tokens"] + meta["completion_tokens"]
+        print("Route: <think> (kept in full-attention KV), resident_kv:", preserved_len)
+    elif first_tok == TASK_DONE_TOKEN_ID:
+        print("Route: <|robot_task_done|> (episode complete)")
+    else:
+        fsq_codes = [tok - ACTION_TOKEN_OFFSET for tok in output_ids[:5]]
+        print(
+            "Route: action (evicted full-attention KV to",
+            preserved_len,
+            "), fsq_codes:",
+            fsq_codes,
+            "cached_tokens:",
+            meta["cached_tokens"],
+        )
+finally:
+    close_session(sid)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+# Verified B200 StreamingSession(streaming=True, attention_eviction=True) trace:
+# Action turn (evict_attention_to=0, first token in [248077..252172]):
+Route: action (evicted full-attention KV to 0), fsq_codes: [1537, 2428, 2821, 1878, 3975] cached_tokens: 0
+
+# Deferred keep turn (evict_attention_to=0, evict_attention_keep_first_token_ids=[248068],
+# first token == 248068 <think>; next turn sees full resident prefix cached_tokens=49 / prompt=74):
+Route: <think> (kept in full-attention KV), resident_kv: 49
+
+# 50-step 3-camera soak (Ora-NVFP4, evict_attention_to=0):
+# Step 0: 63.47 ms | Step 49: 67.03 ms | Drift (last5 - first5): +0.97 ms
+# Host RssAnon delta: +0.80 MiB | GPU VRAM delta: +8.0 MiB
+```
+
+</Accordion>
+
+### 3.2 Frozen FSQ action decoder integration (`action_tokenizer.pt`)
+
+Every Ora policy repository ships `action_tokenizer.pt` (101.1 MB, `FSQTokenizer`, 12.63M decoder parameters) alongside `norm_stats.json`. Extract the 5 discrete action token IDs in `[248077, 252172]`, subtract `248077` to recover local `GroupedFSQ` codebook indices in `[0, 4095]`, and run the frozen FP32 decoder on CUDA (`0.880 ms` p50 on B200, `0.898 ms` including H2D/D2H) or CPU (`2.243 ms` p50) to obtain a `(5, 20)` bimanual action chunk for future 30 Hz timesteps `[t+5, t+10)`:
+
+- **20-D action layout:** `[left_xyz(3), left_rot6d(6), left_gripper(1), right_xyz(3), right_rot6d(6), right_gripper(1)]`, anchored to the measured end-effector pose at time `t` (`R_goal = delta_R @ R_anchor`, gripper `0 = open`, `1 = closed`).
+- **Post-processing:** The decoder applies `4 * tanh(motion / 4)`, `sigmoid` on gripper dims `9` and `19`, inverse μ-law companding (`μ = 30.0`, `clip_value = 4.0`), and quantile denormalization using `norm_stats.json`.
+
+<Accordion title="Decode Ora action tokens with action_tokenizer.pt (Python)">
+
+```python Example
+import time
+import torch
+from huggingface_hub import hf_hub_download
+from ora.models.tokenizers.fsq import FSQTokenizer
+
+ACTION_TOKEN_OFFSET = 248077
+ACTION_VOCAB_SIZE = 4096
+
+ckpt_path = hf_hub_download("Amazon-FAR/Ora-NVFP4", "action_tokenizer.pt")
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Load the bundled frozen 12.63M-parameter FSQ action decoder in FP32.
+tokenizer = FSQTokenizer.from_checkpoint(ckpt_path).to(device).eval()
+
+# Five discrete action token IDs returned by SGLang on a real held-out YAM probe:
+policy_token_ids = [249614, 250505, 250898, 249955, 252052]
+fsq_codes = [tok - ACTION_TOKEN_OFFSET for tok in policy_token_ids]
+assert len(fsq_codes) == 5 and all(0 <= c < ACTION_VOCAB_SIZE for c in fsq_codes)
+
+t0 = time.perf_counter()
+with torch.inference_mode():
+    codes_tensor = torch.tensor([fsq_codes], dtype=torch.long, device=device)
+    # Returns normalized (1, 5, 20) float32 targets; denormalize with norm_stats.json
+    # and anchor to the measured EEF pose at time t for 30 Hz timesteps [t+5, t+10).
+    action_chunk = tokenizer.decode_tokens(codes_tensor)[0].cpu()
+dt_ms = (time.perf_counter() - t0) * 1000.0
+
+print("fsq_codes:", fsq_codes)
+print("action_chunk shape:", tuple(action_chunk.shape), "dtype:", action_chunk.dtype)
+print(f"decode latency ({device.type}): {dt_ms:.3f} ms")
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+# Verified on B200 (N=200 after 50 warmups, max abs diff CPU vs CUDA = 2.68e-7):
+fsq_codes: [1537, 2428, 2821, 1878, 3975]
+action_chunk shape: (5, 20) dtype: torch.float32
+decode latency (cuda): 0.898 ms   # H2D + decode + D2H p50 (0.880 ms on-device, 0.994 ms p99; CPU FP32 p50: 2.243 ms)
+```
+
+</Accordion>
+
+## 4. Benchmarks
+
+Measurements below ran on two verified Blackwell platforms using the exact recipes in the Deployment panel above against held-out real 3-camera YAM observations (`base_0_rgb 960×540` + `2× wrist 640×360` JPEG q85, 950 visual tokens + ~119 text/state tokens = ~1,069 prefill tokens; 5-token action chunks and 64-token reasoning turns at `131,072` context):
+
+- **NVIDIA B200 (SM 10.0, 192 GB):** 183,359 MiB HBM3e, CUDA 13.4, PyTorch 2.15.0, FlashInfer 0.7.7, Triton 3.9.0.
+- **NVIDIA RTX PRO 6000 Blackwell (SM 12.0, 96 GB):** 97,887 MiB GDDR7, CUDA 13.0, PyTorch 2.14.1, FlashInfer 0.7.7 (`sm120f`), `sglang-kernel 0.4.12`, Triton 3.8.0.
+
+### Single-robot latency (B200 SM100, batch 1)
+
+Measured over 35 steady-state action turns and 12 reasoning turns. Published B200 TensorRT-LLM BF16 + DFlash2 numbers (`ora-omni.github.io`) are shown for reference.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "26%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "9%"}} />
+    <col style={{width: "12%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Configuration (1× B200)</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning decode p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning E2E p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>tau</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Peak VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><em>Ref: TRT-LLM BF16 + DFlash2</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>58.60 ms</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>173.07 ms</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>78.84 ms</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>~6.07</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>46.97 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>48.35 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>183.38 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>218.57 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>152.1 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-BF16 + Ora-DFlash2-BF16</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>43.33 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>47.92 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>53.53 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>89.81 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6.58</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>153.8 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>43.71 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>45.15 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>183.10 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>215.45 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>151.8 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-FP8 + Ora-DFlash2-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>39.12 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>43.66 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>49.34 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>82.09 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6.77</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>153.8 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>39.96 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>41.42 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>149.68 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>180.35 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>152.0 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4 + Ora-DFlash2-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>36.22 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>41.44 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>43.22 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>74.41 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6.69</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>154.0 GiB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4 + Ora-DFlash2-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>36.03 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>43.83 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>42.13 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>73.09 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>6.98</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>154.2 GiB</td>
+    </tr>
+  </tbody>
+</table>
+
+### Single-robot latency and 131K-context VRAM (RTX PRO 6000 Blackwell SM120)
+
+Measured at `131,072` context length with `--attention-backend flashinfer`, `--mm-attention-backend fa4`, `--mm-feature-transport cuda_vmm`, and `--fp4-gemm-backend flashinfer_cutedsl` (NVFP4). SGLang beats Ora's published RTX PRO 6000 TensorRT-LLM reference (`135 ms` / `41 GB` FP8, `97 ms` / `30 GB` NVFP4) on both latency and peak VRAM across every precision; even unquantized `Ora-BF16` (`129.75 ms` standalone, `118.02 ms` with DFlash2) beats TRT-LLM FP8 (`135 ms`).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "26%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "8%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Configuration (1× RTX PRO 6000)</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning decode p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning E2E p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>tau</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Peak VRAM (131K)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><em>Ref: TRT-LLM FP8 (published)</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>135.0 ms</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>41.0 GB</em></td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><em>Ref: TRT-LLM NVFP4 (published)</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>97.0 ms</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>30.0 GB</em></td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>129.75 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>131.36 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>705.02 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>791.01 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>29.3 GB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16 + Ora-DFlash2-BF16</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>118.02 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>119.43 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>177.87 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>278.61 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6.35</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>37.8 GB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>106.92 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>107.89 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>690.47 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>757.13 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>22.4–23.3 GB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-FP8 + Ora-DFlash2-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>93.86 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>94.75 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>142.70 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>219.78 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>6.74</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>29.5 GB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>82.67 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>83.23 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>418.59 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>476.87 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>20.4–21.3 GB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4 + Ora-DFlash2-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>79.00 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>80.81 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>131.15 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>194.87 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6.05</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>27.4 GB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4 + Ora-DFlash2-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>78.07 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>82.58 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>123.75 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>187.15 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6.14</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>27.6 GB</td>
+    </tr>
+  </tbody>
+</table>
+
+Standalone `Ora-NVFP4` (`82.67–83.84 ms` E2E, `77.23 ms` model-only, `20.4–21.3 GB` VRAM) and `Ora-FP8` (`106.92–108.67 ms` E2E, `22.4–23.3 GB` VRAM) beat TRT-LLM's `97 ms` / `135 ms` even without speculative decoding, keeping action-turn latency below budget when discrete action tokens see low speculative acceptance. With `Ora-DFlash2-NVFP4`, GPU model time drops to `66.60 ms` (`1.46×` faster than TRT-LLM's `97 ms` `graph_ms`), reasoning decode accelerates `3.41×` (`418.6 → 123.8 ms`), and total 131K-context VRAM (`27.6 GB`) remains below both TRT-LLM (`30 GB`) and the 32 GB RTX 5090 ceiling.
+
+### Multi-robot concurrent streaming (1× B200, selective KV eviction)
+
+Measured using the **High Throughput (Multi-Robot)** recipe (`--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer`, `attention_eviction=True`, `evict_attention_to=0`, 16 steps/robot). `Ora-NVFP4` sustains 6 concurrent robots at 6.41 Hz/robot (`38.46` aggregate steps/s) with even p99 (`158.93 ms`) below the 166.7 ms 6 Hz real-time budget.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "16%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Checkpoint</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Robots (C)</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Aggregate steps/s</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Per-robot Hz</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>6 Hz budget</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>53.5 / 87.4 / 136.6 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>54.6 / 90.9 / 137.7 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>18.7 / 22.7 / 28.5</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>18.7 / 11.3 / 7.12</td>
+      <td style={{padding: "10px 12px"}}>Pass (4 robots)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>183.49 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>191.56 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>32.06</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.34 Hz</td>
+      <td style={{padding: "10px 12px"}}>Over budget</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>49.9 / 80.5 / 121.4 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>50.8 / 88.8 / 123.5 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>19.9 / 24.6 / 31.9</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>19.9 / 12.3 / 7.97</td>
+      <td style={{padding: "10px 12px"}}>Pass (4 robots)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>6</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>165.36 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>171.93 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>35.75</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.96 Hz</td>
+      <td style={{padding: "10px 12px"}}>p50 only</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>46.5 / 74.4 / 112.5 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>47.3 / 84.6 / 114.6 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>21.3 / 26.4 / 34.3</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>21.3 / 13.2 / 8.56</td>
+      <td style={{padding: "10px 12px"}}>Pass (4 robots)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>6</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>152.48 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>158.93 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>38.46</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>6.41 Hz</td>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Pass (p99)</td>
+    </tr>
+  </tbody>
+</table>
+
+### Multi-robot concurrency (1× RTX PRO 6000 Blackwell SM120)
+
+Measured over 10 concurrent waves per level (`real` 3-camera preset, 5-token action turns). On a single workstation GPU, both `Ora-NVFP4` and `Ora-FP8` run 2 concurrent robots within the 6 Hz (`<= 166.7 ms`) budget, and 4-robot `Ora-NVFP4` (`201.69 ms` p50, `19.46 steps/s`) beats Ora's published H200 SGLang FP8 4-robot latency (`224 ms` p50).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "16%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "16%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "14%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Checkpoint</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Robots (C)</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Aggregate steps/s</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Within 6 Hz</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Peak VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>82.67 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>83.23 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>12.08</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>19.85 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>2</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>129.19 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>245.15 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>14.11</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>90.0%</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>19.85 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>4</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>201.69 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>205.75 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>19.46</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>~5.0 Hz/robot</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>19.85 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>1</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>106.92 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>107.89 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>9.34</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>21.74 GiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>2</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>161.91 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>166.71 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>12.19</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>95.0%</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>21.74 GiB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>4</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>242.33 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>247.96 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>16.23</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>~4.1 Hz/robot</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>21.74 GiB</td>
+    </tr>
+  </tbody>
+</table>
+
+### Accuracy parity, selective eviction fidelity, and 50-step memory soak
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "32%"}} />
+    <col style={{width: "68%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Verification check</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Measured result</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 <code>Ora-FP8</code> vs. <code>Ora-BF16</code> (20 probes, 638 pos)</td>
+      <td style={{padding: "10px 12px"}}>100.0% first-token greedy, 98.44% 16-token greedy, 97.65% teacher-forced greedy, 100.0% top-5, 0.0286 mean KL</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 <code>Ora-NVFP4</code> vs. <code>Ora-BF16</code> (20 probes, 638 pos)</td>
+      <td style={{padding: "10px 12px"}}>100.0% first-token greedy, 94.38% 16-token greedy, 94.20% teacher-forced greedy, 100.0% top-5, 0.0844 mean KL (matches published 0.09 KL)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 <code>Ora-FP8</code> vs. <code>Ora-BF16</code> (82 probes, 410 slots)</td>
+      <td style={{padding: "10px 12px"}}>83.66% greedy top-1 (343/410), 99.76% BF16-in-top-5 (409/410); 16/16 valid routes, 64/64 valid action continuations, 0 garbage</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 <code>Ora-NVFP4</code> vs. <code>Ora-BF16</code> (82 probes, 410 slots)</td>
+      <td style={{padding: "10px 12px"}}>61.71% greedy top-1 (253/410), 89.76% BF16-in-top-5 (368/410), matching published 61% / 87% fidelity; 16/16 valid routes, 64/64 valid action continuations, 0 garbage</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 <code>Ora-DFlash2-BF16</code> lossless parity</td>
+      <td style={{padding: "10px 12px"}}>15/15 (100.0%) exact 16-token greedy match; target <code>embed_tokens[248077]</code> (<code>&lt;|action_0|&gt;</code>) preserved bit-exact (top-1 logprob <code>-2.0532429218292236</code>)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Selective KV eviction vs. HF reference</td>
+      <td style={{padding: "10px 12px"}}>16/16 (100.0%) exact greedy match against eager 4D selective full-attention + continuous PyTorch GDN + gapped M-RoPE for both partial eviction (<code>evict_to=15</code>, mean <code>|Δlogp|=0.0254</code>) and total eviction (<code>evict_to=0</code>, mean <code>|Δlogp|=0.0301</code>)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 50-step 3-camera eviction soak</td>
+      <td style={{padding: "10px 12px"}}>Latency drift +0.97 ms (<code>Ora-NVFP4</code>) / +2.45 ms (<code>Ora-BF16</code>) vs. +90.15 ms un-evicted; host <code>RssAnon</code> delta +0.35–0.80 MiB; GPU VRAM delta +4–8 MiB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 50-step 3-camera eviction soak</td>
+      <td style={{padding: "10px 12px"}}>Latency drift -1.71 ms (<code>Ora-NVFP4</code>, 91.45 → 89.74 ms) / -1.53 ms (<code>Ora-FP8</code>, 116.25 → 114.72 ms), <code>cached_tokens</code> locked at 1,074; GPU VRAM delta +2 MiB; scheduler <code>VmRSS</code> delta +37.4 MiB (vs. +791–833 MiB un-evicted); 10-step <code>Ora-NVFP4 + Ora-DFlash2-NVFP4</code> soak +0.00 ms drift (0 aborts)</td>
+    </tr>
+  </tbody>
+</table>
+
+## Community notes
+
+Tips and workarounds from readers who ran this model. Every note is reviewed before it appears; notes are not verified by SGLang.
+
+import { CommunityNotes } from "/src/snippets/_community.jsx";
+
+<CommunityNotes />
