@@ -366,13 +366,13 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_PREFILL,
                 running_batch=running_batch,
             )
-            if not adder.can_run_list and self.dllm_config.first_done_first_out_mode:
-                # A retained decode can finish on its existing KV and free
-                # space for prefill, with or without overlap.
+            if not adder.can_run_list:
+                # A blocked prefill may need KV held by a decode. Let the
+                # holder continue, even between denoising blocks.
                 retained = [
                     req
                     for req in self.dllm_manager.get_decode_requests()
-                    if req.dllm_incomplete_ids and req.kv.holds_kv
+                    if req.dllm_phase == DllmReqPhase.STAGING_DECODE and req.kv.holds_kv
                 ]
                 self.process_dllm_staging_reqs(adder, retained)
                 if adder.can_run_list:
@@ -462,6 +462,7 @@ class SchedulerDllmMixin:
         running_batch: ScheduleBatch,
     ) -> AddReqResult:
         """Process incoming DLLM requests with resource allocation and preemption."""
+        unschedulable = None
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(reqs)
         ) as scan:
@@ -488,13 +489,24 @@ class SchedulerDllmMixin:
                         has_chunked_req=True,
                         truncation_align_size=self.truncation_align_size,
                     )
+                    if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
+                        unschedulable = req
+                        break
                     if outcome.admitted:
                         scope.keep()
+                        req.determine_dllm_phase()
                     if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                         running_batch.batch_is_full = True
                     if outcome.scan_verdict != AddReqResult.CONTINUE:
                         return outcome.scan_verdict
 
+        if unschedulable is not None:
+            # Release the provisional match before retiring the queued request.
+            self._abort_unavailable(
+                unschedulable,
+                message="No pending work can free enough KV memory for this dLLM request.",
+            )
+            return AddReqResult.UNSCHEDULABLE
         return AddReqResult.CONTINUE
 
     def process_dllm_staging_reqs(

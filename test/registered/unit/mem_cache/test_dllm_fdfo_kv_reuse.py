@@ -290,6 +290,8 @@ class TestDllmCommittedTokens(unittest.TestCase):
         )
         req = self.make_req([1, 2, 3, 4, 5])
         req.init_next_round_input(cache)
+        self.assertTrue(req.is_dllm_prefill())
+        req.determine_dllm_phase()
         self.assertEqual(req.prefix_len, 4)
         self.assertEqual(req.dllm_block_offset, 4)
         self.assertFalse(req.is_dllm_prefill())

@@ -53,6 +53,7 @@ class ReqDllmMixin:
         ]
 
     def determine_dllm_phase(self: Req):
+        self.dllm_initialized = True
         if self.dllm_incomplete_ids:
             self.dllm_phase = DllmReqPhase.STAGING_DECODE
             return
@@ -119,7 +120,6 @@ class ReqDllmMixin:
                     [self.dllm_config.mask_id] * self.dllm_config.block_size,
                 )
             )
-        self.dllm_initialized = True
 
     def _update_block_offset_for_dllm(self):
         prefix_len = self.prefix_len

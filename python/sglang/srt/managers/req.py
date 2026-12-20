@@ -1220,7 +1220,9 @@ class Req(ReqDllmMixin):
             if self.is_dllm():
                 self._update_block_offset_for_dllm()
 
-        if self.is_dllm():
+        elif self.is_dllm():
+            # A continuing block already owns its KV. A fresh match can still
+            # be rejected, so incoming requests advance only on admission.
             self.determine_dllm_phase()
 
         if (

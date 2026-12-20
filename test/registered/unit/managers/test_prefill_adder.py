@@ -1983,6 +1983,8 @@ class TestPrefillAdder(CustomTestCase):
                     host_hit=host_hit,
                     tail=extend if chunk is None and dllm_config is None else 8,
                 )
+                if dllm_config is not None:
+                    req.seqlen = len(req.full_untruncated_fill_ids) - dllm.block_size
                 if name.startswith("overdelivery"):
                     req.host_hit_length -= 4
                 restored_node = object()

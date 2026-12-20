@@ -12,6 +12,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
@@ -351,6 +353,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         for admitted in (False, True):
             with self.subTest(admitted=admitted):
                 sched, req, slots, _ = self._build_fixture(trigger="no_token")
+                req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
                 self.adder.add_one_req.return_value = PrefillOutcome(
                     admitted=admitted, scan_verdict=AddReqResult.NO_TOKEN
                 )
@@ -359,9 +362,36 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 )
                 self.assertEqual(verdict, AddReqResult.NO_TOKEN)
                 self.assertTrue(sched.running_batch.batch_is_full)
+                expected = (
+                    DllmReqPhase.STAGING_PREFILL
+                    if admitted
+                    else DllmReqPhase.INCOMING_PREFILL
+                )
+                self.assertEqual(req.dllm_phase, expected)
                 self.assertEqual(req.kv.holds_mamba, admitted)
                 self.assertEqual(req.kv.mamba_cow_src_index is not None, admitted)
                 self.assertEqual(sorted(slots), [11, 12] if admitted else [10, 11, 12])
+
+    def test_unschedulable_dllm_request_is_retired_after_rollback(self):
+        """A permanent refusal must leave neither a queued request nor a working slot."""
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
+        self.adder.add_one_req.return_value = PrefillOutcome(
+            admitted=False, scan_verdict=AddReqResult.UNSCHEDULABLE
+        )
+
+        def abort(rejected, *, message):
+            self.assertIs(rejected, req)
+            self.assertFalse(rejected.kv.holds_mamba)
+            self.assertIsNone(rejected.kv.mamba_cow_src_index)
+            self.assertEqual(sorted(slots), [10, 11, 12])
+
+        sched._abort_unavailable = Mock(side_effect=abort)
+        verdict = sched.process_dllm_incoming_reqs(
+            self.adder, [req], sched.running_batch
+        )
+        self.assertEqual(verdict, AddReqResult.UNSCHEDULABLE)
+        sched._abort_unavailable.assert_called_once()
 
     def test_unranked_tail_probes_without_reserving_state(self):
         """A waiting row can carry a prefix length without owning a working copy."""
