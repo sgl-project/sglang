@@ -239,6 +239,8 @@ def _kernel(key, co, name, device):
 
 def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
     """Run the fused kernel on a preshuffled weight, or return None for fallback."""
+    if not (x.dim() == 2 and WQ.dim() == 2 and x.is_cuda):
+        return None
     (M, K), N = x.shape, WQ.shape[0]
     quantized = x_scale is not None
     max_m, t = (0, 1) if quantized else SHAPES.get((N, K), (0, 1))
@@ -262,6 +264,9 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
         and x.data_ptr() % 16 == 0
         and WQ.dtype == torch.float8_e4m3fnuz
         and WQ.is_contiguous()
+        and WQ.shape[1] == K
+        and WQ.device == x.device
+        and w_scale.device == x.device
         and w_scale.dtype == torch.float32
         and w_scale.shape == ((N + 127) // 128, K // 128)
         and w_scale.is_contiguous()
