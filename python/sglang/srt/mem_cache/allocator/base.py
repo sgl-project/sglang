@@ -183,10 +183,13 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         cache's `window_checkpoint_interval`) matter only to pools that keep
         windows.
         """
-        paged_input = -(-input_tokens // self.page_size) * self.page_size
-        return max(
-            0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
-        )
+        # PrefillBudget.check_prefill charges the raw prompt plus one page:
+        # input + max_new + page_size < token_capacity. At budget 0 the request is
+        # accepted and returns no new tokens; below 0 it never runs and is aborted.
+        budget = token_capacity - input_tokens - self.page_size - 1
+        if budget < 0:
+            return None
+        return min(max_new_tokens, budget)
 
     def window_pool_names(self) -> Tuple[str, ...]:
         """The window pools this allocator keeps, by the names a

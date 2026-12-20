@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 
+import sglang.srt.layers.cp.base as cp_base
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
@@ -43,15 +44,15 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     Rules enforced when clipping a request's max_new_tokens:
       1. context: input_len + max_new_tokens <= max_req_len
       2. admission budget (PrefillAdder):
-         ceil_page(input_len) + max_new_tokens + page_size * shard_widening
+         input_len + max_new_tokens + page_size * shard_widening
          < max_total_num_tokens * shard_widening
       3. env limit: <= SGLANG_MAX_NEW_TOKENS_LIMIT when set and positive
       4. never above the requested value
       5. min_new_tokens <= max_new_tokens afterwards
 
     Each case asserts all rules hold and the result is tight: one more token
-    would violate a rule or exceed the request. Over-long inputs degenerate to
-    max_new_tokens = 0 and are rejected by later admission checks.
+    would violate a rule or exceed the request. An input the budget cannot
+    admit even with max_new_tokens = 0 aborts the request.
 
     PD-prefill requests bypass all rules: they always budget exactly one
     handoff token (test_pd_prefill_forces_one_handoff_token).
@@ -135,14 +136,13 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         input_len = len(req.origin_input_ids)
         page_size = scheduler.page_size
         shard_widening = scheduler.kv_shard_widening
-        paged_input_len = -(-input_len // page_size) * page_size
         limit = scheduler.max_new_tokens_limit
         limit_active = limit is not None and limit > 0
 
         def satisfies_rules(candidate: int) -> bool:
             context_ok = input_len + candidate <= scheduler.max_req_len
             budget_ok = (
-                paged_input_len + candidate + page_size * shard_widening
+                input_len + candidate + page_size * shard_widening
                 < scheduler.max_total_num_tokens * shard_widening
             )
             limit_ok = not limit_active or candidate <= limit
@@ -183,16 +183,16 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         )
 
     def test_budget_rule_binds_tighter_than_limit(self):
-        max_total_num_tokens, page_size, input_len = 24, 4, 8
+        # An input off the page grid: admission charges it raw, not page-rounded.
+        max_total_num_tokens, page_size, input_len = 24, 4, 9
         with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(32):
             scheduler = self._new_scheduler(
                 max_total_num_tokens=max_total_num_tokens, page_size=page_size
             )
             req = self._new_req(max_new_tokens=64, input_len=input_len)
-            paged_input_len = -(-input_len // page_size) * page_size
             self.assertEqual(
                 self._init_and_check(scheduler, req),
-                max_total_num_tokens - paged_input_len - page_size - 1,
+                max_total_num_tokens - input_len - page_size - 1,
             )
 
     def test_dcp_budget_is_already_in_logical_tokens(self):
@@ -201,6 +201,38 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             req = self._new_req(max_new_tokens=64, input_len=8)
 
             self.assertEqual(self._init_and_check(scheduler, req), 11)
+
+    def test_cp_sharded_clip_boundary(self):
+        """A sharded CP KV layout clips by the group-padded prompt plus a CP
+        group, but aborts only a prompt admission refuses: raw prompt plus a
+        group. Between the two the request runs with no new tokens."""
+        page_size, cp_size, local_size = 4, 2, 32
+        group_size = page_size * cp_size
+        capacity = local_size * cp_size
+        strategy = SimpleNamespace(cp_size=cp_size, cp_kv_sharded=True)
+        self.enterContext(patch.object(cp_base, "_STRATEGY", strategy))
+        scheduler = self._new_scheduler(
+            max_total_num_tokens=local_size, page_size=page_size
+        )
+        scheduler.logical_page_size = group_size
+        for input_len, expected, expect_abort in (
+            (1, capacity - 2 * group_size - 1, False),
+            # The last group with a positive clip.
+            (41, 7, False),
+            (48, 7, False),
+            # Group padding pushes the clip below 0; admission still accepts.
+            (49, 0, False),
+            (55, 0, False),
+            # input + group == capacity: admission refuses the prompt alone.
+            (56, 0, True),
+        ):
+            with self.subTest(input_len=input_len):
+                req = self._new_req(max_new_tokens=64, input_len=input_len)
+                aborted = []
+                req.set_finish_with_abort = aborted.append
+                scheduler.init_req_max_new_tokens(req)
+                self.assertEqual(req.sampling_params.max_new_tokens, expected)
+                self.assertEqual(bool(aborted), expect_abort)
 
     def test_sharded_budget_reserves_one_page_per_shard(self):
         max_total_num_tokens, page_size, input_len, shard_widening = 8, 4, 8, 3
