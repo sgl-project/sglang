@@ -1,0 +1,129 @@
+"""Prefix matches made while building a prefill batch."""
+
+from __future__ import annotations
+
+from array import array
+from enum import Enum, auto
+from typing import TYPE_CHECKING
+
+import torch
+
+from sglang.srt.mem_cache.capacity import shares_memory
+from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req, ReqKvInfo
+    from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+
+
+class PrefixMatchMode(Enum):
+    PROBE = auto()  # Refresh the hit without staging a working copy.
+    PREFILL = auto()
+    DEFERRED = auto()  # Stage the copy, bind its destination with the row.
+
+    def match(
+        self,
+        req: Req,
+        tree_cache: BasePrefixCache,
+        token_ids: array,
+        *,
+        max_prefix_len: int | None,
+    ) -> None:
+        result = match_kv_cache(
+            req,
+            tree_cache,
+            token_ids,
+            cow_mamba=self is not PrefixMatchMode.PROBE and tree_cache.supports_mamba(),
+            defer_cow_slot=self is PrefixMatchMode.DEFERRED,
+            max_prefix_len=max_prefix_len,
+        )
+        # Starting a new round also resets hints a ranking probe can leave intact.
+        req.mamba_branching_seqlen = result.mamba_branching_seqlen
+        if result.cache_protected_len is None:
+            req.kv.protect_prefix(req.prefix_len)
+
+
+class PrefillMatcher:
+    """One waiting-queue scan. Only unadmitted attempts need to be discarded."""
+
+    def __init__(
+        self,
+        *,
+        tree_cache: BasePrefixCache,
+        allocator: BaseTokenToKVPoolAllocator,
+        budget: PrefillBudget,
+        queue_size: int,
+    ):
+        self._cache = tree_cache
+        self._allocator = allocator
+        self._slots = allocator.state_slots
+        # Admission prices a deferred destination before taking it.
+        self._mode = (
+            PrefixMatchMode.DEFERRED
+            if budget.has_state_slots or shares_memory(allocator)
+            else PrefixMatchMode.PREFILL
+        )
+        self._group = self._slots if self._mode is PrefixMatchMode.PREFILL else None
+        if self._group is not None:
+            self._group.alloc_group_begin(queue_size)
+
+    def match(self, req: Req) -> tuple[ReqKvInfo, bool] | None:
+        before = (req.kv, req.kv.holds_mamba) if self._slots is not None else None
+        req.init_next_round_input(self._cache, match_mode=self._mode)
+        return before
+
+    def discard(self, req: Req, before: tuple[ReqKvInfo, bool] | None) -> None:
+        if before is None:
+            return
+        kv, had_slot = before
+        if req.kv is not kv:
+            return
+        # On retry the request may already hold the session's record at entry.
+        session = getattr(self._cache, "session", None)
+        if session is not None and session.borrowed_slot(req) is not None:
+            return
+        kv.mamba_cow_src_index = None
+        kv.mamba_needs_clear = False
+        if kv.holds_mamba and not had_slot:
+            kv_storage_of(
+                self._cache.req_to_token_pool, self._allocator
+            ).release_state_slot(req)
+
+    def finish(self) -> None:
+        if self._group is not None:
+            self._group.alloc_group_end()
+
+
+def needs_host_load_back(req: Req) -> bool:
+    return (
+        req.host_hit_length > 0
+        or req.mamba_host_hit_length > 0
+        or any(req.window_host_hit_lengths.values())
+    )
+
+
+def take_pending_state_init(
+    reqs: list[Req],
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
+    """Consume copy sources, bound destinations and clear targets for the forward stream."""
+    if not any(req.kv.holds_mamba for req in reqs):
+        return None
+    sources, destinations, clears = [], [], []
+    for req in reqs:
+        kv = req.kv
+        if kv.mamba_cow_src_index is not None:
+            sources.append(kv.mamba_cow_src_index)
+            destinations.append(kv.mamba_pool_idx.unsqueeze(0))
+            kv.mamba_cow_src_index = None
+            kv.mamba_needs_clear = False
+        elif kv.mamba_needs_clear:
+            clears.append(kv.mamba_pool_idx.unsqueeze(0))
+            kv.mamba_needs_clear = False
+    return (
+        torch.cat(sources) if sources else None,
+        torch.cat(destinations) if destinations else None,
+        torch.cat(clears) if clears else None,
+    )

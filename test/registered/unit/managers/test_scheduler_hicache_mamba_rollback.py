@@ -12,19 +12,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
-from sglang.srt.mem_cache.base_prefix_cache import (
-    CacheRequestHandle,
-    MatchPrefixParams,
-    MatchResult,
-)
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+from sglang.srt.mem_cache.prefill_match import take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 
@@ -86,31 +83,12 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         mamba_comp._state = lambda: (storage, "mamba")
 
         current_match_node = [1]
-        req = Mock(
+        req = Req(
             rid="req_mamba_defer",
-            cache_request_handle=CacheRequestHandle("req_mamba_defer", 0),
-            kv=ReqKvInfo(),
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 256),
+            sampling_params=SamplingParams(),
             session=session,
-            shares_history=False,
-            to_finish=None,
-            prefix_len=128,
-            host_hit_length=0,
-            storage_prefetch_last_match_len=512,
-            storage_prefetch_retry_attempts=0,
-            staged_prefetch_plan=None,
-            time_stats=SimpleNamespace(
-                observe_storage_prefetch_ready=Mock(),
-                observe_storage_staging_ready=Mock(),
-            ),
-            finished=lambda: False,
-            lora_id=None,
-            token_indices_to_pool=None,
-            beam_group=None,
-            bidir_prefix_len=-1,
-            input_embeds=None,
-            storage_hit_length=0,
-            storage_hit_start=0,
-            host_hit_is_storage=False,
         )
 
         fake_adder = SimpleNamespace(
@@ -216,28 +194,22 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             return_value=(trigger == "device_hit_loss")
         )
 
-        def init_next_round_input(tc, *, defer_cow_slot: bool = False):
-            params = MatchPrefixParams(
-                key=RadixKey(array("q", [1] * 256)),
-                cow_mamba=True,
-                req=req,
-                defer_cow_slot=defer_cow_slot,
-            )
-            session_res = tc.session.try_match_prefix(params)
+        def match_prefix(params):
+            session_res = tree_cache.session.try_match_prefix(params)
             if session_res is not None:
-                req.prefix_len = session_res.device_prefix_len
-                return
+                return session_res
             node = current_match_node[0]
-            req.prefix_len = 128 if node == 1 else 0
             res = MatchResult(
-                device_prefix_len=req.prefix_len,
+                device_prefix_len=128 if node == 1 else 0,
                 last_device_node=node,
                 last_host_node=node,
                 best_match_node=node,
             )
-            mamba_comp.finalize_match_result_in_cache(params, res)
+            return mamba_comp.finalize_match_result_in_cache(params, res)
 
-        req.init_next_round_input = init_next_round_input
+        tree_cache.match_prefix = match_prefix
+        tree_cache.supports_mamba = lambda: True
+        tree_cache.window_reprefill_tail_tokens = lambda req: 0
         return sched, req, free_mamba_slots, current_match_node
 
     def _run_admission_defer_case(
@@ -266,7 +238,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
 
     def test_rejected_hit_then_miss_leaves_no_copy(self):
         sched, req, slots, node = self._build_fixture(trigger="no_token")
-        for node[0] in (1, 0):
+        for node_id in (1, 0):
+            node[0] = node_id
             plan = sched.get_new_batch_prefill(sched.running_batch)
             self.assertIsNone(plan.batch_to_run)
             self.assertIsNone(req.kv.mamba_cow_src_index)
@@ -323,6 +296,41 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 allocator.state_slots.alloc_group_begin.assert_not_called()
                 self.assertIsNone(req.kv.mamba_cow_src_index)
                 self.assertEqual(slots, [10, 11, 12])
+
+    def test_rejection_does_not_touch_a_replacement_record(self):
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        replacement = ReqKvInfo(mamba_pool_idx=torch.tensor(99), mamba_needs_clear=True)
+
+        def replace_record(req, **kwargs):
+            req.kv = replacement
+            return AddReqResult.NO_TOKEN
+
+        self.adder.memory_budget.has_state_slots = True
+        self.adder.add_one_req.side_effect = replace_record
+        sched.get_new_batch_prefill(sched.running_batch)
+        self.assertIs(req.kv, replacement)
+        self.assertTrue(replacement.mamba_needs_clear)
+        self.assertEqual(replacement.mamba_pool_idx.item(), 99)
+        self.assertEqual(slots, [10, 11, 12])
+
+    def test_forward_consumes_copies_and_clears_once_in_request_order(self):
+        rows = [
+            SimpleNamespace(
+                kv=ReqKvInfo(
+                    mamba_pool_idx=torch.tensor(dst),
+                    mamba_cow_src_index=torch.tensor([src])
+                    if src is not None
+                    else None,
+                    mamba_needs_clear=True,
+                )
+            )
+            for dst, src in [(12, 8), (11, None), (10, 7)]
+        ]
+        sources, destinations, clears = take_pending_state_init(rows)
+        self.assertEqual(sources.tolist(), [8, 7])
+        self.assertEqual(destinations.tolist(), [12, 10])
+        self.assertEqual(clears.tolist(), [11])
+        self.assertEqual(take_pending_state_init(rows), (None, None, None))
 
     def test_non_streaming_session_rollback_frees_fresh_slot(self):
         session = Session(

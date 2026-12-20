@@ -88,6 +88,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     windows_retire_by_forward,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -1228,9 +1229,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
             ).to(self.device, non_blocking=True)
 
-        # Collect mamba init info for deferred ops on forward stream
-        if any(req.kv.holds_mamba for req in reqs):
-            self._collect_deferred_mamba_cow_and_clear(reqs)
+        state_init = take_pending_state_init(reqs)
+        if state_init is not None:
+            (
+                self.mamba_cow_src_indices,
+                self.mamba_cow_dst_indices,
+                self.mamba_clear_indices,
+            ) = state_init
 
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
@@ -1391,28 +1396,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 ),
             ),
         )
-
-    def _collect_deferred_mamba_cow_and_clear(self, reqs):
-        """Collect deferred COW/clear info from requests."""
-        cow_src_tensors = []
-        cow_dst_tensors = []
-        clear_tensors = []
-        for req in reqs:
-            if req.kv.mamba_cow_src_index is not None:
-                cow_src_tensors.append(req.kv.mamba_cow_src_index)
-                cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
-                req.kv.mamba_cow_src_index = None
-                req.kv.mamba_needs_clear = False
-            elif req.kv.mamba_needs_clear:
-                clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
-                req.kv.mamba_needs_clear = False
-        self.mamba_cow_src_indices = (
-            torch.cat(cow_src_tensors) if cow_src_tensors else None
-        )
-        self.mamba_cow_dst_indices = (
-            torch.cat(cow_dst_tensors) if cow_dst_tensors else None
-        )
-        self.mamba_clear_indices = torch.cat(clear_tensors) if clear_tensors else None
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED

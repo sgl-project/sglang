@@ -395,7 +395,6 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -404,6 +403,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.prefill_match import PrefillMatcher, PrefixMatchMode
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
@@ -4421,7 +4421,7 @@ class Scheduler(
             req.external_cache_hit_length = recv_req.external_cache_hit_length
             req.external_cache_store_start = recv_req.external_cache_store_start
             # Matching mutates the tree, so every stage replays PP0's arrival match.
-            req.init_next_round_input(self.tree_cache, cow_mamba=False)
+            req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
             return False
         if batch_ingress:
             pending = self._linker_ingress_pending
@@ -4434,7 +4434,7 @@ class Scheduler(
             if len(pending) >= 16:
                 self._flush_linker_ingress_batch()
             return True
-        req.init_next_round_input(self.tree_cache, cow_mamba=False)
+        req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
         self._publish_pp_linker_boundary(req, recv_req)
         return False
 
@@ -4499,7 +4499,7 @@ class Scheduler(
         # PP0's ticket match refreshes the LRU and may split a node. A request the
         # grammar queue holds back is enqueued (and matched) steps later, so take
         # the same match here or the stages' trees drift apart in between.
-        req.init_next_round_input(self.tree_cache, cow_mamba=False)
+        req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
 
     def handle_batch_generate_request(
         self,
@@ -4519,7 +4519,7 @@ class Scheduler(
         ):
             return self.tree_cache.linker.prefetch(req)
         if self.enable_hicache_storage or self.enable_lmcache:
-            req.init_next_round_input(self.tree_cache, cow_mamba=False)
+            req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
             tree_cache = self.tree_cache
             buffer_mode = get_memory().hicache_host_memory_mode == "buffer_only"
             last_host_node = req.last_host_node
@@ -5373,34 +5373,6 @@ class Scheduler(
             f"picked-rids={picked_rids}{more}"
         )
 
-    def _drop_unadmitted_match(
-        self,
-        req: Req,
-        *,
-        had_mamba_before: bool = False,
-        kv_before: Optional[object] = None,
-    ) -> None:
-        """Undo what the prefix match staged for a request this pass does not admit."""
-        # init_next_round_input() may stage deferred Mamba COW/clear metadata
-        # and allocate a fresh device state slot before admission defers or
-        # rejects the request. Only roll back slots allocated in this round;
-        # preserve pre-existing slots and slots borrowed from a streaming
-        # session.
-        tree_session = getattr(self.tree_cache, "session", None)
-        borrowed_session_slot = (
-            tree_session.borrowed_slot(req) is not None
-            if tree_session is not None
-            else False
-        )
-        if borrowed_session_slot or (kv_before is not None and req.kv is not kv_before):
-            return
-        req.kv.mamba_cow_src_index = None
-        req.kv.mamba_needs_clear = False
-        if req.kv.holds_mamba and not had_mamba_before:
-            kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).release_state_slot(req)
-
     def _can_chunk_before_verdict(self, req: Req) -> bool:
         return not (
             get_schedule().launches_before_result
@@ -5608,17 +5580,12 @@ class Scheduler(
                     ),
                 )
 
-        mamba_allocator = self.token_to_kv_pool_allocator.state_slots
-        has_mamba_state = mamba_allocator is not None
-        # State-aware admission binds copy-on-write slots with the request row.
-        state_aware_admission = adder.memory_budget.has_state_slots
-        use_mamba_alloc_group = (
-            mamba_allocator is not None
-            and not state_aware_admission
-            and not shares_memory(self.token_to_kv_pool_allocator)
+        matcher = PrefillMatcher(
+            tree_cache=self.tree_cache,
+            allocator=self.token_to_kv_pool_allocator,
+            budget=adder.memory_budget,
+            queue_size=len(self.waiting_queue),
         )
-        if use_mamba_alloc_group:
-            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         if (
             adder.chunked_req_waits
@@ -5718,33 +5685,14 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            if has_mamba_state:
-                kv_before = req.kv
-                had_mamba_before = bool(getattr(kv_before, "holds_mamba", False))
-            else:
-                kv_before = None
-                had_mamba_before = False
-            # On a shared memory or state-aware pool, the match takes no state
-            # slot: admission prices it, and the slot is bound with the row. A
-            # request this pass leaves queued drops the copy (and any state slot
-            # taken when defer_cow_slot is False) its match staged.
-            defer_cow_slot = state_aware_admission or shares_memory(
-                self.token_to_kv_pool_allocator
-            )
-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            before_match = matcher.match(req)
             if adder.should_defer(req):
-                if has_mamba_state:
-                    self._drop_unadmitted_match(
-                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                    )
+                matcher.discard(req, before_match)
                 break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
-                if has_mamba_state:
-                    self._drop_unadmitted_match(
-                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                    )
+                matcher.discard(req, before_match)
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
@@ -5752,10 +5700,7 @@ class Scheduler(
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
-                    if has_mamba_state:
-                        self._drop_unadmitted_match(
-                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                        )
+                    matcher.discard(req, before_match)
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
@@ -5778,16 +5723,10 @@ class Scheduler(
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
                     )
-                # revert matched mamba idx to avoid memory leak, if req is not added.
-                # Only free if the slot was freshly allocated in this batch (not
-                # pre-existing from a session). Session-held slots have their own
-                # lifecycle and freeing them here causes double-free.
+                # The current request can be admitted even when the scan stops.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    if has_mamba_state:
-                        self._drop_unadmitted_match(
-                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                        )
+                    matcher.discard(req, before_match)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
                 if res == AddReqResult.UNSCHEDULABLE and not added:
@@ -5810,8 +5749,7 @@ class Scheduler(
                 ),
             )
 
-        if use_mamba_alloc_group:
-            mamba_allocator.alloc_group_end()
+        matcher.finish()
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
