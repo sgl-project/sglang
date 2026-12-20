@@ -247,7 +247,13 @@ class TestAllGatherRowSizes(CustomTestCase):
                 ascend_allgather_row_sizes=None,
             ),
             disp.get_parallel().override(
-                tp_size=4, attn_tp_size=4, attn_dp_size=1, attn_cp_size=1
+                tp_size=4,
+                attn_tp_size=4,
+                attn_dp_size=1,
+                attn_cp_size=1,
+                moe_ep_size=4,
+                moe_dp_size=1,
+                moe_tp_size=1,
             ),
             patch.object(disp.dist, "get_world_size", return_value=4),
             patch.object(disp.dist, "get_rank", return_value=rank),
