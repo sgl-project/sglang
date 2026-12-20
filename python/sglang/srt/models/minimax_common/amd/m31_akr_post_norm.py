@@ -186,7 +186,7 @@ def install(target):
                 for i in peer_devs
                 if i != dev_idx
             )
-            or os.getenv("ROCM_QUICK_REDUCE_QUANTIZATION") != "NONE"
+            or os.getenv("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE") != "NONE"
             or envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4.get()
         ):
             raise ValueError("Expected four peer-accessible devices and uncompressed TP")

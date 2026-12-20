@@ -22,12 +22,10 @@ minimaxm31flash-fp4-mi355x-sglang-agentic-dspark:
     - search-space:
       # Low-Latency: TP4, GPU-resident.
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [1], srt-recipe: agentic.yaml:override_tp4_c1 }
-      - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [2], srt-recipe: agentic.yaml:override_tp4_c2 }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [4], srt-recipe: agentic.yaml:override_tp4_c4 }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [8], srt-recipe: agentic.yaml:override_tp4_c8 }
-      - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [16], srt-recipe: agentic.yaml:override_tp4_c16 }
-      - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [32], srt-recipe: agentic.yaml:override_tp4_c32 }
     - search-space:
-      # High-Throughput: TP4 + pure DRAM write_back HiCache (240 GB/rank = 960 GB/server).
+      # Mid/High-Throughput: TP4 + pure DRAM write_back HiCache (240 GB/rank = 960 GB/server).
+      - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [42], srt-recipe: agentic.yaml:override_tp4_hicache_c42 }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [104], srt-recipe: agentic.yaml:override_tp4_hicache_c104_interactive }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [104], srt-recipe: agentic.yaml:override_tp4_hicache_c104_peak }

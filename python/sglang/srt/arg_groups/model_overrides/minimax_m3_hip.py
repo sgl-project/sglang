@@ -2,6 +2,7 @@
 NVFP4 and Quark checkpoints, the NVFP4 KV format and the TP guards. minimax_m3 calls it on
 HIP; it is pure Python and never imports aiter."""
 
+import importlib.util
 import logging
 import os
 from typing import Any, Optional
@@ -27,8 +28,8 @@ def uses_nvfp4_kv(
     if not native and not (quantization == "quark" and is_m31_quark_export(hf_config)):
         return False
 
-    # Quark describes the weights. Its M3.1 export can use the same packed
-    # attention pages as the native checkpoint, but keeps FP8 by default.
+    # Both the native NVFP4 checkpoint and the M3.1 Quark export default to packed
+    # NVFP4 attention pages on gfx950 when DSpark is active; set =fp8 to opt out.
     kv_format = envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
     if kv_format not in ("auto", "fp8", "nvfp4"):
         raise ValueError(
@@ -38,7 +39,7 @@ def uses_nvfp4_kv(
     if kv_format == "nvfp4" and speculative_algorithm != "DSPARK":
         raise ValueError("MiniMax-M3.1 NVFP4 KV on ROCm requires DSPARK")
     return kv_format == "nvfp4" or (
-        native and kv_format == "auto" and speculative_algorithm == "DSPARK"
+        kv_format == "auto" and speculative_algorithm == "DSPARK"
     )
 
 
@@ -74,6 +75,7 @@ def nvfp4_overrides(cfg: Any, overrides: dict) -> dict:
     # the target's MiniMaxM3Nvfp4Config, instead of running Triton dot_scaled
     if not envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.is_set():
         envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.set(True)
+    _m31_gfx950_fast_defaults(cfg)
     _m31_gfx950_all_reduce(cfg)
     return overrides
 
@@ -144,6 +146,70 @@ def is_m31_quark_export(hf_config: Any) -> bool:
     return False
 
 
+def _set_default_env(field: Any, value: Any) -> None:
+    if not field.is_set():
+        field.set(value)
+
+
+def _m31_gfx950_fast_defaults(cfg: Any) -> None:
+    """Default to the verified fastest gfx950 FlyDSL / sgl-amd-mono execution path
+    for MiniMax-M3.1 without requiring env-var boilerplate. Every knob remains
+    overridable when explicitly set in the environment."""
+    _set_default_env(envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM, False)
+    _set_default_env(envs.SGLANG_ROCM_CUSTOM_AR_CAPTURE_COPY, True)
+    if cfg.tp_size > 1:
+        _set_default_env(envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, True)
+
+    has_mono = importlib.util.find_spec("sgl_amd_mono") is not None
+    attn_tp = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    if not (has_mono and cfg.tp_size == 4 and attn_tp == 4):
+        return
+
+    # Fused TP4 FlyDSL collectives (sgl-amd-mono) replace quick-reduce INT4.
+    _set_default_env(envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4, False)
+    if (
+        not envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4.get()
+        and not envs.SGLANG_MINIMAX_M3_AMD_AKR_POST_NORM.is_set()
+    ):
+        # Override base-image ROCM_QUICK_REDUCE_QUANTIZATION=INT8 when auto-enabling AKR post-norm.
+        os.environ["ROCM_QUICK_REDUCE_QUANTIZATION"] = "NONE"
+
+    for field in (
+        envs.SGLANG_MINIMAX_M3_AMD_MOE,
+        envs.SGLANG_MINIMAX_M3_AMD_LM_HEAD,
+        envs.SGLANG_MINIMAX_M3_AMD_MXFP8_QKV,
+        envs.SGLANG_MINIMAX_M3_AMD_MXFP8_O,
+        envs.SGLANG_MINIMAX_M3_AMD_MXFP8_O_FUSE,
+        envs.SGLANG_MINIMAX_M3_AMD_MXFP8_DENSE,
+        envs.SGLANG_MINIMAX_M3_AMD_SP_PREFILL,
+        envs.SGLANG_MINIMAX_M3_AMD_SP_SDMA,
+        envs.SGLANG_MINIMAX_M3_AMD_SP_TORCH_HIP,
+        envs.SGLANG_MINIMAX_M3_AMD_AKR_POST_NORM,
+        envs.SGLANG_MINIMAX_M3_AMD_AKR_FFN_NORM,
+        envs.SGLANG_MINIMAX_M3_AMD_AKR_NORM_ROPE,
+        envs.SGLANG_MINIMAX_M3_INDEXER_CP,
+        envs.SGLANG_MINIMAX_M3_AMD_FP8_INDEX_CP,
+        envs.SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX,
+        envs.SGLANG_MINIMAX_M3_AMD_PREFILL_FP16_DOT,
+    ):
+        _set_default_env(field, True)
+
+    if cfg.speculative_algorithm == "DSPARK":
+        for field in (
+            envs.SGLANG_MINIMAX_M3_AMD_MXFP8_DRAFT,
+            envs.SGLANG_MINIMAX_M3_AMD_DRAFT_LIVE_FP8,
+            envs.SGLANG_MINIMAX_M3_AMD_DRAFT_BF16_DOT,
+            envs.SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY,
+            envs.SGLANG_ROCM_DSPARK_LOCAL_VERIFY_GRAPH,
+            envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX,
+        ):
+            _set_default_env(field, True)
+
+
 def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     """The gfx950 defaults minimax_m3_nvfp4 resolves, for an M3.1 Quark export: same
     MXFP8 linears, same MXFP4 aiter experts."""
@@ -153,10 +219,19 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     if cfg.kv_cache_dtype == "auto":
         overrides["kv_cache_dtype"] = "fp8_e4m3"
     draft_kv = cfg.speculative_draft_kv_cache_dtype
+    has_mono = importlib.util.find_spec("sgl_amd_mono") is not None
+    attn_tp = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
     if cfg.speculative_algorithm == "DSPARK" and draft_kv in (None, "auto"):
-        overrides["speculative_draft_kv_cache_dtype"] = "bf16"
+        overrides["speculative_draft_kv_cache_dtype"] = (
+            "fp8_e4m3" if (has_mono and cfg.tp_size == 4 and attn_tp == 4) else "bf16"
+        )
     if cfg.speculative_algorithm == "DSPARK" and not envs.SGLANG_SPEC_TP_SYNC.is_set():
         envs.SGLANG_SPEC_TP_SYNC.set("rng")
+    _m31_gfx950_fast_defaults(cfg)
     _m31_gfx950_all_reduce(cfg)
 
 
