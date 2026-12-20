@@ -981,7 +981,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         _pin = is_pin_memory_available(self.device)
         # Stay on pinned CPU; H2D is deferred to forward stream via
         # resolve_forward_inputs.
-        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+        if self.is_dllm() and all(r.dllm_block is not None for r in reqs):
+            # Every row is already on device for resolve_dllm_inputs.
+            pinned_input_ids = None
+        else:
+            pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
         seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
             self.device, non_blocking=True
         )
@@ -2013,6 +2017,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # original.
         return ScheduleBatch(
             reqs=self.reqs[:],
+            dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
             pp_linker_load=self.pp_linker_load,
