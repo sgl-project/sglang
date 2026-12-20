@@ -1042,7 +1042,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             indexer_metadata, npu_attention = self._prepare_npu_qsa(
                 indexer_metadata,
                 forward_batch.forward_mode,
-                forward_batch.spec_info,
+                getattr(forward_batch, "spec_info", None),
                 forward_batch,
             )
         return QwenSparseAttnMetadata(
@@ -2709,11 +2709,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             k_buffer, v_buffer, kv_scales = fp4_kv
         metadata = self._resolve_metadata(forward_batch)
-        npu_attention = metadata.npu_attention
         if (
             _is_npu
             and self._uses_block_indices(topk_indices)
-            and npu_attention is not None
+            and metadata.npu_attention is not None
         ):
             from sglang.srt.hardware_backend.npu.attention.qsa import (
                 forward_npu_qsa_block_path,
@@ -2721,7 +2720,12 @@ class QwenSparseAttnBackend(AttentionBackend):
 
             # [NPU QSA block path] GBSA reads block IDs directly for decode and verify.
             return forward_npu_qsa_block_path(
-                q, k_buffer, v_buffer, topk_indices, layer.scaling, npu_attention
+                q,
+                k_buffer,
+                v_buffer,
+                topk_indices,
+                layer.scaling,
+                metadata.npu_attention,
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
