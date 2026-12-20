@@ -38,10 +38,13 @@ def _kernels(device):
         ):
             return None
         mod = ctypes.c_void_p()
-        check_hip(
-            hip_lib().hipModuleLoad(ctypes.byref(mod), _CO.encode()), "hipModuleLoad"
-        )
-        return {n: HipKernel(mod, n) for n in ("fmu_dsr1_o_vq_y", "fmu_dsr1_o_vq_y64")}
+        with torch.cuda.device(device):
+            check_hip(
+                hip_lib().hipModuleLoad(ctypes.byref(mod), _CO.encode()),
+                "hipModuleLoad",
+            )
+            names = ("fmu_dsr1_o_vq_y", "fmu_dsr1_o_vq_y64")
+            return {n: HipKernel(mod, n) for n in names}
     except (OSError, RuntimeError) as e:
         logger.warning("mla_v_bmm_gfx942 disabled: %s", e)
         return None
@@ -53,6 +56,9 @@ def try_mla_v_bmm(x, w, w_scale, out):
     if not (
         1 <= M <= 64
         and envs.SGLANG_ROCM_MLA_V_BMM_GFX942.get()
+        and x.is_cuda
+        and w.device == x.device
+        and out.device == x.device
         and x.dtype == torch.bfloat16
         and x.shape == (M, 16, 512)
         and x.is_contiguous()
@@ -84,5 +90,5 @@ def try_mla_v_bmm(x, w, w_scale, out):
         None,
         M,
     )
-    fn.launch(128, args, torch.cuda.current_stream().cuda_stream, block=256)
+    fn.launch(128, args, torch.cuda.current_stream(x.device).cuda_stream, block=256)
     return True

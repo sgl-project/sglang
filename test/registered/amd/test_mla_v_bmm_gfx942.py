@@ -55,6 +55,23 @@ class TestMlaVBmmGfx942(CustomTestCase):
                     self.assertTrue(V.try_mla_v_bmm(x, w, s, out), m)
                     self.assertTrue(torch.equal(out, _ref(x, w, s)), f"{m=} {kind}")
 
+    def test_graph_on_side_stream(self):
+        w, s = _w(1)
+        stream = torch.cuda.Stream()
+        for m in (1, 64):
+            x = _x(m, "randn", 7)
+            out = torch.zeros(m, 16, 128, dtype=torch.bfloat16, device="cuda")
+            graph = torch.cuda.CUDAGraph()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                self.assertTrue(V.try_mla_v_bmm(x, w, s, out))
+                with torch.cuda.graph(graph, stream=stream):
+                    V.try_mla_v_bmm(x, w, s, out)
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(out, _ref(x, w, s)), m)
+
     def test_fallback(self):
         w, s = _w(0)
         x = _x(4, "randn", 0)
@@ -69,6 +86,10 @@ class TestMlaVBmmGfx942(CustomTestCase):
             (x, w, float(s), out),
             (x, w, s.reshape(1), out),
             (x, w, s, out.float()),
+            (x.cpu(), w, s, out),
+            (x, w.cpu(), s, out),
+            (x, w, s.cpu(), out),
+            (x, w, s, out.cpu()),
         ):
             self.assertFalse(V.try_mla_v_bmm(*args))
         with mock.patch.dict(os.environ, {"SGLANG_ROCM_MLA_V_BMM_GFX942": "0"}):
