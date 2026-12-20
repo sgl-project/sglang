@@ -359,7 +359,7 @@ def request_demand(
             # drops it once it has run (`SchedulerBatchResultProcessor`), and a
             # publication with no replacement slot inserts nothing and retires
             # behind the request's frontier (`checkpoint_into_tree`).
-            # (Sub-grid chunks are cut on the grid by `mamba_prefill_chunk_grid`.)
+            # (Sub-grid chunks are cut on the grid by `prefill_alignment`.)
             base_retained = retained_window_tokens(window, page_size)
             retained = retained_window_tokens(
                 window,

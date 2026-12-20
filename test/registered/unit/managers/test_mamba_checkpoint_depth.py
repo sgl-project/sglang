@@ -26,10 +26,7 @@ from sglang.srt.managers.schedule_batch import (
     _MambaRadixCacheV2TrackEntry,
 )
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    PrefillAdder,
-)
-from sglang.srt.mem_cache.prefill_plan import mamba_prefill_chunk_grid
+from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts, prefill_alignment
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
@@ -142,15 +139,10 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
     one unaligned cut costs the request every checkpoint it would ever donate.
     """
 
-    def _adder(self, grid: int = CHUNK, *, strict: bool = False) -> PrefillAdder:
-        adder = object.__new__(PrefillAdder)
-        adder.mamba_chunk_grid = grid
-        adder.strict_chunk_grid = strict
-        adder.windows_retire_behind_checkpoints = strict
-        return adder
-
     def _floor(self, trunc_len: int, remaining: int, grid: int = CHUNK) -> int:
-        return self._adder(grid).floor_chunked_tokens(trunc_len, remaining)
+        return PrefillCuts(page_size=CHUNK, grid=grid).continuation_length(
+            trunc_len, remaining
+        )
 
     def test_a_cut_is_rounded_down_onto_the_grid(self):
         self.assertEqual(self._floor(100, 8192), 64)
@@ -171,7 +163,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             dcp_size=dcp_size,
             _mamba_cache_chunk_size=CHUNK,
         ):
-            return mamba_prefill_chunk_grid()
+            return prefill_alignment(None, 1)
 
     def test_dcp_extra_buffer_uses_the_chunk_grid(self):
         self.assertEqual(self._published_grid(dcp_size=2), CHUNK)
@@ -181,6 +173,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
 
     def test_dcp_folds_the_chunk_into_truncation_alignment(self):
         scheduler = object.__new__(Scheduler)
+        scheduler.tree_cache = None
         scheduler.truncation_align_size = 48
         with get_context().override_server_args(
             disable_radix_cache=False,
@@ -204,7 +197,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 enable_deterministic_inference=True,
                 _mamba_cache_chunk_size=CHUNK,
             ):
-                self.assertEqual(mamba_prefill_chunk_grid(tree), CHUNK)
+                self.assertEqual(prefill_alignment(tree, 1), CHUNK)
 
     def _window_tree(self, *, windows=(("swa", 512),), checkpoints=256):
         # Specced to the real cache: the grid asks only what it defines.
@@ -224,7 +217,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             enable_unified_memory=unified,
             _mamba_cache_chunk_size=CHUNK,
         ):
-            return mamba_prefill_chunk_grid(tree)
+            return prefill_alignment(tree, 1)
 
     def test_unified_windows_behind_checkpoints_cut_on_the_grid(self):
         # A prefill retires its window rows behind its latest checkpoint, and
@@ -275,7 +268,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         planner._forced_skip = ForcedChunkSkip(0.0)
-        adder = self._adder(strict=True)
+        cuts = PrefillCuts(page_size=CHUNK, grid=CHUNK, policy=GridPolicy.RESERVE_ONE)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
             chunked = SimpleNamespace(
@@ -295,8 +288,14 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             )
             self.assertEqual(chunk_tokens, 32)
             remaining = prompt - prefix
-            limit = adder.grid_continuation_limit(chunk_tokens, remaining)
-            chunk = adder.floor_chunked_tokens(min(remaining, limit), remaining)
+            limit = cuts.continuation_limit(
+                chunked,
+                remaining=remaining,
+                available=64,
+                requested=chunk_tokens,
+                alignment=None,
+            )
+            chunk = cuts.continuation_length(limit, remaining)
             chunks.append(chunk)
             prefix += chunk
         self.assertEqual(set(chunks), {64})
@@ -307,8 +306,19 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             )
         )
         # The last chunk may be shorter; without the strict grid the cut stays.
-        self.assertEqual(adder.grid_continuation_limit(32, 40), 40)
-        self.assertEqual(self._adder().grid_continuation_limit(32, 4096), 32)
+        chunked.prefix_len = prompt - 40
+        self.assertEqual(
+            cuts.continuation_limit(
+                chunked, remaining=40, available=64, requested=32, alignment=None
+            ),
+            40,
+        )
+        self.assertEqual(
+            PrefillCuts(page_size=CHUNK).continuation_limit(
+                chunked, remaining=4096, available=64, requested=32, alignment=None
+            ),
+            32,
+        )
 
     def test_every_chunk_of_a_cut_up_request_can_still_donate(self):
         # Walk a 100k prompt through chunks the scheduler cut to whatever the
