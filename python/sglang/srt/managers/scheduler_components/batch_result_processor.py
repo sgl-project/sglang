@@ -216,7 +216,9 @@ def update_req_reasoning_tokens(
     if req._think_end_matcher is None:
         request_think_end_ids = get_request_reasoning_end_token_ids(
             req.sampling_params.custom_params,
-            allowed_sequences=model_config.request_selectable_think_end_id_sequences,
+            allowed_sequences=getattr(
+                model_config, "request_selectable_think_end_id_sequences", None
+            ),
         )
         if request_think_end_ids is not None:
             think_end_ids = request_think_end_ids
