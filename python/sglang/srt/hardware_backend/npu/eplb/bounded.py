@@ -1,6 +1,6 @@
 """Split a placement into bounded, independently installable expert layouts."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import numpy as np
 import torch
@@ -46,12 +46,15 @@ def _transitions(old: list[int], target: list[int], local: int, limit: int):
     cycles = _move_cycles(old, target)
     steps = _split_cycles(old, target, local, limit, cycles)
     if 2 * limit < local:
-        yield from steps
-        return
+        # A rank only needs scratch for slots that change. Skip the search
+        # when even the best cut would require more than two installs.
+        moves = Counter(slot // local for path in cycles for slot in path)
+        if max(moves.values(), default=0) > 2 * limit:
+            yield from steps
+            return
 
-    # With half a layer of scratch, a poor cut can leave one rank needing
-    # a third install. Try other starting points only in that case. Rotating
-    # a cycle preserves its edges and hence the exact destination layout.
+    # A poor cut can require a third install. Rotating a cycle preserves
+    # its edges and hence the exact destination layout.
     original = list(steps)
     if len(original) > 1:
         trials = 16
