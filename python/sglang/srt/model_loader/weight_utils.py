@@ -1444,12 +1444,10 @@ def get_pp_stage_load_group() -> LoadGroup:
     return parallel.tp_group if parallel.pp_size > 1 else _DEFAULT_LOAD_GROUP
 
 
-def instanttensor_weights_iterator(
-    hf_weights_files: List[str],
-    extra_config: Optional[dict] = None,
-    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over Safetensors weights with InstantTensor."""
+def prepare_instanttensor_load(
+    hf_weights_files: Iterable[str], extra_config: Optional[dict] = None
+):
+    """Validate local prerequisites before entering an InstantTensor communicator."""
     if current_platform.device_type != "cuda":
         raise ValueError(
             "InstantTensor requires a CUDA-compatible device (including CUDA and ROCm); "
@@ -1487,6 +1485,17 @@ def instanttensor_weights_iterator(
                 f"Invalid InstantTensor backend {backend!r}; expected names from {sorted(available)}"
             )
         kwargs["backend"] = [available[name] for name in names]
+
+    return instanttensor, kwargs
+
+
+def instanttensor_weights_iterator(
+    hf_weights_files: List[str],
+    extra_config: Optional[dict] = None,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Iterate over Safetensors weights with InstantTensor."""
+    instanttensor, kwargs = prepare_instanttensor_load(hf_weights_files, extra_config)
 
     distributed = torch.distributed.is_initialized()
     if load_group is _DEFAULT_LOAD_GROUP:

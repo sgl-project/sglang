@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import gc
+import itertools
 import logging
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -20,7 +22,7 @@ from typing import (
 
 import torch
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -33,6 +35,7 @@ from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
+    prepare_instanttensor_load,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -55,6 +58,11 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+PreparedWeightLoad = Tuple[
+    DefaultModelLoader, Optional[DefaultModelLoader.ResolvedSource]
+]
 
 
 def _unsupported_derived_weight_cache_error(
@@ -220,12 +228,38 @@ class WeightUpdater:
         return _unsupported_derived_weight_cache_error(self.get_model())
 
     @_in_weight_scope
+    def prepare_weights_from_disk(
+        self, model_path: str, load_format: str, *, load_group: Any = None
+    ) -> PreparedWeightLoad:
+        """Prepare local loader state; the scheduler agrees before iterator entry."""
+        model_config = copy.copy(self.model_config)
+        model_config.model_path = model_path
+        config = LoadConfig(load_format=load_format, load_group=load_group)
+        loader = get_model_loader(config, model_config)
+        if not isinstance(loader, DefaultModelLoader):
+            raise ValueError(f"Failed to get model loader: {loader}.")
+        resolved = None
+        if config.load_format == LoadFormat.INSTANTTENSOR:
+            # Fail missing dependencies before any checkpoint download, then
+            # validate the resolved files before any iterator can create a group.
+            prepare_instanttensor_load((), config.model_loader_extra_config)
+            resolved = loader.resolve_weight_source(
+                DefaultModelLoader.Source.init_new(model_config, self.get_model())
+            )
+            prepare_instanttensor_load(
+                resolved.weight_files, config.model_loader_extra_config
+            )
+        return loader, resolved
+
+    @_in_weight_scope
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
         load_format: str,
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
+        on_load_start: Optional[Callable[[], None]] = None,
+        prepared: Optional[PreparedWeightLoad] = None,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
@@ -238,33 +272,42 @@ class WeightUpdater:
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id, empty_cache=False):.2f} GB"
         )
 
-        original_model_path = self.model_config.model_path
         target_device = torch.device(self.device)
-        # PP stages handle disk updates sequentially, unlike cold startup.
-        load_config = LoadConfig(
-            load_format=load_format, load_group=get_pp_stage_load_group()
-        )
-        self.model_config.model_path = model_path
         try:
-            # Only support DefaultModelLoader for now
-            loader = get_model_loader(load_config, self.model_config)
-        except Exception:
-            self.model_config.model_path = original_model_path
-            raise
-        if not isinstance(loader, DefaultModelLoader):
-            self.model_config.model_path = original_model_path
-            message = f"Failed to get model loader: {loader}."
-            return False, message
-
-        def get_weight_iter(active_loader):
-            weights = active_loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(self.model_config, self.get_model())
+            loader, resolved = (
+                prepared
+                if prepared is not None
+                else self.prepare_weights_from_disk(
+                    model_path, load_format, load_group=get_pp_stage_load_group()
+                )
             )
-            if weight_name_filter is None:
-                return weights
-            return ((name, w) for name, w in weights if weight_name_filter(name))
+        except Exception as error:
+            return False, f"Failed to prepare weights: {error}"
+        load_config = loader.load_config
+        target_config = copy.copy(self.model_config)
+        target_config.model_path = model_path
 
-        def model_load_weights(model, iter, active_loader):
+        def get_weight_iter(active_loader, config, resolved_source=None):
+            weights = (
+                active_loader._get_weights_iterator(
+                    resolved_source.source, resolved_source=resolved_source
+                )
+                if resolved_source is not None
+                else active_loader._get_weights_iterator(
+                    DefaultModelLoader.Source.init_new(config, self.get_model())
+                )
+            )
+            if weight_name_filter is not None:
+                weights = ((name, w) for name, w in weights if weight_name_filter(name))
+            # Check lazy sources before restoring or writing model storage, and
+            # retain the first tensor for the loader.
+            weights = iter(weights)
+            first = next(weights)
+            return itertools.chain((first,), weights)
+
+        def model_load_weights(model, weights, active_loader):
+            if on_load_start is not None:
+                on_load_start()
             # A half held by an earlier load (a failed one, say) must not pair
             # with this load's other half.
             _discard_pending_weight_halves(model)
@@ -275,40 +318,61 @@ class WeightUpdater:
                 and type(active_loader) is DefaultModelLoader
             ):
                 DefaultModelLoader.load_weights_only(
-                    model, iter, target_device, validate_complete=False
+                    model, weights, target_device, validate_complete=False
                 )
                 DefaultModelLoader.postprocess_weights(model, target_device)
             else:
-                active_loader.load_weights_and_postprocess(model, iter, target_device)
+                active_loader.load_weights_and_postprocess(
+                    model, weights, target_device
+                )
             if weight_name_filter is None:
                 model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(loader)
+                weights = get_weight_iter(loader, target_config, resolved)
             except Exception as e:
-                self.model_config.model_path = original_model_path
-                message = f"Failed to get weights iterator: {e}."
-                return False, message
+                if load_config.load_format == LoadFormat.INSTANTTENSOR:
+                    # Prerequisites were voted on before entry. A peer can now
+                    # be inside communicator setup or an iterator collective.
+                    raise
+                return (
+                    False,
+                    f"Failed to get weights iterator: {e or 'no matching weights'}.",
+                )
             try:
-                model = model_load_weights(self.get_model(), iter, loader)
+                model = model_load_weights(self.get_model(), weights, loader)
             except Exception as e:
-                del iter
+                if load_config.load_format == LoadFormat.INSTANTTENSOR:
+                    # Re-entering a distributed iterator for rollback can strand
+                    # peers that are still consuming its original communicator.
+                    raise
+                del weights
                 gc.collect()
-                self.model_config.model_path = original_model_path
                 model = self.get_model()
                 previous_error = model.__dict__.get("_weights_invalid_error")
                 model._weights_invalid_error = str(e)
                 message = f"Failed to update weights: {e}."
 
-                # only reconstruct the original loader on failure; it can use a
-                # different format from the attempted update
+                # The original checkpoint may use a different loader format.
                 try:
                     original = self.get_model_runner().load_config
+                    rollback_config = replace(original, load_group=None)
+                    if original.load_format in (
+                        LoadFormat.INSTANTTENSOR,
+                        LoadFormat.FASTSAFETENSORS,
+                    ):
+                        # A peer may have refused before writing and already be
+                        # in outcome agreement. Read the same checkpoint locally
+                        # instead of re-entering its distributed loader.
+                        rollback_config = replace(
+                            rollback_config,
+                            load_format=LoadFormat.SAFETENSORS,
+                            model_loader_extra_config={},
+                        )
                     rollback_loader = get_model_loader(
-                        replace(original, load_group=load_config.load_group),
-                        self.model_config,
+                        rollback_config, self.model_config
                     )
                     if isinstance(rollback_loader, ShardedStateLoader):
                         _discard_pending_weight_halves(model)
@@ -316,10 +380,12 @@ class WeightUpdater:
                         model._weights_invalid_error = None
                     elif isinstance(rollback_loader, DefaultModelLoader):
                         model_load_weights(
-                            model, get_weight_iter(rollback_loader), rollback_loader
+                            model,
+                            get_weight_iter(rollback_loader, self.model_config),
+                            rollback_loader,
                         )
                         if weight_name_filter is not None:
-                            # a partial restore cannot repair an earlier invalid load
+                            # A partial restore cannot repair an earlier invalid load.
                             model._weights_invalid_error = previous_error
                     else:
                         return (
@@ -333,6 +399,8 @@ class WeightUpdater:
                     return False, message
                 return False, f"{message} Rolled back to original weights."
 
+        # Only an accepted load becomes the checkpoint for future rollback.
+        self.model_config.model_path = model_path
         self.update_model_fields(
             model,
             model_path=model_path,
@@ -340,7 +408,14 @@ class WeightUpdater:
             load_config=load_config,
         )
 
-        if recapture_cuda_graph and (
+        self.recapture_cuda_graph_if_requested(recapture_cuda_graph)
+
+        logger.info("Update weights end.")
+        return True, "Succeeded to update model weights."
+
+    @_in_weight_scope
+    def recapture_cuda_graph_if_requested(self, requested: bool) -> None:
+        if requested and (
             self.device == "cuda"
             or self.device == "musa"
             or self.device == "mlu"
@@ -350,9 +425,6 @@ class WeightUpdater:
             )
         ):
             self.recapture_cuda_graph()
-
-        logger.info("Update weights end.")
-        return True, "Succeeded to update model weights."
 
     def receive_weights_from_distributed(
         self: WeightUpdater,

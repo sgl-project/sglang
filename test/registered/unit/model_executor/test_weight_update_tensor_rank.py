@@ -152,6 +152,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                 flush_cache=flush_cache or (lambda **kwargs: True),
                 is_fully_idle=lambda **kwargs: True,
                 scheduler=SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=False),
                     record_weight_version_change=lambda new_version: None,
                     wait_for_launched_forward=lambda: None,
                 ),
@@ -166,7 +167,22 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             torch_empty_cache=flush_cache is not None,
         )
         with (
-            get_parallel().override(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1),
+            get_parallel().override(
+                tp_rank=1,
+                pp_size=1,
+                pp_rank=0,
+                tp_size=2,
+                attn_tp_size=2,
+                moe_tp_size=2,
+                attn_dp_enabled=False,
+                tp_group=SimpleNamespace(cpu_group=None, world_size=2),
+            ),
+            patch(
+                "torch.distributed.all_gather_object",
+                side_effect=lambda outputs, value, group: outputs.__setitem__(
+                    slice(None), [value, value]
+                ),
+            ),
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
             ),
