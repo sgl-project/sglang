@@ -1372,7 +1372,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # preprocessed.
             self._count_unsent(request_states.values())
             if get_disagg().language_only:
-                self._handle_epd_disaggregation_encode_request(obj)
+                await self._handle_epd_disaggregation_encode_request(obj)
 
             # Log the request
             self.request_logger.log_received_request(obj, self.tokenizer, request)
@@ -4052,6 +4052,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 logger.warning(f"Received output for {rid=} before its request stats.")
                 continue
 
+            reason = recv_obj.finished_reasons[i]
+            if reason and (missing := reason.pop("encoder_timeout_parts", None)):
+                router = getattr(self.mm_receiver, "affinity_router", None)
+                if router is not None:
+                    router.record_delivery_timeout(state.obj, missing)
+
             if (hook := self.canary_info_hook) is not None and isinstance(
                 recv_obj, (BatchStrOutput, BatchTokenIDOutput)
             ):
@@ -5694,7 +5700,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         return total_mm_items >= envs.SGLANG_ENCODER_DISPATCH_MIN_ITEMS.get()
 
-    def _handle_epd_disaggregation_encode_request(
+    async def _handle_epd_disaggregation_encode_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ):
         """Handle EPD-disaggregation mode encoding request."""
@@ -5718,7 +5724,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         if state is not None:
                             time_stats_json = state.time_stats.encode_json()
 
-                    dispatch_ready = self.mm_receiver.send_encode_request(
+                    dispatch_ready = await self.mm_receiver.send_encode_request_async(
                         obj,
                         time_stats_json=time_stats_json,
                         on_dispatch_error=self._schedule_encoder_dispatch_error,

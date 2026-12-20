@@ -8,7 +8,7 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from array import array
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from enum import IntEnum
 from http import HTTPStatus
@@ -25,6 +25,11 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder.affinity import (
+    EncoderAffinityRouter,
+    image_affinity_key,
+    needs_inline_image_hash,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
@@ -1477,6 +1482,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
     def send_encode_request(self):
         # Base-class hook. The tokenizer owns /encode, so this rank only pulls
         # sizes and drives the RDMA receive.
+        # No delivery is possible until all metadata arrives and a local
+        # buffer is allocated. None denotes the subsequent delivery phase.
+        total, _ = calculate_modality_num_parts(
+            self.num_items_assigned.keys(), self.num_items_assigned
+        )
+        self.pending_metadata = set(range(total))
         self._receive_running = True
         threading.Thread(target=self._run_receive_in_thread, daemon=True).start()
 
@@ -1548,13 +1559,16 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             timeout=aiohttp.ClientTimeout(total=envs.SGLANG_ENCODER_HTTP_TIMEOUT.get())
         ) as session:
             # Phase 1: pull per-part sizes, blocking until the encode publishes.
-            tasks = [
-                session.post(
+            async def pull_metadata(r):
+                response = await session.post(
                     f"{self.encoder_urls[r['encoder_idx']]}/scheduler_receive_meta_data",
                     json={"req_id": r["req_id"], "part_idx": r["part_idx"]},
                 )
-                for r in encode_requests
-            ]
+                with self._buffer_lock:
+                    self.pending_metadata.discard(r["part_idx"])
+                return response
+
+            tasks = [pull_metadata(r) for r in encode_requests]
             responses = await asyncio.gather(*tasks, return_exceptions=True)
             if not await self._check_encoder_responses(
                 responses, "/scheduler_receive_meta_data"
@@ -1563,10 +1577,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             response_json_list = [await r.json() for r in responses]
 
             # Sort by part_idx
-            embedding_sizes, response_sorted, total_bytes = (
-                _sort_responses_and_compute_total_bytes(
-                    response_json_list, total_num_parts
-                )
+            (
+                embedding_sizes,
+                response_sorted,
+                total_bytes,
+            ) = _sort_responses_and_compute_total_bytes(
+                response_json_list, total_num_parts
             )
 
             # Phase 2: Pre-allocate GPU landing buffer.
@@ -1620,6 +1636,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             with self._buffer_lock:
                 if self._terminal:
                     return
+                self.pending_metadata = None
 
             # Phase 2 cont: POST /send. Metadata carries no routing, so the
             # shard comes from our own part map.
@@ -2257,6 +2274,10 @@ class MMReceiverBase(ABC):
         recv_socket = None
         encode_task = None
         recv_task = None
+        router = getattr(self, "affinity_router", None)
+        # HTTP success acknowledges dispatch, not delivery. Only a matching
+        # ZMQ part or a failed HTTP dispatch retires an outstanding delivery.
+        pending_parts = {} if router is not None else None
         send_time = time.monotonic()
         try:
             # ``self.encode_urls`` is shared by reference with the bootstrap
@@ -2285,13 +2306,16 @@ class MMReceiverBase(ABC):
                     embedding_port,
                     "encode",
                     encode_urls=encode_urls,
+                    **({"pending_parts": pending_parts} if router is not None else {}),
                 )
             )
             # Parts stream onto the socket while other parts are still
             # encoding, so receive concurrently with the dispatch; the dispatch
             # result only matters for failing fast when nothing will arrive.
             recv_task = asyncio.create_task(
-                self._recv_mm_data(req_id, recv_socket, mm_processor, prompt)
+                self._recv_mm_data(
+                    req_id, recv_socket, mm_processor, prompt, pending_parts
+                )
             )
             done, _ = await asyncio.wait(
                 {encode_task, recv_task},
@@ -2314,10 +2338,20 @@ class MMReceiverBase(ABC):
                 recv_task,
                 timeout=self.recv_timeout - (time.monotonic() - send_time),
             )
+            if router is not None and not encode_task.done():
+                # zmq_to_tokenizer pushes its terminal result before /encode
+                # responds. Keep draining HTTP feedback off the receive path.
+                self._drain_encode_feedback(encode_task, router.feedback_ttl)
+                encode_task = None
             elapsed = time.monotonic() - send_time
             logger.info(f"[{req_id}] Received embedding from E in {elapsed:.3f}s")
             return result
         except asyncio.TimeoutError:
+            # The receive deadline usually precedes the HTTP timeout. Record
+            # stalled parts before finally cancels their HTTP coroutines.
+            if router is not None:
+                for url in set(pending_parts.values()):
+                    router.record_failure(url)
             elapsed = time.monotonic() - send_time
             logger.warning(f"[{req_id}] Embedding recv timeout after {elapsed:.3f}s")
             return None
@@ -2331,7 +2365,24 @@ class MMReceiverBase(ABC):
             if recv_socket is not None:
                 recv_socket.close(linger=0)
 
-    async def _recv_mm_data(self, req_id, recv_socket, mm_processor, prompt):
+    @staticmethod
+    def _drain_encode_feedback(task: asyncio.Task, timeout: float) -> None:
+        # The timer retains the task until its HTTP session closes or the
+        # feedback deadline expires, even if the caller has already returned.
+        timer = task.get_loop().call_later(timeout, task.cancel)
+
+        def finish(task: asyncio.Task) -> None:
+            timer.cancel()
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    logger.debug("Failed to collect encoder feedback", exc_info=error)
+
+        task.add_done_callback(finish)
+
+    async def _recv_mm_data(
+        self, req_id, recv_socket, mm_processor, prompt, pending_parts=None
+    ):
         """zmq_to_tokenizer receive: embedding parts arrive as 2-frame ZMQ
         messages on the tokenizer's PULL socket. (mooncake/zmq_to_scheduler lands on scheduler ranks via
         WaitingMMRequest.)"""
@@ -2371,6 +2422,8 @@ class MMReceiverBase(ABC):
                 recv_embedding_data = _aggregate_embedding_part(
                     recv_embedding_data, recv_obj, self.model_type
                 )
+                if pending_parts is not None:
+                    pending_parts.pop(recv_obj.part_idx, None)
 
             recv_embedding = recv_embedding_data.get_embedding(is_concat=True)
             return mm_processor.get_validated_mm_data(
@@ -2397,7 +2450,44 @@ class MMReceiverBase(ABC):
         # server (and pre-populated with --encoder-urls); take a snapshot for
         # the duration of this dispatch.
         encode_urls = list(self.encode_urls)
+        return self._dispatch_encode_request(
+            obj,
+            mm_data,
+            encode_urls,
+            time_stats_json=time_stats_json,
+            on_dispatch_error=on_dispatch_error,
+        )
 
+    async def send_encode_request_async(
+        self, obj, time_stats_json=None, on_dispatch_error=None
+    ) -> Optional[threading.Event]:
+        mm_data = self._extract_url_data(obj)
+        if obj.rid is None:
+            obj.rid = uuid.uuid4().hex
+
+        encode_urls = list(self.encode_urls)
+        keys = None
+        if mm_data and encode_urls:
+            keys = await self._prepare_image_affinity_keys(mm_data, encode_urls)
+            encode_urls = list(self.encode_urls)
+        return self._dispatch_encode_request(
+            obj,
+            mm_data,
+            encode_urls,
+            time_stats_json=time_stats_json,
+            on_dispatch_error=on_dispatch_error,
+            keys=keys,
+        )
+
+    def _dispatch_encode_request(
+        self,
+        obj,
+        mm_data,
+        encode_urls,
+        time_stats_json=None,
+        on_dispatch_error=None,
+        keys=None,
+    ) -> Optional[threading.Event]:
         if mm_data and encode_urls:
             logger.info(
                 f"Dispatching {len(mm_data)} mm items to {len(encode_urls)} "
@@ -2405,30 +2495,38 @@ class MMReceiverBase(ABC):
             )
             obj.need_wait_for_mm_inputs = True
 
-            num_items_assigned = self._assign_items_by_modality(
-                mm_data, len(encode_urls)
+            router = getattr(self, "affinity_router", None)
+            reservation: Optional[Counter[str]] = (
+                Counter() if router is not None else None
             )
-            obj.num_items_assigned = num_items_assigned
-            # Freeze the encoder URL snapshot onto obj so the scheduler
-            # subprocess uses the same list when indexing encoder_idx.
-            obj.encoder_urls = encode_urls
-            scheduler_dispatch_ready = threading.Event()
-
-            encode_thread = threading.Thread(
-                target=self._run_encode_in_thread,
-                args=(
-                    obj.rid,
-                    mm_data,
-                    "encode",
-                    num_items_assigned,
-                    encode_urls,
-                    time_stats_json,
-                    scheduler_dispatch_ready,
-                    on_dispatch_error,
-                ),
-                daemon=True,
-            )
-            encode_thread.start()
+            try:
+                encode_urls, num_items_assigned = self._plan_encoder_dispatch(
+                    mm_data, encode_urls, reservation, keys=keys
+                )
+                # Only the frozen plan crosses the scheduler process boundary.
+                obj.num_items_assigned = num_items_assigned
+                obj.encoder_urls = encode_urls
+                scheduler_dispatch_ready = threading.Event()
+                encode_thread = threading.Thread(
+                    target=self._run_encode_in_thread,
+                    args=(
+                        obj.rid,
+                        mm_data,
+                        "encode",
+                        num_items_assigned,
+                        encode_urls,
+                        time_stats_json,
+                        scheduler_dispatch_ready,
+                        on_dispatch_error,
+                        reservation,
+                    ),
+                    daemon=True,
+                )
+                encode_thread.start()
+            except BaseException:
+                if router is not None:
+                    router.release_reservation(reservation)
+                raise
             return scheduler_dispatch_ready
         else:
             # No encoder URLs available (bootstrap may not have any registered yet);
@@ -2442,6 +2540,30 @@ class MMReceiverBase(ABC):
                 )
             obj.need_wait_for_mm_inputs = False
             return None
+
+    def _timeout_parts(self, waiting_req):
+        # Only ranks whose own deadline elapsed can attribute missing parts.
+        # A complete receive blocked on the local GPU pool has no missing parts.
+        missing = []
+        if waiting_req.status == WaitingMMRequestStatus.TIMEOUT:
+            metadata = None
+            if isinstance(waiting_req, WaitingRDMARequest):
+                with waiting_req._buffer_lock:
+                    if waiting_req.pending_metadata is not None:
+                        metadata = sorted(waiting_req.pending_metadata)
+            if metadata is not None:
+                missing = metadata
+            elif waiting_req.recv_embedding_data is None:
+                assigned = waiting_req.num_items_assigned
+                total, _ = calculate_modality_num_parts(assigned.keys(), assigned)
+                missing = list(range(total))
+            else:
+                ready = waiting_req.recv_embedding_data.ready_list
+                missing = [i for i, delivered in enumerate(ready) if not delivered]
+        if self.tp_size > 1:
+            by_rank = self.tp_group.all_gather_object(missing)
+            missing = sorted(set(itertools.chain.from_iterable(by_rank)))
+        return missing
 
     def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
         """Share encoder error fields across TP ranks before abort.
@@ -2662,9 +2784,12 @@ class MMReceiverBase(ABC):
                     f"Timed out waiting for image embeddings for request {waiting_req.rid}"
                 )
                 waiting_req.release_resources()
+                req = self.create_req(waiting_req.recv_req)
+                if getattr(self, "affinity_router", None) is not None:
+                    req.encoder_timeout_parts = self._timeout_parts(waiting_req)
                 abort_reqs.append(
                     (
-                        self.create_req(waiting_req.recv_req),
+                        req,
                         f"Timeout waiting for image embedding after {self.recv_timeout}s",
                         HTTPStatus.REQUEST_TIMEOUT,
                     )
@@ -2688,6 +2813,7 @@ class MMReceiverBase(ABC):
         time_stats_json=None,
         scheduler_dispatch_ready=None,
         on_dispatch_error=None,
+        reservation=None,
     ):
         # ``embedding_port`` is always None on this path: zmq_to_scheduler /
         # mooncake ranks register their receive ports with the encoder later
@@ -2702,6 +2828,7 @@ class MMReceiverBase(ABC):
                     num_items_assigned=num_items_assigned,
                     encode_urls=encode_urls,
                     time_stats_json=time_stats_json,
+                    **({"reservation": reservation} if reservation is not None else {}),
                 )
             )
         except Exception as e:
@@ -2711,6 +2838,9 @@ class MMReceiverBase(ABC):
                 error_msg=str(e),
                 error_code=int(HTTPStatus.BAD_GATEWAY),
             )
+        finally:
+            if reservation is not None:
+                self.affinity_router.release_reservation(reservation)
 
         if dispatch_error is not None and on_dispatch_error is not None:
             scheduler_dispatch_ready.wait()
@@ -2804,6 +2934,97 @@ class MMReceiverBase(ABC):
 
         return num_items_assigned
 
+    def _compute_image_affinity_keys(self, mm_data, encode_urls):
+        router = getattr(self, "affinity_router", None)
+        if router is None or len(encode_urls) <= 1:
+            return []
+        return [
+            image_affinity_key(item)
+            for item in mm_data
+            if item.get("modality") == Modality.IMAGE
+        ]
+
+    async def _prepare_image_affinity_keys(self, mm_data, encode_urls):
+        router = getattr(self, "affinity_router", None)
+        if router is None or len(encode_urls) <= 1:
+            return None
+        images = [item for item in mm_data if item.get("modality") == Modality.IMAGE]
+        if not images:
+            return []
+
+        def compute_keys():
+            return [image_affinity_key(item) for item in images]
+
+        if not any(needs_inline_image_hash(item) for item in images):
+            return compute_keys()
+        return await asyncio.to_thread(compute_keys)
+
+    def _plan_encoder_dispatch(self, mm_data, encode_urls, reservation=None, keys=None):
+        router = getattr(self, "affinity_router", None)
+        if router is None:
+            return encode_urls, self._assign_items_by_modality(
+                mm_data, len(encode_urls)
+            )
+
+        # Decoding and hashing image payloads must not hold the router lock.
+        if keys is None:
+            keys = self._compute_image_affinity_keys(mm_data, encode_urls)
+
+        def plan():
+            return self._build_encoder_plan(mm_data, encode_urls, keys)
+
+        if reservation is not None:
+            return router.plan_and_reserve(plan, reservation)
+        return plan()
+
+    def _build_encoder_plan(self, mm_data, encode_urls, keys):
+        router = self.affinity_router
+        discovered_urls = encode_urls
+        # Balance every modality over healthy nodes before ranking images.
+        encode_urls = router.available_urls(discovered_urls)
+        assigned = self._assign_items_by_modality(mm_data, len(encode_urls))
+        if not keys or len(set(encode_urls)) < 2:
+            return encode_urls, assigned
+
+        fallback = [
+            url
+            for url, count in zip(encode_urls, assigned[Modality.IMAGE])
+            for _ in range(count)
+        ]
+        # Pass the full membership so cooldown and feedback for temporarily
+        # excluded encoders survive the router's discovery-state cleanup.
+        selected = router.select(keys, discovered_urls, fallback)
+        if selected == fallback:
+            return encode_urls, assigned
+
+        # The existing receive protocol identifies parts by contiguous slice
+        # order. Keep that contract by representing runs as URL slots, allowing
+        # the same encoder to own multiple non-adjacent parts. Freeze these
+        # slots together with their counts for /scheduler_receive_url and /send.
+        parts = []
+        for modality, counts in assigned.items():
+            if modality == Modality.IMAGE:
+                parts.extend(
+                    (modality, url, sum(1 for _ in run))
+                    for url, run in itertools.groupby(selected)
+                )
+            else:
+                parts.extend(
+                    (modality, url, count)
+                    for url, count in zip(encode_urls, counts)
+                    if count
+                )
+        return [url for _, url, _ in parts], OrderedDict(
+            (
+                modality,
+                [
+                    count if part_modality == modality else 0
+                    for part_modality, _, count in parts
+                ],
+            )
+            for modality in assigned
+        )
+
     def _extract_url_data(self, request_obj: GenerateReqInput) -> List[Dict]:
         def flatten_mm_items(items):
             if not isinstance(items, list):
@@ -2876,6 +3097,56 @@ class MMReceiverBase(ABC):
 
 
 class MMReceiverHTTP(MMReceiverBase):
+    def __init__(
+        self,
+        server_args: ServerArgs,
+        dtype: Optional[torch.dtype] = None,
+        hf_config: Optional[PretrainedConfig] = None,
+        scheduler: Optional["Scheduler"] = None,
+        encode_urls: Optional[List[str]] = None,
+    ):
+        super().__init__(
+            server_args,
+            dtype=dtype,
+            hf_config=hf_config,
+            scheduler=scheduler,
+            encode_urls=encode_urls,
+        )
+        self.affinity_router = (
+            EncoderAffinityRouter.from_env()
+            if envs.SGLANG_ENABLE_ENCODER_AFFINITY.get()
+            else None
+        )
+
+    async def _post_encode_with_feedback(
+        self, session, url, endpoint, request, reservation=None, pending_parts=None
+    ):
+        router = self.affinity_router
+        if pending_parts is not None:
+            pending_parts[request["part_idx"]] = url
+        request_started_at = router.start_request(url, reservation)
+        successful = False
+        try:
+            response = await session.post(f"{url}/{endpoint}", json=request)
+            if response.status >= 500:
+                router.record_failure(url)
+            else:
+                successful = response.status == HTTPStatus.OK
+                router.observe_headers(
+                    url,
+                    response.headers,
+                    successful=successful,
+                    request_started_at=request_started_at,
+                )
+            return response
+        except (asyncio.TimeoutError, aiohttp.ClientError):
+            router.record_failure(url)
+            raise
+        finally:
+            if pending_parts is not None and not successful:
+                pending_parts.pop(request["part_idx"], None)
+            router.finish_request(url)
+
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):
         if self.encoder_transfer_backend == "mooncake":
@@ -2904,21 +3175,56 @@ class MMReceiverHTTP(MMReceiverBase):
         num_items_assigned=None,
         encode_urls=None,
         time_stats_json=None,
+        reservation=None,
+        pending_parts=None,
     ):
         if len(mm_data) == 0:
             return
 
         effective_urls = encode_urls if encode_urls is not None else self.encode_urls
+        router = getattr(self, "affinity_router", None)
+        if router is not None and reservation is None:
+            reservation = Counter()
+        try:
+            if num_items_assigned is None:
+                url_snapshot = list(effective_urls)
+                keys = await self._prepare_image_affinity_keys(mm_data, url_snapshot)
+                if encode_urls is None:
+                    url_snapshot = list(self.encode_urls)
+                effective_urls, num_items_assigned = self._plan_encoder_dispatch(
+                    mm_data, url_snapshot, reservation, keys=keys
+                )
+            return await self._dispatch_http(
+                req_id,
+                mm_data,
+                embedding_port,
+                endpoint_encode,
+                num_items_assigned,
+                effective_urls,
+                time_stats_json,
+                reservation,
+                pending_parts,
+            )
+        finally:
+            if router is not None:
+                router.release_reservation(reservation)
 
+    async def _dispatch_http(
+        self,
+        req_id,
+        mm_data,
+        embedding_port,
+        endpoint_encode,
+        num_items_assigned,
+        effective_urls,
+        time_stats_json,
+        reservation,
+        pending_parts,
+    ):
         # get unique modalities with order preserved
         modalities = [mm_item.get("modality") for mm_item in mm_data]
         modalities = list(dict.fromkeys(modalities))
         encode_requests = []
-
-        if num_items_assigned is None:
-            num_items_assigned = self._assign_items_by_modality(
-                mm_data, len(effective_urls)
-            )
 
         # Calculate total num_parts across all modalities
         total_num_parts, modality_num_parts = calculate_modality_num_parts(
@@ -2968,13 +3274,26 @@ class MMReceiverHTTP(MMReceiverBase):
         ) as session:
             # Send encode requests
 
-            tasks = [
-                session.post(
-                    f"{effective_urls[encode_request['encoder_idx']]}/{endpoint_encode}",
-                    json=encode_request,
-                )
-                for encode_request in encode_requests
-            ]
+            if getattr(self, "affinity_router", None) is not None:
+                tasks = [
+                    self._post_encode_with_feedback(
+                        session,
+                        encode_request["encoder_url"],
+                        endpoint_encode,
+                        encode_request,
+                        reservation,
+                        pending_parts,
+                    )
+                    for encode_request in encode_requests
+                ]
+            else:
+                tasks = [
+                    session.post(
+                        f"{effective_urls[encode_request['encoder_idx']]}/{endpoint_encode}",
+                        json=encode_request,
+                    )
+                    for encode_request in encode_requests
+                ]
 
             responses = await asyncio.gather(*tasks, return_exceptions=True)
             # Dispatch only. The embedding never comes back through this call:

@@ -624,9 +624,11 @@ class _GenerationStreamAccumulator:
         send_output_token_logprobs_offset = req.send_output_token_logprobs_offset
         self.rids.append(req.rid)
         self.output_reqs.append(req)
-        self.finished_reasons.append(
-            req.finished_reason.to_json() if req.finished_reason else None
-        )
+        reason = req.finished_reason.to_json() if req.finished_reason else None
+        if reason and getattr(req, "encoder_timeout_parts", None):
+            # Internal IPC only. The tokenizer owns the frozen URL mapping.
+            reason["encoder_timeout_parts"] = req.encoder_timeout_parts
+        self.finished_reasons.append(reason)
         # Exclude the tokens after stop condition
         output_ids_ = req.output_ids_through_stop
         self.output_ids_flat.extend(output_ids_[send_token_offset:])
