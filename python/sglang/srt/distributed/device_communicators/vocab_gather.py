@@ -40,7 +40,7 @@ class LocalVocabGather(VocabGather):
 
 
 class NcclVocabGather(VocabGather):
-    """The group coordinator's all_gather along the last dim (NCCL ring)."""
+    """Use the group coordinator's collective backend (e.g. NCCL or HCCL)."""
 
     def __init__(self, group) -> None:
         self.group = group
@@ -250,14 +250,14 @@ def make_vocab_gather(
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
     group's symmetric workspace has multicast (and ``prefer_nvlink``),
-    the NCCL ring otherwise. ``symm_rows`` is the row capacity of the NVLink
-    gather's symmetric-memory output for slices past the push slot; None sizes
-    it for the server's largest batch, 0 leaves those slices to NCCL.
+    the group's all-gather otherwise. ``symm_rows`` is the row capacity of the
+    NVLink gather's symmetric-memory output for slices past the push slot.
+    None sizes it for the server's largest batch, 0 uses the group collective.
     ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
-    if not prefer_nvlink:
+    if not prefer_nvlink or group.device.type != "cuda":
         return nccl
     if symm_rows is None:
         symm_rows = _default_symm_rows()

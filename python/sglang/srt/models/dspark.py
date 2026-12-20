@@ -662,8 +662,7 @@ class DSparkDraftMixin:
         ):
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
-                prefer_nvlink=not is_npu()
-                and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
+                prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             )
         elif not getattr(lm_head, "use_attn_tp_group", False):
             # Base logits rows are bs * gamma, within the spec-decode batch.

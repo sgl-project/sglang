@@ -1,44 +1,49 @@
-"""Check the DSpark Markov head's TP vocabulary gather on NPU."""
+"""Check the TP vocabulary gather used by DSpark on NPU."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.models.dspark import DSparkDraftMixin, VanillaMarkov
+from sglang.srt.distributed.device_communicators import vocab_gather as vg
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 
 @pytest.mark.parametrize(
-    "npu, enabled, expected",
-    [
-        (True, True, False),
-        (True, False, False),
-        (False, True, True),
-        (False, False, False),
-    ],
+    "device, prefer_nvlink", [("npu", True), ("npu", False), ("cuda", False)]
 )
-def test_markov_vocab_gather_skips_nvlink_on_npu(npu, enabled, expected):
-    head = VanillaMarkov(vocab_size=32, markov_rank=4)
-    draft = SimpleNamespace(
-        is_nemotron_35_draft=False,
-        supports_vocab_parallel_draft_logits=True,
-        markov_head=head,
+def test_collective_gather_skips_nvlink(device, prefer_nvlink):
+    group = SimpleNamespace(
+        world_size=8, device=SimpleNamespace(type=device), all_gather=Mock()
     )
-    lm_head = SimpleNamespace(tp_size=8)
+    with patch.object(vg, "_nvlink_lease") as lease:
+        gather = vg.make_vocab_gather(group, local_width=4, prefer_nvlink=prefer_nvlink)
+    lease.assert_not_called()
+    local = torch.empty(2, 4)
+    assert gather(local) is group.all_gather.return_value
+    group.all_gather.assert_called_once_with(local, dim=-1)
+    gather.gather_stacked(local)
+    group.all_gather.assert_called_with(local, dim=0)
+
+
+@pytest.mark.parametrize("has_lease", [True, False])
+def test_cuda_gather_uses_available_nvlink_lease(has_lease):
+    group = SimpleNamespace(world_size=8, device=torch.device("cuda"))
     with (
-        patch("sglang.srt.models.dspark.is_npu", return_value=npu),
-        envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
-        envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(enabled),
-        patch.object(head, "configure_tp_shard") as configure,
+        patch.object(
+            vg, "_nvlink_lease", return_value=object() if has_lease else None
+        ) as lease,
+        patch.object(vg, "NVLinkVocabGather") as nvlink,
     ):
-        DSparkDraftMixin.attach_shared_modules(
-            draft, embed_tokens=object(), lm_head=lm_head
-        )
-    configure.assert_called_once_with(lm_head=lm_head, prefer_nvlink=expected)
+        gather = vg.make_vocab_gather(group, local_width=4, symm_rows=0)
+    lease.assert_called_once()
+    if has_lease:
+        assert gather is nvlink.return_value
+    else:
+        assert isinstance(gather, vg.NcclVocabGather)
 
 
 if __name__ == "__main__":
