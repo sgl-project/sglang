@@ -64,12 +64,16 @@ def _transitions(old: list[int], target: list[int], local: int, limit: int):
     original = list(steps)
     if len(original) > 1:
         trials = 16
-        for i in range(1, trials):
+        # Preserve successful cuts. Only try extending from both ends
+        # when every forward cut still needs a third install.
+        for i in range(1, 2 * trials):
             rotated = []
             for path in cycles:
-                start = round(i * len(path) / trials)
+                start = round((i % trials) * len(path) / trials)
                 rotated.append(path[start:] + path[:start])
-            candidate = _split_cycles(old, target, local, limit, rotated)
+            candidate = _split_cycles(
+                old, target, local, limit, rotated, extend=i >= trials
+            )
             middle = next(candidate)
             if next(candidate, None) is None:
                 yield middle
@@ -77,7 +81,7 @@ def _transitions(old: list[int], target: list[int], local: int, limit: int):
     yield from original
 
 
-def _split_cycles(old, target, local, limit, pending):
+def _split_cycles(old, target, local, limit, pending, *, extend=False):
     current = old.copy()
     while pending:
         remaining = [limit] * (len(old) // local)
@@ -90,6 +94,17 @@ def _split_cycles(old, target, local, limit, pending):
                     break
                 remaining[rank] -= 1
                 count += 1
+            if extend and count < len(path):
+                # A full rank can block the next slot while the other end
+                # of the cycle still fits. Rotate that suffix to the front
+                # so the combined segment needs just one parking slot.
+                start = len(path)
+                while start > count and remaining[path[start - 1] // local]:
+                    start -= 1
+                    remaining[path[start] // local] -= 1
+                if start < len(path):
+                    count += len(path) - start
+                    path = path[start:] + path[:start]
             if count < len(path):
                 if count < 2:
                     remaining[path[0] // local] += count

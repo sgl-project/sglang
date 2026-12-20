@@ -696,14 +696,17 @@ class TestBoundedEplbStaging(unittest.TestCase):
         for local, target in (
             (3, [1, 2, 3, 4, 5, 0]),
             (5, [1, 2, 5, 3, 4, 6, 7, 0, 8, 9]),
+            # The first cycle fills rank 0. The second starts at slot 2
+            # on that rank, but its tail (4, 11) still fits ranks 1 and 2.
+            (4, [6, 0, 7, 10, 11, 4, 3, 5, 8, 9, 1, 2]),
         ):
             with self.subTest(local=local):
-                old = list(range(2 * local))
+                old = list(range(len(target)))
                 (middle,) = _transitions(old, target, local=local, limit=2)
                 self.assertCountEqual(middle, old)
                 for a, b in ((old, middle), (middle, target)):
                     changed = torch.tensor(a) != torch.tensor(b)
-                    self.assertLessEqual(int(changed.view(2, local).sum(1).max()), 2)
+                    self.assertLessEqual(int(changed.view(-1, local).sum(1).max()), 2)
 
     def test_split_cycle_preserves_coverage_and_final_replica_order(self):
         from sglang.srt.eplb import expert_location as el
