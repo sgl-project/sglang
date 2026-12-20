@@ -109,6 +109,7 @@ if _is_cuda or _is_xpu or _is_musa:
     )
 _has_aiter_layer_norm = False
 _has_vllm_rms_norm = False
+_has_rocm_triton_rms_norm = False
 _has_rocm_triton_gemma_rms_norm = False
 if _use_aiter:
     import aiter as _aiter
@@ -124,20 +125,28 @@ elif _is_hip:
 
         _has_vllm_rms_norm = True
     except ImportError:
-        # Fallback: vllm not available, will use forward_native
+        # Fallback: vllm not available, will use ROCm Triton RMSNorm or forward_native
         _has_vllm_rms_norm = False
 
 if _is_hip:
     try:
+        from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
+            fused_add_rmsnorm as rocm_triton_fused_add_rmsnorm,
+        )
         from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
             gemma_fused_add_rmsnorm as rocm_triton_gemma_fused_add_rmsnorm,
         )
         from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
             gemma_rmsnorm as rocm_triton_gemma_rmsnorm,
         )
+        from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
+            rmsnorm as rocm_triton_rmsnorm,
+        )
 
+        _has_rocm_triton_rms_norm = True
         _has_rocm_triton_gemma_rms_norm = True
     except ImportError:
+        _has_rocm_triton_rms_norm = False
         _has_rocm_triton_gemma_rms_norm = False
 
 if _is_cuda:
@@ -893,8 +902,48 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        # Fallback to native implementation if vllm is not available
+        # Use fused ROCm Triton RMSNorm when neither aiter nor vllm._custom_ops is installed
         if not _has_vllm_rms_norm:
+            if (
+                _has_rocm_triton_rms_norm
+                and not is_batch_invariant_mode_enabled()
+                and x.is_cuda
+                and self.weight.is_cuda
+                and self.weight.is_contiguous()
+                and x.ndim >= 1
+                and x.shape[-1] == self.hidden_size
+                and 0 < self.hidden_size <= 65536
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and self.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and self.variance_size_override is None
+                and not self.cast_x_before_out_mul
+                and not self.fp32_residual
+                and self.override_orig_dtype is None
+                and (
+                    residual is None
+                    or (
+                        residual.is_cuda
+                        and residual.shape == x.shape
+                        and residual.dtype == x.dtype
+                    )
+                )
+                and (
+                    post_residual_addition is None
+                    or (
+                        residual is not None
+                        and post_residual_addition.is_cuda
+                        and post_residual_addition.shape == residual.shape
+                        and post_residual_addition.dtype == x.dtype
+                    )
+                )
+            ):
+                if residual is not None:
+                    if post_residual_addition is not None:
+                        residual = residual + post_residual_addition
+                    return rocm_triton_fused_add_rmsnorm(
+                        x, residual, self.weight.data, self.variance_epsilon
+                    )
+                return rocm_triton_rmsnorm(x, self.weight.data, self.variance_epsilon)
             return self.forward_native(x, residual, post_residual_addition)
 
         if is_batch_invariant_mode_enabled():
