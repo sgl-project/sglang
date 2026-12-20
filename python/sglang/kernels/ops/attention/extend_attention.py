@@ -35,6 +35,20 @@ _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
 
+
+def _is_rdna4_arch() -> bool:
+    """Return True on AMD RDNA 4 (gfx1200 / gfx1201), excluding gfx1250."""
+    if not _is_hip or not torch.cuda.is_available():
+        return False
+    try:
+        arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+        return arch.split(":")[0].startswith("gfx120")
+    except Exception:
+        return False
+
+
+_is_rdna4 = _is_rdna4_arch()
+
 logger = logging.getLogger(__name__)
 
 
@@ -108,6 +122,23 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             # BLOCK_M / num_warps = 16 rows per warp is exactly one MFMA tile at
             # matrix_instr_nonkdim=16. Measured on MI350X at head_dim 64, 128, 256.
             BLOCK_M, BLOCK_N = (128, 64)
+            num_warps = 8
+        elif _is_rdna4 and Lq > 256:
+            # RDNA 4 (gfx1200/gfx1201, Wave32, 64 KiB LDS): BLOCK_N=32 avoids
+            # VGPR spilling at large head dims (D=512, MLA 576/512) while
+            # num_warps=8 (256 threads) matches CDNA Wave64's 4-warp thread count.
+            BLOCK_M, BLOCK_N = (64, 32)
+            num_warps = 8
+        elif _is_rdna4 and Lq > 192:
+            # RDNA 4 at head_dim=256: (32, 32) with 4 warps keeps the working set
+            # inside 64 KiB LDS without register spilling.
+            BLOCK_M, BLOCK_N = (32, 32)
+            num_warps = 4
+        elif _is_rdna4 and Lq > 64:
+            # RDNA 4 at head_dim=128 and MLA 192/128: doubling BLOCK_M to 128
+            # halves KV HBM reads while BLOCK_N=32 keeps LDS/VGPRs spill-free,
+            # with 16 rows/warp matching 16x16 WMMA tiles.
+            BLOCK_M, BLOCK_N = (128, 32)
             num_warps = 8
         else:
             BLOCK_M, BLOCK_N = (64, 64)
