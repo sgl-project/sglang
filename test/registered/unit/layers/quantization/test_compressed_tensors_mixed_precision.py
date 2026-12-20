@@ -540,5 +540,161 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
                 mixed.get_scheme_dict(linear, layer)
 
 
+class TestGetQuantMethodHonorsIgnore(CustomTestCase):
+    """Mixed FP8 and MXFP4 layers must honor the checkpoint's ignore list."""
+
+    def test_linear_fp8_config_honors_ignore_and_fp8_ignored_layers(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        cfg = {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "ignore": [
+                "model.layers.0.mlp.gate_proj",
+                "re:.*lm_head$",
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.self_attn.k_proj",
+                "model.layers.0.self_attn.v_proj",
+            ],
+            "config_groups": {
+                "group_0": {**WNA16_GROUP, "targets": ["Linear"]},
+            },
+            "linear_fp8_config": {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "ignored_layers": [
+                    "model.layers.2.mlp.down_proj",
+                    "backbone.layers.3.mlp.w1",
+                    "backbone.layers.3.mlp.w3",
+                ],
+            },
+        }
+        qcfg = CompressedTensorsConfig.from_config(cfg)
+        qcfg.update_packed_modules_mapping(
+            {"qkv_proj": ["q_proj", "k_proj", "v_proj"], "w13": ["w1", "w3"]}
+        )
+        qcfg.apply_weight_name_mapper(
+            WeightsMapper(orig_to_new_prefix={"backbone.": "model."})
+        )
+
+        layer = LinearBase.__new__(LinearBase)
+        torch.nn.Module.__init__(layer)
+
+        for ignored_prefix in (
+            "model.layers.0.mlp.gate_proj",
+            "model.lm_head",
+            "model.layers.0.self_attn.qkv_proj",
+            "model.layers.2.mlp.down_proj",
+            "model.layers.3.mlp.w13",
+        ):
+            with self.subTest(prefix=ignored_prefix):
+                method = qcfg.get_quant_method(layer, ignored_prefix)
+                self.assertIsInstance(method, UnquantizedLinearMethod)
+
+        kept_method = qcfg.get_quant_method(layer, "model.layers.1.mlp.gate_proj")
+        self.assertIsInstance(kept_method, Fp8LinearMethod)
+
+    @staticmethod
+    def _mxfp4_config(ignore, **extra):
+        mxfp4_group = {
+            "format": "mxfp4-pack-quantized",
+            "targets": ["Linear"],
+            "weights": {
+                "num_bits": 4,
+                "type": "float",
+                "symmetric": True,
+                "strategy": "group",
+                "group_size": 32,
+                "dynamic": False,
+            },
+            "input_activations": None,
+        }
+        return CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp4-pack-quantized",
+                "ignore": ignore,
+                "config_groups": {"group_0": mxfp4_group},
+                **extra,
+            }
+        )
+
+    def test_mxfp4_moe_honors_ignore(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+        from sglang.srt.runtime_context import get_context
+
+        layer = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(layer)
+        layer.serves_fused_mxfp4 = True
+
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            patch(
+                "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors._is_npu",
+                False,
+            ),
+        ):
+            for name, ignore in (
+                ("exact_moe_prefix", ["model.layers.0.mlp.experts"]),
+                ("regex_moe_prefix", [r"re:.*layers\.0\.mlp\.experts$"]),
+                (
+                    "unfused_expert_projections",
+                    [
+                        "model.layers.0.mlp.experts.0.gate_proj",
+                        "model.layers.0.mlp.experts.0.up_proj",
+                        "model.layers.0.mlp.experts.0.down_proj",
+                    ],
+                ),
+            ):
+                with self.subTest(case=name):
+                    qcfg = self._mxfp4_config(ignore)
+                    ignored_method = qcfg.get_quant_method(
+                        layer, "model.layers.0.mlp.experts"
+                    )
+                    self.assertIsInstance(ignored_method, UnquantizedFusedMoEMethod)
+                    kept_method = qcfg.get_quant_method(
+                        layer, "model.layers.1.mlp.experts"
+                    )
+                    self.assertIsInstance(kept_method, Mxfp4MoEMethod)
+                    self.assertFalse(qcfg.can_fuse_shared_expert())
+
+            prefix = "model.layers.0.mlp.experts"
+            qcfg = self._mxfp4_config(["model.layers.0.mlp", f"{prefix}.0"])
+            self.assertIsInstance(qcfg.get_quant_method(layer, prefix), Mxfp4MoEMethod)
+            self.assertTrue(qcfg.can_fuse_shared_expert())
+
+            partial_qcfg = self._mxfp4_config([f"{prefix}.0.gate_proj"])
+            with self.assertRaisesRegex(ValueError, "same quantization scheme"):
+                partial_qcfg.get_quant_method(layer, prefix)
+
+    def test_ignored_fused_moe_respects_shared_expert_precision(self):
+        self.assertFalse(self._mxfp4_config(["experts"]).can_fuse_shared_expert())
+        both = self._mxfp4_config(["mlp.experts", r"re:.*\.mlp\.shared_experts\..*"])
+        self.assertTrue(both.can_fuse_shared_expert())
+
+    def test_nested_fp8_ignore_only_affects_shared_linears(self):
+        for name, can_fuse in (
+            ("model.layers.0.mlp.shared_expert", False),
+            ("shared_experts", False),
+            ("model.layers.2.mlp.shared_experts.gate_up_proj", False),
+            ("model.layers.0.mlp.experts", True),
+            ("lm_head", True),
+        ):
+            with self.subTest(name=name):
+                config = self._mxfp4_config(
+                    [],
+                    linear_fp8_config={"quant_method": "fp8", "ignored_layers": [name]},
+                )
+                self.assertEqual(config.can_fuse_shared_expert(), can_fuse)
+
+
 if __name__ == "__main__":
     unittest.main()
