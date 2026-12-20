@@ -3,16 +3,15 @@ wrap it for two-batch overlap. Regression test for the AttributeError that
 `--enable-two-batch-overlap` raised on MiniMax-M3 ('MiniMaxHybridAttnBackend'
 object has no attribute 'token_to_kv_pool')."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
 import unittest
 from types import SimpleNamespace
 
 from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import (
     MiniMaxHybridAttnBackend,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestMiniMaxHybridTboPools(unittest.TestCase):
@@ -25,7 +24,11 @@ class TestMiniMaxHybridTboPools(unittest.TestCase):
             skips_unused_dense_metadata=lambda: True,
         )
         dense = SimpleNamespace(runner_ids=[0])
-        return MiniMaxHybridAttnBackend(dense, sparse, sparse_layer_ids=[0, 1]), kv_pool, req_pool
+        return (
+            MiniMaxHybridAttnBackend(dense, sparse, sparse_layer_ids=[0, 1]),
+            kv_pool,
+            req_pool,
+        )
 
     def test_exposes_pools_for_tbo(self):
         hb, kv_pool, req_pool = self._hybrid()
