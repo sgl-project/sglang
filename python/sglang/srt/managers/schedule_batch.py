@@ -2190,6 +2190,15 @@ def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
         return tuple(fields.get(name) for name in names)
 
 
+class DecodePressure(msgspec.Struct, frozen=True):
+    """Provisional decode pressure before victim selection."""
+
+    batch: ScheduleBatch
+    initial_bs: int
+    kv_full: bool
+    forced: bool
+
+
 class NextBatchPlan(msgspec.Struct):
     batch_to_run: Optional[ScheduleBatch]
     running_batch: ScheduleBatch
