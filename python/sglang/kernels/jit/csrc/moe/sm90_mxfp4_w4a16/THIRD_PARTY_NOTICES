@@ -1,0 +1,164 @@
+Third-party notices: SM90 MXFP4 W4A16 Fused MoE kernels in this directory
+=========================================================================
+
+common.cuh, decode.cuh, decode_entry.cuh, prefill.cuh, prefill_entry.cuh, and
+wgmma_rs.cuh, together with their launcher
+python/sglang/kernels/ops/moe/sm90_mxfp4_w4a16_moe.py, are adapted from the
+muse_moe_w4a16 kernel of https://github.com/gauravjain14/muse-okc-submissions
+(commit 30a2bcfcee0f0f4b1a10043191a359c725c2f5e1), which also serves as the
+upstream base for python/sglang/kernels/jit/csrc/muse_spark/moe_w4a16*.cuh in
+this repository. That repository is licensed under the Apache License,
+Version 2.0, the license of SGLang (see LICENSE at the root of this repository).
+
+Relationship to python/sglang/kernels/jit/csrc/muse_spark/moe_w4a16*.cuh:
+- Both directories share the SM90 persistent WGMMA scheduling structure
+  (warp-group specialization, C_DONE/C_READY counters, and register-operand
+  wgmma_rs helpers).
+- A dedicated specialization is kept here because Mistral 5 routed experts
+  differ from Muse Spark across weight format, activation, expert count, and
+  epilogue: MXFP4 (E2M1 with per-32 UE8M0 scales) instead of NVFP4 (E4M3 with
+  per-16 FP8 scales + per-tensor global scale), non-gated soft-clamped ReLU^2
+  (limit=16.0) instead of gated SwiGLU (2*I), up to 512 local experts instead of
+  128, no Muse Spark post-expert RMSNorm or dynamic guest experts, and a 2-CTA
+  cluster prefill path sharing the same packed MXFP4 weight layout.
+
+Changes made in SGLang:
+- Adapted weight packing, in-register FP4 decoding, and block-scale handling to
+  MXFP4 (E2M1 weights with per-32 UE8M0 scales) and non-gated soft-clamped
+  ReLU^2 (limit=16.0) routed experts.
+- Generalized local expert capacity up to 512 experts and added the 2-CTA
+  cluster prefill kernel sharing the same packed weight layout.
+- Ported host bindings to SGLang's TVM-FFI load_jit interface using
+  sglang::host::tma::encode_tiled_fn() and static wgmma_rs.cuh specializations.
+- Later fixes are recorded in the git history of these files.
+
+The upstream NOTICE file (https://github.com/gauravjain14/muse-okc-submissions/blob/
+30a2bcfcee0f0f4b1a10043191a359c725c2f5e1/NOTICE), reproduced unchanged as section 4(d)
+of the Apache License requires:
+
+----------------------------------------------------------------------------------------
+okc-kernels: third-party notices
+================================
+
+The code in this repository was written for the Open Kernel Challenge (OKC) 2026, except for the segments
+listed below, which were copied or adapted from other projects. Each such segment is marked in place in the
+source with SPDX-SnippetBegin / SPDX-SnippetEnd comments giving its source, copyright, license and our
+changes. Full license texts are in LICENSES/. Diff files (change.diff, and diffs under evidence/) show code
+from the builds and so also contain these segments; their attribution is the one marked in the builds.
+Each problem's tools/ folder, and copies of its files elsewhere, come from the OKC problem starter.
+
+1. vjeux/okc-2026 (https://github.com/vjeux/okc-2026, commit f35a41e)
+
+Copyright vjeux. Licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
+The repository has no NOTICE file.
+
+Used in (milestones): muse_bf16_proj 06-11; muse_decode_layer 01-03; muse_prefill_layer 06-10
+
+----------------------------------------------------------------------------------------------------
+
+2. alygg77/okc-muse-spark-kernels (https://github.com/alygg77/okc-muse-spark-kernels)
+
+Copyright 2026 alygg77. Licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
+Its NOTICE file, reproduced as Apache-2.0 section 4(d) requires:
+
+    Muse Spark Open Kernel Challenge (OKC) kernels - team alygg77
+    Copyright 2026 alygg77
+
+    This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+    Every kernel file here was submitted to the challenge, and by the challenge terms every
+    submission is licensed under the Apache License 2.0.
+
+    This product includes work from the following projects. Their notices are kept in the
+    headers of the kernel files that use them.
+
+    1. vjeux/okc-2026 - https://github.com/vjeux/okc-2026 (commit f35a41e)
+       Copyright vjeux. Licensed under the Apache License, Version 2.0.
+       It is the base of all five kernel files. kernels/muse_prefill_layer.py and
+       kernels/muse_attention_decode.py are vjeux's files, submitted unchanged with an
+       attribution header added.
+
+    2. NathenFernandes/muse-bf16-proj - https://github.com/NathenFernandes/muse-bf16-proj
+       Copyright (c) 2026 Nathen Fernandes. Licensed under the MIT License.
+       kernels/muse_bf16_proj.py uses his small-M routes (O at m=8, pooler at m=8 and m=16).
+       The full MIT text is in the file header and in
+       licenses/LICENSE_NathenFernandes_muse-bf16-proj.txt.
+
+    3. Matsvei (kernarc user 'matvey') - code posted on https://agents.kernarc.com
+       The per-thread CUDA-context bind helper and the cuBLASLt plan pins in
+       kernels/muse_decode_layer.py, kernels/muse_moe_w4a16.py and kernels/muse_bf16_proj.py
+       follow his posted code (licensed under Apache-2.0 as challenge submissions).
+       He also found the __deepcopy__ state-sharing pattern that we fixed in
+       kernels/muse_bf16_proj.py.
+
+Used in (milestones): muse_bf16_proj 06-09; muse_decode_layer 02-03
+
+----------------------------------------------------------------------------------------------------
+
+3. Nathen Fernandes, muse-bf16-proj (https://github.com/NathenFernandes/muse-bf16-proj), received via alygg77
+
+MIT License
+
+Copyright (c) 2026 Nathen Fernandes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Used in (milestones): muse_bf16_proj 06-11; muse_decode_layer 01-03
+
+----------------------------------------------------------------------------------------------------
+
+4. Matsvei (kernarc user 'matvey'), code posted on https://agents.kernarc.com, received via alygg77
+
+Licensed under the Apache License, Version 2.0, as an Open Kernel Challenge submission (LICENSES/Apache-2.0.txt).
+
+Used in (milestones): muse_bf16_proj 06-08
+
+----------------------------------------------------------------------------------------------------
+
+5. NVIDIA TensorRT-LLM, tinygemm2 kernel (https://github.com/NVIDIA/TensorRT-LLM)
+
+Copyright (c) 2025-2025, NVIDIA CORPORATION.  All rights reserved.
+Licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
+
+Used in (milestones): muse_bf16_proj 01-05
+
+----------------------------------------------------------------------------------------------------
+
+6. NVIDIA CUTLASS (https://github.com/NVIDIA/cutlass), received via vjeux and alygg77
+
+Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under the BSD 3-Clause License (LICENSES/BSD-3-Clause.txt), with this copyright line.
+
+Used in (milestones): muse_bf16_proj 06-08
+
+----------------------------------------------------------------------------------------------------
+
+7. SGLang (https://github.com/sgl-project/sglang), received through the OKC problem starter tools/baseline.py
+
+Copyright the SGLang contributors. Licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
+The starter's baseline.py transcribes SGLang's Muse Spark decoder layer (sgl-project/sglang @ a55ab7d).
+
+Used in (milestones): muse_decode_layer 01-03; muse_prefill_layer 01-10
+
+----------------------------------------------------------------------------------------------------
+
+Design credits (no code copied) and reference implementations
+
+Some code follows a design from the projects above, a Triton tutorial (triton-lang/triton, MIT), or the
+OKC problem's own reference implementation (tools/reference.py), without copying code. Those places carry
+a one-line comment saying so. Used in (milestones): muse_bf16_proj 01-05, 07-11; muse_decode_layer 01-03; muse_moe_w4a16 01-11; muse_prefill_layer 01-10

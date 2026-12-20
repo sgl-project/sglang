@@ -2926,6 +2926,9 @@ class Envs:
     # and the VHA postmix into the wo_a fp8 quant.
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
+    # Mistral 5 SM90 persistent W4A16 MXFP4 fused MoE kernel (decode + 2-CTA prefill).
+    SGLANG_MISTRAL5_OPT_MOE = EnvBool(True)
+
     # ===================================================================
     # Symmetric memory
     # ===================================================================
