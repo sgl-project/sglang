@@ -24,12 +24,12 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
-from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
-from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
-from sglang.multimodal_gen.runtime.weights.overlay import (
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
     load_overlay_manifest_if_present,
     resolve_model_overlay_target,
 )
+from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.config import (
     DEFAULT_TEXT_ENCODER_VOCAB_SIZE,
     I2V_TEXT_ENCODER_DIM,

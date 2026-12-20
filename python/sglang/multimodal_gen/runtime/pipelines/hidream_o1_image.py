@@ -22,6 +22,7 @@ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.utils import _list_safetensors_files
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import (
     HiDreamO1ImageTransformer,
     is_hidream_o1_image_weight,
@@ -42,7 +43,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
-from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 logger = init_logger(__name__)
 

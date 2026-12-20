@@ -10,6 +10,7 @@ import yaml
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.dits.sana_video2 import (
     SanaVideo2Transformer3DModel,
 )
@@ -23,7 +24,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.s
     SanaVideo2TextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
-from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 
 class SanaVideo2TransformerLoader(ComponentLoader):

@@ -64,7 +64,7 @@ ROT6D_COLUMNS = "rot6d_columns"
 @functools.lru_cache(maxsize=None)
 def realtime_manifest(model_path: str) -> CosmosDreamsManifest:
     """Parse the checkpoint's action contract in the HTTP process."""
-    from sglang.multimodal_gen.runtime.weights.hub import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         get_diffusers_component_config,
     )
 

@@ -422,7 +422,7 @@ class Motubrain2PipelineConfig(PipelineConfig):
                 )
             ):
                 return cached
-            from sglang.multimodal_gen.runtime.weights.hub import (
+            from sglang.multimodal_gen.runtime.loader.weights.hub import (
                 maybe_download_model,
             )
 

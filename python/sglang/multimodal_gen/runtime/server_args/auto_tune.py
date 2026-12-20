@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     checkpoint_component_sizes,
     dit_parameter_count,
 )
+from sglang.multimodal_gen.runtime.loader.weights.overlay import resolve_model_overlay
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
@@ -45,7 +46,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision,
     resolve_precision,
 )
-from sglang.multimodal_gen.runtime.weights.overlay import resolve_model_overlay
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs

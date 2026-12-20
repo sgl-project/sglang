@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.utils import get_memory_usage_of_component
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.dits.praxis import PraxisTransformer
 from sglang.multimodal_gen.runtime.models.encoders.praxis_text_encoder import (
     PraxisTextEncoder,
@@ -42,7 +43,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
 from sglang.multimodal_gen.runtime.vla.praxis_policy import PolicyLayout, PraxisPolicy
 from sglang.multimodal_gen.runtime.vla.praxis_sampler import CfgParallel
-from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 logger = init_logger(__name__)
 

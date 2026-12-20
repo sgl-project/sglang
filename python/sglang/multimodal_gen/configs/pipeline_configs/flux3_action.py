@@ -59,7 +59,7 @@ def resolve_flux3_action_package(
 ) -> Path:
     """Local directory of a policy package, downloading it from the Hub if needed."""
     subfolder = flux3_action_variant_subfolder(variant)
-    from sglang.multimodal_gen.runtime.weights.hub import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         maybe_download_model,
     )
 

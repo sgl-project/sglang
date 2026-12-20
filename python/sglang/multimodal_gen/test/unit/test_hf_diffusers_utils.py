@@ -7,16 +7,16 @@ import modelscope
 import pytest
 from huggingface_hub.errors import LocalEntryNotFoundError
 
-from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
-    ComposedPipelineBase,
-)
-from sglang.multimodal_gen.runtime.weights import hub as hf_diffusers_utils
-from sglang.multimodal_gen.runtime.weights.hub import (
+from sglang.multimodal_gen.runtime.loader.weights import hub as hf_diffusers_utils
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
     _check_index_files_for_missing_shards,
     _is_revisionless_snapshot_root,
     _verify_diffusers_model_complete,
     external_component_path,
     maybe_download_model,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+    ComposedPipelineBase,
 )
 from sglang.srt.environ import envs
 
@@ -33,7 +33,7 @@ def test_component_override_resolves_hub_subfolder_before_loading(tmp_path):
     )
 
     with patch(
-        "sglang.multimodal_gen.runtime.weights.hub.maybe_download_model",
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model",
         return_value=str(repo_root),
     ) as download:
         component_path = ComposedPipelineBase._resolve_component_path(
@@ -118,7 +118,7 @@ def test_external_component_loads_from_its_repository(tmp_path):
     resolve = ComposedPipelineBase._resolve_component_path
 
     with patch(
-        "sglang.multimodal_gen.runtime.weights.hub.maybe_download_model",
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model",
         return_value=str(h3_root),
     ) as download:
         path = resolve(
@@ -148,7 +148,7 @@ def test_external_component_loads_from_its_repository(tmp_path):
     # A release that bundles its own copy loads it without another download.
     (release / "text_encoder").mkdir()
     with patch(
-        "sglang.multimodal_gen.runtime.weights.hub.maybe_download_model",
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model",
     ) as download:
         path = resolve(
             pipeline,

@@ -22,6 +22,10 @@ from sglang.multimodal_gen.runtime.cache.conditioning import DeferredCudaInput
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    materialize_weight,
+    resolve_weight,
+)
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
@@ -30,10 +34,6 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     SrtTextWeightLoader,
     fused_text_target,
-)
-from sglang.multimodal_gen.runtime.weights.source import (
-    materialize_weight,
-    resolve_weight,
 )
 from sglang.srt.runtime_context import get_parallel
 

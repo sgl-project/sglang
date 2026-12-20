@@ -234,7 +234,7 @@ def training_kv_window(model_path: str | None) -> tuple[int | None, int]:
     ``(None, 0)`` when the export has no such record."""
     if not model_path:
         return None, 0
-    from sglang.multimodal_gen.runtime.weights.hub import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         load_dict,
         prepare_diffusers_component_path_for_loading,
     )

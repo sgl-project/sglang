@@ -124,6 +124,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+)
 from sglang.multimodal_gen.runtime.models.dits.flux import FluxSingleTransformerBlock
 from sglang.multimodal_gen.runtime.models.dits.flux_2 import (
     Flux2Transformer2DModel,
@@ -134,9 +137,6 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
-)
 from sglang.multimodal_gen.tools.build_modelopt_nvfp4_transformer import (
     _updated_quant_config,
 )
@@ -656,10 +656,10 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             server_args = self._make_server_args(transformer_weights_path=f.name)
             with (
                 patch(
-                    "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info"
+                    "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info"
                 ) as model_info,
                 patch(
-                    "sglang.multimodal_gen.runtime.weights.source.hf_hub_download"
+                    "sglang.multimodal_gen.runtime.loader.weights.source.hf_hub_download"
                 ) as download,
             ):
                 resolved = resolve_transformer_checkpoint_files(
@@ -700,11 +700,11 @@ class TestTransformerQuantHelpers(unittest.TestCase):
 
                 with (
                     patch(
-                        "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+                        "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
                         return_value=model_info,
                     ) as model_info_call,
                     patch(
-                        "sglang.multimodal_gen.runtime.weights.source.hf_hub_download",
+                        "sglang.multimodal_gen.runtime.loader.weights.source.hf_hub_download",
                         side_effect=download,
                     ) as download,
                 ):

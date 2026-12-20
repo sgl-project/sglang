@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_lora
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.lora.lora_merge_cache import (
@@ -34,7 +35,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.request_adapters import (
 )
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
-from sglang.multimodal_gen.runtime.weights.hub import maybe_download_lora
 from sglang.srt.layers import amx_utils
 from sglang.srt.utils import cpu_has_amx_support
 
@@ -777,10 +777,12 @@ def test_lora_tree_url_selects_one_pinned_weight(tmp_path):
         ],
     )
 
-    download_target = "sglang.multimodal_gen.runtime.weights.hub.maybe_download_model"
+    download_target = (
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model"
+    )
     with (
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+            "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
             return_value=model_info,
         ),
         patch(download_target, return_value=str(tmp_path)) as download,
@@ -811,10 +813,12 @@ def test_lora_exact_file_url_needs_no_weight_name(tmp_path):
         ],
     )
 
-    download_target = "sglang.multimodal_gen.runtime.weights.hub.maybe_download_model"
+    download_target = (
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model"
+    )
     with (
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+            "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
             return_value=model_info,
         ),
         patch(download_target, return_value=str(tmp_path)) as download,
