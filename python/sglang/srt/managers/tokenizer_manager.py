@@ -152,11 +152,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
-    unwrap_object_fields_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -2520,7 +2520,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError("token_ids_logprob must be a flat list of integers.")
         vocab_size = self.model_config.token_id_vocab_size
         for token_id in token_ids_logprob:
-            if not isinstance(token_id, int):
+            if type(token_id) is not int:
                 raise ValueError("token_ids_logprob must be a flat list of integers.")
             if token_id < 0 or token_id >= vocab_size:
                 raise ValueError(
@@ -2601,6 +2601,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
+            )
+        if not (isinstance(obj, GenerateReqInput) and self.is_generation):
+            return
+        # A rank without anchors skips the LM head. A shared head would
+        # strand peers in a collective, even on a non-empty local extend.
+        parallel = get_parallel()
+        if parallel.attn_dp_size > 1:
+            from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
+
+            if not parallel.enable_dp_lm_head or lm_head_vp_spans_replicas():
+                raise ValueError(
+                    "token_indices_to_pool requires an independent LM head "
+                    "per attention replica."
+                )
+        if parallel.pp_size > 1 or self.disaggregation_mode != DisaggregationMode.NULL:
+            raise ValueError(
+                "token_indices_to_pool does not support pipeline parallelism "
+                "or disaggregated serving on generation models."
+            )
+        # Only return_logprob caps prefix-cache reuse at logprob_start_len
+        # (Req._compute_max_prefix_len); without it, positions can sit in cached KV.
+        if not obj.return_logprob:
+            raise ValueError(
+                "token_indices_to_pool on a generation model requires return_logprob."
+            )
+        start = obj.logprob_start_len
+        # Default -1 starts after the prompt; earlier positions are unscored or cached.
+        if type(start) is not int or not 0 <= start <= min(indices):
+            raise ValueError(
+                "token_indices_to_pool on a generation model requires "
+                f"logprob_start_len in [0, {min(indices)}], up to its first "
+                f"position, got {start!r}."
+            )
+        # Chunked prefill emits rows chunk by chunk, matching only sorted positions.
+        if any(a > b for a, b in zip(indices, indices[1:])):
+            raise ValueError(
+                "token_indices_to_pool on a generation model must be in "
+                f"ascending order, got {indices!r}."
             )
 
     def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:
@@ -2722,6 +2760,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
                 ),
                 require_reasoning=obj.require_reasoning,
+                initial_reasoning_state=obj.initial_reasoning_state,
                 return_hidden_states=obj.return_hidden_states,
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
@@ -3110,24 +3149,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if ipc_name is None or not tracked:
             return None, None, lambda: None
         active = False
-        counts = self.unsent_to_ranks
-        published = False
 
         def on_wait_start() -> None:
-            nonlocal active, published
-            try:
-                limit = get_schedule().max_queued_requests
-            except ValueError:
-                limit = None
-            if limit is not None and counts is not None:
-                # The per-worker share can shrink while other workers are
-                # still holding slots granted against an older snapshot.
-                depth = self.shm_feature_writer.budget.live_waiter_count()
-                published = counts.set_shm_waiters(depth)
-                if not published or (
-                    counts.shm_waiters() + self._scheduler_waiting_reqs() > limit
-                ):
-                    raise ShmBudgetRejectedError("The request queue is full.")
+            nonlocal active
             active = True
             for rid in tracked:
                 self._dispatch_to_scheduler(
@@ -3136,10 +3160,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         def on_wait_end(admitted: bool) -> None:
             nonlocal active
-            if published:
-                counts.set_shm_waiters(
-                    self.shm_feature_writer.budget.live_waiter_count()
-                )
             if active and not admitted:
                 active = False
                 for rid in tracked:
@@ -3382,7 +3402,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for tokenized_obj in tokenized_objs:
             if tokenized_obj.mm_inputs is None:
                 continue
-            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
+            mm_inputs = decode_object_fields(tokenized_obj.mm_inputs)
             for item in mm_inputs.mm_items:
                 for tensor in (item.feature, item.precomputed_embeddings):
                     if isinstance(tensor, CudaIpcTensorTransportProxy):

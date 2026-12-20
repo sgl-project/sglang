@@ -1435,6 +1435,26 @@ class VisionIntelXPUAttention(nn.Module):
         return output
 
 
+# sgl-kernel-xpu non-paged prefill head dims, per arch (flash_attentionXe20/Xe35.cpp).
+_XPU_VISION_ATTN_HEAD_DIMS_XE2 = frozenset({64, 72, 80, 96, 128, 192, 256, 512})
+_XPU_VISION_ATTN_HEAD_DIMS_XE3P = frozenset({64, 72, 96, 128})
+
+
+@lru_cache(maxsize=1)
+def _xpu_vision_attn_head_dims() -> frozenset:
+    try:
+        from sgl_kernel.utils import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return _XPU_VISION_ATTN_HEAD_DIMS_XE2
+        if is_xe3_arch():
+            return _XPU_VISION_ATTN_HEAD_DIMS_XE3P
+    except Exception:
+        pass
+    # Unknown arch: only head dims every XPU backend supports.
+    return _XPU_VISION_ATTN_HEAD_DIMS_XE2 & _XPU_VISION_ATTN_HEAD_DIMS_XE3P
+
+
 QKV_BACKEND_IMPL = {
     "triton_attn": VisionTritonAttention,
     "sdpa": VisionSdpaAttention,
@@ -1477,7 +1497,9 @@ def _rotate_in_float(
     return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
 
 
-def _default_backend(passed_backend: Optional[str]) -> str:
+def _default_backend(
+    passed_backend: Optional[str], head_size: Optional[int] = None
+) -> str:
     """The constructor's backend, else the platform default:
 
     - CUDA (Hopper SM90): "fa3"
@@ -1507,6 +1529,8 @@ def _default_backend(passed_backend: Optional[str]) -> str:
     if _is_cpu and _is_cpu_amx_available:
         return "amx_attn"
     if _is_xpu:
+        if head_size is not None and head_size not in _xpu_vision_attn_head_dims():
+            return "sdpa"
         return "xpu_attn"
     return "sdpa"
 
@@ -1659,7 +1683,9 @@ class VisionAttention(nn.Module):
                 )
         else:
             _passed_backend = qkv_backend
-            qkv_backend = self._determine_attention_backend(_passed_backend)
+            qkv_backend = self._determine_attention_backend(
+                _passed_backend, head_size=self.head_size
+            )
             if _passed_backend is None and get_mm().mm_attention_backend is None:
                 print_info_once(
                     f"Multimodal attention backend not set. Use {qkv_backend}."
@@ -1672,7 +1698,7 @@ class VisionAttention(nn.Module):
                     or get_mm().mm_attention_backend is None
                 )
             ):
-                incumbent = _default_backend(_passed_backend)
+                incumbent = _default_backend(_passed_backend, self.head_size)
                 qkv_backend = (
                     "auto"
                     if self._can_measure_backends(
@@ -1861,7 +1887,9 @@ class VisionAttention(nn.Module):
             == self.num_attention_heads_per_partition
         )
 
-    def _determine_attention_backend(self, passed_backend: Optional[str]) -> str:
+    def _determine_attention_backend(
+        self, passed_backend: Optional[str], head_size: Optional[int] = None
+    ) -> str:
         """Decide the multimodal attention backend string.
 
         Priority: server args override > constructor arg > platform default
@@ -1878,7 +1906,7 @@ class VisionAttention(nn.Module):
         if override_backend is not None:
             backend = override_backend
         else:
-            backend = _default_backend(passed_backend)
+            backend = _default_backend(passed_backend, head_size)
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 

@@ -63,6 +63,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "SGLANG_CPU_WORKERS": "Sizes Python's multimodal process pool; Rust MM workers follow --mm-processor-worker-num.",
     "SGLANG_IO_WORKERS": "Sizes Python's media-loading pool; the Rust MM workers load media themselves.",
     "mm_io_worker_num": "Sizes Python's media-loading pool; the Rust MM workers load media themselves.",
+    "mm_decode_slots": "Bounds the decoded media Python's multimodal processors hold; the Rust MM workers decode media themselves.",
     "rl_on_policy_target": "Puts Python's fast image processor on CPU and caps its workers; the Rust resize runs on CPU.",
     "SGLANG_USE_IPC_POOL_HANDLE_CACHE": "Python's CUDA IPC feature transport; Rust pipelines pick their own.",
     "mm_feature_transport": "Python's feature transport; Rust pipelines pick their own.",
@@ -118,6 +119,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
 # dedicated guard refuses in Rust-server mode. Each reason names that code in
 # parentheses.
 RUST_SERVER_HANDLED_ELSEWHERE: Dict[str, str] = {
+    "enable_dp_lm_head": "Checks raw token_indices_to_pool on generation models. Rust refuses that field (check_refused_body_fields).",
     "SGLANG_TOOL_STRICT_LEVEL": "Refused above OFF: the Rust chat route applies only each tool's own strict (rust_server_unsupported_args).",
     "context_length": "Passed as model_config.context_len (_build_server_args).",
     "language_model_only": "Passed as model_config.is_multimodal (_build_server_args).",
