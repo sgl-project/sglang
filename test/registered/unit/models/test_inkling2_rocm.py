@@ -151,7 +151,7 @@ def test_experts_load_in_mfma_order(monkeypatch, precision, tokens, aiter):
         ids = torch.randint(0, 8, (tokens, 2), dtype=torch.int32)
         gammas = torch.rand(tokens, 2, dtype=torch.float32)
         buffers = [p.data_ptr() for p in loaded.parameters()]
-        target = _model_around(loaded, quant) if aiter else None
+        target = _model_around(monkeypatch, loaded, quant) if aiter else None
         # checkpoint layout, before any preparation rewrites the AITER experts' scales
         shapes = {
             name: torch.empty_like(value) for name, value in plain.named_parameters()
@@ -223,20 +223,46 @@ def _checkpoint_names(prefix, tensors):
     return out
 
 
-def _model_around(experts, quant):
-    """An Inkling2ForConditionalGeneration holding only these experts, for its load_weights."""
+def _model_around(monkeypatch, experts, quant):
+    """An Inkling2ForConditionalGeneration holding only these experts, for its load_weights.
+
+    Built through its constructor: only the runtime context it reads (one process, language model only) and its
+    language tower, here a single layer holding the experts, are stood in, and only while it is constructed."""
     from torch import nn
 
-    from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
+    from sglang.srt.models import inkling2
 
-    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
-    nn.Module.__init__(target)
-    target.visual, target.quant_config = None, quant
-    target.llm = nn.Module()
+    llm = nn.Module()
     layer = nn.Module()
     layer.mlp = nn.Module()
     layer.mlp.experts = experts
-    target.llm.layers = nn.ModuleList([layer])
+    llm.layers = nn.ModuleList([layer])
+    config = SimpleNamespace(
+        text_config=SimpleNamespace(num_layer_visits=1), vision_config=None
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            inkling2,
+            "get_parallel",
+            lambda: SimpleNamespace(pp_group=SimpleNamespace(world_size=1), dp_size=1),
+        )
+        patch.setattr(
+            inkling2,
+            "get_disagg",
+            lambda: SimpleNamespace(encoder_only=False, language_only=False),
+        )
+        patch.setattr(
+            inkling2,
+            "get_exec",
+            lambda: SimpleNamespace(comm=SimpleNamespace(enable_scattered_sconv=False)),
+        )
+        patch.setattr(
+            inkling2, "get_mm", lambda: SimpleNamespace(enable_multimodal=False)
+        )
+        patch.setattr(inkling2, "Inkling2CausalLLM", lambda *args: llm)
+        target = inkling2.Inkling2ForConditionalGeneration(config, quant)
+    assert target.llm is llm and target.visual is None
+    assert target.quant_config is quant
     return target
 
 
