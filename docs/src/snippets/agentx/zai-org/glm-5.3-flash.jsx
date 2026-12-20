@@ -3438,7 +3438,7 @@ export const agentx = {
    "detail": "MTP 5-1-6",
    "gpus": 8,
    "configKey": "glm5.3flash-fp4-b200-sglang-agentic-mtp",
-   "image": "lmsysorg/sglang:v0.5.22-cu130@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae",
+   "image": "lmsysorg/sglang:v1.0.1-cu130@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850",
    "imageStatus": "ok",
    "imageCommit": null,
    "submitted": "sglang",
@@ -3457,12 +3457,12 @@ export const agentx = {
     "legacyLinkerConfig": true
    },
    "prov": {
-    "sha": "2b942e0f940e4210c0f026ea3fcfc72b2d1cd03b",
+    "sha": "61f78aebb430e7c1c846d59bfba68d242d4deb01",
     "recipe": "inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/glm5.3flash/sglang/b200-fp4-mtp/agentic.yaml",
-    "run": "42051031914/attempts/1",
-    "pr": "4713",
+    "run": "50568710463/attempts/2",
+    "pr": "5800",
     "status": "verified",
-    "date": "2026-11-06"
+    "date": "2026-12-20"
    },
    "points": [
     {
@@ -3580,7 +3580,10 @@ export const agentx = {
         ["--port", "30000"],
         ["--dsa-decode-backend", "trtllm"],
         ["--dsa-prefill-backend", "trtllm"],
+        ["--hybrid-cache-checkpoints-level", "3"],
         ["--kv-cache-dtype", "fp8_e4m3"],
+        ["--mamba-full-memory-ratio", "0.9"],
+        ["--mamba-radix-cache-strategy", "extra_buffer"],
         ["--moe-runner-backend", "flashinfer_trtllm"],
         ["--quantization", "modelopt_fp4"],
         ["--reasoning-parser", "auto"],
