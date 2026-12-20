@@ -5418,6 +5418,36 @@ fn component_has_host_value_only_tracks_the_demote_and_load_back_cycle() {
 }
 
 #[test]
+fn page_metrics_rejected_demotes_and_slot_reuse_leave_no_phantom_samples() {
+    let mut tc = core();
+    tc.set_hicache_enabled();
+    let _ = tc.configure_page_metrics(1.0);
+    let key = vec![1, 2];
+    for _ in 0..32 {
+        let leaf = tc
+            .insert(&insert_params(&key, &[10, 11]))
+            .last_device_node_id
+            .unwrap();
+        let _ = tc.record_page_reuse(leaf, 2);
+        // A failed demote must leave both samples and their last reuse intact.
+        assert!(tc.demote(leaf).is_err());
+        assert_eq!(tc.take_page_metrics(), (vec![], vec![], vec![]));
+        let _ = tc.record_page_reuse(leaf, 1);
+        tc.commit_backup(leaf, Tensor::from_slice(&[20i64, 21]), HashMap::new())
+            .unwrap();
+        tc.demote(leaf).unwrap();
+        assert!(tc.demote(leaf).is_err());
+        let (life, idle, gaps) = tc.take_page_metrics();
+        assert_eq!((life.len(), idle.len(), gaps.len()), (2, 2, 1));
+        for duration in life.iter().chain(&idle).chain(&gaps) {
+            assert!(duration.is_finite() && *duration >= 0.0);
+        }
+        tc.drive_host_eviction(FULL, 2);
+        assert_eq!(tc.take_page_metrics(), (vec![], vec![], vec![]));
+    }
+}
+
+#[test]
 fn demote_rejects_unbackuped_and_evicted_nodes() {
     let mut tc = core();
     tc.insert(&insert_params(&vec![1], &[10]));
