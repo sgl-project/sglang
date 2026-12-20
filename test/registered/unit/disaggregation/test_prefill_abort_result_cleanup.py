@@ -397,7 +397,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         req.to_finish = None
         req.extend_end = len(req.origin_input_ids)
         req.bootstrap_host = "10.0.0.1"
-        req.disagg_kv_sender = SimpleNamespace(mark_prefill_complete=Mock())
+        req.disagg_kv_sender = SimpleNamespace(signal_decode_readiness=Mock())
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
         # Registration was unknown at admission, so its result used the ring.
         result = GenerationBatchResult(next_token_ids=torch.tensor([11]))
@@ -406,7 +406,7 @@ class TestPrefillCompleteResult(CustomTestCase):
             disaggregation_decode_allocation_policy="prefill_complete", pp_size=2
         ):
             scheduler.process_batch_result_disagg_prefill(_batch(req), result)
-            req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+            req.disagg_kv_sender.signal_decode_readiness.assert_called_once_with()
             # Under PP the parked request's last send waits for the stages' poll.
             scheduler._send_kv.assert_not_called()
             scheduler._resolve_parked_bootstrap(

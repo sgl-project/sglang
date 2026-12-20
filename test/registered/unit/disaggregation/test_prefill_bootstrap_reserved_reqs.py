@@ -65,18 +65,17 @@ def bootstrap_queue(polls, free_buffers):
 
 
 def run(queue, polls):
+    disagg = SimpleNamespace(
+        optimistic_prefill_attempts=0,
+        disaggregation_decode_allocation_policy="bootstrap",
+    )
     with (
         patch(
             "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
             return_value=polls,
         ),
-        patch(
-            "sglang.srt.disaggregation.prefill.get_disagg",
-            return_value=SimpleNamespace(
-                optimistic_prefill_attempts=0,
-                disaggregation_decode_allocation_policy="bootstrap",
-            ),
-        ),
+        patch("sglang.srt.disaggregation.prefill.get_disagg", return_value=disagg),
+        patch("sglang.srt.disaggregation.utils.get_disagg", return_value=disagg),
     ):
         return PrefillBootstrapQueue.move_bootstrapped(
             queue, IndexedReqList(ListKind.WAITING)
