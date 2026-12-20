@@ -89,16 +89,31 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, is_xpu, round_up
 
 _is_npu = is_npu()
-graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
+_is_xpu = is_xpu()
 if _is_npu:
     from sglang.srt.hardware_backend.npu.graph_runner.vit_npu_graph_runner import (
         ViTNpuGraphRunner,
     )
 
+    _default_vit_graph_runner_cls = ViTNpuGraphRunner
+elif _is_xpu:
+    from sglang.srt.hardware_backend.xpu.graph_runner.vit_xpu_graph_runner import (
+        ViTXpuGraphRunner,
+    )
+
+    _default_vit_graph_runner_cls = ViTXpuGraphRunner
+else:
+    _default_vit_graph_runner_cls = ViTCudaGraphRunner
+
+graph_runners_dict = defaultdict(lambda: _default_vit_graph_runner_cls)
+graph_runners_dict["cuda"] = ViTCudaGraphRunner
+if _is_npu:
     graph_runners_dict["npu"] = ViTNpuGraphRunner
+if _is_xpu:
+    graph_runners_dict["xpu"] = ViTXpuGraphRunner
 
 logger = logging.getLogger(__name__)
 
@@ -1113,14 +1128,12 @@ class Qwen3VLMoeVisionModel(nn.Module):
         else:
             grid_thw_list = grid_thw.tolist()
 
-        if self.align_corners and self._use_vectorized_pos_embed(len(grid_thw_list)):
-            # The vectorized implementation uses linspace coordinates. In graph mode
-            # the legacy fallback honors enable_precise_embedding_interpolation, so
-            # only use the vectorized path when the active graph interpolation mode
-            # is also linspace; otherwise image count would change the output.
+        if self._use_vectorized_pos_embed(len(grid_thw_list)):
+            # Match eager mode's position embedding interpolation path to keep graph
+            # inputs identical across eager and graph execution.
             pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw_list)
         else:
-            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
+            pos_embeds = self.fast_pos_embed_interpolate_from_list(grid_thw_list)
         x += pos_embeds
 
         # rotary embedding -> (cos, sin)
