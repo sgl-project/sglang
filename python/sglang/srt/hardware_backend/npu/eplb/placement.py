@@ -695,7 +695,7 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
     """
     if not rejected and not gains:
         return [], set(), []
-    mass = sources.numpy().sum(axis=0)
+    mass = sources.sum(axis=0)
     load = mass.reshape(len(mass), -1, local).sum(axis=2)
     num_ranks = load.shape[1]
     totals = load.sum(axis=1)
@@ -709,7 +709,7 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
         ideal = totals[layer] / num_ranks
         rows = _receive_rows(
             current[layer].reshape(num_ranks, local),
-            physical[layer].numpy().reshape(num_ranks, local),
+            physical[layer].reshape(num_ranks, local),
         )
         if rows.sum() > num_ranks:
             dense.append(layer)
@@ -726,9 +726,9 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
     primary = rejected[:budget] + same_layer[: _alternate_budget(len(same_layer))]
     for layer in primary + extra:
         row = current[layer]
-        counts = np.bincount(row, minlength=logical.size(1))
+        counts = np.bincount(row, minlength=logical.shape[1])
         # Keep the inverse within the width reserved by the primary solver.
-        if counts.max() > logical.size(2):
+        if counts.max() > logical.shape[2]:
             continue
         movable = (counts[row] == 1).reshape(-1, local)
         target = row.copy()
@@ -750,9 +750,9 @@ def _try_static_swaps(rejected, gains, current, sources, local, physical, logica
                 a, b = high[i], low[j]
                 target[a], target[b] = row[b], row[a]
         if not np.array_equal(target, row):
-            inverse = torch.full_like(logical[layer], -1)
-            fill_replica_slots(inverse.numpy(), target, counts)
-            retries.append((layer, torch.from_numpy(target), inverse))
+            inverse = np.full_like(logical[layer], -1)
+            fill_replica_slots(inverse, target, counts)
+            retries.append((layer, target, inverse))
     return retries, set(extra), dense
 
 
@@ -940,30 +940,37 @@ def _admit_dispatch_layers(
     logical_counts = counts.numpy()
     current_layout = current.numpy()
 
-    def layer_counts(tensor, row):
-        return tensor.numpy()[:, row] if tensor is not None else None
+    # Slice NumPy views in the scoring loop. Accepted rows write through
+    # to the solver's CPU tensors, so only trial layouts need copies.
+    planned = physical.numpy()
+    replicas = logical.numpy()
+    routes = static_dispatch.numpy() if static_dispatch is not None else None
+    sources = window.source_totals.numpy() if window.source_totals is not None else None
+    active = (
+        window.active_sources.numpy() if window.active_sources is not None else None
+    )
 
     def score(row, target, inverse, dispatch=None):
-        if row not in narrowed_rows and torch.equal(target, current[row]):
+        if row not in narrowed_rows and np.array_equal(target, current_layout[row]):
             return 0.0
         return score_dispatch_migration(
             logical_counts[:, row],
             physical_counts[:, row],
             observed.select(row),
             current_layout[row],
-            inverse.numpy(),
+            inverse,
             spec.local_experts,
             ranks_per_node,
-            static_dispatch=dispatch.numpy() if dispatch is not None else None,
-            source_totals=layer_counts(window.source_totals, row),
+            static_dispatch=dispatch,
+            source_totals=sources[:, row] if sources is not None else None,
             score_locality=spec.score_locality,
-            active_sources=layer_counts(window.active_sources, row),
+            active_sources=active[:, row] if active is not None else None,
         )
 
     gains = {}
     for row in candidate_rows:
-        dispatch = static_dispatch[row] if static_dispatch is not None else None
-        gain = score(row, physical[row], logical[row], dispatch)
+        dispatch = routes[row] if routes is not None else None
+        gain = score(row, planned[row], replicas[row], dispatch)
         if gain:
             gains[row] = gain
             continue
@@ -976,75 +983,74 @@ def _admit_dispatch_layers(
         )
         if torch.equal(fallback_logical[0], logical[row]):
             continue
-        fallback_gain = score(row, fallback_physical[0], fallback_logical[0])
+        fallback_gain = score(
+            row, fallback_physical[0].numpy(), fallback_logical[0].numpy()
+        )
         if fallback_gain:
             physical[row].copy_(fallback_physical[0])
             logical[row].copy_(fallback_logical[0])
             gains[row] = fallback_gain
 
-    if (
-        static_dispatch is not None
-        and spec.nodes == 1
-        and physical.size(1) > logical.size(1)
-    ):
+    if routes is not None and spec.nodes == 1 and planned.shape[1] > replicas.shape[1]:
+        assert sources is not None
         # Keep the solver's replica placement. A cheaper permutation still
         # has to pass the same P95 guard and preserve the original score.
-        for row in gains:
+        for row, previous_gain in gains.items():
             match = _match_resident_singletons(
                 current_layout[row],
-                logical[row].numpy(),
+                replicas[row],
                 logical_counts[:, row],
                 spec.local_experts,
             )
             if match is None:
                 continue
             experts, slots = match
-            target = physical[row].clone()
-            inverse = logical[row].clone()
-            picks = static_dispatch[row].clone()
-            target.numpy()[slots] = experts
-            inverse.numpy()[experts, 0] = slots
-            picks.numpy()[experts] = slots[:, None]
+            target = planned[row].copy()
+            inverse = replicas[row].copy()
+            picks = routes[row].copy()
+            target[slots] = experts
+            inverse[experts, 0] = slots
+            picks[experts] = slots[:, None]
             gain = score(row, target, inverse, picks)
-            if gain >= gains[row]:
-                physical[row].copy_(target)
-                logical[row].copy_(inverse)
-                static_dispatch[row].copy_(picks)
+            if gain >= previous_gain:
+                planned[row] = target
+                replicas[row] = inverse
+                routes[row] = picks
                 gains[row] = gain
 
         retries, extra, dense = _try_static_swaps(
             [i for i in candidate_rows if i not in gains],
             gains,
             current_layout,
-            window.source_totals,
+            sources,
             spec.local_experts,
-            physical,
-            logical,
+            planned,
+            replicas,
         )
         if retries:
             dispatches = compute_logical_to_rank_dispatch_physical_map(
-                torch.stack([inverse for _, _, inverse in retries]),
+                torch.from_numpy(np.stack([inverse for _, _, inverse in retries])),
                 spec.source_groups,
                 spec.physical_experts,
                 ep_rank=None,
-            )
+            ).numpy()
             alternatives = {}
             for (row, target, inverse), picks in zip(retries, dispatches, strict=True):
                 gain = _score_static_swaps(
                     current_layout[row],
-                    target.numpy(),
-                    inverse.numpy(),
-                    picks.numpy(),
+                    target,
+                    inverse,
+                    picks,
                     physical_counts[:, row],
-                    layer_counts(window.source_totals, row),
+                    sources[:, row],
                     observed.select(row),
                     spec.local_experts,
-                    primary=static_dispatch[row].numpy() if row in gains else None,
+                    primary=routes[row] if row in gains else None,
                 )
                 if gain:
-                    physical[row].copy_(target)
-                    logical[row].copy_(inverse)
-                    static_dispatch[row].copy_(picks)
+                    planned[row] = target
+                    replicas[row] = inverse
+                    routes[row] = picks
                     if row in extra:
                         alternatives[row] = gain
                     else:
