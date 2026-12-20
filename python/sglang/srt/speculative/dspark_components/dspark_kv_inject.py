@@ -188,6 +188,7 @@ class TargetHiddenKvInjector:
         iteration_ids: Optional[IterationIds] = None,
         batch: Optional[ScheduleBatch] = None,
         iteration_cols: Optional[Cols] = None,
+        precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         if batch is not None and getattr(self.draft_model, "is_mrope_enabled", False):
             positions = compute_spec_mrope_positions(
@@ -207,6 +208,7 @@ class TargetHiddenKvInjector:
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
             iteration_cols=iteration_cols,
+            precomputed_ctx_kv=precomputed_ctx_kv,
         )
 
     @in_draft_model_scope
@@ -224,6 +226,7 @@ class TargetHiddenKvInjector:
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
         iteration_cols: Optional[Cols] = None,
+        precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -280,6 +283,7 @@ class TargetHiddenKvInjector:
             )
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
+        extra = {} if precomputed_ctx_kv is None else {"ctx_kv": precomputed_ctx_kv}
         with torch.inference_mode():
             self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,
@@ -290,6 +294,7 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
                 target_hidden_is_projected=target_hidden_is_projected,
                 swa_loc=swa_loc,
+                **extra,
             )
 
     @in_draft_model_scope

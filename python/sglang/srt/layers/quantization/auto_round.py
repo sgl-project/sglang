@@ -13,12 +13,17 @@ from sglang.srt.layers.quantization.utils import get_scalar_types
 
 ScalarType, scalar_types = get_scalar_types()
 
+from sglang.srt.layers.quantization.auto_round_mx import (
+    _from_compressed_tensors_config,
+    _from_native_mxfp_config,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, is_xpu
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
+_is_xpu = is_xpu()
 
 _CPU_AMX_REQUIRED_MSG = (
     "SGLang's AutoRound CPU inference path currently requires the Intel AMX "
@@ -83,8 +88,12 @@ class AutoRoundConfig(QuantizationConfig):
     """
 
     SUPPORTED_BITS = {2, 3, 4, 8}
-    SUPPORTED_DTYPES = {"int"}
-    SUPPORTED_FORMATS = {"auto_round:auto_gptq", "auto_round:auto_awq"}
+    SUPPORTED_DTYPES = {"int", "mx_fp"}
+    SUPPORTED_FORMATS = {
+        "auto_round:auto_gptq",
+        "auto_round:auto_awq",
+        "auto_round:llm_compressor",
+    }
     SUPPORTED_BACKENDS = {"auto", "gptq", "gptq:marlin", "awq", "awq:marlin", "marlin"}
 
     def __init__(
@@ -107,6 +116,7 @@ class AutoRoundConfig(QuantizationConfig):
         packed_modules_mapping: Optional[dict[str, list[str]]] = None,
         act_bits: Optional[int] = None,
         act_dynamic: Optional[bool] = None,
+        mx_delegate: Optional[QuantizationConfig] = None,
     ) -> None:
         super().__init__()
         self.packed_modules_mapping = packed_modules_mapping or {}
@@ -160,6 +170,7 @@ class AutoRoundConfig(QuantizationConfig):
         self.gptq_defaulted_config_keys = gptq_defaulted_config_keys or ()
         self._logged_gptq_default_assumptions = False
         self._logged_cpu_amx_activation_hint = False
+        self.mx_delegate = mx_delegate
 
     def set_extra_config(self, extra_config: Optional[dict[str, Any]]) -> None:
         """Replace per-layer overrides and rebuild their lookup indexes."""
@@ -207,6 +218,11 @@ class AutoRoundConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "AutoRoundConfig":
+        if config.get("config_groups"):
+            return _from_compressed_tensors_config(cls, config)
+        if cls.get_from_keys_or(config, ["data_type"], "int") == "mx_fp":
+            return _from_native_mxfp_config(cls, config)
+
         def has_any_key(keys: list[str]) -> bool:
             return any(key in config for key in keys)
 
@@ -254,6 +270,20 @@ class AutoRoundConfig(QuantizationConfig):
             act_bits=cls.get_from_keys_or(config, ["act_bits"], None),
             act_dynamic=cls.get_from_keys_or(config, ["act_dynamic"], None),
         )
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper) -> None:
+        if self.mx_delegate is not None:
+            self.mx_delegate.apply_weight_name_mapper(hf_to_sglang_mapper)
+        else:
+            super().apply_weight_name_mapper(hf_to_sglang_mapper)
+
+    def update_packed_modules_mapping(self, mapping: dict[str, list[str]]) -> None:
+        super().update_packed_modules_mapping(mapping)
+        if self.mx_delegate is not None:
+            self.mx_delegate.update_packed_modules_mapping(mapping)
+
+    def can_fuse_shared_expert(self) -> bool:
+        return self.mx_delegate is None or self.mx_delegate.can_fuse_shared_expert()
 
     def get_scaled_act_names(self) -> list[str]:
         """Returns the activation function names that should be post-scaled.
@@ -686,6 +716,12 @@ class AutoRoundConfig(QuantizationConfig):
         return None
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
+        if self.mx_delegate is not None:
+            if not _is_xpu:
+                raise NotImplementedError(
+                    "AutoRound MXFP inference is supported only on Intel XPU."
+                )
+            return self.mx_delegate.get_quant_method(layer, prefix)
         if "gptq" in self.packing_format or "gptq" in self.backend:
             return self.apply_gptq_quant_layer(layer, prefix, self.backend)
         if "awq" in self.packing_format or "awq" in self.backend:
