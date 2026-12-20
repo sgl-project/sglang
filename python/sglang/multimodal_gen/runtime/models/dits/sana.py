@@ -10,6 +10,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_fused_layernorm_modulate,
     fused_bias_glu,
     fused_bias_silu,
+    fused_depthwise_conv3x3_bias_glu,
     fused_layernorm_modulate_raw,
     is_plain_layer_norm,
     residual_gate_add,
@@ -34,6 +35,12 @@ assert _SANA_LN_MOD_SIGS is not None
 _SANA_LN_MOD_DISABLED = False
 _SANA_CONV_SILU = BitExactFusionGate("Sana fused conv bias-SiLU")
 _SANA_CONV_GLU = BitExactFusionGate("Sana fused conv bias-GLU")
+_SANA_GLUMB_INVERTED = BitExactFusionGate(
+    "Sana GLUMBConv inverted 1x1 GEMM", per_signature=True
+)
+_SANA_GLUMB_DEPTHWISE = BitExactFusionGate(
+    "Sana GLUMBConv fused depthwise GLU", per_signature=True
+)
 
 
 def _eager_ln_modulate(
@@ -235,6 +242,138 @@ def sana_conv_bias_glu(
     )
 
 
+def _sana_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> bool:
+    if actual.shape != expected.shape or actual.dtype is not expected.dtype:
+        return False
+    return torch.equal(
+        actual.contiguous().view(torch.int16),
+        expected.contiguous().view(torch.int16),
+    )
+
+
+def sana_glumb_inverted_silu(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """Channels-last 1x1 conv + bias + SiLU as a GEMM + fused bias-SiLU.
+
+    A 1x1 conv on a ``channels_last`` tensor is a plain GEMM over the
+    ``(batch * height * width, channels)`` row view.  For spatial sizes
+    divisible by 8 on SM120 cuDNN picks the same ``64x64x64`` implicit-GEMM
+    tile as cuBLAS's cutlass kernel, so ``mm + bias`` reproduces the conv
+    bits; the first call for each signature verifies that with
+    ``torch.equal`` and falls back (disabling the gate) if the dispatch
+    differs.
+    """
+
+    def reference():
+        return sana_conv_bias_silu(conv, x)
+
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not x.is_cuda
+        or torch.version.hip is not None
+        or x.dtype is not torch.bfloat16
+        or x.ndim != 4
+        or x.numel() == 0
+        or x.shape[2] % 8
+        or x.shape[3] % 8
+        or not x.is_contiguous(memory_format=torch.channels_last)
+        or type(conv) is not nn.Conv2d
+        or conv.kernel_size != (1, 1)
+        or conv.stride != (1, 1)
+        or conv.padding != (0, 0)
+        or conv.dilation != (1, 1)
+        or conv.groups != 1
+        or conv.in_channels != x.shape[1]
+        or conv.padding_mode != "zeros"
+        or conv.bias is None
+        or conv.weight.dtype is not x.dtype
+        or conv.bias.dtype is not x.dtype
+        or not conv.weight.is_contiguous()
+        or not conv.bias.is_contiguous()
+        or torch.cuda.get_device_capability(x.device) != (12, 0)
+        or not torch.backends.cudnn.enabled
+    ):
+        return reference()
+    sig = (
+        x.shape,
+        x.stride(),
+        x.device,
+        conv.weight.stride(),
+        torch.backends.cudnn.benchmark,
+        torch.backends.cudnn.deterministic,
+        torch.backends.cudnn.allow_tf32,
+        torch.are_deterministic_algorithms_enabled(),
+    )
+
+    def fused():
+        batch, channels, height, width = x.shape
+        out_channels = conv.out_channels
+        rows = x.permute(0, 2, 3, 1).reshape(-1, channels)
+        raw = rows @ conv.weight.view(out_channels, channels).t()
+        raw = raw.reshape(batch, height, width, out_channels).permute(0, 3, 1, 2)
+        return fused_bias_silu(raw, conv.bias)
+
+    return _SANA_GLUMB_INVERTED.run(
+        fused,
+        reference,
+        sig=sig,
+        equal=_sana_bitwise_equal,
+        logger=logger,
+    )
+
+
+def sana_glumb_depthwise_glu(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """Depthwise 3x3 conv + bias + GLU in one rounded kernel (SM120)."""
+
+    def reference():
+        return sana_conv_bias_glu(conv, x)
+
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not x.is_cuda
+        or torch.version.hip is not None
+        or x.dtype is not torch.bfloat16
+        or x.ndim != 4
+        or x.numel() == 0
+        or x.shape[1] % 2
+        or not x.is_contiguous(memory_format=torch.channels_last)
+        or type(conv) is not nn.Conv2d
+        or conv.kernel_size != (3, 3)
+        or conv.stride != (1, 1)
+        or conv.padding != (1, 1)
+        or conv.dilation != (1, 1)
+        or conv.groups != x.shape[1]
+        or conv.weight.shape != (x.shape[1], 1, 3, 3)
+        or conv.padding_mode != "zeros"
+        or conv.bias is None
+        or conv.weight.dtype is not x.dtype
+        or conv.bias.dtype is not x.dtype
+        or not conv.weight.is_contiguous()
+        or not conv.bias.is_contiguous()
+        or torch.cuda.get_device_capability(x.device) != (12, 0)
+        or not torch.backends.cudnn.enabled
+    ):
+        return reference()
+    sig = (
+        x.shape,
+        x.stride(),
+        x.device,
+        conv.weight.stride(),
+        torch.backends.cudnn.benchmark,
+        torch.backends.cudnn.deterministic,
+        torch.backends.cudnn.allow_tf32,
+        torch.are_deterministic_algorithms_enabled(),
+    )
+    return _SANA_GLUMB_DEPTHWISE.run(
+        lambda: fused_depthwise_conv3x3_bias_glu(x, conv.weight, conv.bias),
+        reference,
+        sig=sig,
+        equal=_sana_bitwise_equal,
+        logger=logger,
+    )
+
+
 def sana_residual_gate_add(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor:
@@ -319,8 +458,8 @@ class GLUMBConv(nn.Module):
         self.conv_point = nn.Conv2d(hidden_channels, out_channels, 1, 1, 0, bias=False)
 
     def forward(self, hidden_states):
-        hidden_states = sana_conv_bias_silu(self.conv_inverted, hidden_states)
-        hidden_states = sana_conv_bias_glu(self.conv_depth, hidden_states)
+        hidden_states = sana_glumb_inverted_silu(self.conv_inverted, hidden_states)
+        hidden_states = sana_glumb_depthwise_glu(self.conv_depth, hidden_states)
         hidden_states = _mps_safe_conv2d(self.conv_point, hidden_states)
         return hidden_states
 

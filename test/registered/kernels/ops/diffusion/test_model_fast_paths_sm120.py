@@ -201,5 +201,211 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# SANA image -- GLUMBConv inverted 1x1 GEMM and fused depthwise GLU
+# -------------------------------------------------------------------------
+
+_SANA_DIM = 2240
+_SANA_HIDDEN = 11200
+
+
+def _sana_channels_last(shape, *, seed):
+    batch, channels, height, width = shape
+    x = torch.randn(
+        (batch, height, width, channels),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device="cuda").manual_seed(seed),
+    )
+    return x.permute(0, 3, 1, 2)
+
+
+def _sana_bit_equal(a, b):
+    return torch.equal(
+        a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)
+    )
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, _SANA_DIM, 16, 16), (2, _SANA_DIM, 24, 32), (1, _SANA_DIM, 32, 32)]
+)
+@torch.no_grad()
+def test_sana_glumb_inverted_silu_is_bit_exact(monkeypatch, shape):
+    """Channel-last 1x1 GEMM+bias reproduces the cuDNN conv bits on SM120."""
+    gate = BitExactFusionGate("test Sana GLUMB inverted", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_INVERTED", gate)
+    torch.manual_seed(606)
+    conv = nn.Conv2d(shape[1], _SANA_HIDDEN, 1, 1, 0).cuda().bfloat16()
+    x = _sana_channels_last(shape, seed=606)
+    expected = sana.sana_conv_bias_silu(conv, x)
+    actual = sana.sana_glumb_inverted_silu(conv, x)
+    assert _sana_bit_equal(actual, expected)
+    assert actual.is_contiguous(memory_format=torch.channels_last)
+    assert not gate.disabled
+    assert len(gate.verified_sigs) == 1
+    # Spatial sizes not divisible by 8 keep the reference before the gate.
+    odd = _sana_channels_last((shape[0], shape[1], shape[2] - 4, shape[3]), seed=607)
+    assert _sana_bit_equal(
+        sana.sana_glumb_inverted_silu(conv, odd), sana.sana_conv_bias_silu(conv, odd)
+    )
+    assert len(gate.verified_sigs) == 1
+
+
+@torch.no_grad()
+def test_sana_glumb_inverted_gate_capture_and_mismatch(monkeypatch):
+    """Capture cannot verify; warmed replay must read current inputs and bias."""
+    gate = BitExactFusionGate("test Sana GLUMB inverted gate", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_INVERTED", gate)
+    torch.manual_seed(606)
+    conv = nn.Conv2d(_SANA_DIM, _SANA_HIDDEN, 1, 1, 0).cuda().bfloat16()
+    x = _sana_channels_last((1, _SANA_DIM, 32, 32), seed=606)
+    expected = sana.sana_conv_bias_silu(conv, x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unverified = sana.sana_glumb_inverted_silu(conv, x)
+    graph.replay()
+    assert _sana_bit_equal(unverified, expected)
+    assert not gate.verified and not gate.disabled
+    assert _sana_bit_equal(sana.sana_glumb_inverted_silu(conv, x), expected)
+    assert gate.verified and not gate.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = sana.sana_glumb_inverted_silu(conv, x)
+    x.add_(0.125)
+    conv.bias.mul_(0.75)
+    graph.replay()
+    expected = sana.sana_conv_bias_silu(conv, x)
+    assert _sana_bit_equal(actual, expected)
+    gate = BitExactFusionGate("test Sana GLUMB inverted mismatch", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_INVERTED", gate)
+    with monkeypatch.context() as context:
+        context.setattr(
+            sana, "fused_bias_silu", lambda *args: torch.zeros_like(expected)
+        )
+        assert _sana_bit_equal(sana.sana_glumb_inverted_silu(conv, x), expected)
+    assert gate.disabled
+    x.mul_(0.5)
+    assert _sana_bit_equal(
+        sana.sana_glumb_inverted_silu(conv, x), sana.sana_conv_bias_silu(conv, x)
+    )
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(1, _SANA_HIDDEN, 16, 16), (2, _SANA_HIDDEN, 24, 32), (1, _SANA_HIDDEN, 32, 32)],
+)
+@torch.no_grad()
+def test_sana_glumb_depthwise_glu_is_bit_exact(monkeypatch, shape):
+    gate = BitExactFusionGate("test Sana GLUMB depthwise", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_DEPTHWISE", gate)
+    torch.manual_seed(606)
+    conv = nn.Conv2d(shape[1], shape[1], 3, 1, 1, groups=shape[1]).cuda().bfloat16()
+    x = _sana_channels_last(shape, seed=606)
+    expected = sana.sana_conv_bias_glu(conv, x)
+    actual = sana.sana_glumb_depthwise_glu(conv, x)
+    assert _sana_bit_equal(actual, expected)
+    assert actual.is_contiguous(memory_format=torch.channels_last)
+    assert not gate.disabled
+    assert len(gate.verified_sigs) == 1
+
+
+@torch.no_grad()
+def test_sana_glumb_depthwise_gate_capture_and_mismatch(monkeypatch):
+    gate = BitExactFusionGate("test Sana GLUMB depthwise gate", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_DEPTHWISE", gate)
+    torch.manual_seed(606)
+    conv = (
+        nn.Conv2d(_SANA_HIDDEN, _SANA_HIDDEN, 3, 1, 1, groups=_SANA_HIDDEN)
+        .cuda()
+        .bfloat16()
+    )
+    x = _sana_channels_last((1, _SANA_HIDDEN, 16, 16), seed=606)
+    expected = sana.sana_conv_bias_glu(conv, x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unverified = sana.sana_glumb_depthwise_glu(conv, x)
+    graph.replay()
+    assert _sana_bit_equal(unverified, expected)
+    assert not gate.verified and not gate.disabled
+    assert _sana_bit_equal(sana.sana_glumb_depthwise_glu(conv, x), expected)
+    assert gate.verified and not gate.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = sana.sana_glumb_depthwise_glu(conv, x)
+    x.add_(0.125)
+    conv.bias.mul_(0.75)
+    graph.replay()
+    expected = sana.sana_conv_bias_glu(conv, x)
+    assert _sana_bit_equal(actual, expected)
+    gate = BitExactFusionGate("test Sana GLUMB depthwise mismatch", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_DEPTHWISE", gate)
+    with monkeypatch.context() as context:
+        context.setattr(
+            sana,
+            "fused_depthwise_conv3x3_bias_glu",
+            lambda *args: torch.zeros_like(expected),
+        )
+        assert _sana_bit_equal(sana.sana_glumb_depthwise_glu(conv, x), expected)
+    assert gate.disabled
+    x.mul_(0.5)
+    assert _sana_bit_equal(
+        sana.sana_glumb_depthwise_glu(conv, x), sana.sana_conv_bias_glu(conv, x)
+    )
+
+
+@pytest.mark.parametrize("grad_enabled", [True, False])
+def test_sana_glumb_reference_fallback(monkeypatch, grad_enabled):
+    inv_gate = BitExactFusionGate("test SANA inverted fallback", per_signature=True)
+    dw_gate = BitExactFusionGate("test SANA depthwise fallback", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_INVERTED", inv_gate)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_DEPTHWISE", dw_gate)
+    torch.manual_seed(606)
+    inv = nn.Conv2d(_SANA_DIM, _SANA_HIDDEN, 1, 1, 0).cuda().bfloat16()
+    depth = (
+        nn.Conv2d(_SANA_HIDDEN, _SANA_HIDDEN, 3, 1, 1, groups=_SANA_HIDDEN)
+        .cuda()
+        .bfloat16()
+    )
+    x = _sana_channels_last((1, _SANA_DIM, 16, 16), seed=606).requires_grad_(
+        grad_enabled
+    )
+    with (
+        torch.set_grad_enabled(grad_enabled),
+        torch.backends.cudnn.flags(enabled=grad_enabled),
+    ):
+        out = sana.sana_glumb_inverted_silu(inv, x)
+        expected = sana.sana_conv_bias_silu(inv, x)
+        assert torch.equal(out, expected)
+        hidden = out.detach()
+        mid = sana.sana_glumb_depthwise_glu(depth, hidden)
+        expected_mid = sana.sana_conv_bias_glu(depth, hidden)
+        assert torch.equal(mid, expected_mid)
+        if grad_enabled:
+            grad = torch.autograd.grad(out.sum(), x)[0]
+            expected_grad = torch.autograd.grad(expected.sum(), x)[0]
+            assert torch.equal(grad, expected_grad)
+    assert not inv_gate.verified and not inv_gate.disabled
+    assert not dw_gate.verified and not dw_gate.disabled
+
+
+@torch.no_grad()
+def test_sana_glumbconv_forward_is_bit_exact(monkeypatch):
+    """The GLUMBConv module wires both fast paths and stays bit-exact."""
+    inv_gate = BitExactFusionGate("test Sana GLUMBConv inverted", per_signature=True)
+    dw_gate = BitExactFusionGate("test Sana GLUMBConv depthwise", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_INVERTED", inv_gate)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_DEPTHWISE", dw_gate)
+    torch.manual_seed(606)
+    ff = sana.GLUMBConv(_SANA_DIM, _SANA_DIM, expand_ratio=2.5).cuda().bfloat16()
+    x = _sana_channels_last((1, _SANA_DIM, 16, 16), seed=606)
+    expected = sana.sana_conv_bias_silu(ff.conv_inverted, x)
+    expected = sana.sana_conv_bias_glu(ff.conv_depth, expected)
+    expected = F.conv2d(expected, ff.conv_point.weight, None, 1, 0)
+    actual = ff(x)
+    assert _sana_bit_equal(actual, expected)
+    assert inv_gate.verified and dw_gate.verified
+    assert not inv_gate.disabled and not dw_gate.disabled
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
