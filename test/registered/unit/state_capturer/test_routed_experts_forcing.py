@@ -427,24 +427,41 @@ class TestRoutedExpertsForcing(CustomTestCase):
 INDEX_LAYERS, INDEX_TOPK = 2, 4
 
 
+def _pack(topk):
+    """Rows negated and a column wider: the Elias-Fano cache also stores a row
+    in another width than its top-k."""
+    return torch.nn.functional.pad(-topk, (0, 1))
+
+
 class _PackedHostCache(indexer_topk.NvmeMmapHostCache):
-    """Stores rows negated, as the Elias-Fano cache stores them packed."""
+    def __init__(self, num_tokens, num_layers, topk_size, *args, **kwargs):
+        super().__init__(num_tokens, num_layers, topk_size + 1, *args, **kwargs)
 
     def write_rows(self, out_cache_loc, topk):
-        super().write_rows(out_cache_loc, -topk)
-
-    def _decode_rows(self, stored):
-        return -stored
+        super().write_rows(out_cache_loc, _pack(topk))
 
 
-def _indexer_capturer(tmp, cache_cls=indexer_topk.NvmeMmapHostCache):
+class _PackedCapturer(indexer_topk.IndexerTopkCapturer):
+    """Unpacks on the device what ``_PackedHostCache`` stores."""
+
+    stored_topk_size = INDEX_TOPK + 1
+
+    def unpack_held(self, stored):
+        return -stored[..., :INDEX_TOPK]
+
+
+def _indexer_capturer(tmp, cache_cls=indexer_topk.NvmeMmapHostCache, capturer_cls=None):
     """The capturer of the rank that keeps indexer rows, or of one that keeps none."""
     cache = cache_cls and cache_cls(
         512, INDEX_LAYERS, INDEX_TOPK, "test", cache_dir=tmp, evict_interval_bytes=0
     )
-    capturer = indexer_topk.IndexerTopkCapturer.__new__(
-        indexer_topk.IndexerTopkCapturer
-    )
+    if capturer_cls is None:
+        capturer_cls = (
+            _PackedCapturer
+            if cache_cls is _PackedHostCache
+            else indexer_topk.IndexerTopkCapturer
+        )
+    capturer = capturer_cls.__new__(capturer_cls)
     BaseTopkCapturer.__init__(
         capturer,
         512,
@@ -531,7 +548,10 @@ class TestIndexerForcing(CustomTestCase):
                 engine.version = 1
                 batch = engine.extend(turn1, 0, 10)
                 self.assertEqual(batch.forced_rows.tolist(), list(range(9)))
-                self.assertTrue(torch.equal(batch.indexer, first))
+                # The held rows leave the host as the cache stores them.
+                self.assertTrue(
+                    torch.equal(engine.capturer.unpack_held(batch.indexer), first)
+                )
                 self.assertTrue(torch.equal(engine.attended[:9], first))
                 # Row 9 was never computed before: it selects for itself.
                 self.assertTrue(
@@ -544,9 +564,9 @@ class TestIndexerForcing(CustomTestCase):
                 engine.decode(turn1, 2)
                 engine.finish(turn1)
                 slots = engine.req_to_token[turn1.kv.req_pool_idx, :12]
-                committed = engine.capturer.host_cache.read_rows(slots)
-                if cache_cls is _PackedHostCache:
-                    committed = -committed
+                committed = engine.capturer.unpack_held(
+                    engine.capturer.host_cache.read_rows(slots)
+                )
                 self.assertTrue(torch.equal(committed[:9], first))
 
                 tokens = prompt + list(turn1.output_ids) + [7, 8, 9]
@@ -626,6 +646,20 @@ class TestIndexerForcing(CustomTestCase):
         turn1.output_ids.append(98)
         engine.finish(turn1)
         self.assertEqual(self.held_files(), [])
+
+    def test_rank_that_keeps_no_rows_receives_them_as_they_are_stored(self):
+        """Packed rows are broadcast packed, in another width than their top-k."""
+        capturer = _indexer_capturer(self.tmp, None, _PackedCapturer)
+        sent = _IndexerEngine.selection(torch.arange(9), version=0)
+        batch = SimpleNamespace(forced_rows=torch.arange(9), indexer=None)
+        group = SimpleNamespace(broadcast=lambda stored, src: stored.copy_(_pack(sent)))
+        two_ranks = SimpleNamespace(attn_tp_size=2, attn_tp_group=group)
+        with patch.object(routed_experts_forcing, "get_parallel", lambda: two_ranks):
+            rows, topk = routed_experts_forcing._forced_indexer_topk(
+                batch, capturer, device="cpu"
+            )
+        self.assertEqual(rows.tolist(), list(range(9)))
+        self.assertTrue(torch.equal(topk, sent))
 
     def test_unforced_rows_of_each_request(self):
         """An index layer selects only for a forward's unforced rows: those of a

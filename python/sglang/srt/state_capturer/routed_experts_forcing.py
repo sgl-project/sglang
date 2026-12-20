@@ -243,8 +243,8 @@ class RoutedExpertsForcing:
         prefix_lens: Sequence[int],
         extend_lens: Sequence[int],
     ) -> Optional[torch.Tensor]:
-        """The indexer top-k of an extend's forced rows, in row order; None on a
-        rank that keeps no indexer rows."""
+        """The indexer top-k of an extend's forced rows, in row order and as the
+        capture cache stores it; None on a rank that keeps no indexer rows."""
         if not self.indexer.has_host_cache:
             return None
         spans = []
@@ -415,10 +415,10 @@ def _forced_indexer_topk(
         return None
     rows = batch.forced_rows.to(device, non_blocking=True)
     if batch.indexer is not None:
-        topk = batch.indexer.to(device, non_blocking=True)
+        stored = batch.indexer.to(device, non_blocking=True)
     else:
-        topk = torch.empty(
-            (rows.shape[0], capturer.num_indexer_layers, capturer.index_topk),
+        stored = torch.empty(
+            (rows.shape[0], capturer.num_indexer_layers, capturer.stored_topk_size),
             dtype=torch.int32,
             device=device,
         )
@@ -426,8 +426,8 @@ def _forced_indexer_topk(
     if parallel.attn_tp_size > 1:
         # Every rank forces the same rows, so the shapes agree; the rank that
         # sends outputs is the group's rank 0.
-        parallel.attn_tp_group.broadcast(topk, src=0)
-    return rows, topk
+        parallel.attn_tp_group.broadcast(stored, src=0)
+    return rows, capturer.unpack_held(stored)
 
 
 class _ForcedForward:

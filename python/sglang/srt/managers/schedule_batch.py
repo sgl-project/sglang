@@ -738,7 +738,8 @@ class Req(ReqDllmMixin):
 
         self.return_indexer_topk = return_indexer_topk
         self.indexer_topk: Optional[torch.Tensor] = (
-            None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
+            None  # cpu tensor: int32 (seqlen, num_indexer_layers, index_topk), or
+            # the uint32 (seqlen, num_indexer_layers, 176) words of Elias-Fano rows
         )
         # Rows captured before a retract, returned in place of the re-prefill's;
         # kept across retracts.

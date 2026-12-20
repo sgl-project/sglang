@@ -33,6 +33,7 @@ from sglang.srt.state_capturer.indexer_topk_codec import (
     ZSTD,
     decode_indexer_topk,
     is_zstd_indexer_topk,
+    load_ef_unpack,
 )
 from sglang.srt.state_capturer.routed_experts_forcing import forces_indexer_topk
 from sglang.srt.state_capturer.routed_experts_store import FileRows
@@ -211,14 +212,7 @@ class NvmeMmapHostCache(BaseHostCache):
 
     def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
         assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
-        out = self.buffer[cache_pool_idx]
-        if (
-            out.numel() > 0
-            and out.untyped_storage().data_ptr()
-            == self.buffer.untyped_storage().data_ptr()
-        ):
-            out = out.clone()
-        return out
+        return self.buffer.index_select(0, cache_pool_idx)
 
     def hold_rows(self, cache_pool_idx: torch.Tensor) -> str:
         """Copy the stored rows of ``cache_pool_idx`` to a file of their own, next
@@ -258,24 +252,11 @@ class NvmeMmapHostCache(BaseHostCache):
     ) -> None:
         """Read rows ``[offset, offset + count)`` of a ``hold_rows`` file into
         ``out``, as ``read_rows`` returns them."""
-        row_items = self.num_layers * self.topk_size
-        dtype = self.buffer.numpy().dtype
-        for start in range(0, count, _GATHER_ROWS):
-            num_rows = min(_GATHER_ROWS, count - start)
-            stored = np.fromfile(
-                path,
-                dtype=dtype,
-                count=num_rows * row_items,
-                offset=(offset + start) * row_items * dtype.itemsize,
-            )
-            if stored.size != num_rows * row_items:
+        row_bytes = self.num_layers * self.topk_size * out.element_size()
+        with open(path, "rb") as f:
+            f.seek(offset * row_bytes)
+            if f.readinto(out[:count].numpy()) != count * row_bytes:
                 raise ValueError(f"{path} holds fewer than {offset + count} rows")
-            out[start : start + num_rows] = self._decode_rows(
-                torch.from_numpy(stored).view(num_rows, self.num_layers, self.topk_size)
-            )
-
-    def _decode_rows(self, stored: torch.Tensor) -> torch.Tensor:
-        return stored
 
     def evict_page_cache(self) -> None:
         self._written_bytes_since_evict = 0
@@ -322,23 +303,32 @@ class NvmeMmapHostCache(BaseHostCache):
             self._fd = -1
 
 
+def _load_indexer_ef():
+    from sglang.kernels.jit.utils import load_jit
+
+    return load_jit(
+        "indexer_ef",
+        cuda_files=["deepseek_v4/indexer_ef.cuh"],
+        cuda_wrappers=[
+            ("pack", "pack_indexer_ef"),
+            ("unpack_device", "unpack_indexer_ef"),
+        ],
+        cpp_files=["deepseek_v4/indexer_ef.h"],
+        cpp_wrappers=[("check", "indexer_ef::check")],
+    )
+
+
 class _EliasFanoHostCache(NvmeMmapHostCache):
-    """Keep only the D2H payload and mmap packed. SGIT still receives sorted int32 rows."""
+    """Keep only the D2H payload and mmap packed. The scheduler hands the rows
+    out packed: the device unpacks those it forces, and the encoder those a
+    request returns, so SGIT still receives sorted int32 rows."""
 
     # A fixed 512-byte low plane and 192-byte select bitmap, addressed in
     # int32 words to keep the same scatter/gather width as the plain cache.
     WORDS = (512 + 192) // 4
 
-    def __init__(self, num_tokens: int, num_layers: int):
-        from sglang.kernels.jit.utils import load_jit
-
-        self._codec = load_jit(
-            "indexer_ef",
-            cuda_files=["deepseek_v4/indexer_ef.cuh"],
-            cuda_wrappers=[("pack", "pack_indexer_ef")],
-            cpp_files=["deepseek_v4/indexer_ef.h"],
-            cpp_wrappers=[("unpack", "indexer_ef::unpack")],
-        )
+    def __init__(self, num_tokens: int, num_layers: int, codec):
+        self._codec = codec
         super().__init__(num_tokens, num_layers, self.WORDS, "indexer_topk_ef")
 
     def pack_rows(self, rows: torch.Tensor) -> torch.Tensor:
@@ -350,27 +340,11 @@ class _EliasFanoHostCache(NvmeMmapHostCache):
             self._codec.pack(keys.view(-1, 512), packed.view(-1, self.WORDS))
         return packed
 
-    def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
-        assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
-        # A full 256K response already needs 4 GiB for the int32 result.
-        # Gather at most 44 MiB of packed rows at a time for eight layers.
-        count = cache_pool_idx.numel()
-        rows = self.buffer.new_empty((count, self.num_layers, 512))
-        for start in range(0, count, _GATHER_ROWS):
-            span = slice(start, start + _GATHER_ROWS)
-            packed = self.buffer.index_select(0, cache_pool_idx[span])
-            self._codec.unpack(packed.view(-1, self.WORDS), rows[span].view(-1, 512))
-            del packed
-        return rows
-
-    def _decode_rows(self, stored: torch.Tensor) -> torch.Tensor:
-        rows = stored.new_empty((stored.shape[0], self.num_layers, 512))
-        if stored.numel():
-            self._codec.unpack(stored.view(-1, self.WORDS), rows.view(-1, 512))
-        return rows
-
 
 class IndexerTopkCapturer(BaseTopkCapturer):
+    # The Elias-Fano codec when rows are stored packed.
+    _ef = None
+
     def __init__(
         self,
         num_tokens: int,
@@ -399,10 +373,18 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         # scoring a replicated indexer identically; only the scheduler I/O rank's
         # rows reach the client, so only it keeps device/host capture buffers.
         keeps_rows = is_scheduler_io_rank()
+        # Every rank unpacks the forced rows it receives.
+        if use_ef and self.sort_rows:
+            self._ef = _load_indexer_ef()
         nvme_host_cache = None
         if keeps_rows:
-            if use_ef and self.sort_rows:
-                nvme_host_cache = _EliasFanoHostCache(num_tokens, num_indexer_layers)
+            if self._ef is not None:
+                nvme_host_cache = _EliasFanoHostCache(
+                    num_tokens, num_indexer_layers, self._ef
+                )
+                # Built now: the processes that encode this rank's rows load it
+                # at their first request.
+                load_ef_unpack()
             else:
                 nvme_host_cache = NvmeMmapHostCache(
                     num_tokens, num_indexer_layers, index_topk, "indexer_topk"
@@ -434,14 +416,20 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             shape=(slots.numel(), cache.num_layers, cache.topk_size),
         )
 
+    @property
+    def stored_topk_size(self) -> int:
+        """Columns of a row as the host cache stores it."""
+        return self.index_topk if self._ef is None else _EliasFanoHostCache.WORDS
+
     def read_held(
         self, spans: Sequence[tuple[str, int, int]], *, pin_memory: bool = False
     ) -> torch.Tensor:
         """The rows of the ``(file, first row, rows)`` spans of ``hold`` files, in
-        order, as ``get_topk`` returns them."""
+        order, as the host cache stores them: ``unpack_held`` takes them on the
+        device."""
         num_rows = sum(count for _, _, count in spans)
         rows = torch.empty(
-            (num_rows, self.num_indexer_layers, self.index_topk),
+            (num_rows, self.num_indexer_layers, self.stored_topk_size),
             dtype=torch.int32,
             pin_memory=pin_memory,
         )
@@ -451,7 +439,22 @@ class IndexerTopkCapturer(BaseTopkCapturer):
                 path, offset, count, out=rows[filled : filled + count]
             )
             filled += count
+        if self._ef is not None and num_rows:
+            # The device unpack cannot raise on a missing or corrupt row.
+            self._ef.check(rows.view(-1, rows.shape[-1]))
         return rows
+
+    def unpack_held(self, stored: torch.Tensor) -> torch.Tensor:
+        """``read_held`` rows on the device as their ``[rows, layers, topk]``
+        top-k."""
+        if self._ef is None:
+            return stored
+        topk = stored.new_empty((*stored.shape[:-1], self.index_topk))
+        if stored.numel():
+            self._ef.unpack_device(
+                stored.view(-1, stored.shape[-1]), topk.view(-1, self.index_topk)
+            )
+        return topk
 
     def snapshot_on_retract(self, req: "Req", *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request captured past its held rows, so that it
@@ -491,13 +494,17 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         held: Optional[HeldIndexerRows] = None,
     ) -> torch.Tensor:
         """Rows ``[start_len, seqlen - 1)``: those of ``held``, which starts at
-        ``start_len``, then the live rows past its end."""
+        ``start_len``, then the live rows past its end.
+
+        As the host cache stores them: ``unpack_indexer_rows`` takes Elias-Fano
+        rows where they are encoded.
+        """
         split = start_len
         if held is not None:
             split = max(start_len, min(held.end, seqlen - 1))
         live = super().get_topk(req_pool_idx, seqlen, req_to_token_pool, split)
         if split == start_len:
-            return live
+            return self._as_sent(live)
         num_held = split - start_len
         rows = live.new_empty((num_held + live.shape[0], *live.shape[1:]))
         filled = 0
@@ -509,7 +516,11 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         if filled != num_held:
             raise ValueError(f"held rows cover {filled} of {num_held} positions")
         rows[num_held:] = live
-        return rows
+        return self._as_sent(rows)
+
+    def _as_sent(self, rows: torch.Tensor) -> torch.Tensor:
+        """Elias-Fano words leave as ``uint32``, which tells them from top-k rows."""
+        return rows if self._ef is None else rows.view(torch.uint32)
 
     def _canonicalize_rows(self, slice_gpu: torch.Tensor) -> torch.Tensor:
         if isinstance(self.host_cache, _EliasFanoHostCache):

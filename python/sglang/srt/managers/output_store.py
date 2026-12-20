@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
+from sglang.srt.state_capturer.indexer_topk_codec import unpack_indexer_rows
 
 # radix_transfer_plugins is imported where it is used: a server without
 # --output-store-backend must not need the package installed.
@@ -99,9 +100,13 @@ class TokenOutputCollector(msgspec.Struct):
                 mask["output_token_sampling_logprobs"] = np.concatenate(
                     [chunk.logprobs for chunk in chunks]
                 )
+        indexer_topk = self.indexer_topk
+        if indexer_topk is not None:
+            # Elias-Fano rows arrive packed and are unpacked here, off the event loop.
+            indexer_topk = torch.from_numpy(unpack_indexer_rows(indexer_topk.numpy()))
         return TokenOutputStash(
             routed_experts=_layer_blocks(self.routed_experts, routed_experts_splits),
-            indexer_topk=_layer_blocks(self.indexer_topk, indexer_topk_splits),
+            indexer_topk=_layer_blocks(indexer_topk, indexer_topk_splits),
             **mask,
         )
 

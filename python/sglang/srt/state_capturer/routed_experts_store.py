@@ -372,8 +372,9 @@ class ForcingBatch(msgspec.Struct, frozen=True, kw_only=True, eq=False):
     mask is off, in the held dtype on the host and int32 on the device.
 
     With indexer forcing, ``forced_rows`` lists the forced token rows and
-    ``indexer`` is their ``[forced, indexer_layers, index_topk]`` int32 top-k, on
-    the host of the rank that keeps indexer rows; the other ranks receive it.
+    ``indexer`` is their indexer top-k as the capture cache stores it, int32
+    ``[forced, indexer_layers, stored columns]``, on the host of the rank that
+    keeps indexer rows; the other ranks receive it.
     """
 
     mask: torch.Tensor

@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -92,6 +93,28 @@ class TestDSV41IndexerTopkCodec(unittest.TestCase):
         np.testing.assert_array_equal(
             _CODEC.decode_indexer_topk(enc.encode(rows)), canonical
         )
+
+    def test_packed_rows_are_unpacked_before_they_are_encoded(self):
+        """The scheduler sends an Elias-Fano row as its uint32 words."""
+
+        def unpack(words, topk):
+            topk.copy_(words[:, :1] + torch.arange(512, dtype=torch.int32))
+
+        words = np.arange(3 * 2 * 176, dtype=np.uint32).reshape(3, 2, 176)
+        topk = (words[..., :1] + np.arange(512)).astype(np.int32)
+        with patch.object(_CODEC, "_ef_unpack", unpack):
+            np.testing.assert_array_equal(_CODEC.unpack_indexer_rows(words), topk)
+            for encoding in (_CODEC.BASE64_INT32, _CODEC.ZSTD):
+                enc = _CODEC.IndexerTopkEncoder(encoding)
+                self.assertEqual(enc.encode(words), enc.encode(topk))
+                self.assertEqual(enc.encode(torch.from_numpy(words)), enc.encode(topk))
+        # Neither top-k rows nor zero rows load the codec.
+        self.assertIs(_CODEC.unpack_indexer_rows(topk), topk)
+        self.assertEqual(_CODEC.unpack_indexer_rows(words[:0]).shape, (0, 2, 512))
+        with pytest.raises(ValueError, match="176 words wide"):
+            _CODEC.unpack_indexer_rows(np.zeros((1, 2, 0), dtype=np.uint32))
+        with pytest.raises(ValueError, match="176 words wide"):
+            _CODEC.IndexerTopkEncoder().encode(topk.astype(np.uint32))
 
     def test_base64_int32_not_misdetected_as_sgit(self):
         enc = _CODEC.IndexerTopkEncoder(_CODEC.BASE64_INT32)

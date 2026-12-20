@@ -6,8 +6,9 @@ import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from sglang.srt.managers import schedule_batch
@@ -34,12 +35,6 @@ class _PackedHostCache(mod.NvmeMmapHostCache):
 
     def write_rows(self, out_cache_loc, topk, **kwargs):
         super().write_rows(out_cache_loc, -topk, **kwargs)
-
-    def read_rows(self, cache_pool_idx):
-        return self._decode_rows(super().read_rows(cache_pool_idx))
-
-    def _decode_rows(self, stored):
-        return -stored
 
 
 class _Engine:
@@ -116,6 +111,9 @@ class _Engine:
             start_len=req.routed_experts_start_len,
             held=req.held_indexer_topk,
         )
+        # The rows leave as the cache stores them: their receiver unpacks them.
+        if isinstance(self.cache, _PackedHostCache):
+            rows = -rows
         self.assert_uniform(rows)
         return rows[:, 0, 0].tolist()
 
@@ -287,6 +285,62 @@ class TestIndexerTopkHold(unittest.TestCase):
             req.indexer_topk[:, 0, 0].tolist(), [100 + p for p in range(8)]
         )
         self.assertEqual(self.held_files(), [])
+
+    def test_elias_fano_rows_leave_as_unsigned_words(self):
+        """What tells the rows' receiver to unpack them."""
+        engine = self.engine()
+        engine.capturer._ef = SimpleNamespace()
+        req = engine.request()
+        engine.prefill(req)
+        engine.decode(req, 2)
+        self.assertEqual(
+            engine.capturer.get_topk(1, 8, engine.pool).dtype, torch.uint32
+        )
+        engine.retract(req)
+        engine.prefill(req)
+        mod.set_global_indexer_capturer(engine.capturer)
+        SchedulerBatchResultProcessor._maybe_collect_indexer_topk(
+            SimpleNamespace(req_to_token_pool=engine.pool), req
+        )
+        sent = req.indexer_topk.numpy()
+        self.assertEqual(sent.dtype, np.uint32)
+        self.assertEqual(sent[:, 0, 0].tolist(), [100 + p for p in range(8)])
+
+    def test_forced_rows_are_checked_on_the_host(self):
+        """The device unpacks them, and cannot raise on a row it cannot unpack."""
+        words = mod._EliasFanoHostCache.WORDS
+        engine = self.engine()
+        cache = mod.NvmeMmapHostCache(
+            8, LAYERS, words, "ef", cache_dir=self.tmp.name, evict_interval_bytes=0
+        )
+        self.addCleanup(cache.destroy)
+        cache.write_rows(
+            torch.arange(8),
+            torch.arange(8, dtype=torch.int32)[:, None, None].expand(-1, LAYERS, words),
+        )
+        capturer = engine.capturer
+        capturer.host_cache = cache
+        capturer.num_indexer_layers = LAYERS
+        capturer._ef = SimpleNamespace(check=Mock())
+        self.assertEqual(capturer.stored_topk_size, words)
+
+        path = cache.hold_rows(torch.tensor([5, 6, 7]))
+        rows = capturer.read_held([(path, 1, 2)])
+        self.assertEqual(rows.shape, (2, LAYERS, words))
+        self.assertEqual(rows[:, 0, 0].tolist(), [6, 7])
+        (checked,), _ = capturer._ef.check.call_args
+        self.assertEqual(checked.shape, (2 * LAYERS, words))
+        self.assertEqual(capturer.read_held([]).shape, (0, LAYERS, words))
+        capturer._ef.check.assert_called_once()
+
+        capturer._ef.check.side_effect = RuntimeError("Invalid indexer EF row 0")
+        with self.assertRaisesRegex(RuntimeError, "Invalid indexer EF row"):
+            capturer.read_held([(path, 0, 3)])
+        with self.assertRaisesRegex(ValueError, "holds fewer than 4 rows"):
+            capturer.read_held([(path, 2, 2)])
+        # A slot outside the cache is no row of it.
+        with self.assertRaises(IndexError):
+            cache.read_rows(torch.tensor([-1]))
 
     def test_release_req_snapshots_before_the_release(self):
         engine = self.engine()

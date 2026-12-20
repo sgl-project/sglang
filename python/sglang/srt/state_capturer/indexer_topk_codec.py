@@ -47,6 +47,49 @@ _SENTINEL_CURR = np.int64(0x7FFFFFFE)
 
 RowInput = Union[np.ndarray, "torch.Tensor"]
 
+# Words of an Elias-Fano row, which unpacks to 512 top-k entries.
+_EF_WORDS = 176
+_ef_unpack = None
+_ef_unpack_lock = threading.Lock()
+
+
+def load_ef_unpack():
+    """The host unpack of Elias-Fano rows, built on first use: the scheduler
+    that sends such rows builds it before it serves."""
+    global _ef_unpack
+    with _ef_unpack_lock:
+        if _ef_unpack is None:
+            from sglang.kernels.jit.utils import load_jit
+
+            # Without the device kernels: the processes that unpack run none.
+            _ef_unpack = load_jit(
+                "indexer_ef_host",
+                cpp_files=["deepseek_v4/indexer_ef.h"],
+                cpp_wrappers=[("unpack", "indexer_ef::unpack")],
+            ).unpack
+    return _ef_unpack
+
+
+def unpack_indexer_rows(rows: np.ndarray) -> np.ndarray:
+    """Rows as the scheduler sends them, as their top-k: it sends a row it keeps
+    Elias-Fano packed as the row's ``uint32`` words, and any other row as it is."""
+    if rows.dtype != np.uint32:
+        return rows
+    if rows.shape[-1] != _EF_WORDS:
+        raise ValueError(
+            f"packed indexer top-k rows must be {_EF_WORDS} words wide, got {rows.shape}"
+        )
+    topk = np.empty((*rows.shape[:-1], 512), dtype=np.int32)
+    if rows.size:
+        import torch
+
+        words = np.ascontiguousarray(rows).view(np.int32)
+        load_ef_unpack()(
+            torch.from_numpy(words.reshape(-1, _EF_WORDS)),
+            torch.from_numpy(topk.reshape(-1, 512)),
+        )
+    return topk
+
 
 def _to_int32_array(rows: RowInput) -> np.ndarray:
     if not isinstance(rows, np.ndarray) and hasattr(rows, "detach"):
@@ -57,6 +100,7 @@ def _to_int32_array(rows: RowInput) -> np.ndarray:
         raise ValueError(
             f"indexer top-k rows must be 3D [num_rows, num_layers, top_k], got {arr.shape}"
         )
+    arr = unpack_indexer_rows(arr)
     if arr.dtype != np.int32:
         arr = arr.astype(np.int32, copy=False)
     return np.ascontiguousarray(arr)

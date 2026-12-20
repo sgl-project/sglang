@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import numpy as np
@@ -154,6 +155,26 @@ class TestTokenOutputCollector(CustomTestCase):
         self.assertEqual(
             collector.inline_meta_info(), {"output_token_sampling_mask_length": 3}
         )
+
+    def test_stash_holds_the_top_k_of_packed_indexer_rows(self):
+        """The scheduler sends an Elias-Fano row as its uint32 words, which the
+        collector keeps until a writer thread stashes them."""
+
+        def unpack(words, topk):
+            topk.copy_(words[:, :1] + torch.arange(512, dtype=torch.int32))
+
+        words = torch.as_tensor(np.full((2, 3, 176), 9, dtype=np.uint32))
+        collector = TokenOutputCollector(indexer_topk=words)
+        with patch("sglang.srt.state_capturer.indexer_topk_codec._ef_unpack", unpack):
+            stash = collector.to_stash(
+                routed_experts_splits=[], indexer_topk_splits=[1]
+            )
+        self.assertEqual(list(stash.indexer_topk), [(0, 1), (1, 3)])
+        for (start, end), block in stash.indexer_topk.items():
+            self.assertEqual(block.dtype, np.int32)
+            np.testing.assert_array_equal(
+                block, np.broadcast_to(9 + np.arange(512), (2, end - start, 512))
+            )
 
     def test_stash_cuts_per_layer_fields_into_blocks_at_their_splits(self):
         """Each block is the numpy slice of its range, the blocks tile the axis, and

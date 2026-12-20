@@ -64,6 +64,23 @@ decode_avx512(const uint32_t* src, int32_t* dst) {
 }
 #endif
 
+// What decode requires of a row, for rows that are unpacked on the device,
+// where a bad row cannot raise.
+inline void check(tvm::ffi::TensorView packed) {
+  using namespace host;
+  SymbolicSize rows{"rows"};
+  TensorMatcher({rows, 176}).with_dtype<int32_t>().with_device<kDLCPU>().verify(packed);
+  const auto* src = static_cast<const uint32_t*>(packed.data_ptr());
+  const auto count = rows.unwrap();
+  for (int64_t r = 0; r < count; ++r) {
+    int marks = 0;
+    for (int w = 0; w < 48; ++w)
+      marks += std::popcount(src[r * 176 + 128 + w]);
+    RuntimeCheck(
+        marks == 512, "Invalid indexer EF row ", r, ": missing capture, corrupt bitmap or position outside 256K");
+  }
+}
+
 inline void unpack(tvm::ffi::TensorView packed, tvm::ffi::TensorView output) {
   using namespace host;
   SymbolicSize rows{"rows"};
